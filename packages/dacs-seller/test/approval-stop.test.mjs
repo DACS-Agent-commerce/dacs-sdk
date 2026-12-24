@@ -10,7 +10,7 @@ import { address,seller,buyer,pin,sourceBinding,artifactAuthority,T0,JOBS,PAYMEN
 
 // stop() and settle() against the approval ledger: a release that fails is reported and retried, and the wallet's
 // outcome for a sign line is still recorded after stop().
-const paidPurchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const paidPurchase=()=>({jobId:JOBS[0],seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const policyInputs=(resolvePurchase)=>({address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex:()=>2,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor});
 async function fixture(t,resolvePurchase=()=>null){
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-stop-'));t.after(()=>rm(dir,{recursive:true,force:true}));

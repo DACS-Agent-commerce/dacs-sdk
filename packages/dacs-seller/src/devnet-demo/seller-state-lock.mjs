@@ -6,7 +6,7 @@
 // kernel lease on this directory (process-lease.mjs) being free on this boot;
 // then the lock is taken over. Anything else refuses.
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -37,18 +37,57 @@ function acquiredAtOrThrow(at) {
   return at;
 }
 
-// 'held' while the lock's holder runs (this process included), 'exited' when
-// its lease on this directory proves it gone on this host and boot, and
-// 'doubt' for anything else: another host, no identity, an unreadable or
-// malformed record, an unprovable lease.
-function lockState(directory, text) {
+/** The largest holder lease file a reader lets SQLite open: SQLite's largest page. */
+export const HOLDER_LEASE_PROBE_MAX_BYTES = 65_536;
+// The files SQLite reads beside a database on its own, which no bound on the database file covers.
+const SQLITE_SIDE_FILES = ['-journal', '-wal', '-shm'];
+
+const holderAnswer = (state, liveness, holder) => Object.freeze({ state, liveness, holder });
+const ABSENT = holderAnswer('absent', null, null);
+
+// The holder classification: 'held' while the lock's holder runs (this
+// process included), 'exited' when its lease on this directory proves it gone
+// on this host and boot, and 'doubt' for anything else: another host, no
+// identity, a malformed record, an unprovable lease. `probe(directory, record)`
+// answers the holder's liveness.
+function holderState(directory, text, probe) {
+  if (text === null) return ABSENT;
   let record = null;
-  try { record = JSON.parse(text); } catch { return 'doubt'; }
-  if (!exactRecord(record) || record.host !== hostname() || !record.namespace || !PROCESS_NAMESPACE) return 'doubt';
-  const state = leaseHolderState(directory, record);
-  if (state === 'this-process' || state === 'live') return 'held';
-  return state === 'exited' ? 'exited' : 'doubt';
+  try { record = JSON.parse(text); } catch { /* malformed below */ }
+  if (!exactRecord(record)) return holderAnswer('doubt', 'malformed', null);
+  const holder = Object.freeze({ host: record.host, pid: record.pid, acquiredAt: record.acquiredAt });
+  if (record.host !== hostname()) return holderAnswer('doubt', 'other-host', holder);
+  if (!record.namespace || !PROCESS_NAMESPACE) return holderAnswer('doubt', 'no-identity', holder);
+  const liveness = probe(directory, record);
+  const state = liveness === 'this-process' || liveness === 'live' ? 'held' : liveness === 'exited' ? 'exited' : 'doubt';
+  return holderAnswer(state, liveness, holder);
 }
+
+const lockState = (directory, text) => holderState(directory, text, leaseHolderState).state;
+
+// lstat's answer, null for ENOENT; any other failure throws.
+const lstatOrNull = (path) => { try { return lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+// leaseHolderState, run only when SQLite would read at most HOLDER_LEASE_PROBE_MAX_BYTES: the lease file is missing or not a
+// regular file (then nothing is opened), or a regular file within the bound with no side file beside it.
+function boundedLeaseProbe(directory, record) {
+  const file = leaseFile(directory, record.process);
+  try {
+    const stat = lstatOrNull(file);
+    if (stat?.isFile() && (stat.size > HOLDER_LEASE_PROBE_MAX_BYTES || SQLITE_SIDE_FILES.some((suffix) => lstatOrNull(file + suffix) !== null))) return 'lease-unbounded';
+  } catch { return 'lease-unbounded'; }
+  return leaseHolderState(directory, record);
+}
+
+/**
+ * Classifies the seller state lock's holder from `text`, the lock file's text the caller read (null when there is none), in the
+ * canonical state directory `directory`. Returns a frozen `{ state, liveness, holder }`:
+ * - `state` is 'absent' (no lock), 'held' (its holder runs), 'exited' (its lease proves it gone) or 'doubt' (anything else);
+ * - `liveness` is null when absent, 'malformed', 'other-host', 'no-identity', 'lease-unbounded', or leaseHolderState's answer;
+ * - `holder` is a frozen `{ host, pid, acquiredAt }` from a well-formed record, else null.
+ * The holder's lease file is opened (read-only, by leaseHolderState) only when it is at most HOLDER_LEASE_PROBE_MAX_BYTES with no
+ * SQLite journal, WAL or shared-memory file beside it; otherwise liveness is 'lease-unbounded'. Never throws; writes nothing.
+ */
+export const sellerStateHolderState = (directory, text) => holderState(directory, text, boundedLeaseProbe);
 
 // The lock's text, or null when there is none.
 const readLock = (path) => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };

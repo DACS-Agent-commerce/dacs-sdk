@@ -1,16 +1,53 @@
 // Seller-owned purchase projections. Only a trusted fresh observer can establish payment; nothing here writes or signs.
 import { contentHash } from '@kynesyslabs/dacs';
+import { canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { authorityLabelOf, DEVNET_AGREEMENT_SOURCE, DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
+  demosNetworkBindingId } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
+import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
 
 const demOs=(value)=>typeof value==='string'&&/^(0|[1-9][0-9]*)(\.[0-9]{1,9})?$/.test(value)?BigInt(value.split('.')[0])*1_000_000_000n+BigInt((value.split('.')[1]??'').padEnd(9,'0')):null;
 
+// A transport binding's members (the client's devnet transport declaration) and the forms of its labels: a network label, a
+// lowercase 64-hex chain identity, and a bounded version or authority identifier, as the client's network binder admits them.
+const BINDING_CORE_KEYS=['source','bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'];
+const NETWORK=/^[a-z0-9][a-z0-9._-]{0,63}$/,IDENTIFIER=/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/,HEX64=/^[0-9a-f]{64}$/;
+const matches=(pattern,value)=>typeof value==='string'&&pattern.test(value);
+const keysAre=(value,keys)=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join()===[...keys].sort().join();
+// The optional publication declarations a binding may carry, each with its fixed members and the declaring transport's authority.
+const PUBLICATIONS={
+  settlementPublication:(d)=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy','railId'])&&d.policy===DEVNET_SETTLEMENT_POLICY
+    &&d.artifactKind==='SettlementEvidence'&&d.phase==='pay-dem'&&d.railId==='demos-native:DEM'&&d.phaseIndex===2,
+  deliveryPublication:(d)=>keysAre(d,['artifactKind','authority','phase','phaseIndex','policy'])&&d.policy===DEVNET_DELIVERY_POLICY&&d.artifactKind==='Deliverable'
+    &&d.phase==='deliver-storage-program'&&Number.isSafeInteger(d.phaseIndex)&&d.phaseIndex>=0,
+  demoArtifactPublication:(d)=>keysAre(d,['artifactKinds','authority','policy'])&&d.policy===DEVNET_DEMO_ARTIFACT_POLICY
+    &&[DEVNET_DEMO_ARTIFACT_TYPES,[...DEVNET_DEMO_ARTIFACT_TYPES,'SettlementEvidence']].some((kinds)=>JSON.stringify(d.artifactKinds)===JSON.stringify(kinds)),
+};
+// A declared authority is a label the client's transport can declare: a canonical `TP1-` label or a `TEST-` fixture label, and for
+// the demo artifact policy a run-scoped `TEST-RUN-` one.
+const RUN_LABEL=/^TEST-RUN-[A-Za-z0-9._-]{8,80}$/;
+function authorityLabelValid(key,authority){
+  if(!matches(IDENTIFIER,authority))return false;
+  try{authorityLabelOf(authority);}catch{return false;}
+  return key!=='demoArtifactPublication'||!authority.startsWith('TEST-')||RUN_LABEL.test(authority);
+}
+const publicationValid=(key,declaration)=>Object.hasOwn(PUBLICATIONS,key)&&PUBLICATIONS[key](declaration)&&authorityLabelValid(key,declaration.authority);
+
 // The buyer's signed Agreement CREATE, which the seller authenticated on its
 // own chain readback before committing and retained. Its binding names the
-// network and chain identity the purchase runs on; null when none is retained.
+// network and chain identity the purchase runs on and the buyer's own node
+// connection. Returns that binding when every member has its form, the closed
+// key set holds and bindingId is the hash of its pin; null otherwise, and when
+// none is retained.
 function agreementBinding(projection){
   const content=projection?.content,binding=content?.data?.[1]?.metadata?.networkBinding;
   if(typeof content?.network!=='string'||typeof content.chainIdentity!=='string'||binding?.network!==content.network||binding.chainIdentity!==content.chainIdentity)return null;
-  return structuredClone(binding);
+  const publications=Object.keys(binding).filter((key)=>!BINDING_CORE_KEYS.includes(key));
+  const valid=BINDING_CORE_KEYS.every((key)=>Object.hasOwn(binding,key))&&publications.every((key)=>publicationValid(key,binding[key]))
+    &&binding.source===DEVNET_AGREEMENT_SOURCE&&matches(IDENTIFIER,binding.bindingVersion)&&matches(NETWORK,binding.network)&&matches(HEX64,binding.chainIdentity)
+    &&matches(IDENTIFIER,binding.pinVersion)&&matches(IDENTIFIER,binding.transportAuthority)&&typeof binding.endpoint==='string'
+    &&canonicalNodeEndpoint(binding.endpoint,{chainIdentity:binding.chainIdentity})===binding.endpoint&&binding.bindingId===demosNetworkBindingId(binding);
+  return valid?binding:null;
 }
 
 /** Whether ref is exactly a Demos payment transaction reference: {kind:'demos', txHash (64 lower-case hex), blockNumber (safe integer >= 0)}. */
@@ -52,7 +89,12 @@ async function freshPaymentReading(observePayment, projection, agreement, now) {
 /** Resolve snapshots asynchronously; observePayment must return a fresh {disposition,jobId,agreementHash,observedAt},
  * and a verified reading also its paymentTxRef (isPaymentTxRef). paymentObserved is true for verified, false for
  * authoritative absence, and null for indeterminate authority (including a verified reading without a valid
- * paymentTxRef); paymentTxRef is the verified transaction when paymentObserved is true, else null. */
+ * paymentTxRef); paymentTxRef is the verified transaction when paymentObserved is true, else null. Before the
+ * commitment (a valid signed binding, but neither a stored Agreement nor a commitment) paymentObserved is false and
+ * observePayment is not called: the seller stores the Agreement with its finalized commitment and accepts no payment
+ * before that. sourceBinding and
+ * the frozen verifiedAgreementBinding are both the retained signed Agreement CREATE's checked transport binding, or
+ * both null (a draft, or no valid signed binding); without one, observePayment is not called and payment stays null. */
 export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observePayment}){
   return async(jobId)=>{
     const session=sessionOf(jobId);
@@ -67,9 +109,16 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
     } catch { return false; }
     if(!buyerAccess().allowsWallet(buyerAddress))return false;
     const ref=agreement?.listingRef,price=agreement?.terms?.price,amount=price?.currency==='DEM'?demOs(price.amount):null;
+    const binding=agreementBinding(session.agreementSignedProjection);
     const projection={jobId:session.jobId,seller:party('seller'),buyer,listingPin:ref?{listingId:ref.listingId,version:ref.version,contentHash:ref.contentHash}:null,
-      sourceBinding:agreementBinding(session.agreementSignedProjection),agreementHash:session.agreementHash??null,amountOs:amount===null?null:amount.toString(),
-      paymentObserved:null,paymentTxRef:null,prePaymentOpen:null};
+      sourceBinding:binding===null?null:structuredClone(binding),verifiedAgreementBinding:binding===null?null:deepFreeze(structuredClone(binding)),
+      agreementHash:session.agreementHash??null,amountOs:amount===null?null:amount.toString(),paymentObserved:null,paymentTxRef:null,prePaymentOpen:null};
+    // Without a valid signed binding there is no purchase authority to read a payment for.
+    if(binding===null)return projection;
+    // The agent stores the Agreement only with its finalized commitment and accepts no payment before then, so a session
+    // with neither has authoritatively no payment. A commitment without its Agreement is not that state: it stays null.
+    if((session.agreement??null)===null&&(session.commitment??null)===null&&typeof projection.agreementHash==='string')
+      return Object.assign(projection,{paymentObserved:false});
     const payment=await freshPaymentReading(observePayment,projection,session.agreement,now);
     Object.assign(projection,{paymentObserved:payment?.observed??null,paymentTxRef:payment?.txRef??null});
     return projection;

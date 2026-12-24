@@ -159,6 +159,7 @@ function replayAnswer(row, input) {
  * Its unavailable-state errors propagate at issuance; reclamation treats them as unknown and retains the row.
  * `admissionCounts({ jobId })` returns `{ contextRecords, starts, buyerStarts(buyer) }`
  * over durable rows (`jobId` is the job being issued for, so a count may leave out a record that job already holds). `ready()` and `stopped()` are synchronous booleans; anything else fails closed.
+ * `stopped()` is read again inside the issue and attempt transactions, before any write.
  * Entries: `issue(request, challengeScopeHash, authorization)` returns
  * `{ sessionNonce, expiresAt }` or throws SellerTransportError (a guard refusal keeps its own class);
  * `authorization.assertStillLive()` is the route's final synchronous request and delegation expiry check;
@@ -348,16 +349,23 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     return answerOf({ nonce, expiresAt });
   }
 
-  function issueChallenge(request, challengeScopeHash, authorization) {
+  // `onIssueWithin(answer, db)`, when given, runs in the issue's transaction after the nonce is chosen, new or reused, on this
+  // ledger's own database; a throw or a promise from it rolls the issue back with whatever it wrote.
+  function issueChallenge(request, challengeScopeHash, authorization, onIssueWithin) {
     assertKitOperationAdmitted('issue');
     validateIssueRequest(request, challengeScopeHash);
     if (typeof authorization?.assertStillLive !== 'function') throw new TypeError('issue needs the final-liveness closure assertStillLive');
+    if (onIssueWithin !== undefined && typeof onIssueWithin !== 'function') throw new TypeError('onIssueWithin must be a function when given');
     // A seller that is not ready, or has no room for a whole purchase, issues nothing.
     if (ready() !== true) fail('seller_not_ready', 503);
     // K1 step 6 refuses an unusable clock before the lock is taken. The lock can be waited for: expiry,
     // reuse and the written times use the clock read again once it is held.
     readClock(SESSION_CHALLENGE_LIFETIME_MS);
-    return transaction(() => issueInTransaction(request, challengeScopeHash, authorization, readClock(SESSION_CHALLENGE_LIFETIME_MS)));
+    return transaction(() => {
+      const answer = issueInTransaction(request, challengeScopeHash, authorization, readClock(SESSION_CHALLENGE_LIFETIME_MS));
+      if (onIssueWithin !== undefined) requireSynchronous(onIssueWithin(answer, db), 'onIssueWithin');
+      return answer;
+    });
   }
 
   // A transition the lock guarantees changes exactly one row; anything else throws so the caller's transaction rolls back.
@@ -371,6 +379,8 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     if (row === null) return refused('context_challenge_mismatch');
     if (row.state !== 'issued') return replayAnswer(row, input);
     if (ready() !== true) return refused('seller_not_ready', 503);
+    // The stop is read again here, inside the transaction, so a stop that appeared after the route's check writes nothing.
+    if (stopped() !== false) return refused('seller_stopped', 503);
     if (input.path === 'proposal') return refused('context_challenge_mismatch');
     const code = firstAttemptRefusal(row, input, time);
     if (code !== null) {

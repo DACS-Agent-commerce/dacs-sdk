@@ -5,7 +5,7 @@ import type {
   SupplementarySignal,
 } from "../artifacts/types.js";
 import { isIdentityBundle } from "../artifacts/validators.js";
-import { signedBytes } from "../crypto/index.js";
+import { signedBytes } from "../crypto/signedBytes.js";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { requireCanonicalJobId } from "../negotiate/jobId.js";
@@ -464,9 +464,10 @@ export function projectCciSupplementarySignals(
       policy,
       "CCI supplementary freshness policy",
     );
-  } catch {
+  } catch (cause) {
     throw new DacsError("CCI supplementary freshness policy is malformed", {
       code: "identity.cci_freshness_policy_invalid",
+      cause,
     });
   }
   if (

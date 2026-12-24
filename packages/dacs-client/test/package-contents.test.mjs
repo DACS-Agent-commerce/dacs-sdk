@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { installPackedPair } from './helpers/packed-install.mjs';
-import { LOADING_MODULES, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { DatabaseSync } from 'node:sqlite';
+import { createDelegatedPurchaseApprovalReader, PURCHASE_STATE_SCHEMA } from '../src/index.mjs';
+import { copyWithAdmission, installPackedPair } from './helpers/packed-install.mjs';
+import { LOADING_MODULES, closureOf, entryPointClosure, packageDir } from './helpers/entry-point-closure.mjs';
+import { validateFiles } from '../../../scripts/release-checks.mjs';
 
-test('npm pack ships the six entry points, their reviewed import closure and the quiet loading hook', t => {
+test('npm pack ships every package entry point, their reviewed import closure and the quiet loading hook', t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-pack-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   for (const path of ['src', 'package.json', 'README.md', 'LICENSE']) {
@@ -24,16 +27,20 @@ test('npm pack ships the six entry points, their reviewed import closure and the
   assert.equal(result.status, 0, result.stdout + result.stderr);
   const [pack] = JSON.parse(result.stdout);
   const files = pack.files.map(file => file.path).sort();
+  assert.ok(files.includes('src/drive-completed-public-purchase.mjs'));
   for (const path of files) {
     if (path === 'src/public/portal/embedded-wallet/sdk-provider.mjs') continue; // the session's one reviewed portal module
     assert.doesNotMatch(path, /(?:^|\/)(?:public|portal|portal-intent|config|seller-agent|seller-durable-state|switch-files|FIX-REPORT|\.fix-tmp|\.rr-tmp|\.stack)(?:[/.]|$)/, path);
   }
   assert.deepEqual(files, [...entryPointClosure(), ...LOADING_MODULES, 'package.json', 'README.md', 'LICENSE'].sort());
-  for (const path of ['src/dacs/seller-agent-error.mjs', 'src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-session-limits.mjs']) {
+  for (const path of ['src/dacs/seller-agent-error.mjs', 'src/dacs/seller-transport-auth.mjs', 'src/dacs/seller-session-limits.mjs',
+    'src/dacs/seller-session-keys.mjs', 'src/wallet/keyless-effect-boundary.mjs', 'src/dacs/approval-answer.mjs']) {
     assert.ok(!files.includes(path), `${path} stays outside the buyer closure`);
   }
   for (const path of ['src/dacs/purchase-admission-state.mjs', 'src/public-admission.mjs', 'src/host-stop.mjs',
-    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs']) assert.ok(files.includes(path), `${path} ships`);
+    'src/host/purchase-ops.mjs', 'src/host/purchase-challenges.mjs', 'src/host/local-account.mjs', 'src/host/buyer-host-inputs.mjs', 'src/host/buyer-protocol-inputs.mjs', 'src/host/child-approval-step.mjs',
+    'src/host/approval-channel.mjs', 'src/host/paid-send-authorizer.mjs', 'src/host/buyer-enrollment.mjs']) assert.ok(files.includes(path), `${path} ships`);
+  assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
 });
 
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {
@@ -48,9 +55,160 @@ test('the packed client ships the purchase wallet bridge entry and its reviewed 
   assert.ok(client.allow.includes('src/**/*.mjs'));
 });
 
-test('the packed archive offers no admission bypass and every packed module sees PURCHASE_ADMISSION held', t => {
+test('the package files and exact packed entry-point closure include both proof modules', () => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const closure = entryPointClosure();
+  for (const path of ['src/dacs/endpoint-proof.mjs', 'src/dacs/listing-eligibility-reader.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} is listed in files`);
+    assert.ok(closure.includes(path), `${path} is reached from a package entry point`);
+  }
+});
+
+test('the packed source reader and delivery options are recorded by the client release policy', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const policy = JSON.parse(readFileSync(join(packageDir, '../../scripts/release-policy.json'), 'utf8'));
+  const client = policy.packages.find(entry => entry.name === manifest.name);
+  for (const [entry, target] of [['./dacs/sr2-receipts', './src/dacs/sr2-receipts.mjs'], ['./wallet/devnet-delivery-transport', './src/wallet/devnet-delivery-transport.mjs'],
+    ['./host/buyer-protocol-inputs', './src/host/buyer-protocol-inputs.mjs'],
+    ['./host/verified-enrollment-reader', './src/host/verified-enrollment-reader.mjs']]) {
+    assert.equal(manifest.exports[entry], target);
+    assert.ok(manifest.files.includes(target.slice(2)), `${target} ships`);
+    assert.ok(client.requiredExports.includes(entry), `${entry} is a required release export`);
+  }
+  const cache = mkdtempSync(join(tmpdir(), 'dacs-client-pack-cache-'));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const result = spawnSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: packageDir, encoding: 'utf8', maxBuffer: 4 << 20,
+    env: { ...process.env, npm_config_cache: cache } });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  const files = JSON.parse(result.stdout)[0].files.map(file => file.path);
+  validateFiles(client, manifest, files);
+  assert.throws(() => validateFiles(client, manifest, files.filter(path => path !== 'src/dacs/sr2-receipts.mjs')), /missing packed target: \.\/src\/dacs\/sr2-receipts\.mjs/);
+});
+
+test('the packed client ships no session key or wire authentication module, and retains the keyless brand module', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const removed = ['src/dacs/seller-session-keys.mjs', 'src/dacs/seller-wire-authentication.mjs'];
+  assert.ok(entryPointClosure().includes('src/dacs/keyless-brands.mjs'));
+  assert.ok(manifest.files.includes('src/dacs/keyless-brands.mjs'));
+  for (const retired of removed) {
+    assert.equal(entryPointClosure().includes(retired), false);
+    assert.equal(manifest.files.includes(retired), false);
+    assert.equal(existsSync(join(packageDir, retired)), false);
+  }
+  assert.equal(existsSync(join(packageDir, 'src/dacs/keyless-brands.mjs')), true);
   const { app, run } = installPackedPair(t);
-  writeFileSync(join(app, 'held.mjs'), `
+  for (const retired of removed) assert.equal(existsSync(join(app, 'node_modules/@kynesyslabs/dacs-client', retired)), false, retired);
+  assert.equal(existsSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs')), true);
+  writeFileSync(join(app, 'keyless-brands.mjs'), `
+    import assert from 'node:assert/strict';
+    const client = await import('@kynesyslabs/dacs-client');
+    const inputs = await import('@kynesyslabs/dacs-client/host/buyer-protocol-inputs');
+    assert.deepEqual(Object.keys(inputs), ['createBuyerProtocolInputs']);
+    for (const name of ['registerApprovalPort', 'registerBoundaryStop', 'createSellerSessionKeys', 'createSellerSessionKeysInternal']) assert.equal(name in client, false, name);
+    assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/dacs/keyless-brands.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  `);
+  run(process.execPath, ['keyless-brands.mjs'], app);
+});
+
+test('the packed client ships the approval reader and the delegation revision it reads, and the reader reaches no key, signing or wire authentication module and takes no signer', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const READER = 'src/host/delegated-approval-reader.mjs', REVISION = 'src/dacs/session-delegation-revision.mjs';
+  for (const path of [READER, REVISION]) assert.ok(manifest.files.includes(path), `${path} is listed in files`);
+  assert.ok(entryPointClosure().includes(READER), 'the reader is reached from a package entry point');
+  const reached = closureOf([READER]);
+  assert.ok(reached.includes(REVISION), 'the reader reaches the revision');
+  const named = /(?:session-keys|wire-authentication|transport-auth|keystore-[a-z-]+|node-wallet-session|effect-boundary|sdk-provider|paid-approval|keyless-(?:agreement|inner)-transport)\.mjs$/;
+  const keyed = /createPrivateKey|generateKeyPair|privateKey|secretKey|mnemonic|passphrase|import\s*\{[^}]*\bsign\b[^}]*\}\s*from\s*['"]node:crypto['"]/;
+  const offending = paths => paths.filter(path => named.test(path) || keyed.test(readFileSync(join(packageDir, path), 'utf8')));
+  assert.deepEqual(offending(reached), []);
+  // Two modules it reaches can call a signer their caller gives them. The reader imports neither, names no signer and takes none.
+  assert.doesNotMatch(readFileSync(join(packageDir, READER), 'utf8'), /endpoint-proof|storage-write-recovery|\b(?:signer|sign)\b/);
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(PURCHASE_STATE_SCHEMA);
+  const inputs = { db, accountId: 'TEST-buyer', purchaseId: `pur_${'0'.repeat(16)}`, binding: {} };
+  const reader = createDelegatedPurchaseApprovalReader(inputs), missing = { current: false, code: 'approval_missing' };
+  assert.deepEqual([reader.readBeginState(inputs.purchaseId), reader.read(inputs.purchaseId)], [missing, missing]);
+  assert.throws(() => createDelegatedPurchaseApprovalReader({ ...inputs, signer: { sign() { assert.fail('a signer was called'); } } }), { name: 'TypeError', message: 'approval_reader_invalid' });
+  // The same check finds the modules that open the wallet's key.
+  const wallet = offending(closureOf(['src/wallet/node-wallet-session.mjs']));
+  for (const path of ['src/wallet/node-wallet-session.mjs', 'src/wallet/keystore-file.mjs']) assert.ok(wallet.includes(path), path);
+});
+
+test('the packed client has no keyless boundary subpath, and its installed root exports no seller session key creator', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal('./effect-boundary' in manifest.exports, false);
+  assert.equal(manifest.files.includes('src/wallet/keyless-effect-boundary.mjs'), false);
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'no-keyless-boundary.mjs'), `
+    import assert from 'node:assert/strict';
+    const client = await import('@kynesyslabs/dacs-client');
+    assert.equal(client.createSellerSessionKeys, undefined);
+    for (const path of ['effect-boundary', 'src/wallet/keyless-effect-boundary.mjs']) {
+      assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/' + path), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' }, path);
+    }
+  `);
+  run(process.execPath, ['no-keyless-boundary.mjs'], app);
+});
+
+test('the packed client offers the keyless effect sources at their own subpath, keeps their brand module private, and a history built there reads back after its journal reopens', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.exports['./effect-sources'], './src/wallet/keyless-effect-sources.mjs');
+  for (const path of ['src/wallet/keyless-effect-sources.mjs', 'src/wallet/keyless-source-brand.mjs']) {
+    assert.ok(manifest.files.includes(path), `${path} ships`);
+    assert.ok(entryPointClosure().includes(path), `${path} is reached from an entry point`);
+  }
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'effect-sources.mjs'), `
+    import assert from 'node:assert/strict';
+    import { mkdtempSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
+    const subpath = await import('@kynesyslabs/dacs-client/effect-sources');
+    assert.deepEqual(Object.keys(subpath), ['createKeylessEffectSources']);
+    assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/src/wallet/keyless-source-brand.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+    const directory = mkdtempSync(join(tmpdir(), 'packed-keyless-sources-'));
+    const path = join(directory, 'journal.sqlite'), binding = { buyer: 'TEST-a' };
+    const owner = { acquire: async () => ({ release() {} }), currentLocal: () => ({ TEST: 'local' }) };
+    const record = { lane: 'TEST-lane', artifactHash: 'a'.repeat(64), passId: 'TEST-pass', state: 'signed', operationId: 'TEST-operation' };
+    const first = openDurableWalletJournal({ path, mode: 'create' });
+    const sources = subpath.createKeylessEffectSources({ binding, journal: first, ...owner });
+    assert.equal(sources.binding, binding);
+    await sources.history.append(record);
+    first.close();
+    const reopened = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: first.journalId });
+    const again = subpath.createKeylessEffectSources({ binding, journal: reopened, ...owner });
+    const read = await again.history.readOperation({ lane: 'TEST-lane', operationId: 'TEST-operation' });
+    assert.deepEqual(read, [record]);
+    assert.throws(() => subpath.createKeylessEffectSources({ binding, journal: { ...reopened }, ...owner }), { code: 'keyless_sources_invalid' });
+    reopened.close();
+    rmSync(directory, { recursive: true, force: true });
+  `);
+  run(process.execPath, ['effect-sources.mjs'], app);
+});
+
+test('packed client contains the wallet history entry and its reachable closure', t => {
+  const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  assert.equal(manifest.exports['./wallet/effect-history'], './src/wallet/effect-history-public.mjs');
+  const closure = entryPointClosure();
+  for (const path of ['src/wallet/effect-history-public.mjs', 'src/wallet/effect-history.mjs', 'src/wallet/journal-identity.mjs', 'src/wallet/native-dispatch-history.mjs', 'src/util/deep-freeze.mjs']) {
+    assert.ok(closure.includes(path), `${path} is reached from an entry point`);
+    assert.ok(manifest.files.includes(path), `${path} ships`);
+  }
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'history.mjs'), `
+    import assert from 'node:assert/strict';
+    const entry = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+    assert.deepEqual(Object.keys(entry).sort(), ['classifyDispatchHistory', 'createEffectHistoryReader', 'isNativeWalletLaneKey', 'nativeWalletLaneKey', 'withCheckedOperationHistory']);
+    assert.throws(() => import.meta.resolve('@kynesyslabs/dacs-client/wallet/effect-history.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  `);
+  run(process.execPath, ['history.mjs'], app);
+});
+
+test('the packed archive offers no admission switch and every packed module sees PURCHASE_ADMISSION testnet-tp1', t => {
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'shipped.mjs'), `
     import assert from 'node:assert/strict';
     import { readdirSync, readFileSync } from 'node:fs';
     const root = new URL('./node_modules/@kynesyslabs/dacs-client/src/', import.meta.url);
@@ -59,13 +217,13 @@ test('the packed archive offers no admission bypass and every packed module sees
     assert.deepEqual(definers, ['dacs/purchase-admission-state.mjs'], 'only the state module sets the constant');
     for (const path of modules) assert.doesNotMatch(readFileSync(new URL(path, root), 'utf8'), /registerHooks|setPurchaseAdmission|DACS_PURCHASE_ADMISSION/, path);
     const state = await import(new URL('dacs/purchase-admission-state.mjs', root));
-    assert.deepEqual(Object.entries(state), [['PURCHASE_ADMISSION', 'held']]);
+    assert.deepEqual(Object.entries(state), [['PURCHASE_ADMISSION', 'testnet-tp1']]);
     const { purchaseActionsAdmitted } = await import(new URL('public-admission.mjs', root));
     const { assertPurchaseActionsAdmitted } = await import(new URL('dacs/action-admission.mjs', root));
-    assert.equal(purchaseActionsAdmitted(), false);
-    assert.throws(() => assertPurchaseActionsAdmitted(), { code: 'profile_not_admitted' });
+    assert.equal(purchaseActionsAdmitted(), true);
+    assert.doesNotThrow(() => assertPurchaseActionsAdmitted());
   `);
-  run(process.execPath, ['held.mjs'], app, { DACS_PURCHASE_ADMISSION: 'testnet-tp1' });
+  run(process.execPath, ['shipped.mjs'], app, { DACS_PURCHASE_ADMISSION: 'held' });
 });
 
 test('the packed client includes the incarnation module, ships no lease fixture, and its installed ./wallet/durable-journal entry reclaims a dead holder outside the checkout', t => {
@@ -103,7 +261,8 @@ test('the packed client includes the incarnation module, ships no lease fixture,
 });
 
 test('paired packed artifacts with dacs-node supply the schema needed by every buyer factory, and dacs-node resolves to its packed archive', async t => {
-  const { app, run, nodeArchive } = installPackedPair(t);
+  // The held factories are those of the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const { app, run, nodeArchive } = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held') });
   await t.test('installed dacs-node is the candidate archive and exports the demos loader', () => {
     const listing = JSON.parse(run('npm', ['ls', '--json', '--all', '@kynesyslabs/dacs-node'], app));
     assert.equal(listing.dependencies['@kynesyslabs/dacs-node'].resolved, nodeArchive);
@@ -307,7 +466,7 @@ test("no test double or authority fixture is in the client's files or exports", 
     assert.ok(files.includes('src/wallet/effect-boundary.mjs'));
     for (const file of files) assert.doesNotMatch(file, /fixture|double|test\\//);
     const pkg = JSON.parse(readFileSync(new URL('package.json', root), 'utf8'));
-    assert.doesNotMatch(JSON.stringify(pkg.exports), /effect-boundary/);
+    assert.equal(Object.values(pkg.exports).includes('./src/wallet/effect-boundary.mjs'), false);
     const { createEffectBoundary } = await import(new URL('src/wallet/effect-boundary.mjs', root));
     assert.equal(typeof createEffectBoundary, 'function');
   `);

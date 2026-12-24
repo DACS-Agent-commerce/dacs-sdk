@@ -6,17 +6,20 @@ import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
-import { inPass, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { adapterWorld, assertNothingSent, evidenceInput, RECORD_KEY_PREFIX, recordOf, releasedIds, replayWorld, responseOf, signerOf, successfulConfirmation } from './helpers/payment-evidence-adapter-world.mjs';
-import { confirmThroughFacade, sha, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
-import { installNoEgress } from './helpers/no-egress.mjs';
-import { rpcEnvelope, storageWriteConfirmationMatches } from '../src/devnet-demo/storage-write-recovery.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
-import { createSignerReservations, signerReservationKey } from '../src/wallet/signer-reservation.mjs';
-import { spawnJournalChild } from './helpers/journal-child-process.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
+const { inPass, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { adapterWorld, assertNothingSent, evidenceInput, RECORD_KEY_PREFIX, recordOf, releasedIds, replayWorld, responseOf, signerOf, successfulConfirmation } = await import('./helpers/payment-evidence-adapter-world.mjs');
+const { confirmThroughFacade, sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { recordingApproval } = await import('./helpers/payment-evidence-approval-double.mjs');
+const { installNoEgress } = await import('./helpers/no-egress.mjs');
+const { rpcEnvelope, storageWriteConfirmationMatches } = await import('../src/devnet-demo/storage-write-recovery.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { createSignerReservations, signerReservationKey } = await import('../src/wallet/signer-reservation.mjs');
+const { spawnJournalChild } = await import('./helpers/journal-child-process.mjs');
 
 // The kit journal refuses every send while the kit's operation guard is off. This test-only loader hook admits it in this process, so it is
 // registered before the journal module is loaded.
@@ -133,6 +136,8 @@ test("the approval request is stored before prepare, the returned id before the 
   const [request] = w.approval.prepared, { requestText } = w.approval.entries[0], content = JSON.parse(signed.signedTransaction).content;
   assert.equal(requestText, JSON.stringify(request), 'the kit compares the exact text unchanged');
   assert.equal(request.content.exactCreate, JSON.stringify(content.data[1]), 'the exact CREATE is shown');
+  assert.equal(request.content.referenceBlock, 1);
+  assert.equal(content.reference_block, 1);
   assert.deepEqual([request.content.wallet, request.content.nonce, request.content.timestamp, request.content.debit.totalOs], [content.from, signed.nonce, content.timestamp, FULL_DEBIT_OS]);
   assert.deepEqual([snapshots.atPrepare.approvalIntent, snapshots.atPrepare.approvalId], [requestText, null], 'the request text is stored before prepare returns');
   assert.deepEqual([snapshots.atSign.approvalId, snapshots.atSign.signed], ['TEST-ledger-1', null], 'the returned id is bound before signing');
@@ -212,13 +217,27 @@ test("a failed store of the signed bytes returns nothing: a read-back that prove
   assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
 });
 
-test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
+test('a malformed reference block cannot reach payment-evidence approval', async t => {
+  const w = await adapterWorld(t);
+  for (const height of [-1, 0.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
+    sdkMessage(w, 'getLastBlockNumber', () => answerWith(height));
+    const code = height > Number.MAX_SAFE_INTEGER ? 'NUMBER-OUTSIDE-DACS-MAGNITUDE' : 'node_reply_invalid';
+    await assert.rejects(signIn(w, evidenceInput(w)), { code });
+    assert.equal((await recordOf(w)).active, null);
+  }
+  assert.deepEqual(w.approval.prepared, []);
+  assert.equal(w.innerSigns.length, 0);
+  assertNothingSent(w);
+});
+
+test("a block, fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
-    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }]]) {
+    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }], ['getLastBlockNumber', 2]]) {
     const w = await adapterWorld(t); let reads = 0;
     sdkMessage(w, message, () => (++reads > 1 ? answerWith(answer) : undefined));
     await assert.rejects(signIn(w, evidenceInput(w)), error => codes(error).includes('payload_mismatch'), message);
     assert.equal(w.signsInsideSign, 0, `${message}: inner signatures 0`); assert.equal((await recordOf(w)).active, null);
+    assertNothingSent(w);
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
   const preFork = await adapterWorld(t);
@@ -227,6 +246,7 @@ test("a fee, storage-edit or denomination change at a barrier inside the SDK's p
   assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
   t.mock.method(w.nodeDemosPrototype, 'sign', async function captureSign(rawTx, options) {
+    assert.equal(rawTx.content.reference_block, 1, 'the planned transaction already contains the approved height');
     const result = await Reflect.apply(original, this, [rawTx, options]);
     captured.push({ finalContent: options.finalContent, content: result.content });
     return result;
@@ -581,10 +601,70 @@ test("readTransactionState answers applied only for authenticated successful exe
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'pending', 'not on the chain');
   applyWithoutBroadcast(w, signed);
-  replyFor(w, 'getTxByHash', () => responseOf(ok({ ...JSON.parse(signed.signedTransaction), status: 'failed', blockNumber: 1 })));
+  replyFor(w, 'getTxByHash', () => responseOf(ok(nodeTransactionAnswer(JSON.parse(signed.signedTransaction), { status: 'failed' }))));
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'pending', 'included but failed');
   assert.deepEqual(spentIds(w), []); w.reply = null;
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+});
+
+test("included evidence trusts the pinned node when commitment is omitted and requires the next block when reported", async t => {
+  for (const fields of [
+    {}, { checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 2 },
+    { resultCommittedInBlock: 2, checkedThroughBlock: 9 },
+  ]) {
+    const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+    applyWithoutBroadcast(w, signed);
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+    assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
+  }
+});
+
+test("a null result stays pending even when the node has checked through the next block", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  for (const checkedThroughBlock of [2, 9]) {
+    replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, resultCommittedInBlock: null, checkedThroughBlock })));
+    const pending = await w.adapter.readTransactionState(signed);
+    assert.equal(pending.state, 'pending');
+    assert.equal(w.session.internalCauseOf(pending).code, 'readback_unverified');
+    await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'readback_unverified');
+    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+    assert.deepEqual(spentIds(w), []);
+  }
+});
+
+test("malformed inclusion or an uncommitted result keeps the signer reserved until a verified result is available", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
+  applyWithoutBroadcast(w, signed);
+  const serve = fields => replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
+  const invalidHeights = ['2', 2.5, Number.MAX_SAFE_INTEGER + 1, 0, null];
+  for (const fields of [
+    { extra: true, resultCommittedInBlock: 2, checkedThroughBlock: 9 }, { blockNumber: '1' }, { state: 'failed' },
+    { blockNumber: 0, resultCommittedInBlock: 1, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: 1, checkedThroughBlock: 9 }, { resultCommittedInBlock: 3, checkedThroughBlock: 9 },
+    { resultCommittedInBlock: 2 }, { resultCommittedInBlock: 2, checkedThroughBlock: 1 },
+    { resultCommittedInBlock: null },
+    ...invalidHeights.map(resultCommittedInBlock => ({ resultCommittedInBlock, checkedThroughBlock: 2 })),
+    ...invalidHeights.map(checkedThroughBlock => ({ checkedThroughBlock })),
+    ...invalidHeights.map(checkedThroughBlock => ({ resultCommittedInBlock: 2, checkedThroughBlock })),
+  ]) {
+    serve(fields);
+    const answer = await w.adapter.readTransactionState(signed);
+    assert.equal(answer.state, 'pending', JSON.stringify(fields));
+    assert.equal(w.node.calls.some(row => messageOf(row) === 'getTxByHash'), false, JSON.stringify(fields));
+    assert.deepEqual(spentIds(w), []);
+  }
+  serve({ resultCommittedInBlock: null, checkedThroughBlock: 1 });
+  const pending = await w.adapter.readTransactionState(signed);
+  assert.equal(pending.state, 'pending');
+  assert.equal(w.session.internalCauseOf(pending).code, 'transaction_result_pending');
+  await assert.rejects(signIn(w, next), error => error.code === 'signer_lane_busy' && error.cause?.code === 'transaction_result_pending');
+  assert.deepEqual(spentIds(w), []);
+  serve({ resultCommittedInBlock: 2, checkedThroughBlock: 2 });
+  assert.equal((await signIn(w, next)).nonce, signed.nonce + 1);
   assert.deepEqual(spentIds(w), ['TEST-ledger-1']);
 });
 
@@ -670,9 +750,8 @@ test("readTransactionState with only a hash answers pending, with the cause kept
 // Replies as a live node records them: block one with every member of its `content`, and an executed transaction with the members the node adds.
 const recordedJson = path => JSON.parse(readFileSync(new URL(path, import.meta.url), 'utf8'));
 const recordedBlockOne = JSON.parse(recordedJson('../../../conformance/tp1-node-observations/block1.json').body).response;
-const recordedExecuted = Object.values(recordedJson('../../../test/fixtures/demos-node2-records.json').getTxByHash)[0].response;
 const liveBlock = (ordered, content = {}) => ({ ...recordedBlockOne, number: 1, content: { ...recordedBlockOne.content, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: ordered, ...content } });
-const liveExecuted = (signed, extra = {}) => ({ ...JSON.parse(signed.signedTransaction), ed25519_signature: recordedExecuted.ed25519_signature, attrs: recordedExecuted.attrs, status: 'confirmed', blockNumber: 1, ...extra });
+const liveExecuted = (signed, extra = {}) => nodeTransactionAnswer(JSON.parse(signed.signedTransaction), extra);
 const serveReadback = (w, executed, block) => {
   const answers = { getTransactionStatus: ok({ state: 'included', blockNumber: 1 }), getTxByHash: ok(executed), getBlockByNumber: ok(block) };
   w.reply = row => (Object.hasOwn(answers, messageOf(row)) && (messageOf(row) !== 'getBlockByNumber' || row.body.params[0].data.blockNumber === 1) ? responseOf(answers[messageOf(row)]) : undefined);
@@ -718,13 +797,13 @@ test("the executed record a live node serves, with its empty dual signature and 
 });
 
 test("a readback body with the matching hash but changed signed fields, changed execution edits or changed fees is pending, never applied; equal hashes in a scripted answer do not suffice", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), original = JSON.parse(signed.signedTransaction);
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), original = nodeTransactionAnswer(JSON.parse(signed.signedTransaction));
   applyWithoutBroadcast(w, signed);
-  const changes = { nonce: c => ({ ...c, nonce: c.nonce + 1 }), data: c => ({ ...c, data: ['storageProgram', { ...c.data[1], programName: 'TEST-other' }] }),
+  const changes = { nonce: c => ({ ...c, nonce: String(Number(c.nonce) + 1) }), data: c => ({ ...c, data: ['storageProgram', { ...c.data[1], programName: 'TEST-other' }] }),
     edits: c => ({ ...c, gcr_edits: c.gcr_edits.map((edit, index) => (index === 0 ? { ...edit, amount: '1' } : edit)) }),
-    fees: c => ({ ...c, transaction_fee: { ...c.transaction_fee, network_fee: '7' } }), amount: c => ({ ...c, amount: '5' }) };
+    fees: c => ({ ...c, transaction_fee: { ...c.transaction_fee, network_fee: 7 } }), amount: c => ({ ...c, amount: 5 }) };
   for (const [name, change] of Object.entries(changes)) {
-    replyFor(w, 'getTxByHash', () => responseOf(ok({ ...original, content: change(original.content), status: 'confirmed', blockNumber: 1 })));
+    replyFor(w, 'getTxByHash', () => responseOf(ok({ ...original, content: change(original.content) })));
     const answer = await w.adapter.readTransactionState(signed);
     assert.equal(answer.state, 'pending', name); assert.ok(w.session.internalCauseOf(answer), `${name}: the cause is kept`);
   }
@@ -909,7 +988,7 @@ const replyForms = {
   'a rejected answer': () => ({ result: 400, response: 'TEST-rejected', require_reply: false, extra: null }),
 };
 const readAnswers = signed => ({ getAddressNonce: ok(0), getTransactionStatus: ok({ state: 'included', blockNumber: 1 }),
-  getTxByHash: ok({ ...JSON.parse(signed.signedTransaction), status: 'confirmed', blockNumber: 1 }),
+  getTxByHash: ok(nodeTransactionAnswer(JSON.parse(signed.signedTransaction))),
   getBlockByNumber: ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [signed.txHash] } }) });
 test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; broadcast is outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
   for (const [form, forge] of Object.entries(replyForms)) {
@@ -1240,7 +1319,7 @@ test("a broadcast that reaches its send while another holder has the signer lock
 
 const withoutMembers = (record, ...names) => Object.fromEntries(Object.entries(record).filter(([key]) => !names.includes(key)));
 const APPROVAL_CONTENT_KEYS = ['kind', 'action', 'artifactKind', 'jobId', 'owner', 'wallet', 'logicalAddress', 'storageAddress', 'programName', 'contentHash', 'envelopeHash',
-  'exactCreate', 'nonce', 'timestamp', 'network', 'chainIdentity', 'debit'];
+  'exactCreate', 'nonce', 'timestamp', 'referenceBlock', 'network', 'chainIdentity', 'debit'];
 
 test("the payment-evidence CREATE metadata carries the session's networkBinding", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w), binding = w.session.transport.transportBinding;
@@ -1319,10 +1398,7 @@ test("a retained pre-change plan is replayed byte for byte", async t => {
 test("the payment-evidence readback admits a node that omits network and chain identity and refuses one that changes them", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
   applyWithoutBroadcast(w, signed);
-  const listed = liveBlock([signed.txHash]), executedWith = change => {
-    const executed = liveExecuted(signed);
-    return { ...executed, content: change({ ...executed.content }) };
-  };
+  const listed = liveBlock([signed.txHash]), executedWith = change => liveExecuted(signed, { content: change(JSON.parse(signed.signedTransaction).content) });
   const refused = {
     'another network': content => ({ ...content, network: 'TEST-network' }),
     'another chain identity': content => ({ ...content, chainIdentity: 'd'.repeat(64) }),
@@ -1345,6 +1421,93 @@ test("the payment-evidence readback admits a node that omits network and chain i
   await assert.rejects(signIn(dropping, evidenceInput(dropping)), error => codes(error).includes('payload_mismatch'));
   assert.equal(dropping.signsInsideSign, 0, 'nothing was signed'); assert.equal((await recordOf(dropping)).active, null);
   assertNothingSent(dropping);
+});
+
+test("a payment-evidence CREATE whose reference block the node returns in attrs is applied, and is pending when that value is missing, malformed or another one, when the content holds another one, or when a signed field differs", async t => {
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), tx = JSON.parse(signed.signedTransaction), served = liveExecuted(signed);
+  assert.equal(tx.content.reference_block, 1); assert.deepEqual(served.attrs, { reference_block: 1 });
+  assert.equal(Object.hasOwn(served.content, 'reference_block'), false);
+  applyWithoutBroadcast(w, signed);
+  const refused = {
+    'no attrs value': { attrs: {} }, 'another value': { attrs: { reference_block: 2 } }, 'a text value': { attrs: { reference_block: '1' } },
+    'another value in the content': { content: { ...served.content, reference_block: 2 } },
+    'the content and attrs disagree': { content: { ...served.content, reference_block: 1 }, attrs: { reference_block: 2 } },
+    'another amount': { content: { ...served.content, amount: 1 } }, 'another nonce': { content: { ...served.content, nonce: '2' } },
+    'another recipient': { content: { ...served.content, to: `stor-${'a'.repeat(40)}` } },
+  };
+  for (const [name, change] of Object.entries(refused)) {
+    serveReadback(w, { ...served, ...change }, liveBlock([signed.txHash]));
+    const answer = await w.adapter.readTransactionState(signed);
+    assert.equal(answer.state, 'pending', name); assert.equal(w.session.internalCauseOf(answer).code, 'readback_unverified', name);
+  }
+  assert.deepEqual(spentIds(w), []); assert.notEqual((await recordOf(w)).active, null, 'the reservation still holds the signed bytes');
+  serveReadback(w, served, liveBlock([signed.txHash]));
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.deepEqual(spentIds(w), ['TEST-ledger-1']); assertNothingSent(w);
+});
+
+test("unknown transaction status decoding treats older and current 404 envelopes as not executed, rejects near misses, and finds inclusion once after two current misses", async t => {
+  const currentUnknown = checkedThroughBlock => ({
+    result: 404,
+    response: { state: 'unknown', checkedThroughBlock },
+    extra: { reason: 'not_found' },
+    require_reply: false,
+  });
+  const olderUnknown = { result: 200, response: { state: 'unknown' }, extra: '', require_reply: false };
+  const nearMisses = [
+    ['extra member', { ...currentUnknown(5), unexpected: true }, 'node_reply_invalid'],
+    ['checkedThroughBlock as text', currentUnknown('5'), 'node_reply_invalid'],
+    ['negative checkedThroughBlock', currentUnknown(-1), 'node_reply_invalid'],
+    ['another reason', { ...currentUnknown(5), extra: { reason: 'other' } }, 'node_reply_invalid'],
+    ['result 200 with checkedThroughBlock', { result: 200, response: { state: 'unknown', checkedThroughBlock: 5 }, extra: '', require_reply: false }, 'readback_unverified'],
+    ['result 404 with null', { result: 404, response: null, extra: { reason: 'not_found' }, require_reply: false }, 'node_reply_invalid'],
+  ];
+
+  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  for (const [label, envelope] of [['older', olderUnknown], ['current 404', currentUnknown(5)]]) {
+    replyFor(w, 'getTransactionStatus', () => responseOf(envelope));
+    const state = await w.adapter.readTransactionState(signed);
+    assert.equal(state.state, 'pending', label);
+    assert.equal(w.session.internalCauseOf(state).code, 'transaction_not_executed', label);
+  }
+  assert.notEqual((await recordOf(w)).active, null, 'an unknown status never frees the signer reservation');
+
+  await w.approval.settle(w.approval.bindingOf('TEST-ledger-1'), 'released', 'TEST-operator-released');
+  for (const [label, envelope, expectedCode] of nearMisses) {
+    replyFor(w, 'getTransactionStatus', () => responseOf(envelope));
+    const state = await w.adapter.readTransactionState(signed);
+    assert.equal(state.state, 'pending', label);
+    assert.equal(w.session.internalCauseOf(state).code, expectedCode, label);
+    await assert.rejects(broadcastIn(w, signed), { code: 'approval_required' }, label);
+  }
+  assertNothingSent(w);
+  assert.equal(w.approval.prepared.length, 1, 'near misses open no second authorization');
+
+  replyFor(w, 'getTransactionStatus', () => responseOf(currentUnknown(5)));
+  const replayed = await broadcastIn(w, signed);
+  assert.deepEqual(replayed, { status: 'accepted', txHash: signed.txHash });
+  assert.equal(w.signsInsideSign, 1, 'replay sends the saved bytes without signing anew');
+
+  const w2 = await replayWorld(t), signed2 = await signIn(w2, evidenceInput(w2));
+  applyWithoutBroadcast(w2, signed2);
+  let misses = 0;
+  w2.reply = row => {
+    if (messageOf(row) === 'getTransactionStatus' && misses < 2) {
+      misses += 1;
+      return responseOf(currentUnknown(misses));
+    }
+    return undefined;
+  };
+  for (let i = 0; i < 2; i += 1) {
+    const pending = await w2.adapter.readTransactionState(signed2);
+    assert.equal(pending.state, 'pending');
+    assert.equal(w2.session.internalCauseOf(pending).code, 'transaction_not_executed');
+  }
+  assert.deepEqual(spentIds(w2), []);
+  assert.equal((await w2.adapter.readTransactionState(signed2)).state, 'applied');
+  assert.deepEqual(spentIds(w2), ['TEST-ledger-1']);
+  assert.equal((await recordOf(w2)).active, null);
+  assertNothingSent(w2);
 });
 
 test("no socket or DNS lookup leaves the process in the adapter suite", () => {

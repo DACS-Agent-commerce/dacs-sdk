@@ -4,15 +4,22 @@
 // payment payloads, wallet guards and wallet signatures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { receiptWorld, osText, EXACT_SUM_OS, PRICE_OS, PAY_FEE_OS, ANCHOR_FEE_OS, NETWORK_FEE_OS } from './helpers/seller-receipt-reservation-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
-const { OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
+const { assertWithinFeeCeiling, paymentFeeAllowanceOs } = await import('../src/public-admission.mjs');
+const { registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+const { paymentFeeCeilingOs, OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
 
 const REFUSED = 'seller_receipt_reservation_insufficient';
 const refused = (code = REFUSED) => (error) => error instanceof OperationError && error.code === code;
 const NO_PAYMENT = { payloads: 0, guards: 0, signatures: 0 };
 const paymentEffects = ({ effects: { payloads, guards, signatures } }) => ({ payloads, guards, signatures });
 const protocolOf = (world) => world.get().state.protocol;
+// The purchase's commit command handoff entries, `[requestId, entry]`, as the delegated adapter saved them.
+const commitHandoffs = (world) => Object.entries(protocolOf(world).delegatedCommandHandoffs ?? {})
+  .filter(([, entry]) => entry.route === DACS_SELLER_HTTP_PATHS.commitments);
 
 // The purchase committed, approved and refused at handoff: it stays approved with no coordinates, and no guard can be read.
 async function assertHandoffRefused(world, label) {
@@ -38,6 +45,7 @@ test('an authenticated seller receipt at price plus Pay and anchor ceilings open
   // The receipt is saved by the same write that records the verified commitment, and by no other.
   const saved = world.get(), history = world.events();
   assert.deepEqual(saved.state.protocol.sellerReceipt, signed);
+  assert.deepEqual(commitHandoffs(world).map(([, entry]) => entry.stage), ['answered'], 'the commitment answer came from the commit command');
   assert.equal(saved.state.protocol.stage, 'seller-committed');
   assert.equal(saved.state.protocol.attempts.at(-1).step, 'commitment');
   assert.equal(saved.state.protocol.attempts.at(-1).outcome, 'verified');
@@ -123,6 +131,7 @@ test('a network fee read that fails at the wallet guard leaves the guard unissue
   assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 0, signatures: 0 });
 });
 
+// Regression coverage: the seller receipt check that was there before the purchase total.
 test('a missing, malformed or differently bound seller receipt refuses before any payment request or signature', async (t) => {
   const wrongHash = 'e'.repeat(64);
   for (const [label, receipt, kept] of [
@@ -141,15 +150,15 @@ test('a missing, malformed or differently bound seller receipt refuses before an
     // Only a shape-valid receipt bound to this Agreement is kept; canonical zero is kept and then fails equality.
     assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), kept, label);
   }
-  // A replay signed for another job fails the wire check before the receipt is read.
+  // An answer the command client refuses as not matching the saved command is never read for its receipt.
   const otherJob = await receiptWorld(t);
-  otherJob.seller.signFor = (payload) => ({ ...payload, jobId: `${payload.jobId.slice(0, -1)}0` });
+  otherJob.seller.refuse = new OperationError('seller_command_answer_invalid', 'TEST the answer names another job');
   const pending = await otherJob.commit();
   assert.equal(pending.status, 'agreement_pending');
   assert.equal(pending.state.protocol.stage, 'agreement-anchored');
   assert.equal(Object.hasOwn(pending.state.protocol, 'sellerReceipt'), false);
   assert.ok(otherJob.effects.commitRequests > 0);
-  assert.ok(pending.state.protocol.attempts.some((attempt) => attempt.step === 'commit-request' && attempt.causeCode === 'response-auth'));
+  assert.ok(pending.state.protocol.attempts.some((attempt) => attempt.step === 'commit-request' && attempt.reason === otherJob.seller.refuse.message));
   await assert.rejects(otherJob.prepareHandoff(), refused('invalid_state'));
   assert.deepEqual(paymentEffects(otherJob), NO_PAYMENT);
 });
@@ -190,6 +199,28 @@ test('a lost ordinary commitment answer holds at agreement anchored until the re
   assert.equal((await pointerOnly.prepareHandoff()).refused, REFUSED);
   assert.equal(pointerOnly.effects.creates, 1);
   assert.deepEqual(paymentEffects(pointerOnly), NO_PAYMENT);
+});
+
+test('a forward Agreement submit after a lost commit answer sends the same commit command again and saves the commitment only with the seller receipt; exactly one payment opens', async (t) => {
+  const world = await receiptWorld(t);
+  world.seller.drop = true;
+  await world.commit();
+  const [[lostId, lost], ...others] = commitHandoffs(world);
+  assert.deepEqual([lost.stage, others], ['pending', []], 'the lost commit command stays pending');
+  assert.equal(Object.hasOwn(protocolOf(world), 'sellerReceipt'), false);
+  // A chain that would verify the commitment by itself does not save it: only the seller's answer, with its receipt, does.
+  world.seller.drop = false;
+  world.readback.verifiesWithoutAnswer = true;
+  const requests = world.effects.commitRequests;
+  const committed = await world.commit();
+  assert.equal(world.effects.commitRequests, requests + 1, 'the forward submit sends the pending commit command once more');
+  assert.deepEqual(commitHandoffs(world).map(([requestId, entry]) => [requestId, entry.stage]), [[lostId, 'answered']], 'under its own request ID');
+  assert.equal(committed.state.protocol.stage, 'seller-committed');
+  assert.deepEqual(committed.state.protocol.sellerReceipt, world.receiptFor(osText(EXACT_SUM_OS)));
+  assert.equal(world.effects.creates, 1);
+  assert.ok((await world.approve()).payload);
+  await world.pay();
+  assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
 });
 
 test('a restart rechecks the retained receipt before handoff and before the one time wallet guard', async (t) => {
@@ -264,4 +295,223 @@ test('an authenticated seller receipt above the buyer mandate cap refuses with n
   await assertHandoffRefused(world, 'the exact sum one OS above the mandate cap');
   assert.deepEqual(protocolOf(world).sellerReceipt, world.receiptFor(osText(EXACT_SUM_OS)));
   assert.throws(() => world.protocol.assertSellerReceiptReservation(world.get(), NETWORK_FEE_OS), refused());
+});
+
+const DEM = 1_000_000_000n;
+const CEILING = 18n * DEM;
+const overBudget = refused('write-fee-cap');
+const unreadable = (error) => overBudget(error) && error.details?.reason === 'agreement_fee_unreadable';
+
+async function purchaseAt(t, createCharge, { storage = 1, gas = 1, extra = 0n, fee = 9n * DEM, drop = false } = {}) {
+  const createFees = { network_fee: osText(createCharge - BigInt(storage + 1) * DEM), rpc_fee: 0, additional_fee: '0' };
+  const world = await receiptWorld(t, { feeCeilingOs: osText(CEILING), payFeeOs: CEILING, anchorFeeOs: CEILING, capOs: 200n * DEM,
+    receipt: (agreementHash) => ({ agreementHash, reservedMaximumOs: osText(PRICE_OS + 2n * CEILING) }),
+    createFees, storage: osText(BigInt(storage) * DEM + extra), gas });
+  world.hooks.networkFee = async () => 7_499_999_999n;
+  world.seller.drop = drop;
+  assert.equal((await world.commit()).status, drop ? 'agreement_pending' : 'awaiting_approval');
+  world.hooks.networkFee = async () => fee;
+  return world;
+}
+
+async function assertPaid(world) {
+  const handoff = await world.approve();
+  assert.ok(handoff.payload);
+  await world.pay();
+  assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
+  return handoff;
+}
+
+async function assertNoOffer(world, check = overBudget) {
+  await assert.rejects(world.approve(), check);
+  assert.equal(world.get().status, 'approved');
+  assert.equal(world.coordinates(), 0);
+  assert.deepEqual(paymentEffects(world), NO_PAYMENT);
+}
+
+test('a purchase just under the ceiling still goes all the way through', async (t) => {
+  const world = await purchaseAt(t, 9n * DEM - 1n);
+  assert.equal((await assertPaid(world)).paymentFeeCeilingOs, '9000000001');
+});
+
+test('a CREATE and a payment that add up to exactly 18 DEM are paid, and one OS over is refused with nothing offered', async (t) => {
+  await assertPaid(await purchaseAt(t, 9n * DEM));
+  await assertNoOffer(await purchaseAt(t, 9n * DEM + 1n));
+});
+
+test('the storage and the gas of the signed CREATE count, not only its fees', async (t) => {
+  for (const storage of [1, 2, 3]) await assertPaid(await purchaseAt(t, 9n * DEM, { storage }));
+  await assertNoOffer(await purchaseAt(t, 9n * DEM, { extra: 1n }));
+  await assertNoOffer(await purchaseAt(t, 9n * DEM, { gas: '1000000001' }));
+});
+
+test('a CREATE that leaves exactly the gas of the payment allows it, and one OS over is refused', async (t) => {
+  await assertPaid(await purchaseAt(t, 17n * DEM, { fee: DEM }));
+  await assertNoOffer(await purchaseAt(t, 17n * DEM + 1n, { fee: DEM }));
+});
+
+test('two writes that are each under the ceiling are refused when their cost together is over it', async (t) => {
+  for (const fee of [10n * DEM, 9n * DEM]) assertWithinFeeCeiling(osText(CEILING), fee);
+  await assertNoOffer(await purchaseAt(t, 10n * DEM));
+});
+
+test('the CREATE cost still counts after a restart', async (t) => {
+  for (const delta of [0n, 1n]) {
+    const world = await purchaseAt(t, 9n * DEM + delta);
+    world.journal.entries = async () => [];
+    world.restart();
+    await (delta ? assertNoOffer(world) : assertPaid(world));
+  }
+});
+
+function rehash(agreement) {
+  const signed = agreement.signedProjection;
+  signed.hash = sha256Hex(JSON.stringify(signed.content));
+  agreement.anchorReceipt.transactionRef.value = signed.hash;
+}
+
+test('another purchase of the same wallet is never counted', async (t) => {
+  for (const delta of [0n, 1n]) {
+    const world = await purchaseAt(t, 9n * DEM + delta);
+    const { terms, state, accountId, termsHash, expiresAt } = world.get();
+    state.protocol.agreement.signedProjection.content.transaction_fee.network_fee = 15;
+    rehash(state.protocol.agreement);
+    world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
+      idempotencyKey: 'TEST-ended', request: {}, status: 'cancelled' });
+    await (delta ? assertNoOffer(world) : assertPaid(world));
+  }
+});
+
+test('a missing, changed or unreadable CREATE cost refuses the payment', async (t) => {
+  const world = await purchaseAt(t, 8n * DEM);
+  const original = protocolOf(world).agreement;
+  const check = async (change, updateHash = true) => {
+    const agreement = structuredClone(original);
+    change(agreement.signedProjection.content, agreement);
+    if (updateHash) rehash(agreement);
+    world.change({ agreement });
+    if (world.get().status === 'awaiting_approval') await assertNoOffer(world, unreadable);
+    else await assert.rejects(world.prepareHandoff(), unreadable);
+    assert.equal(world.coordinates(), 0);
+    assert.deepEqual(paymentEffects(world), NO_PAYMENT);
+  };
+  await check((content, agreement) => { delete agreement.signedProjection; }, false);
+  await check((content) => { content.transaction_fee.rpc_fee = 1; }, false);
+  await check((content, agreement) => { agreement.anchorReceipt.transactionRef.value = 'b'.repeat(64); }, false);
+  for (const amount of [-1, 1.5, '01', null, undefined, Number.MAX_SAFE_INTEGER + 1]) {
+    for (const member of ['network_fee', 'rpc_fee', 'additional_fee']) await check((content) => { content.transaction_fee[member] = amount; });
+    for (const index of [0, 2]) await check((content) => { content.gcr_edits[index].amount = amount; });
+  }
+  await check(({ gcr_edits: edits }) => edits.push(edits[0]));
+  await check(({ gcr_edits: edits }) => edits.shift());
+  await check(({ gcr_edits: edits }) => { edits[0].operation = 'add'; });
+  await check(({ gcr_edits: edits }) => { edits[2].account = 'another buyer'; });
+});
+
+test('a repeated commit or send of the same CREATE counts once', async (t) => {
+  for (const delta of [0n, 1n]) {
+    const world = await purchaseAt(t, 9n * DEM + delta, { drop: true });
+    // The exchange stand-in returns the receipt directly. Keep the intent a real wallet writes before handing off.
+    const { artifact, hash, anchorReceipt } = protocolOf(world).agreement;
+    world.change({ walletAnchor: { artifact, artifactKind: 'Agreement', jobId: artifact.jobId, writer: anchorReceipt.writer,
+      logicalAddress: anchorReceipt.logicalAddress, receiptContentHash: hash } });
+    const entries = await world.journal.entries();
+    const sent = { stage: 'broadcast-accepted', signedTransaction: entries[0][1].authorizedTransaction };
+    world.journal.entries = async () => [...entries, ['devnet/native-transfer/first', sent], ['devnet/native-transfer/repeat', sent]];
+    world.seller.drop = false;
+    assert.equal((await world.retry()).status, 'awaiting_approval');
+    assert.equal(world.effects.commitRequests, 2);
+    assert.equal(world.effects.creates, 1);
+    await (delta ? assertNoOffer(world) : assertPaid(world));
+  }
+});
+
+test('a fee that rises after the handoff refuses the wallet guard when the total goes over', async (t) => {
+  const world = await purchaseAt(t, 9n * DEM);
+  assert.ok((await world.approve()).payload);
+  world.restart();
+  world.hooks.networkFee = async () => 9n * DEM + 1n;
+  await assert.rejects(world.pay(), overBudget);
+  assert.equal(protocolOf(world).nativePaymentLaneIssued, undefined);
+  assert.equal(world.effects.guards, 0);
+  world.hooks.networkFee = async () => 9n * DEM;
+  await world.pay();
+  assert.equal(world.effects.guards, 1);
+});
+
+test('a restart after guard issuance never grants another payment', async (t) => {
+  const world = await purchaseAt(t, 9n * DEM);
+  await assertPaid(world);
+  world.restart();
+  await assert.rejects(world.pay(), refused('native_payment_already_issued'));
+  assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
+});
+
+test('the payment handoff carries the fee limit that is left', async (t) => {
+  for (const [charge, limit, allowance] of [[9n, '9000000000', '8000000000'], [2n, '16000000000', '15000000000'], [17n, '1000000000', '0']]) {
+    const world = await purchaseAt(t, charge * DEM, { fee: DEM });
+    assert.equal(paymentFeeCeilingOs(world.get(), osText(CEILING)), limit);
+    world.restart();
+    assert.equal(paymentFeeCeilingOs(world.get(), osText(CEILING)), limit);
+    const handoff = await assertPaid(world);
+    assert.equal(handoff.paymentFeeCeilingOs, limit);
+    assert.equal(paymentFeeCeilingOs(handoff.operation, osText(CEILING)), limit);
+    assert.equal(paymentFeeAllowanceOs(handoff.operation, osText(CEILING)), allowance);
+  }
+});
+
+test('the payment fee limit refuses malformed ceilings and too little left for gas', async (t) => {
+  const operation = (await purchaseAt(t, 9n * DEM)).get();
+  for (const ceiling of ['9999999999', '0', '01', '-1', '1.2', undefined, CEILING, Number(CEILING)]) {
+    assert.throws(() => paymentFeeCeilingOs(operation, ceiling), overBudget);
+  }
+});
+
+test('the payment fee limit refuses a non-purchase and a missing or unreadable Agreement CREATE', async (t) => {
+  const operation = (await purchaseAt(t, 9n * DEM)).get();
+  const withoutCreate = structuredClone(operation), changed = structuredClone(operation);
+  delete withoutCreate.state.protocol.agreement.signedProjection;
+  changed.state.protocol.agreement.signedProjection.content.transaction_fee.network_fee = '1';
+  for (const row of [null, {}, { ...operation, kind: 'other' }, { ...operation, state: {} }, withoutCreate, changed]) {
+    assert.throws(() => paymentFeeCeilingOs(row, osText(CEILING)), unreadable);
+  }
+});
+
+test('a purchase refused for its total can be cancelled without a fee read', async (t) => {
+  const world = await purchaseAt(t, 9n * DEM + 1n);
+  await assertNoOffer(world);
+  let reads = 0;
+  world.hooks.networkFee = async () => { reads++; throw new Error('fee unavailable'); };
+  const answer = await world.cancel();
+  assert.equal(answer.operation.status, 'cancelled');
+  assert.equal(answer.release, undefined);
+  assert.equal(reads, 0);
+  assert.deepEqual(paymentEffects(world), NO_PAYMENT);
+});
+
+test('the CREATE bridge reserves storage and the quoted payment before signing and a refusal leaves the purchase cancellable', async (t) => {
+  for (const increase of [0n, 1n]) {
+    const world = await receiptWorld(t, { feeCeilingOs: osText(CEILING) });
+    let reads = 0, signatures = 0, sends = 0;
+    const quoted = 7_500_000_000n;
+    world.hooks.networkFee = async () => { reads++; return quoted; };
+    world.hooks.bridge = registerCreatePath({}, { async anchor(intent, _claim, limit) {
+      assert.equal(intent.artifactKind, 'Agreement');
+      if (quoted + increase > BigInt(limit)) return { status: 'rejected', code: 'write-fee-cap' };
+      signatures++;
+      sends++;
+      return { status: 'native-read-visible' };
+    } });
+    const result = await world.commit();
+    assert.equal(reads, 1);
+    if (increase) {
+      assert.equal(result.status, 'agreement_pending');
+      assert.equal(protocolOf(world).attempts.at(-1).reason, 'agreement-anchor: write-fee-cap');
+      assert.deepEqual([signatures, sends, world.effects.commitRequests], [0, 0, 0]);
+      assert.equal((await world.cancel()).operation.status, 'cancelled');
+    } else {
+      assert.equal(result.status, 'awaiting_approval');
+      assert.deepEqual([signatures, sends, world.effects.commitRequests], [1, 1, 1]);
+    }
+  }
 });

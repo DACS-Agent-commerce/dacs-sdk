@@ -17,6 +17,7 @@ import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
 import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs';
 import * as fixture from './helpers/reservation-accounting-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const T0 = Date.UTC(2026, 10, 4, 12), UNITS = 17, FOUR = 68, FIVE = 85;
 const hash = text => createHash('sha256').update(String(text)).digest('hex');
@@ -63,7 +64,7 @@ function world(t, { maxRecords = 1000, commitOnSignature = false, sessionState =
       ready: () => control.ready && w.capacity?.fitsNewPurchase() === true, contextSessionState: input => control.state(input), ...storeOptions });
     w.internals = sellerStoreInternals(w.store);
     w.capacity = createPurchaseCapacity({ store: w.store, now: () => control.clock, maxRecords: limit, commitOnSignature, sessionState: w.internals.sessionState });
-    w.admission = createContextAdmissionTransaction({ store: w.store, capacity: w.capacity, now: () => control.clock, ready: () => control.ready,
+    w.admission = createContextAdmissionTransaction({ store: w.store, capacity: w.capacity, now: () => control.clock, ready: () => control.ready, stopped: () => false,
       policy: { async reserve({ hold }) { holds.add(hold); return null; }, async release({ hold }) { holds.delete(hold); } },
       effectEvidence: async record => [record.vetAddresses.buyer, record.vetAddresses.seller].map(address => ({ address, kind: 'no-intent' })),
       inspectContextOutcome: jobId => control.inspect(jobId), completeWire: () => {}, deadlines: { policyMs: 10000 } });
@@ -436,7 +437,7 @@ test('capacity-current-allocation-within-return', t => {
 
 test('capacity-admission-port-required', async t => {
   const w = world(t, { maxRecords: 300 }), other = world(t, { maxRecords: 300 });
-  const options = capacity => ({ store: w.store, capacity, now: () => T0, ready: () => true, policy: { reserve: async () => null, release: async () => {} }, effectEvidence: async () => [],
+  const options = capacity => ({ store: w.store, capacity, now: () => T0, ready: () => true, stopped: () => false, policy: { reserve: async () => null, release: async () => {} }, effectEvidence: async () => [],
     inspectContextOutcome: () => view.none, completeWire: () => {}, deadlines: { policyMs: 10000 } });
   const doubles = { fitsNewPurchase: () => true, allocateWithin() {} };
   for (const capacity of [undefined, null, doubles, other.capacity, { ...w.capacity }]) assert.throws(() => createContextAdmissionTransaction(options(capacity)), TypeError);
@@ -742,8 +743,7 @@ test('reservations for different operations do not block each other', async t =>
 
 test('the coordinator and terminal observer refuse without writes when the guard is off', () => {
   const probe = fileURLToPath(new URL('./helpers/coordinator-guard-off-probe.mjs', import.meta.url));
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter(option => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept } });
+  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), { code: 'kit_operation_guard_off', written: 0, portCalls: 0, terminalSession: 'kit_operation_guard_off', observed: 'finalised', closures: 0 });
 });

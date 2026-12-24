@@ -15,19 +15,20 @@ with a `createWireContext` context as its `wire`, as described here.
 
 A signed context request proves who asked and binds the job, Listing, bundle,
 terms and request bytes. It does not prove that a buyer has not cancelled its
-purchase elsewhere. D5 therefore retains #58's exact seller approval for every
-pre-payment write. #59's admission reserves capacity; it is not signing authority.
+purchase elsewhere. D5 therefore keeps exact seller approval for every
+pre-payment write, except where the approved testnet's Listing admission applies (README.md,
+"Testnet Listing admission"). The context admission reserves capacity; it is not signing authority.
 
 | Request kind / condition | Decision and authority | Why | Test |
 | --- | --- | --- | --- |
 | Signed routes | SDK wire domain and bound purchase profile; payments and bundles re-admit durable commitment/Agreement and verify the current receipt under the signed Listing | Every route, the challenge and the context step included, is on the wire domain; an old-domain request is refused | wire-signed-routes.test.mjs (every route, the challenge and the context step included, answers under the wire response domain; an old-domain request is refused unsigned; payments and bundles run on the durable commitment) |
 | App purchase-source configuration | Refused | The kit has only seller-owned state | d5-admission.test.mjs A1 |
-| Fresh authenticated context, seller-issued challenge, exact scope, access and limits satisfied | Admit the context and reserve at most two Vet writes; each write stays held for exact seller approval | A transport signature authorizes this bounded request, while seller records cannot establish buyer-side cancellation | d5-admission.test.mjs A2; d5-limits-before-effects.test.mjs B1–B5 |
+| Fresh authenticated context, seller-issued challenge, exact scope, access and limits satisfied | Admit the context and reserve at most two Vet writes; each write stays held for exact seller approval unless the pinned testnet policy's fresh admitted, unrevoked Listing check applies | A transport signature authorizes this bounded request, while seller records cannot establish buyer-side cancellation | d5-admission.test.mjs A2; d5-limits-before-effects.test.mjs B1–B5; cli-approval-public.test.mjs ("default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE"; "testnet pre-payment approval requires an admitted Listing and exact named kinds") |
 | Authenticated context challenge request | May write one bounded challenge record; never a Vet or sign-authorization record | Seller-generated challenge binds job, buyer, seller, Listing and exact scope before the bundle is presented | d5-limits-before-effects.test.mjs B22–B25, B27–B28, B30 |
-| Pre-payment commitment with an open seller record | Held for exact seller approval | The authenticated proposal does not establish cancellation state | d5-admission.test.mjs A3 |
+| Pre-payment commitment with an open seller record | Held for exact seller approval unless the pinned testnet policy's fresh admitted, unrevoked Listing check applies | The authenticated proposal does not establish cancellation state | d5-admission.test.mjs A3; cli-approval-public.test.mjs ("default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE"; "testnet pre-payment approval requires an admitted Listing and exact named kinds") |
 | Paid-job evidence or Deliverable, exact bytes, bindings and policy budgets satisfied | May authorize one bounded automatic write; sync its sign-authorization record before returning approval | Seller-owned payment intake established the paid fact | d5-admission.test.mjs A4, A8 |
 | Malformed CREATE, wrong local binding, closed pre-payment job, excessive pre-payment debit | Refused; no manual fallback | These fail validation independently of cancellation uncertainty | d5-admission.test.mjs A5 |
-| Listing, or any write in manual mode | Held for exact seller approval | Publication and manual mode confer no automatic authority | d5-admission.test.mjs A6 (Listing, Vet and Deliverable in manual mode) |
+| Listing, or any write in manual mode | Held for exact seller approval; the testnet Listing check never authorizes a Listing write or a write in manual mode | Publication and manual mode confer no automatic authority | d5-admission.test.mjs A6 (Listing, Vet and Deliverable in manual mode); cli-approval-public.test.mjs ("production still requires positive authenticated unrevoked Listing admission") |
 | Paid-job policy refusal | Held for exact seller approval, with exact confirmation | Retain paid state and allow the seller to complete it | d5-admission.test.mjs A7 |
 | Known request/effect, including uncertain work | Cached answer or readback only; an unfinished context step is recovered from the retained request: retained Vet records are read back, only the missing ones are written, under the original hold and start, and work that cannot be proven stays uncertain | Retries confer no new start authority; unknown issuance stays counted | d5-limits-before-effects.test.mjs B4; d5-admission.test.mjs A4, A8; d5-limits-before-effects.test.mjs B14; d5-limits-before-effects.test.mjs B20; d5-recovery.test.mjs R2 (real provider/SDK, separate processes; host harness pending D12) |
 | Fresh context at the per-buyer or global hourly start limit, or at the context record limit | Refused after required nonce consumption, before a hold, decision-log line, new effect or provider call | Bound unpaid traffic before effects | context-start-limits-wire.test.mjs (each start limit fails the challenge with its own code and makes no hold, row, journal file or Vet write); context-admission-transaction.test.mjs ("context capacity refuses admission without an owner or partial work"); d5-challenge-retention.test.mjs T2, T23 |
@@ -74,7 +75,8 @@ stored outcome, is answered with that outcome before the nonce check: it never r
 later request with another binding starts no effect: if no earlier check refuses it, the journal refuses it with
 peer_operation_mismatch (409). A request with a fresh nonce under the operation's binding that passes those checks
 while the operation's latest attempt is still live (its lease has not run out) gets seller_effect_pending (503) before
-it is charged: it leaves no reservation row, unit or nonce key. Effect-to-job records protect pending
+it is charged: it leaves no reservation row, unit or nonce key. A delegated payment command for the running payment's own
+transaction and payer is answered payment_in_progress (200) at that point, charged no more than the refusal. Effect-to-job records protect pending
 reads too. Completed and uncertain effects keep their bindings. Empty job bindings can be reclaimed on a successful
 reservation at capacity; owners remain. Reconciliation can make retained work eligible for retirement. Deleting the journal is not a
 supported recovery procedure. Accounted holds release their active slots through store retirement once all associated
@@ -147,6 +149,19 @@ seller identity verbatim, makes no counterparty calls, and gives no seller sessi
 Both records require verified, established `finalized` receipts on every answer.
 Checkpoints reuse retained signatures; unknown signing outcomes stay held.
 The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1.
+
+A buyer's enrollment can come from `openVerifiedEnrollmentReader`, which
+accepts only answers signed by the node key the operator pins. Its result is
+every signed entry for the buyer, revoked ones included, or `[]` for a signed
+complete empty set. Each call reads the node again with a fresh nonce; nothing
+is cached. A failed read never becomes an empty list. It rejects with an
+`enrollment_*` refusal: a bad signature, another signer, nonce, claim, Listing
+pin, chain or block, a malformed or oversized answer, a timeout, a changed
+connection, a closed reader or an unavailable node. When the session admission
+reads it on a first presentation, that rejection becomes
+`session_admission_unavailable` (503) with the enrollment refusal as its cause.
+No presentation is accepted, and no purchase step signs or sends anything.
+enrollment-host.test.mjs covers this path.
 
 Buyer-side seller requirements are not a capability of this route: an extra
 request scope field is refused. The seller is evaluated against that empty
@@ -236,6 +251,26 @@ SQL mutation, while retained retries can read their answers.
 
 Capacity lookup work is bounded by retained rows with indexed effect/job references. Opening an existing store creates an index on peer_effect_jobs(job). Job reclamation checks legacy unmapped effects once, then selects only the needed unused jobs through indexed anti-joins. Context reclamation runs only when capacity needs space and stops after enough trusted terminal contexts; below capacity it reads no old sessions. At a full context cap with no terminal sessions it may inspect every retained context once; D12 must supply a bounded synchronous job-state lookup. d5-challenge-retention.test.mjs T14 verifies that challenge cleanup stops inspecting terminal sessions once capacity is available, and T2 that a full-capacity refusal makes no SQL mutation; no test pins the query plans or statement counts.
 
+The host supplies participant enrollment through `participantImplementations`; this package supplies none. The pair from `createNodeAuthorityReader`
+decides the connection scope alone; the staged seller reader's `readParticipantEvidence({ claim, sessionId, signal })` reads the enrollment on every job read.
+
+The wallet-session port's `sessionAdmission.admit` reads the same host source on every call and admits a buyer only with exactly one current,
+unrevoked enrollment with evidence, on the bound profile and the TP-1 module tuple. A buyer with more than one enrollment entry for this seller
+and Listing, for example a revoked entry and a later re-enrollment, is refused.
+
+The port's chain readers refuse `wallet_session_not_finalized` before finalization, `wallet_session_closed` after a close and `reader_input_missing`
+without the option they read (`participantImplementations` for `admit`, `sessionOf` for `observePayment`). A failed admission read refuses
+`session_admission_unavailable`. The Listing's revocation marker is read from the chain, and no read can prove that a marker is absent: a missing
+or unauthenticated marker is unavailable and refuses `session_admission_unavailable`, so an unrevoked Listing is not admitted until revocation
+absence can be proven. A name-index search or a 404 is never taken as absence. With the operator's pinned finality checkpoint
+(`trustedFinality`), the reader also asks the node for the storage proof of an authenticated marker's address and for its finalized head,
+through the bound connection, each reply at most 64 KiB and both within 1.5 seconds. It checks the proof and head against the pinned
+checkpoint and reports the verdict through the port's `diagnostics` sink (`revocation_proof_present`, or `revocation_proof_unproven` with its
+cause). The verdict changes no surface, so no proof reply can admit a Listing, and an absent marker is still never admitted. A verdict is
+reported only when the caller of `createSellerWalletSession` passes both the pin and the sink. Without
+the pin, or on a node without the proof method, neither read admits anything either: a missing marker refuses 503, and a revoked marker
+that reads back and verifies refuses 409. `observePayment` refuses `payment_unverified` whenever it cannot prove the payment verified or absent.
+
 Run the seller checks from the repository root after building the core:
 
 ```sh
@@ -246,29 +281,24 @@ node --experimental-vm-modules --test --test-concurrency=1 packages/dacs-seller/
 ```
 
 The stock `npm test` command runs the SDK's TypeScript Vitest tests; the seller
-MJS checks use the separate Node command above. Complete seller validation is
-blocked by unresolved custody/issuance dependencies and the supersession restart
-vector (`wallet_journal_conflict`). This stack has no complete seller-suite pass.
-Use focused affected files during development; CI runs the complete seller set.
+MJS checks use the separate Node command above.
+Use focused affected files during development; CI runs the complete seller set on Node 22 and 24.
 
-Native publication requires `pins.deployment` at a supported node source commit,
-`61b8e75aa8db5e408c49e1c3a89db4d673f45578` or
-`e6af8f4023fa4e77f482503dae97f1ca00834bf9` (`QUALIFIED_NODE_COMMITS` and the fee,
-nonce, broadcast and confirmation profile in deployment-qualification.mjs), a clean build marker,
-an artifact SHA-256, and qualification of fee, nonce, broadcast and confirmation
-operations. The trusted source capability must independently
-verify that exact pin through `verifyDeployment`. No live artifact is currently
-supplied by this package; absent or dirty deployment evidence refuses before
-intent creation or a wallet request.
+Native publication requires a qualified serving node build (`deployment-qualification.mjs`): the
+evidence the wallet's required `readDeploymentEvidence({ signal })` answers (eight keys, from `dirty`
+to `observedAt`) must match a reviewed `QUALIFIED_NODE_BUILDS` entry, the bound endpoint and chain, the
+four write operations and the age bound, and the node's `getNetworkInfo` version must be the entry's.
+A refusal is `deployment_unqualified` with `node_build_unverified`, `_drift`, `_unavailable` or `_timeout`.
 
 Native CREATE preparation requires the source capability's
 `withWalletNonceLock({owner, network, chainIdentity}, work)`. The source must hold
 one durable atomic lane across nonce reads, reservations and wallet outcomes for
 **every** writer of that wallet, including writers with separate journals. A
 source without this capability refuses new CREATEs with `nonce_lane_unavailable`.
-This package supplies no wallet nonce lane and no deployment qualification
-for this contract; the operator's wallet must. Retained recovery rechecks deployment
-qualification and permits at most one unchanged resend per original transaction;
+This package supplies no wallet nonce lane for this contract; the operator's wallet must.
+It supplies the reviewed-build check (`QUALIFIED_NODE_BUILDS`, `readDeploymentEvidence`,
+the wallet's `qualify`), which retained recovery runs as a preflight and again in the
+effect gate, and permits at most one unchanged resend per original transaction;
 an uncertain resend remains held for authenticated readback.
 Definitively rejected CREATEs remain rejected during retained reads and retries,
 including after restart, and are never resent. Their nonce may be used by a

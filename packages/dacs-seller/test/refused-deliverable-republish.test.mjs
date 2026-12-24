@@ -1,4 +1,4 @@
-// A Deliverable CREATE the node refused is not on the chain, and once another write of the seller has taken its nonce it never
+// A Deliverable CREATE the node refused is not on the chain, and once another transaction is proven to have used its nonce it never
 // will be. The delivery capability over the real anchor then answers it as absent (marked dead), and the one new submission the
 // seller makes through its own authorization check signs exactly one replacement.
 import test from 'node:test';
@@ -7,6 +7,7 @@ import * as core from '@kynesyslabs/dacs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {releaseUsedNumbers} from './helpers/transport-tries.mjs';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
 import {createDevnetDemoDeliveryCapability} from '../src/devnet-demo/native-delivery.mjs';
 import {isDeadRefusedCreate,mayPublishAgain,reconcileNativeDemDelivery,readNativeDemDelivery,submitNativeDemDelivery} from '../src/dacs/native-dem-delivery-consumer.mjs';
@@ -25,8 +26,9 @@ async function refusedDeliverable({now}={}){
  const input={jobId:JOB,logicalAddress,report,receiptContentHash,deliveryBinding};
  const included=new Set(),outcomes=['refused','accepted'],resends=[];
  w.source.observeBinding=async()=>{};
- w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'absent'});
+ w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);};
+ const {use}=releaseUsedNumbers(w);
  w.controls.reader.read=async()=>({status:'present',artifact:report,receipt:{contentHash:receiptContentHash,transactionRef:{value:'a'.repeat(64)},writer:w.seller},demosEvidence:{}});
  w.controls.reader.verifyReceipt=async()=> 'valid';
  w.controls.request=async request=>{
@@ -43,30 +45,33 @@ async function refusedDeliverable({now}={}){
  const authorize=stage=>{stages.push(stage);return true;};
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'indeterminate','the node refused the first CREATE');
  assert.equal(w.captured.length,1);
- return {w,input,capability,authorize,stages,resends};
+ return {w,use,input,capability,authorize,stages,resends};
 }
 
-test('a refused Deliverable CREATE whose nonce is still free is not absent: it is read and reconciled as refused, and nothing is signed or sent',async()=>{
+test('a refused Deliverable CREATE whose nonce is still free is not absent: it is read and reconciled as uncertain, and nothing is signed or sent',async()=>{
  const {w,input,capability,resends}=await refusedDeliverable();
  const read=await readNativeDemDelivery(capability(),input);
- assert.equal(read.status,'rejected');assert.equal(mayPublishAgain(read),false);
+ assert.equal(read.status,'indeterminate');assert.equal(mayPublishAgain(read),false);
  assert.equal((await reconcileNativeDemDelivery(capability(),input)).status,'indeterminate');
  assert.equal(w.captured.length,1);assert.deepEqual(resends,[]);
 });
 test('after another write took its nonce, a refused Deliverable CREATE reads as dead and reconciles as absent without asking the wallet',async()=>{
- const {w,input,capability,resends}=await refusedDeliverable(),check=()=>true;
- w.controls.nonce=1;
+ const {w,use,input,capability,resends}=await refusedDeliverable(),check=()=>true;
+ use(1);
  const read=await readNativeDemDelivery(capability(),input,resendWith(check));
  assert.equal(isDeadRefusedCreate(read),true);assert.equal(mayPublishAgain(read),true);
  assert.equal((await reconcileNativeDemDelivery(capability(),input)).status,'absent');
  assert.equal(w.captured.length,1);assert.deepEqual(resends,[]);
 });
 test('the new submission signs one replacement through the seller\'s authorization, and a later submission or read signs nothing',async()=>{
- const {w,input,capability,authorize,stages}=await refusedDeliverable();
- w.controls.nonce=1;
+ const {w,use,input,capability,authorize,stages}=await refusedDeliverable();
+ use(1);
  const accepted=await submitNativeDemDelivery(capability(),input,authorize);
  assert.equal(accepted.status,'accepted');
- assert.deepEqual(stages,['intent','signing','intent','signing'],'the replacement is asked through the same two checks as the first send');
+ // Each send asks the intent check, the signing check at its approval before the pass, the intent check again after the approval,
+ // the signing check just before the pass opens and the signing check in the pass.
+ const send=['intent','signing','intent','signing','signing'];
+ assert.deepEqual(stages,[...send,...send],'the replacement is asked through the same checks as the first send');
  assert.equal(w.captured.length,2);assert.deepEqual(w.captured.map(request=>request.transaction.content.nonce),[1,2]);
  assert.equal((await readNativeDemDelivery(capability(),input)).status,'present');
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');
@@ -74,15 +79,15 @@ test('the new submission signs one replacement through the seller\'s authorizati
 });
 // The Deliverable is the retained report, with no re-derived time, so its replacement does not wait on a standing clock either.
 test('a dead refused Deliverable CREATE is replaced once with the clock a second later, across a restart',async()=>{
- const clock={time:1800000000000},{w,input,capability,authorize}=await refusedDeliverable({now:()=>clock.time});
- w.controls.nonce=1;clock.time+=1000;
+ const clock={time:1800000000000},{w,use,input,capability,authorize}=await refusedDeliverable({now:()=>clock.time});
+ use(1);clock.time+=1000;
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');
  assert.equal(w.captured.length,2,'one wallet signature for the replacement');
 });
 test('a withdrawn authorization signs no replacement for a dead refused Deliverable CREATE',async()=>{
- const {w,input,capability}=await refusedDeliverable();
- w.controls.nonce=1;
+ const {w,use,input,capability}=await refusedDeliverable();
+ use(1);
  await assert.rejects(submitNativeDemDelivery(capability(),input,()=>false),{code:'not-authorized'});
  assert.equal(w.captured.length,1);
 });

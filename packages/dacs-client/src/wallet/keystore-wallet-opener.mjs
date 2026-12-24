@@ -2,7 +2,7 @@
 // composes the wallet session with the phrase. Internal: no package entry exports this module; `node-wallet-session.mjs` binds it.
 import { isAbsolute } from 'node:path';
 import { OperationError } from '../client-errors.mjs';
-import { assertPurchaseRuntime } from '../public-admission.mjs';
+import { assertPurchaseRuntime, POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { normalizeDemosAddress } from '../signatures.mjs';
 import { readKeystorePhrase } from './keystore-file.mjs';
 
@@ -11,7 +11,6 @@ export const JOURNAL_METHODS = Object.freeze(['get', 'put', 'entries', 'withWall
 // The entry's pass rule is fixed; an option naming it is refused, never read.
 const REFUSED_OPTIONS = ['key', 'passRequired', 'jobContextRequired', 'requirePass'];
 const KEYSTORE_OPTIONS = ['keystorePath', 'passphrase', 'expectedAddress'];
-const POSITIVE_OS_AMOUNT = /^[1-9][0-9]*$/;
 
 const fail = (code, cause) => { throw new OperationError(code, code, undefined, cause === undefined ? undefined : { cause }); };
 

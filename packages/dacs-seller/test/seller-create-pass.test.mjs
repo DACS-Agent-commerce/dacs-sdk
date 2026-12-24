@@ -4,19 +4,21 @@
 // transmission; its authority reads are counted exactly (S: the step-1 read, F: the reads of each refresh).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { TP1_APPROVED_IDENTITY_RECORD, WireError, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { T0, jsonResponse, ok, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { EXECUTE_STAGES, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
+import { resumeSuspended } from './helpers/effect-boundary-fixture.mjs';
+import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary, effectPassRemainingMs } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions, suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { createSellerCreatePass, currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
-const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
-const { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY } = await import('../src/dacs/devnet-source.mjs');
-const { fixtureListing } = await import('./fixtures/listings.mjs');
+const { HOST_CLOSED } = await import('../src/host-effect-gate.mjs');
 
 const FEE_CEILING_OS = WRITE_FEE_CEILING_OS.toString();
 const KIT_WINDOW_MS = 10_000;
@@ -26,6 +28,8 @@ const AUTHORITY_READS = ['getBlockByNumber', 'getNetworkInfo'];
 const OTHER_CHAIN = 'd'.repeat(64);
 const otherChain = (row) => (row.body?.params[0].message === 'getBlockByNumber'
   ? jsonResponse(ok({ number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } })) : undefined);
+// An operation no refusal has suspended, for a control after refused passes.
+const CONTROL_OPERATION = 'demo/artifact/TEST-create-pass-control';
 const createOp = (changes = {}) => ({ operationId: 'demo/artifact/TEST-create-pass', lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true, ...changes });
 const deferred = () => { let resolve; const promise = new Promise((done) => { resolve = done; }); return { promise, resolve }; };
 const settle = (promise) => promise.then((value) => ({ value }), (error) => ({ error }));
@@ -41,22 +45,11 @@ function manualClock() {
   };
 }
 
-// A node answer in the RPC envelope.
-const rpc = (response, extra = null) => jsonResponse({ result: 200, response, require_reply: false, extra });
-// A node that acknowledges a broadcast it never applies, so the CREATE reads back pending and its one resend stays open. While the
-// CREATE is sent its status read fails, which ends the transport's inclusion wait at once; afterwards the status is unknown.
-const pendingNode = ({ statusUnavailable }) => (row) => {
-  const call = row.body?.params[0], message = call?.message || call?.extra;
-  if (message === 'broadcastTx') return rpc({ hash: call.data.response.data.transaction.hash });
-  if (message === 'getTransactionStatus') return statusUnavailable ? jsonResponse({ result: 500, response: 'TEST-unavailable', require_reply: false, extra: null }) : rpc({ state: 'unknown' }, '');
-  if (message === 'getTxByHash') return jsonResponse({ result: 400, response: 'error', require_reply: false, extra: null });
-  return undefined;
-};
-
 /**
  * The production port and finalized session over the scripted node, with authority reads counted and transaction signatures
  * spied (`onSigned(transaction)` runs after each). `w.session` delegates every member of the real session; its `effectPass`
- * records the read count when it is called and the session lease (`w.passes`), and the reads each refreshAuthority call made
+ * records the read count when it is called, the session lease and the pass's own `finalStop` and `onRequestRefusal` (`w.passes`),
+ * every error those two were handed (`w.handed`), and the reads each refreshAuthority call made
  * (`w.refreshes`); `w.onRefresh(phase)` runs as a refresh starts and `w.onRefreshed(phase)` once it has answered.
  * `w.fenceAsked` resolves when runCreate asks for the session fence. `w.boundary(options)` is a real kit boundary over the
  * stages' binding and history on a manual clock; `w.switchConnection()` moves its default connection to another one.
@@ -65,11 +58,16 @@ async function createWorld(t, { onSigned } = {}) {
   const signatures = await spyTransactionSignatures(t.mock, (transaction) => onSigned?.(transaction));
   const world = await walletSessionWorld(t, { countAuthority: true });
   const { effectBoundary, session } = await world.finalize();
-  const w = { world, signatures, effectBoundary, real: session, passes: [], refreshes: [], refusals: [], rpcSignatures: 0, fenceAsked: deferred(), onRefresh: null, onRefreshed: null };
+  const w = { world, signatures, effectBoundary, real: session, passes: [], refreshes: [], refusals: [], rpcSignatures: 0, fenceAsked: deferred(), onRefresh: null, onRefreshed: null,
+    handed: [] };
   w.session = Object.freeze({ ...session,
     acquireConnectionFence() { w.fenceAsked.resolve(); return session.acquireConnectionFence(); },
     effectPass(options) {
-      w.passes.push({ deadline: options.deadline, reads: world.authorityReads, fence: options.fence });
+      // The pass's own callbacks, as the wallet would call them; `w.handed` records each error the final stop rejected with and
+      // each request refusal handed to onRequestRefusal, in order.
+      const onRequestRefusal = (error) => { w.handed.push(['onRequestRefusal', error]); return options.onRequestRefusal(error); };
+      const ownFinalStop = (step) => Promise.resolve().then(() => options.finalStop(step)).catch((error) => { w.handed.push(['finalStop', error]); throw error; });
+      w.passes.push({ deadline: options.deadline, reads: world.authorityReads, fence: options.fence, finalStop: ownFinalStop, onRequestRefusal });
       const refused = (name, step, error) => { w.refusals.push([name, step?.phase, error?.code]); throw error; };
       const refreshAuthority = async (step) => {
         const before = world.authorityReads;
@@ -80,15 +78,16 @@ async function createWorld(t, { onSigned } = {}) {
           return answer;
         } catch (error) { return refused('refreshAuthority', step, error); } finally { w.refreshes.push([step?.phase, world.authorityReads - before]); }
       };
-      const finalStop = (step) => Promise.resolve().then(() => options.finalStop(step)).catch((error) => refused('finalStop', step, error));
+      const finalStop = (step) => ownFinalStop(step).catch((error) => refused('finalStop', step, error));
       const synchronousChecks = options.synchronousChecks.map((check) => (step) => { try { return check(step); } catch (error) { return refused('synchronousChecks', step, error); } });
-      return session.effectPass({ ...options, refreshAuthority, finalStop, synchronousChecks });
+      return session.effectPass({ ...options, refreshAuthority, finalStop, synchronousChecks, onRequestRefusal });
     } });
   let switched = false;
   w.switchConnection = (on = true) => { switched = on; };
   const currentLocal = () => (switched ? { ...world.stages.local(), connectionId: 'TEST-other-connection' } : world.stages.local());
-  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ stopped, binding: world.stages.binding,
-    currentLocal, feeCeilingOs: FEE_CEILING_OS, history: createEffectHistory({ dataDirectory: world.directory }), clock });
+  w.boundary = ({ clock = manualClock(), stopped = async () => false } = {}) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped, binding: world.stages.binding,
+    currentLocal, feeCeilingOs: FEE_CEILING_OS, history: createEffectHistory({ dataDirectory: world.directory }), clock,
+    suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   w.runCreate = (effectBoundary, { stopped = async () => false } = {}) => createSellerCreatePass({ effectBoundary, session: w.session, stopped, feeCeilingOs: FEE_CEILING_OS,
     clock: world.options.clock }).runCreate;
   // The one resend of `signedTransaction`, as the anchor makes it, with its RPC-authentication signer counted in `w.rpcSignatures`.
@@ -120,22 +119,10 @@ async function createWorld(t, { onSigned } = {}) {
 }
 
 // The seller's own Listing CREATE request, built as the artifact anchor builds it, for the session's next nonce.
-function listingRequest(w) {
-  const { world, real: session } = w, transport = session.transport, owner = session.address, writer = world.signer.claim;
-  const artifact = fixtureListing(world.signer, { now: T0 }), contentHashOf = contentHash(artifact), envelopeHash = sha256Hex(canonicalize(artifact));
-  const logicalAddress = listingAddress(writer, artifact.listingId, artifact.listingVersion), programName = logicalToStorageProgramName(logicalAddress), nonce = world.node.nonce + 1;
-  const transaction = buildStorageProgramCreatePayload({ from: owner, storageAddress: deriveStorageAddress(owner, programName, nonce, ''), programName, logicalAddress,
-    signedListing: artifact, nonce, timestamp: T0 });
-  Object.assign(transaction.content, { from_ed25519_address: owner, network: transport.pins.network, chainIdentity: transport.pins.chainIdentity });
-  const jobId = `listing:${artifact.listingId}`;
-  Object.assign(transaction.content.data[1].metadata, { contentHash: contentHashOf, envelopeHash, artifactKind: 'Listing', networkBinding: structuredClone(transport.transportBinding),
-    artifactBinding: { version: '1', policy: DEVNET_DEMO_ARTIFACT_POLICY, authority: transport.demoArtifactPublication.authority, artifactKind: 'Listing', jobId, logicalAddress, writer } });
-  return { method: 'sendTransaction', params: [{ kind: DEVNET_DEMO_ARTIFACT_KIND, profile: DEVNET_AGREEMENT_PROFILE, network: transport.pins.network, owner: writer,
-    artifactKind: 'Listing', jobId, logicalAddress, contentHash: contentHashOf, envelopeHash, transaction }] };
-}
+const listingRequest = (w) => listingCreateRequest({ transport: w.real.transport, address: w.real.address, signer: w.world.signer, nonce: w.world.node.nonce + 1 });
 
 /**
- * Seeds a CREATE whose one resend is open: `runCreate` transmits the Listing CREATE once to a node that never applies it, and
+ * Seeds a CREATE whose resend is due: `runCreate` transmits the Listing CREATE once to a node that never applies it, and
  * the CREATE's control reads and effects are asserted. The node then also answers the recovery's numeric block-0 identity read.
  * Resolves the retained signed transaction.
  */
@@ -155,6 +142,7 @@ async function seedPendingCreate(w, runCreate) {
     return pending(row);
   };
   const retained = (await w.real.transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction);
+  await makeResendDue(w.real, retained[1].hash);
   return retained[1].signedTransaction;
 }
 
@@ -205,8 +193,8 @@ async function assertCreateControl(w, runCreate, op = createOp()) {
 test('effectPassRemainingMs returns the kit pass\'s remaining milliseconds on the boundary\'s clock for the held capability of a live pass, 0 after the pass is released and for any other value, and never throws; createSellerCreatePass refuses a boundary createEffectBoundary did not make', async (t) => {
   const world = await walletSessionWorld(t);
   const clock = manualClock();
-  const boundary = createEffectBoundary({ stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
-    history: createEffectHistory({ dataDirectory: world.directory }), clock });
+  const boundary = createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding: world.stages.binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+    history: createEffectHistory({ dataDirectory: world.directory }), clock, suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
   const op = { operationId: 'TEST-window', lane: 'seller-wallet', kind: 'seller-create', paidWrite: false, pinVersion: world.stages.binding.profile.pinVersion };
   let kept;
   await boundary.withFence(op, (held) => {
@@ -279,7 +267,8 @@ test('with the guard off, runCreate refuses kit_operation_guard_off for a CREATE
   }
   assert.equal(recoveries, 0, 'no RPC-authentication signature');
   guard.setKitOperationGuardForTest('testnet-tp1');
-  await assertCreateControl(w, runCreate);
+  // The guard-off refusals suspended their operation, so the control runs another.
+  await assertCreateControl(w, runCreate, createOp({ operationId: CONTROL_OPERATION }));
 });
 
 test('runCreate runs the kit boundary\'s pre-checks before any session pass: guard off, a stop, a stop check that throws, stalls or answers a non-boolean, a debit above the ceiling, a missing or changed approval hold, a stale binding and a malformed operation each refuse with the boundary\'s code and the work is never called', async (t) => {
@@ -313,7 +302,8 @@ test('runCreate runs the kit boundary\'s pre-checks before any session pass: gua
     assert.equal(w.passes.length, 0, `${label}: no session pass`);
     assertRefusedBeforeWork(w, work, reads, label);
   }
-  await assertCreateControl(w, w.runCreate(w.boundary()));
+  // The stop and guard refusals suspended their operation, so the control runs another.
+  await assertCreateControl(w, w.runCreate(w.boundary()), createOp({ operationId: CONTROL_OPERATION }));
 });
 
 test('runCreate keeps the kit fence across the wallet request: a connection changed without the fence while the seller lane\'s signer is awaited leaves the CREATE signed and held with zero transmissions, and a fenced replacement waits until runCreate releases', async (t) => {
@@ -555,8 +545,8 @@ const refusedRecords = (sellerClaim) => [
 ];
 // A copy of the stages' real binding that carries `record`'s digest: bindTp1Profile never made it.
 const forgedBinding = (binding, record) => ({ ...structuredClone(binding), recordDigest: sha256Hex(canonicalize(record)) });
-const boundaryOver = (world, binding) => createEffectBoundary({ stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
-  history: createEffectHistory({ dataDirectory: world.directory }), clock: manualClock() });
+const boundaryOver = (world, binding) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: async () => false, binding, currentLocal: world.stages.local, feeCeilingOs: FEE_CEILING_OS,
+  history: createEffectHistory({ dataDirectory: world.directory }), clock: manualClock(), suspensions: createOperationSuspensions({ dataDirectory: world.directory, now: Date.now }) });
 
 test('bindTp1Profile refuses a mainnet-labelled record with tp1_identity_record_invalid, a self-approved record with tp1_identity_unapproved and an approved record whose chain identity is refused with tp1_identity_refused, each before its authority reader is called, so no binding exists', async (t) => {
   const world = await walletSessionWorld(t);
@@ -575,7 +565,7 @@ test('the production port\'s finalize refuses a binding forged from each of the 
     const world = await walletSessionWorld(t, { countAuthority: true });
     const binding = forgedBinding(world.stages.binding, record), calls = world.node.calls.length;
     world.authorityReads = 0;
-    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, feeCeilingOs: FEE_CEILING_OS,
+    await assert.rejects(world.port.finalize({ binding, effectBoundary: boundaryOver(world, binding), stopped: async () => false, assertLocalEffectAdmission: () => {}, feeCeilingOs: FEE_CEILING_OS,
       stateLock: world.lock, dataDirectory: world.directory }), { code: 'tp1_binding_required' }, label);
     assert.deepEqual({ reads: world.authorityReads, nodeCalls: world.node.calls.length - calls, keyLoads: world.keyLoads, journals: world.issuanceJournals(), signatures: signatures.length },
       { reads: 0, nodeCalls: 0, keyLoads: 0, journals: [], signatures: 0 }, label);
@@ -620,6 +610,9 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
   w.zero();
   refusedBeforeSignature('a stop', await runCreate(recoveryOp, work), work);
   stop = false;
+  // The stop suspended the recovery operation; an explicit resume clears it for the cases below. Each refused try was counted.
+  await makeResendDue(w.real, signedTransaction.hash);
+  await resumeSuspended(createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now }), recoveryOp.operationId);
 
   const events = [];
   let other;
@@ -633,5 +626,74 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
 
   approval = 1;
   w.world.node.reply = seeded;
+  await makeResendDue(w.real, signedTransaction.hash);
   await assertRecoveryControl(w, runCreate, signedTransaction);
+});
+
+// The host's graceful-close refusal, as the Listing command's stop check throws it for SIGINT or SIGTERM.
+const hostClosedStop = () => Object.assign(new WireError('seller_stopped', 503, 'listing-command-stopped'), { reason: HOST_CLOSED });
+// An error whose cause chain is an error for each of `codes`, in order, then `last`.
+const causeChain = (codes, last) => codes.reduceRight((cause, code) => Object.assign(new Error(`TEST ${code}`), { code, cause }), last);
+// A wallet request refusal as the authenticated RPC request before a CREATE confirmation reports it: the SDK's reply, the RPC
+// transport's and the HTTP layer's errors wrap the gate's own unmarked seller_stopped, whose cause is the host-closed refusal.
+const fiveDeepRefusal = () => causeChain(['upstream_unavailable', 'TEST-node-rpc-failure', 'TEST-outbound-error', 'seller_stopped'], hostClosedStop());
+// The operation suspensions of `w`'s data directory.
+const suspensionsOf = (w) => createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now });
+
+test('a wallet request refused by a final stop or a five-deep request error carrying the host-closed reason records no suspension', async (t) => {
+  const w = await createWorld(t);
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
+  // The host's stop check refuses with the graceful-close reason while the CREATE's wallet request is gated: the final stop rejects
+  // with that refusal, and the wallet's request refusal that follows it is not recorded; nor is a five-deep refusal of the same pass.
+  const marked = hostClosedStop();
+  const stopping = createOp({ operationId: 'demo/artifact/TEST-host-closed-final-stop' });
+  const request = await w.createWork();
+  const answer = await w.runCreate(w.boundary(), { stopped: async () => { throw marked; } })(stopping, async () => {
+    const failed = await request();
+    await w.passes.at(-1).onRequestRefusal(fiveDeepRefusal());
+    return failed;
+  });
+  assert.equal(answer?.success, false, JSON.stringify(answer));
+  assert.deepEqual({ signatures: w.signatures.length, executes: w.executes() }, { signatures: 0, executes: [] }, 'nothing was signed or sent');
+  const [first, ...later] = w.handed;
+  assert.deepEqual(first, ['finalStop', marked], 'the final stop rejected with the host-closed refusal itself');
+  assert.ok(later.length >= 2 && later.every(([name]) => name === 'onRequestRefusal'), `the request refusals come after it: ${w.handed.map(([name]) => name)}`);
+  assert.equal(await suspensionsOf(w).latest(stopping.operationId), null);
+  // A pass whose final stop never refused: a request refusal carrying the host-closed reason as its fifth error is not recorded.
+  const carried = createOp({ operationId: 'demo/artifact/TEST-host-closed-fifth-cause' });
+  await w.runCreate(w.boundary())(carried, async () => {
+    await w.passes.at(-1).finalStop({ phase: 'sign' });
+    await w.passes.at(-1).onRequestRefusal(fiveDeepRefusal());
+  });
+  assert.equal(await suspensionsOf(w).latest(carried.operationId), null);
+  assert.equal(stderr.mock.calls.some((call) => String(call.arguments[0]).includes('seller-suspension:')), false);
+});
+
+test('a wallet request refusal in a pass whose final stop resolved, or rejected without the host-closed reason, still records its stop as a suspension', async (t) => {
+  const w = await createWorld(t);
+  const writesStopped = () => causeChain(['upstream_unavailable'], Object.assign(new Error('TEST the client refused'), { code: 'writes_stopped' }));
+  // Each case: the stop check's answers in turn, the final stops the pass runs, and the one suspension cause that is recorded.
+  const cases = {
+    'final stop resolved false': [[false], 1, 'writes_stopped'],
+    'final stop rejected stop_check_invalid': [['TEST-yes'], 1, 'stop_check_invalid'],
+    'final stop rejected with an error that carries no reason': [[new Error('TEST the stop check failed')], 1, 'writes_stopped'],
+    'a host-closed final stop, then one that resolved false': [[hostClosedStop(), false], 2, 'writes_stopped'],
+  };
+  for (const [label, [answers, finalStops, cause]] of Object.entries(cases)) {
+    const op = createOp({ operationId: `demo/artifact/TEST-request-refusal-${Object.keys(cases).indexOf(label)}` });
+    let call = 0;
+    const stopped = async () => {
+      const answer = answers[Math.min(call, answers.length - 1)];
+      call += 1;
+      if (answer instanceof Error) throw answer;
+      return answer;
+    };
+    await w.runCreate(w.boundary(), { stopped })(op, async () => {
+      for (let stop = 0; stop < finalStops; stop += 1) await w.passes.at(-1).finalStop({ phase: 'sign' }).catch(() => {});
+      await w.passes.at(-1).onRequestRefusal(writesStopped());
+    });
+    const state = (await suspensionState(w.world.directory)).filter((item) => item.operationId === op.operationId);
+    assert.deepEqual(state.map((item) => [item.state, item.cause]), [['suspended', cause]], `${label}: ${JSON.stringify(state)}`);
+    assert.equal((await suspensionsOf(w).latest(op.operationId))?.cause, cause, label);
+  }
 });

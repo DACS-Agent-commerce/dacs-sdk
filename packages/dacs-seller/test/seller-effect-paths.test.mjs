@@ -4,13 +4,19 @@
 // The agent's signatures and the answer that carries its Agreement co-signature, through the host's effect boundary.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD, WireError, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { T0, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, evidenceInput, inWalletPass, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerApproval, sellerWalletWorld,
+  spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
+import { approvingChainJournal, causeCodes, heldOperator, holdableStop, journalOverAdapter, journalOverPass, manualSellerApproval,
+  PAYMENT_EVIDENCE_JOURNAL } from './helpers/payment-evidence-test-journals.mjs';
+import { evidenceInput as chainEvidenceInput, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
+import { recordingApproval } from '../../dacs-client/test/helpers/payment-evidence-approval-double.mjs';
 
 // Static imports are all resolved before any module runs, so a module that reaches the client's admission state must be imported
 // after the world helper above has installed the purchase-admission hook.
@@ -18,21 +24,23 @@ const { anchorFixture, signSdkCreate } = await import('./helpers/anchor-isolated
 const { agentFixture, fixtureProposal } = await import('./helpers/seller-agent-isolated-fixture.mjs');
 const { countedKeyRoles } = await import('./helpers/counted-key-roles.mjs');
 const { proposalWireWorld } = await import('./helpers/proposal-wire-world.mjs');
+const { resumeAllSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
 const { PATHS } = await import('./helpers/wire-routes-world.mjs');
+const { contestSettlement } = await import('./helpers/settlement-contest.mjs');
+const { losingNode } = await import('./helpers/lost-write-node.mjs');
 const { MONOTONIC_CLOCK, TEST_BINDING, TEST_PASS_SESSION, integrityRoleOf, readOnlyRoleOf, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { createSellerCreatePass, isSellerCreatePass, lateSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { signInPass, signRetainedInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
 const { createAnswerSigners } = await import('../src/dacs/answer-signers.mjs');
+const { createStopCheck } = await import('../src/kill-switch.mjs');
 const { createSellerAgentClient } = await import('../src/dacs/seller-http.mjs');
 const { createWireContext } = await import('../src/dacs/seller-wire-requests.mjs');
 const { orchestratorFixture } = await import('./helpers/vet-orchestrator-fixture.mjs');
 const { productionFixture } = await import('./helpers/vet-production-fixture.mjs');
 const { contextHostFixture } = await import('./helpers/host-context-client.mjs');
-const { JOB: protocolJob, seller: protocolSeller } = await import('./helpers/protocol-fixture.mjs');
-const { composedVetHost, composedVetHostProcess, vetRecordAnchor } = await import('./helpers/composed-vet-host.mjs');
+const { seller: protocolSeller } = await import('./helpers/protocol-fixture.mjs');
 const { default: Database } = await import('better-sqlite3');
 const { world: wireWorld, proposeJob, identityBody } = await import('./helpers/wire-routes-world.mjs');
-const { authorityReader } = await import('./helpers/wire-authority-fixture.mjs');
 const { SELLER_STATE_SIGNING_DOMAIN } = await import('../src/dacs/seller-durable-state.mjs');
 const { LOCAL: KEY_LOCAL, discoveryPayload, testBinding: keyTestBinding, wire: wireApi } = await import('./helpers/seller-key-fixture.mjs');
 const { TEST_CONNECTION } = await import('./helpers/wire-authority-fixture.mjs');
@@ -47,15 +55,14 @@ const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');
 const { createSellerDurableState } = await import('../src/dacs/seller-durable-state.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary } = await import('../src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await import('../src/dacs/effect-history.mjs');
+const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
 const { createDemDeliveryContext } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { anchorWriteMessage } = await import('../src/dacs/fixture-anchors.mjs');
+const { pauseGate } = await import('./helpers/composed-vet-host.mjs');
+const { EFFECT_ANSWER, JOB_ID, LISTING_WALLET, PUBLISHED, evidenceAt, executeCounts, finalPauseSubcases, heldBefore, inventory, killedDirectory, passOver, railAuthority, settled, stoppingListing } = await import('./helpers/effect-path-controls.mjs');
 
-const JOB_ID = '01M5YKPJG0248H248H248H248H';
 const LISTING_ADDRESS = 'dacs1:listing:fixture-report:1';
 const PASS = Object.freeze({ operationClass: 'job-create', currentAuthorization: () => true });
-const railAuthority = () => ({ trustPhase: 'PA-1', trustPolicyAcceptsPA1: true, registry: { state: 'not-used', entries: [], definitions: [] },
-  inCodeDefinitions: [{ railId: 'demos-native:DEM', railVersion: 1, phaseHandler: 'pay-dem', governanceAnchoring: 'in-code', signatureValid: true }] });
-// The job lanes' publish inputs; the guard and the parameter check refuse before the artifact is read.
 const JOB_LANES = [
   ['commitment', { logicalAddress: `dacs3:commit:${JOB_ID}`, artifactKind: 'FinalityCommitmentRecord', artifact: {} }],
   ['delivery SettlementEvidence', { logicalAddress: `dacs4:evidence:${JOB_ID}`, artifactKind: 'SettlementEvidence', artifact: {} }],
@@ -64,15 +71,18 @@ const JOB_LANES = [
 ];
 
 // The production port finalized over the scripted node, with authority reads counted; `baseline()` zeroes every counter.
-async function finalizedWorld(t) {
+// `options` replace port options.
+async function finalizedWorld(t, options = {}) {
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await walletSessionWorld(t, { countAuthority: true });
+  const world = await walletSessionWorld(t, { countAuthority: true, options });
   const { session } = await world.finalize();
   world.baseline = () => { world.authorityReads = 0; world.node.reads.length = 0; signatures.length = 0; };
   world.effects = () => ({ authorityReads: world.authorityReads, nodeReads: [...world.node.reads], signatures: signatures.length });
   return { world, session, anchor: world.port.artifactAnchor };
 }
 const NOTHING = Object.freeze({ authorityReads: 0, nodeReads: [], signatures: 0 });
+// The host's deployment evidence of a commit no reviewed build has: the publish preflight refuses it before any node read.
+const UNREVIEWED_BUILD = Object.freeze({ readDeploymentEvidence: () => ({ ...shippedBuildEvidence({ endpoint: ENDPOINT, observedAt: T0 }), commit: 'c'.repeat(40) }) });
 // An admitted publish makes one authority read, the node's block read behind the binding check, and then refuses the unqualified
 // deployment, before any nonce read or signature.
 const BINDING_READ_ONLY = Object.freeze({ authorityReads: 1, nodeReads: ['getBlockByNumber'], signatures: 0 });
@@ -115,7 +125,7 @@ test('with the guard off, the Listing and the five job CREATE lanes refuse kit_o
 });
 
 test('a publish without its pass operationClass or currentAuthorization check refuses at publish\'s parameter check, before any read, storing no intent and signing nothing', async (t) => {
-  const { world, anchor } = await finalizedWorld(t);
+  const { world, anchor } = await finalizedWorld(t, UNREVIEWED_BUILD);
   const input = { logicalAddress: LISTING_ADDRESS, artifact: fixtureListing(world.signer, { now: T0 }), artifactKind: 'Listing' };
   world.baseline();
   for (const [label, pass] of [['neither', {}], ['no check', { operationClass: 'job-create' }], ['no class', { currentAuthorization: () => true }],
@@ -128,7 +138,7 @@ test('a publish without its pass operationClass or currentAuthorization check re
 });
 
 test('the Listing publisher passes operationClass job-create and its publication check: over the real session its publish passes publish\'s parameter check and stops at deployment_unqualified, storing no intent, while a publish without them refuses at the parameter check', async (t) => {
-  const { world, anchor } = await finalizedWorld(t);
+  const { world, anchor } = await finalizedWorld(t, UNREVIEWED_BUILD);
   const inputs = [];
   const recording = Object.freeze({ ...anchor, publish: (input) => { inputs.push(input); return anchor.publish(input); } });
   const { publish, draft } = listingPublisher(world, recording);
@@ -156,14 +166,14 @@ test('a runCreate refusal after publish stored its intent makes no CREATE, and t
   const f = await anchorFixture();
   f.controls.runCreate = refusingRunCreate;
   await assert.rejects(f.publish(f.open(), FIXTURE_JOB), { code: 'seller_stopped' });
-  assert.equal(f.captured.length, 0, 'the wallet was never asked');
+  assert.equal(f.captured.length, 1, 'the wallet was asked only for its approval, before the pass');
   assert.deepEqual([...f.journal.rows.values()].map(({ stage }) => stage), ['intent'], 'only the intent is stored');
   f.controls.runCreate = undefined;
   await f.publish(f.open(), FIXTURE_JOB);
-  assert.deepEqual(f.captured.map(({ transaction }) => transaction.content.nonce), [1], 'the retry asked the wallet once, from the nonce the refused attempt never used');
+  assert.deepEqual(f.captured.map(({ transaction }) => transaction.content.nonce), [1, 1], 'the retry asked the wallet once more, from the nonce the refused attempt never used');
 });
 
-test('a runCreate refusal before a retained CREATE\'s resend records no recovery intent and sends nothing, so the one resend stays open for the next read', async () => {
+test('a runCreate stop refusal before a retained CREATE\'s resend leaves the read answering its readback, records no recovery intent and sends nothing, so the one resend stays open for the next read', async () => {
   const f = await anchorFixture({ signRpc: async () => 'TEST-rpc-auth' }), resends = [];
   f.source.binding = async () => ({ disposition: 'pending' });
   f.source.recoverStorageWrite = async ({ signedTransaction }) => { resends.push(signedTransaction.hash); return {}; };
@@ -177,7 +187,7 @@ test('a runCreate refusal before a retained CREATE\'s resend records no recovery
   const { input } = [...f.journal.rows.values()].find((row) => row.input);
   const resend = { resend: true, authorizeResend: () => true };
   f.controls.runCreate = refusingRunCreate;
-  await assert.rejects(f.open().read(input, resend), { code: 'seller_stopped' });
+  assert.equal(typeof (await f.open().read(input, resend)).status, 'string', 'the stopped read answers its readback');
   assert.deepEqual(resends, [], 'nothing was resent');
   assert.equal([...f.journal.rows.keys()].some((key) => key.startsWith('demo/recovery/')), false, 'no recovery intent was recorded');
   f.controls.runCreate = undefined;
@@ -227,8 +237,11 @@ test('an answer that carries a new co-signature is withheld when the stop check 
     assert.equal(w.agreementSignatures(), 1, `${label}: the Agreement was signed once`);
     assert.deepEqual(await laneStates(w.f.effectsDirectory, w.jobId), ['signed'], `${label}: the signature is held, never dispatched`);
     pastLease(w);
+    const suspended = await w.post();
+    assert.deepEqual([suspended.status, suspended.body.error, suspended.body.contribution], [503, 'seller_stopped', undefined], `${label}: the stop suspended the answer, so the next request is refused`);
+    assert.equal((await resumeAllSuspended(w.f.effectsDirectory)).length, 1, `${label}: one operation was suspended`);
     const answered = await w.post();
-    assert.deepEqual([answered.status, answered.body.disposition], [200, 'complete'], `${label}: the next request answers the held signature`);
+    assert.deepEqual([answered.status, answered.body.disposition], [200, 'complete'], `${label}: after an explicit resume the next request answers the held signature`);
     assert.equal(w.agreementSignatures(), 1, `${label}: nothing new was signed`);
     assert.equal((await laneStates(w.f.effectsDirectory, w.jobId)).at(-1), 'dispatch-acknowledged', label);
   }
@@ -242,8 +255,8 @@ test('an agent composed without the host\'s effect boundary refuses at construct
   const integritySigner = integrityRoleOf(effectSigner);
   const history = mkdtempSync(join(tmpdir(), 'TEST-agent-identity-'));
   t.after(() => rmSync(history, { recursive: true, force: true }));
-  const boundaryOver = (connection) => createEffectBoundary({ stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
-    history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK });
+  const boundaryOver = (connection) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding: TEST_BINDING, currentLocal: () => ({ ...connection }), feeCeilingOs: String(WRITE_FEE_CEILING_OS),
+    history: createEffectHistory({ dataDirectory: history }), clock: MONOTONIC_CLOCK, suspensions: createOperationSuspensions({ dataDirectory: history, now: Date.now }) });
   for (const [label, signing] of [
     ['no boundary', { effectSigner, integritySigner }],
     ['an object that is not the host\'s boundary', { effectSigner, integritySigner, effectBoundary: { signPass: () => {} } }],
@@ -313,10 +326,7 @@ test('durable and non-durable simulated fixture anchoring awaits the shared auth
 
   assert.equal((await w.agent.commit({ jobId: JOBS[1] })).status, 'committed');
   const writes = w.anchors.writes.length, authorized = anchorSignatures();
-  hook.beforeAnchor = async () => {
-    const session = w.store.loadSession(JOBS[1]), settlementId = session.paymentWork?.intake?.settlementId ?? session.payment?.settlementId;
-    await w.store.withJob(JOBS[0], () => w.store.bindSettlement(settlementId, JOBS[0], { jobId: JOBS[0], phaseIndex: 2 }));
-  };
+  hook.beforeAnchor = async () => { contestSettlement({ path: join(w.dir, 'seller-state.sqlite'), sign: roles.integritySigner.sign }, JOBS[1]); };
   const contested = await pay(JOBS[1], 'b'.repeat(64)).catch((error) => ({ status: error.code }));
   hook.beforeAnchor = null;
   assert.notEqual(contested.status, 'delivered');
@@ -343,9 +353,11 @@ test('an answer withheld after its co-signature was retained leaves held evidenc
   assert.deepEqual([retried.body.contribution, read.body.contribution], [undefined, undefined], 'no answer carries the held signature');
   assert.deepEqual([retried.body.error, read.body.error], ['seller_stopped', 'seller_stopped']);
   w.f.stop.requested = false;
+  assert.equal((await readState(w)).body.error, 'seller_stopped', 'the stop suspended the answer: the state read stays refused once the stop is lifted');
+  await resumeAllSuspended(w.f.effectsDirectory);
   const state = await readState(w);
   assert.equal(state.status, 200);
-  assert.equal(typeof state.body.contribution?.signature?.value, 'string', 'once admitted, the state read returns the retained signature');
+  assert.equal(typeof state.body.contribution?.signature?.value, 'string', 'after an explicit resume, the state read returns the retained signature');
   assert.equal(w.agreementSignatures(), 1, 'the lost answer made no new Agreement signature');
 });
 
@@ -359,6 +371,8 @@ test('a repeated proposal answered from the completed-answer cache carries its c
   assert.deepEqual([stopped.body.error, stopped.signed, stopped.body.contribution], ['seller_stopped', true, undefined], 'a signed refusal, with no co-signature');
   assert.deepEqual(await laneStates(w.f.effectsDirectory, w.jobId), recorded, 'the refused repeat recorded nothing');
   w.f.stop.requested = false;
+  // The observed stop suspended the answer's operation; an explicit resume clears it.
+  await resumeAllSuspended(w.f.effectsDirectory);
   const repeated = await w.post();
   assert.deepEqual([repeated.status, repeated.text], [200, first.text], 'the completed answer, as it was first sent');
   assert.deepEqual((await laneStates(w.f.effectsDirectory, w.jobId)).slice(recorded.length), ['dispatch-started', 'dispatch-acknowledged']);
@@ -422,6 +436,7 @@ test('a first proposal answer and a recovered one are written inside their answe
   changeBeforeAnswerWritten(recovered, (w) => { w.f.stop.requested = true; });
   assert.equal((await recovered.post()).body.error, 'seller_stopped');
   recovered.f.stop.requested = false;
+  await resumeAllSuspended(recovered.f.effectsDirectory);
   pastLease(recovered);
   const atRecovered = watchResponses(recovered);
   const answered = await recovered.post();
@@ -499,13 +514,9 @@ for (const [label, change, refusal] of [
 
 // ---- The Listing, Vet and presentation signatures and the seller's answers through the boundary ----
 
-const LISTING_WALLET = Object.freeze({ claim: protocolSeller.claim, signBytes: protocolSeller.signBytes });
-const PUBLISHED = 'TEST_published';
 const historyOf = (directory) => createEffectHistory({ dataDirectory: directory });
 const listingLanes = (directory) => { try { return readdirSync(join(directory, 'effects')).filter((name) => name.startsWith('listing-signature-')).sort(); } catch { return []; } };
 const statesOf = async (directory, lane) => (await historyOf(directory).read(lane)).map((record) => record.state);
-const codesOf = (error) => { const codes = []; for (let link = error; link; link = link.cause ?? link.errors?.[0]) codes.push(link.code); return codes; };
-const settled = (promise) => promise.then((value) => ({ value }), (error) => ({ error, codes: codesOf(error) }));
 // Asserts that `promise` rejects with `code` somewhere in its cause chain (the Listing core wraps its callbacks' errors).
 const rejectsWith = async (promise, code, label) => {
   const { value, codes = [] } = await settled(promise);
@@ -518,18 +529,6 @@ function manualClock() {
   const timers = new Set();
   return { now: () => now, after(ms, callback) { const timer = { at: now + ms, callback }; timers.add(timer); return () => timers.delete(timer); },
     advance(ms) { now += ms; for (const timer of [...timers].sort((a, b) => a.at - b.at)) if (timer.at <= now && timers.delete(timer)) timer.callback(); } };
-}
-
-// A Listing publisher over `runCreate` whose anchor ends each publication at publish, after its signature; `sign` is the wallet's.
-function stoppingListing(runCreate, { now = T0, sign = (bytes) => LISTING_WALLET.signBytes(bytes) } = {}) {
-  const counts = { signs: 0, publishes: 0, signed: [] };
-  const anchor = { publish: async () => { counts.publishes++; throw Object.assign(new Error('TEST the publication ends at publish'), { code: PUBLISHED }); },
-    read: async () => ({ status: 'absent' }), verifyReceipt: async () => 'invalid' };
-  const publish = createDevnetDemoListingPublisher({ anchor, runCreate, scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority,
-    sign: async (bytes, options) => { counts.signs++; counts.signed.push(Buffer.from(bytes)); return sign(bytes, options); } });
-  const draft = fixtureListing(LISTING_WALLET, { now });
-  delete draft.signature;
-  return { publish, draft, counts };
 }
 
 test('the Listing signature and the identity presentation are retained by signPass: each leaves one signed record with the signed bytes on its lane before the call returns, a second call for the same Listing returns those bytes with zero signer calls, a refusal after the signature keeps the signed record and adds signed-held, a signer that has not answered within 10 s on the test clock refuses eb_sign_timeout and retains nothing, and a signer that answers after the pass window but within its own 10 s is retained and refused stop_check_timeout with signed-held, after which the Listing retry reuses it with zero signer calls; two Listing drafts use two lanes; the Vet component signatures add no effect-history record', async (t) => {
@@ -554,27 +553,33 @@ test('the Listing signature and the identity presentation are retained by signPa
   await rejectsWith(heldListing.publish(heldListing.draft), 'seller_stopped');
   assert.deepEqual(await statesOf(held.dataDirectory, listingLanes(held.dataDirectory)[0]), ['signed', 'signed-held'], 'a refusal after the signature keeps it and records signed-held');
   stop = false;
+  await rejectsWith(heldListing.publish(heldListing.draft), 'seller_stopped');
+  assert.equal(heldListing.counts.signs, 1, 'the stop suspended the Listing signature: the retry is refused and signs nothing');
+  await resumeAllSuspended(held.dataDirectory);
   await rejectsWith(heldListing.publish(heldListing.draft), PUBLISHED);
-  assert.equal(heldListing.counts.signs, 1, 'the retry reused the held signature');
+  assert.equal(heldListing.counts.signs, 1, 'after an explicit resume the retry reused the held signature');
 
   const late = manualClock(), timing = testEffectBoundary({ clock: late });
-  let called = false;
-  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called = true; return new Promise(() => {}); } });
+  let called = false, notifyCall;
+  const signerCalled = new Promise((resolve) => { notifyCall = resolve; });
+  const silent = stoppingListing(testRunCreate({ effectBoundary: timing.effectBoundary }).runCreate, { sign: () => { called = true; notifyCall(); return new Promise(() => {}); } });
   const timedOut = settled(silent.publish(silent.draft));
-  for (let turn = 0; turn < 200 && !called; turn++) await new Promise((resolve) => setImmediate(resolve));
+  await Promise.race([signerCalled, timedOut]);
   assert.equal(called, true, 'the signer was called');
   late.advance(10_000);
   assert.ok((await timedOut).codes.includes('eb_sign_timeout'), `refused eb_sign_timeout: ${(await timedOut).codes}`);
   assert.deepEqual(listingLanes(timing.dataDirectory).length === 0 ? [] : await statesOf(timing.dataDirectory, listingLanes(timing.dataDirectory)[0]), [], 'nothing was retained');
 
   const between = manualClock(), window = testEffectBoundary({ clock: between });
-  let lateStart = true, answer;
+  let lateStart = true, answer, notifyWaiting;
+  const signerWaiting = new Promise((resolve) => { notifyWaiting = resolve; });
   // The session pass starts 6 s into the kit pass window, so the signer is called inside the window and answers 5 s later, after it ends.
   const session = { ...TEST_PASS_SESSION, runInEffectPass: async (handle, work) => { if (lateStart) { lateStart = false; between.advance(6_000); } return TEST_PASS_SESSION.runInEffectPass(handle, work); } };
   const { runCreate: betweenRunCreate } = createSellerCreatePass({ effectBoundary: window.effectBoundary, session, stopped: () => false, feeCeilingOs: String(WRITE_FEE_CEILING_OS), clock: between });
-  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { answer = () => resolve(LISTING_WALLET.signBytes(bytes)); }) });
+  const slow = stoppingListing(betweenRunCreate, { sign: (bytes) => new Promise((resolve) => { answer = () => resolve(LISTING_WALLET.signBytes(bytes)); notifyWaiting(); }) });
   const outcome = settled(slow.publish(slow.draft));
-  for (let turn = 0; turn < 200 && answer === undefined; turn++) await new Promise((resolve) => setImmediate(resolve));
+  await Promise.race([signerWaiting, outcome]);
+  assert.equal(typeof answer, 'function', 'the signer is waiting for its answer');
   between.advance(5_000);
   answer();
   assert.ok((await outcome).codes.includes('stop_check_timeout'), `refused stop_check_timeout: ${(await outcome).codes}`);
@@ -657,7 +662,7 @@ test('the Vet provider, the Listing publisher and the signature helpers refuse a
   await assert.rejects(lateSellerCreatePass(() => async () => {})(op(issued), () => {}), TypeError, 'a late-bound pass that resolves an unissued runCreate refuses at call');
 });
 
-test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a signer that has no read-only role, and the host with a signer that lacks one of the three roles each throw a TypeError before anything is opened', async (t) => {
+test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a signer that has no read-only role, and the host with a signer that lacks one of the three roles each throw a TypeError before any state of the host itself is opened', async (t) => {
   const agent = await agentFixture({ memory: true });
   t.after(() => agent.close());
   const durableDirectory = join(mkdtempSync(join(tmpdir(), 'TEST-three-roles-')), 'seller');
@@ -671,7 +676,7 @@ test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a s
   const bindings = [];
   const watched = { ...store, bind: (input) => { bindings.push(input); return store.bind(input); } };
   assert.throws(() => createWireContext({ binding, tp1Network: { connection: () => ({ ...TEST_CONNECTION }) }, signer: { claim: protocolSeller.claim, sign: protocolSeller.signBytes },
-    effectBoundary: w.effectBoundary, journal, store: watched, ready: () => true, now: w.clock, agent: w.agent, requireDelegation: false, readCommitmentReceipt }), TypeError);
+    effectBoundary: w.effectBoundary, journal, store: watched, ready: () => true, stopped: () => false, now: w.clock, agent: w.agent, requireDelegation: false, readCommitmentReceipt }), TypeError);
   assert.deepEqual(bindings, [], 'the wire context bound no store');
 
   const host = await contextHostFixture(t);
@@ -680,7 +685,9 @@ test('createSellerAgent without readOnlyAnswerSigner, createWireContext with a s
     const partial = { ...signer };
     delete partial[missing];
     await assert.rejects(host.start({ signer: partial }), { name: 'TypeError', message: /signing roles \(sign, integritySigner and readOnlyAnswerSigner\)/ }, missing);
-    assert.deepEqual(readdirSync(host.dataDirectory), [], `${missing}: the host opened nothing, the state lock included`);
+    // The factory ran under the lock and opened the payment-evidence journal; the refusal closes it and releases the lock, and the host opened nothing of its own.
+    assert.deepEqual(readdirSync(host.dataDirectory).sort(), ['TEST-payment-evidence.sqlite', 'holders'], `${missing}: only the factory's journal and the lock's holders entry remain`);
+    assert.equal(existsSync(join(host.dataDirectory, 'seller-state.lock')), false, `${missing}: the lock was released`);
   }
 });
 
@@ -719,33 +726,7 @@ const REFUSED_RECORDS = [
   ['an approved-but-refused record', { ...TP1_APPROVED_IDENTITY_RECORD, refused: true }],
 ];
 const forgedBinding = (record) => ({ ...structuredClone(TEST_BINDING), recordDigest: core.sha256Hex(core.canonicalize(record)) });
-const EFFECT_ANSWER = Object.freeze({ request: { path: PATHS.proposals, jobId: JOB_ID }, status: 200, text: '{"disposition":"complete"}' });
 
-// Each seller inventory path of this composition over `pass` (`{ runCreate, effectBoundary, binding }`): `attempt()` runs the path once,
-// `signatures()` counts its cryptographic signer calls and `transmissions()` its wallet requests or POSTs.
-async function inventory(t, pass) {
-  const listing = stoppingListing(pass.runCreate);
-  const vet = await orchestratorFixture(t);
-  const provider = vet.provider({ runCreate: pass.runCreate });
-  const presentation = productionFixture();
-  t.after(() => presentation.base.close());
-  presentation.config.runCreate = pass.runCreate;
-  const answerSigns = { count: 0 };
-  const roles = { claim: protocolSeller.claim, sign: (bytes) => { answerSigns.count++; return protocolSeller.signBytes(bytes); }, readOnlyAnswerSigner: readOnlyRoleOf(protocolSeller) };
-  const answers = createAnswerSigners({ roles, effectBoundary: pass.effectBoundary, binding: pass.binding, local: () => ({ ...TEST_CONNECTION }) });
-  return [
-    { label: 'the Listing publication', attempt: () => settled(listing.publish(listing.draft)), signatures: () => listing.counts.signs, transmissions: () => listing.counts.publishes },
-    { label: 'the Vet component signatures through the provider\'s resolveBuyer', attempt: () => settled(provider.resolveBuyer(vet.input, { writable: () => true })),
-      signatures: () => vet.controls.signatures.length, transmissions: () => vet.controls.creates.length },
-    { label: 'the identity presentation', attempt: () => settled(presentation.run()), signatures: () => presentation.controls.signs, transmissions: () => presentation.local.writes.length },
-    { label: 'an effect-route answer', attempt: () => settled(answers.signAnswer(EFFECT_ANSWER, (signer) => signer.sign(Buffer.from('TEST-answer')))), signatures: () => answerSigns.count, transmissions: () => 0 },
-  ];
-}
-const passOver = ({ binding = TEST_BINDING, stopped = () => false } = {}) => {
-  const { effectBoundary } = testEffectBoundary({ binding, stopped });
-  return { effectBoundary, binding, runCreate: testRunCreate({ effectBoundary, stopped }).runCreate };
-};
-// The kit client's returned method over a counting fetch that answers 200.
 const countingClient = () => {
   const posts = { count: 0 };
   const client = createSellerAgentClient({ url: 'http://127.0.0.1:1', fetchImpl: async () => { posts.count++; return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }); } });
@@ -757,6 +738,7 @@ test('zero signatures and transmissions on every seller inventory path, returned
   const conditions = [
     ...REFUSED_RECORDS.map(([label, record]) => [label, () => passOver({ binding: forgedBinding(record) }), () => {}]),
     ['the stop flag set before the call', () => passOver({ stopped: () => true }), () => {}],
+    ['a KILL file present before the call', () => passOver({ stopped: createStopCheck(killedDirectory(t)) }), () => {}],
     ['a re-hold', () => passOver(), () => guard.setKitOperationGuardForTest('off')],
   ];
   for (const [condition, makePass, before] of conditions) {
@@ -774,7 +756,42 @@ test('zero signatures and transmissions on every seller inventory path, returned
     }
     guard.setKitOperationGuardForTest('testnet-tp1');
   }
+  await paymentEvidenceRefusals(t);
 });
+
+// The payment-evidence entries of the inventory: the journal's ensureEvidence (signature and send) and the pass's signature and
+// send, for each refused record and after a re-hold, over the real wallet; then the session's journal with its stop flag set.
+async function paymentEvidenceRefusals(t) {
+  const signatures = await spyTransactionSignatures(t.mock), signal = new AbortController().signal, authorize = () => true;
+  const conditions = [...REFUSED_RECORDS.map(([label, record]) => [label, record]), ['a re-hold', null]];
+  for (const [condition, record] of conditions) {
+    const world = await sellerWalletWorld(t), input = evidenceInput(world), ledger = world.approval;
+    const binding = record === null ? world.admission.binding : { ...structuredClone(world.admission.binding), recordDigest: core.sha256Hex(core.canonicalize(record)) };
+    const { journal, pass } = journalOverPass(world, { binding });
+    if (record === null) guard.setKitOperationGuardForTest('off');
+    const entries = { ensureEvidence: () => evidenceAt(journal, input), 'paymentEvidence.signCreate': () => pass.signCreate(input, { signal, approval: STAND_IN_HOLD, authorize }),
+      'paymentEvidence.broadcast': () => pass.broadcast(STAND_IN_RETAINED, { signal, approval: STAND_IN_HOLD, authorize, jobId: input.jobId }) };
+    for (const [entry, run] of Object.entries(entries)) assert.ok((await settled(run())).error, `${condition}, ${entry}: refused`);
+    guard.setKitOperationGuardForTest('testnet-tp1');
+    assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 }, `${condition}: zero signatures and transmissions`);
+    // The approval is asked ahead of the pass, outside every fence; under a refused record the pass then refuses and the hold is released unused.
+    const asked = record === null ? { asked: 0, released: 0 } : { asked: 1, released: 1 };
+    assert.deepEqual({ asked: ledger.prepared.length, released: releasesOf(ledger, 'TEST-ledger-1') }, asked, `${condition}: approvals`);
+    await world.wallet.close();
+  }
+  // The session's journal over each stop: the in-process flag, and the data directory's real KILL file read by the kit's check.
+  for (const stop of ['the stop flag', 'a KILL file']) {
+    let stopped = false;
+    const stopping = await walletSessionWorld(t);
+    const { session } = await stopping.finalize(stop === 'the stop flag' ? () => stopped : createStopCheck(stopping.directory));
+    if (stop === 'the stop flag') stopped = true;
+    else writeFileSync(join(stopping.directory, 'KILL'), '');
+    const input = evidenceInput({ wallet: session });
+    for (const run of [() => evidenceAt(session.paymentEvidence, input), () => session.paymentEvidence.anchorEvidence(input)]) assert.ok((await settled(run())).error, `${stop} refuses`);
+    assert.deepEqual({ signatures: signatures.length, asked: stopping.options.approve.retained.prepared.length, ...executeCounts(stopping.node) },
+      { signatures: 0, asked: 0, confirmTx: 0, broadcastTx: 0 }, `with ${stop} set nothing is asked, signed or sent`);
+  }
+}
 
 test('the approved record signs and transmits on every seller inventory path', async (t) => {
   for (const row of await inventory(t, passOver())) {
@@ -785,6 +802,20 @@ test('the approved record signs and transmits on every seller inventory path', a
   const { posts, client } = countingClient();
   await client.propose({});
   assert.equal(posts.count, 1, 'the kit client\'s returned method sends');
+
+  // The payment-evidence lane: the journal signs and sends once, and so do the pass's four members called in turn.
+  const signatures = await spyTransactionSignatures(t.mock), signal = new AbortController().signal, authorize = () => true;
+  for (const through of ['the journal', 'the pass']) {
+    const world = await sellerWalletWorld(t), input = evidenceInput(world), { journal, pass } = journalOverPass(world), before = signatures.length;
+    if (through === 'the journal') await evidenceAt(journal, input);
+    else {
+      const signed = await pass.signCreate(input, { signal, approval: (await pass.approveAhead(input, { signal, authorize })).approval, authorize });
+      const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
+      await pass.broadcast(retained, { signal, approval: (await pass.approveSendAhead(retained, { signal, authorize })).approval, authorize, jobId: input.jobId });
+    }
+    assert.deepEqual({ signatures: signatures.length - before, ...executeCounts(world.node) }, { signatures: 1, confirmTx: 1, broadcastTx: 1 }, `${through}: signed and sent once`);
+    await world.wallet.close();
+  }
 });
 
 test('with the guard off, every seller effect path refuses kit_operation_guard_off before any read; effect, permitted read-only and integrity signatures are counted separately', async (t) => {
@@ -802,17 +833,27 @@ test('with the guard off, every seller effect path refuses kit_operation_guard_o
   const { posts, client } = countingClient();
   const op = { runCreate, operationId: 'TEST-off', lane: 'TEST-off', operationClass: 'job-create', currentAuthorization: () => true };
   const discoveryBinding = await keyTestBinding();
+  // The payment-evidence lane, built while the guard is on: the pass's and the wallet adapter's four effect members, and the journal's entries.
+  const evidenceWorld = await sellerWalletWorld(t), evidence = evidenceInput(evidenceWorld), { journal: evidenceJournal, pass: evidencePass } = journalOverPass(evidenceWorld);
+  const evidenceCall = { signal: new AbortController().signal, approval: STAND_IN_HOLD, authorize: () => true, jobId: evidence.jobId };
+  const evidenceReads = evidenceWorld.node.reads.length;
   guard.setKitOperationGuardForTest('off');
   const refusals = {
     'agreementContextProvider.resolveBuyer': () => provider.resolveBuyer(f.input, { writable: () => true }),
     'agreementContextProvider.recoverBuyer': () => provider.recoverBuyer(f.input),
     'agreementContextProvider.resolveSeller': () => provider.resolveSeller(f.sellerRequest()),
+    'agreementContextProvider.resumeWithheldVet': () => provider.resumeWithheldVet(f.input, { writable: () => true, admitResume: async () => assert.fail('TEST the guard refuses before any proof is used') }),
     createDevnetDemoListingPublisher: () => listing(fixtureListing(LISTING_WALLET, { now: T0 })),
     'signRetainedInPass (effectBoundary)': () => signRetainedInPass(op, async () => roles.effectSigner.sign(Buffer.from('TEST'))),
     'signInPass (effectBoundary)': () => signInPass(op, roles.effectSigner.sign, Buffer.from('TEST')),
     'signAnswer (effectBoundary)': () => answers.signAnswer(EFFECT_ANSWER, (signer) => signer.sign(Buffer.from('TEST-answer'))),
     ...Object.fromEntries(['propose', 'agreementState', 'commit', 'submitPayment', 'bundleRequest', 'countersign', 'confirmBuyerCopy', 'agreementContext', 'contextChallenge']
       .map((method) => [`sellerAgentClient.${method}`, () => client[method]({})])),
+    ...Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast'].flatMap((member) => [
+      [`paymentEvidence.${member}`, () => evidencePass[member](evidence, evidenceCall)],
+      [`paymentEvidenceAdapter.${member}`, () => evidenceWorld.wallet.paymentEvidenceAdapter[member](evidence, evidenceCall)]])),
+    ...Object.fromEntries(['anchorEvidence', 'ensureEvidence', 'reconcilePaymentEvidence']
+      .map((entry) => [entry, () => evidenceJournal[entry]({ ...evidence, expectedJournalId: evidenceJournal.journalId, authorize: () => true })])),
   };
   for (const [entry, run] of Object.entries(refusals)) {
     const outcome = await settled(Promise.resolve().then(run));
@@ -820,10 +861,24 @@ test('with the guard off, every seller effect path refuses kit_operation_guard_o
   }
   assert.deepEqual({ ...reads, posts: posts.count, effect: roles.counts.effect }, { store: 0, scans: 0, posts: 0, effect: 0 },
     'refused before any read, POST or signature');
+  assert.deepEqual({ nodeReads: evidenceWorld.node.reads.length - evidenceReads, asked: evidenceWorld.approval.prepared.length }, { nodeReads: 0, asked: 0 },
+    'the payment-evidence entries refused before any read or approval');
   roles.integritySigner.sign(Buffer.concat([Buffer.from(SELLER_STATE_SIGNING_DOMAIN), Buffer.from('TEST-journal-record')]));
   await (await roles.readOnlyAnswerSigner({ purpose: 'discovery', binding: discoveryBinding, local: KEY_LOCAL }))
     .sign(wireApi.discoverySigningBytes(discoveryPayload(discoveryBinding, { seller: roles.key.claim })));
   assert.deepEqual(roles.counts, { effect: 0, integrity: 1, readOnly: 1 }, 'while off the integrity role signs journal bytes and the read-only role a ready:false document, each counted on its own');
+});
+
+test('with the guard off, the seller wallet\'s withheld-broadcast reopen refuses register, registerListingSignedHeld and reopen with kit_operation_guard_off and reads nothing from the node, while its eligibility read still answers', async (t) => {
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  const world = await sellerWalletWorld(t), { withheldReopen } = world.wallet, reads = world.node.reads.length;
+  const scope = { operationId: 'TEST-no-operation', lane: 'TEST-no-lane', hash: '0'.repeat(64) };
+  guard.setKitOperationGuardForTest('off');
+  assert.throws(() => withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization: () => true }), { code: 'kit_operation_guard_off' });
+  assert.throws(() => withheldReopen.registerListingSignedHeld({ ...scope, operationClass: 'job-create', currentAuthorization: () => true }), { code: 'kit_operation_guard_off' });
+  await assert.rejects(withheldReopen.reopen({ capability: {}, signRpc: () => 'TEST-rpc-signature' }), { code: 'kit_operation_guard_off' });
+  assert.equal((await withheldReopen.eligibility(scope)).status, 'unavailable', 'the read answers for an operation with no history');
+  assert.equal(world.node.reads.length, reads, 'nothing was read from the node');
 });
 
 test('the kit\'s createSellerAgentClient refuses authentication at construction, and a client built while admitted sends zero POSTs after a re-hold', async (t) => {
@@ -868,196 +923,413 @@ test('read-only and refusal answers are signed after the binding check only, thr
   });
 });
 
-// A pass whose authority reads and stop checks can each be paused at a chosen call: `gate.pause('authority' | 'stop', at)` holds that
-// call until `gate.resume()`; `gate.closed` makes the authority refuse and `gate.stop` makes the stop check answer true.
-async function pausablePass() {
-  const reader = authorityReader();
-  const gate = { calls: { authority: 0, stop: 0 }, at: null, held: null, closed: false, stop: false,
-    pause(kind, at) { this.calls = { authority: 0, stop: 0 }; this.at = { kind, at }; },
-    resume() { const held = this.held; this.held = null; held?.(); } };
-  const hold = async (kind) => { gate.calls[kind] += 1; if (gate.at?.kind === kind && gate.at.at === gate.calls[kind]) await new Promise((resume) => { gate.held = resume; }); };
-  const readAuthority = async (scope) => {
-    await hold('authority');
-    if (gate.closed) throw new WireError('tp1_participant_refused', 503, undefined, new Error('TEST authority closed'));
-    return reader(scope);
-  };
-  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority });
-  const stopped = async () => { await hold('stop'); return gate.stop; };
-  const { effectBoundary } = testEffectBoundary({ binding, stopped });
-  return { gate, binding, effectBoundary, runCreate: testRunCreate({ effectBoundary }).runCreate };
+const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller host or this journal is closing: this call did not send the signed, kept evidence CREATE; '
+  + 'it keeps the seller wallet reserved until it executes, and an authorized claim can send it';
+const GATE_REFUSED = 'the effect gate refused; nothing was signed or sent';
+const PASSIVE_PENDING = 'the original demo CREATE has no authenticated inclusion readback (pending: no reason)';
+// The wait between the first send of a CREATE and the first time its same bytes may go out again.
+const FIRST_GAP_MS = 600_000;
+const lifetimeMargin = 3000, delegationMargin = 4000;
+
+// The payment-evidence leg over the production port, a fresh world per subcase, every count scoped to the job's evidence CREATE.
+async function paymentEvidenceLeg(t) {
+  const { paymentEvidenceHostWorld, evidenceCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
+  await t.test('issuance and reclamation: an approval taken and spent, and an unused one released', async (t) => {
+    await t.test('the claim ends unsigned', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      hold.release(otherChain());
+      assert.equal((await claim).status, 'held');
+      assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released']);
+    });
+    await t.test('the claim signs', async (t) => {
+      const world = await paymentEvidenceHostWorld(t, { purchases: 2 });
+      const [one, two] = world.jobs;
+      assert.equal((await one.claim(await one.pay())).status, 'payment-evidenced');
+      // The signer's next reservation ends the executed one, and settles its approval spent.
+      assert.equal((await two.claim(await two.pay())).status, 'payment-evidenced');
+      assert.deepEqual(world.ledgerLines(one.jobId).map((line) => line.outcome), ['spent']);
+    });
+  });
+
+  await t.test('rollback: the round that needs the operator\'s approval is rolled back and redone after it', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
+    const [job] = world.jobs, txHash = await job.pay(), asked = world.nextAsk(job.jobId), claim = job.claim(txHash);
+    await asked;
+    assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).evidenceRows], [0, 0], 'round 1 signed and kept nothing');
+    world.answer(job.jobId, true);
+    assert.equal((await claim).status, 'payment-evidenced');
+    assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).evidenceRows], [1, 1]);
+  });
+
+  await t.test('closure: a close during the signature pass, during the send pass, and after the signature', async (t) => {
+    await t.test('a held signature pass', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      const closing = world.host.close();
+      hold.release();
+      assert.equal((await claim).status, 'held');
+      await closing;
+      assert.equal(world.counts(job.jobId).transactionSignatures, 0);
+      assert.deepEqual(world.ledgerLines(job.jobId).map((line) => line.outcome), ['released'], 'the hold was taken and released once');
+      const { anchorError } = await world.work(job);
+      assert.deepEqual([anchorError.code, anchorError.message], ['operator_closing', GATE_REFUSED], 'the gate\'s own refusal, which does not say a CREATE was kept');
+      assert.equal((await job.claim(txHash)).status, 'payment-evidenced');
+      assert.equal(world.ledgerLines(job.jobId).length, 2, 'asked once more');
+      assert.deepEqual([world.counts(job.jobId).transactionSignatures, world.counts(job.jobId).broadcasts], [1, 1]);
+    });
+    await t.test('a held send pass', async (t) => {
+      const world = await paymentEvidenceHostWorld(t);
+      const [job] = world.jobs, txHash = await job.pay(), hold = world.holdNext(evidenceCut('confirm', txHash));
+      const claim = job.claim(txHash);
+      await hold.reached;
+      const closing = world.host.close();
+      hold.release();
+      await claim;
+      await closing;
+      assert.deepEqual([world.counts(job.jobId).confirms, world.counts(job.jobId).broadcasts], [1, 1], 'the send runs and the close finishes after it');
+    });
+    await t.test('a signature already past its last check', async (t) => {
+      let closing = null, world;
+      // Runs after the inner signature and before the bytes are stored; the close is started, not awaited.
+      const closeAfterSignature = (transaction) => {
+        if (closing === null && world !== undefined && transaction.content.data[1].metadata.logicalAddress === world.evidenceAddress(world.jobs[0].jobId)) closing = world.host.close();
+      };
+      await spyTransactionSignatures(t.mock, closeAfterSignature);
+      world = await paymentEvidenceHostWorld(t, { purchases: 2 });
+      const [one, two] = world.jobs, txHash = await one.pay();
+      assert.equal((await one.claim(txHash)).status, 'held');
+      await closing;
+      const prepared = world.ledgerLines(one.jobId).length;
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).evidenceRows, world.counts(one.jobId).broadcasts], [1, 1, 0]);
+      assert.equal(prepared, 1, 'no send ask was made after the signature');
+      const { anchorError } = await world.work(one);
+      assert.deepEqual([anchorError.code, anchorError.message], ['operator_closing', KEPT_UNSENT]);
+      await world.reopen();
+      const otherTx = await two.pay();
+      assert.equal((await two.claim(otherTx)).status, 'held');
+      assert.equal((await world.work(two)).anchorError.code, 'signer_lane_busy');
+      assert.deepEqual([world.ledgerLines(two.jobId).length, world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).broadcasts], [0, 0, 0]);
+      assert.equal((await one.claim(txHash)).status, 'payment-evidenced');
+      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).broadcasts], [1, 1], 'the kept bytes are sent once, with no new signature');
+      assert.equal((await two.claim(otherTx)).status, 'payment-evidenced');
+      assert.deepEqual([world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).broadcasts], [1, 1]);
+    });
+  });
+
+  await t.test('restart: a reopen sends nothing new', async (t) => {
+    const world = await paymentEvidenceHostWorld(t);
+    const [job] = world.jobs;
+    assert.equal((await job.claim(await job.pay())).status, 'payment-evidenced');
+    const effects = () => world.events.filter((event) => event.kind !== 'request' || event.stage === 'broadcastTx').length;
+    const before = effects();
+    await world.reopen();
+    assert.equal(effects(), before, 'no transaction or RPC-authentication signature and no broadcastTx');
+  });
 }
 
-// The paths whose final checks are paused outside the composed host: each `make(pass)` gives `{ attempt(), signatures(), onSign(hook), restart? }`.
-// The presentation runs over the production Vet fixture, the Listing over the isolated anchor with an issued runCreate, and the answer
-// signer over a boundary whose stop check can be paused (the host's own stop check is the process-wide stop flag, which a test cannot hold).
-const PAUSED_PATHS = [
-  ['the identity presentation', async (t, pass) => {
-    const p = productionFixture();
-    t.after(() => p.base.close());
-    p.config.runCreate = pass.runCreate;
-    const signBytes = p.config.wallet.signBytes;
-    let hook = null;
-    p.config.wallet.signBytes = (bytes, request) => { if (Buffer.from(bytes).toString().startsWith('dacs-bundle-presentation:v1:')) hook?.(bytes); return signBytes(bytes, request); };
-    return { attempt: () => settled(p.run()), signatures: () => p.controls.presentationSigns, onSign: (next) => { hook = next; } };
-  }],
-  ['the Listing signature', async (t, pass) => {
-    let hook = null;
-    const listing = stoppingListing(pass.runCreate, { sign: (bytes) => { hook?.(bytes); return LISTING_WALLET.signBytes(bytes); } });
-    return { attempt: () => settled(listing.publish(listing.draft)), signatures: () => listing.counts.signs, onSign: (next) => { hook = next; },
-      restart: () => settled(listing.publish(listing.draft)) };
-  }],
-  ['an effect-route answer', async (t, pass) => {
-    let hook = null, count = 0;
-    const roles = { claim: protocolSeller.claim, sign: (bytes) => { count++; hook?.(bytes); return protocolSeller.signBytes(bytes); }, readOnlyAnswerSigner: readOnlyRoleOf(protocolSeller) };
-    const answers = createAnswerSigners({ roles, effectBoundary: pass.effectBoundary, binding: pass.binding, local: () => ({ ...TEST_CONNECTION }) });
-    return { attempt: () => settled(answers.signAnswer(EFFECT_ANSWER, (signer) => signer.sign(Buffer.from('TEST-answer')))), signatures: () => count, onSign: (next) => { hook = next; } };
-  }],
-];
-
-// The composed host's context admission row for `jobId`: `contextRow` reads its state, `moveContextRow` rewrites its record as another
-// writer of the store would (a reclaimed attempt, or a compensation that advances its revision).
-const HOST_JOB = protocolJob, NEXT_HOST_JOB = '01J8N4YV7YVYQ4DB7M8T4C7W0B';
-const transportStore = (directory, options) => new Database(join(directory, 'transport', 'transport.sqlite'), options);
-const contextRow = (directory, jobId = HOST_JOB) => {
-  const db = transportStore(directory, { readonly: true });
-  try { return db.prepare('SELECT state FROM kit_context_admissions WHERE jobId = ?').get(jobId)?.state ?? null; } finally { db.close(); }
-};
-const moveContextRow = (directory, change, jobId = HOST_JOB) => {
-  const db = transportStore(directory);
-  try {
-    const next = change(JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record));
-    db.prepare('UPDATE kit_context_admissions SET state = ?, rev = ?, record = ? WHERE jobId = ?').run(next.state, next.rev, JSON.stringify(next), jobId);
-  } finally { db.close(); }
-};
-// Resolves once `gate` holds a call, and fails when the request ends first.
-const heldBefore = async (gate, request, name) => {
-  let ended = false;
-  void request.then(() => { ended = true; }, () => { ended = true; });
-  while (gate.held === null && !ended) await new Promise((resolve) => setImmediate(resolve));
-  assert.notEqual(gate.held, null, `${name}: paused at its final await`);
-};
-
-test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and the CREATE-lane matrix included', async (t) => {
-  // The composed host over the real Vet provider, its buyer through the real challenge and context routes. The control finds the final
-  // authority read and final stop check of the first Vet component signature's pass, and the final authority read of the context answer's.
-  const control = await composedVetHost(t), started = await control.start(), finals = { vet: null, answer: null };
-  control.gate.pause('none', 0);
-  control.hooks.onSign = () => { finals.vet ??= { ...control.gate.calls }; };
-  control.hooks.onEffect = () => { if (control.signatures.length === 2) finals.answer ??= { ...control.gate.calls }; };
-  const answered = await started.buyer.requestContext();
-  assert.deepEqual([answered.status, control.signatures.length], [200, 2], `the control signs both Vet records and answers: ${answered.text}`);
-  assert.ok(finals.vet.authority >= 1 && finals.vet.stop >= 1 && finals.answer.authority > finals.vet.authority, 'the control reached each signer after its checks');
-
-  for (const kind of ['authority', 'stop']) {
-    const subcases = [
-      ['the unchanged authorized control', null, null],
-      ['closure', (w) => { if (kind === 'authority') w.gate.closed = true; else w.gate.stop = true; }, kind === 'authority' ? 'tp1_participant_refused' : 'seller_stopped'],
-      ['issuance and reclamation', (w) => moveContextRow(w.dataDirectory, (row) => ({ ...row, attempt: row.attempt + 1 })), 'not-pending'],
-      ['rollback', (w) => moveContextRow(w.dataDirectory, (row) => ({ ...row, state: 'compensating', rev: row.rev + 1 })), 'not-pending'],
-    ];
-    for (const [subcase, change, code] of subcases) {
-      const name = `the Vet component signature through the composed host, final ${kind} await, ${subcase}`;
-      const w = await composedVetHost(t), { buyer } = await w.start();
-      w.gate.pause(kind, finals.vet[kind]);
-      const request = buyer.requestContext();
-      await heldBefore(w.gate, request, name);
-      change?.(w);
-      w.gate.resume();
-      const answer = await request;
-      if (change === null) {
-        assert.deepEqual([answer.status, w.signatures.length], [200, 2], `${name}: signs both Vet records and answers`);
-        continue;
-      }
-      // A closed authority grants no signature at all: the read-only role checks it too, so that refusal goes out unsigned.
-      const signedRefusal = !(subcase === 'closure' && kind === 'authority');
-      assert.deepEqual([answer.status >= 400, answer.signed, w.signatures.length], [true, signedRefusal, 0], `${name}: a refusal and no signature: ${answer.text}`);
-      assert.ok((await w.failedSteps()).includes(code), `${name}: the Vet step keeps ${code}, got ${await w.failedSteps()}`);
-    }
-
-    // Restart: the host process is killed at the final await; the host started again over its data directory and party Vet store fences the
-    // attempt at its startup sweep and signs nothing for it, and the next purchase signs each Vet record once.
-    const name = `the Vet component signature through the composed host, final ${kind} await, restart`;
-    const anchor = vetRecordAnchor(), w = await composedVetHost(t, { anchor });
-    await (await w.start()).host.close();
-    const killed = await composedVetHostProcess(t, { dataDirectory: w.dataDirectory, vetPath: w.vetPath, anchor, kind, at: finals.vet[kind] });
-    const ended = (await w.buyerFor(killed.host)).requestContext().then(() => null, (error) => error);
-    await killed.held;
-    await killed.kill();
-    assert.ok((await ended) instanceof Error, `${name}: the killed host sends no answer`);
-    assert.deepEqual([killed.signatures(), anchor.records.size, contextRow(w.dataDirectory)], [0, 0, 'running'], `${name}: the killed host signed and published nothing`);
-    const { buyer } = await w.start();
-    assert.deepEqual([contextRow(w.dataDirectory), w.signatures.length], ['compensating', 0], `${name}: the restarted host fences the attempt and signs nothing for it`);
-    const next = await buyer.requestContext(NEXT_HOST_JOB);
-    assert.deepEqual([next.status, w.signatures.length, new Set(w.signatures).size], [200, 2, 2], `${name}: the next purchase signs each Vet record once`);
-  }
-
-  // The context answer's own effect pass in the composed host, paused at its final authority read: the control answers with the effect
-  // role's signature; closed there, the answer is an unsigned refusal carrying the cause, and nothing signs it.
-  for (const [subcase, closed] of [['the unchanged authorized control', false], ['closure', true]]) {
-    const name = `the context answer through the composed host, final authority await, ${subcase}`;
-    const w = await composedVetHost(t), { buyer } = await w.start();
-    w.gate.pause('authority', finals.answer.authority);
-    const request = buyer.requestContext();
-    await heldBefore(w.gate, request, name);
-    const effectBefore = w.effectSigns();
-    w.gate.closed = closed;
-    w.gate.resume();
-    const answer = await request;
-    if (!closed) {
-      assert.deepEqual([answer.status, w.effectSigns() - effectBefore], [200, 1], `${name}: the effect role signs the answer`);
-      continue;
-    }
-    assert.deepEqual([answer.status >= 400, answer.signed, answer.body.error, w.effectSigns() - effectBefore], [true, false, 'tp1_participant_refused', 0], `${name}: ${answer.text}`);
-  }
-
-  // The paths that run outside the composed host (see PAUSED_PATHS).
-  for (const [label, make] of PAUSED_PATHS) {
-    // The control finds where the final authority read and stop check of the first signature's pass are: the last of each before the signer.
-    const probe = await pausablePass(), probed = await make(t, probe);
-    let finals = null;
-    probe.gate.pause('none', 0);
-    probed.onSign(() => { finals ??= { ...probe.gate.calls }; });
-    await probed.attempt();
-    assert.ok(finals !== null && finals.authority >= 1 && finals.stop >= 1, `${label}: the control reached its signer after its checks`);
-    for (const kind of ['authority', 'stop']) {
-      const subcases = [
-        ['the unchanged authorized control', null, null],
-        ['closure', (target, gate) => { if (kind === 'authority') gate.closed = true; else gate.stop = true; }, kind === 'authority' ? 'tp1_participant_refused' : 'seller_stopped'],
-        ['issuance and reclamation', 'reclaim', 'not-pending'],
-        ['rollback', 'rollback', 'not-pending'],
-        ['restart', 'restart', null],
-      ];
-      for (const [subcase, change, code] of subcases) {
-        const pass = await pausablePass(), target = await make(t, pass);
-        if (typeof change === 'string' && target[change] === undefined) continue;
-        pass.gate.pause(kind, finals[kind]);
-        const outcome = target.attempt();
-        for (let turn = 0; turn < 500 && pass.gate.held === null; turn++) await new Promise((resolve) => setImmediate(resolve));
-        assert.notEqual(pass.gate.held, null, `${label}, ${kind}, ${subcase}: paused at the final ${kind} await`);
-        const name = `${label}, final ${kind} await, ${subcase}`;
-        if (subcase === 'restart') {
-          // The paused process dies there; a new process over the same durable state signs the same signature at most once.
-          const restarted = await target.restart();
-          const signedAfterRestart = target.signatures();
-          pass.gate.stop = true;
-          pass.gate.resume();
-          await outcome;
-          assert.ok(signedAfterRestart <= 1 && target.signatures() === signedAfterRestart, `${name}: no second signature (${signedAfterRestart}, ${restarted.codes ?? 'answered'})`);
-          continue;
-        }
-        if (typeof change === 'string') target[change](); else change?.(target, pass.gate);
-        pass.gate.resume();
-        const result = await outcome;
-        if (change === null) {
-          assert.ok(target.signatures() >= 1, `${name}: signs`);
-          continue;
-        }
-        assert.equal(target.signatures(), 0, `${name}: no signature`);
-        assert.ok(result.codes?.includes(code) || JSON.stringify(result.value ?? {}).includes(code), `${name}: refused ${code}, got ${result.codes} ${JSON.stringify(result.value)}`);
-      }
-    }
-  }
+// The two artifact CREATEs a buyer's request makes through the port's anchor: the commitment, made by the commit step of a purchase
+// stopped after its Agreement, and the Deliverable, made by the payment claim after its evidence CREATE. `send()` is that request;
+// `retry()` sends it again after the open attempt's lease, as a buyer's retry does; `lapsing(d)` is the same request signed to end
+// `d + 3000` ms after signing (the commit, with no delegation) or with a delegation that ends `d + 4000` ms after signing (the
+// claim), and `endsAt()` is that end. `repeatAdopts` is whether a repeat of a request whose CREATE was stopped before its
+// broadcast adopts the retained CREATE and sends it once it is due: the claim's repeat does, while the commit's repeat is a readback
+// of the retained hash only and never resends. `goesOnAfterStop` is whether the retry after a stop before the signature signs
+// the CREATE: the paid Deliverable's does, while the commitment's stays refused until an explicit resume.
+const MATRIX_KINDS = Object.freeze({
+  commitment: { purchases: 0, artifactKind: 'FinalityCommitmentRecord', lapseCode: 'peer_expired', repeatAdopts: false, goesOnAfterStop: false, build: async (world) => {
+    const job = await world.purchase({ commit: false });
+    return { address: `dacs3:commit:${job.jobId}`, startAfter: null, send: () => job.commitOnWire({ lapse: false }), retry: () => job.commitOnWire(), lapsing: (d) => {
+      let endsAt;
+      return { answer: job.commitOnWire({ lapse: false, lifetimeMs: d + lifetimeMargin, onSigned: ({ expiresAt }) => { endsAt = expiresAt; } }), endsAt: () => endsAt };
+    } };
+  } },
+  deliverable: { purchases: 1, artifactKind: 'Deliverable', repeatAdopts: true, goesOnAfterStop: true, build: async (world) => {
+    const [job] = world.jobs, txHash = await job.pay();
+    return { txHash, address: `dacs4:deliverable:${job.jobId}`, startAfter: world.evidenceAddress(job.jobId), send: () => job.claimOnWire(txHash, { lapse: false }),
+      retry: () => job.claimOnWire(txHash), lapsing: (d) => {
+      const endsAt = world.clock() + d + delegationMargin;
+      return { answer: job.sign(txHash, { delegated: true, lapse: false, lifetimeMs: d + lifetimeMargin, delegationEndsAt: endsAt }).then((request) => job.post(request)), endsAt: () => endsAt };
+    } };
+  } },
 });
+// A payment the seller accepted outlasts its request and the delegation behind it: its Deliverable is signed and sent once. Nothing is
+// signed for the lapsed request (its `answer` came unsigned), and the buyer's next request reads the stored result.
+async function deliveredPastItsRequest(world, create, answer) {
+  assert.deepEqual([answer.status, answer.body.error, answer.header], [408, 'peer_expired', null]);
+  assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+  assert.equal((await anchorReads(world, create.address)).row.stage, 'verified');
+  const next = await create.retry();
+  assert.deepEqual([next.status, next.body.status, next.body.delivery.status], [200, 'payment-evidenced', 'delivery-ready']);
+  assert.deepEqual(effectsAt(world, create.address), [1, 1, 1], 'the next request signs and sends nothing');
+}
+// A payment the node does not show as executed is not accepted, so its order ends with its request: nothing is signed or sent for the
+// order, neither its payment evidence nor its Deliverable. Once the node shows the payment, the buyer's next request is served, once.
+const NOT_PAID = [['still pending', { state: 'pending', checkedThroughBlock: 99 }], ['not found', { state: 'not-found' }]];
+async function unpaidPastItsRequest(t, fresh) {
+  for (const [what, status] of NOT_PAID) await t.test(what, async (t) => {
+    const { world, create } = await fresh(t), addresses = [create.startAfter, create.address], reply = world.node.reply;
+    const callOf = (row) => row.body?.params?.[0], readsPayment = (row) => callOf(row)?.data?.hash === create.txHash;
+    let paid = false;
+    // The order's first CREATE lands in a block after the payment was shown, at a whole second as blocks have it.
+    const lands = (row) => {
+      if (!paid || callOf(row)?.extra !== 'broadcastTx' || world.node.blockAt !== undefined) return;
+      world.advanceHost(1000 - (world.clock() % 1000));
+      world.node.blockAt = world.clock();
+    };
+    world.node.reply = async (row) => {
+      lands(row);
+      const answer = await reply(row);
+      if (paid || !readsPayment(row)) return answer;
+      return jsonResponse({ result: 200, response: callOf(row).message === 'getTransactionStatus' ? status : null, require_reply: false, extra: null });
+    };
+    const hold = world.holdNext(readsPayment), { answer, endsAt } = create.lapsing(0);
+    await hold.reached;
+    await world.lapseAcross(hold, endsAt());
+    const result = await answer;
+    assert.deepEqual([result.status, result.body, result.header], [408, { error: 'peer_expired', message: 'peer_expired' }, null], 'the refusal names no result');
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[0, 0, 0], [0, 0, 0]], 'nothing signed or sent for an order not proven paid');
+    assert.equal((await anchorReads(world, create.address)).row, null, 'no intent for its Deliverable');
+    const unpaid = await create.retry();
+    assert.deepEqual([unpaid.status, unpaid.body.status], [200, 'indeterminate']);
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[0, 0, 0], [0, 0, 0]], 'the same for a new request while the payment is not shown');
+    paid = true;
+    const next = await create.retry();
+    assert.deepEqual([next.status, next.body.status, next.body.delivery?.status], [200, 'payment-evidenced', 'delivery-ready']);
+    assert.deepEqual(addresses.map((address) => effectsAt(world, address)), [[1, 1, 1], [1, 1, 1]], 'one of each once the payment is shown');
+  });
+}
+
+// The anchor's row for `address`, the packaged wallet's retained signed rows for it and its resend slots, read on a second handle.
+async function anchorReads(world, address) {
+  const entries = await world.journalEntries(ARTIFACT_JOURNAL);
+  const row = entries.find(([key, value]) => key.startsWith('demo/artifact/') && value?.input?.logicalAddress === address)?.[1] ?? null;
+  const wallet = entries.filter(([key, value]) => key.startsWith('demo/wallet/') && value?.signedTransaction?.content?.data?.[1]?.metadata?.logicalAddress === address).map(([, value]) => value);
+  return { row, wallet, recovery: Object.fromEntries(entries.filter(([key]) => key.startsWith('demo/recovery/'))) };
+}
+// The transport's own record of the signed CREATE `hash` and the dispatch history of the artifact `artifactHash`.
+async function transportReads(world, hash, artifactHash) {
+  const entries = await world.journalEntries(COMPOSITION_JOURNAL);
+  return { record: entries.find(([key]) => key === `devnet/native-transfer/${hash}`)?.[1] ?? null,
+    history: entries.filter(([, value]) => value?.state !== undefined && value.artifactHash === artifactHash).map(([, value]) => value.state) };
+}
+const effectsAt = (world, address) => { const counts = world.createCounts(address); return [counts.transactionSignatures, counts.confirms, counts.broadcasts + counts.resends]; };
+const unsignedRow = (row, error) => { assert.deepEqual([row.stage, row.error], ['unsigned', error]); assert.equal(row.hash, undefined); };
+
+// The through-publish CREATE-lane matrix, per kind: an unheld pass measures the kind's cuts, then each row runs in a fresh world.
+async function createLaneMatrix(t) {
+  const { paymentEvidenceHostWorld, createCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
+  for (const [name, kind] of Object.entries(MATRIX_KINDS)) {
+    const fresh = async (t) => { const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null }); return { world, create: await kind.build(world) }; };
+    const cut = (create, which, pair) => createCut(create.address, { cut: which, pair, startAfter: create.startAfter });
+    let pairs, reach;
+    await t.test(`${name}: the unheld pass the cuts are measured on`, async (t) => {
+      const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null });
+      const from = world.trace.length, create = await kind.build(world);
+      await create.send();
+      pairs = world.calibrate(create.address, { from, startAfter: create.startAfter });
+      t.diagnostic(`${name} cut pairs: ${JSON.stringify(pairs)}`);
+    });
+    await t.test(`${name}: the authorized control signs only after its last authority read, and once`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), nonce = cut(create, 'nonce');
+      const signedAt = world.clock();
+      let nonceAt = null;
+      world.holdNext((row) => { if (nonceAt === null && nonce(row)) nonceAt = world.clock() - signedAt; return false; });
+      const answer = create.send();
+      await hold.reached;
+      reach = { signature: world.clock() - signedAt, nonce: nonceAt };
+      assert.ok(reach.signature + lifetimeMargin <= 30_000 && reach.nonce + lifetimeMargin <= 30_000, JSON.stringify(reach));
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
+      hold.release();
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+      const { row } = await anchorReads(world, create.address), [sent] = world.events.filter((event) => event.stage === 'broadcastTx' && event.address === create.address);
+      assert.deepEqual([row.stage, row.hash], ['verified', sent.hash]);
+      const retained = await world.artifactAnchor().readRetained({ logicalAddress: create.address, artifactKind: kind.artifactKind });
+      assert.deepEqual([retained.status, retained.receipt.transactionRef.value], ['present', sent.hash]);
+    });
+    await t.test(`${name}: an authority read that names another chain refuses before the signature`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), answer = create.send();
+      await hold.reached;
+      const { row: intent } = await anchorReads(world, create.address);
+      hold.release(otherChain());
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      const { row } = await anchorReads(world, create.address);
+      unsignedRow(row, row.error);
+      assert.match(row.error, /^tp1_/);
+      assert.deepEqual(row.transaction, intent.transaction);
+      await create.retry();
+      const { row: resumed } = await anchorReads(world, create.address);
+      assert.deepEqual([resumed.stage, resumed.transaction.content.nonce], ['verified', intent.transaction.content.nonce], 'a new intent at the same account nonce');
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+    });
+    await t.test(`${name}: a stop at the final stop check refuses before the signature`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), answer = create.send(), kill = join(world.dataDirectory, 'KILL');
+      await hold.reached;
+      writeFileSync(kill, '');
+      hold.release();
+      await answer;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      unsignedRow((await anchorReads(world, create.address)).row, 'seller_stopped');
+      rmSync(kill);
+      if (!kind.goesOnAfterStop) {
+        await create.retry();
+        assert.notEqual((await anchorReads(world, create.address)).row.stage, 'verified', 'the stop suspended the CREATE: the retry once KILL is removed is refused');
+        assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'the refused retry signed and sent nothing');
+        assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+      }
+      await create.retry();
+      assert.equal((await anchorReads(world, create.address)).row.stage, 'verified', 'the retry sends it, for a commitment after an explicit resume');
+      assert.deepEqual(effectsAt(world, create.address), [1, 1, 1]);
+      assert.deepEqual(await resumeAllSuspended(world.dataDirectory), [], 'no operation is left suspended');
+    });
+    await t.test(`${name}: the request lapses while the signature pass holds its last authority read`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'signature', pairs.signature)), { answer, endsAt } = create.lapsing(reach.signature);
+      await hold.reached;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
+      await world.lapseAcross(hold, endsAt());
+      const result = await answer;
+      if (kind.artifactKind === 'Deliverable') return deliveredPastItsRequest(world, create, result);
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
+      unsignedRow((await anchorReads(world, create.address)).row, kind.lapseCode);
+      assert.deepEqual(world.writeApprovals(create.address), ['released'], 'the approval was taken and released, none spent');
+    });
+    await t.test(`${name}: the request lapses while the account nonce is read, before the intent is stored`, async (t) => {
+      const { world, create } = await fresh(t);
+      const hold = world.holdNext(cut(create, 'nonce')), { answer, endsAt } = create.lapsing(reach.nonce);
+      await hold.reached;
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0], 'nothing signed or sent while the read is held');
+      await world.lapseAcross(hold, endsAt());
+      const result = await answer;
+      if (kind.artifactKind === 'Deliverable') return deliveredPastItsRequest(world, create, result);
+      assert.deepEqual(effectsAt(world, create.address), [0, 0, 0]);
+      assert.deepEqual([result.status, result.code], [503, 'operation_uncertain']);
+      assert.deepEqual(await anchorReads(world, create.address), { row: null, wallet: [], recovery: {} }, 'no intent and no wallet record');
+      assert.deepEqual(world.writeApprovals(create.address), [], 'nothing was asked for the CREATE');
+    });
+    if (kind.artifactKind === 'Deliverable') await t.test(`${name}: the request of an order not yet proven paid lapses while its payment is read: nothing is signed`, (t) => unpaidPastItsRequest(t, fresh));
+    await t.test(`${name}: a stop before the broadcast leaves the signed CREATE retained, never sent, and ${kind.repeatAdopts ? 'after a resume a request sends its same bytes once they are due' : 'sent by no later request'}`, (t) => stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }));
+  }
+}
+
+// A stop at the send pass's last check, then a reopen, repeats of the same buyer request, and one more past the gap.
+async function stoppedBeforeBroadcast(t, { fresh, cut, pairs, kind }) {
+  const { world, create } = await fresh(t);
+  const { address } = create, hold = world.holdNext(cut(create, 'broadcast', pairs.broadcast)), answer = create.send(), kill = join(world.dataDirectory, 'KILL');
+  await hold.reached;
+  writeFileSync(kill, '');
+  hold.release();
+  await answer;
+  const reads = async () => {
+    const anchor = await anchorReads(world, address);
+    assert.equal(anchor.wallet.length, 1, 'one retained signed row for the address');
+    const [{ hash, signedTransaction }] = anchor.wallet;
+    return { ...anchor, transport: await transportReads(world, hash, core.sha256Hex(JSON.stringify(signedTransaction))) };
+  };
+  const passive = () => world.artifactAnchor().readRetained({ logicalAddress: address, artifactKind: kind.artifactKind });
+  const stopped = await reads(), [wallet] = stopped.wallet;
+  assert.deepEqual([stopped.row.stage, stopped.row.error], ['issued', 'outcome_unknown']);
+  assert.deepEqual([stopped.row.hash, stopped.row.signedTransaction, stopped.row.issuedAt], [undefined, undefined, undefined]);
+  assert.deepEqual([wallet.stage, wallet.signedTransaction.content.nonce], ['broadcast-started', stopped.row.transaction.content.nonce]);
+  assert.deepEqual([stopped.transport.record.stage, stopped.transport.record.hash, stopped.transport.record.failure], ['broadcast-started', wallet.hash, undefined]);
+  assert.deepEqual(stopped.transport.record.signedTransaction, wallet.signedTransaction);
+  assert.deepEqual(stopped.transport.history.filter((state) => state.startsWith('dispatch-')), ['dispatch-started', 'dispatch-unknown']);
+  assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
+  const { count, lastAt } = stopped.transport.record.storageWriteTries;
+  assert.equal(count, 0, 'no try was made');
+  const waiting = `${PASSIVE_PENDING}; write ${wallet.hash}; its same bytes may be sent again after ${new Date(lastAt + FIRST_GAP_MS).toISOString()}; last try: none`;
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: waiting, noResend: true });
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
+
+  rmSync(kill);
+  await world.reopen();
+  assert.deepEqual(await reads(), stopped, 'a reopen alone changes nothing');
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0]);
+  const readbacks = () => world.trace.filter((entry) => entry.stage === 'getTransactionStatus' && entry.row.body.params[0].data.hash === wallet.hash).length;
+  const readBefore = readbacks();
+  const again = await create.retry();
+  assert.ok(readbacks() > readBefore, 'the repeat reaches the anchor and reads the retained CREATE\'s hash back from the node');
+  let repeated = await reads();
+  if (kind.repeatAdopts) {
+    // The claim's repeat adopts the one retained hash and its bytes and reads it back pending. The stop suspended the publication, so
+    // the repeat resends nothing until an explicit resume, and then only once the bytes are due.
+    assert.deepEqual([repeated.row.stage, repeated.row.error, repeated.row.hash], ['issued', 'outcome_unknown', wallet.hash]);
+    assert.deepEqual(repeated.row.signedTransaction, wallet.signedTransaction);
+    assert.deepEqual(repeated.recovery, {}, 'the suspended publication starts no resend');
+    assert.equal((await resumeAllSuspended(world.dataDirectory)).length, 1, 'one operation was suspended');
+    await create.retry();
+    repeated = await reads();
+    assert.deepEqual(repeated.recovery, {}, 'also after an explicit resume no resend starts before the bytes are due');
+  } else {
+    // The commit's repeat is the reconcile of the retained operation: it reads the one retained hash back and, while the node does
+    // not report it, is answered uncertain. It resends nothing, and the anchor's row is untouched.
+    assert.deepEqual([again.status, again.code], [503, 'operation_uncertain']);
+    assert.deepEqual(repeated, stopped);
+    // The retained CREATE keeps its one hash and its exact bytes, and no resend is recorded for it.
+    assert.deepEqual([repeated.wallet.length, repeated.wallet[0].hash, repeated.wallet[0].signedTransaction], [1, wallet.hash, wallet.signedTransaction]);
+    assert.deepEqual(repeated.recovery, {}, 'a commit readback starts no resend');
+  }
+  assert.deepEqual([repeated.wallet, repeated.transport], [stopped.wallet, stopped.transport]);
+  assert.equal(await world.artifactAnchor().retainedSignedCreate({ logicalAddress: address, artifactKind: kind.artifactKind }), null);
+  assert.deepEqual(await passive(), { status: 'indeterminate', reason: waiting, noResend: true });
+  await create.retry();
+  assert.deepEqual(await reads(), repeated, 'a third identical request changes nothing');
+  assert.deepEqual(effectsAt(world, address), [1, 1, 0], 'one signature, one confirmation, and no broadcastTx body for the address');
+  const sends = () => world.node.broadcasts.filter((transaction) => transaction.content.data[1]?.metadata?.logicalAddress === address);
+  assert.equal(sends().length, 0);
+
+  losingNode(world, { next: 'lands', unsent: wallet.hash });
+  world.advanceSession(FIRST_GAP_MS);
+  await create.retry();
+  if (kind.repeatAdopts) {
+    assert.deepEqual([effectsAt(world, address), sends()], [[1, 2, 1], [wallet.signedTransaction]], 'once due, the kept bytes are confirmed again and sent, with no new signature');
+    assert.equal((await anchorReads(world, address)).row.stage, 'verified');
+  } else {
+    assert.deepEqual([await reads(), effectsAt(world, address)], [repeated, [1, 1, 0]], 'a commit readback resends nothing after the gap either');
+  }
+}
+
+for (const kind of ['authority', 'stop']) {
+  test(`the final ${kind} check can pause after slow setup`, async () => {
+    const gate = pauseGate();
+    gate.pause(kind, 2);
+    const attempt = (async () => {
+      await gate.hold(kind);
+      // A fixture read can take more than 500 event-loop turns before the final check.
+      for (let turn = 0; turn < 501; turn++) await new Promise((resolve) => setImmediate(resolve));
+      await gate.hold(kind);
+    })();
+    await heldBefore(gate, attempt, kind);
+    assert.equal(gate.calls[kind], 2);
+    gate.resume();
+    await attempt;
+  });
+}
+
+test('a completed attempt cannot stand in for the final pause', async () => {
+  const gate = pauseGate();
+  gate.pause('authority', 1);
+  await assert.rejects(heldBefore(gate, Promise.resolve(), 'authority'), assert.AssertionError);
+});
+
+test('run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included',
+  { timeout: 1_800_000 }, async (t) => {
+    await t.test('the Vet component signature subcases', (t) => finalPauseSubcases(t, 'the stop flag'));
+    await t.test('the payment-evidence leg', paymentEvidenceLeg);
+    // The matrix runs over the scripted node only: a live-node run makes no funded transfer for it.
+    const { liveFromEnvironment } = await import('./helpers/live-node-forwarder.mjs');
+    if (await liveFromEnvironment() === null) await t.test('the CREATE-lane matrix through publish', createLaneMatrix);
+  });
 
 // Runs `change(w)` at the boundary's stop read inside the dispatch pass of the world's next answer: after the answer is stored,
 // while the pass awaits its reads, and before its synchronous callback.
@@ -1084,6 +1356,7 @@ test('an answer carrying the co-signature is withheld when the context session e
     changeBeforeAnswerWritten(recovered, (w) => { w.f.stop.requested = true; });
     assert.equal((await recovered.post()).body.error, 'seller_stopped');
     recovered.f.stop.requested = false;
+    await resumeAllSuspended(recovered.f.effectsDirectory);
     pastLease(recovered);
     changeDuringDispatch(recovered, ends);
     const withheld = await recovered.post();
@@ -1115,5 +1388,306 @@ test('an answer carrying the co-signature is withheld when the context session e
       assert.equal((await laneStates(unsent.f.effectsDirectory, unsent.jobId)).includes('dispatch-acknowledged'), false, `${terminal}: never acknowledged as sent`);
       assert.equal(unsent.agreementSignatures(), 1, terminal);
     }
+  }
+});
+
+// ---- The payment-evidence lane through the boundary ----
+
+const REFUSED_BROADCAST = () => jsonResponse({ result: 400, response: 'TEST-refused' });
+// Runs `call` while the node refuses every broadcast, so the CREATE it signs is kept and unsent.
+async function keptUnsent(node, call) {
+  replyTo(node, 'broadcastTx', REFUSED_BROADCAST);
+  await settled(call());
+  node.reply = null;
+}
+const releasesOf = (ledger, ledgerId) => ledger.settlements.filter((entry) => entry.ledgerId === ledgerId && entry.outcome === 'released').length;
+// A hold no adapter issued: the pass accepts its shape, and the boundary or the adapter refuses it before any signature or send.
+const STAND_IN_HOLD = Object.freeze({ revision: () => 'TEST-hold', release: async () => {} });
+const STAND_IN_RETAINED = Object.freeze({ signedTransaction: '{}', txHash: 'a'.repeat(64) });
+const REPLACEMENT_CHILD = new URL('./helpers/payment-evidence-replacement-child.mjs', import.meta.url);
+// The node answers each block read as another chain's node.
+const otherChainBlocks = (row) => (row.body?.params[0].message === 'getBlockByNumber'
+  ? jsonResponse({ result: 200, response: { number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: 'd'.repeat(64), content: { previousHash: 'd'.repeat(64) } } }) : undefined);
+// Inner transaction signatures, counted beneath the client gate.
+async function innerTransactionSignatures(t) {
+  const counted = { signatures: 0 };
+  await spyTransactionSignatures(t.mock, () => {}, { onInnerSign: ({ inTransaction }) => { if (inTransaction) counted.signatures++; } });
+  return counted;
+}
+
+test('the payment-evidence journal runs the boundary\'s tail inside signCreate and the final check inside the adapter broadcast reaches, with no microtask between the final check and the call', async (t) => {
+  const events = [], late = [];
+  let microtaskRan = true;
+  const effect = (label) => { if (microtaskRan) late.push(label); events.push(label); };
+  await spyTransactionSignatures(t.mock, () => {}, { onInnerSign: ({ inTransaction }) => { if (inTransaction) effect('inner-sign'); } });
+  const world = await walletSessionWorld(t);
+  // The scripted fetch records each request in its first step after the body parse, reached with no await from the gate.
+  const calls = world.node.calls, push = calls.push;
+  calls.push = (row) => {
+    const call = row.body?.params?.[0];
+    const transaction = call?.extra === 'confirmTx' ? call.data : call?.extra === 'broadcastTx' ? call.data.response.data.transaction : null;
+    if (transaction?.content?.type === 'storageProgram') effect(call.extra);
+    return Reflect.apply(push, calls, [row]);
+  };
+  const { session } = await world.finalize();
+  const authorize = () => { events.push('authorization'); microtaskRan = false; queueMicrotask(() => { microtaskRan = true; }); return true; };
+  assert.equal((await evidenceAt(session.paymentEvidence, evidenceInput({ wallet: session }), authorize)).status, 'submitted');
+  const effects = events.filter((event) => event !== 'authorization');
+  assert.deepEqual(effects, ['inner-sign', 'confirmTx', 'broadcastTx'], 'one signature, one confirmation and one broadcast');
+  for (const label of effects) assert.equal(events[events.indexOf(label) - 1], 'authorization', `${label} comes right after the pass's last authorization check`);
+  assert.deepEqual(late, [], 'no microtask ran between the last check and the signer or the request');
+});
+
+test('the payment-evidence lane sends again only the exact retained CREATE under fresh checks, and the wallet CREATE lane never resends a native broadcast; after an authenticated applied observation both retry paths make zero broadcast calls, a duplicate-rejecting broadcaster is called once in total, and the row and hash stay unchanged; an unobserved or pending CREATE still replays its exact bytes once; a refusal before sending (the node\'s chain check, journal-busy) leaves the row unchanged and counts as nothing sent', async (t) => {
+  // The applied skip, the chain-check refusal and the native-broadcast half rest on rules this lane does not change: regression coverage.
+  const world = await walletSessionWorld(t);
+  const { session } = await world.finalize();
+  const journal = session.paymentEvidence, input = evidenceInput({ wallet: session }), ledger = world.options.approve.retained;
+  await keptUnsent(world.node, () => evidenceAt(journal, input));
+  const kept = await journal.readSignedProjection(input);
+  const counts = () => ({ ...executeCounts(world.node), asked: ledger.prepared.length });
+  const before = counts();
+  assert.equal((await journal.reconcilePaymentEvidence(input)).status, 'pending', 'the reconcile resend has no authorization check: pending');
+  assert.deepEqual(counts(), before, 'it asked and sent nothing');
+  world.node.reply = otherChainBlocks;
+  assert.ok((await settled(evidenceAt(journal, input))).error, 'the node\'s chain check refuses before sending');
+  world.node.reply = null;
+  assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx, broadcastTx: before.broadcastTx }, 'nothing was sent');
+  assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: kept.hash }, 'under fresh checks the kept CREATE goes out again');
+  assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 }, 'once');
+  assert.deepEqual(world.node.broadcasts.at(-1), kept, 'as its exact bytes');
+  let duplicates = 0;
+  replyTo(world.node, 'broadcastTx', () => { duplicates++; return jsonResponse({ result: 400, response: 'TEST-duplicate' }); });
+  const applied = counts();
+  assert.deepEqual(await evidenceAt(journal, input), { status: 'applied', txHash: kept.hash });
+  assert.deepEqual(await journal.reconcilePaymentEvidence(input), { status: 'applied', txHash: kept.hash });
+  assert.deepEqual({ ...counts(), duplicates }, { ...applied, duplicates: 0 }, 'after the applied observation neither retry path broadcasts');
+  assert.deepEqual(await journal.readSignedProjection(input), kept, 'the row and hash are unchanged');
+  assert.ok(world.node.broadcasts.every((transaction) => transaction.content.type === 'storageProgram'), 'every broadcast was a storage CREATE, never a native transfer');
+  await session.close();
+
+  // The send is bound to the exact live kept row: each case holds the send pass at its final stop, the last await before the
+  // gate's synchronous run, and changes the row's file. Every other check passes there (the hold, the binding, the stop and the
+  // caller's check), so without the live-row check confirmTx would be called once.
+  const cases = [['superseded', (raw, hash) => raw.prepare('UPDATE evidence_creates SET superseded_at = 1 WHERE tx_hash = ?').run(hash), 'wallet_journal_conflict'],
+    ['busy', (raw) => raw.exec('BEGIN EXCLUSIVE'), 'wallet_journal_busy']];
+  for (const [label, change, code] of cases) {
+    const sellerWorld = await sellerWalletWorld(t), stop = holdableStop(), evidence = evidenceInput(sellerWorld);
+    const { journal: direct } = journalOverPass(sellerWorld, { stopped: stop.stopped });
+    const held = stop.holdNext(1);
+    const call = settled(evidenceAt(direct, evidence));
+    const { release } = await held;
+    const row = await direct.readSignedProjection(evidence), sent = executeCounts(sellerWorld.node);
+    const raw = new Database(join(sellerWorld.directory, PAYMENT_EVIDENCE_JOURNAL));
+    change(raw, row.hash);
+    release();
+    assert.ok(causeCodes((await call).error).includes(code), `${label}: refused ${code}`);
+    assert.deepEqual(executeCounts(sellerWorld.node), sent, `${label}: nothing was confirmed or sent`);
+    if (label === 'busy') {
+      raw.exec('ROLLBACK');
+      assert.deepEqual(await direct.readSignedProjection(evidence), row, 'busy: the row is unchanged');
+      assert.deepEqual(await evidenceAt(direct, evidence), { status: 'submitted', txHash: row.hash }, 'busy: the next authorized call sends the kept bytes');
+      assert.deepEqual(executeCounts(sellerWorld.node), { confirmTx: sent.confirmTx + 1, broadcastTx: sent.broadcastTx + 1 }, 'busy: once');
+    }
+    raw.close();
+    await sellerWorld.wallet.close();
+  }
+});
+
+test('a payment-evidence signature pass that waits for the effect fence past the journal\'s deadline signs nothing: its approval is released, and the next authorized call asks the ledger once more and signs once', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  const world = await sellerWalletWorld(t), input = evidenceInput(world), ledger = world.approval;
+  const { journal, runCreate } = journalOverPass(world, { readTimeoutMs: 300 });
+  // Another runCreate of the same boundary holds its one fence (one per boundary, not per lane) until the row frees it.
+  let free, holding;
+  const holds = new Promise((resolve) => { holding = resolve; });
+  const holder = runCreate({ operationId: 'TEST-fence-holder', lane: 'TEST-fence-holder', operationClass: 'job-create', currentAuthorization: () => true },
+    () => { holding(); return new Promise((resolve) => { free = resolve; }); });
+  await holds;
+  assert.equal((await settled(evidenceAt(journal, input))).error?.code, 'wallet_sign_timeout');
+  assert.deepEqual({ signatures: signatures.length, asked: ledger.prepared.length, released: releasesOf(ledger, 'TEST-ledger-1') }, { signatures: 0, asked: 1, released: 1 },
+    'asked once outside the fence, signed nothing, and the untaken approval was released once');
+  // Granted the fence late, the pass stops at its work's first step: its signal was aborted, so the adapter is never reached.
+  free();
+  await holder;
+  assert.equal((await evidenceAt(journal, input)).status, 'submitted');
+  assert.deepEqual({ signatures: signatures.length, asked: ledger.prepared.length, ...executeCounts(world.node) }, { signatures: 1, asked: 2, confirmTx: 1, broadcastTx: 1 });
+});
+
+test('a payment-evidence signature that finishes after the journal\'s deadline grants no send: the late signature is dropped, its reservation is retired and its approval released once, the journal keeps nothing, and the next authorized call asks the ledger once more, signs once at the same nonce and sends once', async (t) => {
+  // The adapter's drop of a late signature is the client's rule: that half is regression coverage.
+  let hold = null;
+  const signatures = await spyTransactionSignatures(t.mock, () => { const held = hold; hold = null; return held; });
+  const world = await sellerWalletWorld(t), input = evidenceInput(world), ledger = world.approval;
+  const { journal } = journalOverPass(world, { readTimeoutMs: 300 });
+  let finish;
+  hold = new Promise((resolve) => { finish = resolve; });
+  assert.equal((await settled(evidenceAt(journal, input))).error?.code, 'wallet_sign_timeout', 'the first signature finishes after the deadline');
+  assert.equal(await journal.readSignedProjection(input), null, 'the journal kept nothing');
+  // The first call's retirement runs in the adapter's queue ahead of the next call's ask, so it is asserted once that ask is made.
+  const asked = new Promise((resolve) => { ledger.script.push(() => resolve()); });
+  const next = settled(evidenceAt(journal, input));
+  await asked;
+  assert.equal(releasesOf(ledger, 'TEST-ledger-1'), 1, 'the late signature\'s reservation was retired and its approval released once');
+  finish();
+  assert.equal((await next).value?.status, 'submitted');
+  assert.equal(ledger.prepared.length, 2, 'the next call asked the ledger once more');
+  assert.equal(signatures.length, 2, 'two transaction signatures');
+  assert.equal(signatures[0], signatures[1], 'both at the same nonce');
+  assert.deepEqual(executeCounts(world.node), { confirmTx: 1, broadcastTx: 1 }, 'only the next call\'s CREATE was sent');
+});
+
+test('a failed or lost commit between signCreate and the stored row sends nothing; a committed row is replayed only as the identical CREATE under fresh authorization', async (t) => {
+  let path = null, reader = null;
+  // From inside the signature, a raw handle starts a read transaction on the journal file, so the round's commit fails busy.
+  const signatures = await spyTransactionSignatures(t.mock, () => {
+    if (path === null || reader !== null) return;
+    reader = new Database(path, { readonly: true });
+    reader.exec('BEGIN');
+    reader.prepare('SELECT COUNT(*) AS kept FROM evidence_creates').get();
+  });
+  const world = await sellerWalletWorld(t), input = evidenceInput(world), ledger = world.approval;
+  const { journal } = journalOverPass(world);
+  path = join(world.directory, PAYMENT_EVIDENCE_JOURNAL);
+  assert.ok((await settled(evidenceAt(journal, input))).error, 'the round\'s commit failed');
+  reader.exec('COMMIT');
+  reader.close();
+  assert.equal(await journal.readSignedProjection(input), null, 'no row was kept');
+  assert.deepEqual(executeCounts(world.node), { confirmTx: 0, broadcastTx: 0 }, 'nothing was sent');
+  // The next call takes the bytes the adapter stored: no new ask and no new signature. The node refuses its broadcast.
+  const asked = ledger.prepared.length;
+  await keptUnsent(world.node, () => evidenceAt(journal, input));
+  const kept = await journal.readSignedProjection(input);
+  assert.ok(kept, 'the stored bytes are kept');
+  assert.deepEqual({ asked: ledger.prepared.length, signatures: signatures.length }, { asked, signatures: 1 }, 'no ledger ask and no new signature');
+  assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: kept.hash }, 'the committed row is sent again under fresh authorization');
+  assert.deepEqual(world.node.broadcasts, [kept, kept], 'as the identical CREATE each time');
+  assert.equal(signatures.length, 1);
+});
+
+test('an applied row never broadcasts again; supersession needs complete nonce-fenced absence; a crash during replacement leaves at most one executable CREATE', async (t) => {
+  // Regression coverage of the journal's unchanged rules, through its approve-ahead rounds over the stand-in wallet chain: the client
+  // adapter's readback never proves that a kept CREATE will not execute, so the session's journal never supersedes one.
+  const directory = privateDataDirectory(t), path = join(directory, PAYMENT_EVIDENCE_JOURNAL), chainFile = join(directory, 'chain.json');
+  writeFileSync(chainFile, JSON.stringify(newWalletChainState()));
+  let wallet;
+  const reopen = () => { wallet = walletChain({ file: chainFile }); return approvingChainJournal(path, wallet); };
+  const sent = () => wallet.chain.sent ?? [];
+  let journal = reopen();
+  const appliedInput = chainEvidenceInput(wallet.claim, { logicalAddress: 'dacs4:payment:TEST-applied:demos-native:DEM:2', jobId: 'TEST-applied' });
+  const landed = await evidenceAt(journal, appliedInput);
+  wallet.land(landed.txHash);
+  const sends = sent().length;
+  assert.deepEqual(await evidenceAt(journal, appliedInput), { status: 'applied', txHash: landed.txHash });
+  assert.deepEqual(await journal.reconcilePaymentEvidence(appliedInput), { status: 'applied', txHash: landed.txHash });
+  assert.equal(sent().length, sends, 'an applied row is never broadcast again');
+
+  const input = chainEvidenceInput(wallet.claim);
+  const original = await evidenceAt(journal, input);
+  assert.deepEqual(await evidenceAt(journal, input), original, 'while its nonce is free, a fenced absence supersedes nothing: the same CREATE goes out again');
+  wallet.other();
+  journal.close();
+  const replace = (cut) => runWalletChild(cut, directory, directory, { child: { url: REPLACEMENT_CHILD, args: [cut, path, chainFile] } });
+  for (const cut of ['update', 'insert']) {
+    const child = await replace(cut);
+    assert.equal(child.signal, 'SIGKILL', `${cut}: ${child.stderr}`);
+    journal = reopen();
+    assert.equal((await journal.readSignedProjection(input)).hash, original.txHash, `${cut}: the killed transaction left the original CREATE live`);
+    assert.deepEqual(sent().filter((hash) => ![landed.txHash, original.txHash].includes(hash)), [], `${cut}: no successor was sent`);
+    journal.close();
+  }
+  const committed = await replace('kept');
+  assert.equal(committed.signal, 'SIGKILL', committed.stderr);
+  journal = reopen();
+  const successor = await journal.readSignedProjection(input);
+  assert.notEqual(successor.hash, original.txHash, 'after the commit the replacement is the live CREATE');
+  assert.equal(sent().includes(successor.hash), false, 'and it was not sent');
+  assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: successor.hash });
+  const executable = [...new Set(sent())].filter((hash) => wallet.chain.signed[hash] > wallet.accountNonce());
+  assert.deepEqual(executable, [successor.hash], 'at most one executable CREATE was sent: the committed replacement, as its exact bytes');
+  assert.equal(sent().filter((hash) => hash === successor.hash).length, 1, 'sent once');
+  journal.close();
+});
+
+test('the operator\'s payment-evidence approval is asked before the effect pass opens: an approval that waits longer than the pass window holds no effect fence and still signs once it is given', async (t) => {
+  // While the operator decides no lock is held and nothing waits on this call, as the client's default reads "no lane held";
+  // the signer's next nonce stays reserved. The port's clock moves 30 s while the answer is pending: a pass open across it
+  // would be refused as late.
+  const signatures = await spyTransactionSignatures(t.mock);
+  const directory = privateDataDirectory(t), operator = heldOperator();
+  let offset = 0;
+  const clock = { now: () => T0 + offset };
+  const world = await walletSessionWorld(t, { directory, options: { approvalMode: 'manual', clock,
+    approve: manualSellerApproval({ directory, operator: operator.operator, now: clock.now, t }) } });
+  const { session } = await world.finalize();
+  const asked = operator.nextAsk();
+  const call = settled(evidenceAt(session.paymentEvidence, evidenceInput({ wallet: session })));
+  await asked;
+  const other = { operationId: 'TEST-other', lane: 'TEST-other', operationClass: 'job-create', currentAuthorization: () => true };
+  assert.equal(await world.port.runCreate(other, async () => 'TEST-granted'), 'TEST-granted', 'another operation is granted the kit fence');
+  (await session.acquireConnectionFence()).release();
+  const raw = new Database(join(directory, PAYMENT_EVIDENCE_JOURNAL), { timeout: 0 });
+  raw.exec('BEGIN IMMEDIATE; COMMIT');
+  raw.close();
+  offset += 30_000;
+  operator.asked[0].answer(true);
+  assert.equal((await call).value?.status, 'submitted', 'the CREATE signs once the operator answers, in a pass that meets its deadline');
+  assert.deepEqual({ signatures: signatures.length, asked: operator.asked.length }, { signatures: 1, asked: 1 });
+});
+
+test('an approval taken while another journal handle keeps a CREATE for the same evidence is released unused: one signature, one kept row, and the approval\'s authorization released once', async (t) => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  // World 1's operator decides alone and answers only when the row says so.
+  const operator = recordingApproval({ manual: true });
+  let answer, asking;
+  const asked = new Promise((resolve) => { asking = resolve; });
+  operator.script.push(async () => { asking(); await new Promise((resolve) => { answer = resolve; }); });
+  const world1 = await sellerWalletWorld(t, { options: { approvalMode: 'manual', approve: sellerApproval(operator) } });
+  const world2 = await sellerWalletWorld(t, { node: world1.node });
+  const input = evidenceInput(world1), path = join(world1.directory, PAYMENT_EVIDENCE_JOURNAL);
+  const { journal } = journalOverPass(world1);
+  const first = settled(evidenceAt(journal, input));
+  await asked;
+  // Meanwhile a second handle on the same file, over world 2's wallet with its own signer reservation, keeps a CREATE unsent.
+  await keptUnsent(world1.node, () => inWalletPass(world2, () => journalOverAdapter(world2, { path }).anchorEvidence(input)));
+  const kept = await journal.readSignedProjection(input);
+  answer();
+  const { error } = await first;
+  assert.ok(causeCodes(error).includes('retained_transaction_invalid'), `world 1's adapter does not hold those bytes, so nothing is sent: ${causeCodes(error)}`);
+  assert.equal(signatures.length, 1, 'one signature in total, world 2\'s');
+  const raw = new Database(path, { readonly: true });
+  assert.equal(raw.prepare('SELECT COUNT(*) AS kept FROM evidence_creates').get().kept, 1, 'one kept row');
+  raw.close();
+  assert.deepEqual(await journal.readSignedProjection(input), kept);
+  assert.deepEqual(operator.settlements.map(({ outcome }) => outcome), ['released'], 'the unused approval was released once');
+});
+
+test('a payment-evidence approval withdrawn at the ledger while the signature pass awaits its final stop makes no inner signature, and neither does a release of another binding started at its final stop: the gate\'s last synchronous run refuses it, nothing is kept, and the next authorized call asks the ledger once more and signs once', async (t) => {
+  const counted = await innerTransactionSignatures(t);
+  // Only the last synchronous run can see the release: the refresh compares the approval's revision before the binding's await,
+  // and the final stop comes after the refresh.
+  for (const withdrawn of ['the evidence approval', 'another binding']) {
+    const world = await sellerWalletWorld(t), stop = holdableStop(), input = evidenceInput(world), ledger = world.approval;
+    const { journal } = journalOverPass(world, { stopped: stop.stopped });
+    // A release of another binding refuses too: the ledger's count of started releases is ledger-wide, the giver's conservative
+    // contract. In shipped flows it moves only on this lane's own releases.
+    const unrelated = withdrawn === 'another binding' ? (await ledger.prepare({ content: { kind: 'TEST-unrelated' } })).ledgerId : null;
+    const before = counted.signatures;
+    const held = stop.holdNext();
+    const call = settled(evidenceAt(journal, input));
+    const { release } = await held;
+    const evidenceLedgerId = ledger.entries.find((entry) => entry.ledgerId !== unrelated).ledgerId;
+    await ledger.settle(ledger.bindingOf(unrelated ?? evidenceLedgerId), 'released', 'TEST-operator');
+    release();
+    const { error } = await call;
+    assert.ok(causeCodes(error).includes('write-fee-cap'), `${withdrawn}: refused at the last synchronous run: ${causeCodes(error)}`);
+    assert.equal(counted.signatures, before, `${withdrawn}: no inner signature`);
+    assert.equal(await journal.readSignedProjection(input), null, `${withdrawn}: nothing was kept`);
+    assert.equal(executeCounts(world.node).confirmTx, 0, `${withdrawn}: nothing was confirmed`);
+    if (unrelated) assert.equal(releasesOf(ledger, evidenceLedgerId), 1, 'the evidence approval was released once, by the adapter\'s retirement');
+    const asks = ledger.prepared.length;
+    assert.equal((await evidenceAt(journal, input)).status, 'submitted', `${withdrawn}: the next authorized call signs and sends`);
+    assert.deepEqual({ asked: ledger.prepared.length - asks, signed: counted.signatures - before }, { asked: 1, signed: 1 }, `${withdrawn}: asked once more and signed once`);
+    await world.wallet.close();
   }
 });

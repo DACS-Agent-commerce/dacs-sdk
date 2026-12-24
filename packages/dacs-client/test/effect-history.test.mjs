@@ -281,3 +281,16 @@ test('explicit lane owners refuse foreign, wrong-lane and released capabilities'
   await refusal(history.append(entry('expired', 'signed'), { owner: retained }), 'eb_persist_failed', 'journal-fenced');
   assert.deepEqual(await journal.entries(), []);
 });
+
+test('readLane returns every record of one lane in commit order and refuses an untrusted key under the lane prefix', async (t) => {
+  const { journal } = tempJournal(t);
+  const history = createEffectHistory({ journal });
+  const lanes = [LANE, 'devnet/native-wallet/TEST-other', 'devnet/native-wallet/TEST-third'];
+  const record = (lane, artifactHash, passId, state) => ({ lane, artifactHash, passId, state });
+  const appended = [record(lanes[1], '2'.repeat(64), 'pass-a', 'signed'), record(LANE, '3'.repeat(64), 'pass-b', 'signed'), record(lanes[2], ARTIFACT, 'pass-c', 'signed'), record(LANE, ARTIFACT, 'pass-d', 'signed'), record(lanes[1], '2'.repeat(64), 'pass-a', 'dispatch-started'), record(LANE, '3'.repeat(64), 'pass-b', 'dispatch-started')];
+  for (const value of appended) await history.append(value);
+  for (const lane of lanes) assert.deepEqual(await history.readLane({ lane }), appended.filter((value) => value.lane === lane));
+  await journal.put(`${keyOf('pass-d', 'signed')}/extra`, { TEST: 'not a history record' });
+  await assert.rejects(history.readLane({ lane: LANE }), { code: 'eb_history_unavailable' });
+  assert.deepEqual(await history.readLane({ lane: lanes[1] }), appended.filter((value) => value.lane === lanes[1]));
+});

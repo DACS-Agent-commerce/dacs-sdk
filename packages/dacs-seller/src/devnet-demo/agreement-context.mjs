@@ -5,6 +5,8 @@ import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent 
 import { compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { runExplicitResume } from '../dacs/explicit-resume.mjs';
+import { sellerContextScopeHash } from '../dacs/seller-transport-auth.mjs';
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { currentAuthorizationFor, isSellerCreatePass } from './create-pass.mjs';
 import { signInPass, signRetainedInPass } from './wallet-signature-pass.mjs';
@@ -24,7 +26,7 @@ const fail=(code,message,cause)=>{throw Object.assign(new Error(message,{cause})
 const PENDING_RECEIPT_STATES=new Set(['accepted','included']);
 // A busy or full store changed nothing, so the write that met it may be repeated.
 const RETRYABLE_STORE_CODES=new Set(['journal-busy','journal-capacity']);
-const RETRYABLE_ANCHOR_CODES=new Set(['indeterminate',...RETRYABLE_STORE_CODES]);
+const RETRYABLE_ANCHOR_CODES=new Set(['indeterminate','seller_wallet_journal_full',...RETRYABLE_STORE_CODES]);
 // A wallet refuses with this code only before it produced any signature.
 const DEFINITIVE_REFUSAL_CODES=new Set(['user_rejected']);
 const STORE_WRITE_ATTEMPTS=3;
@@ -325,6 +327,8 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   const sellerPresentedBy=listing.seller.identity.presentedBy;
   const ownTerms=t=>Boolean((!orchestrator||purchaseSupport(listing).supported)&&t?.listingPin&&t.price&&same(t.listingPin,listingPin(listing))&&t.seller===wallet.claim&&t.payee===addressForClaim(wallet.claim)&&same(t.price,purchaseSupport(listing).price));
   const contexts=new Map(),invocations=[],vets=new Map(),running=new Map(),drops=new Set(),releasing=new Map();
+  // The explicit Vet resumes running now, by job id; a release or sweep of the job revokes them (evict).
+  const resumes=new Map();
   const rememberInvocation=value=>{invocations.push(value);if(invocations.length>INVOCATION_DIAGNOSTIC_LIMIT)invocations.shift();};
   const verifier={isSignerAuthorized:(_artifact,signature)=>signature.signer===wallet.claim,resolvePublicKey:(signature)=>signature.signer===wallet.claim?signature.signer:null,verify:({signedBytes,signature})=>verifyComponent({signedBytes,signature})};
   // This profile admits a parsed single-claim bundle before Vet and invokes no
@@ -1178,9 +1182,46 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     const current=await state.read(scope.jobId);
     return cut&&resumableRow(current,scope,buyerIdentityBundle)&&same(cutState(current),cutState(row))?{writes}:null;
   }
+  // Whether the job holds a seller or buyer Vet CREATE withheld before any possible transmission. Passive: no lock, no write.
+  async function withheldVet({jobId}){
+    requireJobId(jobId);
+    return (await anchor.withheldCreates({jobId})).some(candidate=>candidate.artifactKind==='CompositeVerificationRecord');
+  }
+  // The explicit resume of a withheld Vet CREATE, on the orchestrator's recovering context attempt for this exact request. It
+  // answers null (the proof unused) for the counterparty mode, a row that is not admissible or a job with no withheld Vet. Before
+  // `admitResume` uses the proof it requires the route's `expectedAgreementHash` to be this scope's hash and the row to bind this
+  // request (explicit_resume_mismatch), then the job's effect authority and its Vet pass. It then sends the retained CREATE once
+  // (runExplicitResume, anchor.resumeRetained) and waits for its inclusion; refusals reject as the resume answers. Like the job's
+  // own Vet producer, the resume holds only the admission it started under: a release or sweep of the job that is running as it
+  // starts, or begins before it ends, makes each later check refuse, the reopen's last check before its broadcast included.
+  async function resumeWithheldVet({scope,buyerIdentityBundle},{writable,admitResume,expectedAgreementHash}={}){
+    assertKitOperationAdmitted('agreementContextProvider.resumeWithheldVet');
+    if(!orchestrator)return null;
+    validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
+    if(typeof writable!=='function'||typeof admitResume!=='function')throw new TypeError('a Vet resume needs the attempt\'s writable check and the request\'s resume');
+    const ending=releasing.has(scope.jobId)||drops.has(scope.jobId);
+    const job={jobId:scope.jobId,generatedAt:scope.generatedAt,binding:bindingFor(scope,buyerIdentityBundle),open:ending?()=>false:writable};
+    const live=resumes.get(job.jobId)??new Set();resumes.set(job.jobId,live.add(job));
+    try{
+      const row=await state.read(scope.jobId);
+      if(!row?.binding||!row.lifecycle||!admissible(row,ticketFor(row,scope.generatedAt)))return null;
+      const [candidate]=(await anchor.withheldCreates({jobId:scope.jobId})).filter(withheld=>withheld.artifactKind==='CompositeVerificationRecord');
+      if(!candidate)return null;
+      job.incarnation=row.lifecycle.incarnation;
+      const {currentAuthorization}=vetCreatePass(job);
+      const check=()=>{
+        if(expectedAgreementHash!==sellerContextScopeHash(scope)||!same(row.binding,job.binding))fail('explicit_resume_mismatch','the resume names another context scope than the admitted one; nothing was sent');
+        return authorizeEffect(job);
+      };
+      return await runExplicitResume({check,currentAuthorization,admit:admitResume,resume:(action)=>anchor.resumeRetained({logicalAddress:candidate.logicalAddress,
+        artifactKind:'CompositeVerificationRecord',explicit:action,expectedAgreementHash,currentAuthorization,awaitInclusion:true,authorize:()=>authorizeEffect(job)})});
+    }finally{live.delete(job);if(live.size===0&&resumes.get(job.jobId)===live)resumes.delete(job.jobId);}
+  }
   const logged=(operation,jobId)=>()=>log(`party-vet-store: ${JSON.stringify(sellerDiagnostic('party_vet_store_failed',{jobId,operation}))}\n`);
   function evict(jobId,generatedAt){
     const job=vets.get(jobId);if(job){if(generatedAt===null)job.open=()=>false;job.evicted=true;if(!job.running||job.finished)forget(job);}
+    // A Vet resume is revoked when its job ends or another of the job's requests is selected.
+    for(const resume of resumes.get(jobId)??[])if(generatedAt!==resume.generatedAt)resume.open=()=>false;
     for(const [key,entry] of contexts)if(entry.input.jobId===jobId&&entry.input.generatedAt!==generatedAt)contexts.delete(key);
   }
   // A signature can be lost with no anchor intent to show for it: the signer
@@ -1242,7 +1283,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     readRetainedScope=reader;
     return Object.freeze({sellerBundlePresentedBy:sellerPresentedBy});
   }
-  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
+  return{vetMode,resolveBuyer,recoverBuyer,readBackRecords,resumableBuyer,resolveSeller,release,sweep,bindRetainedScope,withheldVet,resumeWithheldVet,usage:()=>store.usage?.()??null,assertBuyerAccess:assertAccess,contexts,invocations};
 
 }
 
@@ -1261,7 +1302,7 @@ const WRITER_CAUSES=Object.freeze({
   busy:'a seller journal is busy or its lock is held; this write was not started',
   failed:'the write failed',
 });
-const THROWN_CAUSES=Object.freeze({conflict:'conflict','binding-changed':'binding-changed',indeterminate:'indeterminate',invalid:'invalid',buyer_access_closed:'closed','not-pending':'not-pending','not-authorized':'not-pending','journal-capacity':'capacity','journal-busy':'busy'});
+const THROWN_CAUSES=Object.freeze({conflict:'conflict','binding-changed':'binding-changed',indeterminate:'indeterminate',invalid:'invalid',buyer_access_closed:'closed','not-pending':'not-pending','not-authorized':'not-pending','journal-capacity':'capacity',seller_wallet_journal_full:'capacity','journal-busy':'busy'});
 const writerCode=(error,out)=>out
   ? out.status==='rejected'?(/^user_rejected:/.test(out.reason ?? '')?'denied':'rejected'):out.status==='indeterminate'?'indeterminate':'failed'
   : Object.hasOwn(THROWN_CAUSES,error?.code ?? '')?THROWN_CAUSES[error.code]:'failed';

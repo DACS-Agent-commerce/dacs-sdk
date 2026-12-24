@@ -12,10 +12,10 @@ const workTypes = [
   ['sync throw', (reason) => () => { throw reason; }],
 ];
 
-function tempJournal(t) {
+function tempJournal(t, options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'durable-journal-rejections-'));
   const path = join(directory, 'journal.sqlite');
-  const journal = openDurableWalletJournal({ path, mode: 'create' });
+  const journal = openDurableWalletJournal({ path, mode: 'create', ...options });
   t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
   return journal;
 }
@@ -51,6 +51,33 @@ for (const reason of reasons) {
     assert.deepEqual(journal.inspectLocks(), []);
   });
 }
+
+const capacity = (error) => error.code === 'journal-capacity';
+
+test('maxRecords applies separately to native and eb/ history keys', async (t) => {
+  const journal = tempJournal(t, { maxRecords: 2 });
+  await journal.put('native/a', 1);
+  await journal.put('native/b', 2);
+  await assert.rejects(journal.put('native/c', 3), capacity, 'a third native record exceeds the native budget');
+  await journal.put('native/a', 10);
+  await journal.put('eb/a', 1);
+  await journal.put('eb/b', 2);
+  await assert.rejects(journal.put('eb/c', 3), capacity, 'a third history record exceeds the history budget');
+  await journal.put('eb/b', 20);
+  assert.deepEqual(await journal.entries(), [['native/a', 10], ['native/b', 2], ['eb/a', 1], ['eb/b', 20]]);
+});
+
+test('maxTotalBytes applies separately to native and eb/ history keys', async (t) => {
+  const journal = tempJournal(t, { maxValueBytes: 64, maxTotalBytes: 64 });
+  const large = 'x'.repeat(40);
+  await journal.put('native/a', large);
+  await assert.rejects(journal.put('native/b', large), capacity, 'native bytes exceed the native budget');
+  await journal.put('eb/a', large);
+  await assert.rejects(journal.put('eb/b', large), capacity, 'history bytes exceed the history budget');
+  await journal.put('native/a', 'y');
+  await journal.put('native/b', large);
+  assert.deepEqual(await journal.entries(), [['native/a', 'y'], ['eb/a', large], ['native/b', large]]);
+});
 
 test('withWalletLock returns undefined for successful work and omits a fenced failure cause', async (t) => {
   const journal = tempJournal(t);

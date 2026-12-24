@@ -1,13 +1,6 @@
 name: demosdk compatibility
 
-# This daily workflow typechecks and tests demosdk 4.0.23 (the demosdk-pinned-tests job; ci.yml no longer does),
-# detects new in-range releases before another PR arrives
-# (the demosdk-pin-drift job, scheduled runs only, so it never blocks a PR)
-# and adds build/declaration emit at 4.0.23 and the newest in-range release.
-# PR runs cover changes to this workflow, dependency files, type configuration, the SDK source, the tests
-# and the client and Node host packages, so a break against 4.0.23 shows up before the change merges.
-# When bumping the pinned demosdk, update demosdk-pinned-tests; update the matrix entry here too.
-# The demosdk-pin-drift job also passes the pinned version to scripts/demosdk-pin-drift.mjs.
+# Compile and test only the locked release. Scheduled runs also flag newer npm releases.
 
 on:
   schedule:
@@ -32,19 +25,18 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    name: newer in-range demosdk than the pinned version
+    name: newer demosdk than the pinned version
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
-      # Keep 4.0.23 equal to the version pinned in demosdk-pinned-tests below.
-      - name: Compare the pinned version with the newest in-range release
-        run: node scripts/demosdk-pin-drift.mjs 4.0.23 "$(node -p "require('./package.json').peerDependencies['@kynesyslabs/demosdk']")"
+      - name: Check for a newer published demosdk
+        run: node scripts/demosdk-pin-drift.mjs 4.0.35 latest
 
   demosdk-compat:
     runs-on: ubuntu-24.04
@@ -52,14 +44,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        demosdk: ["locked", "4.0.23", "newest-in-range"]
+        demosdk: ["4.0.35"]
     name: typecheck + build (demosdk ${{ matrix.demosdk }})
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22.22.2"
 
@@ -77,57 +69,10 @@ jobs:
         # Typecheck and build need no install scripts.
         run: npm ci --no-audit --ignore-scripts
 
-      - name: Install demosdk ${{ matrix.demosdk }} without saving
-        if: matrix.demosdk != 'locked'
-        env:
-          DEMOSDK: ${{ matrix.demosdk }}
-        run: |
-          if [ "$DEMOSDK" = "newest-in-range" ]; then
-            # The peer range is the published contract; dev must match it.
-            # version.test.ts separately pins the lockfile to the range floor.
-            spec="$(node -p "require('./package.json').peerDependencies['@kynesyslabs/demosdk']")"
-            dev="$(node -p "require('./package.json').devDependencies['@kynesyslabs/demosdk']")"
-            if [ "$spec" != "$dev" ]; then
-              echo "demosdk peer range $spec differs from dev range $dev" >&2
-              exit 1
-            fi
-          else
-            spec="$DEMOSDK"
-          fi
-          npm install --no-save --no-audit --ignore-scripts "@kynesyslabs/demosdk@${spec}"
-          git diff --exit-code -- package.json package-lock.json
-
       - name: Check the resolved demosdk version
-        env:
-          DEMOSDK: ${{ matrix.demosdk }}
         run: |
-          resolved="$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")"
-          echo "demosdk resolved: $resolved"
-          echo "demosdk ${DEMOSDK}: resolved ${resolved}" >> "$GITHUB_STEP_SUMMARY"
-          case "$DEMOSDK" in
-            locked)
-              expected="$(node -p "require('./package-lock.json').packages['node_modules/@kynesyslabs/demosdk'].version")"
-              ;;
-            newest-in-range)
-              # The newest release the registry lists in the published peer
-              # range, read independently of the install that resolved it.
-              spec="$(node -p "require('./package.json').peerDependencies['@kynesyslabs/demosdk']")"
-              expected="$(npm view "@kynesyslabs/demosdk@${spec}" version --json | node -e '
-                const versions = [].concat(JSON.parse(require("fs").readFileSync(0, "utf8")));
-                const parts = (v) => v.split(/[.+-]/, 3).map(Number);
-                versions.sort((a, b) => {
-                  const [x, y] = [parts(a), parts(b)];
-                  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
-                });
-                console.log(versions.at(-1));
-              ')"
-              ;;
-            *)
-              expected="$DEMOSDK"
-              ;;
-          esac
-          echo "demosdk expected: $expected"
-          test "$resolved" = "$expected"
+          test "$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")" = "${{ matrix.demosdk }}"
+          test "$(node -p "require('./package.json').peerDependencies['@kynesyslabs/demosdk']")" = "${{ matrix.demosdk }}"
 
       - name: Typecheck
         run: npm run typecheck
@@ -135,23 +80,17 @@ jobs:
       - name: Build
         run: npm run build
 
-  # This job typechecks and runs the demosdk-related tests against exactly 4.0.23, the newest version the client's
-  # reviewed loading table covers; the lockfile holds the range floor, 4.0.17. It never looks up the newest release (the pinned
-  # install itself still needs the registry). It runs daily, on manual runs and on pull requests that change the paths listed under
-  # pull_request above, so a break against 4.0.23 shows up on the pull request. The demosdk-pin-drift job above reports newer
-  # releases in ^4.0.17 (scripts/demosdk-pin-drift.mjs); the PR that acts on that report replaces every 4.0.23 in this
-  # file with the new version and fixes what then fails.
   demosdk-pinned-tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    name: typecheck + tests (demosdk 4.0.23)
+    name: typecheck + tests (demosdk 4.0.35)
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
 
@@ -169,13 +108,12 @@ jobs:
         run: npm run host:build
 
       # Last step: it replaces the installed SDK for the rest of this job.
-      - name: Typecheck and test against demosdk 4.0.23
+      - name: Typecheck and test against demosdk 4.0.35
         run: |
-          npm install --no-save --no-audit --ignore-scripts @kynesyslabs/demosdk@4.0.23
-          test "$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")" = "4.0.23"
+          npm install --no-save --no-audit --ignore-scripts @kynesyslabs/demosdk@4.0.35
+          test "$(node -p "require('./node_modules/@kynesyslabs/demosdk/package.json').version")" = "4.0.35"
           npm run typecheck
           npm run host:typecheck
           npx vitest run test/substrate/demos-adapter.test.ts test/rails/payDem-adapter.test.ts test/rails/payDem.test.ts test/agent/settlementFailure.test.ts
-          # Every client file this area promises under 4.0.23, named one by one; later changes append theirs. No glob selects one.
+          # Every client file this area promises under 4.0.35, named one by one; later changes append theirs. No glob selects one.
           node --test --test-concurrency=1 packages/dacs-client/test/node-demos-loading.test.mjs packages/dacs-client/test/node-wallet-demosdk.test.mjs packages/dacs-client/test/node-wallet-final-content.test.mjs packages/dacs-client/test/node-wallet-fresh-child.test.mjs packages/dacs-client/test/node-wallet-observer.test.mjs packages/dacs-client/test/node-wallet-source-reads.test.mjs packages/dacs-client/test/node-wallet-effect-gate.test.mjs packages/dacs-client/test/node-signer-reservation.test.mjs packages/dacs-client/test/node-payment-evidence-adapter.test.mjs packages/dacs-client/test/node-wallet-packed.test.mjs
-          node --test packages/dacs-client/test/delta-ledger-gate.test.mjs

@@ -8,8 +8,9 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.mjs';
-import { createDevnetNativeTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
+import { createDevnetAgreementTransport, createDevnetNativeTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { createEffectFence } from '../../src/wallet/effect-fence.mjs';
 import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
@@ -38,6 +39,7 @@ function testNode() {
       if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: node.genesisHash, content: {} }
         : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [...node.applied.keys()] } });
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
+      else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') {
         node.networkInfoReads++;
         const info = typeof node.networkInfo === 'function' ? node.networkInfo() : node.networkInfo;
@@ -45,7 +47,7 @@ function testNode() {
         answer = info?.result === undefined ? ok(info) : info;
       } else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 1, additionalFee: 0 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 });
+      else if (message === 'getTxByHash') answer = ok(nodeTransactionAnswer(node.applied.get(data.hash), { blockNumber: 1 }));
       else throw new Error(`unexpected TEST node read ${message}`);
     } else if (call.extra === 'confirmTx') {
       node.confirms++;
@@ -74,7 +76,8 @@ function firstComeOwner(fence, gate) {
   return { getContext: async () => { await gate.pass(); return connection(); }, acquireConnectionFence: acquire };
 }
 
-export function nativeWorld(t, { bound } = {}) {
+/** With `agreement`, `open` builds the Agreement transport (which also sends native transfers) instead of the native-only one. */
+export function nativeWorld(t, { bound, agreement = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'native-effect-paths-')), path = join(dir, 'journal.sqlite');
   const node = testNode(), fence = { acquired: 0, released: 0 };
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -94,19 +97,22 @@ export function nativeWorld(t, { bound } = {}) {
     world.boundary = createEffectBoundary({ binding: bound.binding, currentLocal: bound.currentLocal, stopped: async () => world.stopped, feeCeilingOs: world.feeCeilingOs,
       history: world.history, fence: world.effectFence, clock: world.clock });
   };
-  const open = (pins, extra = {}) => {
+  // `agreement` opens the Agreement transport, which keeps the transfer a lease names; a call may set it, else the world's applies.
+  const open = (pins, extra = {}, { agreement: agreementTransport = agreement } = {}) => {
     owner = firstComeOwner(fence, gate);
     if (bound) buildBoundary();
-    transport = createDevnetNativeTransport({ expected: { ...PINS, ...(bound ? { pinVersion: bound.binding.profile.pinVersion } : {}), ...pins }, journal, fetchImpl: node.fetch, inclusionWaitMs: 0, inclusionPollMs: 1, sleep: async () => {},
+    transport = (agreementTransport ? createDevnetAgreementTransport : createDevnetNativeTransport)({ expected: { ...PINS, ...(bound ? { pinVersion: bound.binding.profile.pinVersion } : {}), ...pins }, journal, fetchImpl: node.fetch, inclusionWaitMs: 0, inclusionPollMs: 1, sleep: async () => {},
       boundary: bound ? world.boundary : writingBoundary({ owner, journal }), ...extra, transportOwner: owner });
     return transport;
   };
   t.after(async () => { await transport?.close(); journal.close(); rmSync(dir, { recursive: true, force: true }); if (bound) setPurchaseAdmission('held'); });
   // `signedOver` maps the hash to the text the signature covers: the hash itself unless a test signs another form.
-  const signedTransfer = (nonce, amountOs = '2500000000', signedOver = hash => hash) => {
+  // `transactionFee` is the signed `transaction_fee` (default 1 DEM network fee and 1 DEM rpc fee).
+  const signedTransfer = (nonce, amountOs = '2500000000', signedOver = hash => hash,
+    transactionFee = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null }) => {
     const payload = buildNativeTransferPayload({ from: address, to: PAYEE, amountOs, nonce, timestamp: Date.now(), encoding: 'os-string' });
     const content = structuredClone(payload.content), edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
-    Object.assign(content, { from: address, from_ed25519_address: address, nonce, transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null },
+    Object.assign(content, { from: address, from_ed25519_address: address, nonce, transaction_fee: transactionFee,
       gcr_edits: [edit('balance', 'remove', address, content.amount), edit('balance', 'add', content.to, content.amount), edit('balance', 'remove', address, '1000000000'), edit('nonce', 'add', address, 1)] });
     const hash = sha(JSON.stringify(content));
     return { content, signature: { type: 'ed25519', data: signText(signedOver(hash)) }, hash, status: '', blockNumber: null };
@@ -122,7 +128,7 @@ export function nativeWorld(t, { bound } = {}) {
     journalEntries: async () => await journal.entries(),
     plant: (key, record) => journal.put(key, record),
     bind: async (who = address) => (await transport.binding({ phase: 'bind', address: who })).binding,
-    signature: (binding, who = address) => transport.binding({ phase: 'signature', address: who, binding }),
+    signature: (binding, who = address, transfer = undefined) => transport.binding({ phase: 'signature', address: who, binding, ...(transfer ? { transfer } : {}) }),
     lease: async () => { const binding = await world.bind(); return { ...await world.signature(binding), binding }; },
     release: leaseId => transport.binding({ phase: 'release', address, leaseId }),
     confirm: tx => transport.rpc({ method: 'execute', params: [{ extra: 'confirmTx', data: tx }] }, auth()),

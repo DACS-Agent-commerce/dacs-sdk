@@ -69,10 +69,14 @@ function protocolWriterControlsDemosAddress(
 
 function parseCanonicalJson(value: string, label: string): unknown {
   let parsed: unknown;
+  let canonical: string;
   try {
     parsed = JSON.parse(value) as unknown;
-    if (canonicalize(parsed) !== value) throw new Error();
-  } catch {
+    canonical = canonicalize(parsed);
+  } catch (cause) {
+    throw new DacsError(`${label} is not canonical JSON`, { cause });
+  }
+  if (canonical !== value) {
     throw new DacsError(`${label} is not canonical JSON`);
   }
   return parsed;
@@ -312,7 +316,14 @@ export function assertDemosWriteEvidence(
     evidence.nativeRead.owner.toLowerCase() !== evidence.writer.toLowerCase() ||
     evidence.nativeRead.programName !== expectedProgramName
   ) {
-    throw new DacsError("Demos signed transaction does not bind its native write");
+    const unsupportedName =
+      evidence.nativeRead.programName !== expectedProgramName ||
+      (evidence.operation === "create" &&
+        typeof payload?.programName === "string" &&
+        payload.programName !== expectedProgramName);
+    throw new DacsError(unsupportedName
+      ? "Demos signed transaction does not bind its native write; only SDK-derived program names are supported"
+      : "Demos signed transaction does not bind its native write");
   }
   const metadataHash = payload.metadata === undefined
     ? undefined

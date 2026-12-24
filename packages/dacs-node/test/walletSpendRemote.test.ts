@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createInMemoryWalletSpendStateStore,
   createWalletSpendAuthorityV1,
+  payDemUnbegunHoldEvidenceHash,
   type WalletSpendPolicyV1,
   type WalletSpendAuthorityDependenciesV1,
   type WalletSpendReservationV1,
@@ -28,6 +29,9 @@ import {
   dacsWalletSpendLineageKeyV1,
   type DacsWalletSpendContinuityReceiptV1,
 } from "../src/walletSpendPostgres.js";
+import { createRetainingDacsWalletSpendOperationLogV1 } from "../src/walletSpendTestnetOperationLog.js";
+
+type Log = ReturnType<typeof createRetainingDacsWalletSpendOperationLogV1>;
 
 const WALLET_A = `0x${"5e".repeat(20)}`;
 const roots: string[] = [];
@@ -426,6 +430,94 @@ describe("remote PostgreSQL wallet authority boundary", () => {
     expect(exact.status).toBe(200);
   });
 
+  describe("over a log that drops ended operations", () => {
+    const LIMIT = 4;
+    const KEEP_MS = 500;
+
+    /** Two lanes behind one handler and one operation log, as the testnet service runs them. */
+    async function twoLanes(wrap: (log: Log) => Log = (log) => log) {
+      const clock = { now: 0 };
+      const policies = [policy(), { ...policy("policy-b"), wallet: `0x${"6f".repeat(20)}` }] as const;
+      const services = [await serverV2(undefined, policies[0]), await serverV2(undefined, policies[1])] as const;
+      const handler = createDacsWalletSpendAuthorityServiceV2({
+        authenticate: (token) => token === TOKEN ? "buyer" : null,
+        resolveAuthority: ({ policyHash }) =>
+          services.find(({ authority }) => authority.policyHash === policyHash)?.binding ?? null,
+        operations: wrap(createRetainingDacsWalletSpendOperationLogV1(LIMIT, KEEP_MS, () => clock.now)),
+      });
+      const queries: string[] = [];
+      const send = handlerFetch(handler);
+      const tokenFilePath = await tokenFile();
+      const client = (lane: 0 | 1) => createDacsRemoteWalletSpendAuthorityV2({
+        policy: policies[lane],
+        endpoint: "http://127.0.0.1:8080/",
+        tokenFilePath,
+        authorityId: services[lane].authorityId,
+        epoch: services[lane].epoch,
+        witnessVerificationKey: services[lane].verificationKey,
+        allowInsecureLoopback: true,
+        fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+          if (init?.method === "GET") queries.push(String(input));
+          return send(input, init);
+        }) as typeof fetch,
+      });
+      const lookUp = (url: string) => handler(new Request(url, { headers: { authorization: `Bearer ${TOKEN}` } }));
+      return { clock, services, queries, lookUp, stuck: await client(0), other: await client(1) };
+    }
+
+    const absent = { disposition: "terminal-absent", evidenceHash: "d".repeat(64) } as const;
+    const otherReservation = () => ({ ...reservation(), wallet: `0x${"6f".repeat(20)}` });
+
+    it("a stuck hold's refused releases age out, so the other lane can still buy", async () => {
+      const { clock, services, queries, lookUp, stuck, other } = await twoLanes();
+      expect((await stuck.reserve(reservation())).status).toBe("reserved");
+      for (let asked = 1; asked < LIMIT; asked += 1) {
+        await expect(stuck.reconcile(reservation(), absent)).rejects.toMatchObject({
+          reasonCode: "wallet-spend-authority-request-rejected",
+        });
+      }
+      const [oldestRefused] = queries;
+      if (oldestRefused === undefined) throw new Error("expected the client to look its refusal up");
+
+      // The log is full, and everything in it is still young enough to be looked up.
+      await expect(other.reserve(otherReservation())).rejects.toMatchObject({
+        reasonCode: "wallet-spend-authority-operation-capacity-exceeded",
+      });
+
+      clock.now = KEEP_MS;
+      const claim = await other.reserve(otherReservation());
+      if (claim.status !== "reserved") throw new Error("expected the other lane's hold");
+      await claim.permit.beginEffect();
+
+      // A dropped refusal reads as unknown, and the stuck hold still counts against its wallet.
+      const late = await lookUp(oldestRefused);
+      expect(late.status).toBe(404);
+      await expect(late.json()).resolves.toEqual({ reasonCode: "wallet-spend-authority-operation-missing" });
+      expect(await services[0].authority.inspect()).toMatchObject({ activeEffects: 1 });
+    });
+
+    it("keeps an operation that was applied but whose answer could not be stored", async () => {
+      const { clock, services, queries, lookUp, stuck, other } = await twoLanes((log) => ({
+        ...log,
+        complete: async () => { throw new Error("the log could not store the answer"); },
+      }));
+      await expect(stuck.reserve(reservation())).rejects.toThrow();
+      expect(await services[0].authority.inspect()).toMatchObject({ activeEffects: 1 });
+
+      for (let asked = 1; asked < LIMIT; asked += 1) {
+        clock.now += KEEP_MS;
+        await expect(stuck.reconcile(reservation(), absent)).rejects.toThrow();
+      }
+      clock.now += 100 * KEEP_MS;
+      // The other lane's claim drops a refused release, never the applied hold.
+      await expect(other.reserve(otherReservation())).rejects.toThrow();
+      expect(await services[1].authority.inspect()).toMatchObject({ activeEffects: 1 });
+      const [applied] = queries;
+      if (applied === undefined) throw new Error("expected the client to look its hold up");
+      expect((await lookUp(applied)).status).not.toBe(404);
+    });
+  });
+
   it.each(["V1", "V2"] as const)(
     "cancels an undeclared oversized %s service request before draining it",
     async (version) => {
@@ -553,6 +645,25 @@ describe("remote PostgreSQL wallet authority boundary", () => {
       expect(cancellations).toBe(1);
     },
   );
+
+  it("refuses a not-held answer to a settlement", async () => {
+    const local = await serverV2();
+    const remote = await createDacsRemoteWalletSpendAuthorityV2({
+      policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(),
+      authorityId: local.authorityId, epoch: local.epoch,
+      witnessVerificationKey: local.verificationKey, allowInsecureLoopback: true,
+      fetch: async (input, init) => {
+        const response = await local.handler(new Request(input, init));
+        const body = await response.json() as { result: unknown };
+        return Response.json({ ...body, result: "not-held" });
+      },
+    });
+    await local.authority.reserve(reservation());
+    await expect(remote.reconcile(reservation(), {
+      disposition: "settled", evidenceHash: "d".repeat(64),
+      debits: [{ asset: "ASSET", purpose: "service", amount: "25" }],
+    })).rejects.toMatchObject({ reasonCode: "wallet-spend-authority-reconcile-invalid" });
+  });
 
   it("uses V2 current-head proofs for reserve, current, begin, settle, reconcile and inspect", async () => {
     const tokenFilePath = await tokenFile();
@@ -1780,6 +1891,70 @@ it("carries the planned transfer nonce on the permit both ways", async () => {
   // (c) Without the hook the permit has no planned nonce.
   const plainClaim = await (await clientOf(await serverV2(() => 1_000, policy()), [])).reserve(reservation());
   expect(plainClaim.status === "reserved" && plainClaim.permit).not.toHaveProperty("plannedTransferNonce");
+});
+
+it("refuses every step of a DEM hold stored without its preparation, and settles it by its payment", async () => {
+  let now = 1_000;
+  const local = await serverV2(() => now);
+  const remote = await createDacsRemoteWalletSpendAuthorityV2({
+    policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(),
+    authorityId: local.authorityId, epoch: local.epoch,
+    witnessVerificationKey: local.verificationKey, allowInsecureLoopback: true, fetch: handlerFetch(local.handler),
+  });
+  const hold = { ...reservation(), phase: "pay-dem" };
+  const claim = await remote.reserve(hold);
+  if (claim.status !== "reserved") throw new Error("expected reservation");
+  const { store } = local.bindingInput;
+  const lineage = dacsWalletSpendLineageKeyV1(policy().wallet, policy().chainId);
+  const stored = async () => (await store.read?.(lineage))?.reservations[0];
+  expect(await stored()).toMatchObject({ stage: "reserved", demPreparation: "unsigned" });
+  await store.transact(lineage, (state) => {
+    if (state === null) throw new Error("expected a stored state");
+    const reservations = structuredClone(state.reservations);
+    for (const row of reservations) delete row.demPreparation;
+    return { state: { ...state, generation: state.generation + 1, reservations }, value: undefined };
+  });
+  const before = await stored();
+  const refused = { reasonCode: "wallet-spend-authority-request-rejected" };
+
+  await expect(claim.permit.recordDemPreparation?.("signing")).rejects.toMatchObject(refused);
+  await expect(claim.permit.recordDemPreparation?.("checkpoint")).rejects.toMatchObject(refused);
+  await expect(claim.permit.beginEffect()).rejects.toMatchObject(refused);
+  now = 61_001;
+  for (const end of ["retake", "unpaid"] as const) {
+    await expect(remote.reconcile(hold, {
+      disposition: "not-invoked", evidenceHash: payDemUnbegunHoldEvidenceHash(hold.reservationId, end),
+    })).rejects.toMatchObject(refused);
+  }
+  await expect(remote.reserve(hold)).resolves.toMatchObject({ status: "held", stage: "reserved" });
+  expect(before).not.toHaveProperty("demPreparation");
+  expect(await stored()).toEqual(before);
+
+  const debits = [{ asset: "ASSET", purpose: "service" as const, amount: "25" }];
+  await expect(remote.reconcile(hold, { disposition: "settled", evidenceHash: "d".repeat(64), debits }))
+    .resolves.toBe("settled");
+  expect(await stored()).toMatchObject({ stage: "settled", actualDebits: debits });
+});
+
+it.each(["1", "2"] as const)("a V%s client believes not-held only about a payment that had taken a hold", async (version) => {
+  const dem: WalletSpendReservationV1 = { ...reservation(), phase: "pay-dem" };
+  const claim = { disposition: "not-invoked" as const, evidenceHash: payDemUnbegunHoldEvidenceHash(dem.reservationId, "unpaid") };
+  const local = version === "1" ? server() : await serverV2();
+  const input = {
+    policy: policy(), endpoint: "http://127.0.0.1:8080/", tokenFilePath: await tokenFile(), allowInsecureLoopback: true,
+    fetch: (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const body = await (await local.handler(new Request(url, init))).json() as { result: unknown };
+      return Response.json({ ...body, result: "not-held" });
+    }) as typeof fetch,
+  };
+  const remote = "verificationKey" in local
+    ? await createDacsRemoteWalletSpendAuthorityV2({
+        ...input, authorityId: local.authorityId, epoch: local.epoch, witnessVerificationKey: local.verificationKey,
+      })
+    : await createDacsRemoteWalletSpendAuthorityV1(input);
+  await expect(remote.reconcile(dem, claim))
+    .rejects.toMatchObject({ reasonCode: "wallet-spend-authority-reconcile-invalid" });
+  await expect(remote.reconcile(dem, { ...claim, requiresHold: true })).resolves.toBe("not-held");
 });
 
 it("a remote authority without an expiry binder denies a window request and keeps its slot free", async () => {

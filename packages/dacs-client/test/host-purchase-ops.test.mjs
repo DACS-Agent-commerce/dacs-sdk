@@ -154,7 +154,7 @@ test('the handoff token is unchanged after the adapter is rebuilt with the same 
   assert.equal(other.getByHandoff(operation.id, other.handoffTokenFor(operation.id)), null);
 });
 
-test('transition listeners run after the transaction settles, only for a status change, and a throwing listener changes nothing', async (t) => {
+test('transition listeners run after the transaction settles, not for a same-status save that leaves the seller session open, and a throwing listener changes nothing', async (t) => {
   const { ops } = adapter(t);
   const { operation } = ops.createIdempotent(purchase());
   const seen = [];

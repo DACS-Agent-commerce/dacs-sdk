@@ -89,13 +89,9 @@ test('issuance is recorded from the selected walletFactory journal and from the 
   assert.deepEqual(outcomes(transportOnly), ['unknown'], 'the transport journal marks a request that selects no journal');
 });
 
-test('two overlapping wallet requests run one at a time, each in its own attempt with its own settlement', async t => {
-  let active = 0, mostActive = 0;
-  const approve = settlingApproval({ gate: async () => {
-    active++; mostActive = Math.max(mostActive, active);
-    await new Promise(resolve => setImmediate(resolve));
-    active--;
-  } });
+test('two overlapping wallet requests each get their own approval attempt and their own settlement', async t => {
+  // The gate yields once so the two requests overlap inside the approver; nothing queues them.
+  const approve = settlingApproval({ gate: () => new Promise(resolve => setImmediate(resolve)) });
   const world = await settlingWorld(t, { approve });
   withheldAcknowledgement(world);
   const write = await preparedWrite(world);
@@ -103,9 +99,12 @@ test('two overlapping wallet requests run one at a time, each in its own attempt
   const [sent, signed] = await Promise.all([sendWrite(world, write), write.wallet.request({ method: 'sign', params: ['TEST-overlapping-message'] })]);
   assert.equal(sent.success, false, 'the write whose acknowledgement was lost fails');
   assert.equal(signed.success, true, JSON.stringify(signed));
-  assert.equal(mostActive, 1, 'the approver never saw two requests at once');
-  assert.deepEqual(approve.settled.slice(settledBefore).map(({ request, outcome }) => [request.method, outcome]).sort(), [['sendTransaction', 'unknown'], ['sign', 'released']],
-    'the write is unknown, and the signature that overlapped it is released: it did not inherit the write\'s issuance');
+  const settled = approve.settled.slice(settledBefore);
+  const settlementsOf = method => settled.filter(({ request }) => request.method === method).map(({ outcome }) => outcome);
+  assert.equal(settled.length, 2, 'each request has exactly one settlement');
+  assert.deepEqual(settlementsOf('sendTransaction'), ['unknown'], 'the write whose acknowledgement was lost is settled unknown, once');
+  assert.deepEqual(settlementsOf('sign'), ['released'],
+    'the signature that overlapped the write is settled released, once: it did not inherit the write\'s issuance');
 });
 
 test('a settlement error or a logger error never puts the message, nested cause or thrown-object text on stdout or stderr, and the wallet result is unchanged', async t => {
@@ -167,6 +166,25 @@ test('a broadcast-started write that fails, or commits and then throws, leaves t
     assert.deepEqual(outcomes(world), ['unknown'], commitFirst ? 'committed then threw' : 'failed');
     assert.equal(world.node.broadcasts.length, 0, 'the failed write sent nothing');
   }
+});
+
+test('a stop that appears after the broadcast-started marker and before the broadcast keeps the marker for readback: zero broadcasts, no later record, and the request settled unknown so its hold stays', async t => {
+  let stopped = false;
+  const world = await settlingWorld(t, { stopped: () => stopped });
+  const journal = world.wallet.artifactJournal, written = [];
+  const stopsAfterMarker = { ...journal, put: async (key, value) => {
+    written.push(value?.stage);
+    await journal.put(key, value);
+    if (value?.stage === 'broadcast-started') stopped = true;
+  } };
+  const { answer } = await artifactWrite(world, { anchorJournal: stopsAfterMarker });
+  assert.equal(answer.success, false);
+  assert.equal(answer.error?.code, 'outcome_unknown', JSON.stringify(answer));
+  assert.equal(world.node.broadcasts.length, 0, 'nothing was sent');
+  assert.deepEqual(written, ['broadcast-started'], 'the marker is the last record: only readback settles it');
+  const kept = (await journal.entries()).map(([, value]) => value).filter((value) => value?.hash === answer.data.hash);
+  assert.deepEqual(kept.map((value) => value.stage), ['broadcast-started'], 'the marker is kept for readback');
+  assert.deepEqual(outcomes(world), ['unknown'], 'the write behind the marker keeps its hold');
 });
 
 test('walletFactory refuses a selected anchor journal that cannot record writes', async t => {
@@ -514,6 +532,8 @@ test('the ledger refuses a payment-evidence-storage-create request whose values 
     'a program name that is not the logical address\'s': inContent({ programName: 'TEST-program' }),
     'a nonce of zero': inContent({ nonce: 0 }),
     'a timestamp that is text': inContent({ timestamp: '7' }),
+    'a negative reference block': inContent({ referenceBlock: -1 }),
+    'a reference block that is text': inContent({ referenceBlock: '1' }),
     'another network': inContent({ network: 'TEST-network' }),
     'another chain identity': inContent({ chainIdentity: '1'.repeat(64) }),
     'another content hash': inContent({ contentHash: '1'.repeat(64) }),
@@ -716,11 +736,12 @@ test('policy mode refuses a missing buyer binding', async t => {
   await assertPurchaseRefused(t, paid => ({ ...paid, sourceBinding: null }));
 });
 
-test('policy confirmation of a payment-evidence CREATE checks network and chain identity', async t => {
+test('policy confirmation of a payment-evidence CREATE checks the reference block, network and chain identity', async t => {
   const world = await ledgerWorld(t), request = await adapterRequest(world), [signed] = world.node.confirms;
   const confirmed = content => ({ result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: { ...signed, content } } } });
   assert.equal(confirmedWriteOs(confirmed(signed.content), request), BigInt(request.content.debit.storageFeeOs) + BigInt(request.content.debit.gasOs));
   for (const [label, content] of [['no network', without(signed.content, 'network')], ['no chain identity', without(signed.content, 'chainIdentity')],
+    ['no reference block', without(signed.content, 'reference_block')], ['another reference block', { ...signed.content, reference_block: 2 }],
     ['another network', { ...signed.content, network: 'TEST-network' }], ['another chain identity', { ...signed.content, chainIdentity: 'f'.repeat(64) }]]) {
     assert.equal(confirmedWriteOs(confirmed(content), request), null, label);
   }
@@ -738,7 +759,7 @@ async function sellerSigned(content) {
 test('the kit readback refuses a signed payment-evidence CREATE whose content lacks network or chain identity', async t => {
   const world = await ledgerWorld(t, { node: sourceBoundReplayNode() }), input = world.evidenceInput();
   assertSent(await world.anchor(input));
-  const applied = appliedCreate(world), withoutBoth = content => without(without(content, 'network'), 'chainIdentity');
+  const applied = appliedCreate(world), withoutBoth = content => without(without(content, 'network'), 'chainIdentity'), { reply } = world.node;
   for (const [label, content] of [['no network', without(applied.content, 'network')], ['no chain identity', without(applied.content, 'chainIdentity')],
     ['neither', withoutBoth(applied.content)]]) {
     const signed = await sellerSigned(content);
@@ -746,7 +767,9 @@ test('the kit readback refuses a signed payment-evidence CREATE whose content la
     // Executed as the live node serves it (both members omitted), and as signed.
     world.node.applied.set(signed.hash, { ...signed, content: withoutBoth(content) });
     await assert.rejects(sourceBoundRead(world, input, signed), { code: 'invalid' }, `${label}: executed without both`);
-    world.node.applied.set(signed.hash, structuredClone(signed));
+    world.node.reply = row => (row.body?.params[0].message === 'getTxByHash' ? new Response(JSON.stringify({ result: 200, response: { ...signed, status: 'confirmed', blockNumber: 1 } }),
+      { headers: { 'content-type': 'application/json' } }) : reply?.(row));
     await assert.rejects(sourceBoundRead(world, input, signed), { code: 'invalid', message: SOURCE_PIN_REFUSAL }, `${label}: executed as signed`);
+    world.node.reply = reply;
   }
 });

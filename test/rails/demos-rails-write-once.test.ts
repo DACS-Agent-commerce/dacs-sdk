@@ -88,6 +88,7 @@ async function startNode(failures: Record<string, number>, recordsTransfers = fa
         "execute:confirmTx": () => confirmation(content.data),
         "nodeCall:getNetworkInfo": () => ({ forks: { osDenomination: { activated: true } } }),
         "nodeCall:getAddressNonce": () => 0,
+        "nodeCall:getLastBlockNumber": () => 6,
         "nodeCall:getTransactionStatus": () => ({ state: "pending" }),
         "nodeCall:broadcastNativeTransaction": () => ({ success: true, blockNumber: 7 }),
         "nodeCall:getTxByHash": () =>
@@ -174,6 +175,7 @@ describe("Demos payment rails send a transfer once", () => {
     const rail = await createPayDemRail({
       rpc: node.url,
       secret: SECRET,
+      journalPreparedTransfer: async () => undefined,
       inclusionTimeoutMs: 1_000,
       inclusionPollIntervalMs: 20,
       statusRequestTimeoutMs: 200,
@@ -189,6 +191,7 @@ describe("Demos payment rails send a transfer once", () => {
       chainId: "demos",
       payer: rail.address,
       payee: PAYEE_HEX,
+      message: "pay-dem inclusion was not observed before the hash-first timeout",
     });
   });
 

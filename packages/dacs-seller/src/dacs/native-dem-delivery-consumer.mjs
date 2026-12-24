@@ -2,18 +2,21 @@
 // limit after the capability returns it; wire bytes inside a capability's own transport are not
 // capped here. Reconcile, read and verify also run under a deadline; a submit does not.
 // A missed deadline never proves that no write occurred.
-import { isDemDeliveryContextAuthority } from './dem-delivery-context-consumer.mjs';
+import { isTp1AuthorityToken } from '@kynesyslabs/dacs-client/node-wallet';
+import { admitKitCapabilityAuthority } from './capability-authority.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { resolveWithDeadline, boundedResolutionValue, isResolverDeadline } from '../util/bounded-resolution.mjs';
 export const NATIVE_DEM_DELIVERY_SOURCE = 'dacs-chatgpt-plugin/native-dem-delivery/v1';
 const capabilities = new WeakMap();
+const refuseConfiguration = () => { throw new TypeError('native DEM delivery requires explicit TEST authority or bound TP-1 token and complete seller/buyer operations'); };
 
-/** Register native operations. submitAuthorized(input, authorize) calls authorize('signing') last before it signs; anything but true signs nothing. A seller agent requires submitAuthorized; submit defaults to it. */
-export function createNativeDemDeliveryCapability({ authority, submitAuthorized, submit = submitAuthorized, reconcile, read, verifyReceipt }) {
-  if (!isDemDeliveryContextAuthority(authority) || [submit, reconcile, read, verifyReceipt].some(fn => typeof fn !== 'function')) {
-    throw new TypeError('native DEM delivery requires explicit TEST authority and complete seller/buyer operations');
-  }
-  const capability = Object.freeze({ source: NATIVE_DEM_DELIVERY_SOURCE, authority });
+/** Register native operations. submitAuthorized(input, authorize) calls authorize('signing') last before it signs; anything but true signs nothing. A seller agent requires submitAuthorized; submit defaults to it.
+ * `authority` is a `TEST-` label or a TP-1 token admitted for `binding`, refused as createDemDeliveryContext says; the capability keeps only the label. */
+export function createNativeDemDeliveryCapability({ authority, binding, submitAuthorized, submit = submitAuthorized, reconcile, read, verifyReceipt }) {
+  if (isTp1AuthorityToken(authority)) assertKitOperationAdmitted('createNativeDemDeliveryCapability');
+  if ([submit, reconcile, read, verifyReceipt].some(fn => typeof fn !== 'function')) refuseConfiguration();
+  const label = admitKitCapabilityAuthority(authority, { binding, refuse: refuseConfiguration });
+  const capability = Object.freeze({ source: NATIVE_DEM_DELIVERY_SOURCE, authority: label });
   capabilities.set(capability, { submit, submitAuthorized, reconcile, read, verifyReceipt });
   return capability;
 }
@@ -59,8 +62,8 @@ export function isProvenUnsignedAbsence(value) {
 
 const deadRefusedCreates = new WeakSet();
 /**
- * The `rejected` answer for a node-refused CREATE that can no longer be included (the account nonce passed it and
- * the readback proves it absent), so publishing it again cannot make a second CREATE. Only this object's identity carries the proof.
+ * The `rejected` answer for a lost CREATE that can no longer be included (the chain proves that another transaction used
+ * its account nonce), so publishing it again cannot make a second CREATE. Only this object's identity carries the proof.
  */
 export function deadRefusedCreate(reason) {
   const value = { status: 'rejected', reason, noResend: true };
@@ -72,7 +75,7 @@ export function isDeadRefusedCreate(value) {
   return deadRefusedCreates.has(value) && value.status === 'rejected';
 }
 
-/** True when a read proves nothing signed for the address can still land (never signed, or refused and dead), so publishing it again makes no second CREATE. */
+/** True when a read proves nothing signed for the address can still land (never signed, or its nonce is used), so publishing it again makes no second CREATE. */
 export const mayPublishAgain = (value) => isProvenUnsignedAbsence(value) || isDeadRefusedCreate(value);
 
 // Fixed limits for the reply of a native delivery operation, and the deadline of the operations that only read.

@@ -7,11 +7,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agreementRequest, api, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
-import { finalizedWorld } from './helpers/finalized-node-world.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { confirmThroughFacade, sha, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { addressOfFixture, buildCountingSigns, inPlainPass, keystoreDir, keystoreOf, keystoreWorld, knownFixtureAddress, N_TEST, PASSPHRASE, PHRASE, scryptKey } from './helpers/keystore-world.mjs';
 // After the fixture installed the admission hook (test/helpers/purchase-admission-hook.mjs): src/ modules load dynamically.
+const { finalizedWorld } = await import('./helpers/finalized-node-world.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { confirmThroughFacade, sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { addressOfFixture, buildCountingSigns, inPlainPass, keystoreDir, keystoreOf, keystoreWorld, knownFixtureAddress, N_TEST, PASSPHRASE, PHRASE, scryptKey } = await import('./helpers/keystore-world.mjs');
 const { createKeystoreWalletOpener, JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 
@@ -36,6 +36,16 @@ function composeDouble({ address = knownFixtureAddress, reject = null } = {}) {
 
 const hasCode = code => error => error?.code === code;
 const isZeros = bytes => bytes.every(byte => byte === 0);
+
+test('a keystore delivery source refuses a changed node pin before signing or sending', async t => {
+  const { TP1_DELIVERY_SOURCE_OPTIONS } = await import('../src/wallet/devnet-delivery-transport.mjs');
+  const deliverySource = { ...TP1_DELIVERY_SOURCE_OPTIONS, reviewedBlockTwoHash: '0'.repeat(64),
+    settlementPublication: { policy: api.DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', phase: 'pay-dem', phaseIndex: 2, railId: 'demos-native:DEM' },
+    deliveryPublication: { policy: api.DEVNET_DELIVERY_POLICY, artifactKind: 'Deliverable', phase: 'deliver-storage-program', phaseIndex: 3 } };
+  const w = await keystoreWorld(t, keystoreDir(t).file(keystoreOf(PHRASE)), { deliverySource });
+  await assert.rejects(w.build(), hasCode('transport_mismatch'));
+  assert.deepEqual(w.effects(), []);
+});
 
 test("openKeystoreWalletSession composes the buyer's Node wallet from a version-1 keystore and refuses an unpermitted send before signing or execute", async t => {
   const files = keystoreDir(t), address = await addressOfFixture(t);
@@ -219,7 +229,7 @@ test("a decrypted phrase of the wrong shape is refused invalid_mnemonic, and a k
 test("keystore-file.mjs and keystore-wallet-opener.mjs import no file-writing, SQLite, journal or network module, and no package entry exports readKeystorePhrase or createKeystoreWalletOpener", async () => {
   const allowed = {
     'keystore-file.mjs': { 'node:crypto': ['createDecipheriv', 'scryptSync'], 'node:fs': ['closeSync', 'constants', 'fstatSync', 'lstatSync', 'openSync', 'readSync'], '../client-errors.mjs': ['OperationError'] },
-    'keystore-wallet-opener.mjs': { 'node:path': ['isAbsolute'], '../client-errors.mjs': ['OperationError'], '../public-admission.mjs': ['assertPurchaseRuntime'],
+    'keystore-wallet-opener.mjs': { 'node:path': ['isAbsolute'], '../client-errors.mjs': ['OperationError'], '../public-admission.mjs': ['POSITIVE_OS_AMOUNT', 'assertPurchaseRuntime'],
       '../signatures.mjs': ['normalizeDemosAddress'], './keystore-file.mjs': ['readKeystorePhrase'] },
   };
   for (const [file, imports] of Object.entries(allowed)) {
@@ -230,7 +240,7 @@ test("keystore-file.mjs and keystore-wallet-opener.mjs import no file-writing, S
     assert.doesNotMatch(source, /\bimport\s*\(|\brequire\s*\(|\bfetch\s*\(|\bconsole\.|process\.std(out|err)|writeFile|appendFile|sqlite|journal\.(put|appendUnderLock)/i, file);
   }
   const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(Object.keys(manifest.exports).length, 6);
+  assert.equal(Object.keys(manifest.exports).length, 14);
   for (const [entry, path] of Object.entries(manifest.exports)) {
     const names = Object.keys(await import(new URL('../' + path, import.meta.url).href));
     assert.ok(!names.includes('readKeystorePhrase') && !names.includes('createKeystoreWalletOpener'), entry);

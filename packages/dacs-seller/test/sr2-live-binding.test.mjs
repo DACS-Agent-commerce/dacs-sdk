@@ -41,7 +41,8 @@ test('the production authority reader bounds bytes before decode and lists after
   const stages = await openSellerStages({ walletSession: port.walletSession, participantImplementations: enrollment(), sellerClaim: seller.claim,
     listingPin: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, retainedJob: () => null, maxConcurrent: 1 });
   t.after(() => stages.close());
-  const { effectBoundary } = await stages.finalize({ dataDirectory, stopped: () => false, stateLock: null });
+  const { effectBoundary } = await stages.finalize({ dataDirectory, stopped: () => false, stopCheck: async () => false, assertLocalEffectAdmission: () => {},
+    stateLock: null, now: Date.now });
   const check = () => assertTp1Binding(stages.binding, stages.local());
   await Promise.all([check(), check()]);
   assert.equal(port.owner.acquisitions, 0, 'the reader takes no connection fence before the boundary holds one');
@@ -57,7 +58,7 @@ test('the production authority reader bounds bytes before decode and lists after
   const replies = [];
   const bounded = testWalletSession({ node: { fetch: async () => replies.shift(), calls: [] } }).walletSession.authority;
   replies.push(jsonResponse(nodeAnswer({ pad: 'a'.repeat(4 * MIB) })));
-  await assert.rejects(bounded.authorityRpc(BLOCK_ZERO), (error) => error.kind === 'invalid' && /exceeds byte limit/.test(error.message));
+  await assert.rejects(bounded.authorityRpc(BLOCK_ZERO), (error) => error.code === 'authority_reply_too_large' && error.cause?.kind === 'invalid' && /exceeds byte limit/.test(error.cause.message));
   replies.push(jsonResponse(nodeAnswer({ rows: new Array(LIST_LIMIT + 1).fill(0) })));
   await assert.rejects(bounded.authorityRpc(BLOCK_ZERO), { code: 'authority_list_too_large' });
   // A caller's cancellation keeps its own reason.

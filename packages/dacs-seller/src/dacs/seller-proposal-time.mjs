@@ -1,4 +1,5 @@
-const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
+/** How far a buyer's generatedAt may be from the seller's clock, either way. */
+export const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
 // The proposal's generatedAt against the seller's clock (observedAt: when the
 // seller first saw this proposal). admitted (seller context route): the
 // seller durably admitted exactly this context request, whose admission found

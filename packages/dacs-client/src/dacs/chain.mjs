@@ -5,15 +5,17 @@
 // createPayDemSellerObserver nodeCall protocol (POST {rpc} {method:"nodeCall",
 // params:[{message,data}]} -> {result:200,response}). Transfer observation is
 // delegated to the SDK's observePayDemTransferCore.
-import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller';
+import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
-import { normalizeDemosAddress } from '../signatures.mjs';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
+import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
 const CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const HISTORY_PAGE_SIZE = 100;
+const HISTORY_PAGE_SIZE = 100, HISTORY_MAX_PAGES = 25;
 const HISTORY_STATUSES = ['confirmed', 'failed'];
 const SLOT_UNKNOWN = Object.freeze({ status: 'unknown' });
 const TX_HASH = /^[0-9a-f]{64}$/;
@@ -90,9 +92,9 @@ const demosAddressOrNull = (value) => {
 // - The status is confirmed or failed, as demosHistory.ts reads it. A failed
 //   row is never proof that its nonce was taken and is skipped before anything
 //   else in it is read.
-// - The payer is read as observePayDemTransferCore reads it:
-//   from_ed25519_address when present, else from (a present one that is
-//   unreadable is not replaced by from). A readable other payer is skipped.
+// - The payer is from_ed25519_address when present, else from (a present one
+//   that is unreadable is not replaced by from). The row only names a hash to
+//   read back, and that read needs the field. A readable other payer is skipped.
 //   An unreadable payer may be the wallet, so it is 'unknown' (a known
 //   fail-closed trade-off: anyone paying the wallet from such a key keeps
 //   that page unknown).
@@ -116,26 +118,53 @@ function slotRow(tx, wallet) {
   return { nonce, hash: tx.hash };
 }
 
-export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, fetchImpl = globalThis.fetch }) {
+/** The `code` of the refusal to start a purchase while the node asks for an additional fee. */
+export const ADDITIONAL_FEE_UNSUPPORTED = 'additional_fee_unsupported';
+
+// The byte limit of a node call answer, and the defaults of the identity and storage-program reads.
+const NODE_CALL_MAX_BYTES = 4 * 1024 * 1024;
+const STORAGE_PROGRAM_MAX_BYTES = 256 * 1024;
+
+/**
+ * The client's read-only Demos chain reader for `rpcUrl`. `identityMaxBytes`
+ * narrows the byte limit of each genesis block read of `networkIdentity`
+ * (at most NODE_CALL_MAX_BYTES) and `storageMaxBytes` that of each
+ * `readStorageProgram` answer (at most STORAGE_PROGRAM_MAX_BYTES); a larger
+ * value is capped at the default, never widening it. `timeoutMs` bounds each
+ * request.
+ */
+export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null, timeoutMs = 10000, identityMaxBytes = NODE_CALL_MAX_BYTES, storageMaxBytes = STORAGE_PROGRAM_MAX_BYTES, fetchImpl = globalThis.fetch }) {
+  const identityLimit = Math.min(identityMaxBytes, NODE_CALL_MAX_BYTES);
+  const storageLimit = Math.min(storageMaxBytes, STORAGE_PROGRAM_MAX_BYTES);
   const base = rpcUrl.replace(/\/$/, '');
   const origin = new URL(base).origin;
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
   let simulated = false;
 
+  const assertRigRpcOrigin = () => {
+    const rig = selectedDirectoryPolicy();
+    if (rig && !rig.rpcOrigins.includes(base)) {
+      throw new OutboundError('invalid', 'chain RPC origin not in rig profile');
+    }
+    return rig;
+  };
+
   const observingFetch = async (input, init) => {
+    assertRigRpcOrigin();
     const response = await fetchImpl(input, { ...init, redirect: 'manual', credentials: 'omit' });
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;
   };
 
-  function nodePayload(message, data, fetcher = observingFetch, signal) {
+  function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    assertRigRpcOrigin();
     return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
       method: 'POST',
       body: { method: 'nodeCall', params: [{ message, data }] },
       timeoutMs,
-      maxBytes: 4 * 1024 * 1024,
+      maxBytes,
       expectedOrigin: origin,
     });
   }
@@ -144,6 +173,11 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     const payload = await nodePayload(message, data, observingFetch, signal);
     if (!payload || payload.result !== 200 || !Object.hasOwn(payload, 'response')) {
       throw new OutboundError('unavailable', `Demos RPC ${message} returned a non-200 result`);
+    }
+    // Under a rig profile, reject unexpected extra metadata on account and fee reads.
+    if (selectedDirectoryPolicy() && ['getAddressInfo', 'getAddressNonce', 'getNetworkParameters'].includes(message)
+        && Object.hasOwn(payload, 'extra') && !emptyOrNull(payload.extra)) {
+      throw new OutboundError('invalid', 'Unexpected metadata on a Demos account or fee read');
     }
     return payload.response;
   }
@@ -157,7 +191,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
       const response = await observingFetch(input, init);
       marked = Boolean(response.headers.get(SIMULATION_HEADER));
       return response;
-    }, signal);
+    }, signal, identityLimit);
     signal?.throwIfAborted();
     const answered = isRecord(payload) && payload.result === 200 && Object.hasOwn(payload, 'response');
     return { block: answered && isRecord(payload.response) ? payload.response : null, marked };
@@ -186,13 +220,14 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   async function readStorageProgram(locator) {
+    assertRigRpcOrigin();
     if (!LOCATOR.test(locator)) throw new OutboundError('invalid', 'storage program locator is malformed');
     let body;
     try {
       body = await fetchBoundedJson(`${base}/storage-program/${locator}`, {
         fetchImpl: observingFetch,
         timeoutMs,
-        maxBytes: 256 * 1024,
+        maxBytes: storageLimit,
         expectedOrigin: origin,
       });
     } catch (error) {
@@ -214,8 +249,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
 
   // Exact account nonce. Errors propagate (never coerced to 0) so an
   // unavailable node cannot masquerade as "nothing was broadcast".
-  async function getAddressNonce(address) {
-    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) });
+  async function getAddressNonce(address, { signal } = {}) {
+    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) }, { signal });
     return nonceFromNode(response);
   }
 
@@ -224,30 +259,41 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   // Which of the address's own confirmed transactions took `nonce`, read from
-  // one page of the node's history of the address. The answer is a locator,
+  // the node's history of the address. The answer is a locator,
   // not finality: the caller reads the transaction back by its hash
   // (observeTransfer). Each row is classified by slotRow; `limit` is the page
   // size asked for, a whole number from 1 to HISTORY_PAGE_SIZE (the SDK's
   // DEMOS_HISTORY_MAX_PAGE_SIZE, which cannot be imported here because its
-  // module loads demosdk).
+  // module loads demosdk). `pages` is how many pages may be read, a whole
+  // number from 1 (the default) to HISTORY_MAX_PAGES. The search ends after the
+  // page with an own row at or below the nonce, and at an empty page; a short
+  // page is not the end, because a node may cut a page.
   // Returns { status: 'found', hash } for exactly one own row at the nonce on
-  // a page whose own rows are newest first by nonce, else { status: 'unknown' }.
+  // pages whose own rows are newest first by nonce, else { status: 'unknown' }.
   // It never answers free or skipped: the node orders the history by signed
   // timestamp, so a page can drop the slot's row and still hold own rows on
   // both sides of it.
-  // Throws OutboundError 'invalid' for a nonce or page size out of range and
-  // WalletFormatError for a malformed address (both before any request),
+  // Throws OutboundError 'invalid' for a nonce, page size or page count out of
+  // range and WalletFormatError for a malformed address (both before any request),
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, signal } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
+    if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
     const wallet = normalizeDemosAddress(address);
-    const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start: 0, limit }, { signal });
-    if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
     let found = null, last = Infinity;
-    for (const tx of history) {
+    async function* rows() {
+      for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
+        const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start, limit }, { signal });
+        if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
+        if (history.length === 0) return;
+        yield* history;
+        start += history.length;
+      }
+    }
+    for await (const tx of rows()) {
       const row = slotRow(tx, wallet);
       if (row === 'unknown') return SLOT_UNKNOWN;
       if (row === 'skip') continue;
@@ -271,14 +317,17 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // One native action's buyer cost in OS: the SDK's 1 DEM gas plus the node's
   // networkFee, rpcFee and additionalFee (whole DEM; additionalFee is 0 when
   // the node omits it). Live Node2 (2026-10-08) answers
-  // {networkFee:1, rpcFee:1, additionalFee:0, ...}.
-  async function getTransactionFees() {
+  // {networkFee:1, rpcFee:1, additionalFee:0, ...}. The buyer wallet pays no
+  // additional fee, so a purchase start asks to refuse one. Every other read
+  // includes it, so a cancel or readback goes on.
+  async function getTransactionFees({ refuseAdditionalFee = false } = {}) {
     const response = await nodeCall('getNetworkParameters', {});
     const whole = (key) => Number.isSafeInteger(response[key]) && response[key] >= 0;
     if (!isRecord(response) || !['networkFee', 'rpcFee'].every(whole) || (Object.hasOwn(response, 'additionalFee') && !whole('additionalFee'))) {
       throw new OutboundError('invalid', 'network fees must be exact non-negative whole DEM amounts');
     }
     const additionalFee = Object.hasOwn(response, 'additionalFee') ? response.additionalFee : 0;
+    if (refuseAdditionalFee && additionalFee !== 0) throw new OutboundError('invalid', 'the node asks for an additional fee', { code: ADDITIONAL_FEE_UNSUPPORTED });
     return (1n + BigInt(response.networkFee) + BigInt(response.rpcFee) + BigInt(additionalFee)) * OS_PER_DEM;
   }
 
@@ -293,8 +342,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // result is unavailable (never "no identities"), and the same decoded-value
   // bound is applied before returning the envelope.
   //
-  // Request headers: pinned demosdk 4.0.17 (the dacs peer range ^4.0.17 and the
-  // embedded wallet's runtime) calls rpcCall(request, demos.walletConnected),
+  // With demosdk 4.0.35 the RPC helper uses the wallet connection state,
   // so without a wallet it sends the read UNSIGNED, with the auth headers
   // present but empty: identity "ed25519:", signature "", timestamp "". This
   // reader holds no key and sends exactly that unsigned shape; it signs
@@ -322,7 +370,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     return payload;
   }
 
-  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: 4 * 1024 * 1024, fetchImpl: fetcher });
+  const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: NODE_CALL_MAX_BYTES, fetchImpl: fetcher });
   const observer = transferObserver(observingFetch);
 
   // Each request keeps its own timeoutMs; there is no whole-observation

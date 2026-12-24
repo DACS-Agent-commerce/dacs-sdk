@@ -7,10 +7,12 @@
 // state decides who may still act: after a deadline or any refusal it is dead, its
 // request, response and socket are destroyed, and a late DNS, TLS or callback
 // result finds it dead and does nothing.
+import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { isDacsPublicAddressV1, resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
-import { findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { activeRig } from '../util/network-selection.mjs';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS, findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 
 /** The most DNS answers one lookup may return; the list is checked before it is processed. */
 const MAX_SELLER_DNS_ANSWERS = 64;
@@ -21,6 +23,11 @@ const MIN_STATUS = 200;
 const MAX_STATUS = 599;
 const USER_AGENT = 'dacs-seller-https/v1';
 const ALLOWED_REQUEST_HEADERS = new Set(['accept', 'content-type', 'x-dacs-seller-peer', 'x-dacs-seller-resume']);
+// The header a delegated buyer's payment command carries to name the withheld seller CREATE it resumes: sent on the session
+// commands path only, at most the seller's header limit long.
+const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
+// The header that makes a payment command a read-only lookup: the value `1`, on the session commands path only.
+const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 // Before `transmit` nothing has been written, so a failure there proves nothing was sent.
 const PHASES_BEFORE_TRANSMIT = new Set(['resolve', 'admit', 'connect', 'tls', 'prepare']);
 const DEFAULT_DEPENDENCIES = Object.freeze({ resolveHost: resolveDacsPublicHostV1, request: https.request });
@@ -95,12 +102,16 @@ class Attempt {
   }
 }
 
-function requestHeaders(headers) {
+// The scope and lookup headers are admitted only on the commands path: the scope within the seller's header limit, the lookup as `1`.
+const COMMAND_HEADERS = Object.freeze({ [EXPLICIT_RESUME_SCOPE_HEADER]: (value) => value.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength, [REPLAY_ONLY_HEADER]: (value) => value === '1' });
+const headerAllowed = (key, value, path) => (Object.hasOwn(COMMAND_HEADERS, key) ? path === DACS_SELLER_SESSION_PATHS.commands && COMMAND_HEADERS[key](value) : ALLOWED_REQUEST_HEADERS.has(key));
+
+function requestHeaders(headers, path) {
   if (headers === null || typeof headers !== 'object' || Array.isArray(headers)) throw invalidRequest('request headers must be an object');
   const checked = { 'accept-encoding': 'identity', 'user-agent': USER_AGENT };
   for (const [name, value] of Object.entries(headers)) {
     const key = name.toLowerCase();
-    if (!ALLOWED_REQUEST_HEADERS.has(key) || typeof value !== 'string' || Object.hasOwn(checked, key)) throw invalidRequest('request header is not allowed');
+    if (typeof value !== 'string' || !headerAllowed(key, value, path) || Object.hasOwn(checked, key)) throw invalidRequest('request header is not allowed');
     checked[key] = value;
   }
   return checked;
@@ -112,9 +123,11 @@ function checkCall(options) {
   const route = findDacsSellerHttpRoute(method, path);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');
+  // Only the session routes carry their own body cap; the signed routes are bounded by their callers.
+  if (route.maxRequestBodyBytes !== undefined && body.byteLength > route.maxRequestBodyBytes) throw invalidRequest('request body exceeds the route limit');
   if (!Number.isFinite(deadlineMs) || deadlineMs <= 0 || deadlineMs > MAX_DEADLINE_MS) throw invalidRequest('deadlineMs is not a usable timer');
   if (![maxResponseBytes, maxResponseHeaderBytes].every((bound) => Number.isSafeInteger(bound) && bound > 0)) throw invalidRequest('response bounds must be positive integers');
-  return { url: new URL(origin), path, method, headers: requestHeaders(headers), body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit };
+  return { url: new URL(origin), path, method, headers: requestHeaders(headers, path), body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit };
 }
 
 async function lookupAnswers(resolveHost, hostname) {
@@ -159,7 +172,7 @@ function ipv6IdentityCheck(literal) {
 function requestOptions({ url, path, method, headers, maxResponseHeaderBytes }, address) {
   const hostname = url.hostname.replace(/^\[(.*)\]$/, '$1');
   return Object.freeze({
-    protocol: 'https:', hostname, port: url.port === '' ? HTTPS_PORT : Number(url.port), path, method, headers,
+    protocol: url.protocol, hostname, port: url.port === '' ? (url.protocol === 'http:' ? 80 : HTTPS_PORT) : Number(url.port), path, method, headers,
     agent: false, servername: isIP(hostname) === 0 ? hostname : undefined, rejectUnauthorized: true,
     maxHeaderSize: maxResponseHeaderBytes, lookup: pinnedLookup(address),
     ...(isIP(hostname) === 6 ? { checkServerIdentity: ipv6IdentityCheck(hostname) } : {}),
@@ -228,8 +241,9 @@ function readResponse(res, call, attempt) {
 
 function watchHandshake(socket, req, call, attempt) {
   attempt.adopt(socket);
-  attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
-  attempt.listen(socket, 'secureConnect', () => {
+  const tls = call.url.protocol === 'https:';
+  if (tls) attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
+  attempt.listen(socket, tls ? 'secureConnect' : 'connect', () => {
     transmitAfterPrepare(req, call, attempt).catch((error) => attempt.fail(new SellerHttpsConnectorError(attempt.phase, 'other', 'transmit step failed', error)));
   });
 }
@@ -246,6 +260,12 @@ function openRequest(call, address, request, attempt) {
 async function begin(options, { resolveHost, request }, attempt) {
   const call = checkCall(options);
   attempt.startDeadline(call.deadlineMs);
+  // checkCall matched the exact profile seller origin. Dial only that literal
+  // IP, with normal certificate verification on HTTPS and no resolver or proxy.
+  if (activeRig()) {
+    const address = call.url.hostname.replace(/^\[(.*)\]$/, '$1');
+    return openRequest(call, address, call.url.protocol === 'http:' ? http.request : request, attempt);
+  }
   attempt.phase = 'resolve';
   const answers = await lookupAnswers(resolveHost, call.url.hostname);
   attempt.phase = 'admit';

@@ -294,6 +294,37 @@ describe("Demos portable write evidence", () => {
   });
 });
 
+describe("Demos canonical JSON evidence errors", () => {
+  const thrownBy = (candidate: DemosWriteEvidence): unknown => {
+    try {
+      assertDemosWriteEvidence(candidate);
+    } catch (error) {
+      return error;
+    }
+    throw new Error("expected assertDemosWriteEvidence to throw");
+  };
+
+  it("keeps the original parse error as the cause of malformed JSON", () => {
+    const error = thrownBy({ ...evidence, signedTransaction: "{" });
+    expect(error).toBeInstanceOf(DacsError);
+    expect((error as DacsError).message).toBe(
+      "Demos signed transaction evidence is not canonical JSON",
+    );
+    expect((error as Error).cause).toBeInstanceOf(SyntaxError);
+  });
+
+  it("does not attach a cause to valid JSON that is not canonical", () => {
+    const pretty = JSON.stringify(JSON.parse(signedTransaction), null, 2);
+    expect(pretty).not.toBe(signedTransaction);
+    const error = thrownBy({ ...evidence, signedTransaction: pretty });
+    expect(error).toBeInstanceOf(DacsError);
+    expect((error as DacsError).message).toBe(
+      "Demos signed transaction evidence is not canonical JSON",
+    );
+    expect((error as Error).cause).toBeUndefined();
+  });
+});
+
 describe("Demos write evidence that is not final", () => {
   const portableInput = (candidate: DemosWriteEvidence) => ({
     logicalAddress: "dacs:test:v1",
@@ -355,5 +386,67 @@ describe("Demos write evidence that is not final", () => {
       state: "included",
       evidence: { ...receipt.evidence, kind: "demos-sr2-simulated-fixture-proof-v1" },
     })).toThrow(/does not contain Demos write evidence/);
+  });
+});
+
+
+describe("Demos write evidence program-name support", () => {
+  it("explains the SDK naming restriction for an otherwise bound alternate name", () => {
+    const alternate = structuredClone(evidence);
+    const signed = JSON.parse(alternate.signedTransaction);
+    signed.content.data[1].programName = "other-implementation-deliverable";
+    alternate.nativeRead!.programName = signed.content.data[1].programName;
+    alternate.signedTransaction = canonicalize(signed);
+    alternate.signedTransactionHash = demosSignedTransactionProofHash(signed);
+    expect(() => assertDemosWriteEvidence(alternate))
+      .toThrow(/only SDK-derived program names are supported/);
+  });
+  it.each(["no storage payload", "missing program name", "non-string program name"])(
+    "does not attribute %s to unsupported naming",
+    (cause) => {
+      const invalid = structuredClone(evidence);
+      const signed = JSON.parse(invalid.signedTransaction);
+      if (cause === "no storage payload") {
+        signed.content.data = [];
+      } else if (cause === "missing program name") {
+        delete signed.content.data[1].programName;
+      } else {
+        signed.content.data[1].programName = 42;
+      }
+      invalid.signedTransaction = canonicalize(signed);
+      invalid.signedTransactionHash = demosSignedTransactionProofHash(signed);
+      expect(() => assertDemosWriteEvidence(invalid))
+        .toThrow(/^Demos signed transaction does not bind its native write$/);
+    },
+  );
+  it("explains an alternate payload name when the native read name is SDK-derived", () => {
+    const invalid = structuredClone(evidence);
+    const signed = JSON.parse(invalid.signedTransaction);
+    signed.content.data[1].programName = "other-implementation-deliverable";
+    invalid.signedTransaction = canonicalize(signed);
+    invalid.signedTransactionHash = demosSignedTransactionProofHash(signed);
+    expect(() => assertDemosWriteEvidence(invalid))
+      .toThrow(/only SDK-derived program names are supported/);
+  });
+  it.each(["create", "update"] as const)(
+    "explains an alternate native read name for %s evidence",
+    (operation) => {
+      const invalid = structuredClone(evidence);
+      invalid.operation = operation;
+      const signed = JSON.parse(invalid.signedTransaction);
+      if (operation === "update") {
+        signed.content.data[1].operation = "WRITE_STORAGE";
+        delete signed.content.data[1].programName;
+      }
+      invalid.signedTransaction = canonicalize(signed);
+      invalid.signedTransactionHash = demosSignedTransactionProofHash(signed);
+      expect(() => assertDemosWriteEvidence(invalid)).not.toThrow();
+      invalid.nativeRead!.programName = "other-implementation-deliverable";
+      expect(() => assertDemosWriteEvidence(invalid))
+        .toThrow(/only SDK-derived program names are supported/);
+    },
+  );
+  it("continues accepting the SDK-derived program name", () => {
+    expect(() => assertDemosWriteEvidence(evidence)).not.toThrow();
   });
 });

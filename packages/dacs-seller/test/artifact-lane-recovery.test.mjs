@@ -2,13 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {releaseUsedNumbers} from './helpers/transport-tries.mjs';
+import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const jobs=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
-async function world({sourceCopy=false,refused=false}={}){
+// lands: whether a resend is included; a refused CREATE that does not land stays pending until its number is used.
+async function world({sourceCopy=false,refused=false,lands=true}={}){
  const w=await anchorFixture({signRpc:async()=> 'TEST rpc authentication'}),resends=[];
  let included=false;
  w.source.observeBinding=async()=>{};
- w.source.binding=async()=>({disposition:included?'included':refused?'absent':'pending'});
- w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));included=true;};
+ w.source.binding=async()=>({disposition:included?'included':'pending'});
+ w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));included=lands;};
+ const {use}=releaseUsedNumbers(w);
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
   return {status:'present',artifact:row.input.artifact,receipt:{contentHash:row.input.receiptContentHash,transactionRef:{value:'a'.repeat(64)}},demosEvidence:{}};
@@ -22,7 +26,7 @@ async function world({sourceCopy=false,refused=false}={}){
   if(refused)return {success:false,error:{code:'broadcast_rejected'}};
   throw new Error('TEST interrupted before source journal');
  };
- return {...w,resends,include:()=>included=true};
+ return {...w,resends,use,include:()=>included=true};
 }
 // A resend is on only where the caller passes its authorization check in.
 const allowResend=async()=>true;
@@ -37,16 +41,62 @@ for(const method of ['read','readRetained','publish'])for(const sourceCopy of [f
  assert.equal((await resendingCall(w.open(),method,input)).status,'present');
  assert.equal(w.resends.length,1);
 });
-for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wallet':'wallet-only'} CREATE frees the wallet lane for another job and retains its original bytes, which its own read then sends again once`,async()=>{
- const w=await world({sourceCopy,refused:true});
+for(const sourceCopy of [false,true])test(`a publish with resend: false sends no retained CREATE again, its own or another job's (${sourceCopy?'both journals':'the wallet alone'})`,async()=>{
+ const w=await world({sourceCopy});
+ await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ const input=[...w.journal.rows.values()].find(r=>r.input).input;
+ assert.notEqual((await w.open().publish({...input,authorize:allowResend,resend:false})).status,'present');
+ await assert.rejects(w.open().publish({logicalAddress:core.finalityCommitmentAddress(jobs[1]),artifact:await w.artifact(jobs[1]),artifactKind:'FinalityCommitmentRecord',authorize:allowResend,resend:false}),{code:'indeterminate'});
+ assert.equal(w.resends.length,0);assert.equal(w.captured.length,1);
+});
+for(const refused of [true,false])test(`a publish with resend: false releases another job's ${refused?'refused':'interrupted'} CREATE once another transaction proves its number used, and sends nothing again`,async()=>{
+ const w=await world({sourceCopy:true,refused,lands:false}),publish=(jobId,extra={})=>w.artifact(jobId).then(artifact=>w.open().publish({logicalAddress:core.finalityCommitmentAddress(jobId),artifact,artifactKind:'FinalityCommitmentRecord',...extra}));
+ // An interrupted request signs its CREATE and then rejects.
+ const signs=async work=>refused?void await work():assert.rejects(work,/interrupted/);
+ await signs(()=>publish(jobs[0]));
+ const next=()=>publish(jobs[1],{authorize:allowResend,resend:false}),row=()=>w.sourceJournal.get(`source/${jobs[0]}`);
+ await assert.rejects(next(),{code:'indeterminate'});
+ w.controls.nonce=1;
+ await assert.rejects(next(),{code:'indeterminate'},'a used number alone, with no transaction that used it, frees nothing');
+ assert.equal((await row()).stage,'broadcast-started');assert.equal(w.captured.length,1);
+ w.use(1);
+ await signs(next);
+ assert.deepEqual([(await row()).stage,(await row()).failure.supersededByHash],['failed',w.controls.usedBy.get(1)]);
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,0);
+});
+for(const method of ['read','readRetained','publish'])test(`${method} opens no recovery pass for a write whose readback says it may not be sent again`,async()=>{
+ const w=await world({sourceCopy:true}),passes=[],{binding}=w.source;
+ await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ const {hash}=await w.journal.get('demo/wallet/lane'),input=[...w.journal.rows.values()].find(r=>r.input).input;
+ w.controls.runCreate=Object.assign(async(op,work)=>{passes.push(op.operationId);return work({guardedSigner:sign=>sign});},{recordStoppedBeforePass:({operationId})=>passes.push(operationId)});
+ let closed=true;
+ w.source.binding=async query=>({...await binding(query),...(closed?{noFurtherSend:true}:{})});
+ await resendingCall(w.open(),method,input);
+ assert.deepEqual([passes,w.resends.length,await w.journal.get(`demo/recovery/${hash}`)],[[],0,null]);
+ closed=false;
+ await resendingCall(w.open(),method,input);
+ assert.deepEqual([passes,w.resends.length],[[`demo/recovery/${hash}`],1]);
+});
+for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wallet':'wallet-only'} CREATE holds the wallet lane for another job until it is released, and only its original bytes are sent meanwhile`,async()=>{
+ const w=await world({sourceCopy,refused:true,lands:false});
  await w.publish(w.open(),jobs[0]);
  const original=(await w.journal.get('demo/wallet/lane')).signedTransaction;
- assert.equal((await w.publish(w.open(),jobs[1])).status,'indeterminate');
- assert.equal(w.captured.length,2);assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,1]);
+ await assert.rejects(w.publish(w.open(),jobs[1]),{code:'indeterminate',message:/requires readback \(pending\)/});
+ assert.equal(w.captured.length,1,'the next job is not asked for at a number the refused CREATE may still use');
+ assert.deepEqual(w.resends,[original]);
  const prior=[...w.journal.rows.values()].find(r=>r.input?.artifact.jobId===jobs[0]);
  assert.deepEqual(prior.signedTransaction,original);
- assert.equal((await resendingCall(w.open(),'readRetained',prior.input)).status,'present');
- assert.deepEqual(w.resends,[original]);
+ w.use(1);
+ assert.equal((await w.publish(w.open(),jobs[1])).status,'indeterminate');
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.deepEqual(w.resends,[original]);
+});
+test('a refused CREATE whose resend lands lets another job go on at the next number',async()=>{
+ const w=await world({sourceCopy:true,refused:true});
+ await w.publish(w.open(),jobs[0]);
+ await assert.rejects(w.publish(w.open(),jobs[1]),/nonce RPC has not caught up/);
+ assert.equal(w.resends.length,1);w.controls.nonce=1;
+ await w.publish(w.open(),jobs[1]);
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,1);
 });
 test('a broadcast refusal can authenticate late inclusion without another wallet request or resend',async()=>{
  const w=await world({refused:true});await w.publish(w.open(),jobs[0]);w.include();
@@ -68,9 +118,10 @@ test('a wallet-only refused CREATE found included keeps the nonce floor until RP
  w.controls.nonce=1;await w.publish(w.open(),jobs[1]);assert.equal(w.captured[1].transaction.content.nonce,2);
 });
 
-for (const sourceCopy of [false, true]) for (const code of ['stale_plan', 'upstream_unavailable']) test(`a refused CREATE does not make an unsigned ${code} successor issued (${sourceCopy})`, async () => {
+for (const sourceCopy of [false, true]) for (const code of ['stale_plan', 'upstream_unavailable']) test(`a released CREATE does not make an unsigned ${code} successor issued (${sourceCopy})`, async () => {
  const w = await world({sourceCopy, refused: true});
  await w.publish(w.open(), jobs[0]);
+ w.use(1);
  w.controls.request = async () => ({success: false, error: {code}});
  await w.publish(w.open(), jobs[1]);
  const input = [...w.journal.rows.values()].find(r => r.input?.artifact.jobId === jobs[1]);
@@ -118,6 +169,18 @@ for(const outcome of ['crash','unknown','unbound','hash-save-crash'])test(`accep
  assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);
  assert.equal(w.resends.length,0);
 });
+for(const [changed,damage] of [['content',row=>{row.signedTransaction.content.timestamp+=1;}],['signature',row=>{row.signedTransaction.signature.data='00'.repeat(64);}]])test(`a wallet lane whose signed ${changed} differs from the public copy stays held until the exact CREATE is read back`,async()=>{
+ const w=await world({sourceCopy:true});await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ w.include();w.controls.nonce=1;
+ const original=await w.journal.get('demo/wallet/lane'),damaged=structuredClone(original);damage(damaged);
+ await w.journal.put('demo/wallet/lane',damaged);
+ for(let restart=0;restart<2;restart++)await assert.rejects(w.publish(w.open(),jobs[1]),{code:'indeterminate',message:/differs from its original public projection/});
+ assert.deepEqual(await w.journal.get('demo/wallet/lane'),damaged);
+ assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
+ await w.journal.put('demo/wallet/lane',original);
+ await assert.rejects(w.publish(w.open(),jobs[1]),/interrupted/);
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,0);
+});
 test('successive accepted crashes retain each signature before overwriting the wallet lane',async()=>{
  const third='01ARZ3NDEKTSV4RRFFQ69G5FAY',w=await acceptedWorld(['crash','crash']);
  for(const job of jobs)await assert.rejects(w.publish(w.open(),job),/TEST/);
@@ -138,50 +201,62 @@ test('wallet reconciliation does not rewrite a verified intent',async()=>{
  assert.equal(rewrites,0);assert.deepEqual(await w.journal.get(key),retained);
  assert.equal(w.resends.length,0);
 });
-// Every CREATE is signed and refused; each signed hash then reads back as `dispositions` says (absent by default).
+// Every CREATE is signed and refused, and each signed hash reads back as `dispositions` says (pending by default). `refuse` publishes
+// jobs whose numbers another transaction then uses, and releases them. A test then puts the account number back, as a node behind shows it.
 const refusedJobs=[...jobs,'01ARZ3NDEKTSV4RRFFQ69G5FAY','01ARZ3NDEKTSV4RRFFQ69G5FAZ'];
 async function refusalWorld({sourceCopy=false}={}){
  const w=await world({sourceCopy,refused:true}),dispositions=new Map(),signed=new Map();
- w.source.binding=async({hash})=>({disposition:dispositions.get(hash)??'absent'});
- const request=w.controls.request;
+ w.source.binding=async({hash})=>({disposition:dispositions.get(hash)??'pending'});
+ const {use}=releaseUsedNumbers(w),request=w.controls.request;
  w.controls.request=async input=>{const answer=await request(input);signed.set(input.jobId,(await w.journal.get('demo/wallet/lane')).hash);return answer;};
- return {...w,signed,settle:(job,disposition)=>dispositions.set(signed.get(job),disposition),nonces:()=>w.captured.map(r=>r.transaction.content.nonce)};
+ const nonces=()=>w.captured.map(r=>r.transaction.content.nonce);
+ return {...w,signed,nonces,settle:(job,disposition)=>dispositions.set(signed.get(job),disposition),
+  async refuse(...refusedNow){
+   for(const job of refusedNow){
+    await w.publish(w.open(),job);use(nonces().at(-1));
+    assert.ok(isDeadRefusedCreate(await resendingCall(w.open(),'readRetained',{logicalAddress:core.finalityCommitmentAddress(job),artifactKind:'FinalityCommitmentRecord'})));
+   }
+  }};
 }
 const [A,B,C,D]=refusedJobs;
 for(const sourceCopy of [false,true])test(`a refused CREATE included after the wallet lane moved on keeps its nonce until the RPC catches up, across restart (${sourceCopy?'source and wallet':'wallet-only'})`,async()=>{
  const w=await refusalWorld({sourceCopy});
- for(const job of [A,B])await w.publish(w.open(),job);
- w.settle(A,'included');
- for(let restart=0;restart<2;restart++)await assert.rejects(w.publish(w.open(),C),/nonce RPC has not caught up/);
- assert.deepEqual(w.nonces(),[1,1]);
- w.controls.nonce=1;await w.publish(w.open(),C);
- assert.deepEqual(w.nonces(),[1,1,2]);assert.equal(w.resends.length,0);
+ await w.publish(w.open(),A);w.settle(A,'included');w.controls.nonce=1;
+ await w.refuse(B);
+ for(const behind of [0,0,1]){w.controls.nonce=behind;await assert.rejects(w.publish(w.open(),C),/nonce RPC has not caught up/);}
+ assert.deepEqual(w.nonces(),[1,2]);
+ w.controls.nonce=2;await w.publish(w.open(),C);
+ assert.deepEqual(w.nonces(),[1,2,3]);assert.equal(w.resends.length,0);
 });
 test('a refused CREATE that is neither the first nor the live row keeps its nonce once included',async()=>{
  const w=await refusalWorld();
- for(const job of [A,B,C])await w.publish(w.open(),job);
- w.settle(B,'included');
+ await w.refuse(A);
+ await w.publish(w.open(),B);w.settle(B,'included');w.controls.nonce=2;
+ await w.refuse(C);
+ w.controls.nonce=1;
  await assert.rejects(w.publish(w.open(),D),/nonce RPC has not caught up/);
- assert.deepEqual(w.nonces(),[1,1,1]);
+ assert.deepEqual(w.nonces(),[1,2,3]);
 });
-test('a refused CREATE read back absent before an unauthorized publish keeps its nonce once included',async()=>{
- const w=await refusalWorld();await w.publish(w.open(),A);
+test('a CREATE released before an unauthorized publish keeps its nonce while the RPC is behind, also when it is included after all',async()=>{
+ const w=await refusalWorld();await w.refuse(A);
  const anchor=w.open();
  await assert.rejects(anchor.publish({logicalAddress:core.finalityCommitmentAddress(B),artifact:await w.artifact(B),artifactKind:'FinalityCommitmentRecord',authorize:()=>false}),{code:'not-authorized'});
  assert.equal((await w.journal.get('demo/wallet/lane')).stage,'broadcast-accepted');
+ w.controls.nonce=0;
+ await assert.rejects(w.publish(w.open(),C),/nonce RPC has not caught up/);
  w.settle(A,'included');
  await assert.rejects(w.publish(w.open(),C),/nonce RPC has not caught up/);
  assert.deepEqual(w.nonces(),[1]);
 });
 test('a refused CREATE whose readback is uncertain keeps its nonce',async()=>{
- const w=await refusalWorld();for(const job of [A,B])await w.publish(w.open(),job);
- w.settle(A,'pending');
- await assert.rejects(w.publish(w.open(),C),{code:'indeterminate',message:/refused seller CREATE requires readback \(pending\)/});
- assert.deepEqual(w.nonces(),[1,1]);assert.equal(w.resends.length,0);
+ const w=await refusalWorld();await w.refuse(A,B);
+ w.settle(A,'indeterminate');w.controls.nonce=0;
+ await assert.rejects(w.publish(w.open(),C),{code:'indeterminate',message:/refused seller CREATE requires readback \(indeterminate\)/});
+ assert.deepEqual(w.nonces(),[1,2]);assert.equal(w.resends.length,0);
 });
-test('refused CREATEs that stay absent never fence the lane and are never resent',async()=>{
- const w=await refusalWorld();for(const job of [A,B,C])await w.publish(w.open(),job);
- assert.deepEqual(w.nonces(),[1,1,1]);assert.equal(w.resends.length,0);
+test('released CREATEs never fence the lane and are never resent',async()=>{
+ const w=await refusalWorld();await w.refuse(A,B,C);
+ assert.deepEqual(w.nonces(),[1,2,3]);assert.equal(w.resends.length,0);
 });
 test('a conflicting retained hash refuses wallet lane reuse without another signature',async()=>{
  const w=await acceptedWorld(['crash']);await assert.rejects(w.publish(w.open(),jobs[0]),/TEST/);

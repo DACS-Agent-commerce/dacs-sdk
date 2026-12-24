@@ -11,7 +11,7 @@ export interface LiveProjectTemplateOptions {
   runtimeGid: number;
 }
 
-const SDK_VERSION = "0.1.0-alpha.0";
+const SDK_VERSION = "0.1.0-alpha.2";
 const BETTER_SQLITE_VERSION = "12.6.2";
 const STANDARD_REVISION = "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20";
 const CONFIG_SCHEMA_VERSION = 1;
@@ -49,7 +49,7 @@ function packageJson(options: LiveProjectTemplateOptions): string {
     dependencies: {
       "@kynesyslabs/dacs": SDK_VERSION,
       "@kynesyslabs/dacs-node": SDK_VERSION,
-      "@kynesyslabs/demosdk": "4.0.19",
+      "@kynesyslabs/demosdk": "4.0.35",
       "better-sqlite3": BETTER_SQLITE_VERSION,
       ...(x402 ? {
         "@x402/core": "2.15.0",
@@ -4691,12 +4691,14 @@ const releaseMetadata = Object.freeze({
   supportedSqliteMigrationFrom: Object.freeze([1, 2, 3, 4, 5, 6, 7, 8]),
   breakingConfigurationChanges: Object.freeze([]),
 });
+// A registry release one prerelease step above the installed one, whatever that is.
+const NEWER_REGISTRY_VERSION = "${SDK_VERSION}.1";
 
 test("upgrade check proves compatible stores without writing", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
@@ -4750,7 +4752,7 @@ test("upgrade check blocks an unfinished irreversible effect", async () => {
   const report = await checkGeneratedUpgradeV1({
     readRegistryManifest: async (packageName) => Object.freeze({
       name: packageName,
-      version: "0.1.0-alpha.1",
+      version: NEWER_REGISTRY_VERSION,
       dacs: releaseMetadata,
     }),
     inspectActor: async (role) => Object.freeze({
@@ -5133,9 +5135,9 @@ function testnetAuthorityReadme(options: LiveProjectTemplateOptions): string {
    first purchase, run \`npm run dacs:doctor -- --phase post-start --for buy\`${both ? `,
    adding \`--rail x402\` or \`--rail pay-dem\`,` : ""}
    and buy on a rail only when its ${checks} check passes.
-   If the buyer's pins differ from the service, the buyer refuses the answer
-   only after the service has recorded the hold, and that hold then waits for
-   the rule in point 7. The doctor's check records nothing.
+   If the buyer's pins differ from the service, the buyer cannot pay.${x402 ? ` An x402
+   purchase also leaves a hold on the service, which waits for the rule in point 7.` : ""}
+   The doctor's check records nothing.
 6. Changing any wallet limit, the wallet or the rail asset changes the policy.
    Write the policy again and start a new lineage: a new data directory and a
    new epoch. A new lineage starts its spend totals from zero. The service
@@ -5159,19 +5161,15 @@ function testnetAuthorityReadme(options: LiveProjectTemplateOptions): string {
    this buyer.
    ` : ""}${payDem ? `The DEM lane counts a payment only when the chain shows that transfer
    executed: from the buyer's Demos wallet, to the agreed payee, for the exact
-   amount, with the fee the confirmed record shows. A DEM transfer carries no
-   expiry, so the DEM lane never releases a hold by time or on a claim alone.
-   At reserve it records the buyer wallet's next Demos transaction number, and
-   the buyer never sends a payment for that hold with any other number. If a
-   DEM purchase was interrupted and its payment never landed, send two
-   transactions from the buyer's Demos wallet (a 1 DEM transfer to itself is
-   the smallest). The first uses that number and the second moves the wallet
-   past it. The buyer then asks the service to release the hold. The service
-   releases it only when the chain shows the wallet past that number and the
-   transaction at that number pays nothing to the seller. Otherwise the hold
-   stays, and DEM buying waits until you start a new lineage (point 6). If the
-   service prints \`hold-needs-operator\` with a \`wallet-spend-dem-\` code,
-   check that transfer before buying again.
+   amount, with the fee the confirmed record shows. Only a payment found this
+   way ends a DEM hold. At reserve it records the buyer wallet's next Demos
+   transaction number, and the buyer never sends a payment for that hold with
+   any other number. If a DEM payment may have been sent and is not found, the
+   buyer's Demos wallet stays locked until the payment is found. That can take
+   a long time. Do not start another purchase from this wallet, and do not
+   start a new lineage (point 6) while it is locked. Nothing is sent again. If
+   the service prints \`hold-needs-operator\` with a \`wallet-spend-dem-\` code,
+   the hold stays.
    ` : ""}Never reuse an epoch.
 ${both ? `8. One service on one address serves both lanes, because the buyer uses one
    authority connection for both rails. Both lanes share the token, id, epoch
@@ -5294,11 +5292,12 @@ authority covering every generated service-payment and its rail network fee. It
 reserves the exact x402 token debit, or the native DEM service amount plus
 maximum network fee, before the irreversible boundary. It enforces per-order,
 reserve, rolling, cumulative, counterparty and concurrency limits from the
-\`DACS_*_WALLET_*\` settings. A settled debit remains permanently accounted; a
-retry is possible only after the same rail cryptographically establishes
-terminal absence. Generated backup/restore covers actor state only and never
-the authority database. Setup/doctor disposable wallets and unrelated Demos
-storage/anchor fees remain outside this authority claim.
+\`DACS_*_WALLET_*\` settings. A settled debit remains permanently accounted. An
+x402 retry is possible only after that rail cryptographically establishes
+terminal absence. A DEM payment that may have been sent is not sent again, and
+the wallet stays locked until it is found. Generated backup/restore covers actor
+state only and never the authority database. Setup/doctor disposable wallets and
+unrelated Demos storage/anchor fees remain outside this authority claim.
 
 The purchase request file is closed, versioned JSON:
 

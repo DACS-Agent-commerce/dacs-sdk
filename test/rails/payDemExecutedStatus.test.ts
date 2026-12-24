@@ -1,8 +1,9 @@
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
-  createPayDemRail,
+  createPayDemRail as createRail,
   payDemSettle,
   type PayDemRail,
   type PayDemRailConfig,
@@ -19,6 +20,10 @@ const TX_HASH = "85".repeat(32);
 const NONCE = 9;
 const BLOCK = 480_877;
 const AMOUNT_OS = "9500000000";
+
+/** A rail that saves every transfer. */
+const createPayDemRail: typeof createRail = (config) =>
+  createRail({ journalPreparedTransfer: async () => undefined, ...config });
 
 const sdk = vi.hoisted(() => ({
   broadcast: vi.fn(),
@@ -111,7 +116,7 @@ async function rail(
   options: Partial<typeof FAST> & Pick<PayDemRailConfig, "journalPreparedTransfer"> = {},
 ) {
   return createPayDemRail({
-    rpc: "https://node.test",
+    rpc: nodeUrl,
     secret: "test-secret",
     ...FAST,
     ...options,
@@ -126,10 +131,18 @@ const NOT_OK = {
   payer: WALLET,
   payee: PAYEE_HEX,
 };
+/** A not-ok result whose execution was not established, with the reason the rail reports. */
+const notEstablished = (reason: string) => ({ ...NOT_OK, message: `pay-dem execution was not established: ${reason}` });
+const NOT_INCLUDED = { ...NOT_OK, message: "pay-dem inclusion was not observed before the hash-first timeout" };
 
+// The rail keeps an unanswered transfer per node and payer, so each test has its own node.
+let nodeUrl = "";
+let nodes = 0;
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(1_000);
+  nodes += 1;
+  nodeUrl = `https://node-${nodes}.test`;
   vi.clearAllMocks();
   vi.stubGlobal("fetch", vi.fn(async (_url, init: RequestInit) => {
     const request = JSON.parse(String(init.body)) as { params: [{ data: { hash: string } }] };
@@ -154,6 +167,7 @@ beforeEach(() => {
         "native",
         { nativeOperation: "send", args: [to, amountOs.toString()] },
       ],
+      gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
   }));
   sdk.confirm.mockImplementation(async (signed: {
@@ -292,7 +306,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     })));
     vi.stubGlobal("fetch", fetchRecord);
     const payDem = await rail();
-    await expect(settle(payDem)).resolves.toEqual(NOT_OK);
+    await expect(settle(payDem)).resolves.toEqual(notEstablished("transaction record read failed"));
     expect(fetchRecord).toHaveBeenCalled();
     expect(cancel).toHaveBeenCalled();
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
@@ -320,7 +334,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     expect(signal?.aborted).toBe(false);
     await vi.advanceTimersByTimeAsync(1);
     await pending;
-    expect(outcome).toEqual(NOT_OK);
+    expect(outcome).toEqual(notEstablished("transaction record read timed out"));
     expect(signal?.aborted).toBe(true);
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
@@ -335,36 +349,39 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(notEstablished("transaction record does not bind the signed nonce"));
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
     expect(sdk.waitForNonce).not.toHaveBeenCalled();
   });
 
+  const UNMATCHED = "transaction record does not match the prepared transfer";
+  const UNBOUND = "transaction record does not bind the signed nonce";
   it.each([
-    ["amount", (record: TransactionRecord) => {
+    ["amount", UNMATCHED, (record: TransactionRecord) => {
       record.content.amount = 1_000_000_000;
       record.content.data[1].args[1] = "1000000000";
     }],
-    ["payee", (record: TransactionRecord) => {
+    ["payee", UNMATCHED, (record: TransactionRecord) => {
       record.content.to = `0x${"ef".repeat(32)}`;
       record.content.data[1].args[0] = "ef".repeat(32);
     }],
-    ["nonce", (record: TransactionRecord) => {
+    ["nonce", UNBOUND, (record: TransactionRecord) => {
       record.content.nonce = String(NONCE + 1);
     }],
-    ["payer", (record: TransactionRecord) => {
+    ["payer", UNMATCHED, (record: TransactionRecord) => {
       record.content.from = `0x${"12".repeat(32)}`;
       record.content.from_ed25519_address = `0x${"12".repeat(32)}`;
     }],
-    ["inclusion block", (record: TransactionRecord) => {
+    ["inclusion block", "transaction record block does not match the observed inclusion", (record: TransactionRecord) => {
       record.blockNumber = BLOCK + 1;
     }],
-    ["body", (record: TransactionRecord) => {
+    ["body", UNBOUND, (record: TransactionRecord) => {
       (record as Record<string, unknown>).content = "not-a-transaction-body";
     }],
   ])("does not report an executed record with a mismatched %s as ok", async (
     _field,
+    reason,
     mutate,
   ) => {
     sdk.getTxByHash.mockImplementation(recordReturning(mutate));
@@ -372,7 +389,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(notEstablished(reason));
     // A confirmed record that contradicts the prepared transfer will not
     // repair itself: no further reads and no further broadcast.
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
@@ -386,40 +403,42 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(notEstablished("transaction record read timed out"));
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
     expect(sdk.waitForNonce).not.toHaveBeenCalled();
   });
 
+  const MISSING = "transaction record is missing or malformed";
+  const NOT_TERMINAL = "transaction record has no terminal execution status";
   it.each([
-    ["no record", async () => null],
-    ["a pending record", recordReturning((record) => {
+    ["no record", MISSING, async () => null],
+    ["a pending record", NOT_TERMINAL, recordReturning((record) => {
       record.status = "pending";
     })],
-    ["a record without a status", recordReturning((record) => {
+    ["a record without a status", NOT_TERMINAL, recordReturning((record) => {
       delete (record as Record<string, unknown>).status;
     })],
-    ["a record for another hash", recordReturning((record) => {
+    ["a record for another hash", MISSING, recordReturning((record) => {
       record.hash = "34".repeat(32);
     })],
-    ["a non-object record", async () => "Transaction not found"],
-    ["an array record", async () => [broadcastRecord()]],
-    ["a transport failure envelope", async () => ({
+    ["a non-object record", MISSING, async () => "Transaction not found"],
+    ["an array record", MISSING, async () => [broadcastRecord()]],
+    ["a transport failure envelope", MISSING, async () => ({
       result: 500,
       response: "connect ECONNREFUSED",
       require_reply: false,
     })],
-    ["a rejected read", async () => {
+    ["a rejected read", "transaction record read failed", async () => {
       throw new Error("socket hang up");
     }],
-  ])("is indeterminate when the budget ends with %s", async (_case, read) => {
+  ])("is indeterminate when the budget ends with %s", async (_case, reason, read) => {
     sdk.getTxByHash.mockImplementation(read);
     const payDem = await rail();
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(notEstablished(reason));
     expect(sdk.getTxByHash.mock.calls.length).toBeGreaterThan(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
     expect(sdk.waitForNonce).not.toHaveBeenCalled();
@@ -454,7 +473,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
 
   it("ends a lagging record observation at the default 30 second deadline", async () => {
     sdk.getTxByHash.mockResolvedValue(null);
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret" });
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret" });
     let outcome: unknown;
     const pending = payDem.settle({ recipient: RECIPIENT, amount: AMOUNT_OS })
       .then((value) => { outcome = value; });
@@ -463,21 +482,47 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(60);
     await vi.advanceTimersByTimeAsync(1);
     await pending;
-    expect(outcome).toEqual(NOT_OK);
+    expect(outcome).toEqual(notEstablished("transaction record is missing or malformed"));
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(60);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it("does not read the record when the status index reports failed", async () => {
-    // Current nodes never emit status `failed` (#338), but a status index that
-    // does is never overridden by a confirmed record.
+  it.each<[string, (record: TransactionRecord) => void]>([
+    ["a confirmed record", () => undefined],
+    ["a failed record at another block", (record) => { record.status = "failed"; record.blockNumber = BLOCK + 1; }],
+    ["a failed record for another payee", (record) => { record.status = "failed"; record.content.to = `0x${"ef".repeat(32)}`; }],
+    ["a pending record", (record) => { record.status = "pending"; }],
+  ])("does not let %s override or prove a failed status", async (_case, change) => {
     sdk.nodeCall.mockResolvedValue({ state: "failed", blockNumber: BLOCK });
+    sdk.getTxByHash.mockImplementation(recordReturning(change));
     const payDem = await rail();
 
     await expect(
       settle(payDem),
     ).resolves.toEqual(NOT_OK);
+    expect(sdk.getTxByHash).toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not read the record when a failed status names no block", async () => {
+    sdk.nodeCall.mockResolvedValue({ state: "failed" });
+    const payDem = await rail();
+
+    await expect(settle(payDem)).resolves.toEqual(NOT_OK);
     expect(sdk.getTxByHash).not.toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies a failed status with its bound failed record as permanent", async () => {
+    sdk.nodeCall.mockResolvedValue({ state: "failed", blockNumber: BLOCK });
+    sdk.getTxByHash.mockImplementation(recordReturning((record) => { record.status = "failed"; }));
+    const payDem = await rail();
+
+    await expect(settle(payDem)).resolves.toEqual({
+      ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
+      failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
+        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+    });
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 });
@@ -504,7 +549,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
   it("settles with the default bounds when each node read takes 30 ms", async () => {
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
 
@@ -528,7 +573,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
   it("bounds a status read by statusRequestTimeoutMs, not the inclusion budget", async () => {
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       inclusionTimeoutMs: 2_000,
       statusRequestTimeoutMs: 10,
@@ -536,7 +581,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(NOT_INCLUDED);
     expect(statusReads()).toBe(1);
     expect(sdk.getTxByHash).not.toHaveBeenCalled();
   });
@@ -550,7 +595,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(notEstablished("transaction record read timed out"));
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
     expect(sdk.waitForNonce).not.toHaveBeenCalled();
   });
@@ -558,7 +603,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
   it("waits the poll interval between status reads", async () => {
     sdk.nodeCall.mockResolvedValue({ state: "pending" });
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
       inclusionTimeoutMs: 50,
       inclusionPollIntervalMs: 10,
@@ -567,7 +612,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
 
     await expect(
       settle(payDem),
-    ).resolves.toEqual(NOT_OK);
+    ).resolves.toEqual(NOT_INCLUDED);
     expect(statusReads()).toBe(5);
     expect(sdk.getTxByHash).not.toHaveBeenCalled();
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
@@ -579,7 +624,7 @@ describe("pay-dem node reads take time and are polled at the configured interval
       .mockResolvedValue({ state: "included", blockNumber: BLOCK });
     sdk.getTxByHash.mockImplementation(recordReturning(() => undefined));
     const payDem = await createPayDemRail({
-      rpc: "https://node.test",
+      rpc: nodeUrl,
       secret: "test-secret",
     });
     vi.useFakeTimers();
@@ -699,7 +744,7 @@ describe("SDK record-verifying capability identity", () => {
 
 for (const jump of [-60_000, 60_000]) {
   it(`inclusion polling keeps its original budget after a ${jump} ms wall jump`, async () => {
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", inclusionTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", inclusionTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     sdk.nodeCall.mockResolvedValue({ state: "pending" });
     let outcome: unknown;
@@ -717,7 +762,7 @@ for (const jump of [-60_000, 60_000]) {
 
 for (const jump of [-60_000, 60_000]) {
   it(`execution record request budget ignores a ${jump} ms wall jump`, async () => {
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", transactionRecordTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", transactionRecordTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     sdk.getTxByHash.mockImplementation(recordReturning(record => { record.status = "pending"; }));
     let outcome: unknown;
@@ -746,7 +791,7 @@ for (const jump of [-60_000, 60_000]) {
         resolve(new Response("{}"));
       }, { once: true }));
     }));
-    const payDem = await createPayDemRail({ rpc: "https://node.test", secret: "test-secret", transactionRecordTimeoutMs: 10,
+    const payDem = await createPayDemRail({ rpc: nodeUrl, secret: "test-secret", transactionRecordTimeoutMs: 10,
       inclusionPollIntervalMs: 2, statusRequestTimeoutMs: 50 });
     const pending = payDem.settle({ recipient: RECIPIENT, amount: AMOUNT_OS }).then(value => { outcome = value; });
     await vi.advanceTimersByTimeAsync(1);

@@ -11,7 +11,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { agreementTerms } from '../src/dacs/purchase-protocol.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../src/host.mjs';
 import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor } from './helpers/commitment-fixture.mjs';
 import { hostAuthority } from './helpers/kit-wallet-session.mjs';
 import { proxyListener } from './helpers/listener-host.mjs';
 import { RECEIPT_FEE_CEILINGS } from './helpers/protocol-fixture.mjs';
@@ -145,20 +145,24 @@ test('a native seller agent refuses construction without both explicit receipt f
 });
 
 test('a native seller host without either explicit receipt fee ceiling refuses before serving purchases', async (t) => {
-  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  // No journal is opened before the host holds its lock: the factory opens the payment-evidence journal under the lease.
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT, deferPaymentEvidence: true });
   // The host builds its own challenge ledger and fixes the Vet mode and the agent's durable directory.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const name of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[name];
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-receipt-ceilings-host-'));
   t.after(() => rm(dataDirectory, { recursive: true, force: true }));
-  const options = { ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener() };
+  const hostStart = (changes = {}) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...config, artifactAnchor: nativeArtifactAnchor,
+    ...hostAuthority(), ...paymentEvidenceFor(lease), listener: proxyListener(), ...changes }) });
+  // A refusal comes after the state lock and before any state of the host's own; the lock's holders entry and the factory's journal may remain.
+  const hostState = ['seller-state.lock', 'kit-format.json', 'seller', 'transport', 'wire-journal', 'effects'];
   const refusals = [[undefined, /^the seller host requires receiptFeeCeilings$/], [null, /^the seller host requires receiptFeeCeilings$/],
     ...MALFORMED_CEILINGS.map(([, value]) => [value, /^receiptFeeCeilings must be/])];
   for (const [value, message] of refusals) {
-    await assert.rejects(startSellerHost({ ...options, receiptFeeCeilings: value }), { name: 'TypeError', message }, JSON.stringify(value) ?? 'undefined');
-    assert.deepEqual(await readdir(dataDirectory), [], 'the refusal opens no state');
+    await assert.rejects(hostStart({ receiptFeeCeilings: value }), { name: 'TypeError', message }, JSON.stringify(value) ?? 'undefined');
+    assert.deepEqual((await readdir(dataDirectory)).filter((name) => hostState.includes(name)), [], 'the refusal releases the lock and opens no state of the host\'s own');
   }
   // With both ceilings the same options start a host that listens.
-  const host = await startSellerHost(options);
+  const host = await hostStart();
   try { assert.match(host.url, /^http:/); } finally { await host.close(); }
 });

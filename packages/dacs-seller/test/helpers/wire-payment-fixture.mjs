@@ -20,6 +20,8 @@ const SELLER_ENDPOINT = 'https://seller.example.invalid';
 export const EVIDENCE_SIGNATURE = ARTIFACT_SEPARATORS.SettlementEvidence;
 /** The text a session save carries once the payment work is retained, for `script.signFault`. */
 export const WORK_SAVE_SIGNATURE = '"paymentWork"';
+/** The text of the row that binds a transfer to the job that keeps it, signed inside the transaction that writes it. */
+const BINDING_SIGNATURE = '"kind":"settlement"';
 
 /** The transfer the fixture node reports for `txHash` unless a test scripts another answer. */
 export const includedTransfer = (txHash, { payer = buyer.address, amountOs = PRICE_OS } = {}) =>
@@ -40,7 +42,8 @@ const wireCommitmentText = (text) => {
  * once for a message that includes it) and the counters of what the agent really did.
  *
  * A world for a real process kill takes `directories` (`{ agent, wire }`, made by the caller, who removes them) and `onEvent(name, detail)`,
- * which the world calls as the seller reaches each step: `receiptGranted` (the permit is granted and the work save is about to be signed),
+ * which the world calls as the seller reaches each step: `bindingWrite` (the row that binds the transfer to the job is about to be
+ * written), `receiptGranted` (the permit is granted and the work save is about to be signed),
  * `workSaved` (the work is saved and evidence signing starts), `evidenceSigned` (the evidence is signed and its CREATE is about to be
  * written) and `write` (an artifact was written, with its `address`). A process that starts over directories an earlier process used
  * passes `retained`, the `retain()` of that process: the fixture anchor's rows, which the new process rebuilds its local source from.
@@ -59,6 +62,7 @@ export async function fixturePaymentWorld(t, { leaseMs = PAYMENT_LEASE_MS, direc
   f.config.signer = { ...f.config.signer, sign: (bytes) => {
     const text = Buffer.from(bytes).toString('utf8');
     counts.signed.push(text);
+    if (text.includes(BINDING_SIGNATURE)) onEvent('bindingWrite');
     if (text.includes(WORK_SAVE_SIGNATURE)) onEvent('receiptGranted');
     if (text.startsWith(EVIDENCE_SIGNATURE)) onEvent('workSaved');
     if (script.signFault !== null && text.includes(script.signFault)) { script.signFault = null; throw new Error('TEST evidence signer failure'); }

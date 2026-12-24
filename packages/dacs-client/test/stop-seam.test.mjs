@@ -29,14 +29,13 @@ const events = (s, type) => s.p.ops.history(s.p.op.id).filter(event => event.typ
 const hostStopRefusal = code => error => error.code === code && error.message === `host stop refused: ${code}`;
 const queueWork = s => s.patch({ signatures: { agreement: 'TEST-queued-contribution' } });
 
-// The purchase service over the public protocol factory, both built with `stopped`; seller lookups are counted.
-// `ops` is the service's own operation store.
+// The purchase service over the public protocol factory, both built with `stopped`; seller lookups (discovery reads, the first
+// seller contact) are counted. `ops` is the service's own operation store.
 function stoppedService(s, stopped, ops = s.p.ops) {
-  const counters = { sellerLookups: 0 };
-  const dacsProtocol = { ...s.p.config, sellerEndpoint: (...args) => { counters.sellerLookups++; return s.p.config.sellerEndpoint(...args); } };
-  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol, admission: s.w.admission,
+  const counters = { get sellerLookups() { return s.p.discovery.reads.length; } };
+  const protocol = createProtocolPurchases({ db: s.p.db, ops: s.p.ops, coordinates: { unresolvedForSender: () => [] }, dacsProtocol: s.p.config, admission: s.w.admission,
     store: createSqlitePurchaseStore(), now: () => s.w.state.time, buyerAccess: { assertWallet() {} }, stopped,
-    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS });
+    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...s.p.factory });
   s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
   const service = createPurchaseService({ db: s.p.db, ops, coordinates: { get: () => null }, protocol, chain: { broadcastTransaction() { throw new Error('TEST-unexpected-broadcast'); } },
     config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' }, stopped });
@@ -96,7 +95,7 @@ const storedText = s => Buffer.from(s.record(P).bodyB64, 'base64url').toString()
 async function staysSuspendedAfterRestart(s, held) {
   s.restart(); s.w.requests.reopen();
   const signs = s.w.state.signs.length, fetches = s.fetches.length;
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), errorCode('invalid_state'));
   const { service, request, counters } = stoppedService(s, () => false);
   await service.verifyDeal(request);
@@ -152,7 +151,7 @@ test('a stop observed before the first signature, and separately before dequeue,
   await service.protocolRecheck({ ...request, resumeSuspensionId: held[0].id });
   assert.equal(suspension(first), undefined); assert.equal(events(first, 'seller_resumed').length, 1);
   // The request is signed through the effect boundary over the reopened journal.
-  const authentication = first.w.createSellerWireAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
+  const authentication = first.w.signedPeerAuthentication({ ...first.w.options, effectBoundary: first.w.requests.boundary });
   await first.client({ authentication }).propose(bodyFor(P));
   assert.equal(first.fetches.length, 1);
 });
@@ -272,7 +271,7 @@ test('a stop at a first request whose suspension write fails rejects with the st
   assert.equal(suspension(s).cause, 'writes_stopped'); assert.equal(s.record(P), undefined);
 });
 
-test('a signed seller_stopped answer whose suspension write fails keeps the dispatched payment unknown, never failed, and a repeat sends the stored bytes', async t => {
+test('a signed seller_stopped answer whose suspension write fails keeps the dispatched payment unknown, never failed; an ordinary repeat is refused and a readback replay sends the stored bytes', async t => {
   const s = await storedWorld(t, { status: 'settled_verified', stage: 'payment-observed' }), failure = new Error('TEST-store-write-failed');
   const { transaction } = createSqlitePurchaseStore();
   const records = s.records(s.holder, (db, work) => transaction(db, () => {
@@ -286,11 +285,13 @@ test('a signed seller_stopped answer whose suspension write fails keeps the disp
   assert.equal(s.record(PATHS.payments).lastClass, 'unknown');
   assert.equal(s.record(PATHS.payments).attempts, 1); assert.equal(s.record(PATHS.payments).clearAttempts, 0);
   s.restart();
-  await s.client().request(PATHS.payments, bodyFor(PATHS.payments));
+  await assert.rejects(s.client().request(PATHS.payments, bodyFor(PATHS.payments)), errorCode('seller_request_readback_required'));
+  assert.equal(s.fetches.length, 1);
+  await s.client({ readbackReplay: true }).request(PATHS.payments, bodyFor(PATHS.payments));
   assert.equal(s.fetches.length, 2); assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
-test('two explicit resume requests for one suspension have one winner by compare-and-set, and the resumed send reuses the stored bytes after a restart', async t => {
+test('two explicit resume requests for one suspension have one winner by compare-and-set, and after a restart only a readback replay sends the stored bytes again', async t => {
   const s = await storedWorld(t, { paid: true });
   await assert.rejects(s.client({ respond: init => s.reply(init, 503, { error: 'seller_stopped' }) }).propose(bodyFor(P)), error => error.answerClass === 'suspended');
   const held = suspension(s), seen = s.p.get();
@@ -300,7 +301,8 @@ test('two explicit resume requests for one suspension have one winner by compare
   assert.throws(resumeFrom, error => error instanceof StaleProtocolCheck);
   assert.equal(suspension(s), undefined); assert.equal(events(s, 'seller_resumed').length, 1);
   s.restart();
-  await s.client().propose(bodyFor(P));
+  await assert.rejects(s.client().propose(bodyFor(P)), errorCode('seller_request_readback_required'));
+  await s.client({ readbackReplay: true }).propose(bodyFor(P));
   assert.equal(s.fetches.length, 2); assert.equal(s.fetches[1].body, s.fetches[0].body);
 });
 
@@ -313,7 +315,7 @@ test('stopped after approval and before signing: zero signatures', async t => {
   assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
   const held = suspension(s);
   assert.equal(held.cause, 'writes_stopped'); assert.equal(held.path, P);
-  assert.equal(s.record(P).lastClass, 'unknown');
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   control.onStop = null; control.stopped = false;
   const { service, request } = await staysSuspendedAfterRestart(s, held);
   await service.protocolRecheck({ ...request, resumeSuspensionId: held.id });
@@ -327,7 +329,7 @@ test('stopped after signing and before broadcast: signed-held, zero transmission
     error => error instanceof OperationError && error.code === 'writes_stopped' && !(error instanceof SellerUnavailableError));
   assert.equal(written.length, 0); assert.equal(s.w.state.signs.length, 1);
   assert.deepEqual(await effectStates(s), ['signed', 'signed-held']);
-  assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   assert.equal(suspension(s).cause, 'writes_stopped');
 });
 
@@ -335,7 +337,7 @@ test('a signature returning after a stop is retained and never sent by automatic
   const s = await storedWorld(t, { paid: true }), control = s.w.requests.control;
   const signer = s.w.options.sessionSigner;
   const sessionSigner = { claim: signer.claim, sign: bytes => { control.stopped = true; return signer.sign(bytes); } };
-  const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, sessionSigner });
+  const authentication = s.w.signedPeerAuthentication({ ...s.w.options, sessionSigner });
   await assert.rejects(s.client({ authentication }).propose(bodyFor(P)), error => error instanceof OperationError && error.code === 'writes_stopped');
   assert.equal(s.w.state.signs.length, 1); assert.equal(s.fetches.length, 0);
   assert.deepEqual(await effectStates(s), ['signed', 'signed-held']);
@@ -393,7 +395,7 @@ test("a re-hold observed before signing, and a stop seam that fails, times out o
     const control = s.w.requests.control, clock = controlledClock();
     control.clock = clock; s.w.requests.reopen();
     control.onStop = () => new Promise(() => {});
-    const authentication = s.w.createSellerWireAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
+    const authentication = s.w.signedPeerAuthentication({ ...s.w.options, effectBoundary: s.w.requests.boundary });
     const sending = s.client({ authentication }).propose(bodyFor(P));
     await settleUntil(() => control.stopCalls === 1);
     clock.advance(AUTHORITY_READ_DEADLINE_MS);
@@ -441,7 +443,7 @@ test("a signed seller answer whose error is writes_stopped or profile_not_admitt
   }
 });
 
-test('a stop raised while signing whose suspension write fails rejects with the stop itself, carries the write failure as details.suspensionWriteError, records no suspension and leaves the attempt unknown', async t => {
+test('a stop raised while signing whose suspension write fails rejects with the stop itself, carries the write failure as details.suspensionWriteError, records no suspension and finishes the attempt not sent', async t => {
   const s = await storedWorld(t), failure = new Error('TEST-store-write-failed');
   const { transaction } = createSqlitePurchaseStore();
   const records = s.records(s.holder, (db, work) => transaction(db, () => {
@@ -453,7 +455,7 @@ test('a stop raised while signing whose suspension write fails rejects with the 
   await assert.rejects(s.client({ requestRecords: records }).propose(bodyFor(P)),
     error => error.code === 'writes_stopped' && error.answerClass === undefined && error.cause === undefined && error.details?.suspensionWriteError === failure);
   assert.equal(suspension(s), undefined);
-  assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
+  assert.deepEqual([s.record(P).lastClass, s.record(P).attempts, s.record(P).clearAttempts], ['not-sent', 1, 1]);
   assert.equal(s.w.state.signs.length, 0); assert.equal(s.fetches.length, 0);
 });
 
@@ -528,6 +530,7 @@ test('readback and read-only diagnostics run while stopped', async t => {
     readIssued: () => protocol.readIssued(operation),
     readIssuedPayment: () => protocol.readIssuedPayment(operation, HASH),
     observeReportedPayment: () => protocol.observeReportedPayment(HASH),
+    readClaimedCreate: () => protocol.readClaimedCreate(operation),
   };
   const otherTables = () => JSON.parse(c.w.rows()).filter(([name]) => !['operations', 'operation_events'].includes(name));
   const tablesBefore = otherTables(), eventsBefore = c.w.ops.history(operationId).length;
@@ -539,7 +542,7 @@ test('readback and read-only diagnostics run while stopped', async t => {
     reads[name] = stop.calls - before;
   }
   assert.deepEqual(reads, { status: 0, portalOperation: 1, portalEvidence: 0, verifyDeal: 1, planRunning: 0,
-    assertBuyerAccess: 0, supportsMode: 0, readIssued: 0, readIssuedPayment: 0, observeReportedPayment: 0 });
+    assertBuyerAccess: 0, supportsMode: 0, readIssued: 0, readIssuedPayment: 0, observeReportedPayment: 0, readClaimedCreate: 0 });
   const after = c.row();
   assert.equal(after.state.protocol.sellerSuspension.cause, 'writes_stopped');
   assert.deepEqual(withoutSuspension(after), withoutSuspension(operation));
@@ -625,17 +628,17 @@ const typeErrorOf = message => error => error instanceof TypeError && error.mess
 // Every member of the real objects the two purchase factories return, by kind. A member the table does not name fails.
 const MEMBER_TABLE = {
   protocol: {
-    passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
-    active: ['agreementDelegation', 'assertSellerAdmission', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
+    passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readClaimedCreate', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
+    active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
-      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'runningPlan', 'sessionRenewal',
-      'sessionRenewalAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
-    value: ['actionsAdmitted', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
+      'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'retireUnsentAgreementPlan', 'runningPlan', 'sessionBeginAccept',
+      'sessionBeginRequest', 'sessionContextAccept', 'sessionIdentityAccept', 'signRequest', 'submitAgreement', 'withNativePaymentLane'],
+    value: ['actionsAdmitted', 'agreementContextCapabilityAvailable', 'agreementContextConfigured', 'available', 'chainReadback', 'nativePaymentReadbackAvailable'],
   },
   service: {
-    passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal'],
-    active: ['agreementDelegation', 'agreementIdentity', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
-      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'sessionRenewal', 'sessionRenewalAccept'],
+    passive: ['nativePaymentLaneRead', 'planRunning', 'portalEvidence', 'portalOperation', 'status', 'verifyDeal', 'verifyDealPassive'],
+    active: ['agreementBeginAccept', 'agreementBeginRequest', 'agreementContextAccept', 'agreementDelegation', 'agreementIdentity', 'agreementIdentityAccept', 'agreementPlan', 'agreementSubmit', 'approve', 'cancel', 'completionCountersign', 'completionRequest', 'issueApprovalChallenge',
+      'nativePaymentLane', 'prepare', 'prepareHandoff', 'protocolRecheck', 'reportWalletResult', 'retireUnsentAgreementPlan'],
     value: ['actionsAdmitted'],
   },
 };
@@ -665,7 +668,7 @@ function pendingPurchase(w, key) {
   return purchase;
 }
 
-// The thirteen passive members, each called on one purchase.
+// The fifteen passive members, each called on one purchase.
 const passiveCalls = (w, { operation, token }) => ({
   status: () => w.service.status(ACCOUNT_ID, operation.id, token),
   portalOperation: () => w.service.portalOperation(operation.id, token),
@@ -673,9 +676,11 @@ const passiveCalls = (w, { operation, token }) => ({
   verifyDeal: () => w.service.verifyDeal({ accountId: ACCOUNT_ID, operationId: operation.id, token }),
   planRunning: () => w.service.planRunning(operation),
   nativePaymentLaneRead: () => w.service.nativePaymentLaneRead({ operationId: operation.id, token, key: 'TEST-lane' }),
+  verifyDealPassive: () => w.service.verifyDealPassive({ accountId: ACCOUNT_ID, operationId: operation.id, stage: 'payment' }),
   readRetainedNativePaymentLane: () => w.protocol.readRetainedNativePaymentLane(operation, 'TEST-lane'),
   assertBuyerAccess: () => w.protocol.assertBuyerAccess(operation.terms.buyer.wallet, operation),
   supportsMode: () => w.protocol.supportsMode('TEST-mode'),
+  readClaimedCreate: () => w.protocol.readClaimedCreate(operation),
   readIssued: () => w.protocol.readIssued(operation),
   readIssuedPayment: () => w.protocol.readIssuedPayment(operation, HASH),
   observeReportedPayment: () => w.protocol.observeReportedPayment(HASH),
@@ -760,7 +765,7 @@ test('one table enumerates every method on the real objects returned by both pur
   assert.deepEqual(passiveEffects(w), [0, 0, 0, 0]);
 });
 
-test('a passiveOnly purchase composition keeps all thirteen passive members callable while held, stopped and with a failing binding; every active name is absent and calling it throws TypeError before any read or write; without admission both factories still throw admission_required with zero SQLite, journal and custody opens', async t => {
+test('a passiveOnly purchase composition keeps all fifteen passive members callable while held, stopped and with a failing binding; every active name is absent and calling it throws TypeError before any read or write; without admission both factories still throw admission_required with zero SQLite, journal and custody opens', async t => {
   const stop = { calls: 0 };
   const w = await compositionWorld(t, { passiveOnly: true, stopped: () => { stop.calls++; return true; } });
   t.after(() => setPurchaseAdmission('held'));
@@ -867,7 +872,7 @@ function chainReads(chainReadback, jobId) {
   };
 }
 
-test("with a supplied source capability, passiveOnly readIssued, readIssuedPayment, observeReportedPayment and chainReadback's readCommitment, readDeliverable and readDeliveryEvidence, held and after the hold lifts, change no journal record, send only read-only node calls, and take only the devnet/source-read lock; its row is gone after each return or throw, though meta.fence advances", async t => {
+test("with a supplied source capability, passiveOnly readClaimedCreate, readIssued, readIssuedPayment, observeReportedPayment and chainReadback's readCommitment, readDeliverable and readDeliveryEvidence, held and after the hold lifts, change no journal record, send only read-only node calls, and take only the devnet/source-read lock; its row is gone after each return or throw, though meta.fence advances", async t => {
   const j = lockListingJournal(t), native = passiveNativeWorld({ journal: j.journal });
   await native.seed();
   const w = await compositionWorld(t, { passiveOnly: true, native });
@@ -875,7 +880,7 @@ test("with a supplied source capability, passiveOnly readIssued, readIssuedPayme
   // The purchase's buyer is the payer of the transfer the source journal retains.
   const seeded = pendingPurchase(w, 'TEST-passive-source').operation;
   const operation = { ...seeded, terms: { ...seeded.terms, buyer: { ...seeded.terms.buyer, wallet: PAYER } } };
-  const readers = { readIssued: () => w.protocol.readIssued(operation), readIssuedPayment: () => w.protocol.readIssuedPayment(operation, NATIVE_HASH),
+  const readers = { readClaimedCreate: () => w.protocol.readClaimedCreate(operation), readIssued: () => w.protocol.readIssued(operation), readIssuedPayment: () => w.protocol.readIssuedPayment(operation, NATIVE_HASH),
     observeReportedPayment: () => w.protocol.observeReportedPayment(NATIVE_HASH), ...chainReads(w.protocol.chainReadback, operation.terms.protocol.jobId) };
   const records = await j.durable.entries(), fenceBefore = j.fence();
   j.locks.length = 0; native.calls.length = 0;

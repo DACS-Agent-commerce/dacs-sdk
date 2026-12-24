@@ -1,10 +1,14 @@
-import type { AnchorResolution, OwnedAnchorScan } from "./anchorResolution.js";
+import type {
+  AnchorResolution,
+  OwnedAnchorScan,
+  OwnedAnchorScanOptions,
+} from "./anchorResolution.js";
 import type { DemosWriteJournal } from "./demosWriteJournal.js";
 
 /** Expected network: the genesis hash, with an optional genesis-declared id. */
 export interface ExpectedDemosChainIdentity {
   genesisHash: string;
-  chainId?: string | null;
+  chainId?: string | number | null;
 }
 
 /** Configuration for the optional Demos-backed adapter. */
@@ -192,7 +196,8 @@ export interface AnchorWriteOnceOptions {
   metadata?: Record<string, unknown>;
   /**
    * Optional durable per-write and aggregate fee budget. The adapter reserves
-   * the confirmed fee before broadcast and counts the reservation even if the
+   * the per-write maximum before the node gets the signed write and lowers it to
+   * the confirmed fee before broadcast. It counts the reservation even if the
    * transaction is later reported failed, preventing restart/retry from
    * exceeding either retained ceiling.
    */
@@ -274,12 +279,16 @@ export interface SubstrateAdapter {
     opts?: AnchorWriteOnceOptions,
   ): Promise<AnchorRef>;
   /**
-   * SR-2 — scan anchors owned by this connected writer whose native program
+   * SR-2 — scan anchors owned by this connected writer, or by
+   * `options.expectedOwner` without a connection, whose native program
    * names begin with `prefix`. Implementations MUST fail closed: transport,
-   * pagination, or candidate-read failures return `indeterminate`, never an
-   * empty successful history.
+   * pagination, bound or candidate-read failures return `indeterminate`,
+   * never an empty successful history.
    */
-  scanOwnAnchorsByNamePrefix(prefix: string): Promise<OwnedAnchorScan>;
+  scanOwnAnchorsByNamePrefix(
+    prefix: string,
+    options?: OwnedAnchorScanOptions,
+  ): Promise<OwnedAnchorScan>;
   /**
    * SR-2 — the storage address a name would anchor to for THIS writer, without
    * writing. NOT third-party derivable: the physical

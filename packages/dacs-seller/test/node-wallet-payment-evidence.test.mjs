@@ -6,14 +6,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, createSellerNodeWallet, evidenceInput, inWalletPass, jsonResponse, keyRecordBytes, nodeConnection, ok, privateDataDirectory, replayNode,
-  replyTo, restartedWorld, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+  replyTo, restartedWorld, runWalletChild, sellerWalletWorld, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { losingNode } from './helpers/lost-write-node.mjs';
+import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
 import { evidenceInput as chainEvidenceInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
+import { journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
 
+const { ARTIFACT_SEPARATORS, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
+const { createDemosSr2WalletBridge } = await import('../../dacs-client/src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createPaymentEvidenceWalletJournal, isPaymentEvidenceWalletJournalPair } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
 
 const JOURNAL_READ_TIMEOUT_MS = 10_000;
-const anchor = (world, input = evidenceInput(world)) => inWalletPass(world, () => world.wallet.paymentEvidence.anchorEvidence(input));
-const reconcile = (world, input = evidenceInput(world)) => inWalletPass(world, () => world.wallet.paymentEvidence.reconcilePaymentEvidence(input));
+const anchor = (world, input = evidenceInput(world)) => inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(input));
+const reconcile = (world, input = evidenceInput(world)) => inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(input));
 const spentIds = world => [...world.approval.settled].filter(([, outcome]) => outcome === 'spent').map(([id]) => id);
 const sentBytes = world => world.node.broadcasts.map(tx => JSON.stringify(tx));
 // A broadcast the node acknowledges but never includes.
@@ -110,7 +115,7 @@ test('overlapping retries across two journal handles reuse the winning signature
   const first = await sellerWalletWorld(t);
   // A second wallet over the same files and lock, on its own connection, so the two passes do not queue on one fence.
   const connection = await nodeConnection(first.node);
-  const second = { owner: connection.owner, wallet: await createSellerNodeWallet({ ...first.options, owner: connection.owner, admission: connection.admission, journalMode: 'open', keyRecord: keyRecordBytes() }) };
+  const second = { owner: connection.owner, directory: first.directory, options: first.options, wallet: await createSellerNodeWallet({ ...first.options, owner: connection.owner, admission: connection.admission, journalMode: 'open', keyRecord: keyRecordBytes() }) };
   t.after(async () => { await second.wallet.close(); await connection.owner.close(); });
   const input = evidenceInput(first);
   const [one, two] = await Promise.all([anchor(first, input), anchor(second, input)]);
@@ -132,9 +137,54 @@ test('an unknown confirmation keeps the CREATE live and it is never reported uns
   assert.equal(world.approval.prepared.length, 1, 'never signed anew');
 });
 
+// What becomes of a payment evidence CREATE the node lost: the broadcasts it saw and the resends the seller's recovery started.
+const LOST_EVIDENCE = {
+  'the one resend is lost too': { broadcasts: 2, resends: 1 },
+  'the one resend was counted and never left': { broadcasts: 1, resends: 0 },
+  'the first answer was lost': { broadcasts: 1, resends: 0 },
+};
+for (const [label, expected] of Object.entries(LOST_EVIDENCE)) {
+  test(`a lost payment evidence CREATE gets no second resend from the seller's recovery after the gap: ${label}`, async t => {
+    const clock = { time: T0 }, { world, session, listing } = await listingWorld(t, { options: { clock: { now: () => clock.time } } });
+    losingNode(world, { next: label === 'the first answer was lost' ? 'unanswered' : 'forgotten' });
+    // The wallet bridge sends the evidence once; with no signer it starts no resend of its own.
+    const { transport, walletFactory } = session, writer = world.signer.claim, jobId = '01J8N4YV7YVYQ4DB7M8T4C7W0A';
+    const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success', observedAt: T0, paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 }],
+      paymentAmount: { amount: '2.5', currency: 'DEM' }, settlementFinality: { model: 'bft-final', finalityObservedAt: T0 } }, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: writer, sign: bytes => world.signer.sign(bytes) });
+    const bridge = createDemosSr2WalletBridge({ rpcUrl: transport.pins.endpoint, network: transport.pins.network, journal: transport.journal, sourceCapability: transport, walletFactory, now: () => clock.time });
+    const sent = await inWalletPass({ owner: session, wallet: session }, () => bridge.anchor({ artifact, logicalAddress: paymentEvidenceAddress(jobId, 'demos-native:DEM', 2), writer, artifactKind: 'SettlementEvidence' }));
+    assert.deepEqual([sent.status, world.node.broadcasts.length], ['indeterminate', 1], `the evidence was sent: ${sent.code}`);
+    const [lost] = structuredClone(world.node.broadcasts), rows = async () => (await world.session.transport.journal.entries());
+    if (label === 'the one resend was counted and never left') {
+      // What a stop right after the count leaves.
+      for (const [key, row] of await rows()) if (row?.hash === lost.hash) await session.transport.journal.put(key, { ...row, storageWriteResends: 1 });
+    }
+    // Another write of the seller checks the wallet first, which is the way to the seller's recovery.
+    const next = async (when) => {
+      await assert.rejects(publishListing(world, listing, () => true), error => {
+        assert.match(error.message, new RegExp(`requires readback \\(pending\\); write ${lost.hash}$`), `${when}: the refusal names the write and promises no resend`);
+        return true;
+      });
+      const entries = await rows(), readback = await world.session.transport.binding({ phase: 'readback', address: lost.content.from, hash: lost.hash });
+      assert.deepEqual({ broadcasts: world.node.broadcasts.length, resends: entries.filter(([key, row]) => key.startsWith('eb/') && row.state === 'recovery-dispatch-started').length }, expected, when);
+      assert.ok(entries.every(([, row]) => !Object.hasOwn(row ?? {}, 'storageWriteTries')), `${when}: no row takes the mark`);
+      assert.deepEqual([readback.disposition, Object.hasOwn(readback, 'tries')], ['pending', false], when);
+    };
+    await next('the first call');
+    const confirms = world.node.confirms.length;
+    for (const [when, elapsed, restart] of [['15 minutes later', 15 * 60_000], ['a day later', 24 * 3600_000], ['two days later, after a restart', 48 * 3600_000, true]]) {
+      clock.time = T0 + elapsed;
+      if (restart) await world.restart();
+      await next(when);
+      assert.equal(world.node.confirms.length, confirms, `${when}: the node is asked nothing more`);
+    }
+    assert.ok(world.node.broadcasts.every(transaction => JSON.stringify(transaction) === JSON.stringify(lost)), 'the same signed bytes');
+  });
+}
+
 test('the journal passes the kept row\'s projection, nonce and signal to readTransactionState, and the anchorEvidence/reconcilePaymentEvidence pair stays registered', async t => {
-  const world = await sellerWalletWorld(t), { paymentEvidence } = world.wallet;
-  assert.equal(isPaymentEvidenceWalletJournalPair(paymentEvidence.anchorEvidence, paymentEvidence.reconcilePaymentEvidence), true, 'the wallet\'s journal pair is registered');
+  const world = await sellerWalletWorld(t), paymentEvidence = journalOverAdapter(world);
+  assert.equal(isPaymentEvidenceWalletJournalPair(paymentEvidence.anchorEvidence, paymentEvidence.reconcilePaymentEvidence), true, 'the journal pair over the wallet\'s adapter is registered');
   const node = walletChain(), asked = [], directory = privateDataDirectory(t);
   const journal = createPaymentEvidenceWalletJournal({ path: join(directory, 'journal.sqlite'), signCreate: input => node.signCreate(input), broadcast: async () => {},
     readAccountNonce: async options => { asked.push(['nonce', options]); return { nonce: 0, blockHeight: 0 }; },
@@ -194,12 +244,12 @@ test('withdraw evidence authorization during nonce read and pre-broadcast microt
   const pass = { context: api.passContext({ operationClass: 'payment-evidence',
     currentAuthorization: () => { if (!current) throw Object.assign(new Error('TEST-authorization-withdrawn'), { code: 'TEST-withdrawn' }); return true; } }) };
   replyTo(world.node, 'getAddressNonce', () => { current = false; return undefined; });
-  const withdrawn = await inWalletPass(world, () => world.wallet.paymentEvidence.anchorEvidence(evidenceInput(world)), pass).then(() => null, error => error);
+  const withdrawn = await inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(evidenceInput(world)), pass).then(() => null, error => error);
   assert.ok(withdrawn, 'the anchor withdrawn during its nonce read is refused');
   assert.equal(world.node.confirms.length + world.node.broadcasts.length, 0, 'nothing was confirmed or sent');
   current = true; world.node.reply = null;
   replyTo(world.node, 'confirmTx', () => { queueMicrotask(() => { current = false; }); return undefined; });
-  const late = await inWalletPass(world, () => world.wallet.paymentEvidence.anchorEvidence(evidenceInput(world)), pass).then(answer => answer, error => error);
+  const late = await inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(evidenceInput(world)), pass).then(answer => answer, error => error);
   assert.equal(world.node.broadcasts.length, 0, `withdrawn before the broadcast: nothing sent (${late?.code ?? late?.status})`);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(unhandled, [], 'both refusals were handled: the process survives');

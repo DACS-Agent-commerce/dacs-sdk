@@ -19,6 +19,7 @@ installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 setPurchaseAdmission('testnet-tp1');
 const { exchangeAgreement, planAgreement, listingPin } = await import('../../dacs-client/src/dacs/purchase-protocol.mjs');
+const { acceptingProposalResultGate } = await import('../../dacs-client/test/helpers/accepting-proposal-result-gate.mjs');
 // These seller modules reach the client (through the devnet source checks), so they load after the hold double is installed.
 const { createOrdinaryCompletionPort, createSellerHttpHandler } = await import('../src/dacs/seller-http.mjs');
 const { createSellerWireClientAuth, signedBuyerClient } = await import('./helpers/signed-buyer-driver.mjs');
@@ -70,7 +71,7 @@ async function firstProposalWorld(t, { clientPackage = false, timeoutMs } = {}) 
   const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: (target) => inspectWireOperation(journal, target) });
   const hostWire = createWireContext({ binding: wire.binding, tp1Network: { connection, readAuthority: authorityReader() }, signer: { ...sellerSigner, readOnlyAnswerSigner: readOnlyRoleOf(sellerSigner) },
     effectBoundary: testEffectBoundary({ binding: wire.binding, currentLocal: connection }).effectBoundary,
-    journal, store, ready: () => true, now: clock, agent, requireDelegation: false, reservations, completion: createOrdinaryCompletionPort({ journal, store: rawStore, capacity }),
+    journal, store, ready: () => true, stopped: () => false, now: clock, agent, requireDelegation: false, reservations, completion: createOrdinaryCompletionPort({ journal, store: rawStore, capacity }),
     readCommitmentReceipt: () => { throw new Error('TEST commitment read must not run'); } });
   const handler = createSellerHttpHandler(agent, { wire: hostWire });
   const client = (clientPackage ? fetchClient(createSellerHttpsClient) : signedBuyerClient)({ url: clientPackage ? FIXTURE_ENDPOINT : 'http://127.0.0.1:1', ...(timeoutMs === undefined ? {} : { timeoutMs }), authentication: {
@@ -92,8 +93,9 @@ async function firstProposalWorld(t, { clientPackage = false, timeoutMs } = {}) 
       local: connection(), purchaseProfile: wire.binding.profile, now: T0 });
     return { text, status, headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed } };
   };
+  const agreementSignature = buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex');
   const run = () => exchangeAgreement({ ...planned, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signBytes(Buffer.from(planned.agreementMessage)).toString('hex'), seller: client,
+    agreementSignature, seller: client, retainTransportIdentity: () => {}, proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }),
     anchorAdapter: { anchorAgreement: () => { effects.anchors++; throw new Error('TEST anchor must not run'); },
       reconcileAgreementAnchor: () => { throw new Error('TEST anchor read must not run'); }, verifyAnchorReceipt: () => 'indeterminate' } });
   return { run, effects, faults, signedError, client, responses, proposal: () => proposal };
