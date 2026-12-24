@@ -1,10 +1,11 @@
 // Run-time port of http-mcp/src/dacs/native-payment-evidence-consumer.mjs at
 // DACS-Agent-commerce/frontend 15fdf23: the whole file. Changed here:
 // checkNativePaymentEvidence checks the shape of the seller-signed artifact
-// before it reads any field.
+// before it reads any field, and readEvidence asks its own journal reader only
+// when the projection it was given does not hold the signed bytes.
 // Consumed, opt-in SOURCE/loopback capability. SDK intake's bft-final field
 // describes the fixture node's included view, NOT independent consensus.
-import { contentHash, createPayDemSellerObserver, paymentEvidenceAddress, verifySettlementEvidence } from '@kynesyslabs/dacs';
+import { contentHash, createPayDemSellerObserver, paymentEvidenceAddress, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from '@kynesyslabs/dacs/rails';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_REPLY_BYTES } from './demos-sr2-adapter.mjs';
 import { agreementTerms, ed25519Deps } from './purchase-protocol.mjs';
@@ -29,6 +30,8 @@ function boundedProjection(projection) {
   if (!isPlainObject(projection)) return false;
   try { return Buffer.byteLength(JSON.stringify(projection)) <= DEMOS_SR2_REPLY_BYTES; } catch { return false; }
 }
+// Whether the projection still holds the signed bytes: its hash covers the key order of its content, which a saved copy can have lost.
+const holdsSignedBytes = (projection) => boundedProjection(projection) && isPlainObject(projection.content) && sha256Hex(JSON.stringify(projection.content)) === projection.hash;
 
 // No missing/malformed/unknown answer is interpreted as true absence. This
 // classifier does not establish validity; present records still need all the
@@ -130,7 +133,8 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         // NOT a lossless projection of SDK JSON.stringify(content) signing
         // order. Recover the original public transaction from the explicit
         // scoped journal where available; never rewrite content or its hash.
-        const retainedProjection = readSignedProjection && !answerProjectionOnly ? await readSignedProjection({ jobId: agreement.jobId, logicalAddress: address, writer }) : undefined;
+        // A given projection that still holds those bytes is used as it is.
+        const retainedProjection = readSignedProjection && !answerProjectionOnly && !holdsSignedBytes(signedProjection) ? await readSignedProjection({ jobId: agreement.jobId, logicalAddress: address, writer }) : undefined;
         const projection = retainedProjection ?? signedProjection;
         if (answerProjectionOnly && !projection) return { disposition: 'indeterminate', nativeReadStatus: 'public-projection-missing', reason: 'original-public-signed-create-projection-unavailable' };
         if (projection && !boundedProjection(projection)) return { disposition: 'indeterminate', nativeReadStatus: 'public-projection-malformed', reason: 'signed-create-projection-not-a-bounded-plain-object' };

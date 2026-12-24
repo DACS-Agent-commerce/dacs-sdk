@@ -241,8 +241,10 @@ test('a missing writer refuses writer-required before any read; a pending inclus
   assert.deepEqual({ code: notIncluded.code, message: notIncluded.message }, { code: 'indeterminate', message: 'transaction inclusion is not established' });
 
   const missingProgram = readerWorld(t);
+  const missingAddress = missingProgram.published.native.storageAddress;
   missingProgram.published.native.storageAddress = `stor-${'e'.repeat(40)}`;
-  assert.deepEqual((({ code, observation }) => ({ code, observation }))(await refusal(missingProgram.read())), { code: 'indeterminate', observation: 'native-address-miss' });
+  assert.deepEqual((({ code, observation }) => ({ code, observation }))(await refusal(missingProgram.read({ nativeAddress: missingAddress }))), { code: 'indeterminate', observation: 'native-address-miss' });
+  assert.equal((await refusal(missingProgram.read())).code, 'invalid');
   const unindexed = readerWorld(t);
   unindexed.published.rows.length = 0;
   assert.deepEqual((({ code, observation }) => ({ code, observation }))(await refusal(unindexed.read({ signedProjection: undefined, nativeAddress: undefined }))),
@@ -317,9 +319,10 @@ test('an answer over the reply byte bound, a name-index page over its list bound
 
   const longPage = readerWorld(t);
   longPage.published.rows.push(...Array.from({ length: 50 }, () => ({ ...longPage.published.rows[0] })));
-  const listTooLong = await refusal(longPage.read());
+  const listTooLong = await refusal(longPage.read({ signedProjection: undefined, nativeAddress: undefined }));
   assert.deepEqual({ code: listTooLong.code, message: listTooLong.message }, { code: 'indeterminate', message: 'malformed name-index page' });
   assert.ok(!longPage.node.calls.some((call) => call.startsWith('GET ')), 'no candidate of the oversized page is read');
+  assert.equal((await longPage.read()).status, 'present', 'a known own address still resolves present when the index page exceeds its bound');
 
   const stalled = readerWorld(t);
   let arrived;

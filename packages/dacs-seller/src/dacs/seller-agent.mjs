@@ -2313,8 +2313,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // reconstruction of the JSON.stringify-ordered wallet signing bytes. Only
     // the exact retained public projection may be supplied as a fallback; an
     // earlier checkpoint recovers it from the wallet journal that kept the
-    // signed CREATE (or readEvidence's own reader, which comes first). Either
-    // way the readback authenticates the bytes against the chain.
+    // signed CREATE (or readEvidence's own reader, when the given one lost its
+    // bytes). Either way the readback authenticates them against the chain.
     const retainedProjection = retainedNativeEvidenceProjection(work);
     let projection = retainedProjection;
     if (!projection && typeof work.publicSignedProjectionJson !== 'string' && walletJournal) {

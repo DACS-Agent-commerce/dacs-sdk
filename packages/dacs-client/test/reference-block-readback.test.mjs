@@ -300,15 +300,15 @@ test('a purchase keeps its payment as sent when an answer that is not proved cal
   }
 });
 
-/** A storage CREATE as a buyer's wallet signs it, and the node's answers for it. */
-async function createdWorld(t) {
+/** A storage CREATE as a wallet signs it, over its hash after `prefix`, and the node's answers for it. */
+async function createdWorld(t, prefix = '') {
   const dir = mkdtempSync(join(tmpdir(), 'reference-block-'));
   const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
   t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
   const answers = {};
   const world = createWorld({ journal, storageProgram: () => answers.program, answer: (message, call) => (message === 'getBlockByNumber' && call.data.blockNumber === 0 ? undefined : answers[message]) });
   const content = signedCreateContent((await world.makeCreate(JOB_IDS[0], 1)).content, { referenceBlock: 41, addressLast: true });
-  const hash = sha(JSON.stringify(content)), tx = { hash, content, signature: { type: 'ed25519', data: world.wallet.signHex(hash) } };
+  const hash = sha(JSON.stringify(content)), tx = { hash, content, signature: { type: 'ed25519', data: world.wallet.signHex(`${prefix}${hash}`) } };
   await world.retain(tx, 'broadcast-accepted');
   const { data, metadata, programName } = content.data[1];
   Object.assign(answers, { program: { success: true, owner: world.wallet.address, storageAddress: content.to, programName, data, metadata },
@@ -330,6 +330,28 @@ test('a storage CREATE reads back as included with its reference block from attr
   assert.equal((await world.readback(tx.hash)).disposition, 'included');
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });
+
+for (const [place, after] of [['one block below the switch', -1], ['at the switch', 0], ['49 blocks after it', 49], ['50 blocks after it', 50], ['51 blocks after it', 51]]) {
+  test(`a kept storage CREATE reads back in the form of its own signature when the chain lists it ${place}`, async (t) => {
+    const activationHeight = 43, block = activationHeight + after;
+    for (const [prefix, otherPrefix] of [['', 'demos-tx:v1:1:'], ['demos-tx:v1:1:', '']]) {
+      const { world, answers, tx } = await createdWorld(t, prefix), { getNetworkInfo, getBlockByNumber } = structuredClone(answers);
+      Object.assign(getNetworkInfo.response, { chainId: 1, forks: { ...getNetworkInfo.response.forks, signatureDomain: { activated: true, activationHeight } } });
+      getBlockByNumber.response.number = block;
+      const served = nodeTransactionAnswer(tx, { blockNumber: block });
+      Object.assign(answers, { getNetworkInfo, getBlockByNumber, getTransactionStatus: reply({ state: 'included', blockNumber: block }) });
+      const refused = { 'other content': { content: { ...served.content, timestamp: Number(served.content.timestamp) + 1 } }, 'another reference block': { attrs: { reference_block: 40 } },
+        'the other form of the signature': { signature: { type: 'ed25519', data: world.wallet.signHex(`${otherPrefix}${tx.hash}`) } } };
+      for (const [name, change] of Object.entries(refused)) {
+        answers.getTxByHash = reply({ ...served, ...change });
+        await assert.rejects(world.readback(tx.hash), { code: 'readback_unverified' }, `${name}, signed over '${prefix}'`);
+      }
+      answers.getTxByHash = reply(served);
+      assert.equal((await world.readback(tx.hash)).disposition, 'included', `signed over '${prefix}'`);
+      assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+    }
+  });
+}
 
 test('a storage CREATE the node recorded as failed is matched with its reference block from attrs', async (t) => {
   const { world, answers, tx } = await createdWorld(t), code = 'TEST_CODE';

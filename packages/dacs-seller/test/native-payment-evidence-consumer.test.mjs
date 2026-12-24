@@ -163,6 +163,22 @@ test('matching signed evidence and observed transfer remain present', async () =
   assert.deepEqual(result.artifact, f.artifact); assert.deepEqual(result.signedProjection, f.signed);
 });
 
+test('a given projection that holds the signed bytes is used as it is, and the own reader is asked for one that lost them or is missing', async () => {
+  const f = await consumerFixture(), asked = [];
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: f.fetchImpl, now: () => NOW,
+    readSignedProjection: async request => { asked.push(request); return f.signed; } });
+  const read = signedProjection => consumer.readEvidence({ ...f.input, signedProjection, answerProjectionOnly: false });
+  // The same members in another key order: a copy kept as canonical JSON, whose text the hash does not cover.
+  const reordered = { ...f.signed, content: Object.fromEntries(Object.entries(f.signed.content).reverse()) };
+  assert.deepEqual(reordered, f.signed);
+  for (const [label, given, reads] of [['the signed bytes', f.signed, 0], ['another key order', reordered, 1], ['none', undefined, 1]]) {
+    asked.length = 0;
+    const result = await read(given);
+    assert.deepEqual([result.disposition, JSON.stringify(result.signedProjection), asked.length], ['present', JSON.stringify(f.signed), reads], label);
+  }
+  assert.deepEqual(asked, [{ jobId: f.input.agreement.jobId, logicalAddress: paymentEvidenceAddress(f.input.agreement.jobId, 'demos-native:DEM', 2), writer: seller.claim }]);
+});
+
 const SCOPE_MISMATCH = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
 const malformedPaymentTxRefs = [
   ['a null entry', [null]], ['a number entry', [7]], ['a string entry', ['demos']], ['an array entry', [[]]],
