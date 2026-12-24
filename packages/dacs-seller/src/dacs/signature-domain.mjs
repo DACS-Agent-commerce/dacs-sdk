@@ -12,12 +12,19 @@ const safeCount = (value) => typeof value === 'number' && Number.isSafeInteger(v
 // Only domains read from a node answer, and BARE_HASH_DOMAIN, verify anything.
 const readFromNode = new WeakSet();
 
+/** Number of blocks after a nonzero activationHeight in which a pool-queued bare-hash transaction remains undecided. */
+export const SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS = 50;
+
 /** The domain that allows only the bare transaction hash, as an inactive signature-domain fork does. */
 export const BARE_HASH_DOMAIN = Object.freeze({ chainId: null, activationHeight: null });
 readFromNode.add(BARE_HASH_DOMAIN);
 
 function unreadable(message) {
   return Object.assign(new Error(`the node's getNetworkInfo answer ${message}`), { code: 'signature_domain_unreadable' });
+}
+
+function malformedSaved(message) {
+  return Object.assign(new Error(`the saved signature domain ${message}`), { code: 'signature_domain_malformed' });
 }
 
 /**
@@ -67,10 +74,58 @@ export function createSignatureDomainLatch() {
   });
 }
 
+/** True when both domains were produced from a verified source and select the same signature form. */
+export function sameSignatureDomain(left, right) {
+  return readFromNode.has(left) && readFromNode.has(right) && left.chainId === right.chainId;
+}
+
+/**
+ * Serializes a verified signature domain into the plain frozen shape saved alongside signed bytes.
+ * Throws `signature_domain_malformed` when `domain` was not produced from a verified source.
+ */
+export function savedSignatureDomain(domain) {
+  if (!readFromNode.has(domain)) throw malformedSaved('is not a verified signature domain');
+  return domain.chainId === null ? Object.freeze({ activated: false, chainId: null }) : Object.freeze({ activated: true, chainId: domain.chainId });
+}
+
+/**
+ * Restores a signature domain from a saved record's field. An omitted field (`undefined`) maps to
+ * `BARE_HASH_DOMAIN`; any malformed value throws `signature_domain_malformed`.
+ */
+export function signatureDomainFromSavedRecord(saved) {
+  if (saved === undefined) return BARE_HASH_DOMAIN;
+  if (!object(saved) || Object.keys(saved).sort().join() !== 'activated,chainId' || typeof saved.activated !== 'boolean') {
+    throw malformedSaved('is malformed');
+  }
+  if (!saved.activated) {
+    if (saved.chainId !== null) throw malformedSaved('carries a chainId while inactive');
+    return BARE_HASH_DOMAIN;
+  }
+  if (!safeCount(saved.chainId)) throw malformedSaved('carries an invalid chainId');
+  const domain = Object.freeze({ chainId: saved.chainId, activationHeight: null });
+  readFromNode.add(domain);
+  return domain;
+}
+
+/** True when `domain` is verified and either inactive or carries a safe nonnegative activation height. */
+export function hasSignatureDomainActivationHeight(domain) {
+  return readFromNode.has(domain) && (domain.chainId === null || safeCount(domain.activationHeight));
+}
+
+/**
+ * True when `domain` is an active verified domain with a positive `activationHeight` and `blockNumber`
+ * falls within `[activationHeight, activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS]`.
+ */
+export function inSignatureDomainPoolGrace(domain, blockNumber) {
+  return readFromNode.has(domain) && domain.chainId !== null && safeCount(domain.activationHeight) && domain.activationHeight > 0
+    && safeCount(blockNumber) && blockNumber >= domain.activationHeight && blockNumber <= domain.activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS;
+}
+
 /**
  * The exact message a signature over transaction `hash` covers under `domain`, or
- * null when `domain` was not read from a node answer, `hash` is not 64 lower-case
- * hex digits, or `blockNumber` is given and is not a safe nonnegative integer.
+ * null when `domain` was not read from a node answer or saved record, `hash` is not
+ * 64 lower-case hex digits, or `blockNumber` is given and is not a safe nonnegative
+ * integer (or `domain` is active without an `activationHeight`).
  * `blockNumber` is the block that includes the transaction: before the fork's
  * activation height the message is the bare hash. Leave it out for a transaction
  * that is not included yet, which will land after the fork's activation.
@@ -78,7 +133,11 @@ export function createSignatureDomainLatch() {
 export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!readFromNode.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
   if (blockNumber !== undefined && !safeCount(blockNumber)) return null;
-  if (domain.chainId === null || (blockNumber !== undefined && blockNumber < domain.activationHeight)) return hash;
+  if (domain.chainId === null) return hash;
+  if (blockNumber !== undefined) {
+    if (!safeCount(domain.activationHeight)) return null;
+    if (blockNumber < domain.activationHeight) return hash;
+  }
   return `${SIGNATURE_DOMAIN_PREFIX}:${domain.chainId}:${hash}`;
 }
 

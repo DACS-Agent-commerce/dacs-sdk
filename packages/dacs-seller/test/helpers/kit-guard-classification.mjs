@@ -168,7 +168,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/session-admission.mjs': { effect: {  }, pure: ['hasPresenceOnlyClaim', 'identityPresentationValid', 'isOrchestratorVetMode', 'listingRevocationProblem', 'readAdmissionCapability', 'sellerBundleProblem', 'sellerRecordVerifier', 'sellerSessionPresentationProblem', 'sessionAdmissionConfig', 'sessionAdmissionProblem', 'vetAnchorReceiptProblem', 'vetRecordProblem'] },
   'src/dacs/signing-gate-bind.mjs': { effect: {  }, pure: ['bindWhenNoSigningGate'] },
   'src/dacs/sr2-live-identity.mjs': { effect: {}, pure: ['liveExpectedIdentity', 'sameSharedTuple'] },
-  'src/dacs/signature-domain.mjs': { effect: {  }, pure: ['assertNoCallerSignatureDomain', 'createSignatureDomainLatch', 'signatureDomainFromNetworkInfo', 'transactionSignatureMessage'] },
+  'src/dacs/signature-domain.mjs': { effect: {  }, pure: ['assertNoCallerSignatureDomain', 'createSignatureDomainLatch', 'hasSignatureDomainActivationHeight', 'inSignatureDomainPoolGrace', 'sameSignatureDomain', 'savedSignatureDomain', 'signatureDomainFromNetworkInfo', 'signatureDomainFromSavedRecord', 'transactionSignatureMessage'] },
   'src/dacs/storage-create-history.mjs': { effect: {}, pure: ['findStorageCreateHash'] },
   'src/dacs/transaction-signature.mjs': { effect: {  }, pure: ['verifyTransactionSignature'] },
   'src/dacs/wallet-transactions.mjs': { effect: {  }, pure: ['assertStorageJsonDepth', 'buildStorageProgramCreatePayload', 'deriveStorageAddress'] },

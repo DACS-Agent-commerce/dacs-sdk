@@ -618,6 +618,7 @@ export const WEIGHTS = {
     "test/seller-transport-key-validation.test.mjs": 1,
     "test/session-answer-proof.test.mjs": 1,
     "test/signature-effect-paths.test.mjs": 5,
+    "test/signature-domain-agreement.test.mjs": 1,
     "test/signature-form.test.mjs": 22,
     "test/signatures-claim-ref.test.mjs": 1,
     "test/signing-validity-guard.test.mjs": 1,
