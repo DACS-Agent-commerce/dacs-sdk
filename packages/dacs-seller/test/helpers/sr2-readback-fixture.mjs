@@ -23,7 +23,7 @@ export function readbackFixture(options = {}) {
   const native = { success: true, storageAddress: nativeAddress, owner: seller.address, programName, data: structuredClone(artifact), metadata: structuredClone(signed.content.data[1].metadata), createdByTx: signed.hash, interactionTxs: [signed.hash] };
   const block = { number: 1, status: 'confirmed', hash: sha256Hex('TEST SR2 block'), content: { timestamp: observedAt / 1000, ordered_transactions: [signed.hash] }, validation_data: { simulated: true, chainIdentity: identity } };
   // The node's getNetworkInfo answer: the signature-domain fork is inactive unless a test sets `networkInfo`.
-  const networkInfo = Object.hasOwn(options, 'networkInfo') ? options.networkInfo : { forks: { osDenomination: { activated: true } } };
+  const networkInfo = Object.hasOwn(options, 'networkInfo') ? options.networkInfo : { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } };
   const state = { signed, tx, native, block, networkInfo, rows: [{ programName, storageAddress: nativeAddress }], calls: [] };
   const fetchImpl = async (url, init) => {
     const path = new URL(url).pathname;

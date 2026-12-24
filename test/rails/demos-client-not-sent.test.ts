@@ -137,7 +137,7 @@ describe("watchTransactionPosts", () => {
   /** A Demos client whose posts end one after the other as `ends` says: an error, an answer, or nothing yet. */
   function clientEnding(ends: (Error | "answer" | "no result")[]) {
     class ScriptedDemos {
-      async _doPost(..._post: unknown[]): Promise<{ data: unknown }> {
+      async _doPost(): Promise<{ data: unknown }> {
         const end = ends.shift();
         if (end instanceof Error) throw end;
         if (end === "no result") return new Promise(() => undefined);

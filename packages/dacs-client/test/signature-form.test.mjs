@@ -12,7 +12,7 @@ import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToSt
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
-import { buildNativeTransferPayload, buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
+import { buildNativeTransferPayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementWalletTransport, createSdkWalletSession, DEVNET_AGREEMENT_STORAGE_KIND } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { verifyAgreementCreateAuthorization } from '../src/dacs/commit-on-signature.mjs';
 import { retainedAnswerProblem, replacementAnswerProblem } from '../src/dacs/seller-session-lifecycle.mjs';
@@ -80,7 +80,7 @@ async function walletWorld(t, { networkInfoFn = () => inactiveInfo(), signWithCh
     const body = JSON.parse(init.body), call = body.params[0];
     let answer;
     if (body.method === 'nodeCall') {
-      const { message, data } = call;
+      const { message } = call;
       if (message === 'getBlockByNumber') answer = ok({ number: 0, status: 'confirmed', hash: PINS.chainIdentity, content: {} });
       else if (message === 'getAddressNonce') answer = ok(nonce);
       else if (message === 'getNetworkInfo') { counts.getNetworkInfo++; answer = ok(networkInfoFn(counts)); }
