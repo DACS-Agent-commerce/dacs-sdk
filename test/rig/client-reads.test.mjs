@@ -226,9 +226,38 @@ test('bidirectional isolation across enrollment, approved pins, chain-identity-r
   assert.equal(rigGenesisProjection(0, projReply), undefined);
 
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
-    // Inside rig: rigGenesisProjection works for numeric 0 only.
+    // Inside rig: rigGenesisProjection works for numeric 0 only, and binder verifies live rig identity.
     assert.deepEqual(rigGenesisProjection(0, projReply), { number: 0, hash: rig.genesisHash });
     assert.equal(rigGenesisProjection(1, projReply), undefined);
+    const makeRigBinder = (chainIdOverride = rig.signatureChainId) => createDemosNetworkBinder({
+      expected: {
+        network: 'demos-testnet',
+        chainIdentity: rig.genesisHash,
+        pinVersion: profile.record.pinVersion,
+        endpoint: rig.rpc + '/',
+        transportAuthority: 'rig',
+      },
+      now: () => 1_750_000_000_000,
+      reader: {
+        getContext: async () => ({ network: 'demos-testnet', endpoint: rig.rpc + '/', transportAuthority: 'rig', connectionId: 'c1' }),
+        getChainIdentity: async () => ({
+          value: { result: 200, response: { chainId: chainIdOverride, genesisHash: rig.genesisHash, genesisDataHash: rig.genesisDataHash }, require_reply: false, extra: '' },
+          context: { network: 'demos-testnet', endpoint: rig.rpc + '/', transportAuthority: 'rig', connectionId: 'c1' },
+          observedAt: 1_750_000_000_000,
+          fromCache: false,
+          redirected: false,
+        }),
+        getBlockByNumber: async () => ({
+          value: projReply,
+          context: { network: 'demos-testnet', endpoint: rig.rpc + '/', transportAuthority: 'rig', connectionId: 'c1' },
+          observedAt: 1_750_000_000_000,
+          fromCache: false,
+          redirected: false,
+        }),
+      },
+    });
+    assert.equal((await makeRigBinder().bind()).chainIdentity, rig.genesisHash);
+    await assert.rejects(makeRigBinder(rig.signatureChainId + 1).bind(), { code: 'identity_mismatch' });
 
     // Enrollment pin: TP-1 pin refused; wrong attestation key refused; matching rig key + genesis accepted.
     assert.throws(() => parseTrustedNodePin({ chainIdentity: TP1_APPROVED_CHAIN_IDENTITY, publicKey: rig.enrollmentKey }), { code: 'enrollment_unverified' });
