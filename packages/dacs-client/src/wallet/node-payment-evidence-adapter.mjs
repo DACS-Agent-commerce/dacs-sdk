@@ -323,7 +323,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return tx;
   }
   const reservationDomain = held => { try { return signatureDomainFromSavedRecord(held.active.signed.signatureDomain); } catch (cause) { throw refuse(RETAINED_INVALID, cause); } };
-  // The retained text in the form its reservation keeps. Without one only its shape and hash; an execution is then checked in its block's form.
+  // The retained text in the form its reservation keeps. Without one only its shape and hash; an execution then finds the form from its signature.
   const parseKept = (retained, held) => (held !== null ? parseRetained(retained, reservationDomain(held)) : parseRetainedShape(retained));
   // The reservation that holds the signed bytes of this hash, or null when none does. Other text under that hash is refused.
   async function reservationHolding({ signedTransaction, txHash }) {
@@ -536,7 +536,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     signal.throwIfAborted();
     const retained = await retainedFor(asked), held = await reservationHolding(retained), tx = parseKept(retained, held);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
-    await verifyExecution(tx, signal, { verifyBlockSignature: held === null });
+    await verifyExecution(tx, signal, held === null ? null : reservationDomain(held));
     signal.throwIfAborted();
     if (held !== null) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
   }

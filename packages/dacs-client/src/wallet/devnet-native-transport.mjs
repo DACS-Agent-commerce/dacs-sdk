@@ -1125,9 +1125,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return JSON.stringify(a) === JSON.stringify(b) && b.every((k) => executedMatches(actual[k],expected[k],hash,[...path,k]));
   }
   // The answer's content for these comparisons. A reference block the node returns in `attrs`, beside the content, is put
-  // in only when the transaction hash and the retained sender's signature prove that value was signed.
-  const comparedContent=(tx,content,expected,hash,read=node)=>withSignedReferenceBlock({ hash,sender:expected.from,
+  // in only when the transaction hash and the retained sender's signature prove that value was signed. A payment's signature
+  // is read in the form of its block, a storage write's in the one form of `kept`, its retained signed bytes, in any block.
+  const keptMessage=async({hash,content,signature})=>{
+    if(verifyDemosSignature({address:content.from,message:hash,signature:signature?.data})) return hash;
+    const chainId=(await node('getNetworkInfo',{}))?.chainId;
+    return Number.isSafeInteger(chainId) && chainId>=0 ? `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${hash}` : null;
+  };
+  const comparedContent=(tx,content,expected,hash,read=node,kept=null)=>withSignedReferenceBlock({ hash,sender:expected.from,
     signedContent:expected,content,transaction:tx,signedMessage:async()=>{
+      if(kept!==null) return keptMessage(kept);
       const prefix=await readTransactionSignaturePrefix(read,tx.blockNumber);
       return prefix===null?null:prefix+hash;
     } });
@@ -1138,8 +1145,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const read=(message,data)=>node(message,data,{signal}), tx=await read('getTxByHash',{hash});
     return tx?.hash===hash && nativeExecutionMatches(tx,issued.signedTransaction.content,hash,read);
   });
-  async function storageExecutionMatches(tx,expected,hash,binding){
-    const actual=tx.content;
+  async function storageExecutionMatches(tx,kept,hash,binding){
+    const actual=tx.content,expected=kept.content;
     const retainedBinding=typeof expected?.network==='string'&&expected.network.length>0&&expected.network===pinned.network
       &&typeof expected?.chainIdentity==='string'&&expected.chainIdentity.length>0&&expected.chainIdentity===pinned.chainIdentity
       &&binding?.network===pinned.network&&binding?.chainIdentity===pinned.chainIdentity;
@@ -1150,14 +1157,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // same active admission. Partial omission and every other difference stay
     // visible to the SDK matcher; retained and fetched bytes are untouched.
     const comparison=!hasNetwork&&!hasChainIdentity?{...actual,network:expected.network,chainIdentity:expected.chainIdentity}:actual;
-    const compared=await comparedContent(tx,comparison,expected,hash);
+    const compared=await comparedContent(tx,comparison,expected,hash,node,kept);
     return compared!==null&&demosTransactionContentMatches(expected,compared,hash);
   }
   async function inclusionReceipt(address,hash,r,binding,status,body) {
     const tx=body === undefined ? await node('getTxByHash',{ hash }) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber });
     const create=r.signedTransaction.content.type==='storageProgram';
     const included=tx?.hash===hash&&tx.status==='confirmed'&&tx.blockNumber===status.blockNumber&&includedInBlock(block,hash,status.blockNumber);
-    if (!included || !(await (create?storageExecutionMatches(tx,r.signedTransaction.content,hash,binding):nativeExecutionMatches(tx,r.signedTransaction.content,hash)))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
+    if (!included || !(await (create?storageExecutionMatches(tx,r.signedTransaction,hash,binding):nativeExecutionMatches(tx,r.signedTransaction.content,hash)))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
     if(create){
       const c=r.signedTransaction.content,op=c.data[1];
       const native=await fetchBoundedJson(`${new URL(pinned.endpoint).origin}/storage-program/${c.to}`,{fetchImpl,timeoutMs,maxBytes:1024*1024,expectedOrigin:new URL(pinned.endpoint).origin});
@@ -1186,7 +1193,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The node's code and message are repeated only when short, printable text.
   async function failedStorageWrite(hash,r,binding,status,tx,intentKept) {
     if(tx.hash!==hash || !Number.isSafeInteger(tx.blockNumber) || tx.blockNumber<0 || (status.blockNumber!==undefined && status.blockNumber!==tx.blockNumber)
-      || !(await storageExecutionMatches(tx,r.signedTransaction.content,hash,binding))) fail('readback_unverified','the failed storage write differs from the retained signed transaction');
+      || !(await storageExecutionMatches(tx,r.signedTransaction,hash,binding))) fail('readback_unverified','the failed storage write differs from the retained signed transaction');
     const block=await node('getBlockByNumber',{ blockNumber:tx.blockNumber }).catch(() => null);
     if(!includedInBlock(block,hash,tx.blockNumber)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,intentKept) };
     const attrs=tx.attrs ?? {},text=(value)=>typeof value==='string' && value.length<=NODE_FAILURE_TEXT_MAX_LENGTH && !NODE_FAILURE_TEXT_UNSAFE.test(value) ? value : null;

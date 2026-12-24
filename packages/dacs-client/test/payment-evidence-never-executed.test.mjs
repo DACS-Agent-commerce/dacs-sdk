@@ -212,6 +212,63 @@ for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE +
   });
 }
 
+// A write is put in block 101, right after its reference block; the switch is placed around that block.
+const INCLUDED = REFERENCE + 1;
+const PLACES = [['one block below the switch', -1], ['at the switch', 0], ['49 blocks after the switch', 49], ['50 blocks after the switch', 50], ['51 blocks after the switch', 51]];
+for (const [place, after] of PLACES) {
+  test(`kept bytes signed over the bare hash and executed ${place} are applied, with their reservation and without it, and free the wallet`, async () => {
+    const r = await signedOnce();
+    r.chain.activationHeight = INCLUDED - after;
+    assert.deepEqual([formOf(r.kept), await savedForm(r.wallet)], [BARE, BARE]);
+    assert.deepEqual([await r.state(), (await r.wallet.reservation()).active, await r.state()], [{ state: 'applied' }, null, { state: 'applied' }]);
+    assert.deepEqual([settlements(r.wallet, 'spent'), settlements(r.wallet, 'released'), (await r.sign('b')).nonce, r.chain.broadcasts.length], [1, 0, r.kept.nonce + 1, 1]);
+  });
+
+  test(`other bytes with the number of a kept write, signed over the bare hash and executed ${place}, ${after < 0 ? 'end the kept write' : 'leave it undecided and held'}`, async () => {
+    const r = await signedOnce({ before: dropped }), other = await evidenceAdapter({ chain: r.chain }).adapter.signCreate(evidenceOf('b'));
+    assert.deepEqual([other.nonce, formOf(other)], [r.kept.nonce, BARE]);
+    r.chain.makeBlock([JSON.parse(other.signedTransaction)]);
+    assert.deepEqual([r.chain.head, r.chain.number], [INCLUDED, other.nonce]);
+    r.chain.activationHeight = INCLUDED - after;
+    r.chain.head = OVER;
+    assert.deepEqual(await r.state(), after < 0 ? { state: 'never-executed', numberUsedBy: other.txHash, sameLogicalAddress: false } : PENDING);
+    assert.deepEqual([(await r.wallet.reservation()).active?.signed.txHash, r.counts()], [after < 0 ? undefined : r.kept.txHash, { signatures: 1, sends: 1 }]);
+  });
+}
+
+test('kept bytes signed with the chain id are applied in whatever block lists them', async () => {
+  const chain = evidenceChain({ head: REFERENCE });
+  chain.activationHeight = REFERENCE;
+  const wallet = evidenceAdapter({ chain }), kept = await wallet.adapter.signCreate(evidenceOf('a')), state = () => wallet.adapter.readTransactionState(kept);
+  assert.deepEqual([formOf(kept), await outcome(wallet.adapter.broadcast(kept))], [CHAIN_BOUND, 'accepted']);
+  chain.activationHeight = INCLUDED + 1;
+  assert.deepEqual([await state(), await state(), (await wallet.reservation()).active], [{ state: 'applied' }, { state: 'applied' }, null]);
+});
+
+test('an answer that is not exactly the kept bytes in a block that lists them proves no execution, at the switch as elsewhere', async () => {
+  const altered = {
+    'other content': tx => ({ ...tx, content: { ...tx.content, timestamp: tx.content.timestamp + 1 } }),
+    'another program': tx => ({ ...tx, content: { ...tx.content, to: `stor-${'6'.repeat(40)}` } }),
+    'another reference block': tx => ({ ...tx, attrs: { ...tx.attrs, reference_block: REFERENCE - 1 } }),
+    'no reference block': tx => ({ ...tx, attrs: {} }),
+    'another signature': tx => ({ ...tx, signature: { type: 'ed25519', data: signText(`${PREFIX}${tx.hash}`) } }),
+    'another block': tx => ({ ...tx, blockNumber: tx.blockNumber + 1 }),
+  };
+  const r = await signedOnce(), read = async (message, data) => { r.chain.reply = () => {}; return r.chain.handle({ method: 'nodeCall', params: [{ message, data }] }); };
+  r.chain.activationHeight = INCLUDED;
+  const shown = await read('getTxByHash', { hash: r.kept.txHash }), block = await read('getBlockByNumber', { blockNumber: INCLUDED });
+  const notListed = { ...block, response: { ...block.response, content: { ...block.response.content, ordered_transactions: [] } } };
+  const replies = [...Object.entries(altered).map(([name, change]) => [name, message => (message === 'getTxByHash' ? { ...shown, response: change(shown.response) } : undefined)]),
+    ['a block that does not list them', message => (message === 'getBlockByNumber' ? notListed : undefined)]];
+  const allPending = async when => { for (const [name, reply] of replies) { r.chain.reply = reply; assert.deepEqual(await r.state(), PENDING, `${name}, ${when}`); } };
+  await allPending('with the reservation');
+  assert.deepEqual([(await r.wallet.reservation()).active.signed.txHash, await outcome(r.sign('b'))], [r.kept.txHash, 'signer_lane_busy']);
+  r.chain.reply = () => {};
+  assert.deepEqual([await r.state(), (await r.wallet.reservation()).active], [{ state: 'applied' }, null]);
+  await allPending('without it');
+  assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
+});
+
 /** The account number the signed transaction `hash` is proven to have used by its own content and signature, or null. */
 async function numberProvenBy({ chain, kept }, hash) {
   const read = async (message, data) => (await chain.handle({ method: 'nodeCall', params: [{ message, data }] })).response;

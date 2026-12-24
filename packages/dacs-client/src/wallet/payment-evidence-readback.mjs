@@ -5,7 +5,7 @@ import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransact
 import { OperationError } from '../client-errors.mjs';
 import { createDemosChainReader } from '../dacs/chain.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
-import { hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, readTransactionSignaturePrefix, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { rpcEnvelope, storageWriteAccountNonce, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
@@ -32,9 +32,9 @@ export const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify
  * signal)` and `nodeRead(message, data, signal)` are the adapter's bounded requests, `observer` checks the chain identity and
  * `owner` names the current connection. `signatureDomainLatch` is the adapter's, so a node answer that goes back from an active signature
  * form is refused. Returns:
- * - `verifyExecution(tx, signal, {verifyBlockSignature})`: resolves when the chain executed exactly the signed CREATE `tx`; rejects
- *   NOT_EXECUTED for a hash the chain has not seen, READBACK_UNVERIFIED or another cause otherwise. With `verifyBlockSignature` the
- *   signature of `tx` must also verify in the form of the block that includes it;
+ * - `verifyExecution(tx, signal, savedDomain)`: resolves when the chain executed exactly the kept signed CREATE `tx`, in whatever block
+ *   lists it; rejects NOT_EXECUTED for a hash the chain has not seen, READBACK_UNVERIFIED or another cause otherwise. `savedDomain` is the
+ *   signature form saved with the bytes, which the caller verified; without it the form is found from their own signature;
  * - `verifyNeverExecuted(tx, closingBlock, signal)`: `proveNeverExecuted` for `tx`, counted from the saved closing block `{number, hash}`;
  * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closingBlock}` for the reservation `held` of `tx`, or null for an ended one.
  *   Once the write had its fair chance and `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
@@ -50,15 +50,13 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       && isObject(reported.content);
   }
   // The executed form of the original: successful, in the status's block, with the complete content. A reference block the node returns
-  // in `attrs` is compared as part of the content once the hash and the signer's signature prove it was signed.
-  async function executedMatches(executed, tx, blockNumber, signal) {
+  // in `attrs` is compared as part of the content once the hash and the signer's signature, in the form `domain` of the kept bytes,
+  // prove it was signed.
+  async function executedMatches(executed, tx, blockNumber, domain) {
     if (!recordedAs(executed, tx, blockNumber, 'confirmed')) return false;
     const content = await withSignedReferenceBlock({
       hash: tx.hash, sender: signer, signedContent: tx.content, content: comparedExecutedContent(tx.content, executed.content), transaction: executed,
-      signedMessage: async () => {
-        const prefix = await readTransactionSignaturePrefix((message, data) => nodeRead(message, data, signal), blockNumber);
-        return prefix === null ? null : `${prefix}${tx.hash}`;
-      },
+      signedMessage: () => transactionSignatureMessage(domain, tx.hash),
     });
     return content !== null && demosTransactionContentMatches(tx.content, content, tx.hash);
   }
@@ -97,17 +95,18 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse(READBACK_UNVERIFIED);
   }
-  // The signature of `tx` must verify in the one form of the block that includes it. In the first blocks after the form changed the node can
-  // still include the earlier form, so a signature that differs there is undecided and not invalid.
-  async function verifyInBlockForm(tx, blockNumber, signal) {
-    let domain;
-    try { domain = signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)); } catch (cause) { throw refuse(READBACK_UNVERIFIED, cause); }
-    if (!hasSignatureDomainActivationHeight(domain)) throw refuse(READBACK_UNVERIFIED);
-    if (!verifyTransactionSignature({ address: signer, hash: tx.hash, signature: tx.signature.data, domain, blockNumber })) {
-      throw refuse(inSignatureDomainPoolGrace(domain, blockNumber) ? READBACK_UNVERIFIED : RETAINED_INVALID);
-    }
+  // The one form the wallet signed the kept bytes `tx` in, once their reservation and the form saved with it are gone: the form their own
+  // signature verifies in, over the bare hash or with the node's chain id. The network can include the earlier form after the form changed,
+  // so the block that includes them does not decide it. A signature in neither form is not the wallet's.
+  async function verifyKeptForm(tx, signal) {
+    let present;
+    try { present = signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)); } catch (cause) { throw refuse(READBACK_UNVERIFIED, cause); }
+    if (!hasSignatureDomainActivationHeight(present)) throw refuse(READBACK_UNVERIFIED);
+    const domain = [BARE_HASH_DOMAIN, present].find(form => verifyTransactionSignature({ address: signer, hash: tx.hash, signature: tx.signature.data, domain: form }));
+    if (domain === undefined) throw refuse(RETAINED_INVALID);
+    return domain;
   }
-  async function verifyExecution(tx, signal, { verifyBlockSignature = false } = {}) {
+  async function verifyExecution(tx, signal, savedDomain = null) {
     await observer.observe({ signal });
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
@@ -116,9 +115,9 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     const status = decodeDemosCommittedInclusion(statusAnswer.response);
     if (status === null) throw refuse(READBACK_UNVERIFIED);
     if (status.state === 'pending') throw refuse('transaction_result_pending');
-    if (verifyBlockSignature) await verifyInBlockForm(tx, status.blockNumber, signal);
+    const domain = savedDomain ?? await verifyKeptForm(tx, signal);
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
-    if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse(READBACK_UNVERIFIED);
+    if (!await executedMatches(executed, tx, status.blockNumber, domain)) throw refuse(READBACK_UNVERIFIED);
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse(READBACK_UNVERIFIED);
     await verifyStorageProgram(tx, signal);
   }
