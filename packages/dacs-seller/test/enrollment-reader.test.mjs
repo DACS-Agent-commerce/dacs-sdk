@@ -112,6 +112,21 @@ test('the approved node\'s recorded replies (the four-field block-zero error, th
   assert.equal(enrollmentReads(node), 1);
 });
 
+test('a block one with another next proposer, sent during one call only, refuses no later call of the same reader; a change inside one call is refused', async (t) => {
+  const { node, open } = world(t), reader = open(), odd = 'TEST another next proposer';
+  let changed = true;
+  const heights = recordIdentityReads(node, (body, height) => { if (height === 1 && changed) body.response.next_proposer = odd; });
+  assert.notEqual(RECORDED_BLOCKS[1].response.next_proposer, undefined, 'the recorded block one has the field');
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  changed = false;
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  assert.equal(enrollmentReads(node), 3);
+  node.reply = (data) => { changed = true; return jsonResponse(JSON.stringify(signedAnswer(data))); };
+  await assertRefused(reader.entriesFor(BUYER), 'enrollment_unavailable', 'block one changes between the two chain reads of one call');
+  assert.equal(heights.filter((height) => height === 1).length, 8, 'each call reads block one before and after the enrollment');
+});
+
 test('a recorded identity reply changed in one reviewed field refuses `enrollment_unavailable` before any enrollment read', async (t) => {
   const other = 'd'.repeat(64);
   const changes = [
