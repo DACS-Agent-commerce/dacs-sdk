@@ -8,6 +8,7 @@ import {
   createInMemoryDemosWriteJournal,
   type DemosWriteJournalLease,
 } from "../../src/substrate/index.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
 // Recorded testnet answers from node2 (demosdk 4.0.16). Each value is what the
 // SDK method returned to its caller; rows keep only the fields the adapter reads.
@@ -853,6 +854,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
       if (message === "getLastBlockNumber") return options.blockNumber;
       throw new Error(`no recorded answer for nodeCall ${String(message)}`);
     });
+    fundDemosWallet(adapter.raw);
     vi.spyOn(adapter.raw, "getTxByHash").mockImplementation(async () => {
       const index = rowIndex++;
       if (index < options.statusReads.length - 1) return null;
