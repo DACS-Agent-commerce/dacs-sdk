@@ -9,6 +9,7 @@ import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { OperationError } from '../operations.mjs';
 import { SellerConfigError } from './config-error.mjs';
+import { listingTermsFromConfig } from './config.mjs';
 
 const SAMPLE_LEAD_MS = 60_000, SAMPLE_VALIDITY_MS = 30 * 24 * 3600_000, SAMPLE_SIG_BYTES = 64;
 const sampleSig = (byte) => Buffer.alloc(SAMPLE_SIG_BYTES, byte).toString('base64url');
@@ -47,8 +48,9 @@ export async function loadServiceProducer(service, producerClaim) {
 function samplePurchaseInput(config, sellerClaim, version, sample) {
   const sellerAddress = addressForClaim(sellerClaim), notBefore = sample.presentedAt - SAMPLE_LEAD_MS;
   const { bundle } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt, sessionNonce: sample.sessionNonce });
-  const draft = buildListingDraft({ ...config.listing, identityBundle: identityBundleAtSignedSize(bundle),
-    publicEndpoint: config.publicOrigin, listingVersion: version, notBefore, notAfter: notBefore + SAMPLE_VALIDITY_MS });
+  const terms = listingTermsFromConfig(config, sellerClaim, version);
+  const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle),
+    listingVersion: version, notBefore, notAfter: notBefore + SAMPLE_VALIDITY_MS });
   const sig = sampleSig(sample.sigByte);
   const listing = { ...draft, signature: { algorithm: 'ed25519', signer: sellerClaim, value: sig } };
   const listingRef = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
@@ -102,7 +104,8 @@ export function resolveProducerReportSize(config, sellerClaim, version, produce)
   }
   const declared = declaredSizeOf(config, version), sizes = [];
   for (const sample of SAMPLE_PURCHASES) {
-    try { sizes.push(Buffer.byteLength(canonicalize(produce(samplePurchaseInput(config, sellerClaim, version, sample))), 'utf8')); } catch (cause) {
+    const input = samplePurchaseInput(config, sellerClaim, version, sample);
+    try { sizes.push(Buffer.byteLength(canonicalize(produce(input)), 'utf8')); } catch (cause) {
       if (declared !== undefined) return declared;
       throw sizeRequired('sample-refused', 'cannot determine a single report size because the text module refused a sample purchase; set service.expectedSizeBytes in seller.json', cause);
     }

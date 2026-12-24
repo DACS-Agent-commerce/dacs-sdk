@@ -451,7 +451,7 @@ test('start refuses a Listing missing or differing in expectedSizeBytes and chec
 });
 
 test('a Listing published through listing publish from seller.json signs a purchase proposal with no hand-set size', async (t) => {
-  const { ed25519Sign, privateKeyFromSeed } = await import('@kynesyslabs/dacs');
+  const { ed25519Sign, privateKeyFromSeed, sha256Hex } = await import('@kynesyslabs/dacs');
   const { commandWorld } = await import('./helpers/listing-publish-command-world.mjs');
   const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
   const { createSellerAgent } = await import('../src/dacs/seller-agent.mjs');

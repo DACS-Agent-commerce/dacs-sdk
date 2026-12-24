@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { freePort } from './caddy-harness.mjs';
 import { cliFixtureLoader } from './cli-fixture-loader.mjs';
 import { startHttpsCliFixtureNode } from './cli-https-fixture-node.mjs';

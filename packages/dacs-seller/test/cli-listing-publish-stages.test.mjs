@@ -984,7 +984,11 @@ export default function produce({ agreement, listing, settlementId }) {
   return 'job=' + agreement.jobId + ';title=' + listing.offering.title;
 }
 `);
-  writeConfig(equalWorld.dataDirectory, { ...equalWorld.config, service: { kind: 'text-module', modulePath: equalModule } });
+  writeConfig(equalWorld.dataDirectory, {
+    ...equalWorld.config,
+    listing: { ...equalWorld.config.listing, priceDem: 1.5 },
+    service: { kind: 'text-module', modulePath: equalModule },
+  });
   await equalWorld.run();
   const equalStages = await storedStages(equalWorld);
   const equalPublished = equalStages[4].listing;
@@ -1001,7 +1005,7 @@ export default function produce({ agreement, listing, settlementId }) {
     assert.equal(sample.listingId, equalWorld.config.listing.listingId);
     assert.equal(sample.title, equalWorld.config.listing.title);
     assert.equal(sample.version, 1);
-    assert.equal(sample.price, '1');
+    assert.equal(sample.price, '1.5');
   }
   const realProducer = await loadServiceProducer({ kind: 'text-module', modulePath: equalModule }, equalWorld.claim);
   const realReport = realProducer({
