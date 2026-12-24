@@ -206,7 +206,8 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     record.state = 'inFlight';
     try {
       let currentDomain;
-      try { currentDomain = await readActiveSignatureDomain(transport); } catch (error) { return refusalEnvelope(error); }
+      // A domain that cannot be read cannot be the approved one. Nothing was signed yet.
+      try { currentDomain = await readActiveSignatureDomain(transport); } catch (error) { return refusalEnvelope(error.code === OS_DENOMINATION_REQUIRED ? error : refusePaid('paid_approval_mismatch', error)); }
       if (!sameSignatureDomain(currentDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'));
       return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical)));
     } finally { record.state = 'consumed'; }

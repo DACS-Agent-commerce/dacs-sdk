@@ -811,13 +811,13 @@ test('signature domain changing between permit and request refuses paid_approval
   }
 });
 
-test('bridge permit path retires handoff on signature domain change and keeps handoff issued on malformed domain', async t => {
+test('bridge permit path retires the handoff when the signature domain changed or cannot be read at the request', async t => {
   const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
   const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
   const malformedDomain = () => ({ forks: { osDenomination: { activated: true } }, chainId: 1 });
   const cases = [
     ['changed domain closes handoff via paid_approval_mismatch', activeDomain(7), 'paid_approval_mismatch', 'denied-unsigned'],
-    ['malformed domain leaves handoff issued via signature_domain_malformed', malformedDomain(), 'signature_domain_malformed', 'handoff-issued'],
+    ['unreadable domain closes handoff via paid_approval_mismatch', malformedDomain(), 'paid_approval_mismatch', 'denied-unsigned'],
   ];
   for (const [label, afterInfo, expectedCode, expectedStage] of cases) {
     const w = await paidWorld(t);
@@ -848,13 +848,8 @@ test('bridge permit path retires handoff on signature domain change and keeps ha
     const plan = (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
     assert.equal(plan.stage, expectedStage, label);
     currentInfo = inactiveDomain();
-    if (expectedStage === 'denied-unsigned') {
-      const sent = await makeBridge().anchor(nextInput);
-      assert.equal(sent.status, 'native-read-visible', `${label}: next CREATE goes through`);
-      assert.equal(w.counts.inSign, 1, `${label}: 1 signature`);
-    } else {
-      await assert.rejects(makeBridge().anchor(nextInput), { code: 'wallet-fenced' }, `${label}: handoff stays fenced`);
-      assert.equal(w.counts.inSign, 0, `${label}: 0 signatures`);
-    }
+    const sent = await makeBridge().anchor(nextInput);
+    assert.equal(sent.status, 'native-read-visible', `${label}: next CREATE goes through`);
+    assert.equal(w.counts.inSign, 1, `${label}: 1 signature`);
   }
 });
