@@ -41,6 +41,7 @@ const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
 const NOT_PROVEN_ABSENT = 'the name index does not prove the program absent';
+const MAX_OTHERS_TO_END_HOLD = 32; // The most programs the name index may list when a denied hold ends.
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -303,7 +304,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (outcome.status === 'present') return outcome.program;
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
-      // `planWrite` plans a CREATE on this answer, so a listed program that was not read, or more than 32 of them, leaves it undecided.
+      // `planWrite` plans a CREATE on this answer, so a listed program that was not read leaves it undecided, however many are listed.
       if (!outcome.complete) reject('indeterminate', NOT_PROVEN_ABSENT);
       return null;
     }
@@ -768,7 +769,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         readProgram: rawNativeRead,
       });
       // The hold ends only when every listed program was read, at most 32 are listed and none is this owner's.
-      if (lookup.status !== 'absent' || !lookup.complete) {
+      if (lookup.status !== 'absent' || !lookup.complete || lookup.others > MAX_OTHERS_TO_END_HOLD) {
         const sourceError = demosSr2LookupCause(lookup.cause);
         // A failed source read stays marked as one, with the error it threw.
         if (sourceError !== undefined) lookupFailure('indeterminate', NOT_PROVEN_ABSENT, sourceError);

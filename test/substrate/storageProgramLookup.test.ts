@@ -34,6 +34,7 @@ describe("resolveOwnedStorageProgram", () => {
     const cases = [
       {
         label: "list throws",
+        others: 0,
         readListPage: async () => {
           order.push("list");
           throw new Error("list unavailable");
@@ -45,16 +46,19 @@ describe("resolveOwnedStorageProgram", () => {
       },
       {
         label: "page of 51 rows",
+        others: 0,
         readListPage: async () => Array.from({ length: 51 }, (_, i) => row(addr(i + 10))),
         readProgram: async () => ownProgram(ownAddr),
       },
       {
         label: "malformed row",
+        others: 0,
         readListPage: async () => [{ storageAddress: "not-a-stor", programName: 7 }],
         readProgram: async () => ownProgram(ownAddr),
       },
       {
         label: "unreadable foreign program",
+        others: 1,
         readListPage: async (offset: number) => (offset === 0 ? [row(foreignAddr), row(ownAddr)] : []),
         readProgram: async (a: string) => {
           if (a === ownAddr) return ownProgram(ownAddr);
@@ -63,6 +67,7 @@ describe("resolveOwnedStorageProgram", () => {
       },
       {
         label: "400 foreign rows (8 full pages)",
+        others: 400,
         readListPage: async (offset: number, limit: number) =>
           Array.from({ length: limit }, (_, i) => row(addr(offset + i + 100))),
         readProgram: async () => ownProgram(ownAddr),
@@ -79,7 +84,7 @@ describe("resolveOwnedStorageProgram", () => {
         readListPage: c.readListPage,
         readProgram: c.readProgram,
       });
-      expect(result, c.label).toEqual({ status: "present", program: ownProgram(ownAddr), source: "known", complete: false });
+      expect(result, c.label).toEqual({ status: "present", program: ownProgram(ownAddr), source: "known", complete: false, others: c.others });
       if (c.label === "list throws") {
         expect(order).toEqual([`program:${ownAddr}`, "list"]);
       }
@@ -107,7 +112,7 @@ describe("resolveOwnedStorageProgram", () => {
         sizeChecked.push(p.storageAddress as string);
       },
     });
-    expect(result).toEqual({ status: "absent", complete: true });
+    expect(result).toEqual({ status: "absent", complete: true, others: 4 });
     expect(sizeChecked).toEqual([]);
   });
 
@@ -160,10 +165,10 @@ describe("resolveOwnedStorageProgram", () => {
         return ownProgram(ownAddr);
       },
     });
-    expect(result).toEqual({ status: "present", program: ownProgram(ownAddr), source: "index", complete: false });
+    expect(result).toEqual({ status: "present", program: ownProgram(ownAddr), source: "index", complete: false, others: 1 });
   });
 
-  it("is complete only when the list ended, every listed program was read and at most 32 of them are others", async () => {
+  it("is complete only when the list ended and every listed program was read, and counts the others apart from that", async () => {
     const ownAddr = addr(900);
     const others = (count: number) => Array.from({ length: count }, (_, i) => row(addr(i + 1)));
     const lookup = (rows: unknown[], options: { own?: boolean; known?: boolean; failing?: string } = {}) =>
@@ -172,24 +177,37 @@ describe("resolveOwnedStorageProgram", () => {
         programName: NAME,
         expectedOwner: OWNER,
         knownAddresses: options.known ? [ownAddr] : [],
-        readListPage: async (offset) => (offset === 0 ? rows : []),
+        readListPage: async (offset, limit) => rows.slice(offset, offset + limit),
         readProgram: async (a) => {
           if (a === options.failing) throw new Error("500");
           return ownProgram(a, a === ownAddr && options.own ? {} : { owner: OTHER });
         },
       });
-    const present = (source: string, complete: boolean) => ({ status: "present", program: ownProgram(ownAddr), source, complete });
+    const present = (source: string, complete: boolean, count: number) => ({
+      status: "present",
+      program: ownProgram(ownAddr),
+      source,
+      complete,
+      others: count,
+    });
 
-    expect(await lookup(others(32)), "32 others").toEqual({ status: "absent", complete: true });
-    expect(await lookup(others(33)), "33 others").toEqual({ status: "absent", complete: false });
-    expect(await lookup([...others(4), row(addr(5), "another-name")]), "a row with another name").toEqual({ status: "absent", complete: false });
+    for (const count of [32, 33, 399]) {
+      expect(await lookup(others(count)), `${count} others`).toEqual({ status: "absent", complete: true, others: count });
+    }
+    expect(await lookup(others(400)), "400 others fill the last page").toEqual({ status: "indeterminate", reason: "list-pagination-limit" });
+    expect(await lookup([...others(4), row(addr(5), "another-name")]), "a row with another name").toEqual({
+      status: "absent",
+      complete: false,
+      others: 5,
+    });
     expect(await lookup(others(5), { failing: addr(3) }), "one unread among 5").toMatchObject({ status: "indeterminate", address: addr(3) });
+    expect(await lookup(others(33), { failing: addr(33) }), "one unread among 33").toMatchObject({ status: "indeterminate", address: addr(33) });
 
-    expect(await lookup([...others(32), row(ownAddr)], { own: true }), "own and 32 others").toEqual(present("index", true));
-    expect(await lookup(others(32), { own: true, known: true }), "known own and 32 others").toEqual(present("known", true));
-    expect(await lookup(others(33), { own: true, known: true }), "known own and 33 others").toEqual(present("known", false));
-    expect(await lookup([row(addr(1), "another-name")], { own: true, known: true }), "known own and another name").toEqual(present("known", false));
-    expect(await lookup([row(ownAddr, "another-name")], { own: true, known: true }), "known own listed under another name").toEqual(present("known", true));
+    expect(await lookup([...others(32), row(ownAddr)], { own: true }), "own and 32 others").toEqual(present("index", true, 32));
+    expect(await lookup(others(32), { own: true, known: true }), "known own and 32 others").toEqual(present("known", true, 32));
+    expect(await lookup(others(33), { own: true, known: true }), "known own and 33 others").toEqual(present("known", false, 33));
+    expect(await lookup([row(addr(1), "another-name")], { own: true, known: true }), "known own and another name").toEqual(present("known", false, 1));
+    expect(await lookup([row(ownAddr, "another-name")], { own: true, known: true }), "known own listed under another name").toEqual(present("known", true, 0));
   });
 
   it("refuses two owned programs with and without a known address, and never skips an invalid own program", async () => {
@@ -300,20 +318,20 @@ describe("resolveOwnedStorageProgram", () => {
       }).catch((error: unknown) => error);
       return { result, reads };
     };
-    const present = (source: string) => ({ status: "present", program: ownProgram(ownAddr), source, complete: false });
+    const present = (source: string, complete: boolean, others: number) => ({ status: "present", program: ownProgram(ownAddr), source, complete, others });
 
     const limited = await lookup({ count: 120, known: true });
-    expect(limited.result).toEqual(present("known"));
+    expect(limited.result).toEqual(present("known", false, 120));
     expect(limited.reads).toHaveLength(33);
     const found = await lookup({ count: 40 });
-    expect(found.result, "the own program after 40 others").toEqual(present("index"));
+    expect(found.result, "the own program after 40 others").toEqual(present("index", true, 40));
     expect((await lookup({ count: 120, known: true, second: addr(32) })).result, "a second own program among the 32").toEqual({
       status: "multiple-owned",
       addresses: [ownAddr, addr(32)],
     });
 
     const ended = await lookup({ count: 5, known: true, abortAt: addr(2) });
-    expect(ended.result, "deadline while others are read").toEqual(present("known"));
+    expect(ended.result, "deadline while others are read").toEqual(present("known", false, 5));
     expect(ended.reads).toEqual([ownAddr, addr(1), addr(2)]);
     expect((await lookup({ count: 5, known: true, abortAt: addr(2), isDeadline: false })).result, "cancelled by the caller").toBe(deadline);
     expect((await lookup({ count: 5, known: true, abortAt: "list" })).result, "deadline during the list").toBe(deadline);

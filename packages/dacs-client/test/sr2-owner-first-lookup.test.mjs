@@ -326,33 +326,38 @@ test('foreign programs with readable other owner are skipped regardless of data,
   }
 });
 
-test('a hold ends and a CREATE is planned only when every listed program was read, at most 32 are listed and none is the wallet\'s own', async () => {
+test('a CREATE is planned only when every listed program was read and none is the wallet\'s own; a denied hold also needs at most 32 listed', async () => {
   const ownElsewhere = (w, address) => { w.state.programs.set(address, () => ({ ...clone(w.ownNative), storageAddress: address })); };
   const answers500 = (w, address) => { w.state.programs.set(address, () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } })); };
+  // Label, whether the hold ends, whether the CREATE is planned, and the node's programs.
   const cases = [
-    ['32 others, all read', true, (w) => addManyForeign(w, 32)],
-    ['33 others, all readable', false, (w) => addManyForeign(w, 33)],
-    ['one unread among 5', false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }],
-    ['a row with another name that holds the own program', false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; ownElsewhere(w, addressOf(8)); }],
-    ['a row with another name that answers 500', false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; answers500(w, addressOf(8)); }],
-    ['the own program beside 32 others, all read', false, (w) => { addManyForeign(w, 32); w.state.rows.push(listRow(addressOf(88), w.op.programName)); ownElsewhere(w, addressOf(88)); }],
+    ['32 others, all read', true, true, (w) => addManyForeign(w, 32)],
+    ['33 others, all read', false, true, (w) => addManyForeign(w, 33)],
+    ['399 others, all read', false, true, (w) => addManyForeign(w, 399)],
+    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400)],
+    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }],
+    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }],
+    ['a row with another name that holds the own program', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; ownElsewhere(w, addressOf(8)); }],
+    ['a row with another name that answers 500', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; answers500(w, addressOf(8)); }],
+    ['the own program beside 32 others, all read', false, false, (w) => { addManyForeign(w, 32); w.state.rows.push(listRow(addressOf(88), w.op.programName)); ownElsewhere(w, addressOf(88)); }],
   ];
-  for (const [label, proven, populate] of cases) {
+  for (const [label, holdEnds, planned, populate] of cases) {
     const held = createNodeWorld({ includeOwnInList: false, ownPresent: false });
     populate(held);
     const journal = createInMemoryDemosSr2Journal([held.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined })]);
     const retire = held.adapter({ journal }).retireDeniedHandoff({ logicalAddress: fixture.logical, writer: WRITER, walletAddress: fixture.owner, provesUnsigned: async () => true });
-    if (proven) assert.equal((await retire).stage, DENIED_UNSIGNED, label);
+    if (holdEnds) assert.equal((await retire).stage, DENIED_UNSIGNED, label);
     else await assert.rejects(retire, { code: 'indeterminate', message: 'the name index does not prove the program absent' }, label);
-    assert.equal((await journal.records())[0].stage, proven ? DENIED_UNSIGNED : 'handoff-issued', `hold: ${label}`);
+    assert.equal((await journal.records())[0].stage, holdEnds ? DENIED_UNSIGNED : 'handoff-issued', `hold: ${label}`);
 
     if (label.startsWith('the own program')) continue;
     const free = createNodeWorld({ includeOwnInList: false, ownPresent: false }), plans = createInMemoryDemosSr2Journal();
     populate(free);
     const plan = free.adapter({ journal: plans }).planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' });
-    if (proven) assert.equal((await plan).stage, 'prepared', label);
+    if (planned) assert.equal((await plan).stage, 'prepared', label);
     else await assert.rejects(plan, { code: 'indeterminate' }, label);
-    assert.deepEqual([(await plans.records()).length, free.state.nonceReads, free.state.sends], proven ? [1, 1, 0] : [0, 0, 0], `CREATE: ${label}`);
+    assert.deepEqual([(await plans.records()).length, free.state.nonceReads, free.state.sends], planned ? [1, 1, 0] : [0, 0, 0], `CREATE: ${label}`);
+    if (planned) assert.equal(free.state.calls.filter((call) => call.kind === 'program').length, free.state.rows.length, `every listed program read: ${label}`);
   }
 });
 

@@ -4,7 +4,7 @@ const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_PAGES = 8;
-/** The most other programs read beside an own one, and the most that a complete answer may list. */
+/** The most other programs read beside an own one. */
 const MAX_OTHERS = 32;
 
 export type OwnedStorageProgramInvalidReason =
@@ -23,14 +23,15 @@ export type OwnedStorageProgramIndeterminateReason =
   | "program-unreadable";
 
 /**
- * `complete` is true only when the list ended, the owner of every program it named was read (whatever name its row gave)
- * and at most 32 of them are not the own one. Only a complete answer may end a wallet hold or allow a CREATE.
+ * `complete` is true only when the list ended and the owner of every program it named was read, whatever name its row gave.
+ * `others` counts the programs the list named that are not the own one, read or not; it does not change `complete`.
+ * Only a complete answer may end a wallet hold or allow a CREATE; how many others a caller accepts is its own rule.
  */
 export type OwnedStorageProgramResolution<
   TProgram extends Record<string, unknown> = Record<string, unknown>,
 > =
-  | { status: "present"; program: TProgram; source: "known" | "index"; complete: boolean }
-  | { status: "absent"; complete: boolean }
+  | { status: "present"; program: TProgram; source: "known" | "index"; complete: boolean; others: number }
+  | { status: "absent"; complete: boolean; others: number }
   | { status: "multiple-owned"; addresses: [string, string] }
   | { status: "invalid"; reason: OwnedStorageProgramInvalidReason; address: string }
   | {
@@ -190,10 +191,10 @@ export async function resolveOwnedStorageProgram(
   const listed = new Set<string>();
   const ownerRead = new Set<string>();
   let listEnded = false;
-  const isComplete = (): boolean =>
-    listEnded &&
-    [...listed].every((address) => ownerRead.has(address)) &&
-    [...listed].filter((address) => address !== owned[0]?.address).length <= MAX_OTHERS;
+  const listFacts = (): { complete: boolean; others: number } => ({
+    complete: listEnded && [...listed].every((address) => ownerRead.has(address)),
+    others: [...listed].filter((address) => address !== owned[0]?.address).length,
+  });
   const state: {
     knownFailure: ReadFailure | null;
     knownMiss: ReadFailure | null;
@@ -341,7 +342,7 @@ export async function resolveOwnedStorageProgram(
       status: "present",
       program: owned[0]!.program,
       source: knownSet.has(owned[0]!.address) ? "known" : "index",
-      complete: isComplete(),
+      ...listFacts(),
     };
   }
   if (state.listFailure !== null) {
@@ -353,5 +354,5 @@ export async function resolveOwnedStorageProgram(
   }
   const failure = state.knownFailure ?? state.indexFailure ?? state.knownMiss;
   if (failure !== null) return undecided(failure);
-  return { status: "absent", complete: isComplete() };
+  return { status: "absent", ...listFacts() };
 }
