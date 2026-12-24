@@ -99,21 +99,23 @@ test('passive readback refuses changed retained bytes (nonce 7 to 8)', async t =
   await assert.rejects(() => passive(w), { code: 'readback_unverified' });
   await assertUnchanged(w, before);
 });
-for (const [field, edit] of [
+for (const [field, edit, unavailable] of [
   ['payer', w => { w.transaction.content.from = OTHER; w.transaction.content.from_ed25519_address = OTHER; }],
   ['payee', w => { w.transaction.content.to = OTHER; w.transaction.content.data[1].args[0] = OTHER; }],
   ['amount', w => { w.transaction.content.amount = '2000000000'; w.transaction.content.data[1].args[1] = '2000000000'; }],
   ['nonce', w => { w.transaction.content.nonce = 8; }],
   ['timestamp', w => { w.transaction.content.timestamp = NOW + 1; }],
   ['payload', w => { w.transaction.content.data[1].memo = 'TEST-extra'; }],
-  ['hash', w => { w.transaction.hash = 'e'.repeat(64); }],
-  ['block', w => { w.transaction.blockNumber = 8; }],
+  // An answer about another transaction or block settles nothing: the read is unavailable, never a final result.
+  ['hash', w => { w.transaction.hash = 'e'.repeat(64); }, 'transaction hash does not match the requested hash'],
+  ['block', w => { w.transaction.blockNumber = 8; }, 'transaction and status block numbers do not match'],
 ]) {
   test(`passive readback refuses a node body with a changed ${field} after one body read`, async t => {
     const w = await memoryWorld(t); edit(w);
     const before = await w.journal.entries();
     const outcome = await passive(w).then(result => result, error => error);
-    assert.ok(outcome.code === 'readback_unverified' || outcome.status === 'invalid', JSON.stringify(outcome));
+    if (unavailable) assert.deepEqual(outcome, { status: 'unavailable', reason: unavailable });
+    else assert.ok(outcome.code === 'readback_unverified' || outcome.status === 'invalid', JSON.stringify(outcome));
     assert.equal(w.calls.filter(call => call === 'getTxByHash').length, 1);
     await assertUnchanged(w, before);
   });
