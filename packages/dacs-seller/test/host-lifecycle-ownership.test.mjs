@@ -10,7 +10,7 @@ import { once } from 'node:events';
 import fs, { existsSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpServer, globalAgent } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -715,7 +715,7 @@ const storeRows = (f, sql, ...args) => {
 
 /**
  * A spied host whose session admission holds one job's first context until `release()`, keeping close()'s serving window open.
- * `members` replace members of the factory's result.
+ * `members` replace members of the factory's result. Its client keeps its connections open.
  */
 async function hostHoldingWork(t, members = {}) {
   const heldJob = jobOf('held-work'), gate = deferred(), entered = deferred();
@@ -726,7 +726,7 @@ async function hostHoldingWork(t, members = {}) {
     if (query?.jobId === heldJob) { entered.resolve(); await gate.promise; }
     return sessionAdmission.admit(query);
   } };
-  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host);
+  const host = await f.start({ demDeliveryContext: f.config.demDeliveryContext, sessionAdmission: holding, ...members }), client = await f.buyerFor(host, { agent: globalAgent });
   const wire = await wireBuyer({ buyer: { claim: buyer.claim, sign: buyer.signBytes }, seller: { claim: seller.claim, sign: seller.signBytes }, listingPin: host.listingPin, clock: () => NOW });
   const send = async (path, body, jobId, agreementHash) => client.post(path, await wire.signRequest(path, body, { jobId, agreementHash }));
   return { f, host, client, release: () => gate.resolve(), entered: entered.promise,

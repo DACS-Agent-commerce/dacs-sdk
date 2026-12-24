@@ -41,6 +41,24 @@ for(const method of ['read','readRetained','publish'])for(const sourceCopy of [f
  assert.equal((await resendingCall(w.open(),method,input)).status,'present');
  assert.equal(w.resends.length,1);
 });
+for(const sourceCopy of [false,true])test(`a publish with resend: false sends no retained CREATE again, its own or another job's (${sourceCopy?'both journals':'the wallet alone'})`,async()=>{
+ const w=await world({sourceCopy});
+ await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ const input=[...w.journal.rows.values()].find(r=>r.input).input;
+ assert.notEqual((await w.open().publish({...input,authorize:allowResend,resend:false})).status,'present');
+ await assert.rejects(w.open().publish({logicalAddress:core.finalityCommitmentAddress(jobs[1]),artifact:await w.artifact(jobs[1]),artifactKind:'FinalityCommitmentRecord',authorize:allowResend,resend:false}),{code:'indeterminate'});
+ assert.equal(w.resends.length,0);assert.equal(w.captured.length,1);
+});
+test('a publish with resend: false releases another job\'s refused CREATE once its number is used, and sends nothing again',async()=>{
+ const w=await world({sourceCopy:true,refused:true,lands:false});
+ await w.publish(w.open(),jobs[0]);
+ const next={logicalAddress:core.finalityCommitmentAddress(jobs[1]),artifact:await w.artifact(jobs[1]),artifactKind:'FinalityCommitmentRecord',authorize:allowResend,resend:false};
+ await assert.rejects(w.open().publish(next),{code:'indeterminate'});
+ assert.equal(w.captured.length,1);
+ w.use(1);
+ await w.open().publish(next);
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,0);
+});
 for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wallet':'wallet-only'} CREATE holds the wallet lane for another job until it is released, and only its original bytes are sent meanwhile`,async()=>{
  const w=await world({sourceCopy,refused:true,lands:false});
  await w.publish(w.open(),jobs[0]);

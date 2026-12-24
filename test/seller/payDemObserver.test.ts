@@ -819,7 +819,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
 
     await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "not-found" });
     await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "not-found" });
-    await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "included", blockNumber: 42 });
+    await expect(observer.observeDemosTransfer(HASH)).resolves.toMatchObject({ status: "included", blockNumber: BLOCK_NUMBER });
     expect(statusCalls).toBe(3);
     expect(bodyCalls).toBe(1);
   });

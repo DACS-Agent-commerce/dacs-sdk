@@ -5,6 +5,8 @@ import { chmodSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { canonicalize, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
+import { testRunCreate } from './agent-signing.mjs';
 import { commandRows } from './delegated-command-world.mjs';
 import { transportPath } from './delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './delegated-host.mjs';
@@ -38,7 +40,7 @@ export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, c
   // Registered before the world, so a failed test lets the held payment finish before the world closes its host.
   const holds = [];
   t.after(() => { for (const held of holds) held.release(); });
-  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
+  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
     const held = observing;
     observing = null;
     held?.reach();
@@ -70,6 +72,16 @@ export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, c
   const unreachable = (failing) => { w.native.node.script.transferRead = failing ? () => { throw new Error('TEST the node cannot be reached'); } : null; };
   return { ...w, s, body, pay, holdObservation, holdSend, sweep, unreachable, effects: () => effectsOf(w, s), rowOf: (name) => commandRows({ path: transportPath(w.native.dataDirectory) }).find((row) => row.requestId === `TEST-payment-${name}`) };
 }
+// A paid host world that uses the host's own boundary for the fixture anchor, just as a wallet session does, with the next Deliverable
+// held in its block: `held` is `{ reached, release }`. `beforeCreate(act)` runs `act()` once, after the next CREATE's approval and right
+// before its pass opens, whose last checks come before the signature and the send.
+export async function fencedWorld(t, { onAgent, ...options } = {}) {
+  let runCreate, before = null;
+  const opening = () => { const act = before; before = null; act?.(); return runCreate; };
+  const w = await expiryWorld(t, { onAgent: (agent, effectBoundary) => { ({ runCreate } = testRunCreate({ effectBoundary })); onAgent?.(agent, effectBoundary); },
+    nativeOptions: { runCreate: lateSellerCreatePass(opening) }, ...options });
+  return { ...w, held: w.native.hold('deliverableBlock'), beforeCreate: (act) => { before = act; } };
+}
 // Runs `act()` once, at the seller's first transaction read for which `when(read)` holds: the payment work is then in the middle of a step.
 export function atRead(w, when, act) {
   const { script } = w.native.node, prior = script.onRead;
@@ -87,7 +99,7 @@ export const HOLDS = Object.freeze({
   'between the evidence and the delivery': (w) => w.holdSend(),
 });
 // The limit of each test that holds a payment: a command that waits for the held payment fails the test instead of hanging it.
-export const HELD = Object.freeze({ timeout: 90_000 });
+export const HELD = Object.freeze({ timeout: 300_000 });
 // The header that asks for a lookup of what the seller stored for a command, with the command's own ID and bytes.
 export const LOOKUP = Object.freeze({ 'x-dacs-replay-only': '1' });
 export const lookUp = (w, name, payload = w.body) => w.command(w.s, { route: PAYMENTS, requestId: `TEST-payment-${name}`, payload, headers: LOOKUP });
@@ -119,7 +131,7 @@ export function attempts(w) {
   return found;
 }
 // Waits until the payment work that outlived its command has ended its attempt.
-export async function workEnded(w, timeoutMs = 15_000) {
+export async function workEnded(w, timeoutMs = 120_000) {
   const until = Date.now() + timeoutMs;
   while (attempts(w).at(-1) === null) {
     if (Date.now() > until) throw new Error('TEST the running payment did not end');

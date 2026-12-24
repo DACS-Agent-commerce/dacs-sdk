@@ -56,7 +56,7 @@ function writableAnswer(result, freshPass) {
 /**
  * Builds the command mount of one delegated host's HTTP handler (seller-http.mjs createSellerHttpHandler), which passes its own
  * pieces: `delegatedCommands` is `{ command, handlers }`, `wire` and `agent` the handler's, `auth` its wire authenticator,
- * `runBaseRoute({ path, header, rawBody, body, onOpened })` runs a Base route as a direct request would and resolves with its
+ * `runBaseRoute({ path, header, rawBody, body, request, onOpened })` runs a Base route as a direct request would and resolves with its
  * unsigned answer `{ status, text, creditOk, pass }`, `assertAnswerable(res, request)` is a co-signature pass's recheck, `write(res,
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
@@ -130,7 +130,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       if (ran) identityRequired();
       ran = true;
       let settle = null;
-      const answer = await runBaseRoute({ path, header, rawBody, body, onOpened: (openedRequest) => {
+      const answer = await runBaseRoute({ path, header, rawBody, body, request: checked.payload, onOpened: (openedRequest) => {
         if (state.openedRequest !== null) throw new Error('a dispatched route opens one request');
         state.openedRequest = openedRequest;
         settle = recordOpened({ record, openedRequest, header });
