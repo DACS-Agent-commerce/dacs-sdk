@@ -8,7 +8,9 @@ import {
   createInMemoryDemosWriteJournal,
   type DemosWriteJournalLease,
 } from "../../src/substrate/index.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
 // Recorded testnet answers from node2 (demosdk 4.0.16). Each value is what the
 // SDK method returned to its caller; rows keep only the fields the adapter reads.
@@ -817,6 +819,9 @@ describe("Demos write outcome from recorded testnet answers", () => {
     checkedThroughBlock,
   });
 
+  // The wallet of the scripted storage writes signs each one for real, over the bare hash the approved network asks for.
+  const STORAGE_SIGNER = createTestEd25519Signer();
+
   async function scriptedStorageWrite(options: {
     txRef: string;
     blockNumber: number;
@@ -827,6 +832,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
     /** The node knows the write only once its account nonce was read; until then the unknown answers repeat. */
     knownAfterNonceRead?: true;
   }) {
+    const SENDER = STORAGE_SIGNER.address;
     const writeJournal = createInMemoryDemosWriteJournal();
     const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN, writeJournal });
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
@@ -901,16 +907,15 @@ describe("Demos write outcome from recorded testnet answers", () => {
             nonce: 1,
             data: ["storageProgram", write],
           },
+          signature: STORAGE_SIGNER.signHash(options.txRef),
         } as never;
       },
     );
     vi.spyOn(adapter.raw.tx, "confirm").mockImplementation(
       async (payload: unknown) => payload as never,
     );
-    const broadcast = vi.spyOn(adapter.raw.tx, "broadcast").mockResolvedValue({
-      result: 200,
-      response: { hash: options.txRef },
-    } as never);
+    const broadcast = vi.spyOn(adapter.raw.tx, "broadcast")
+      .mockResolvedValue(nodeBroadcastAnswer(options.txRef) as never);
 
     return {
       adapter,
@@ -1034,6 +1039,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
   });
 
   it("confirms a healthy storage write once after two unknown polls with checkedThroughBlock", async () => {
+    const SENDER = STORAGE_SIGNER.address;
     const txRef = "tx-healthy-unknown-checked-through";
     const name = "listing-v1";
     const value = { serviceId: "svc", version: 1 };
@@ -1088,6 +1094,7 @@ describe("Demos write outcome from recorded testnet answers", () => {
   });
 
   it("confirms anchorWriteOnce by reading the nonce and the hash again after two unknown polls, and returns evidence", async () => {
+    const SENDER = STORAGE_SIGNER.address;
     const txRef = "tx-write-once-unknown-checked-through";
     const name = "listing-v1";
     const value = { serviceId: "svc", version: 1 };

@@ -21,6 +21,11 @@ export function nodeTransactionAnswer(signed, members = {}) {
     status: 'confirmed', blockNumber: 1, attrs: referenceBlock === undefined ? {} : { reference_block: referenceBlock }, ...members };
 }
 
+/** The `broadcastTx` answer for a transaction `hash` the node took: src/libs/network/endpointExecution.ts of node build b4f11efe2. */
+export function nodeBroadcastAnswer(hash) {
+  return { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, hash, disposition: 'mempool' } };
+}
+
 /**
  * The `getTransactionStatus` answer for the `getTxByHash` answer `transaction` once the next block has recorded the result, or
  * for a hash the node does not hold (null). `members` replaces or adds members of an inclusion.

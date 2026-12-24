@@ -2,6 +2,7 @@ type Members = Record<string, unknown>;
 interface SignedTransaction { hash: string; content: Members; signature: unknown }
 
 export function nodeTransactionAnswer(signed: SignedTransaction, members?: Members): Members & SignedTransaction & { attrs: Members };
+export function nodeBroadcastAnswer(hash: string): { result: 200; response: null; require_reply: false; extra: Members & { hash: string } };
 export function nodeInclusionAnswer(transaction: { blockNumber: number } | null, members?: Members): Members;
 export function nodeInclusionForms(blockNumber: number): { pending: Members; committed: Members; withoutResult: Members[] };
 export function unreadableInclusions(blockNumber: number): Record<string, Members>;
