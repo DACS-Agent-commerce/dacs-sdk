@@ -19,6 +19,7 @@ import {
   readPayDemFundedPreparedTransfer,
 } from "../integration/pay-dem-funded-run.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const SIGNER = createTestEd25519Signer();
@@ -139,7 +140,7 @@ beforeEach(() => {
       },
     };
   });
-  sdk.broadcast.mockResolvedValue({ response: { hash: TX_HASH } });
+  sdk.broadcast.mockResolvedValue(nodeBroadcastAnswer(TX_HASH));
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: 42 });
   // The node's transaction record (#338): by default it is exactly the
   // broadcast transaction, executed at the included block, with the nonce
@@ -291,7 +292,7 @@ describe("createPayDemRail nonce coordination", () => {
           "txhash",
           "amount",
         ]);
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     // The executed record's edits show the payer's debit, unlike the wire-shape edit above.
     sdk.getTxByHash.mockResolvedValue({
@@ -633,7 +634,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -679,7 +680,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
 
     await expect(rail.settle({
@@ -704,7 +705,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     const effectFence = {
       owner: "payment-worker",

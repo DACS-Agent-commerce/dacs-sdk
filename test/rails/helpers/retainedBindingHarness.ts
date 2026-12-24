@@ -16,6 +16,7 @@ import {
 } from "../../../src/rails/payDem.js";
 import type { SettleRequest } from "../../../src/rails/settlementTypes.js";
 import { createTestEd25519Signer } from "../../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits, type NativeSendEdit } from "../../support/payDemEdits.js";
 
 // A pay-dem payment over the real rail, bridge and settlement store, with only
@@ -149,7 +150,7 @@ export function resetRetainedHarness() {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "confirmed", transaction, blockNumber: BLOCK });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   demosSdk.nodeCall.mockImplementation(async (_message: string, args: { hash: string }) => {
     const record = node.get(args.hash);
@@ -318,7 +319,7 @@ export const recordFailedSends = () => {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "failed", transaction, blockNumber: BLOCK });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   statusIncluded();
 };

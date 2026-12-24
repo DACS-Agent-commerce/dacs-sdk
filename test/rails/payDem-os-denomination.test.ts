@@ -13,6 +13,7 @@ import {
   type PayDemPreparedTransfer,
 } from "../../src/rails/payDem.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const SIGNER = createTestEd25519Signer();
@@ -187,7 +188,7 @@ beforeEach(() => {
   sdk.confirm.mockImplementation(async (tx: SignedTransfer) => ({
     response: { data: { valid: true, transaction: tx } },
   }));
-  sdk.broadcast.mockResolvedValue({ response: { hash: TX_HASH } });
+  sdk.broadcast.mockResolvedValue(nodeBroadcastAnswer(TX_HASH));
 });
 
 function makeRail(

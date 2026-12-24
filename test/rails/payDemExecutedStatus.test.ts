@@ -1,6 +1,6 @@
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
-import { nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
+import { nodeBroadcastAnswer, nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -204,7 +204,7 @@ beforeEach(() => {
       },
     },
   }));
-  sdk.broadcast.mockResolvedValue({ result: 200, response: { hash: TX_HASH } });
+  sdk.broadcast.mockResolvedValue(nodeBroadcastAnswer(TX_HASH));
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
   sdk.getTxByHash.mockImplementation(recordReturning(() => undefined));
   sdk.waitForNonce.mockResolvedValue(undefined);

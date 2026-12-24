@@ -10,6 +10,7 @@ import {
 } from "../../src/substrate/index.js";
 
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
 const SIGNER = createTestEd25519Signer();
 const WALLET = SIGNER.address;
@@ -160,7 +161,7 @@ async function makeWorld(options: {
     const hash = validity.response.data.transaction.hash;
     const tx = signed.find((entry) => entry.hash === hash)!;
     chain.set(hash, tx.content);
-    return { result: 200, response: { hash } };
+    return nodeBroadcastAnswer(hash);
   };
   vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({ status: "absent" });
   await adapter.connect();

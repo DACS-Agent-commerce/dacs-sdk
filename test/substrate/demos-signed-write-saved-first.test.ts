@@ -21,6 +21,7 @@ import {
 } from "../../src/substrate/index.js";
 
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
 const SIGNER = createTestEd25519Signer();
 const WALLET = SIGNER.address;
@@ -281,7 +282,7 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
     await halt("after the broadcast");
     const { hash } = validity.response.data.transaction;
     node.execute(hash, node.signed.find((write) => write.hash === hash)!.content);
-    return { result: 200, response: { hash } };
+    return nodeBroadcastAnswer(hash);
   };
   vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({ status: "absent" });
   await adapter.connect();

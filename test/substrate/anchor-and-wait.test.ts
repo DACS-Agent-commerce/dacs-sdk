@@ -21,7 +21,7 @@ import {
 
 import { createTestEd25519Signer, type TestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
-import { nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
+import { nodeBroadcastAnswer, nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
 
 const walletSigners = new Map<string, TestEd25519Signer>();
 function nextWallet(): string {
@@ -237,10 +237,8 @@ async function makeAdapter(options?: {
   raw.tx.confirm = vi.fn(async (signed: { hash: string }) => ({
     response: { data: { transaction: { hash: signed.hash } } },
   }));
-  raw.tx.broadcast = vi.fn(async (validity: any) => ({
-    result: 200,
-    response: { hash: validity.response.data.transaction.hash },
-  }));
+  raw.tx.broadcast = vi.fn(async (validity: any) =>
+    nodeBroadcastAnswer(validity.response.data.transaction.hash));
   raw.nodeCall = vi
     .fn()
     .mockResolvedValue({ state: "included", blockNumber: 42 });
@@ -1283,7 +1281,7 @@ describe("DemosAdapter.anchorAndWait", () => {
       data: value,
     });
     immutable.raw.broadcastAndWait = vi.fn(async () => ({
-      broadcast: { response: { hash: "tx-cross-surface-1" } },
+      broadcast: nodeBroadcastAnswer("tx-cross-surface-1"),
       status: { state: "included" },
     }));
 

@@ -11,6 +11,7 @@ import {
   type PayDemPreparedTransfer,
 } from "../../src/rails/payDem.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const SIGNER = createTestEd25519Signer();
@@ -111,7 +112,7 @@ beforeEach(() => {
   });
   sdk.broadcast.mockImplementation(async () => {
     sdk.order.push("broadcast");
-    return { response: { hash: TX_HASH } };
+    return nodeBroadcastAnswer(TX_HASH);
   });
 });
 

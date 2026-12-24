@@ -33,6 +33,7 @@ import {
   type DemosWriteJournalLease,
 } from "@kynesyslabs/dacs/substrate";
 
+import { nodeBroadcastAnswer } from "../../../test/helpers/node-transaction-answer.mjs";
 import { DACS_NODE_LIVE_PROFILE } from "../src/config.js";
 import { createDacsDemosActorRuntimeV1, type DacsDemosAdapterV1 } from "../src/demosRuntime.js";
 import { createDacsFixedPricePayDemBuyerReconciliationV1 } from "../src/fixedPricePayDemBuyerPayment.js";
@@ -274,7 +275,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
       const { node } = this.process;
       node.broadcasts += 1;
       if (node.executes) node.execute(validity.response.data.transaction);
-      return { result: 200, response: { hash: validity.response.data.transaction.hash } };
+      return nodeBroadcastAnswer(validity.response.data.transaction.hash);
     };
     readonly tx = {
       confirm: async (signed: Signed) => {

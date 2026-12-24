@@ -15,6 +15,7 @@ import {
 } from "../../src/rails/payDem.js";
 import type { SettleRequest } from "../../src/rails/settlementTypes.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 // Walks the documented restart recipe (docs/pay-dem-execution.md, "Recovering a
@@ -127,7 +128,7 @@ beforeEach(() => {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "confirmed", transaction });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   demosSdk.nodeCall.mockImplementation(async (_message: string, args: { hash: string }) =>
     node.get(args.hash)?.status === "confirmed"
@@ -305,7 +306,7 @@ describe("recovering a pay-dem purchase after a restart", () => {
       broadcastCalls += 1;
       const { transaction } = validity.response.data;
       node.set(transaction.hash, { status: "pending", transaction });
-      return { response: { hash: transaction.hash } };
+      return nodeBroadcastAnswer(transaction.hash);
     });
     const first = await (await buildBridge(CRASH_AT, { inclusionTimeoutMs: 50 }))(request);
     expect(first.ok).toBe(false);
