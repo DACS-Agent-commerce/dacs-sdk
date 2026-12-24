@@ -121,7 +121,7 @@ for (const [name, prepare, stage] of [
   });
 }
 
-test('withdrawn before its CREATE was handed out: the re-check is the ordinary one, whose seller request is refused unsent', async (t) => {
+test('withdrawn before its CREATE was handed out: the re-check is the ordinary one, and the scripted seller refuses its request for the withdrawal', async (t) => {
   const w = scriptedSellerWorld(t), id = w.purchase();
   w.withdraw(id);
   const before = w.spent();
