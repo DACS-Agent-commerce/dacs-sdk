@@ -3,6 +3,7 @@
 // number ends it only through the proven transaction that used it, and the operator is told what it waits for and that it has ended.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -14,6 +15,7 @@ import { parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 // The key's transaction names block 100, so its closing block is read at block 111 or later and the proof 16 blocks after that one.
 const CLOSES_AT = REFERENCE_BLOCK + 11, OVER_AT = CLOSES_AT + 16;
 const CLOSED_FORMAT = 'dacs-node2-seller-policy-wallet-closed/v1', ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
+const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', ENDED_FORMAT = 'dacs-node2-seller-policy-attempt/v1', APPROVAL_FORMAT = 'dacs-node2-operator-approval-evidence/v1';
 const LEGACY_BUILD = 'e6af8f4023fa4e77f482503dae97f1ca00834bf9';
 const linesOf = async (seller, format) => (await seller.text()).trim().split('\n').map((line) => JSON.parse(line)).filter((line) => line.format === format);
 const endsOf = async (seller) => (await seller.text()).trim().split('\n').map((line) => JSON.parse(line)).filter((line) => line.outcome && line.reservationId === seller.reservationId).map(({ outcome, reason }) => ({ outcome, reason }));
@@ -315,6 +317,101 @@ test('a signature of the operation of an asked line that was sent, or that is no
     seller.history.length = 0;
     await assertEnds(seller);
   }
+});
+
+// The lines another entry of the wallet, for order JOBS[1], has in the ledger: `named` are the members of its request's content.
+const besideLines = (seller, { named = {}, asked = false, retained = false } = {}) => {
+  const request = structuredClone(seller.requestOf({ job: JOBS[1], ...(retained ? { artifactKind: 'SettlementEvidence', phase: 'pay-dem' } : {}) })), reservationId = randomUUID();
+  Object.assign(request.content, named);
+  const requestBytes = JSON.stringify(request), ids = { reservationId, approvalHash: createHash('sha256').update(requestBytes).digest('hex') }, recordedAt = T0;
+  return { reservationId, open: [{ format: SIGN_FORMAT, ...ids, requestBytes, totalOs: request.content.debit.totalOs, recordedAt, ...(retained ? { retained } : {}), ...(asked ? { operationId: 'TEST-operation-beside' } : {}) },
+    ...(asked ? [{ format: ASKED_FORMAT, ...ids, recordedAt, nonce: NONCE, referenceBlock: REFERENCE_BLOCK }] : [])],
+  // As a build without sign lines approved it: one confirmed approval, open until its completion line.
+  earlier: [{ format: APPROVAL_FORMAT, ...ids, requestBytes, method: request.method, address: request.address, totalOs: request.content.debit.totalOs, decision: 'approved', approvalMode: 'policy', recordedAt }],
+  ended: { format: ENDED_FORMAT, ...ids, outcome: 'released', reason: 'wallet-released', recordedAt } };
+};
+const append = async (seller, lines) => writeFile(seller.path, `${await seller.text()}${lines.map((line) => `${JSON.stringify(line)}\n`).join('')}`);
+
+for (const [label, options, stage = 'open'] of [
+  ['whose key was not asked', {}],
+  ['whose key was asked', { asked: true }],
+  ['of a payment\'s evidence', { retained: true }],
+  ['that names no account number', { named: { nonce: undefined } }],
+  ['that has no sign line', {}, 'earlier'],
+]) test(`another open entry ${label} at the number of an asked line keeps the line held in both checks of its proof, and the line ends once that entry has ended`, async (t) => {
+  // Once at the check that saves the closing block, and once at the one that ends the line.
+  for (const closed of [false, true]) {
+    const seller = closed ? await closedSeller(t) : await askedLineSeller(t), told = toldLines(t), beside = besideLines(seller, options), before = (await linesOf(seller, CLOSED_FORMAT)).length;
+    await append(seller, beside[stage]);
+    seller.chain.head = closed ? OVER_AT : CLOSES_AT;
+    const { released, held } = await seller.reconcile();
+    assert.deepEqual([released, held[0]], [[], 'wallet-asked']);
+    assert.ok(told()[0].says.includes(`entry ${beside.reservationId}, the ${options.retained ? 'SettlementEvidence' : 'Deliverable'} of order ${JOBS[1]}, is open at the same account number`), told()[0].says);
+    assert.deepEqual([await endsOf(seller), (await linesOf(seller, CLOSED_FORMAT)).length, await numberFree(seller)], [[], before, false]);
+    await append(seller, [beside.ended]);
+    if (!closed) {
+      await assertHeld(seller, 'wallet-asked');
+      assert.equal((await linesOf(seller, CLOSED_FORMAT)).length, 1, 'its closing block is saved now');
+      seller.chain.head = OVER_AT;
+    }
+    await assertEnds(seller);
+  }
+});
+
+test('an open entry at another number or of another wallet does not hold an asked line, and a proof that is not given the other entries ends none', async (t) => {
+  for (const named of [{ nonce: NONCE + 1 }, { wallet: walletKey().address }]) {
+    const seller = await closedSeller(t);
+    await append(seller, besideLines(seller, { named }).open);
+    const { released } = await seller.reconcile();
+    assert.deepEqual(released, [seller.reservationId]);
+  }
+  const seller = await closedSeller(t), alone = await seller.prove(await seller.line(), seller.path);
+  assert.deepEqual([alone.outcome, alone.reason], [undefined, 'wallet-asked']);
+  assert.match(alone.says, /the other entries of the approval ledger were not read/);
+  await assertEnds(seller);
+});
+
+test('a signature the signer of the payment evidence keeps at the number of an asked line keeps the line held, as does a reservation that cannot be judged; a reservation that signed nothing, and waits for the number, does not', async (t) => {
+  const key = (seller) => `devnet/signer-reservation/${JSON.stringify(['TEST', 'TEST', seller.key.address])}`;
+  const signed = { txHash: 'a'.repeat(64) };
+  for (const closed of [false, true]) {
+    const seller = closed ? await closedSeller(t) : await askedLineSeller(t), told = toldLines(t), record = { signer: seller.key.address, floor: 0, active: { nonce: NONCE, signed } };
+    seller.chain.head = closed ? OVER_AT : CLOSES_AT;
+    seller.history.push([key(seller), record]);
+    await assertHeld(seller, 'wallet-asked');
+    assert.match(told()[0].says, /the signer of the payment evidence keeps a signature at the same account number/);
+    assert.equal((await linesOf(seller, CLOSED_FORMAT)).length, closed ? 1 : 0);
+  }
+  for (const [record, ends] of [[{ active: null }, true], [{ active: { nonce: NONCE, signed: null } }, true], [{ active: { nonce: NONCE + 1, signed } }, true], [{ signer: walletKey().address, active: { nonce: NONCE, signed } }, true],
+    [{}, false], [{ active: {} }, false], [{ active: { nonce: NONCE } }, false], [{ active: { signed } }, false], [{ signer: undefined, active: null }, false]]) {
+    const seller = await closedSeller(t);
+    seller.history.push([key(seller), { signer: seller.key.address, floor: 0, ...record }]);
+    if (!ends) await assertHeld(seller, 'history-unreadable');
+    seller.history.length = ends ? 1 : 0;
+    await assertEnds(seller);
+  }
+});
+
+for (const [label, spoil, missing] of [
+  ['the account number cannot be read', reading('getAddressNonce', lost), READ_FAILED],
+  ['the node is on another chain', (seller) => { seller.chain.identity = 'c'.repeat(64); }, 'the node is not shown to be on the bound chain'],
+  ['the node build cannot be read', reading('getNetworkInfo', lost), READ_FAILED],
+  ['the node reports no forks', reading('getNetworkInfo', { chainId: 1 }), 'the node does not report a reference block window'],
+  ['the node reports a reference block window that is not known', (seller) => { seller.chain.forks = { ...seller.chain.forks, referenceBlockRoom12: { activated: true } }; }, 'an unknown reference block window fork (referenceBlockRoom12)'],
+  ['the node reports its window in no known form', (seller) => { seller.chain.forks = { ...seller.chain.forks, referenceBlockRoom10: {} }; }, 'the node does not report a valid referenceBlockRoom10 fork'],
+  ['the node reports no window and no qualified build', (seller) => { delete seller.chain.forks.referenceBlockRoom10; }, 'the qualified build evidence does not match a known reference block window'],
+  ['the qualified build was read on another connection', (seller) => { delete seller.chain.forks.referenceBlockRoom10; seller.chain.build = { commit: LEGACY_BUILD, connectionGeneration: 'TEST-another-connection' }; }, 'the qualified build evidence does not match a known reference block window'],
+]) test(`the closing block of an asked line is not saved while ${label}, and it is once every part is shown`, async (t) => {
+  const seller = await askedLineSeller(t), { chain } = seller, told = toldLines(t);
+  chain.head = CLOSES_AT;
+  const whole = { ...chain, forks: { ...chain.forks } };
+  spoil(seller);
+  await assertHeld(seller, 'chain-unproven');
+  assert.ok(told()[0].says.includes(missing), told()[0].says);
+  assert.deepEqual(await linesOf(seller, CLOSED_FORMAT), []);
+  Object.assign(chain, whole);
+  await assertHeld(seller, 'wallet-asked');
+  assert.equal((await linesOf(seller, CLOSED_FORMAT)).length, 1);
 });
 
 test('an asked line that names no reference block stays readable and held, and no block is read for it', async (t) => {

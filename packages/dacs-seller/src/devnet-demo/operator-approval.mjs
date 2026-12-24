@@ -595,7 +595,7 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * write after payment it rejects operator_closing when a yes comes after the wallet nonce was taken or a limit was reached;
  * releaseHeld ends it unanswered, also after stop(); approve(request, validity) is the confirmation gate;
  * settle(request, outcome) completes a reservation, also after stop(); reconcile(included, proof) spends unresolved ones when the
- * retained CREATE reader proves inclusion, ends an open session line that proof(line, ledgerPath) (createNeverSignedProof) shows was
+ * retained CREATE reader proves inclusion, ends an open session line that proof(line, ledgerPath, ledgerRows) (createNeverSignedProof) shows was
  * never signed or can never run, also later at the sign gate of a write on the same wallet nonce, and otherwise labels them held, with
  * openBecause saying why the proof does not hold, or that the ledger could not be written; stop() ends
  * waits, pending manual answers and purchase resolver and issuance waits, with nothing decided, and resolves once
@@ -783,7 +783,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // chain is proven from that saved block.
   const endNeverSigned=async(snapshot,row)=>{
     if(neverSigned===null||row.signAuthorized!==true||row.retained)return undefined;
-    const answer=clock()<row.recordedAt?'clock-before-line':await untilStopped(()=>neverSigned(row,evidencePath));
+    const answer=clock()<row.recordedAt?'clock-before-line':await untilStopped(()=>neverSigned(row,evidencePath,snapshot.rows));
     live();
     const{outcome=null,reason,says=null,until=null,closingBlock=null,numberUsed=false}=answer===null?{outcome:'released',reason:'never-signed'}:typeof answer==='string'?{reason:answer}:answer;
     const unsaved=saveProven(row,()=>{
@@ -1169,7 +1169,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
         continue;
       }
       if(open.has(row.reservationId))continue;
-      const openBecause=await endNeverSigned({attempts},row);
+      const openBecause=await endNeverSigned({rows,attempts},row);
       if(openBecause===null){if(row.outcome==='released')released.push(describe(row,ids));continue;}
       let issuance='unknown';
       try{if(typeof policy.issuance==='function')issuance=await untilStopped(()=>policy.issuance(structuredClone(row.request),Object.freeze({reservationId:row.reservationId,approvalHash:row.approvalHash})));}catch{issuance='unknown';}
