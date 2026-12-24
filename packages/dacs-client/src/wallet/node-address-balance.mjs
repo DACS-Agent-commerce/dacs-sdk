@@ -3,6 +3,8 @@ import { OperationError } from '../client-errors.mjs';
 import { balanceOsFromNode, isRecord } from '../dacs/chain.mjs';
 import { normalizeDemosAddress } from '../signatures.mjs';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { activeRig } from '../util/network-selection.mjs';
+import { rigReadReply } from '../util/node-read-envelope.mjs';
 
 const ADDRESS_BALANCE_MAX_BYTES = 65_536;
 const ADDRESS_BALANCE_TIMEOUT_MS = 10_000;
@@ -33,6 +35,9 @@ export async function readNodeAddressBalance({ owner, address, signal }) {
   if (owner.currentLocal().connectionId !== connectionId) throw refusal('seller_balance_connection_changed');
   if (!isRecord(reply)) throw refusal('seller_balance_malformed');
   if (reply.result !== 200) throw refusal('seller_balance_unavailable');
+  if (activeRig()) {
+    try { rigReadReply('getAddressInfo', reply); } catch (error) { throw readRefusal(error, signal); }
+  }
   const balance = isRecord(reply.response) ? balanceOsFromNode(reply.response.balance, 'os-string') : null;
   if (balance === null) throw refusal('seller_balance_malformed');
   return { address: normalized, balanceOs: balance.toString() };

@@ -1,3 +1,5 @@
+import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // Read-only Demos chain access. No keys, no writes, no broadcasts.
 //
 // Provenance: the RPC surface follows Community dacs-directory@074f040
@@ -161,6 +163,11 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     const payload = await nodePayload(message, data, observingFetch, signal);
     if (!payload || payload.result !== 200 || !Object.hasOwn(payload, 'response')) {
       throw new OutboundError('unavailable', `Demos RPC ${message} returned a non-200 result`);
+    }
+    // Under a rig profile, reject unexpected extra metadata on account and fee reads.
+    if (selectedDirectoryPolicy() && ['getAddressInfo', 'getAddressNonce', 'getNetworkParameters'].includes(message)
+        && Object.hasOwn(payload, 'extra') && !emptyOrNull(payload.extra)) {
+      throw new OutboundError('invalid', 'Unexpected metadata on a Demos account or fee read');
     }
     return payload.response;
   }

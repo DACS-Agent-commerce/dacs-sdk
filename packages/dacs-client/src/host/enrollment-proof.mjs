@@ -7,8 +7,9 @@
 // an Ed25519 key the operator pins. Revoked entries are answered too, and a signed complete empty set means no entry at
 // that snapshot. The signature attests the node's snapshot at that block; it is not a finality proof.
 import { canonicalize, ed25519Verify, isCanonicalBase64Url, publicKeyFromRaw } from '@kynesyslabs/dacs';
-import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
+import { activeRig, networkIdentityRecord } from '../util/network-selection.mjs';
 
 const SIGNING_DOMAIN = 'dacs-enrollment-answer/v1\n';
 const ANSWER_VERSION = 1;
@@ -25,8 +26,8 @@ const REQUEST_MEMBERS = ['sellerClaim', 'participantClaim', 'listingPin', 'nonce
 const ENTRY_MEMBERS = ['claim', 'profile', 'modules', 'evidence', 'revoked'];
 const PIN_MEMBERS = ['chainIdentity', 'publicKey'];
 const BLOCK_MEMBERS = ['height', 'blockHash'];
-const APPROVED_PROFILE = Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
-  chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion });
+const approvedProfile = () => Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
+  chainIdentity: networkIdentityRecord().chainIdentity, pinVersion: networkIdentityRecord().pinVersion });
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasMembers = (value, members) => isObject(value) && Object.keys(value).length === members.length && members.every((member) => Object.hasOwn(value, member));
@@ -83,7 +84,9 @@ export function parseTrustedNodePin(trustedNode) {
   }
   const raw = Buffer.from(publicKey, 'base64url');
   if (isSmallOrderPublicKey(raw)) refuse('enrollment_invalid', 'the trusted node key is a small-order point');
-  if (chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity) refuse('enrollment_unverified', 'the trusted node pin names another chain');
+  const rig = activeRig();
+  if (rig && publicKey !== rig.enrollmentAttestationKey) refuse('enrollment_unverified', 'wrong rig attestation key');
+  if (chainIdentity !== networkIdentityRecord().chainIdentity) refuse('enrollment_unverified', 'the trusted node pin names another chain');
   return Object.freeze({ chainIdentity, keyObject: publicKeyFromRaw(raw) });
 }
 
@@ -108,7 +111,7 @@ function signedResponse(envelope) {
 // A closed TP-1 entry for the requested participant, copied and frozen; anything else refuses the whole answer.
 function verifiedEntry(entry, participantClaim) {
   if (!hasMembers(entry, ENTRY_MEMBERS) || entry.claim !== participantClaim || !isNonEmptyString(entry.evidence) ||
-    typeof entry.revoked !== 'boolean' || !equalsStrings(entry.profile, APPROVED_PROFILE) || !equalsStrings(entry.modules, TESTNET_PROFILE_TP1.tuple)) {
+    typeof entry.revoked !== 'boolean' || !equalsStrings(entry.profile, approvedProfile()) || !equalsStrings(entry.modules, TESTNET_PROFILE_TP1.tuple)) {
     refuse('enrollment_invalid', 'an entry is not a TP-1 enrollment of the requested participant');
   }
   return Object.freeze({ claim: entry.claim, profile: Object.freeze({ ...entry.profile }), modules: Object.freeze({ ...entry.modules }),
@@ -135,7 +138,7 @@ function assertBound(response, { request, pin, observedBlock }) {
     canonicalize(echo.listingPin) !== canonicalize(request.listingPin)) {
     refuse('enrollment_unverified', 'the answer is for another request');
   }
-  if (response.chainIdentity !== pin.chainIdentity || response.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity) {
+  if (response.chainIdentity !== pin.chainIdentity || response.chainIdentity !== networkIdentityRecord().chainIdentity) {
     refuse('enrollment_unverified', 'the answer is for another chain');
   }
   if (response.height !== observedBlock.height || response.blockHash !== observedBlock.blockHash) {
