@@ -2,7 +2,7 @@
 // with no resend check, the node accepts its broadcast without applying it, and every later readback of its hash reads it as
 // not yet known, so the anchor's one resend of it stays unspent.
 import assert from 'node:assert/strict';
-import { jsonResponse, ok } from './seller-node-wallet-world.mjs';
+import { jsonResponse } from './seller-node-wallet-world.mjs';
 
 // A seeded publish answers well within this many milliseconds: the first status read after the broadcast fails at once, so
 // the transport's inclusion poll ends without waiting.
