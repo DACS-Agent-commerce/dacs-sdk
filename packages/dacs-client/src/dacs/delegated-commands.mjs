@@ -103,6 +103,10 @@ export function selectedEffectEntry(p, route, payload) {
 
 // The seller's refusal of a request whose short life ended before it had a result.
 const requestExpired = (refusal) => refusal?.status === 408 && refusal.error === 'peer_expired';
+// The seller's refusal when it already took this request under its nonce; its result is asked for under a new ID.
+const requestReplayed = (refusal) => refusal?.status === 409 && refusal.error === 'peer_request_replayed';
+// The seller's refusal when its read of the buyer's anchored Agreement finds nothing yet. That request wrote no commitment.
+const agreementNotAnchored = (route, refusal) => route === DACS_SELLER_HTTP_PATHS.commitments && refusal?.status === 422 && refusal.error === 'agreement_not_anchored';
 
 /** The routes whose command is asked again after an answer without a result: the commitment and the payment. */
 const REASKED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
@@ -111,11 +115,13 @@ export const REASK_GAP_MS = 5_000;
 
 /**
  * Whether the seller's signed `refusal` of a command on `route` says only that the request got no result: any status of 500 or
- * higher, whatever its code, and the 408 `peer_expired`, of a commitment or a payment. The command is then asked again under a new
- * request ID. Any other refusal is final, and a withheld payment (cause `explicit_resume_required`) waits for the buyer's own act.
+ * higher, whatever its code, the 408 `peer_expired` or 409 `peer_request_replayed` of a commitment or a payment (the seller
+ * already took that request, so its result is asked for under a new ID), and the 422 `agreement_not_anchored` of a commitment.
+ * The command is then asked again under a new request ID. Any other refusal is final, and a withheld payment (cause
+ * `explicit_resume_required`) waits for the buyer's own act.
  */
 export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route) && refusal !== undefined && refusal.cause !== EXPLICIT_RESUME_REQUIRED
-  && (refusal.status >= 500 || requestExpired(refusal));
+  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || agreementNotAnchored(route, refusal));
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
@@ -148,7 +154,7 @@ export const requestOutlived = (error) => error instanceof WireError || error?.d
 // An answer that does not authenticate: unsigned, or signed for a request or an answer whose life has ended.
 const unusableAnswer = (error) => error instanceof WireError || error?.code === 'seller_command_answer_invalid';
 /**
- * Answers a bundle request or countersignature from its command saved under `requestId`. When the seller refused that command only
+ * Answers a commitment, bundle request or countersignature from its command saved under `requestId`. When the seller refused that command only
  * because its request had expired, now or earlier, or a command that may already have reached the seller is answered with nothing the
  * buyer can authenticate (the seller repeats a stored answer with its old signature), the same job and content are asked once more
  * under a new request ID; the seller answers it from the one operation it keeps for that job and route. `run(requestId)` sends or

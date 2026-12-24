@@ -1057,15 +1057,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
-  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID, after a refusal without a
-  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. Once the session
-  // has ended the seller takes no new command, so an open payment is only looked up.
+  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
+  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
+  // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
+  // seller is asked once more when its resend gets no usable answer. Once the session has ended an open payment is only looked up.
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (selected === null || !answerOpen(p, selected)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+    if (selected === null || !answerOpen(p, selected)) {
+      if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
+        return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+      }
+      return runOrAskAgain({ requestId: selected, run: (requestId) => runCommand(pipe, requestId, timeoutMs), refusalOf: () => undefined,
+        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId),
+        admitAgain: (requestId) => admitEffect(pipe, route, payload, { members: { reaskOf: p.delegatedCommandHandoffs[requestId].reaskOf ?? requestId } }) });
+    }
     if (payments && sessionEnded(p)) return readPaymentBack(pipe, payload, timeoutMs);
     const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
     return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);
@@ -1113,7 +1121,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
   }
   // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
+  // Another ask of a commitment is admitted only while the seller still takes new commands under the session.
   function admitEffect(pipe, route, payload, options) {
+    if (options !== undefined && route !== DACS_SELLER_HTTP_PATHS.payments) pipe.failures.unsent(() => {
+      if (sessionEnded(pipe.holder.get().state.protocol)) throw approvalError('session_key_expired');
+    });
     try { return admitCommand(pipe, route, payload, options); } catch (error) {
       if (route !== DACS_SELLER_HTTP_PATHS.payments || error?.code !== 'seller_request_limit') throw error;
       throw new OperationError(error.code, paidAndOpen(error.message), undefined, { cause: error });
@@ -1152,7 +1164,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Whether the commitment or payment saved under `requestId` still waits for its final answer, so a recheck asks the seller again: one
   // refused without a result, a payment the seller did not reject whose delivery is not ready, a re-ask left unanswered, or an
   // unanswered payment that may have reached the seller. Any other saved refusal, a signed rejection, a commitment's answer and a ready
-  // delivery are final, and any other unanswered command is sent again as it is. A buyer's unanswered resume of a withheld payment is
+  // delivery are final, and any other unanswered command is first sent again as it is. A buyer's unanswered resume of a withheld payment is
   // open only once the chain showed its Deliverable: until then only another explicit act sends it.
   function answerOpen(p, requestId) {
     const entry = p.delegatedCommandHandoffs[requestId];

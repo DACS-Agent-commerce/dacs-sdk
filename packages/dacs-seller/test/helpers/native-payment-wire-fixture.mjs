@@ -247,8 +247,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   };
   const agreementOf = (jobId) => { const kept = agreements.get(core.fixedPriceAgreementLogicalAddress(jobId)); return kept === undefined ? undefined : clone(kept); };
   // A test stand-in: Agreements are read back from `agreements`, not from the node, and carry a made-up transaction reference.
+  // While `agreementReads.hide` is set, a read of a logical address it accepts finds nothing.
+  const agreementReads = { hide: null };
   const agreementAnchor = { source: 'TEST-native-payment-wire/agreement',
-    readAgreement: async ({ logicalAddress }) => (agreements.has(logicalAddress)
+    readAgreement: async ({ logicalAddress }) => (agreements.has(logicalAddress) && !agreementReads.hide?.(logicalAddress)
       ? { disposition: 'present', artifact: clone(agreements.get(logicalAddress)), ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: core.contentHash(agreements.get(logicalAddress)) },
         native: { source: 'TEST-native-payment-wire/agreement', evidenceMode: 'TEST-scripted', nativeAddress: 'TEST-native-agreement', txRef: { kind: 'demos', txHash: 'c3'.repeat(32), blockNumber: 1 } } }
       : { disposition: 'absent', reason: 'TEST not anchored' }) };
@@ -602,7 +604,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       allocations: db.prepare('SELECT allocationId, state, rev FROM kit_allocations WHERE jobId = ?').all(p.jobId) })) });
   const retain = () => ({ node: node.retain(), finalized: finalized.retain(), admission: admission.retain(), journals: anchorJournals.map(({ rows }) => [...rows]),
     agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles] });
-  return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, setClock, host: () => host,
+  return { node, agreementReads, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, setClock, host: () => host,
     hold, steps, lockedJobs, snapshot, inputOf: vettedInput, agreementOf, takeBuyerBundle, takeAgreement, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
     lookupWith: (replacement) => {
       if (walletSession !== null) throw new TypeError('TEST-lookupWith-not-with-walletSession');
