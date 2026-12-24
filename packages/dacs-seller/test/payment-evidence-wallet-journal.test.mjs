@@ -242,11 +242,11 @@ test('a kept CREATE signed over the bare hash is refused, and not broadcast agai
   assert.equal(w.calls.sign, 1, 'nothing was signed again');
 });
 
-// A bare-hash CREATE is replaced only on a fenced proof that reaches the block the fork begins at
-// (activationHeight itself), for a CREATE the node dropped or still holds as pending, and only
+// A bare-hash CREATE is replaced only on a fenced proof that reaches the last block that may hold it
+// (activationHeight + 50), for a CREATE the node dropped or still holds as pending, and only
 // while its nonce is free: one the account nonce reached is never given to a new signature.
 for (const held of ['absent', 'pending']) {
-  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'holds as pending'} is refused, and kept, unless a fenced proof reaches the fork's activation height`, async (t) => {
+  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'holds as pending'} is refused, and kept, unless a fenced proof reaches the last block of the fork's activation window`, async (t) => {
     const w = wallet(t), journal = w.open();
     t.after(() => journal.close());
     w.faults.broadcast.push('drop');
@@ -259,15 +259,17 @@ for (const held of ['absent', 'pending']) {
     };
     w.network.answer = activeFork(7, 5);
     await refused('the proof stops one block before the activation height', proof(0, 4, 4));
-    await refused('the proof stops short of the nonce snapshot', proof(0, 9, 5));
+    await refused('the proof reaches the activation height only', proof(0, 5, 5));
+    await refused('the proof stops one block before the last block of the window', proof(0, 54, 54));
+    await refused('the proof stops short of the nonce snapshot', proof(0, 59, 55));
     // A nonce the account reached is not free. An absent CREATE is then superseded as overtaken (not here);
     // a pending one stays live, so its nonce is never given to a new signature.
-    if (held === 'pending') await refused('the nonce was reached', proof(1, 5, 5));
+    if (held === 'pending') await refused('the nonce was reached', proof(1, 55, 55));
     assert.equal(w.calls.sign, 1, 'nothing was signed again');
     assert.equal(w.calls.broadcast.length, 1, 'the kept bytes were not sent again');
-    const reaching = proof(0, 5, 5);
+    const reaching = proof(0, 55, 55);
     t.after(() => reaching.close());
-    assert.equal((await reaching.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the proof reaches the activation height');
+    assert.equal((await reaching.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the proof reaches the last block of the window');
   });
 }
 

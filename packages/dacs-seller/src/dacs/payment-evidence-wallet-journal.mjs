@@ -101,9 +101,9 @@
 //    signed under the other domain is refused as another evidence
 //    (wallet_journal_conflict) and not sent again. The exception is a bare-hash
 //    CREATE once the fork is active, which the node proves it did not execute
-//    through the fork's activationHeight itself, whether it is absent or still
-//    pending (a fenced answer of readTransactionState, whose nonce is not yet
-//    reached): it can no longer be executed, so it is superseded,
+//    through block activationHeight + 50 (a block up to there may still hold it),
+//    whether it is absent or still pending (a fenced answer of readTransactionState,
+//    whose nonce is not yet reached): it can no longer be executed, so it is superseded,
 //    its nonce is free, and the next signCreate may answer that same nonce. A CREATE
 //    the node already executed, or that was superseded, is not checked against the present domain.
 //    Left out, nothing is read and only a signature over the bare hash is
@@ -148,7 +148,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
-import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
+import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, unresolvedSend } from './payment-create-markers.mjs';
@@ -562,12 +562,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     let nonceFree = false;
     const cleared = clearedOutcome(live.txHash) !== undefined;
     if (checked.alive && !checked.applied && signedCreateProblem(live, input, observed.signatureDomain, cleared)) {
-      // A bare-hash CREATE the node has not executed through the block the active fork begins at, whether it is absent
-      // or still pending in the node's queue, can never be executed: the node takes only the chain-bound message from
-      // that block on. Its nonce is free for a new signature.
+      // A bare-hash CREATE the node has not executed through the last block of the active fork's activation window,
+      // whether it is absent or still pending in the node's queue, can never be executed: a block of that window may
+      // still hold it, no later one can. Its nonce is free for a new signature.
       const { chainId, activationHeight } = observed.signatureDomain;
       if (chainId === null || checked.absentThrough === undefined || checked.absentThrough < activationHeight
-          || signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared)) throw Object.assign(new Error('the wallet journal holds another evidence at this address'), { code: 'wallet_journal_conflict' });
+          || inSignatureDomainPoolGrace(observed.signatureDomain, checked.absentThrough + 1) || signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared)) throw Object.assign(new Error('the wallet journal holds another evidence at this address'), { code: 'wallet_journal_conflict' });
       checked = { alive: false, reason: `the kept signed CREATE ${live.txHash} (nonce ${live.nonce}) is signed over the bare hash and is not executed through block ${checked.absentThrough}, and the node's signature-domain fork is active from block ${activationHeight}; it can no longer be executed` };
       nonceFree = true;
     }

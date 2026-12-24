@@ -1428,8 +1428,8 @@ must send the public `Host`, or it is answered 421.
   message in any block (a kept CREATE the node already executed is
   not checked again against the present answer). A kept bare-hash CREATE that
   the node has not executed, absent or still pending in its queue, and which the
-  node proves not executed through an active fork's `activationHeight` itself,
-  can no longer be executed:
+  node proves not executed through block `activationHeight` + 50 of an active
+  fork, can no longer be executed:
   the journal supersedes it, and the next signature may use the same nonce. One
   not proved that far stays refused as another evidence
   (`wallet_journal_conflict`) and is not sent again. The journal reads the
