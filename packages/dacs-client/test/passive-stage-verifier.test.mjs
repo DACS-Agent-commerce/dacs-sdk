@@ -14,6 +14,7 @@ const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
 const { passiveNativeWorld, HASH, IDENTITY } = await import('./helpers/passive-native-world.mjs');
 const { verifyDealPassive, OperationError } = await import('../src/index.mjs');
+const { createDemosPublicChainReader } = await import('../src/substrate/demos.mjs');
 
 const admitted = (t) => { setPurchaseAdmission('testnet-tp1'); t.after(() => setPurchaseAdmission('held')); };
 const NATIVE_TERMS = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
@@ -299,10 +300,11 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     world.chain[name] = (...args) => { reached(args.at(-1)?.signal); return new Promise(() => {}); };
     return called;
   };
-  for (const name of ['observePassiveTransfer', 'getTransaction', 'findTransferAtNonce']) {
+  for (const name of ['observePassiveTransfer', 'getTransaction', 'getAddressNonce', 'findTransferAtNonce']) {
     for (const ending of ['abort', 'deadline']) {
-      const { world, operation, ask } = await paidWorld(t, name === 'findTransferAtNonce' ? { nonceSlotProof: 'account', reported: null } : {});
-      if (name === 'findTransferAtNonce') takerReads(world, operation); else decisiveReads(world, [transfer(world, operation)]);
+      const nonceRead = name === 'getAddressNonce' || name === 'findTransferAtNonce';
+      const { world, operation, ask } = await paidWorld(t, nonceRead ? { nonceSlotProof: 'account', reported: null } : {});
+      if (nonceRead) takerReads(world, operation); else decisiveReads(world, [transfer(world, operation)]);
       const signalOf = hanging(world, name);
       if (ending === 'deadline') t.mock.timers.enable({ apis: ['setTimeout'] });
       const controller = new AbortController();
@@ -316,7 +318,7 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     }
   }
 
-  // The account nonce read takes no signal: one that settles after the deadline starts no further read.
+  // Late answers from chain doubles that ignore the signal start no further read.
   const late = await paidWorld(t, { nonceSlotProof: 'account' });
   const lateReads = takerReads(late.world, late.operation);
   let settle;
@@ -330,6 +332,35 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   settle(NONCE + 1);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(lateReads.counts.findTransferAtNonce, 0, 'a late nonce answer starts no slot read');
+
+  const lateSlot = await paidWorld(t, { reported: null, nonceSlotProof: 'account' });
+  const lateSlotReads = takerReads(lateSlot.world, lateSlot.operation);
+  let settleSlot;
+  lateSlot.world.chain.findTransferAtNonce = () => new Promise((resolve) => { settleSlot = resolve; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lateSlotAnswer = lateSlot.ask();
+  while (!settleSlot) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(8000);
+  assert.deepEqual(await lateSlotAnswer, unavailable(lateSlot.operation), 'late slot deadline');
+  t.mock.timers.reset();
+  settleSlot({ status: 'found', hash: TAKER });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(lateSlotReads.counts.observePassiveTransfer, 0, 'a late slot answer starts no passive transfer read');
+
+  const lateTx = await paidWorld(t, { nonceSlotProof: 'account' });
+  const lateTxReads = decisiveReads(lateTx.world, [transfer(lateTx.world, lateTx.operation), transfer(lateTx.world, lateTx.operation, { hash: TAKER, payee: OTHER_ADDRESS, amountOs: '1000000000' })],
+    { accountNonce: NONCE + 1, slot: { status: 'found', hash: TAKER } });
+  let settleTx;
+  lateTx.world.chain.getTransaction = () => new Promise((resolve) => { settleTx = resolve; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lateTxAnswer = lateTx.ask();
+  while (!settleTx) await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(8000);
+  assert.deepEqual(await lateTxAnswer, unavailable(lateTx.operation), 'late transaction deadline');
+  t.mock.timers.reset();
+  settleTx(null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(lateTxReads.counts.getAddressNonce, 0, 'a late non-matching transaction answer starts no nonce read');
 
   // A row moved, a coordinate changed or the hold landing while a read is in flight.
   const changes = [
@@ -500,6 +531,140 @@ test('a per-call timeoutMs bounds only its own payment read, refuses malformed v
     await flush();
     assert.equal(w.reads.counts.getTransaction, 0, 'no further node call starts after caller abort');
   });
+
+  await t.test('root verifyDealPassive accepts getter, hidden and inherited service while still refusing malformed timeoutMs before any chain read', async () => {
+    const { world, operation, request } = await paidWorld(t);
+    const { counts } = decisiveReads(world, [transfer(world, operation)]);
+    const { service } = world;
+    class ServiceRequest { get service() { return service; } }
+    const shapes = [
+      ['own getter service', () => ({ get service() { return service; }, ...request })],
+      ['class getter service', () => Object.assign(new ServiceRequest(), request)],
+      ['hidden service', () => Object.defineProperty({ ...request }, 'service', { value: service, enumerable: false })],
+      ['inherited service', () => Object.assign(Object.create({ service }), request)],
+    ];
+    let badTimeoutGetters = 0;
+    for (const [label, build] of shapes) {
+      await assert.rejects(verifyDealPassive(Object.defineProperty(build(), 'timeoutMs', { get() { badTimeoutGetters++; return 5000; }, enumerable: true })),
+        typeError('passive_request_invalid'), `${label} with timeoutMs getter`);
+      await assert.rejects(verifyDealPassive(Object.assign(build(), { timeoutMs: 0 })),
+        typeError('passive_request_invalid'), `${label} with out-of-range timeoutMs`);
+    }
+    assert.equal(badTimeoutGetters, 0, 'timeoutMs getter is never invoked');
+    assert.deepEqual(counts, NO_READS, 'refused timeoutMs makes zero chain reads');
+    for (const [label, build] of shapes) {
+      assert.deepEqual(await verifyDealPassive(build()), verified(operation), label);
+    }
+  });
+});
+
+test('a deadline during the nonce read network check aborts it, starts no getAddressNonce and frees the connection', async (t) => {
+  admitted(t);
+  let inNonceRead = false, blockSignal, release, reached, heldGate = false;
+  const arrived = new Promise((resolve) => { reached = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const taken = await paidWorld(t, {
+    reported: null,
+    nonceSlotProof: 'account',
+    native: ({ payer }) => passiveNativeWorld({
+      payer,
+      payee: OTHER_ADDRESS,
+      amount: '1000000000',
+      onFetch: (message, signal) => {
+        if (inNonceRead && message === 'getBlockByNumber' && !heldGate) {
+          heldGate = true;
+          blockSignal = signal;
+          reached();
+          return gate;
+        }
+        return undefined;
+      },
+    }),
+  });
+  const { native } = taken.world;
+  t.after(() => { release(); return native.source.close(); });
+  await native.seed();
+  const reader = native.source.chainReader();
+  for (const name of READS) taken.world.chain[name] = reader[name].bind(reader);
+  taken.world.chain.getAddressNonce = (...args) => { inNonceRead = true; return reader.getAddressNonce(...args); };
+
+  try {
+    const answer = taken.ask({ timeoutMs: 60 });
+    await Promise.race([arrived, answer.then((value) => { throw new Error(`settled before nonce network check: ${JSON.stringify(value)}`); })]);
+    assert.deepEqual(await answer, unavailable(taken.operation), 'deadline ends look-up while nonce read checks the network');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(blockSignal?.aborted, true, 'nonce read network check signal is aborted');
+    assert.equal(native.held(), false, 'connection fence is released');
+    assert.equal(native.fences.acquired, native.fences.released, 'every acquired connection fence was released');
+    assert.equal(native.source.isWalletIdle(taken.world.wallet.address), true, 'wallet is idle after aborted nonce read');
+    inNonceRead = false;
+    await native.source.observeBinding();
+  } finally {
+    inNonceRead = false;
+    release();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(native.calls.filter((name) => name === 'getAddressNonce').length, 0, 'no getAddressNonce starts after deadline');
+  assert.equal(await reader.getAddressNonce(taken.world.wallet.address), NONCE + 1, 'getAddressNonce without options still works');
+  assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: HASH, chainIdentity: IDENTITY } });
+
+  // The public chain reader forwards signal on getAddressNonce too and still works without options.
+  const pubCalls = [];
+  let holdPubBlock = true, pubBlockSignal, pubBlockRelease, pubBlockReached;
+  let holdPubNonce = false, pubNonceSignal, pubNonceRelease, pubNonceReached;
+  const pubBlockArrived = new Promise((resolve) => { pubBlockReached = resolve; });
+  const pubBlockGate = new Promise((resolve) => { pubBlockRelease = resolve; });
+  const pubNonceArrived = new Promise((resolve) => { pubNonceReached = resolve; });
+  const pubNonceGate = new Promise((resolve) => { pubNonceRelease = resolve; });
+  const abortableFetch = (_url, options) => new Promise((resolve, reject) => {
+    const { signal } = options;
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const { message } = JSON.parse(options.body).params[0];
+    pubCalls.push(message);
+    const finish = (response) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } }));
+    };
+    if (message === 'getBlockByNumber' && holdPubBlock) {
+      holdPubBlock = false;
+      pubBlockSignal = signal;
+      pubBlockReached();
+      pubBlockGate.then(() => finish({ number: 0, status: 'confirmed', hash: IDENTITY }));
+      return;
+    }
+    if (message === 'getAddressNonce' && holdPubNonce) {
+      holdPubNonce = false;
+      pubNonceSignal = signal;
+      pubNonceReached();
+      pubNonceGate.then(() => finish(NONCE + 1));
+      return;
+    }
+    finish(message === 'getBlockByNumber' ? { number: 0, status: 'confirmed', hash: IDENTITY } : NONCE + 1);
+  });
+  t.after(() => { pubBlockRelease(); pubNonceRelease(); });
+  const publicReader = createDemosPublicChainReader({ rpcUrl: 'https://rpc.invalid/', network: 'testnet', pinnedIdentity: IDENTITY, fetchImpl: abortableFetch });
+  const firstController = new AbortController();
+  const abortedDuringIdentity = publicReader.getAddressNonce(taken.world.wallet.address, { signal: firstController.signal });
+  abortedDuringIdentity.catch(() => {});
+  await pubBlockArrived;
+  firstController.abort(new Error('TEST-public-nonce-identity-abort'));
+  assert.equal(pubBlockSignal?.aborted, true, 'public reader aborted pinned identity check for getAddressNonce');
+  await assert.rejects(abortedDuringIdentity, { message: 'TEST-public-nonce-identity-abort' });
+  pubBlockRelease();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(pubCalls.filter((name) => name === 'getAddressNonce').length, 0, 'public reader starts no getAddressNonce after abort');
+  assert.equal(await publicReader.getAddressNonce(taken.world.wallet.address), NONCE + 1, 'public reader getAddressNonce without options still works');
+  holdPubNonce = true;
+  const secondController = new AbortController();
+  const abortedDuringNonce = publicReader.getAddressNonce(taken.world.wallet.address, { signal: secondController.signal });
+  abortedDuringNonce.catch(() => {});
+  await pubNonceArrived;
+  secondController.abort(new Error('TEST-public-nonce-abort'));
+  assert.equal(pubNonceSignal?.aborted, true, 'public reader aborted in-flight getAddressNonce');
+  await assert.rejects(abortedDuringNonce, { message: 'TEST-public-nonce-abort' });
+  pubNonceRelease();
 });
 
 test('a provider that mimics the local account answers is refused for a package-created service', async (t) => {

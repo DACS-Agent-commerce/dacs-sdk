@@ -1329,7 +1329,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (seen && pays(seen) && disposed) return { status: 'verified', evidence: { txHash: hash, nonce, chainIdentity } };
     }
     signal.throwIfAborted();
-    if (!slotProofEnabled || !(await chain.getAddressNonce(wallet) >= nonce)) return null;
+    if (!slotProofEnabled || !(await chain.getAddressNonce(wallet, { signal }) >= nonce)) return null;
     signal.throwIfAborted();
     const slot = await chain.findTransferAtNonce(wallet, nonce, { signal });
     if (slot?.status !== 'found') return null;

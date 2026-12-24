@@ -146,8 +146,7 @@ export const createPurchaseService = admitPublicFactory(createPublicPurchaseServ
 /** verifyDealPassive({service,accountId,operationId,stage,signal,timeoutMs}) returns a Promise of service.verifyDealPassive({accountId,operationId,stage,signal,timeoutMs}) for a service createPurchaseService built: exactly {status:'verified'|'unused'|'unavailable',stage,operationId} plus `evidence` when decisive. Optional `timeoutMs` is a whole number from 1 to 60,000 for this call only; omitted uses the service's `chainReadTimeoutMs`. It saves, signs and sends nothing. It rejects TypeError(passive_request_invalid) for a request that is not an object and TypeError(passive_service_invalid) for any other `service`, then the service's own refusals. */
 export async function verifyDealPassive(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('passive_request_invalid');
-  const serviceDescriptor = Object.getOwnPropertyDescriptor(request, 'service');
-  const service = serviceDescriptor && Object.hasOwn(serviceDescriptor, 'value') && serviceDescriptor.enumerable ? serviceDescriptor.value : undefined;
+  const { service } = request;
   if (!passiveServices.has(service)) throw new TypeError('passive_service_invalid');
   const rest = Object.create(Object.getPrototypeOf(request));
   for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(request))) {

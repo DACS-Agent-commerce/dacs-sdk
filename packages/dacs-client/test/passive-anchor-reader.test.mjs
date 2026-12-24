@@ -427,6 +427,26 @@ test('a per-call timeoutMs bounds only its own anchor read, refuses malformed va
     assert.equal(savedRows(w), rowsBefore, 'signalled long call leaves saved rows unchanged');
   });
 
+  await t.test('a late readClaimedCreate answer after abort starts no networkIdentity read', async () => {
+    let settle, reached;
+    const arrived = new Promise((resolve) => { reached = resolve; });
+    let identityReads = 0;
+    const lateService = createPurchaseService({
+      ...w.options,
+      protocol: bindHostStop({ ...w.protocol, readClaimedCreate: () => { reached(); return new Promise((resolve) => { settle = resolve; }); } }, w.options.stopped),
+      chain: { ...w.options.chain, networkIdentity: (...args) => { identityReads += 1; return w.options.chain.networkIdentity(...args); } },
+      admission: ADMISSION,
+    });
+    const controller = new AbortController();
+    const answer = lateService.verifyDealPassive({ ...request, signal: controller.signal });
+    await arrived;
+    controller.abort();
+    assert.deepEqual(await answer, unavailable(w), 'aborted during readClaimedCreate');
+    settle({ txHash: w.sent.hash, nonce: NONCE });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(identityReads, 0, 'a late readClaimedCreate answer starts no networkIdentity read');
+  });
+
   w.node.before = undefined;
   assert.deepEqual(await ask(w, { service }), verified(w));
 });
