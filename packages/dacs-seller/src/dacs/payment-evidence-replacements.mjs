@@ -4,6 +4,11 @@
 //
 // While its account number is unused, an ended CREATE is still read back: should the chain show it executed after all, it is the
 // address's one record again and nothing more is signed. Without a clear answer for it nothing new is signed either.
+//
+// An account number has one user, so one proof of a number answers for every CREATE signed with it. The proofs of ended CREATEs share
+// one time per payment claim; once it is used up they have no clear answer and the claim is held. The decision right before a new
+// signature takes no proof from before it: each is read again then.
+import { keptBytesAskWindow } from './payment-ask-turns.mjs';
 
 /** The state of a CREATE that the chain proves can never be executed. */
 export const NEVER_EXECUTED = 'never-executed';
@@ -33,16 +38,31 @@ export function neverExecutedAnswer(value) {
  * address may already have its record, so nothing is signed for it (`conflict`).
  */
 export function neverExecutedFate({ txHash, nonce }, { numberUsedBy, sameLogicalAddress }) {
-  if (sameLogicalAddress) return { alive: true, conflict: true, reason: `another write for the same address, ${numberUsedBy}, used the account number ${nonce} of the kept signed CREATE ${txHash}; nothing is signed again` };
+  if (sameLogicalAddress) return { alive: true, conflict: true, numberUsedBy, reason: `another write for the same address, ${numberUsedBy}, used the account number ${nonce} of the kept signed CREATE ${txHash}; nothing is signed again` };
   return { alive: false, neverExecuted: true, numberUsedBy, nonceFree: numberUsedBy === null,
     reason: `the kept signed CREATE ${txHash} (nonce ${nonce}) can never be executed: ${numberUsedBy === null ? 'its time on the chain is over and its account number is unused' : `transaction ${numberUsedBy} used its account number`}` };
 }
 
 /**
- * Creates the replacement records over the journal's open database `db` and its CREATE `table`. `readState(signed)` resolves the
- * chain's answer `{state}` for a kept CREATE, or undefined when it cannot be read. Every write runs in the caller's transaction.
+ * Creates the replacement records over the journal's open database `db` and its CREATE `table`. `readState(signed, timeoutMs)` resolves
+ * the chain's answer `{state}` for a kept CREATE, or undefined when it cannot be read in `timeoutMs` (`readTimeoutMs` by default), and
+ * `readAccountNonce()` the account's last used number, or null. Every write runs in the caller's transaction.
  */
-export function createReplacements({ db, table, now, readState }) {
+export function createReplacements({ db, table, now, readState, readAccountNonce, readTimeoutMs }) {
+  // What a payment claim has left of the time its proofs of ended CREATEs share, and the numbers it proved used by a write for another
+  // address (with the hash of that write) or unused (null). At a speed at which the proof of an unused number just fits `readTimeoutMs`,
+  // that of a used one takes a third of it: the time is enough for two of them before the operator is asked and again before the signature.
+  const claims = new WeakMap(), sharedMs = readTimeoutMs * 4 / 3;
+  function claimShare() {
+    const claim = keptBytesAskWindow(), share = claims.get(claim) ?? { leftMs: sharedMs, users: new Map() };
+    if (claim !== undefined) claims.set(claim, share);
+    return share;
+  }
+  async function readInShare(signed, share) {
+    if (share.leftMs <= 0) return undefined;
+    const from = performance.now();
+    try { return await readState(signed, Math.min(share.leftMs, readTimeoutMs)); } finally { share.leftMs -= performance.now() - from; }
+  }
   const createOf = (row) => ({ txHash: row.tx_hash, nonce: Number(row.nonce), signedTransaction: row.signed_transaction });
   // The live CREATE of an address, or null.
   function live(logicalAddress) {
@@ -64,20 +84,35 @@ export function createReplacements({ db, table, now, readState }) {
   }
 
   /**
-   * Reads the ended CREATEs `candidates` back, given the live CREATE `kept` of the address and its fate `checked` (null for none). One
-   * whose number another transaction used, or whose number the live one's proof just showed unused, cannot have been executed and is
-   * not read. Resolves `{read, landed, unclear}`: the hashes decided, the one the chain executed after all or null, and whether
-   * any other has no clear answer. An applied live CREATE is the record, so nothing is read then.
+   * Reads the ended CREATEs `candidates` back, newest first, given the live CREATE `kept` of the address and its fate `checked` (null for
+   * none). One whose number another transaction used, or whose number a proof of this call showed unused or used by another write, cannot
+   * have been executed and is not read. Beside a live CREATE that may still run, one above the account's last used number has not been
+   * executed: it has no clear answer and is not read. Resolves `{read, landed, unclear}`: the hashes decided, the one the chain executed
+   * after all or null, and whether any other has no clear answer. An applied live CREATE is the record, so nothing is read then.
+   * With `beforeSigning` false nothing is signed on the answer, so the numbers this claim already proved are not proven again.
+   * Without a live CREATE the newest one's proof decides the next signature: it has the full read time, all others share the claim's.
    */
-  async function readBack(candidates, kept, checked) {
-    const read = hashesOf(candidates);
+  async function readBack(candidates, kept, checked, beforeSigning = true) {
+    const read = hashesOf(candidates), share = claimShare(), users = new Map(beforeSigning ? [] : share.users);
+    // A proof showed the user of a number, or null while it is unused.
+    const proven = (nonce, { numberUsedBy }, sameLogicalAddress) => {
+      users.set(nonce, numberUsedBy);
+      if (!sameLogicalAddress) share.users.set(nonce, numberUsedBy);
+    };
+    if (checked?.numberUsedBy !== undefined) proven(kept.nonce, checked, checked.conflict);
     let unclear = false;
-    for (const signed of checked?.applied ? [] : candidates) {
-      if (!signed.numberUnused || (checked?.nonceFree && signed.nonce === kept.nonce)) continue;
-      const answer = await readState(signed);
-      if (answer?.state === 'applied') return { read, landed: signed.txHash, unclear: false };
+    const unread = checked?.applied ? [] : candidates.filter(({ numberUnused }) => numberUnused).reverse();
+    for (const [place, signed] of unread.entries()) {
+      const { txHash, nonce } = signed;
+      if (users.has(nonce) && users.get(nonce) !== txHash) continue;
+      if (checked?.alive && nonce > checked.accountNonce) { unclear = true; continue; }
+      const answer = await (kept === null && place === 0 ? readState(signed) : readInShare(signed, share));
+      if (answer?.state === 'applied') return { read, landed: txHash, unclear: false };
+      if (answer?.state === NEVER_EXECUTED) proven(nonce, answer, answer.sameLogicalAddress);
       if (answer?.state !== NEVER_EXECUTED || answer.sameLogicalAddress) unclear = true;
     }
+    // The decision before the signature makes these proofs again: without the time for that the operator is not asked.
+    if (!beforeSigning && share.leftMs < sharedMs / 2) unclear = true;
     return { read, landed: null, unclear };
   }
 
@@ -106,11 +141,14 @@ export function createReplacements({ db, table, now, readState }) {
 
   // The signed bytes the record of the address is read back with, or null: the live CREATE's, unless the chain executed an ended one
   // and not the live one. Both are signed for the same program address, so the live one's bytes would never recognize that program. A
-  // read: nothing is changed.
+  // CREATE above the account's last used number has not been executed; one whose number this claim proved can never be. Neither is read. A
+  // read: nothing is changed or signed on it.
   async function bytesToReadBack(logicalAddress) {
-    const kept = live(logicalAddress), candidates = ended(logicalAddress).filter(({ numberUnused }) => numberUnused);
-    const applied = candidates.length > 0 && kept !== null && (await readState(kept))?.state === 'applied';
-    const { landed } = await readBack(candidates, kept, { applied });
+    const { users } = claimShare(), kept = live(logicalAddress), unused = ended(logicalAddress).filter(({ numberUnused, nonce }) => numberUnused && !users.has(nonce));
+    const accountNonce = unused.length > 0 ? await readAccountNonce() : null, reached = ({ nonce }) => accountNonce === null || nonce <= accountNonce;
+    const candidates = unused.filter(reached), answer = candidates.length > 0 && kept !== null && reached(kept) ? await readState(kept) : undefined;
+    const checked = answer?.state === NEVER_EXECUTED ? neverExecutedFate(kept, answer) : { applied: answer?.state === 'applied' };
+    const { landed } = await readBack(candidates, kept, checked, false);
     return (candidates.find(({ txHash }) => txHash === landed) ?? kept)?.signedTransaction ?? null;
   }
 

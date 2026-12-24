@@ -31,7 +31,9 @@ const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 // The time each wallet call of the payment-evidence journal has. The longest, the proof that a kept CREATE can never be executed, makes
-// about 30 node reads, 17 of them blocks: 1.5 s for each. A signature and a send then end within the 90 s a payment claim keeps for them.
+// about 30 node reads, 17 of them blocks: 1.5 s for each. After the operator's answer a payment claim makes that proof once for the write
+// it replaces, and the proofs of all earlier ended writes share one time per claim (payment-evidence-replacements.mjs), so that at that
+// speed the proofs, a signature and a send end within the 90 s the claim keeps for them.
 const PAYMENT_EVIDENCE_READ_TIMEOUT_MS = 30 * 1_500;
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();

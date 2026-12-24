@@ -3,16 +3,21 @@
 // scripted chain (helpers/evidence-replacement-world.mjs); signatures, sends, records and deliveries are counted in every test.
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { closeAt, evidenceSeller, FIRST_BLOCK, overAt } from './helpers/evidence-replacement-world.mjs';
+import { completeWireEffect, DACS_SELLER_HTTP_PATHS, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { journalStore, lapsedAttempts, reserveEffect } from '../../../dist/wire/journal.js';
+import { closeAt, evidenceSeller, FIRST_BLOCK, overAt, slowNode } from './helpers/evidence-replacement-world.mjs';
 
 const { evidenceAdapter, evidenceOf, signText } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
 const { signatureDomainPrefix } = await import('../../dacs-client/src/dacs/transaction-signature-domain.mjs');
 const { openDurableWalletJournal } = await import('../../dacs-client/src/wallet/durable-journal.mjs');
 const { sha256Hex } = await import('@kynesyslabs/dacs');
 const { QUALIFIED_NODE_BUILDS } = await import('../src/devnet-demo/deployment-qualification.mjs');
+const { createPaymentAskTurns } = await import('../src/dacs/payment-ask-turns.mjs');
 const { openEvidenceJournal } = await import('./helpers/evidence-replacement-world.mjs');
 
 const CHILD = fileURLToPath(new URL('./helpers/evidence-replacement-child.mjs', import.meta.url));
@@ -300,6 +305,111 @@ test('a record signed before the switch of the signature form is held until the 
   const formOf = ({ hash, signature }) => ['', signatureDomainPrefix(1)].find((prefix) => signature.data === signText(`${prefix}${hash}`));
   assert.deepEqual(s.chain.broadcasts.map(formOf), ['', ...Array(3).fill(signatureDomainPrefix(1))]);
   assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 0, deliveries: 0 });
+});
+
+// The claims of one paid order on a slow node, with the times of the production host: 45 s for one wallet read, a lease of 300 s, and an
+// ask of the operator that ends 90 s before the lease does.
+const LEASE_MS = 300_000, ASK_MARGIN_MS = 90_000, WALLET_READ_MS = 45_000, SLOW_READ_MS = 1_400, HELD_READ_MS = 2_000;
+const HELD = 'wallet_journal_conflict', THREE_SIGNED = { signatures: 3, sends: 3, records: 0, deliveries: 0 }, DELIVERED = { signatures: 4, sends: 4, records: 1, deliveries: 1 };
+
+/**
+ * A seller whose order had its record replaced twice, with the third one over too: still live, or ended when `live` is false. Other writes
+ * took the numbers of the first `used` records. `claim(atAsk)` is one payment claim, with the agent's own reads around the journal's and
+ * `atAsk()` run while the operator is asked. It resolves `{ answer, ms, afterAskMs }`: how long it ran, and how long after the operator's
+ * answer (null when the operator was not asked).
+ */
+async function slowClaims(t, { live = true, used = 0 }) {
+  const s = await evidenceSeller(t, { readTimeoutMs: WALLET_READ_MS }), node = slowNode(t, s, SLOW_READ_MS);
+  const runPaymentClaim = createPaymentAskTurns({ keepMs: LEASE_MS, monotonic: () => node.now });
+  drops(s.chain);
+  for (let signed = 1; signed <= 3; signed += 1) {
+    await s.ask();
+    await closeAndAdvance(s);
+    if (signed <= used || (signed === 3 && !live)) await s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt: { outcome: 'sent', answer: s.order('a').answer } });
+    if (signed <= used) s.chain.spend();
+  }
+  assert.deepEqual(s.counts(), THREE_SIGNED);
+  lands(s.chain);
+  async function claim(atAsk = () => {}) {
+    const from = node.now;
+    let answeredAt = null;
+    s.approval.script.push(() => { atAsk(); answeredAt = node.now; });
+    const answer = await node.run(() => runPaymentClaim({ jobId: evidenceOf('a').jobId, asks: true, windowMs: () => from + LEASE_MS - ASK_MARGIN_MS - node.now }, async () => {
+      await node.reads(5);
+      const code = await s.ask('a', { recheck: () => node.reads(4) });
+      await node.reads(4);
+      return code;
+    }));
+    s.approval.script.length = 0;
+    return { answer, ms: node.now - from, afterAskMs: answeredAt === null ? null : node.now - answeredAt };
+  }
+  return { s, node, claim };
+}
+
+for (const { title, ...state } of [
+  { title: 'the third one live, all signed with one number' },
+  { title: 'the third one ended, all signed with one number', live: false },
+  { title: 'the third one live, the earlier numbers used by other writes', used: 2 },
+  { title: 'the third one ended, the earlier numbers used by other writes', used: 2, live: false },
+  { title: 'all three numbers used by other writes', used: 3 },
+]) {
+  test(`at 1.4 s per read a claim over a record replaced twice ends inside its lease and the time kept after the operator's answer: ${title}`, async (t) => {
+    const { s, claim } = await slowClaims(t, state);
+    const { answer, ms, afterAskMs } = await claim();
+    assert.equal(answer, 'submitted');
+    assert.ok(afterAskMs !== null && afterAskMs <= ASK_MARGIN_MS, `${afterAskMs} ms after the operator's answer`);
+    assert.ok(ms <= LEASE_MS, `${ms} ms in all`);
+    assert.deepEqual(s.counts(), DELIVERED);
+  });
+}
+
+// While the proof cannot be read, a live record whose bytes were closed is refused at its send, and an ended one before a new signature.
+for (const [third, live, refusal] of [['live', true, 'retained_transaction_invalid'], ['ended', false, HELD]]) {
+  test(`claims that a slow node holds end inside their lease and spend none of the 16 attempts, and the first ones on a faster node deliver once: the third record ${third}`, async (t) => {
+    const { s, node, claim } = await slowClaims(t, { live }), directory = mkdtempSync(join(tmpdir(), 'evidence-replacement-wire-'));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const operation = { seller: evidenceOf('a').writer, jobId: '01J8N4YV7YVYQ4DB7M8T4C7W0A', path: DACS_SELLER_HTTP_PATHS.payments };
+    const wire = openWireRequestJournal(directory, { leaseMs: LEASE_MS, clock: () => 1_793_102_400_000 + node.now });
+    // One buyer request: it takes the order's next attempt, and the claim gives it back without an outcome.
+    const request = async (number) => {
+      const effect = reserveEffect(journalStore(wire), { ...operation, key: sha256Hex(`key-${number}`), binding: sha256Hex('binding'), requestHash: sha256Hex(`request-${number}`) });
+      const { answer, ms } = await claim();
+      assert.ok(ms <= LEASE_MS, `claim ${number}: ${ms} ms`);
+      completeWireEffect(wire, effect, null);
+      return answer;
+    };
+    node.readMs = HELD_READ_MS;
+    const asked = s.approval.prepared.length;
+    for (let number = 1; number <= 20; number += 1) assert.equal(await request(number), refusal, `claim ${number}`);
+    assert.deepEqual([lapsedAttempts(wire, operation), s.approval.prepared.length, s.counts()], [0, asked, THREE_SIGNED]);
+    node.readMs = SLOW_READ_MS;
+    assert.deepEqual([await request(21), await request(22)], ['submitted', 'recorded']);
+    assert.deepEqual([lapsedAttempts(wire, operation), s.counts()], [0, DELIVERED]);
+  });
+}
+
+test('a claim whose shared time cannot cover the proofs again before the signature is held before the operator is asked', async (t) => {
+  const { s, node, claim } = await slowClaims(t, { used: 3 });
+  node.readMs = HELD_READ_MS;
+  const { answer, ms, afterAskMs } = await claim();
+  assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
+  assert.ok(ms <= LEASE_MS, `${ms} ms`);
+  node.readMs = SLOW_READ_MS;
+  assert.equal((await claim()).answer, 'submitted');
+  assert.deepEqual(s.counts(), DELIVERED);
+});
+
+test('the proofs that let a replacement be signed are made after the operator\'s answer: one that is unclear by then signs nothing', async (t) => {
+  const { s, claim } = await slowClaims(t, { used: 2 }), [first] = s.chain.broadcasts;
+  const { answer, afterAskMs } = await claim(() => {
+    s.chain.reply = (message, data) => (message === 'getTransactionStatus' && data.hash === first.hash ? { result: 500, response: null, require_reply: false, extra: null } : undefined);
+  });
+  assert.equal(answer, HELD);
+  assert.match(s.order('a').error.message, /no clear answer from the chain; nothing is signed again/);
+  assert.deepEqual([afterAskMs !== null, s.counts()], [true, THREE_SIGNED]);
+  s.chain.reply = () => undefined;
+  assert.equal((await claim()).answer, 'submitted');
+  assert.deepEqual(s.counts(), DELIVERED);
 });
 
 test('every qualified node build without referenceBlockRoom10 is matched by the proof\'s verified-build rule', () => {

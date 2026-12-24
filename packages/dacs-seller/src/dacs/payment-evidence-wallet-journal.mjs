@@ -107,7 +107,8 @@
 //    accepted, so a CREATE signed for an active fork is refused (wallet_sign_invalid).
 //    A `signatureChainId` option is refused (TypeError): no caller names the domain.
 //  Each read, signCreate and broadcast (not an approval wait) is given readTimeoutMs (default 10 s) to
-//  settle, and is passed { signal } to stop at the deadline. A signCreate that
+//  settle, and is passed { signal } to stop at the deadline; the reads of superseded CREATEs share
+//  one time per payment claim (payment-evidence-replacements.mjs). A signCreate that
 //  does not (wallet_sign_timeout) keeps nothing and frees the journal; a
 //  broadcast that does not (wallet_broadcast_timeout) leaves the kept CREATE
 //  live for reconcilePaymentEvidence, which answers `pending` for it.
@@ -440,18 +441,18 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const taken = kept.filter((row) => !row.nonce_free);
     return { live: live ? { signedTransaction: live.signed_transaction, txHash: live.tx_hash, nonce: Number(live.nonce) } : null, highestNonce: taken.length ? Number(taken.at(-1).nonce) : 0 };
   };
-  // Every wallet call has readTimeoutMs to settle. A call that does not is told to stop (its AbortSignal) and rejected with timedOut().
-  const withDeadline = async (call, timedOut) => {
+  // Every wallet call has readTimeoutMs to settle, or `ms`. A call that does not is told to stop (its AbortSignal) and rejected with timedOut().
+  const withDeadline = async (call, timedOut, ms = readTimeoutMs) => {
     const controller = new AbortController();
     let timer;
     try {
-      return await Promise.race([Promise.resolve().then(() => call(controller.signal)), new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(timedOut()); }, readTimeoutMs); })]);
+      return await Promise.race([Promise.resolve().then(() => call(controller.signal)), new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(timedOut()); }, ms); })]);
     } finally { clearTimeout(timer); }
   };
   // A wallet read with a deadline, given its signal: a throw, a timeout or an answer of another shape is null.
-  const read = async (call, accept) => {
+  const read = async (call, accept, ms) => {
     try {
-      const value = accept(await withDeadline((signal) => call(signal), () => new Error('timed out')));
+      const value = accept(await withDeadline((signal) => call(signal), () => new Error('timed out'), ms));
       return value === null ? { cause: 'answered no valid value' } : { value };
     } catch (error) { return { cause: reason(error) }; }
   };
@@ -495,36 +496,38 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       } finally { await approval.release(); }
     } catch (error) { if (!invoking) marked?.withheld(); throw error; }
   }
-  const readState = (signed) => read((signal) => readTransactionState({ txHash: signed.txHash, signedTransaction: signed.signedTransaction, nonce: signed.nonce }, { signal }), (value) => {
+  const readState = (signed, ms) => read((signal) => readTransactionState({ txHash: signed.txHash, signedTransaction: signed.signedTransaction, nonce: signed.nonce }, { signal }), (value) => {
     if (TX_STATES.has(value)) return { state: value, checkedThroughBlock: null };
     return object(value) && TX_STATES.has(value.state) ? { state: value.state, checkedThroughBlock: nonceOf(value.checkedThroughBlock, 0) } : neverExecutedAnswer(value);
+  }, ms);
+  const readAccount = () => read((signal) => readAccountNonce({ signal }), (value) => {
+    const nonce = nonceOf(object(value) ? value.nonce : value, 0);
+    return nonce === null ? null : { nonce, blockHeight: object(value) ? nonceOf(value.blockHeight, 0) : null };
   });
-  const replacements = createReplacements({ db, table, now, readState: async (signed) => (await readState(signed)).value });
+  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (signed, ms) => (await readState(signed, ms)).value,
+    readAccountNonce: async () => (await readAccount()).value?.nonce ?? null });
   // Read the nonce snapshot before the transaction index. The latter must
   // have indexed at least that snapshot, closing the nonce-before-tx-row race.
   async function fate(signed) {
-    const account = await read((signal) => readAccountNonce({ signal }), (value) => {
-      const nonce = nonceOf(object(value) ? value.nonce : value, 0);
-      return nonce === null ? null : { nonce, blockHeight: object(value) ? nonceOf(value.blockHeight, 0) : null };
-    });
+    const account = await readAccount(), accountNonce = account.value?.nonce;
     const state = await readState(signed);
     // Execution is authoritative even if the account nonce is stale or unreadable.
     if ('value' in state && state.value.state === 'applied') return { alive: true, applied: true };
     if (state.value?.state === NEVER_EXECUTED) return neverExecutedFate(signed, state.value);
     if (!('value' in account)) return { alive: true, reason: `the account nonce could not be read: ${account.cause}` };
-    if (!('value' in state)) return { alive: true, reason: `the kept CREATE's state could not be read: ${state.cause}` };
+    if (!('value' in state)) return { alive: true, accountNonce, reason: `the kept CREATE's state could not be read: ${state.cause}` };
     const fenced = account.value.blockHeight !== null && state.value.checkedThroughBlock !== null && state.value.checkedThroughBlock >= account.value.blockHeight;
     // While its nonce is free the CREATE stays alive, however far the node has not found it.
-    if (account.value.nonce < signed.nonce || state.value.state !== 'absent') return { alive: true };
-    if (!fenced) return { alive: true, reason: 'the kept CREATE has no complete absence observation through the account nonce snapshot' };
+    if (accountNonce < signed.nonce || state.value.state !== 'absent') return { alive: true, accountNonce };
+    if (!fenced) return { alive: true, accountNonce, reason: 'the kept CREATE has no complete absence observation through the account nonce snapshot' };
     return { alive: false, reason: `the kept signed CREATE ${signed.txHash} (nonce ${signed.nonce}) is not executed through block ${state.value.checkedThroughBlock} and the account nonce is ${account.value.nonce}; it can no longer be executed` };
   }
   // The fate of the address's live kept CREATE, read before the writer lock is
   // taken so a slow node does not hold it. It is a hint for one transaction:
   // `undefined` when nothing is live, the address holds a write above the
   // ceiling (keptFor refuses it under the lock before any wallet read), or the
-  // file is busy at this moment, which leaves the read to the lock holder.
-  async function observeFate(input) {
+  // file is busy at this moment, which leaves the read to the lock holder. `signs` is whether that transaction may sign anew.
+  async function observeFate(input, signs) {
     if (!object(input) || typeof input.logicalAddress !== 'string') return undefined;
     let live, ended;
     try {
@@ -533,7 +536,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       ended = replacements.ended(input.logicalAddress);
     } catch (error) { if (error.code === 'SQLITE_BUSY') return undefined; throw error; }
     const checked = live ? await fate(live) : null;
-    return { txHash: live?.txHash, checked, ended: await replacements.readBack(ended, live, checked) };
+    return { txHash: live?.txHash, checked, ended: await replacements.readBack(ended, live, checked, signs) };
   }
   // The signature domain the node's getNetworkInfo answer selects, read on each call
   // (a fork can activate while a CREATE is kept). Anything but a readable answer
@@ -545,9 +548,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     catch (cause) { throw Object.assign(new Error(`the node's signature domain could not be read: ${reason(cause)}`, { cause }), { code: 'wallet_signature_domain_unreadable' }); }
   }
   // Runs `change({ signatureDomain, observedFate })` under the writer lock, after the node was read for it.
-  async function lockedAfterObserving(input, change) {
+  async function lockedAfterObserving(input, change, signs = true) {
     const signatureDomain = await readSignatureDomain();
-    const observedFate = await observeFate(input);
+    const observedFate = await observeFate(input, signs);
     return locked(() => change({ signatureDomain, observedFate }));
   }
   // The live kept CREATE after its fate is known; one that can no longer be
@@ -606,7 +609,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // Runs `change(observed, ahead)` under the writer lock. When it needs a new signature the journal approves ahead for, that
   // round is rolled back, the approval is asked with no lock held, and a second round runs with it; an unused hold is released.
   async function keptWithApproval(input, permit, change) {
-    try { return await lockedAfterObserving(input, (observed) => change(observed, null)); }
+    try { return await lockedAfterObserving(input, (observed) => change(observed, null), !approvesAhead); }
     catch (error) { if (!(error instanceof ApprovalNeeded)) throw error; }
     approvalWait.throwIfAborted();
     permit();

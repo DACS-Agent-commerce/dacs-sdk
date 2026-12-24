@@ -1547,8 +1547,13 @@ must send the public `Host`, or it is answered 421.
   anew, with a higher nonce. A read that fails, times out (`readTimeoutMs`,
   10 s by default; the production wallet session gives 45 s, because its proof
   that a CREATE can never be executed makes about 30 node reads in one call) or
-  answers anything else never supersedes it. Timeouts and malformed
-  replies stay held. A complete name/native-address miss can ask only the
+  answers anything else never supersedes it. In one payment claim an account
+  number is proven once for every CREATE signed with it, and again right before
+  a new signature. The proofs of superseded CREATEs share 4/3 of `readTimeoutMs`
+  per claim, except the newest one's while none is live, and at most half of
+  that before the operator is asked; beyond it nothing is signed, the claim
+  answers `held` and spends no attempt.
+  Timeouts and malformed replies stay held. A complete name/native-address miss can ask only the
   retained owning journal; the miss alone never authorizes a send.
 
   SR-2 readback and the core Demos write-evidence checks support only the
