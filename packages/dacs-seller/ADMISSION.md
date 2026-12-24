@@ -157,9 +157,11 @@ complete empty set. Each call reads the node again with a fresh nonce; nothing
 is cached. A failed read never becomes an empty list. It rejects with an
 `enrollment_*` refusal: a bad signature, another signer, nonce, claim, Listing
 pin, chain or block, a malformed or oversized answer, a timeout, a changed
-connection, a closed reader or an unavailable node. When the session admission
-reads it on a first presentation, that rejection becomes
-`session_admission_unavailable` (503) with the enrollment refusal as its cause.
+connection, a closed reader or an unavailable node. A call made while another
+network than the one the reader was opened under is active rejects
+`network_profile_mismatch`, and nothing is sent. When the session admission
+reads it on a first presentation, either rejection becomes
+`session_admission_unavailable` (503) with that refusal as its cause.
 No presentation is accepted, and no purchase step signs or sends anything.
 enrollment-host.test.mjs covers this path.
 
