@@ -54,7 +54,8 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  *    verified), its unique authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies
  *    'never-transmitted' and `currentAuthorization()` answering true. A row that kept no signed bytes (an intent only, as when a process
  *    was killed while the node held the first confirmation request) is refused `not_resumable`: only the anchor's own retained signed
- *    CREATE is sent. It then releases the earlier attempt's unsent sign lines of the recorded request (`releaseRecordedUnsent`).
+ *    CREATE is sent. A CREATE whose approval ended as never executed is refused `not_resumable` too (assertMayRun). It then releases
+ *    the earlier attempt's unsent sign lines of the recorded request (`releaseRecordedUnsent`).
  * 2. With no lock held, it asks for a new approval of that request as an ahead ask of the operation, so the operator may take
  *    minutes while other writes go on. An ask that ends undecided refuses `approval_ask_expired` (it expired) or `operation_closed`
  *    (the seller stopped, or the operation closed, as when `currentAuthorization()` stops answering true while it waits).
@@ -131,6 +132,8 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();
+  // Read again, as the reconciliation may have ended the approval just now.
+  assertMayRun(await approvalsOf(anchor, retained, projection));
   let generation;
   try { generation = await anchor.qualify({ phase: 'recovery' }); } catch (cause) { (QUALIFICATION_READ_FAILURES.has(cause?.details) ? refuseUnread : refuse)('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
   const { status, cause } = await anchor.withheldReopen.eligibility(scope);
@@ -239,15 +242,26 @@ function assertRetainedScope(anchor, explicit, scope, retained, projection, { ex
 // fees); identical lines count once, and none, different ones or an unreadable ledger refuse approval_bytes_mismatch. Resolves
 // { request, approvalHash } of that approval.
 async function assertApprovedCreate(anchor, retained, projection) {
-  const mismatch = (message, cause) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
-  const unread = (message, cause) => refuseUnread('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
-  if (typeof anchor.approvedCreateRequests !== 'function') mismatch('this seller has no record of approved CREATE requests');
-  let approved;
-  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { unread('the recorded approvals cannot be read', cause); }
-  const matches = approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
-  if (matches.length === 0) mismatch('no recorded approval is of exactly this signed CREATE and its fees');
-  if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) mismatch('the recorded approvals of this signed CREATE differ');
+  const matches = await approvalsOf(anchor, retained, projection);
+  if (matches.length === 0) approvalMismatch('no recorded approval is of exactly this signed CREATE and its fees');
+  if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) approvalMismatch('the recorded approvals of this signed CREATE differ');
   return { request: matches[0].request, approvalHash: matches[0].approvalHash };
+}
+
+const approvalMismatch = (message) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`);
+
+// The recorded approvals of exactly this signed CREATE.
+async function approvalsOf(anchor, retained, projection) {
+  if (typeof anchor.approvedCreateRequests !== 'function') approvalMismatch('this seller has no record of approved CREATE requests');
+  let approved;
+  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { refuseUnread('approval_bytes_mismatch', 'the recorded approvals cannot be read; nothing was sent', {}, cause); }
+  return approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
+}
+
+// The one ledger line that ends an approval as never executed frees its account number and refuses its signature here, in every process
+// that opens the directory. An approval matches a CREATE by its account number and timestamp too, so it refuses no later signature.
+function assertMayRun(approvals) {
+  if (approvals.some(({ neverRuns }) => neverRuns)) refuse('not_resumable', 'the chain proved that the retained CREATE can never run, and its account number is free; nothing was sent', { reason: 'never-executed' });
 }
 
 function approvedRequestMatches(anchor, request, retained, projection) {

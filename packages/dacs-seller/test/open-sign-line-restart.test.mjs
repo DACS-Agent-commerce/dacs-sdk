@@ -4,6 +4,7 @@
 // is told why, and no second signature is made on its number.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -219,6 +220,39 @@ test('a running seller frees the number of a write whose confirmation is lost on
   assert.deepEqual([signatures.length, seller.sent().length], [2, 1]);
   assert.deepEqual(signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome), ['never-executed', 'spent']);
   assert.deepEqual(signLines(files.directory).signed.map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce), [1, 1]);
+});
+
+for (const [answers, reply] of [
+  ['confirms the write', () => undefined],
+  ['refuses the write', ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST-answer', gas_operation: null, transaction: body.params[0].data } }))],
+]) test(`a late answer that ${answers} of a freed number changes nothing: no send, no line opened and none ended, and a retry of that write gives the node nothing`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files), chain = {}, limit = new AbortController();
+  let answerLate, answered = false;
+  const late = new Promise((resolve) => { answerLate = resolve; }), limited = t.mock.method(AbortSignal, 'timeout', () => limit.signal);
+  // The confirmation request reaches its time limit with no answer; the node answers it when the test says so.
+  replyTo(seller.node, 'confirmTx', async (row) => {
+    limit.abort(new DOMException('TEST the time limit has passed', 'TimeoutError'));
+    limited.mock.restore();
+    await late;
+    answered = true;
+    return reply(row);
+  });
+  assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([openLines(files.directory).map(({ walletAsked }) => walletAsked), answered], [[true], false], 'the line is held, and the request has ended without its answer');
+  replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
+  for (chain.head of [12, 28]) await writeKind(seller, 'commitment', JOBS[1]);
+  const seen = () => [createHash('sha256').update(ledgerText(files)).digest('hex'), signatures.length, seller.node.confirms.length, seller.sent(), signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome)], before = seen();
+  assert.deepEqual(before.slice(1), [2, 2, ['FinalityCommitmentRecord'], ['never-executed', 'spent']], 'the number is freed, and the next write used it');
+  answerLate();
+  await new Promise(setImmediate);
+  assert.equal(answered, true);
+  assert.deepEqual(seen(), before);
+  // The wallet's history holds the signature of the write, so what a retry signs at the next number is refused before the node gets it.
+  const retry = await writeKind(seller, 'commitment');
+  assert.equal(retry.status, 'indeterminate');
+  assert.match(retry.reason, /it was not broadcast$/);
+  assert.deepEqual([seller.node.confirms.length, seller.sent(), openLines(files.directory)], [...before.slice(2, 4), []]);
+  assert.deepEqual(seen()[4], [...before[4], 'wallet-released']);
 });
 
 for (const [what, options, signed] of [

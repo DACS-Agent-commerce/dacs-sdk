@@ -184,7 +184,7 @@ export function parsePolicyLedger(text){
       if(Object.hasOwn(row,'reservationId')){
         const reservation=byReservationId.get(row.reservationId);
         if(!reservation?.policy||reservation.decision!=='approved'||reservation.approvalHash!==row.approvalHash||reservation.outcome!==null||row.recordedAt<reservation.recordedAt||reservation.attemptId!==(row.attemptId??null))malformed();
-        reservation.outcome=row.outcome;reservation.completedAt=row.recordedAt;
+        reservation.outcome=row.outcome;reservation.completedAt=row.recordedAt;if(row.reason==='never-executed')reservation.neverRuns=true;
       // An attempt with no confirmed reservation can only be released.
       }else if(!attempt||attempt.reservation||row.outcome!=='released'||!Object.hasOwn(row,'reason'))malformed();
       if(attempt){attempt.outcome=row.outcome;attempt.reason=row.reason??null;}
@@ -605,7 +605,8 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * while that attempt is open and unsigned in its ledger, for the same bytes; otherwise it is false and writes
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
- * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included.
+ * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included. One that ended
+ * never-executed has `neverRuns: true` too: no signature given for that request can run, and none may be sent.
  * Retained payment-evidence authorizations (composeSellerApproval's approve.retained) are sign lines marked
  * retained:true, held by ledger id until settleById: authorizeRetained(request) resolves {ledgerId, requestText} (the
  * open one for exactly these bytes, else a new marked sign line), or {waiver} for a refusal manual approval may waive,
@@ -1141,7 +1142,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // A refusal, a waiver answer and an open attempt are no approval; the parser has checked each line's hash.
   const approvedCreateRequests=async({seller,address,sourceBinding})=>(await readPolicyLedger(evidencePath)).rows
     .filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
-    .map(row=>({request:row.request,approvalHash:row.approvalHash}));
+    .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
   // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends. It releases
