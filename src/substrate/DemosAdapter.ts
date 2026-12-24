@@ -32,6 +32,7 @@ import {
 } from "../identity/index.js";
 import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.js";
 import { AnchorWaitError } from "./AnchorWaitError.js";
+import { isDemosChainId } from "../canonical/demosChainId.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
@@ -1078,7 +1079,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (this.chainIdentity) return this.chainIdentity;
     const node = await readDemosChainCall(this.config.rpc, "getChainIdentity");
     if (node !== undefined && (!isJsonObject(node) ||
-        !(node.chainId === null || typeof node.chainId === "string") ||
+        !isDemosChainId(node.chainId) ||
         typeof node.genesisHash !== "string" || !node.genesisHash.trim() ||
         typeof node.genesisDataHash !== "string" || !node.genesisDataHash.trim())) {
       throw new DemosChainIdentityError("chain_identity_invalid");
@@ -1088,7 +1089,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const genesisHash = await this.readGenesisHash();
     const identity: DemosChainIdentity = {
-      chainId: isJsonObject(node) ? node.chainId as string | null : null,
+      chainId: isJsonObject(node) ? node.chainId as DemosChainIdentity["chainId"] : null,
       genesisHash,
       genesisDataHash: isJsonObject(node) ? (node.genesisDataHash as string).trim().toLowerCase() : null,
       source: node === undefined ? "genesis-read" : "node-call",
@@ -1096,7 +1097,7 @@ export class DemosAdapter implements SubstrateAdapter {
     const expected = this.config.expectedIdentity;
     if ((isJsonObject(node) && (node.genesisHash as string).trim().toLowerCase() !== genesisHash) ||
         (expected && expected.genesisHash.trim().toLowerCase() !== genesisHash) ||
-        (expected?.chainId !== undefined && expected.chainId !== identity.chainId) ||
+        (expected?.chainId !== undefined && (!isDemosChainId(expected.chainId) || expected.chainId !== identity.chainId)) ||
         (this.config.chainIdentity !== undefined && this.config.chainIdentity.trim().toLowerCase() !== genesisHash)) {
       throw new DemosChainIdentityError("chain_identity_mismatch");
     }

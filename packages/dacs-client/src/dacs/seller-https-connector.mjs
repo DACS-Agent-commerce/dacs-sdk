@@ -7,9 +7,11 @@
 // state decides who may still act: after a deadline or any refusal it is dead, its
 // request, response and socket are destroyed, and a late DNS, TLS or callback
 // result finds it dead and does nothing.
+import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { isDacsPublicAddressV1, resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
+import { activeRig } from '../util/network-selection.mjs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS, findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 
 /** The most DNS answers one lookup may return; the list is checked before it is processed. */
@@ -170,7 +172,7 @@ function ipv6IdentityCheck(literal) {
 function requestOptions({ url, path, method, headers, maxResponseHeaderBytes }, address) {
   const hostname = url.hostname.replace(/^\[(.*)\]$/, '$1');
   return Object.freeze({
-    protocol: 'https:', hostname, port: url.port === '' ? HTTPS_PORT : Number(url.port), path, method, headers,
+    protocol: url.protocol, hostname, port: url.port === '' ? (url.protocol === 'http:' ? 80 : HTTPS_PORT) : Number(url.port), path, method, headers,
     agent: false, servername: isIP(hostname) === 0 ? hostname : undefined, rejectUnauthorized: true,
     maxHeaderSize: maxResponseHeaderBytes, lookup: pinnedLookup(address),
     ...(isIP(hostname) === 6 ? { checkServerIdentity: ipv6IdentityCheck(hostname) } : {}),
@@ -239,8 +241,9 @@ function readResponse(res, call, attempt) {
 
 function watchHandshake(socket, req, call, attempt) {
   attempt.adopt(socket);
-  attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
-  attempt.listen(socket, 'secureConnect', () => {
+  const tls = call.url.protocol === 'https:';
+  if (tls) attempt.listen(socket, 'connect', () => { attempt.phase = 'tls'; });
+  attempt.listen(socket, tls ? 'secureConnect' : 'connect', () => {
     transmitAfterPrepare(req, call, attempt).catch((error) => attempt.fail(new SellerHttpsConnectorError(attempt.phase, 'other', 'transmit step failed', error)));
   });
 }
@@ -257,6 +260,12 @@ function openRequest(call, address, request, attempt) {
 async function begin(options, { resolveHost, request }, attempt) {
   const call = checkCall(options);
   attempt.startDeadline(call.deadlineMs);
+  // checkCall matched the exact profile seller origin. Dial only that literal
+  // IP, with normal certificate verification on HTTPS and no resolver or proxy.
+  if (activeRig()) {
+    const address = call.url.hostname.replace(/^\[(.*)\]$/, '$1');
+    return openRequest(call, address, call.url.protocol === 'http:' ? http.request : request, attempt);
+  }
   attempt.phase = 'resolve';
   const answers = await lookupAnswers(resolveHost, call.url.hostname);
   attempt.phase = 'admit';
