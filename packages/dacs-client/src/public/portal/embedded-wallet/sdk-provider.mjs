@@ -614,14 +614,14 @@ const MAX_CONFIRMATION_ATTRS_BYTES = 256;
 const MAX_CONFIRMATION_ATTRS_FEE_DIGITS = 64;
 
 /**
- * Return the signed transaction from a node confirmation's `data`, or `null` when malformed.
- * Under a rig profile (`rig` truthy), validates and strips the node's bounded `attrs` field;
- * without a profile, refuses any `attrs` field and returns an unmodified transaction unchanged.
+ * Return the transaction a node confirmation's `data` carries, for the caller to compare with the signed bytes.
+ * Without a profile it is returned as the node sent it, whatever its members. Under a rig profile (`rig` truthy)
+ * the node's bounded `attrs` field is validated and stripped, and a malformed transaction is `null`.
  */
 export function confirmationTransaction(data, rig = false) {
   const tx = data?.transaction;
+  if (!rig) return tx;
   if (!isPlainObject(tx)) return null;
-  if (!rig) return Object.hasOwn(tx, 'attrs') ? null : tx;
   const reference = tx.content?.reference_block;
   if (!Number.isSafeInteger(reference) || reference < 0 || Object.is(reference, -0)
     || !Object.is(data.reference_block, reference)) return null;

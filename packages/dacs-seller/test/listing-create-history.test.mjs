@@ -65,6 +65,13 @@ test('on rerun each Listing CREATE history state takes its action for its egress
   for (const [label, [records, expected]] of Object.entries(cases)) assert.deepEqual(retainedCreateAction({ signed: { tx }, records }), expected, label);
 });
 
+test('a confirmation of a Listing CREATE signed with its own attrs is usable for exactly those bytes', () => {
+  const own = { ...tx, attrs: { note: 'TEST-own-attrs' } };
+  const action = (transaction) => retainedCreateAction({ signed: { tx: own }, records: [signed(), record('confirm-started', 'p1'), acknowledged('p1', transaction)] });
+  assert.deepEqual(action(own), DISPATCH);
+  for (const other of [tx, { ...tx, attrs: { note: 'TEST-other-attrs' } }, null]) assert.deepEqual(action(other), unresolved('confirmation-not-usable'), JSON.stringify(other));
+});
+
 test('a Listing CREATE the client held right after its signature, with nothing after the held pass, takes its one first send; with anything after it, a possible broadcast is read back, an unsure confirmation is unresolved and everything else stays held without asking', () => {
   const heldPass = [signed(), record('signed-held', 'p1', { cause: { code: 'seller_stopped' } })];
   const HELD = { code: 'listing_publication_held', detail: 'outcome_unknown' };

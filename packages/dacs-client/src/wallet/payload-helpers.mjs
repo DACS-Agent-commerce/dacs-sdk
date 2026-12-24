@@ -62,8 +62,8 @@ const MAX_CONFIRMATION_ATTRS_FEE_DIGITS = 64;
 
 export function confirmationTransaction(data, rig = false) {
   const tx = data?.transaction;
+  if (!rig) return tx;
   if (!isPlainObject(tx)) return null;
-  if (!rig) return Object.hasOwn(tx, 'attrs') ? null : tx;
   const reference = tx.content?.reference_block;
   if (!Number.isSafeInteger(reference) || reference < 0 || Object.is(reference, -0)
     || !Object.is(data.reference_block, reference)) return null;

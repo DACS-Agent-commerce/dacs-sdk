@@ -111,7 +111,7 @@ function completeIds(text) {
   for (const line of text.split('\n').slice(0, -1)) {
     let parsed;
     try { parsed = JSON.parse(line); } catch { continue; /* an incomplete line is skipped */ }
-    const { admissionId } = readEvidence(parsed);
+    const { admissionId } = readEvidence(parsed) ?? {};
     if (HASH.test(admissionId ?? '')) ids.add(admissionId);
   }
   return ids;

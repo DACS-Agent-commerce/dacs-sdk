@@ -421,15 +421,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const byAddress = new Map();
   const inFlight = new Set();
   const network = rememberNetwork(), rigSelection = selectedRig();
-  const trackedWrite = (work) => {
-    if (closed) return Promise.reject(Object.assign(new Error('the native transport is closed'), { code: 'transport_closed' }));
-    let task;
-    try { task = trackNetworkWrite(network, rigSelection, work); }
-    catch (error) { return Promise.reject(error); }
-    inFlight.add(task);
-    void task.then(() => inFlight.delete(task), () => inFlight.delete(task));
-    return task;
-  };
+  // A write is drained by close() like every other call, and also tracked by the selected network's scope.
+  const trackedWrite = (work) => tracked(() => trackNetworkWrite(network, rigSelection, work));
   const stepListeners = new Set(), resendListeners = new Set(), writeProofs = new Map();
   const step = (tx, name, phase, started) => {
     const op=tx?.content?.data?.[1], fields={timestampMs:now(),step:name,phase,hash:tx.hash,writer:tx.content.from,nonce:tx.content.nonce,jobId:op?.data?.jobId ?? op?.metadata?.artifactBinding?.jobId ?? null,artifactKind:op?.metadata?.artifactKind ?? 'native-transfer'};
@@ -962,7 +955,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   function signedTransaction(body, headers) {
     const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : confirmationTransaction(call.data?.response?.data, Boolean(activeRig()));
-    if (tx && Object.hasOwn(tx, 'attrs')) fail('signed_bytes_changed','node attributes cannot be part of the signed transaction');
+    if (activeRig() && tx && Object.hasOwn(tx, 'attrs')) fail('signed_bytes_changed','node attributes cannot be part of the signed transaction');
     const c=tx?.content;
     const native=c?.type === 'native' && c.data?.[0] === 'native' && c.data?.[1]?.nativeOperation === 'send' && Array.isArray(c.data[1].args) && c.data[1].args.length === 2 && c.data[1].args[0] === c.to;
     const op=c?.data?.[1];

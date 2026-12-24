@@ -15,7 +15,7 @@ import { createPaymentEvidenceWalletJournal } from '../src/dacs/payment-evidence
 import { publishListingStage, readListingPublication } from '../src/cli/listing-publication-record.mjs';
 import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
 import { readOpenOrders } from '../src/cli/doctor-reports.mjs';
-import { createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-listing-admission.mjs';
+import { TESTNET_ADMISSION_LOG_FILE, createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-listing-admission.mjs';
 import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
 import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE } from '../src/cli/config.mjs';
 import { main } from '../src/cli/main.mjs';
@@ -199,6 +199,23 @@ test('saved seller records carry the rig stamp and refuse mismatched networks in
       (err) => err.code === 'rig_profile_invalid' && err.reason === 'read_only');
   }, silentStderr());
   assert.deepEqual(snapshotTree(rigDir), beforeRefusals);
+});
+
+test('without a profile the admission log skips a line that holds no record and still finds every record after it; a profile refuses such a line', async (t) => {
+  const node = await fakeNode(t);
+  const dataDirectory = makeTempDir(t), path = join(dataDirectory, TESTNET_ADMISSION_LOG_FILE);
+  const record = (digit) => ({ admissionId: digit.repeat(64), listingCanonical: '{}' });
+  const lines = ['null', '7', '"TEST"', '[]', '{"admissionId":"TEST-torn', JSON.stringify(record('a'))];
+  writeFileSync(path, `${lines.join('\n')}\n`, { mode: 0o600 });
+  const log = createTestnetListingAdmissionLog({ dataDirectory });
+  await log.append(record('a'));
+  assert.deepEqual(readFileSync(path, 'utf8').split('\n'), [...lines, ''], 'the kept record is found, so nothing is appended');
+  await log.append(record('b'));
+  assert.deepEqual(readFileSync(path, 'utf8').split('\n'), [...lines, JSON.stringify(record('b')), '']);
+
+  writeFileSync(path, 'null\n', { mode: 0o600 });
+  await withRigProfile(node.options.out, () => assert.rejects(createTestnetListingAdmissionLog({ dataDirectory }).append(record('a')), /network_profile_mismatch/), silentStderr());
+  assert.equal(readFileSync(path, 'utf8'), 'null\n');
 });
 
 test('read-only CLI commands (status, backup, doctor, approvals list) leave the shop folder byte-identical under a rig profile', async (t) => {

@@ -65,7 +65,10 @@ const QUALIFICATION_PUBLICATIONS = Object.freeze(['settlementPublication', 'deli
  * Returns the transaction as signed from a node confirmation's `data`, or `null` when malformed.
  * Resolves the active rig profile per call: validates and strips `attrs` under a profile, and refuses `attrs` without one.
  */
-export function confirmationTransaction(data) { return projectConfirmationTransaction(data, Boolean(activeRig())); }
+export function confirmationTransaction(data) {
+  const rig = Boolean(activeRig()), tx = projectConfirmationTransaction(data, rig);
+  return rig || (tx !== null && typeof tx === 'object' && !Array.isArray(tx) && !Object.hasOwn(tx, 'attrs')) ? tx : null;
+}
 
 /** Makes the context of a job pass for `effectPass({..., context})`; see `pass-context.mjs`. */
 export { passContext } from './pass-context.mjs';
