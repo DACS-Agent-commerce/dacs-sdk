@@ -124,11 +124,12 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
  * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
  * throws TypeError while a trace hold or stop is armed.
+ * `acquireLock(directory)` takes the first lock, in place of the seller's own, for a test of two processes on one directory.
  * `t.after` closes the world's current stages and releases its current lock.
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null } = {}) {
+  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null, acquireLock = acquireSellerStateLock } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
   if (manualOperator !== null) {
@@ -172,7 +173,7 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
   };
   await openPort(world.options);
   if (nodeScript) node.reply = nodeScript;
-  const lock = await acquireSellerStateLock(directory);
+  const lock = await acquireLock(directory);
   // Cleanup reads the world's current stages and lock, which a restart replaces.
   t.after(async () => { setPurchaseAdmission('held'); try { await world.stages.close(); } finally { world.lock.release(); } });
   world.lock = lock;

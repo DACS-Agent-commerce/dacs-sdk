@@ -22,6 +22,25 @@ export function nodeTransactionAnswer(signed, members = {}) {
 }
 
 /**
+ * The content of a native payment as demosdk signs it: `amount` as text, no reference block, and one number edit for
+ * `account`, the address of the ed25519 key, by default `from`.
+ */
+export function nativePaymentContent({ from, to, amount, nonce, timestamp, account = from }) {
+  return { type: 'native', from, to, amount, data: ['native', { nativeOperation: 'send', args: [to, amount] }], nonce, timestamp,
+    transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null }, from_ed25519_address: account,
+    gcr_edits: [{ type: 'nonce', operation: 'add', account, amount: 1, txhash: '', isRollback: false }] };
+}
+
+/**
+ * The transaction `content` with its true hash and an ed25519 signature over `prefix` and that hash. `signHex` signs a text and
+ * returns 0x hex; without `prefix` the signature is over the hash alone.
+ */
+export function signedTransaction(content, signHex, prefix = '') {
+  const hash = createHash('sha256').update(JSON.stringify(content)).digest('hex');
+  return { hash, content, signature: { type: 'ed25519', data: signHex(`${prefix}${hash}`) } };
+}
+
+/**
  * The `/storage-program/<address>` body of the program the signed CREATE `signed` made: its public members, and no
  * transaction. `members` replaces or adds members of the body.
  */

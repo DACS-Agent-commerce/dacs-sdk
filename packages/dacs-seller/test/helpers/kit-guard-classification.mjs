@@ -42,6 +42,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
   // One read-only TLS connection to a public origin; it signs and writes nothing.
   'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
+  'src/cli/held-write-report.mjs': { effect: {}, pure: ['readHeldWrite'] },
   'src/cli/report-limits.mjs': { effect: {}, pure: ['filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
   'src/cli/status.mjs': { effect: {}, pure: ['runStatus'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
@@ -176,8 +177,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/approval-ledger-append.mjs': { effect: {  }, pure: ['appendApprovalLedgerLine', 'assertApprovalLedgerDirectoryCreatable', 'syncApprovalLedger'] },
   'src/devnet-demo/approval-hold.mjs': { effect: {  }, pure: ['assertNotStoppedNow', 'createApprovalHold', 'endApprovalHold', 'takeApprovalHold'] },
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
+  'src/devnet-demo/wallet-lane-hold.mjs': { effect: {}, pure: ['artifactRowSuppression', 'blockingSourceRows', 'findHeldWrite', 'isBlockingWalletLaneRow', 'isFreeTransportRow', 'isProvenOnChainFailure', 'isReleasedRow', 'isWithheldTransportRow'] },
   'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'withheldCreatesOf'] },
-  'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf'] },
+  'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf', 'untriedReason', 'replacementIdOf', 'operationOf', 'signedHashOf'] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
   // The operation scope only carries the caller's checks; running them signs and sends nothing.
@@ -470,7 +472,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'],
     resumeRetained: ['resumeRetained'] },
     pure: ['hasIntent', 'reconcileApprovals', 'retainedSignedCreate', 'verifyReceipt', 'withheldCreates'] },
-  'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: [] },
+  'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: ['waitsFor'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
   // The approval only decides: it signs and sends nothing, and the write it approves signs inside the guarded boundary.
@@ -520,10 +522,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/passive-listing-reader.mjs#createPassiveListingReader': { role: [], effect: {}, pure: ['close', 'readPublishedListing'] },
   'src/cli/listing-history-scan.mjs#createListingHistoryScanner': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/listing.mjs#createDevnetDemoListingPublisher': { role: [], effect: { '()': ['createDevnetDemoListingPublisher', 'effectBoundary'] }, pure: [] },
-  // The publisher, the presentation signature and the retained CREATE's send each run in a pass of the guarded effect boundary;
+  // The publisher, the presentation signature and both sends of the retained CREATE each run in a pass of the guarded effect boundary;
   // the history read and close only read and close.
   'src/cli/listing-publish-effects.mjs#openListingPublication': { role: [], effect: { publisher: ['createDevnetDemoListingPublisher', 'effectBoundary'],
-    signPresentation: ['effectBoundary'], dispatchRetained: ['effectBoundary'] }, pure: ['readCreateHistory', 'close'] },
+    signPresentation: ['effectBoundary'], dispatchRetained: ['effectBoundary'], sendAgainIfDue: ['artifactAnchor.resend'] }, pure: ['readCreateHistory', 'keptForSend', 'heldWrite', 'close'] },
   'src/devnet-demo/create-pass.mjs#createSellerCreatePass': { role: [], effect: { runCreate: ['effectBoundary'] }, pure: [] },
   'src/devnet-demo/create-pass.mjs#lateSellerCreatePass': { role: [], effect: { '()': ['effectBoundary'] }, pure: [] },
   'src/seller-key.mjs#openSellerKey': { effect: { sign: ['sellerKey.sign'] }, role: ['readOnlyAnswerSigner', 'integritySigner.sign'], pure: ['close'] },

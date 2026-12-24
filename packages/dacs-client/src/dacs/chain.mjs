@@ -15,7 +15,7 @@ import { normalizeDemosAddress } from './read-only-address.mjs';
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
 const CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const HISTORY_PAGE_SIZE = 100;
+const HISTORY_PAGE_SIZE = 100, HISTORY_MAX_PAGES = 25;
 const HISTORY_STATUSES = ['confirmed', 'failed'];
 const SLOT_UNKNOWN = Object.freeze({ status: 'unknown' });
 const TX_HASH = /^[0-9a-f]{64}$/;
@@ -259,30 +259,41 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   // Which of the address's own confirmed transactions took `nonce`, read from
-  // one page of the node's history of the address. The answer is a locator,
+  // the node's history of the address. The answer is a locator,
   // not finality: the caller reads the transaction back by its hash
   // (observeTransfer). Each row is classified by slotRow; `limit` is the page
   // size asked for, a whole number from 1 to HISTORY_PAGE_SIZE (the SDK's
   // DEMOS_HISTORY_MAX_PAGE_SIZE, which cannot be imported here because its
-  // module loads demosdk).
+  // module loads demosdk). `pages` is how many pages may be read, a whole
+  // number from 1 (the default) to HISTORY_MAX_PAGES. The search ends after the
+  // page with an own row at or below the nonce, and at an empty page; a short
+  // page is not the end, because a node may cut a page.
   // Returns { status: 'found', hash } for exactly one own row at the nonce on
-  // a page whose own rows are newest first by nonce, else { status: 'unknown' }.
+  // pages whose own rows are newest first by nonce, else { status: 'unknown' }.
   // It never answers free or skipped: the node orders the history by signed
   // timestamp, so a page can drop the slot's row and still hold own rows on
   // both sides of it.
-  // Throws OutboundError 'invalid' for a nonce or page size out of range and
-  // WalletFormatError for a malformed address (both before any request),
+  // Throws OutboundError 'invalid' for a nonce, page size or page count out of
+  // range and WalletFormatError for a malformed address (both before any request),
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, signal } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
+    if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
     const wallet = normalizeDemosAddress(address);
-    const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start: 0, limit }, { signal });
-    if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
     let found = null, last = Infinity;
-    for (const tx of history) {
+    async function* rows() {
+      for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
+        const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start, limit }, { signal });
+        if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
+        if (history.length === 0) return;
+        yield* history;
+        start += history.length;
+      }
+    }
+    for await (const tx of rows()) {
       const row = slotRow(tx, wallet);
       if (row === 'unknown') return SLOT_UNKNOWN;
       if (row === 'skip') continue;

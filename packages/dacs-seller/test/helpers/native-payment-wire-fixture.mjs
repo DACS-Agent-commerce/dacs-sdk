@@ -283,7 +283,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     anchors.controls.reader = { read: (address, options) => readerFor(options?.expectedArtifactKind).read(address, options),
       verifyReceipt: (input) => readerFor(input.artifactKind).verifyReceipt(input) };
     anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(sellerKey.address), require_reply: false, extra: null });
-    anchors.source.binding = async ({ hash }) => ({ disposition: node.hasTransaction(hash) ? 'included' : 'absent' });
+    anchors.source.binding = async ({ hash }) => (node.hasTransaction(hash) ? { disposition: 'included' } : { disposition: 'pending', tries: { count: 0, nextAt: 0 } });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
     if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {

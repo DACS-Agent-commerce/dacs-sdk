@@ -207,12 +207,13 @@ function answerAbout(node, tx, answer) {
   };
   return () => { on = false; };
 }
-// The kept record of the lost CREATE as an earlier version wrote it: with the submission profile `profile`, or with none.
+// The kept record of the lost CREATE as an earlier version wrote it: with no count of tries, and with the submission profile
+// `profile` or none.
 const oldRecord = (profile) => async (session, hash) => {
   for (const [key, row] of await session.transport.journal.entries()) {
     if (row?.hash !== hash) continue;
-    const { storageWriteSubmissionProfile, ...rest } = row;
-    assert.equal(typeof storageWriteSubmissionProfile, 'string');
+    const { storageWriteSubmissionProfile, storageWriteTries, ...rest } = row;
+    assert.deepEqual([typeof storageWriteSubmissionProfile, typeof storageWriteTries], ['string', 'object']);
     await session.transport.journal.put(key, profile === undefined ? rest : { ...rest, storageWriteSubmissionProfile: profile });
   }
 };
@@ -230,7 +231,7 @@ const LOST_LISTINGS = [
   { title: 'the kept record names an older submission format', sends: 1, record: oldRecord('hash-or-validator-relay/v2') },
 ];
 for (const { title, sends, landed = false, first = () => undefined, answer = () => undefined, record = async () => {} } of LOST_LISTINGS) {
-  test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once, unchanged' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once per due try, unchanged,' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
     const { world, session, listing } = await listingWorld(t), { node } = world;
     const endFirst = answerAbout(node, null, first);
     const { hash } = await seedPendingCreate(world, listing), [lost] = structuredClone(node.broadcasts);

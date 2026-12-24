@@ -1,0 +1,454 @@
+{
+  "about": "Answers of a Demos test node for one native payment and one storage CREATE, signed with the chain id in the signed message. Public chain data only; unused members of the block and of the network information are left out.",
+  "network": "demos-testnet",
+  "chainIdentity": "2825727b1b6819b3cc87ba678384074c464d4ce2c280ba108ece91211185031e",
+  "getNetworkInfo": {
+    "chainId": 1337,
+    "forks": {
+      "signatureDomain": {
+        "activationHeight": 0,
+        "activated": true
+      }
+    }
+  },
+  "reads": {
+    "03951d05ab775b308811ba783f9f16383faa869b9c26420ba9c5fb18e818a611": {
+      "getTransactionStatus": {
+        "state": "included",
+        "blockNumber": 17216
+      },
+      "getTxByHash": {
+        "content": {
+          "amount": "1000000000",
+          "data": [
+            "native",
+            {
+              "args": [
+                "0xfdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                "1000000000"
+              ],
+              "nativeOperation": "send"
+            }
+          ],
+          "from": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+          "nonce": 4,
+          "reference_block": 17215,
+          "timestamp": 1798034093235,
+          "to": "0xfdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+          "transaction_fee": {
+            "network_fee": "1000000000",
+            "rpc_fee": "1000000000",
+            "additional_fee": "0",
+            "rpc_address": null
+          },
+          "type": "native",
+          "from_ed25519_address": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+          "gcr_edits": [
+            {
+              "type": "balance",
+              "operation": "remove",
+              "isRollback": false,
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "txhash": "",
+              "amount": "1000000000"
+            },
+            {
+              "type": "balance",
+              "operation": "add",
+              "isRollback": false,
+              "account": "0xfdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+              "txhash": "",
+              "amount": "1000000000"
+            },
+            {
+              "type": "balance",
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "operation": "remove",
+              "amount": "1000000000",
+              "txhash": "",
+              "isRollback": false
+            },
+            {
+              "type": "nonce",
+              "operation": "add",
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "amount": 1,
+              "txhash": "",
+              "isRollback": false
+            }
+          ]
+        },
+        "signature": {
+          "type": "ed25519",
+          "data": "0x7fc512aa39ec9ff7784a5dd36cfd3aaaa174d8e652154c76e74e1ee3993f8a60b832e03545864965e7b7bbdd147db2418491200852066716b05660b16720a60d"
+        },
+        "ed25519_signature": null,
+        "hash": "03951d05ab775b308811ba783f9f16383faa869b9c26420ba9c5fb18e818a611",
+        "status": "confirmed",
+        "blockNumber": 17216,
+        "attrs": {
+          "reference_block": 17215
+        }
+      },
+      "getBlockByNumber": {
+        "number": 17216,
+        "status": "confirmed",
+        "content": {
+          "ordered_transactions": [
+            "03951d05ab775b308811ba783f9f16383faa869b9c26420ba9c5fb18e818a611"
+          ]
+        }
+      }
+    },
+    "5a07a017e15d3927e4a7df0ffacfc5db7c7107f814a8d4880884b2c74e35e595": {
+      "getTransactionStatus": {
+        "state": "included",
+        "blockNumber": 17213
+      },
+      "getTxByHash": {
+        "content": {
+          "amount": "0",
+          "chainIdentity": "2825727b1b6819b3cc87ba678384074c464d4ce2c280ba108ece91211185031e",
+          "data": [
+            "storageProgram",
+            {
+              "acl": {
+                "mode": "public"
+              },
+              "data": {
+                "derivedFromPattern": "fixed-price",
+                "generatedAt": 1798034023513,
+                "jobId": "01MAHJVRZQNPNMAG39Z62ZP4X0",
+                "listingRef": {
+                  "contentHash": "d726fbca875888427b9722c5566de494b158e0545c39f77c23a730af69aca4bc",
+                  "listingId": "desk-release-v4",
+                  "version": 1
+                },
+                "parties": [
+                  {
+                    "bundleHash": "c41d4ceef7ffdef5f413f9d6b679c710f4d94d958dd19f15f84e8879676191ef",
+                    "primaryClaim": "did:demos:agent:cf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+                    "role": "buyer",
+                    "vetRecordRef": {
+                      "anchor": {
+                        "kind": "storage-program",
+                        "locator": "dacs2:composite:01MAHJVRZQNPNMAG39Z62ZP4X0:did%3Ademos%3Aagent%3Acf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5"
+                      },
+                      "contentHash": "53f1d2ef38a3f6fdc2843931a0a1a0bc14a9588834e938074d99a42d49fc535a",
+                      "signer": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                    }
+                  },
+                  {
+                    "bundleHash": "efea46a12bd2e0179b533792a4cebb4b304d5544d01bda123f12e682a0d03911",
+                    "primaryClaim": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                    "role": "seller",
+                    "vetRecordRef": {
+                      "anchor": {
+                        "kind": "storage-program",
+                        "locator": "dacs2:composite:01MAHJVRZQNPNMAG39Z62ZP4X0:did%3Ademos%3Aagent%3Afdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                      },
+                      "contentHash": "97a68e978fbe150fc6bce83195982f22b925ad5e39f818a1a263f2e39e841d0e",
+                      "signer": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                    }
+                  }
+                ],
+                "payeeBoundAgreementVersion": "1",
+                "signatures": [
+                  {
+                    "algorithm": "ed25519",
+                    "party": "did:demos:agent:cf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+                    "value": "HojJC3Z2sQ1CX8BEHtEOTfdIGZkq5Yq9dOA_yEAFCY4OKWrmo460yGbyXtaAu-79huOytLRhdlOnkCTMn_9yAQ"
+                  },
+                  {
+                    "algorithm": "ed25519",
+                    "party": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                    "value": "xR1KKlF5PZ_0Mg2PMQReCK_kGowk5yIglEKXhvUDx-yz7ESOgZPQd3bHksDGGWMH_s11rvgIbki9E9bxvMQICQ"
+                  }
+                ],
+                "terms": {
+                  "deadline": 1798034923513,
+                  "deliverable": {
+                    "deliverableType": "storage-program",
+                    "hash": "0b5cdd84f32247c5247752c28380ab152fc48c0020c37ad086d9ef6a27bc60c1",
+                    "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                  },
+                  "payoutBindings": [
+                    {
+                      "payeeAddress": "0xfdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                      "phaseIndex": 2,
+                      "railId": "demos-native:DEM"
+                    }
+                  ],
+                  "price": {
+                    "amount": "1",
+                    "currency": "DEM"
+                  },
+                  "rail": {
+                    "railId": "demos-native:DEM",
+                    "railVersion": 1
+                  }
+                }
+              },
+              "encoding": "json",
+              "metadata": {
+                "artifactKind": "Agreement",
+                "contentHash": "ae5c5ab3379ba63626a7cbe4614c0a433427fd703e3c6c85dfce6a3a8c6316e9",
+                "envelopeHash": "b652362d47076991d2aab7459b5785921c8a9e0b8d2b581d2746c5287d0822d1",
+                "logicalAddress": "dacs3:agreement:01MAHJVRZQNPNMAG39Z62ZP4X0",
+                "networkBinding": {
+                  "bindingId": "faf0c9230747ee2469f16b22e7955d996f96ae877a6ba8e6d27bc3fecba03bee",
+                  "bindingVersion": "dacs-demos-network-binding/v1",
+                  "chainIdentity": "2825727b1b6819b3cc87ba678384074c464d4ce2c280ba108ece91211185031e",
+                  "deliveryPublication": {
+                    "artifactKind": "Deliverable",
+                    "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                    "phase": "deliver-storage-program",
+                    "phaseIndex": 3,
+                    "policy": "dacs-native-delivery-publication/v1"
+                  },
+                  "endpoint": "http://127.0.0.1:53551/",
+                  "network": "demos-testnet",
+                  "pinVersion": "rig/7ef916a9b22eb601f7d529d132122d710a4aa6832aeb8d6c6fc3ffa1a76dff1c",
+                  "settlementPublication": {
+                    "artifactKind": "SettlementEvidence",
+                    "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                    "phase": "pay-dem",
+                    "phaseIndex": 2,
+                    "policy": "dacs-native-settlement-publication/v1",
+                    "railId": "demos-native:DEM"
+                  },
+                  "source": "devnet-agreement-transport/v1",
+                  "transportAuthority": "rig-buyer"
+                }
+              },
+              "operation": "CREATE_STORAGE_PROGRAM",
+              "programName": "dacs3%3Aagreement%3A01MAHJVRZQNPNMAG39Z62ZP4X0",
+              "salt": "",
+              "storageAddress": "stor-0187198cff160190d15f51fcd9c5f3fbbdd70d1e",
+              "storageLocation": "onchain"
+            }
+          ],
+          "from": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+          "from_ed25519_address": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+          "network": "demos-testnet",
+          "nonce": 3,
+          "reference_block": 17212,
+          "timestamp": 1798034062344,
+          "to": "stor-0187198cff160190d15f51fcd9c5f3fbbdd70d1e",
+          "transaction_fee": {
+            "network_fee": "1000000000",
+            "rpc_fee": "1000000000",
+            "additional_fee": "0",
+            "rpc_address": null
+          },
+          "type": "storageProgram",
+          "gcr_edits": [
+            {
+              "type": "balance",
+              "operation": "remove",
+              "isRollback": false,
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "txhash": "",
+              "amount": "1000000000"
+            },
+            {
+              "type": "storageProgram",
+              "target": "stor-0187198cff160190d15f51fcd9c5f3fbbdd70d1e",
+              "isRollback": false,
+              "txhash": "",
+              "context": {
+                "operation": "CREATE_STORAGE_PROGRAM",
+                "sender": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+                "data": {
+                  "variables": {
+                    "acl": {
+                      "mode": "public"
+                    },
+                    "data": {
+                      "derivedFromPattern": "fixed-price",
+                      "generatedAt": 1798034023513,
+                      "jobId": "01MAHJVRZQNPNMAG39Z62ZP4X0",
+                      "listingRef": {
+                        "contentHash": "d726fbca875888427b9722c5566de494b158e0545c39f77c23a730af69aca4bc",
+                        "listingId": "desk-release-v4",
+                        "version": 1
+                      },
+                      "parties": [
+                        {
+                          "bundleHash": "c41d4ceef7ffdef5f413f9d6b679c710f4d94d958dd19f15f84e8879676191ef",
+                          "primaryClaim": "did:demos:agent:cf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+                          "role": "buyer",
+                          "vetRecordRef": {
+                            "anchor": {
+                              "kind": "storage-program",
+                              "locator": "dacs2:composite:01MAHJVRZQNPNMAG39Z62ZP4X0:did%3Ademos%3Aagent%3Acf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5"
+                            },
+                            "contentHash": "53f1d2ef38a3f6fdc2843931a0a1a0bc14a9588834e938074d99a42d49fc535a",
+                            "signer": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                          }
+                        },
+                        {
+                          "bundleHash": "efea46a12bd2e0179b533792a4cebb4b304d5544d01bda123f12e682a0d03911",
+                          "primaryClaim": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                          "role": "seller",
+                          "vetRecordRef": {
+                            "anchor": {
+                              "kind": "storage-program",
+                              "locator": "dacs2:composite:01MAHJVRZQNPNMAG39Z62ZP4X0:did%3Ademos%3Aagent%3Afdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                            },
+                            "contentHash": "97a68e978fbe150fc6bce83195982f22b925ad5e39f818a1a263f2e39e841d0e",
+                            "signer": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57"
+                          }
+                        }
+                      ],
+                      "payeeBoundAgreementVersion": "1",
+                      "signatures": [
+                        {
+                          "algorithm": "ed25519",
+                          "party": "did:demos:agent:cf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+                          "value": "HojJC3Z2sQ1CX8BEHtEOTfdIGZkq5Yq9dOA_yEAFCY4OKWrmo460yGbyXtaAu-79huOytLRhdlOnkCTMn_9yAQ"
+                        },
+                        {
+                          "algorithm": "ed25519",
+                          "party": "did:demos:agent:fdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                          "value": "xR1KKlF5PZ_0Mg2PMQReCK_kGowk5yIglEKXhvUDx-yz7ESOgZPQd3bHksDGGWMH_s11rvgIbki9E9bxvMQICQ"
+                        }
+                      ],
+                      "terms": {
+                        "deadline": 1798034923513,
+                        "deliverable": {
+                          "deliverableType": "storage-program",
+                          "hash": "0b5cdd84f32247c5247752c28380ab152fc48c0020c37ad086d9ef6a27bc60c1",
+                          "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                        },
+                        "payoutBindings": [
+                          {
+                            "payeeAddress": "0xfdaa1bef3a80d0942c624a8b798ad1a6c8ca2b63f491bea33f90c925a8cf5e57",
+                            "phaseIndex": 2,
+                            "railId": "demos-native:DEM"
+                          }
+                        ],
+                        "price": {
+                          "amount": "1",
+                          "currency": "DEM"
+                        },
+                        "rail": {
+                          "railId": "demos-native:DEM",
+                          "railVersion": 1
+                        }
+                      }
+                    },
+                    "encoding": "json",
+                    "metadata": {
+                      "artifactKind": "Agreement",
+                      "contentHash": "ae5c5ab3379ba63626a7cbe4614c0a433427fd703e3c6c85dfce6a3a8c6316e9",
+                      "envelopeHash": "b652362d47076991d2aab7459b5785921c8a9e0b8d2b581d2746c5287d0822d1",
+                      "logicalAddress": "dacs3:agreement:01MAHJVRZQNPNMAG39Z62ZP4X0",
+                      "networkBinding": {
+                        "bindingId": "faf0c9230747ee2469f16b22e7955d996f96ae877a6ba8e6d27bc3fecba03bee",
+                        "bindingVersion": "dacs-demos-network-binding/v1",
+                        "chainIdentity": "2825727b1b6819b3cc87ba678384074c464d4ce2c280ba108ece91211185031e",
+                        "deliveryPublication": {
+                          "artifactKind": "Deliverable",
+                          "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                          "phase": "deliver-storage-program",
+                          "phaseIndex": 3,
+                          "policy": "dacs-native-delivery-publication/v1"
+                        },
+                        "endpoint": "http://127.0.0.1:53551/",
+                        "network": "demos-testnet",
+                        "pinVersion": "rig/7ef916a9b22eb601f7d529d132122d710a4aa6832aeb8d6c6fc3ffa1a76dff1c",
+                        "settlementPublication": {
+                          "artifactKind": "SettlementEvidence",
+                          "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                          "phase": "pay-dem",
+                          "phaseIndex": 2,
+                          "policy": "dacs-native-settlement-publication/v1",
+                          "railId": "demos-native:DEM"
+                        },
+                        "source": "devnet-agreement-transport/v1",
+                        "transportAuthority": "rig-buyer"
+                      }
+                    },
+                    "operation": "CREATE_STORAGE_PROGRAM",
+                    "programName": "dacs3%3Aagreement%3A01MAHJVRZQNPNMAG39Z62ZP4X0",
+                    "salt": "",
+                    "storageAddress": "stor-0187198cff160190d15f51fcd9c5f3fbbdd70d1e",
+                    "storageLocation": "onchain"
+                  },
+                  "metadata": {
+                    "artifactKind": "Agreement",
+                    "contentHash": "ae5c5ab3379ba63626a7cbe4614c0a433427fd703e3c6c85dfce6a3a8c6316e9",
+                    "envelopeHash": "b652362d47076991d2aab7459b5785921c8a9e0b8d2b581d2746c5287d0822d1",
+                    "logicalAddress": "dacs3:agreement:01MAHJVRZQNPNMAG39Z62ZP4X0",
+                    "networkBinding": {
+                      "bindingId": "faf0c9230747ee2469f16b22e7955d996f96ae877a6ba8e6d27bc3fecba03bee",
+                      "bindingVersion": "dacs-demos-network-binding/v1",
+                      "chainIdentity": "2825727b1b6819b3cc87ba678384074c464d4ce2c280ba108ece91211185031e",
+                      "deliveryPublication": {
+                        "artifactKind": "Deliverable",
+                        "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                        "phase": "deliver-storage-program",
+                        "phaseIndex": 3,
+                        "policy": "dacs-native-delivery-publication/v1"
+                      },
+                      "endpoint": "http://127.0.0.1:53551/",
+                      "network": "demos-testnet",
+                      "pinVersion": "rig/7ef916a9b22eb601f7d529d132122d710a4aa6832aeb8d6c6fc3ffa1a76dff1c",
+                      "settlementPublication": {
+                        "artifactKind": "SettlementEvidence",
+                        "authority": "TP1-fcb2c2f6ac0e7c20935237be85681b62",
+                        "phase": "pay-dem",
+                        "phaseIndex": 2,
+                        "policy": "dacs-native-settlement-publication/v1",
+                        "railId": "demos-native:DEM"
+                      },
+                      "source": "devnet-agreement-transport/v1",
+                      "transportAuthority": "rig-buyer"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "balance",
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "operation": "remove",
+              "amount": "1000000000",
+              "txhash": "",
+              "isRollback": false
+            },
+            {
+              "type": "nonce",
+              "operation": "add",
+              "account": "0xcf5ad5c5cee147111f648ac8031db28d4b137fb33adde14ca2b863c3be7e8cb5",
+              "amount": 1,
+              "txhash": "",
+              "isRollback": false
+            }
+          ]
+        },
+        "signature": {
+          "type": "ed25519",
+          "data": "0x11e2814343cdf97e6236788dd027bbe2349f29a6369027d7fd75c42bb2c876fd3f0be47e907f2f6a029ced48c5439c0bbaf9aad0d48fd51a72b4c35537baa20a"
+        },
+        "ed25519_signature": null,
+        "hash": "5a07a017e15d3927e4a7df0ffacfc5db7c7107f814a8d4880884b2c74e35e595",
+        "status": "confirmed",
+        "blockNumber": 17213,
+        "attrs": {
+          "reference_block": 17212
+        }
+      },
+      "getBlockByNumber": {
+        "number": 17213,
+        "status": "confirmed",
+        "content": {
+          "ordered_transactions": [
+            "5a07a017e15d3927e4a7df0ffacfc5db7c7107f814a8d4880884b2c74e35e595"
+          ]
+        }
+      }
+    }
+  }
+}

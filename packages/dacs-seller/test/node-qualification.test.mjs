@@ -14,6 +14,7 @@ import { api, ENDPOINT, evidenceInput, finalization, inWalletPass, jsonResponse,
   runWalletChild, sellerApproval, sellerWalletWorld, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { mnemonicSigner, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
+import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
 import { journalOverAdapter, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { EVIDENCE_MAX_AGE_MS, qualificationInputs, signedDeploymentRecord, testDeployerKey } from './helpers/qualification-inputs.mjs';
@@ -103,7 +104,7 @@ const ARTIFACT_OP = Object.freeze({ operationId: 'demo/artifact/TEST-qualificati
 /**
  * The artifact path the anchor takes, over `chain`'s runCreate: `send()` sends the seller's Listing CREATE to a node that acknowledges
  * it without applying it, so the transport retains the signed bytes (`retained()`) with a possible dispatch; `resend(signedTransaction)`
- * is the one recovery resend of those bytes, its RPC-authentication signatures made through the pass's guarded signer.
+ * is a recovery resend of those bytes, made due first, its RPC-authentication signatures made through the pass's guarded signer.
  */
 async function listingPath(world, chain) {
   const signer = await mnemonicSigner(), transport = world.wallet.sourceCapability;
@@ -119,8 +120,11 @@ async function listingPath(world, chain) {
     }
   };
   const retained = async () => (await transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction)?.[1].signedTransaction;
-  const resend = (signedTransaction) => chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
-    signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
+  const resend = async (signedTransaction) => {
+    await makeResendDue({ transport }, signedTransaction.hash);
+    return chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
+      signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
+  };
   return { send, retained, resend };
 }
 const JOB_CREATE = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });

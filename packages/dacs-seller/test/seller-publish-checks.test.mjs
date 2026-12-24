@@ -300,14 +300,15 @@ describe('with the guard off, passive retained readback remains available and ev
     assertNoRecovery(world, since);
   });
 
-  test('a guard turned off after resend eligibility refuses kit_operation_guard_off before any recovery read, and the one resend stays unused', async (t) => {
+  test('a guard turned off after resend eligibility refuses kit_operation_guard_off before any recovery read, and no try is counted', async (t) => {
     const { world, session, listing, hash } = await pendingWorld(t);
     let flippedAt = null;
     const authorize = () => { guardOff(t); flippedAt = world.trace.baseline(); return true; };
     const outcome = await publishListing(world, listing, () => true, { authorize }).then((answer) => answer, (error) => error);
     assert.notEqual(flippedAt, null, 'the resend check was asked and turned the guard off');
     assertOwnRefusal(outcome, 'kit_operation_guard_off');
-    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row: the one resend is unused');
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
+    assert.equal((await session.transport.journal.get(`devnet/native-transfer/${hash}`)).storageWriteTries.count, 0, 'no try is counted');
     assertNoRecovery(world, flippedAt);
   });
 });
@@ -328,7 +329,7 @@ describe('zero signatures and transmissions on the CREATE lanes and recovery for
       { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion },
       'the signed CREATE carries the approved record\'s network binding');
 
-    // The one resend of the same input runs inside runCreate: its RPC-authentication signature precedes its confirmation.
+    // The resend of the same input runs inside runCreate: its RPC-authentication signature precedes its confirmation.
     const recovery = `demo/recovery/${hash}`;
     await publishListing(world, listing, () => true);
     const events = world.trace.events().slice(since), details = world.trace.eventDetails().slice(since);

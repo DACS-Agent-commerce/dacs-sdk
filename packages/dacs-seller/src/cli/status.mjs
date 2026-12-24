@@ -1,6 +1,6 @@
 // `dacs-seller status`: the operator's read-only view of a seller data directory. It shows the operation guard, the KILL file,
-// the recorded suspensions, the state lock's holder, the end of the package's deployment record, the pending approval asks and the
-// reported payments a person has to check.
+// the recorded suspensions, the state lock's holder, the end of the package's deployment record, the pending approval asks, the
+// reported payments a person has to check and the write that holds the wallet.
 // The suspensions come from the suspension store's own report; every other file and directory it reads is bounded before it is
 // parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
@@ -12,6 +12,7 @@ import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/s
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
 import { readBoundSellerConfig } from './config.mjs';
+import { readHeldWrite } from './held-write-report.mjs';
 import { STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
 const INCOMPLETE = 'incomplete{report_limit_exceeded}';
@@ -130,6 +131,12 @@ async function paymentsSection(dataDirectory, now) {
   return listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
 }
 
+async function walletSection(dataDirectory, now) {
+  const { state, write } = await readHeldWrite(dataDirectory);
+  return [header('wallet', state, write === undefined ? [] : [['write', text(write.hash)], ['kind', text(write.kind)], ['number', integer(write.nonce)],
+    ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)]])];
+}
+
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
 async function section(name, produce) {
   try { return await produce(); } catch (error) {
@@ -139,9 +146,10 @@ async function section(name, produce) {
 
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
- * `deployment-record`, `approvals` and `payments-to-check` sections, each a header `<name>: <state>` and, for a complete list, at most STATUS_ROW_LIMIT rows and an
- * `... and <n> more` count. A source over its bound shows `incomplete{report_limit_exceeded}` and one that cannot be read
- * `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
+ * `deployment-record`, `approvals`, `payments-to-check` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
+ * STATUS_ROW_LIMIT rows and an `... and <n> more` count. The `wallet` section is one line: `free`, `held` with the write that
+ * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). A source over its bound shows
+ * `incomplete{report_limit_exceeded}` and one that cannot be read `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
  * network call and prints nothing from seller.json or the key. Rejects with readBoundSellerConfig's refusals before anything else
  * is read: seller_config_invalid, seller_config_directory_mismatch and seller_data_directory_unavailable (ENOENT before init).
  */
@@ -156,6 +164,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
     section('payments-to-check', () => paymentsSection(dataDirectory, now)),
+    section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);
 }
