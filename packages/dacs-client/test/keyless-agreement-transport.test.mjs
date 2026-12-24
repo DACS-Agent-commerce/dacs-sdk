@@ -204,13 +204,13 @@ test('a keyless relay bound to one wallet refuses another wallet before a journa
   assertUntouched(w, watch, before);
 });
 
-test('keyless relay forwards exactly three preparation reads through its owner', async t => {
+test('keyless relay forwards exactly four preparation reads through its owner', async t => {
   const w = await world(t);
   const address = walletOf(w);
   w.node.nonce = 41;
   const { relay, watch } = await openRelay(t, w);
   const reads = [[nodeCall('getNetworkInfo'), ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 })],
-    [nodeCall('getNetworkParameters'), ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 })], [nodeCall('getAddressNonce', { address }), ok(41)]];
+    [nodeCall('getLastBlockNumber'), ok(1)], [nodeCall('getNetworkParameters'), ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 })], [nodeCall('getAddressNonce', { address }), ok(41)]];
   for (const [body, answer] of reads) {
     const before = w.node.calls.length;
     assert.deepEqual(await relay.rpc(body, {}), answer);

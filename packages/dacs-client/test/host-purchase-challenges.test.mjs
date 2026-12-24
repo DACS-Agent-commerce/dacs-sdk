@@ -85,6 +85,28 @@ test('the challenge text for a fixed input equals the expected text byte for byt
   ].join('\n'));
 });
 
+test('only a reserved prefix at the start of the challenge needs the full origin', () => {
+  for (const host of ['demos-web2', 'l2ps-im', 'l2ps-settlement', 'demos-web2.example:8080', 'l2ps-im-test:3000',
+    'l2ps-settlement.example:9000', 'demos-tx:8000', 'demos-l2ps:8000']) {
+    const text = purchaseApprovalChallengeText({ origin: `https://${host}`, purpose: PURPOSE, address: '0x' + 'a'.repeat(64),
+      binding: BINDING, nonce: 'n', issuedAt: iso(NOW), expiresAt: iso(NOW + TTL_MS) });
+    assert.equal(text.split('\n')[0], `${host} requests a DACS wallet signature`);
+  }
+});
+
+test('a signature for the same service and port under another scheme cannot consume a purchase challenge', t => {
+  for (const host of ['demos-web2:8080', 'l2ps-im:3000', 'l2ps-settlement:9000']) {
+    const origin = `https://${host}`;
+    const { db, store, wallet, issue, verify } = world(t, { options: { origin } });
+    const issued = issue();
+    assert.equal(issued.message.split('\n')[0], `${origin} requests a DACS wallet signature`);
+    assert.ok(issued.message.includes(`\norigin: ${origin}\n`));
+    const other = purchaseApprovalChallengeText({ ...issued, purpose: PURPOSE, origin: `http://${host}` });
+    assert.throws(() => store.transaction(db, () => verify(issued, { signature: wallet.signHex(other) })), refused('bad_signature'));
+    assert.equal(store.transaction(db, () => verify(issued)).message, issued.message);
+  }
+});
+
 test("verifyAndConsume accepts the wallet's signature once inside the caller's transaction and refuses a replay", (t) => {
   const { db, store, wallet, clock, accountId, issue, verify } = world(t);
   const issued = issue();

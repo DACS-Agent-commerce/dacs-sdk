@@ -41,6 +41,9 @@ export const SELLER_POLICY_WINDOW_MS=3_600_000;
 export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'4000000000',maxWritesPerHour:24,maxTotalOsPerHour:'96000000000'});
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
 const same=(a,b)=>canonicalize(a)===canonicalize(b);
+// A buyer's binding is its own: only these members must match the seller's.
+const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
+const sharesBindingTuple=(buyer,seller)=>SHARED_BINDING_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key].length>0&&buyer[key]===seller?.[key]);
 const demOs=(value)=>typeof value==='string'&&/^(0|[1-9][0-9]*)(\.[0-9]{1,9})?$/.test(value)?BigInt(value.split('.')[0])*1_000_000_000n+BigInt((value.split('.')[1]??'').padEnd(9,'0')):null;
 
 // Node 61b8e75 applies storage/gas balance removals for CREATEs; its
@@ -112,7 +115,7 @@ async function policyRefusal(request,policy,limits,{confirmedTotal,countedTotal,
   const purchase=await policy.resolvePurchase(c.jobId);
   if(!exact(purchase,['jobId','seller','buyer','listingPin','sourceBinding','agreementHash','amountOs','paymentObserved','prePaymentOpen'])||purchase.jobId!==c.jobId||purchase.seller!==policy.seller
     ||!CLAIM.test(purchase.buyer??'')||typeof purchase.paymentObserved!=='boolean'||typeof purchase.prePaymentOpen!=='boolean'||!POSITIVE_OS.test(purchase.amountOs??'')
-    ||!same(purchase.listingPin,policy.listingPin())||!same(purchase.sourceBinding,policy.sourceBinding))return 'purchase';
+    ||!same(purchase.listingPin,policy.listingPin())||!sharesBindingTuple(purchase.sourceBinding,policy.sourceBinding))return 'purchase';
   if(AFTER_PAYMENT.has(c.artifactKind)&&!purchase.paymentObserved)return 'payment-not-observed';
   if(BEFORE_PAYMENT.has(c.artifactKind)&&purchase.paymentObserved)return 'payment-already-observed';
   // A cancelled, expired or otherwise ended purchase gets no more seller writes before payment.

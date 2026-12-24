@@ -399,15 +399,15 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 }
 
 /**
- * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:without-native`. Both
- * installs omit optional dependencies and add nothing else, so their locks agree entry for entry, optional flags included.
- * The with-native receipt differs: its added root dependency clears `optional` on the native subtree. Returns the observed
- * identity. Throws
+ * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`. Both
+ * installs hold the same five packages and external peers with optional dependencies omitted, so their locks agree entry
+ * for entry: the seller's mandatory native driver is in both without a root dependency, and the driver's rebuild changes
+ * no lock. The without-native receipt holds only core, dacs-node and the client. Returns the observed identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
  */
 export function assertFinalInstallGraph({ manifest, lockBytes }) {
-  const graph = "consume:without-native", expected = manifest.dependencyGraphs[graph];
+  const graph = "consume:with-native", expected = manifest.dependencyGraphs[graph];
   if (!(lockBytes instanceof Uint8Array)) refuse("graph_lock_malformed", "the final install lock is missing");
   const observed = dependencyGraphIdentity(admitLock(lockBytes, "the final install lock"), admittedArchivesOf(manifest));
   if (observed !== expected) {
@@ -505,16 +505,16 @@ function sbomProblem(entry, bytes, record) {
   }
   let sbom;
   try { sbom = JSON.parse(Buffer.from(bytes).toString("utf8")); } catch (cause) { return problem("is not JSON", cause); }
-  const root = sbom?.metadata?.component;
-  if (root?.name !== `sbom-${label}`) return problem("root is not named for its label");
-  if (root.version !== entry.version) return problem("root is not at the release version");
-  const own = Array.isArray(sbom.components) ? sbom.components.find((component) => component?.name === entry.name) : undefined;
-  if (own === undefined) return problem("lists no component for its own package");
-  if (own.version !== entry.version) return problem("own component is not at the release version");
-  const [hash, ...others] = Array.isArray(own.hashes) ? own.hashes.filter((item) => item?.alg === "SHA-512") : [];
+  // The release set roots each SBOM at its own archive; npm's synthetic consumer root is never the subject.
+  const subject = sbom?.metadata?.component;
+  if (subject?.name === `sbom-${label}`) return problem("root is npm's synthetic consumer, not the archive");
+  if (subject?.name !== entry.name) return problem("subject is not its own package");
+  if (subject.version !== entry.version) return problem("subject is not at the release version");
+  const [hash, ...others] = Array.isArray(subject.hashes) ? subject.hashes.filter((item) => item?.alg === "SHA-512") : [];
   const integrity = Buffer.from(entry.integrity.slice("sha512-".length), "base64");
-  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)) {
-    return problem("own component does not carry one SHA-512 equal to the archive integrity");
+  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)
+    || hash.content !== record?.sbomSubjectSha512) {
+    return problem("subject does not carry one SHA-512 equal to the archive integrity and its recorded subject digest");
   }
   return undefined;
 }

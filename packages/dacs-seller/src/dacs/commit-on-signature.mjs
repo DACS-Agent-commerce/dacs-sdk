@@ -1,8 +1,33 @@
 import { canonicalize, contentHash, finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
+import { SellerTransportError } from './seller-transport-auth.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 const plainJson = value => JSON.parse(canonicalize(value));
+
+/**
+ * The buyer's signed CREATE a signature commitment carries as `signedProjectionText`, the JSON text of the CREATE as the wallet
+ * built it. It is parsed with its key order kept, because the CREATE's hash covers that order. Returns the plain object, or
+ * undefined when `text` is not a string or does not parse to a plain object.
+ */
+export function signedProjectionOfText(text) {
+  if (typeof text !== 'string') return undefined;
+  let value;
+  try { value = JSON.parse(text); } catch { return undefined; }
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
+}
+
+/**
+ * A commitment route's body as the agent takes it. A body with `signedProjectionText` (the buyer's signed CREATE as the JSON text
+ * its wallet built, as a delegated command carries it) has the text parsed into `signedProjection` with its key order kept; any
+ * other body is returned unchanged. Refuses bad_request (400) for a body with both members or a text that is not a plain object's.
+ */
+export function commitmentBody(body) {
+  if (body === null || typeof body !== 'object' || !Object.hasOwn(body, 'signedProjectionText')) return body;
+  const { signedProjectionText, ...rest } = body, signedProjection = signedProjectionOfText(signedProjectionText);
+  if (Object.hasOwn(rest, 'signedProjection') || signedProjection === undefined) throw new SellerTransportError('bad_request', 400);
+  return { ...rest, signedProjection };
+}
 
 /** Validates the commitOnSignature switch; returns it unchanged. */
 export function commitOnSignatureConfig(value = false) {

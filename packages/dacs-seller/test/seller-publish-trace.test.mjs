@@ -85,6 +85,19 @@ test('a wrapped seller signer returns the signer\'s own signature and the signer
   assert.equal(countOf(trace.events(), 'sign'), 0);
 });
 
+test('a read from an unrecognised caller logs an event entry of exactly its operation id and names the caller only through otherReadFiles', async () => {
+  const trace = createPublishTrace();
+  const port = trace.delegate({ authority: {}, connectionAuthority: async () => 'TEST-decision', artifactAnchor: {}, finalize: () => {}, close: () => {} });
+  const since = trace.baseline();
+  assert.equal(await port.connectionAuthority({}), 'TEST-decision');
+  assert.deepEqual(trace.events(), ['other-read']);
+  assert.deepEqual(trace.eventDetails(), [{ operationId: null }], 'the entry has no caller field');
+  const files = trace.otherReadFiles({ since });
+  assert.equal(files.length, 1);
+  assert.ok(files[0].endsWith('/seller-publish-trace.test.mjs'), files[0]);
+  assert.deepEqual(trace.otherReadFiles({ since: trace.baseline() }), [], 'a later window holds no earlier read');
+});
+
 // Regression coverage: the spy counts only compositions built after it, which is why the host world installs it first.
 test('a signature spy installed after the world is built records no signature', async (t) => {
   const trace = createPublishTrace(), node = replayNode();

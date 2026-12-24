@@ -11,6 +11,7 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../src/dac
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createAuthenticatedReceiptReader } from '../src/dacs/sr2-receipts.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const f = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
 const NOW = 1790000020000;
@@ -42,12 +43,11 @@ function signedCreate({ logical = f.logical, artifact = f.artifact } = {}) {
 
 // A registered source transport over a scripted node. `state` holds every answer and can be changed between reads;
 // `calls` lists every request that reached the node.
-function world({ projection = clone(f.valid), owner = f.owner } = {}) {
+function world({ projection = clone(f.valid), owner = f.owner, pins = f.pins } = {}) {
   const op = projection.content.data[1];
   const state = {
-    tx: { ...clone(projection), status: 'confirmed', blockNumber: 7 },
-    native: { success: true, storageAddress: op.storageAddress, owner, programName: op.programName, data: clone(op.data), metadata: clone(op.metadata),
-      createdByTx: projection.hash, interactionTxs: [projection.hash] },
+    tx: nodeTransactionAnswer(projection, { blockNumber: 7 }),
+    native: nodeStorageAnswer(projection, { owner }),
     block: { number: 7, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: 1790000010, ordered_transactions: [projection.hash] },
       validation_data: { TEST: 'single-node-observation', chainIdentity: f.pins.chainIdentity } },
     networkInfo: NETWORK_INFO,
@@ -72,21 +72,29 @@ function world({ projection = clone(f.valid), owner = f.owner } = {}) {
     }
     let value;
     if (!body) value = nativeAnswer(new URL(url).pathname.split('/storage-program/')[1]);
-    else if (message === 'getBlockByNumber') value = data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: f.pins.chainIdentity, content: {} } : state.block;
+    else if (message === 'getBlockByNumber') value = data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: pins.chainIdentity, content: {} } : state.block;
     else if (message === 'searchStoragePrograms') value = state.pages[data.options.offset / 50] ?? [];
     else if (message === 'getTxByHash') value = state.tx;
     else if (message === 'getNetworkInfo') value = state.networkInfo;
     else throw new Error('TEST-unscripted-node-request');
     return new Response(JSON.stringify(body ? { result: 200, response: value } : value), { headers: { 'content-type': 'application/json' } });
   };
-  const context = { network: f.pins.network, endpoint: f.pins.endpoint, transportAuthority: f.pins.transportAuthority, connectionId: 'TEST-connection' };
-  const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected: f.pins, now: () => NOW, fetchImpl,
+  const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
+  const source = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected: pins, now: () => NOW, fetchImpl,
     journal: { get: async () => null, put: async () => { throw new Error('TEST-write-forbidden'); }, entries: async () => [], withWalletLock: (_key, work) => work() },
     transportOwner: { getContext: () => ({ ...context }), acquireConnectionFence: () => ({ context: { ...context }, release() {} }) } });
   const writer = writerOf(owner);
   return { source, state, calls, stalled, projection, op, writer,
-    reader: (options = {}) => createAuthenticatedReceiptReader({ rpcUrl: f.pins.endpoint, sourceCapability: source, now: () => NOW, ...options }),
-    adapter: (journal = createInMemoryDemosSr2Journal()) => createDemosSr2Adapter({ rpcUrl: f.pins.endpoint, sourceCapability: source, journal, now: () => NOW }) };
+    reader: (options = {}) => createAuthenticatedReceiptReader({ rpcUrl: pins.endpoint, sourceCapability: source, now: () => NOW, ...options }),
+    adapter: (journal = createInMemoryDemosSr2Journal()) => createDemosSr2Adapter({ rpcUrl: pins.endpoint, sourceCapability: source, journal, now: () => NOW }) };
+}
+
+// The same world with richer answers: the transaction in the form it was signed in, and a program that names it.
+function richWorld() {
+  const w = world();
+  w.state.tx = { ...clone(w.projection), status: 'confirmed', blockNumber: 7 };
+  Object.assign(w.state.native, { createdByTx: w.projection.hash, interactionTxs: [w.projection.hash] });
+  return w;
 }
 
 // The source with each listed member recorded, registered the way the client registers a held facade.
@@ -108,13 +116,9 @@ const refusal = code => error => error.code === code && /^SR-2 source read refus
 
 test('the public source reader matches the private adapter on authenticated read fixtures', async () => {
   const cases = [
-    ['a rich signed projection', () => world(), w => ({ expectedWriter: w.writer, signedProjection: w.projection })],
-    ['a Node2 paired-absent signed projection', () => {
-      const w = world();
-      delete w.state.native.createdByTx; delete w.state.native.interactionTxs;
-      return w;
-    }, w => ({ expectedWriter: w.writer, signedProjection: w.projection })],
-    ['a retained wallet record', () => world(), w => ({ expectedWriter: w.writer }), w => [retainedRecord(w)]],
+    ['a signed projection beside richer answers', () => richWorld(), w => ({ expectedWriter: w.writer, signedProjection: w.projection })],
+    ['a signed projection', () => world(), w => ({ expectedWriter: w.writer, signedProjection: w.projection })],
+    ['a retained wallet record beside richer answers', () => richWorld(), w => ({ expectedWriter: w.writer }), w => [retainedRecord(w)]],
   ];
   for (const [label, make, optionsOf, recordsOf = () => []] of cases) {
     const w = make(), options = optionsOf(w), records = recordsOf(w);
@@ -125,15 +129,44 @@ test('the public source reader matches the private adapter on authenticated read
     assert.deepEqual(actual, expected, label);
   }
   const w = world();
-  delete w.state.native.createdByTx; delete w.state.native.interactionTxs;
   await assert.rejects(w.reader().read(f.logical, { expectedWriter: w.writer }), refusal('invalid'), 'paired-absent provenance needs an independently supplied projection');
   await assert.rejects(w.reader().read(f.logical, { signedProjection: w.projection }), refusal('writer-required'));
+});
+
+test('a recorded CREATE signed without a reference block reads back from the recorded node answers, whatever attrs holds', async () => {
+  const { reads } = JSON.parse(readFileSync(new URL('../../../test/substrate/fixtures/demos-node-replies/transactions/kit-listing.json', import.meta.url)));
+  const program = reads.storageProgram, { network, chainIdentity, pinVersion } = program.metadata.networkBinding, signed = signedFromRecordedCreate(reads.getTxByHash, { network, chainIdentity });
+  assert.equal(signed.hash, reads.getTxByHash.hash, 'the recorded CREATE was signed without the field');
+  const w = world({ projection: signed, owner: program.owner, pins: { ...f.pins, network, chainIdentity, pinVersion } });
+  Object.assign(w.state, { native: program, block: reads.getBlockByNumber, networkInfo: reads.getNetworkInfo, pages: [reads.searchStoragePrograms] });
+  for (const attrs of [reads.getTxByHash.attrs, { reference_block: 7 }, undefined]) {
+    w.state.tx = { ...reads.getTxByHash, attrs };
+    const result = await w.reader().read(program.metadata.logicalAddress, { expectedWriter: w.writer, signedProjection: signed });
+    assert.deepEqual(result.artifact, program.data);
+  }
+});
+
+test('a CREATE reads back when the node returns its reference block in attrs, and is refused when the answer does not prove that value', async () => {
+  const { content } = signedCreate(), signed = { content: signedCreateContent(content, { referenceBlock: 5, addressLast: true }) };
+  signed.hash = sha256Hex(JSON.stringify(signed.content));
+  signed.signature = { type: 'ed25519', data: '0x' + sign(null, Buffer.from(signed.hash, 'utf8'), key.privateKey).toString('hex') };
+  const w = world({ projection: signed, owner: testOwner }), served = nodeTransactionAnswer(signed, { blockNumber: 7 });
+  const read = reader => reader.read(f.logical, { expectedWriter: w.writer, signedProjection: signed });
+  for (const [name, change] of Object.entries(unprovedReferenceBlocks(served, 5))) {
+    w.state.tx = { ...served, ...change };
+    await assert.rejects(read(w.adapter()), { code: 'invalid' }, `private adapter: ${name}`);
+    await assert.rejects(read(w.reader()), refusal('invalid'), `public reader: ${name}`);
+  }
+  w.state.tx = served;
+  assert.equal((await read(w.reader())).receipt.transactionRef.value, signed.hash);
+  assert.deepEqual(w.state.tx, nodeTransactionAnswer(signed, { blockNumber: 7 }), 'the answer is not changed');
 });
 
 test('the public receipt verifier preserves valid invalid and indeterminate verdicts', async () => {
   const cases = [
     ['a valid receipt', 'valid', () => {}],
-    ['a changed caller receipt', 'invalid', (w, input) => { input.receipt = { ...input.receipt, contentHash: 'b'.repeat(64) }; }],
+    // A receipt that does not describe the artifact is not authenticated, so it contradicts nothing.
+    ['a changed caller receipt', 'indeterminate', (w, input) => { input.receipt = { ...input.receipt, contentHash: 'b'.repeat(64) }; }],
     ['an authenticated CREATE contradiction', 'invalid', (w, input) => { input.artifactKind = 'Listing'; }],
     ['an unconfirmed inclusion', 'indeterminate', w => { w.state.tx.status = 'pending'; }],
     ['a missing inclusion', 'indeterminate', w => { w.state.block.content.ordered_transactions = []; }],

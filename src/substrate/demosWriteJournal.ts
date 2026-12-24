@@ -6,6 +6,11 @@ export type DemosWriteKind = "mutable" | "immutable" | "native-transfer";
 export type DemosWriteOperation = "create" | "update";
 export type DemosWriteJournalOperation = DemosWriteOperation | "transfer";
 
+/**
+ * How far a write got. `prepared`, `signed` and `broadcast-intent` each mean that
+ * the node may have the signed transaction: such a record holds the wallet until
+ * its `txRef` is settled, and one without a `txRef` holds it for an operator.
+ */
 export type DemosWriteStage =
   | "prepared"
   | "signed"
@@ -45,7 +50,10 @@ export interface DemosNativeTransferJournalBinding {
   settlementKey?: string;
 }
 
-/** Per-write and aggregate fee reservation retained before an anchor broadcast. */
+/**
+ * Per-write and aggregate fee reservation of an anchor write. `reservedFeeOs` is
+ * the per-write maximum until the node confirms the fee.
+ */
 export interface DemosWriteFeeBudgetReservation {
   budgetId: string;
   maximumPerWriteFeeOs: string;

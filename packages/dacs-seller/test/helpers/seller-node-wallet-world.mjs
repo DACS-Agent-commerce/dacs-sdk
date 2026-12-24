@@ -10,7 +10,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, scriptedNode, setPurchaseAdmission, T0 } from '../../../dacs-client/test/helpers/tp1-node-fixture.mjs';
-import { RECORDED_REVIEWED_BUILD, shippedEvidenceReader } from './shipped-build-evidence.mjs';
+import { recordedNetworkInfo } from './recorded-testnet-node.mjs';
+import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { createAuthorityFixture } = await import('../../../dacs-client/test/fixtures/tp1-authority-reader.mjs');
 const { recordingApproval } = await import('../../../dacs-client/test/helpers/payment-evidence-approval-double.mjs');
@@ -60,18 +61,23 @@ const answer = value => new Response(JSON.stringify(value), { headers: { 'conten
 const confirmation = tx => ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: tx },
   signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
 
-// The client's scripted node answers getNetworkInfo without a build; the serving node also reports the reviewed build's version.
-// An answer that already carries nodeVersion (a test's own reply) is left as it is.
+// The client's scripted node answers getNetworkInfo without a build; the serving node also reports the `nodeVersion` recorded from
+// the testnet node. An answer that already carries nodeVersion (a test's own reply) is left as it is.
 async function withReviewedVersion(init, response) {
   if (JSON.parse(init?.body ?? 'null')?.params?.[0]?.message !== 'getNetworkInfo') return response;
   const reply = await response.clone().json().catch(() => null);
   if (reply?.result !== 200 || reply.response?.nodeVersion !== undefined) return response;
-  return answer({ ...reply, response: { ...reply.response, nodeVersion: { version: RECORDED_REVIEWED_BUILD.reportedVersion } } });
+  return answer({ ...reply, response: { ...reply.response, nodeVersion: recordedNetworkInfo().nodeVersion } });
 }
+
+const WRITTEN_AFTER_PAYMENT = new Set(['SettlementEvidence', 'Deliverable']);
+/** The `blockOf` of a node whose payments have blocks of their own: the seller writes its evidence and its Deliverable after the payment, so
+ * their block is above every payment's. Every other write is in block 1. */
+export const blockAfterPayments = (tx) => (WRITTEN_AFTER_PAYMENT.has(tx.content.data[1]?.metadata?.artifactKind) ? 1000 : 1);
 
 /**
  * The client's scripted node, answering confirmTx as the serving node does and applying each broadcast, and getNetworkInfo with
- * the reviewed build's `nodeVersion`. `node.reply(row)`, when
+ * the testnet node's recorded `nodeVersion`. `node.reply(row)`, when
  * set, answers a request first (a Response, or a promise of one); `node.reads` lists each nodeCall message and execute stage in order.
  * With `stateFile`, the chain (nonce, applied transactions, confirmations and broadcasts) is read from it first and written to it
  * after each confirmation, broadcast and application, so a process killed at any request leaves what it sent.
@@ -162,6 +168,29 @@ export async function spyTransactionSignatures(mocker, onSigned = () => {}, { on
     const connected = Reflect.apply(connectWallet, this, args);
     if (onInnerSign) Promise.resolve(connected).then(() => spyInnerSigns(this), () => {});
     return connected;
+  });
+  return signatures;
+}
+
+/**
+ * Records the RPC-authentication signatures (`signMessage(..., { raw: true })`) of every Node composition built after the call,
+ * through `mocker`: the result lists each signature's value in the order they were made. `onSigned(value)` runs after each one.
+ */
+export async function spyRpcSignatures(mocker, onSigned = () => {}) {
+  const { Demos } = await (await import('../../../dacs-client/src/wallet/node-demos-loading.mjs')).loadNodeDemos();
+  const spied = new WeakSet(), signatures = [], connectWallet = Demos.prototype.connectWallet;
+  mocker.method(Demos.prototype, 'connectWallet', function spyConnectWallet(...args) {
+    const prototype = Object.getPrototypeOf(this);
+    if (prototype !== Demos.prototype && !spied.has(prototype)) {
+      spied.add(prototype);
+      const signMessage = prototype.signMessage;
+      mocker.method(prototype, 'signMessage', async function spySignMessage(message, options) {
+        const answer = await Reflect.apply(signMessage, this, [message, options]);
+        if (options?.raw === true) { signatures.push(answer.data); onSigned(answer.data); }
+        return answer;
+      });
+    }
+    return Reflect.apply(connectWallet, this, args);
   });
   return signatures;
 }

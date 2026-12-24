@@ -34,8 +34,8 @@ const PAYMENTS = DACS_SELLER_HTTP_PATHS.payments;
 
 // The host module with a counting view of the agent the handler and the wire context call.
 const countingHost = await privateModule(new URL('../src/host.mjs', import.meta.url), ['setAgentObserver'], (source) => source
-  .replace('const REQUIRED =', 'let observeAgent = (agent) => agent; function setAgentObserver(value) { const seen = new WeakMap(); observeAgent = (agent) => { if (!seen.has(agent)) seen.set(agent, value(agent)); return seen.get(agent); }; }\nconst REQUIRED =')
-  .replace('now, agent, requireDelegation: false', 'now, agent: observeAgent(agent), requireDelegation: false')
+  .replace('const KIT_JOURNAL_LEASE_MS =', 'let observeAgent = (agent) => agent; function setAgentObserver(value) { const seen = new WeakMap(); observeAgent = (agent) => { if (!seen.has(agent)) seen.set(agent, value(agent)); return seen.get(agent); }; }\nconst KIT_JOURNAL_LEASE_MS =')
+  .replace('now, agent, requireDelegation:', 'now, agent: observeAgent(agent), requireDelegation:')
   .replace('createSellerHttpHandler(agent,', 'createSellerHttpHandler(observeAgent(agent),'));
 const agentCalls = { count: 0 };
 countingHost.setAgentObserver((agent) => new Proxy(agent, { get: (target, key) => {

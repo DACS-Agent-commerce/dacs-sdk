@@ -16,7 +16,7 @@ import { createBootstrapScopes } from '../src/dacs/bootstrap-scope.mjs';
 import { openSellerStages } from '../src/dacs/host-stages.mjs';
 import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { requestStop } from '../src/devnet-demo/stop-request.mjs';
-import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, hostBuyer, presentContextAnswer, provingNoIntent } from './helpers/host-context-client.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { TP1_PROFILE, enrolled, enrollment, purchaseRow, scriptedNode, testWalletSession } from './helpers/kit-wallet-session.mjs';
 import { NOW, buyer, seller, testWallet } from './helpers/protocol-fixture.mjs';
@@ -186,7 +186,8 @@ test('a bootstrap scope ends with its request: an exception, a cancelled request
     return presentContextAnswer(input);
   } });
   const w = await sellerWorld(t, { capability });
-  let host = await w.start();
+  // The anchor proves that no CREATE was made, so a failed step's cleanup ends with it; an unfinished one holds the host's readiness.
+  let host = await w.start({ artifactAnchor: provingNoIntent(w.f.native) });
   const b = await w.buyerFor(host);
   const settled = async (jobId) => {
     for (let turn = 0; turn < 1000 && admissionState(w.f.dataDirectory, jobId) !== 'settled'; turn++) await new Promise((resolve) => setImmediate(resolve));
@@ -218,6 +219,7 @@ test('a bootstrap scope ends with its request: an exception, a cancelled request
   b.purchase(failing);
   const failed = await b.requestContext(failing);
   assert.equal(failed.status >= 500, true, failed.text);
+  assert.equal(admissionState(w.f.dataDirectory, failing), 'aborted', 'the failed step\'s cleanup ended');
   // Two overlapping requests for one job: while the first is inside its context step, the second is authenticated on its own.
   // The first is served, so the requests before it left the scope bound free. The seller issues at most twelve challenges an hour.
   b.purchase(held);
@@ -272,7 +274,7 @@ test('from an unopened transport and no binding, the host builds in five stages 
   assert.equal(finalized.input.binding.recordDigest, RECORD_DIGEST, 'the binding is the approved record\'s, made by the production reader');
   assert.deepEqual(['withFence', 'signPass', 'dispatchPass', 'pass', 'signerFor', 'recordObserved'].filter((name) => typeof finalized.input.effectBoundary[name] !== 'function'), [], 'finalization receives the kit boundary');
   assert.deepEqual([finalized.lockHeld, finalized.effects], [true, true], 'stages four and five run under the lock, over effects/');
-  assert.deepEqual(Object.keys(host).sort(), ['close', 'listingPin', 'publicOrigin', 'seller', 'timeouts', 'url'], 'the host hands out no effect capability');
+  assert.deepEqual(Object.keys(host).sort(), ['close', 'drain', 'idle', 'listingPin', 'phase', 'publicOrigin', 'seller', 'timeouts', 'url'], 'the host hands out no effect capability');
   await host.close();
   assert.deepEqual(p.events.slice(-2), ['session-close', 'close'], 'on shutdown the finalized session closes, then the port');
 
@@ -291,12 +293,12 @@ test('from an unopened transport and no binding, the host builds in five stages 
     assert.equal(existsSync(join(w.f.dataDirectory, LOCK_FILE)), false, `${stage}: the state lock is released`);
     rmSync(join(w.f.dataDirectory, 'effects'), { force: true, recursive: true });
   }
-  // A second host on a held data directory is refused the lock after its binding: its port is closed and nothing is finalized.
+  // A second host on a held data directory is refused the lock before its factory runs: the host never owns its port, and nothing is finalized.
   const running = await w.start();
   const second = testWalletSession();
   await assert.rejects(w.start({ walletSession: second.walletSession }), { code: 'seller_state_locked', reason: 'held' });
-  assert.equal(second.events.at(-1), 'close', 'a refused lock closes the port');
-  assert.equal(second.events.filter((event) => event.finalize).length, 0, 'a refused lock finalizes nothing');
+  assert.deepEqual(second.events, [], 'a refused lock runs no factory and finalizes nothing: the port was never handed to the host');
+  second.walletSession.close();
   await running.close();
 });
 
@@ -370,10 +372,11 @@ test("from empty job and admission stores, with the buyer enrolled in the kit co
   assert.deepEqual([failed.status, failed.body.error, failed.signed], [503, 'operation_uncertain', true], failed.text);
   assert.equal(admissionState(w.f.dataDirectory, failing), 'compensating');
   assert.deepEqual(withoutAuthority(await w.refusedWith(() => b.challenge(failing))), refusal(500, MISMATCH), 'a compensating row');
-  await assert.rejects(w.start({ participantImplementations: undefined }), { name: 'TypeError', message: 'the seller host requires participantImplementations' });
 
   // A restart whose anchor proves no CREATE was kept: the startup sweep ends the compensating row, and the job stays refused.
   await host.close();
+  // A start without the enrollment source is refused once it holds the lock, which it releases.
+  await assert.rejects(w.start({ participantImplementations: undefined }), { name: 'TypeError', message: 'the seller host requires participantImplementations' });
   const anchor = w.f.native;
   host = await w.start({ artifactAnchor: { ...anchor, readRetained: async (query, options) => {
     const read = await anchor.readRetained(query, options);

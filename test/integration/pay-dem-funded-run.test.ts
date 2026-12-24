@@ -145,20 +145,28 @@ describe("pay-DEM funded-run adapter", () => {
     expect(submitted).not.toHaveBeenCalled();
   });
 
-  it.each(["confirmedTotalDebitOs", "confirmedRecordFeeOs"])(
-    "rejects a missing %s before submission",
-    async (field) => {
-      const input = await fixture();
-      const prepared = preparedTransfer(input);
-      Reflect.deleteProperty(prepared, field);
-      const submitted = vi.fn();
-      await expect(executePayDemFundedRun(input, async (_armed, journal) => {
-        await journal(prepared);
-        submitted();
-      })).rejects.toThrow(/effect-ambiguous-do-not-rerun/);
-      expect(submitted).not.toHaveBeenCalled();
-    },
-  );
+  it("retains a transfer saved before its confirmed debit and fee are known", async () => {
+    const input = await fixture();
+    const prepared = preparedTransfer(input);
+    delete prepared.confirmedTotalDebitOs;
+    delete prepared.confirmedRecordFeeOs;
+    const { marker } = await executePayDemFundedRun(input, async (_armed, journal) => {
+      await journal(prepared);
+    });
+    await expect(readPayDemFundedPreparedTransfer(marker)).resolves.toEqual(prepared);
+  });
+
+  it("rejects a declared fee without its confirmed debit before submission", async () => {
+    const input = await fixture();
+    const prepared = preparedTransfer(input);
+    delete prepared.confirmedTotalDebitOs;
+    const submitted = vi.fn();
+    await expect(executePayDemFundedRun(input, async (_armed, journal) => {
+      await journal(prepared);
+      submitted();
+    })).rejects.toThrow(/effect-ambiguous-do-not-rerun/);
+    expect(submitted).not.toHaveBeenCalled();
+  });
 
   it("persists the transfer and maximum debit in the intent before invoking the effect", async () => {
     const input = await fixture();

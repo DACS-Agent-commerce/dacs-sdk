@@ -12,6 +12,7 @@ const source = `
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { installPurchaseAdmissionHook,loadAdmissionDouble } from ${JSON.stringify(new URL('./helpers/purchase-admission-hook.mjs',import.meta.url).href)};
+import { nodeHistoryPage,nodeStorageAnswer,nodeTransactionAnswer } from ${JSON.stringify(new URL('../../../test/helpers/node-transaction-answer.mjs',import.meta.url).href)};
 installPurchaseAdmissionHook(); (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
 const api=await import(${JSON.stringify(new URL('../src/wallet/node-wallet-session.mjs',import.meta.url).href)});
 const { bindTp1Profile,TP1_APPROVED_IDENTITY_RECORD }=await import(${JSON.stringify(import.meta.resolve('@kynesyslabs/dacs/wire'))});

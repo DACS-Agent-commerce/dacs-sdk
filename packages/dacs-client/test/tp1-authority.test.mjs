@@ -53,7 +53,7 @@ function admitPurchases(t, state = 'testnet-tp1') {
 /** The four token-taking capability constructors, each built from an authority and an explicit binding. */
 const CONSTRUCTORS = [
   { name: 'source demo seller transport', fixture: 'TEST-fixture-seller',
-    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionSignerFor: noop, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
+    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
     declared: capability => capability.declaration.authority, configured: sourceDemoSellerTransportConfig },
   { name: 'DEM delivery context', fixture: 'TEST-fixture-context',
     build: (authority, binding) => createDemDeliveryContext({ authority, binding, resolveBuyer: noop, resolveSeller: noop }),
@@ -62,8 +62,7 @@ const CONSTRUCTORS = [
     build: (authority, binding) => createNativeDemDeliveryCapability({ authority, binding, submit: noop, reconcile: noop, read: noop, verifyReceipt: noop }),
     declared: capability => capability.authority, configured: nativeDemDeliveryConfig },
   { name: 'native commitment', fixture: 'TEST-RUN-fixture-0001',
-    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding,
-      anchor: { authority: api.isTp1AuthorityToken(authority) ? api.authorityLabelOf(authority) : authority, readRetained: noop, verifyReceipt: noop } }),
+    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding }),
     declared: capability => capability.authority, configured: devnetNativeCommitmentConfig },
 ];
 

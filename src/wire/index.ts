@@ -11,11 +11,13 @@ export {
   DACS_SELLER_HTTP_PATHS,
   DACS_SELLER_HTTP_ROUTES,
   DACS_SELLER_HTTP_LIMITS,
+  DACS_SELLER_SESSION_PATHS,
   findDacsSellerHttpRoute,
   isReadRoute,
   isPreAgreementRoute,
   type DacsSellerHttpPath,
   type DacsSellerHttpRoute,
+  type DacsSellerSessionPath,
 } from "./routes.js";
 export {
   TP1_PROFILE_ID,
@@ -45,7 +47,9 @@ export {
   type Tp1AuthorityScope,
   type Tp1AuthorityDecision,
   type Tp1AuthorityReader,
+  selectedNodeEndpoint,
 } from "./profile.js";
+export { selectedRig } from "../internal/rig-context.js";
 export { canonicalNodeEndpoint } from "./node-endpoint.js";
 export {
   isWirePayload,
@@ -126,6 +130,7 @@ export {
   type CommitmentReceiptReader,
   type WireAnchoredCommitment,
 } from "./commitment.js";
+export { resumeAcceptedRequest, type AcceptedRequestResume } from "./acceptedRequest.js";
 export {
   MAX_EFFECT_ATTEMPTS,
   openWireRequestJournal,

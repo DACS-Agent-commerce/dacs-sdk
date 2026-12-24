@@ -9,6 +9,7 @@ import {sha256Hex} from '@kynesyslabs/dacs';
 import {createDevnetAgreementTransport} from '../src/wallet/devnet-native-transport.mjs';
 import {createDemosSr2Adapter,createInMemoryDemosSr2Journal,isDemosSr2Contradiction} from '../src/dacs/demos-sr2-adapter.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import {readTransactionSignaturePrefix} from '../src/dacs/transaction-signature-domain.mjs';
 import {deriveStorageAddress} from '../src/dacs/wallet-transactions.mjs';
 const f=JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json',import.meta.url)));
@@ -19,8 +20,7 @@ const OS_DENOMINATION={activationHeight:0,activated:true,currentHeight:9};
 const DOMAIN_INACTIVE={forks:{osDenomination:OS_DENOMINATION,signatureDomain:{activationHeight:null,activated:false,currentHeight:9}}};
 const domainActive=(chainId,activationHeight=7)=>({forks:{osDenomination:OS_DENOMINATION,signatureDomain:{activationHeight,activated:true,currentHeight:9}},chainId});
 function setup({projection=clone(f.valid),owner=f.owner,networkInfo=DOMAIN_INACTIVE,changeTx=()=>{},changeNative=()=>{},changeBlock=()=>{}}={}) {
- const op=projection.content.data[1],tx={...clone(projection),status:'confirmed',blockNumber:7};
- const native={success:true,storageAddress:op.storageAddress,owner,programName:op.programName,data:clone(op.data),metadata:clone(op.metadata),createdByTx:projection.hash,interactionTxs:[projection.hash]};
+ const op=projection.content.data[1],tx=nodeTransactionAnswer(projection,{blockNumber:7}),native=nodeStorageAnswer(projection,{owner});
  const block={number:7,status:'confirmed',hash:'a'.repeat(64),content:{timestamp:1790000010,ordered_transactions:[projection.hash]},validation_data:{TEST:'single-node-observation',chainIdentity:f.pins.chainIdentity}};
  changeTx(tx);changeNative(native);changeBlock(block);
  let effects=0,info=networkInfo;
@@ -68,7 +68,7 @@ for(const [name,options] of [
  ['changed executed content',{changeTx:tx=>{tx.content.data[1].data.TEST='changed';}}],
  ['changed native bytes',{changeNative:n=>{n.data.TEST='changed';}}],
  ['wrong nonce-derived address',{projection:clone(f.wrongNonce)}],
- ['wrong creation receipt binding',{changeNative:n=>{n.createdByTx='b'.repeat(64);}}],
+ ['a richer program answer that names another creating transaction',{changeNative:n=>{n.createdByTx='b'.repeat(64);n.interactionTxs=[f.valid.hash];}}],
  ['unconfirmed transaction',{changeTx:tx=>{tx.status='pending';}}],
  ['unconfirmed containing block',{changeBlock:b=>{b.status='pending';}}],
  ['transaction missing from block',{changeBlock:b=>{b.content.ordered_transactions=[];}}],
@@ -77,9 +77,10 @@ for(const [name,options] of [
  await assert.rejects(async()=>{verified=await h.read();},e=>['invalid','indeterminate'].includes(e.code));
  assert.equal(verified,undefined);assert.equal(h.effects(),0);
 });
+// A changed receipt no longer describes the artifact, so it is not established; being unauthenticated, it contradicts nothing.
 test('receipt content binding cannot be changed after authentication',async()=>{
  const h=setup(),r=await h.read(),receipt={...r.receipt,contentHash:'b'.repeat(64)};
- assert.equal(await h.adapter.verifyReceipt({receipt,logicalAddress:f.logical,artifact:f.artifact,expectedWriter:writer,signedProjection:h.projection}),'invalid');assert.equal(h.effects(),0);
+ assert.equal(await h.adapter.verifyReceipt({receipt,logicalAddress:f.logical,artifact:f.artifact,expectedWriter:writer,signedProjection:h.projection}),'indeterminate');assert.equal(h.effects(),0);
 });
 test('with the signature domain inactive a bare-hash signature verifies',async()=>{
  const h=signedWorld(hash=>hash,DOMAIN_INACTIVE),r=await h.read();
@@ -103,18 +104,22 @@ for(const [name,messageFor] of [
  const h=signedWorld(messageFor,domainActive(7));
  await assert.rejects(h.read(),refusedUnmarked);
 });
-// The Demos SDK signs the bare hash when the node reports no signatureDomain fork.
+// The configured testnet node reports the signatureDomain fork, not yet active: the bare hash.
+const recordedInactive=recordedNetworkInfo('network-2026-10-20');
+test('with the recorded answer of a node build with the signatureDomain fork not active a bare-hash signature verifies',async()=>{
+ const h=setup({networkInfo:recordedInactive}),r=await h.read();
+ assert.equal(r.status,'present');assert.equal(await h.verifyReceipt(r.receipt),'valid');
+});
+test('with the recorded answer of a node build with the signatureDomain fork not active a signature over the domain form is refused',async()=>{
+ await assert.rejects(signedWorld(hash=>`demos-tx:v1:1:${hash}`,recordedInactive).read(),refusedUnmarked);
+});
+// An answer that does not say whether the fork is active names no signature domain, so no signature verifies.
 for(const [name,networkInfo] of [
  ['a signatureDomain-less network info answer',{forks:{osDenomination:{activated:true}},chainId:7}],
  ['the recorded answer of a node build without the signatureDomain fork',recordedNetworkInfo('network')],
- ['the recorded answer of a node build with the signatureDomain fork not active',recordedNetworkInfo('network-2026-10-20')],
 ]){
- test(`with ${name} a bare-hash signature verifies`,async()=>{
-  const h=setup({networkInfo}),r=await h.read();
-  assert.equal(r.status,'present');assert.equal(await h.verifyReceipt(r.receipt),'valid');
- });
- test(`with ${name} a signature over the domain form is refused`,async()=>{
-  await assert.rejects(signedWorld(hash=>`demos-tx:v1:1:${hash}`,networkInfo).read(),refusedUnmarked);
+ for(const [form,messageFor] of [['a bare-hash signature',hash=>hash],['a signature over the domain form',hash=>`demos-tx:v1:1:${hash}`]])test(`with ${name} ${form} leaves the readback indeterminate`,async()=>{
+  await assert.rejects(signedWorld(messageFor,networkInfo).read(),e=>e.code==='indeterminate');
  });
 }
 test('the recorded answer of the node build without the signatureDomain fork does not report it',()=>{

@@ -1,7 +1,7 @@
 const nativeStage=false; // This part deliberately stages native settlement.
 // Native proposal admission and authenticated Vet contexts use real fixed-key
 // Listings, exact session challenges and durable contribution recovery.
-// Commitment, payment and delivery behavior is introduced separately.
+// Native delivery is part of this profile and requires guarded submission.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, sign, verify } from 'node:crypto';
@@ -309,10 +309,11 @@ test('the standalone host refuses to start without the whole chain to delivery',
   const { now: _now, ...required } = rest;
   for (const missing of ['nativePaymentEvidence', 'reconcilePaymentEvidence', 'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission']) {
     const dataDirectory = w.dir({ empty: true });
-    const options = { ...required, artifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener(), nativePaymentEvidence: w.chain.nativePaymentEvidence(), reconcilePaymentEvidence: w.chain.reconcilePaymentEvidence, demDeliveryContext: w.chain.demDeliveryContext(), nativeDemDelivery: w.chain.nativeDemDelivery() };
+    const options = { ...required, artifactAnchor, ...hostAuthority(), listener: proxyListener(), nativePaymentEvidence: w.chain.nativePaymentEvidence(), reconcilePaymentEvidence: w.chain.reconcilePaymentEvidence, demDeliveryContext: w.chain.demDeliveryContext(), nativeDemDelivery: w.chain.nativeDemDelivery() };
     delete options[missing];
-    await assert.rejects(seller.startSellerHost(options), { name: 'TypeError', message: new RegExp(`requires ${missing}$`) });
-    assert.deepEqual(readdirSync(dataDirectory), [], `nothing is opened without ${missing}`);
+    await assert.rejects(seller.startSellerHost({ dataDirectory, buildCapabilities: async () => options }), { name: 'TypeError', message: new RegExp(`requires ${missing}$`) });
+    // The refusal comes after the state lock, which is released: only the lock's own holders entry remains.
+    assert.deepEqual(readdirSync(dataDirectory), ['holders'], `nothing of the host's own is opened without ${missing}`);
   }
   assert.deepEqual(w.reached, []);
 });

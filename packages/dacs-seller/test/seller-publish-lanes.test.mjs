@@ -1,15 +1,20 @@
 // The seller's CREATE lanes over the registered production port, driven by a buyer over loopback HTTP: two jobs paid by one
-// transfer, a payment claim held after the production consumer's observation, and a real caller's CREATE parked at its final
-// authority read.
-import test from 'node:test';
+// transfer, a payment claim held after the production consumer's observation, a real caller's CREATE parked at its final
+// authority read, the unchanged job lanes, and each Vet artifact CREATE run without its publish check in a child process.
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { ENDPOINT, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { ENDPOINT, T0, privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './helpers/shipped-build-evidence.mjs';
+import { buyer } from './helpers/protocol-fixture.mjs';
 import { createPaymentBarrier, createSellerSessionHostWorld, listingAdmissionOver, recordCreateCheckRefusals } from './helpers/seller-session-host-world.mjs';
 
-const { deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { isSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
+const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
 
 // Each test runs several host worlds and full jobs; a hold that never ends fails the test here instead of hanging the run.
 const LANE_TEST = Object.freeze({ timeout: 300_000 });
@@ -64,7 +69,128 @@ function sendKeptRequestAmongQualification({ node }, logicalAddress) {
 // Settles to true once `promise` settles; a test reads it to see whether a request has been answered.
 const settledFlag = (promise) => { const flag = { settled: false }; promise.then(() => { flag.settled = true; }, () => { flag.settled = true; }); return flag; };
 
-test('over the registered production seller port, a second payment claim reaches the same settlement while the first job\'s CREATE is parked, and a repeated commitment request starts no second CREATE', LANE_TEST, async (t) => {
+const JOB_ONCE = '01J8N4YV7YVYQ4DB7M8TQQQQQQ';
+const JOB_UNKNOWN = '01J8N4YV7YVYQ4DB7M8TUUUUUU';
+const VET_CHECK_FIXTURE = new URL('./helpers/seller-vet-check-fixture.mjs', import.meta.url);
+const SIGNER_CLASSES = Object.freeze(['agent-sign', 'rpc-sign', 'listing-sign', 'vet-sign', 'presentation-sign', 'signer-other']);
+const SIGNER_STACK_FRAMES = 64;
+// The address of each lane a held CREATE can be measured on.
+const LANE_ADDRESS = Object.freeze({ commitment: finalityCommitmentAddress, deliverable: deliverableAddress, evidence: deliveryEvidenceAddress });
+// The five CREATE lanes one job makes through its real callers, in order, with each lane's address and artifact kind.
+const jobLanes = (jobId, seller) => [
+  { lane: 'the seller-role Vet', logicalAddress: compositeVerificationAddress(jobId, seller), artifactKind: 'CompositeVerificationRecord' },
+  { lane: 'the buyer-role Vet', logicalAddress: compositeVerificationAddress(jobId, buyer.claim), artifactKind: 'CompositeVerificationRecord' },
+  { lane: 'the commitment', logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' },
+  { lane: 'the Deliverable', logicalAddress: deliverableAddress(jobId), artifactKind: 'Deliverable' },
+  { lane: 'the delivery SettlementEvidence', logicalAddress: deliveryEvidenceAddress(jobId), artifactKind: 'SettlementEvidence' },
+];
+
+// Each signer call `trace` logs, from now on: its class, its operation id and the source files on its stack.
+function recordSignerStacks(trace) {
+  const calls = [];
+  for (const event of SIGNER_CLASSES) {
+    trace.onEvent({ event }, ({ index }) => {
+      const limit = Error.stackTraceLimit;
+      Error.stackTraceLimit = SIGNER_STACK_FRAMES;
+      try { calls.push({ event, operationId: trace.eventDetails()[index].operationId, stack: new Error().stack }); } finally { Error.stackTraceLimit = limit; }
+    }, { once: false });
+  }
+  return calls;
+}
+
+// The CREATE whose confirmTx went to `logicalAddress`: its transaction signature's operation id, the operation id its approval
+// was asked under, and its window, the log from that approval to its broadcastTx.
+function createAt(world, logicalAddress, approvals) {
+  const events = world.trace.events(), details = world.trace.eventDetails();
+  const ordinal = world.node.confirms.findIndex((transaction) => addressOf(transaction) === logicalAddress);
+  const confirmAt = events.flatMap((event, at) => (event === 'node:confirmTx' ? [at] : []))[ordinal];
+  const signAt = events.lastIndexOf('sign', confirmAt), approveAt = events.lastIndexOf('approve', signAt);
+  return { operationId: details[signAt].operationId, approvedUnder: approvals[countOf(events.slice(0, approveAt), 'approve')],
+    window: events.slice(approveAt, events.indexOf('node:broadcastTx', confirmAt) + 1) };
+}
+const countOf = (events, name) => events.filter((event) => event === name).length;
+
+// One job of a fresh world driven unheld through all five lanes by its real callers, with the operation id each approval was
+// asked under and each signer call's stack recorded from before the job starts.
+async function unchangedJob(t) {
+  const world = await hostWorld(t);
+  const approvals = [], signerCalls = recordSignerStacks(world.trace);
+  world.trace.onEvent({ event: 'approve' }, ({ operationId }) => { approvals.push(operationId); }, { once: false });
+  const { job, outcome: committed } = await world.job.runTo('commitment');
+  await world.payShared([job]);
+  const paid = await job.runTo('evidence');
+  return { world, job, committed, paid, approvals, signerCalls, lanes: jobLanes(job.jobId, world.signer.claim) };
+}
+
+// The calibration of `lane`'s CREATE window, measured on one unchanged job in a fresh world run as a subtest of `t`.
+async function unchangedCalibration(t, lane) {
+  let calibration;
+  await t.test(`an unchanged job in another fresh world measures the ${lane} window`, async (control) => {
+    const world = await hostWorld(control);
+    const { job } = await world.job.runTo('commitment');
+    if (lane !== 'commitment') {
+      await world.payShared([job]);
+      await job.runTo('evidence');
+    }
+    calibration = world.authorityCalibration(LANE_ADDRESS[lane](job.jobId));
+  });
+  return calibration;
+}
+
+// Two committed jobs A and B paid by one transfer. B's payment request observes the transfer through the production consumer
+// and waits at its barrier before it binds; then A pays through the same port and is parked at the final authority read of its
+// CREATE at `LANE_ADDRESS[lane](A)`, measured by `calibration`. Resolves the world, the jobs, the shared payment, the barrier,
+// the hold and its `reached`, both pending payment requests with their answered flags, and the log length while A is parked.
+async function parkedBehindHeldClaim(t, lane, calibration) {
+  const barrier = createPaymentBarrier(t);
+  const world = await hostWorld(t, { afterPaymentObservation: barrier.afterPaymentObservation });
+  const { job: a, outcome: committedA } = await world.job.runTo('commitment');
+  assert.equal(committedA.body.status, 'committed', `A commits: ${JSON.stringify(committedA.body)}`);
+  const { job: b } = await world.secondJob();
+  const shared = await world.payShared([a, b]);
+  barrier.arm(b.jobId);
+  const payingB = b.runTo('evidence'), answeredB = settledFlag(payingB);
+  assert.deepEqual(await barrier.entered, { jobId: b.jobId, txHash: shared.txHash }, 'B observed the shared transfer');
+  assert.equal(world.settlementRow(shared.settlementId), null, 'B observed the transfer and has not bound it');
+  const hold = world.holdAuthority({ logicalAddress: LANE_ADDRESS[lane](a.jobId), calibration });
+  const payingA = a.runTo('evidence'), answeredA = settledFlag(payingA);
+  const reached = await Promise.race([hold.reached,
+    payingA.then((answer) => assert.fail(`A's payment ended without reaching its held ${lane} CREATE: ${JSON.stringify(answer.body)}`))]);
+  const claimA = { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] };
+  assert.deepEqual(world.settlementRow(shared.settlementId), claimA, 'A is parked with its own claim, and B has none');
+  assert.equal(answeredB.settled, false, 'B\'s payment request is still waiting at its barrier');
+  return { world, a, b, shared, barrier, hold, reached, payingA, payingB, answeredA, answeredB, claimA, whileParked: world.trace.events().length };
+}
+
+// Asserts that `job` started no Deliverable or delivery evidence CREATE: the anchor stores a CREATE's intent before it asks for
+// approval or signs, and the node was asked to confirm or send nothing at either address.
+async function assertNoCreateOf(world, job) {
+  for (const address of [deliverableAddress(job.jobId), deliveryEvidenceAddress(job.jobId)]) {
+    assert.equal(await world.port.artifactAnchor.hasIntent(address), false, `no CREATE intent at ${address}`);
+    assert.deepEqual(Object.values(sentAt(world, address)).map((sent) => sent.length), [0, 0], `nothing confirmed or sent at ${address}`);
+  }
+}
+
+// Spawns the Vet missing-check child for `role` with its own TMPDIR and resolves its one result; fails on a missing or
+// repeated result, or an exit other than 0. A child still running when the test ends is killed and awaited.
+async function vetCheckRun(t, role) {
+  const child = fork(VET_CHECK_FIXTURE, [role], { env: { ...process.env, TMPDIR: privateDataDirectory(t) }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+  const closed = once(child, 'close');
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await closed; } });
+  const results = [];
+  let stderr = '';
+  child.on('message', (message) => { results.push(message); });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const [code, signal] = await closed;
+  assert.deepEqual({ code, signal }, { code: 0, signal: null }, `the Vet check child exited: ${stderr}`);
+  assert.equal(results.length, 1, `the Vet check child sent one result, not ${results.length}`);
+  const [result] = results;
+  assert.deepEqual(Object.keys(result ?? {}).sort(), ['addresses', 'effects', 'readBack', 'refusal', 'role', 'sent', 'steps'], 'the result is well formed');
+  assert.equal(result.role, role);
+  return result;
+}
+
+test('over the registered production seller port, a second job claims the first job\'s transfer while the first job\'s CREATE is parked: the first is delivered and the second refused, and a repeated commitment request starts no second CREATE', LANE_TEST, async (t) => {
   let calibration;
   await t.test('an unchanged job in another fresh world measures the commitment and delivery evidence windows', async (control) => {
     const world = await hostWorld(control);
@@ -101,33 +227,30 @@ test('over the registered production seller port, a second payment claim reaches
   const parkedWithBUnbound = 'parked with B unbound: A reached its held CREATE while B waits at its barrier with no claim';
   const reached = await Promise.race([hold.reached,
     payingA.then((answer) => assert.fail(`${parkedWithBUnbound}; A's payment ended unparked instead: ${JSON.stringify(answer.body)}`))]);
-  assert.deepEqual(world.settlementRow(shared.settlementId), { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] }, parkedWithBUnbound);
+  const claimA = { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] };
+  assert.deepEqual(world.settlementRow(shared.settlementId), claimA, parkedWithBUnbound);
   assert.equal(answeredB.settled, false, 'B\'s payment request is still waiting at its barrier');
 
-  // B binds the shared settlement while A stays parked. B's answer waits for A's CREATE pass, so it is read after A's release.
+  // B claims the shared settlement while A stays parked: for the whole bound the settlement stays A's alone.
   const whileParked = world.trace.events().length;
   barrier.release();
-  const contested = { job: a.jobId, contested: true, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }, { jobId: b.jobId, phaseIndex: 2, hasClaimBody: true }] };
-  assert.deepEqual(await rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.claims.length === 2), contested, 'B\'s claim bound the settlement');
-  assert.equal(answeredA.settled, false, 'A was still parked when B bound');
+  await assert.rejects(rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.contested || row?.claims.length !== 1 || answeredA.settled),
+    /no seller-state row matched/, 'B\'s claim bound nothing while A was parked');
 
-  // A's final check refuses the collided settlement: one signature and one confirmTx, no broadcastTx, no evidence.
+  // A's final check passes: one signature, one confirmTx and one broadcastTx.
   const recording = recordCreateCheckRefusals(t);
-  assert.deepEqual(await hold.release({ ending: 'refusal' }), { ending: 'refusal', index: calibration.evidence.index, length: calibration.evidence.length });
+  assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.evidence.index, length: calibration.evidence.length });
   const [answerA, answerB] = await Promise.all([payingA, payingB]);
-  // The route and the journal answer A's refused CREATE as uncertain whatever refused it, so its cause is read from the refusals of
-  // the CREATE pass's own check: one, and settlement_collision. A CREATE that ended another way, at its read deadline for one,
-  // never reaches that refusal, and the answer builder's own settlement_collision is not recorded.
-  const refusals = recording.stop();
-  assert.deepEqual(refusals.map(({ code }) => code), ['settlement_collision'], `A's CREATE check refused for settlement_collision: ${JSON.stringify(refusals)}`);
+  assert.deepEqual(recording.stop(), [], 'no CREATE check refused');
   const sentA = sentAt(world, evidenceA);
-  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 0 }, 'A\'s evidence CREATE was confirmed and not sent');
-  assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), [], 'neither B nor A\'s refused CREATE approved, signed or sent anything more');
-  // A CREATE refused after its confirmTx leaves its outcome open to the route, which answers it as uncertain.
-  assert.deepEqual([answerA.status, answerA.body.error], [503, 'operation_uncertain'], `A's payment answer: ${JSON.stringify(answerA.body)}`);
-  assert.equal(answerB.body.reason, 'settlement-collision', `B's claim is answered settlement-collision: ${JSON.stringify(answerB.body)}`);
+  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 1 }, 'A\'s evidence CREATE was confirmed and sent once');
+  assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), ['node:broadcastTx'], 'after the park nothing but A\'s evidence was approved, signed or sent');
+  assert.deepEqual([answerA.status, answerA.body.delivery?.status, answerA.body.delivery?.evidencePublication], [200, 'delivered', 'native-read-back'], `A's payment answer: ${JSON.stringify(answerA.body)}`);
+  assert.deepEqual([answerB.status, answerB.body], [200, refusedForAnotherOrder(a.jobId)], `B's claim is refused: ${JSON.stringify(answerB.body)}`);
+  assert.deepEqual(world.settlementRow(shared.settlementId), claimA, 'the settlement is still A\'s alone');
+  await assertNoCreateOf(world, b);
   assert.equal(signaturesOfConfirm(world, world.node.confirms.indexOf(sentA.confirmed[0])), 1, 'A\'s evidence CREATE was signed once');
-  assert.equal([...world.node.applied.values()].some((tx) => addressOf(tx) === evidenceA), false, 'A\'s delivery evidence is not on the node');
+  assert.equal([...world.node.applied.values()].filter((tx) => addressOf(tx) === evidenceA).length, 1, 'A\'s delivery evidence is on the node once');
   assert.deepEqual(reached, { logicalAddress: evidenceA, txHash: sentA.confirmed[0].hash, index: calibration.evidence.index }, 'the held read is that CREATE\'s, by its own confirmTx');
 
   // Each commitment is one CREATE at its own address: one confirmTx and one broadcastTx of the same transaction, A's and B's apart.
@@ -152,6 +275,124 @@ test('over the registered production seller port, a second payment claim reaches
     assert.equal((await first).outcome.body.status, 'committed');
     assert.deepEqual(Object.values(sentAt(parkedWorld, address)).map((sent) => sent.length), [1, 1], 'the commitment was confirmed and sent once');
   });
+});
+
+test('the unchanged authorized control transmits once on the seller-role Vet, the buyer-role Vet, the commitment, the Deliverable and the delivery SettlementEvidence', LANE_TEST, async (t) => {
+  const { world, committed, paid, approvals, signerCalls, lanes } = await unchangedJob(t);
+  assert.equal(committed.body.status, 'committed', JSON.stringify(committed.body));
+  assert.deepEqual([paid.body.status, paid.body.delivery?.status, paid.body.delivery?.evidencePublication], ['payment-evidenced', 'delivered', 'native-read-back'],
+    `the payment answer: ${JSON.stringify(paid.body).slice(0, 400)}`);
+  const vetSignatures = signerCalls.filter(({ event }) => event === 'vet-sign');
+  assert.equal(vetSignatures.length, 2, 'one Vet component signature per role');
+  for (const [at, { lane, logicalAddress, artifactKind }] of lanes.entries()) {
+    const sent = sentAt(world, logicalAddress);
+    assert.deepEqual({ confirmed: sent.confirmed.length, broadcast: sent.broadcast.length }, { confirmed: 1, broadcast: 1 }, `${lane} was confirmed and sent once`);
+    assert.equal(sent.confirmed[0].hash, sent.broadcast[0].hash, `${lane} sent the transaction it confirmed`);
+    const create = createAt(world, logicalAddress, approvals);
+    assert.match(create.operationId, /^demo\/artifact\//, `${lane}'s transaction signature ran in its CREATE's pass`);
+    assert.equal(create.approvedUnder, null, `${lane}'s approval was asked before its CREATE's pass, under no operation id`);
+    assert.deepEqual(create.window.filter((event) => EFFECTS.has(event) || SIGNER_CLASSES.includes(event)), ['approve', 'sign', 'node:confirmTx', 'node:broadcastTx'],
+      `${lane}'s CREATE window holds one approval, one signature and one transmission, and no agent or Vet signature`);
+    if (at < 2) {
+      assert.match(vetSignatures[at].operationId, /^vet-signature-[0-9a-f]{64}$/, `${lane}'s component signature ran in its own pass`);
+      assert.notEqual(vetSignatures[at].operationId, create.operationId, `${lane}'s component signature pass is not its artifact CREATE`);
+    }
+    const readBack = await world.port.artifactAnchor.readRetained({ logicalAddress, artifactKind });
+    assert.equal(readBack.status, 'present', `${lane} reads back present`);
+  }
+  // Every signature the agent's effect signer makes is classed agent-sign, also when the kit's effect boundary is on its stack.
+  const agentSignatures = signerCalls.filter(({ stack }) => stack.includes('/src/dacs/agent-effect-signer.mjs'));
+  assert.ok(agentSignatures.length > 0, 'the job made agent signatures');
+  assert.deepEqual([...new Set(agentSignatures.map(({ event }) => event))], ['agent-sign'], 'each agent signature is classed agent-sign');
+  assert.ok(agentSignatures.some(({ stack }) => stack.includes('/src/dacs/effect-boundary.mjs')), 'an agent signature made inside the kit\'s effect boundary is still agent-sign');
+});
+
+test('the approved record signs and transmits once on each CREATE lane', LANE_TEST, async (t) => {
+  const { world, lanes } = await unchangedJob(t);
+  const approved = { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion };
+  for (const { lane, logicalAddress } of lanes) {
+    const { confirmed, broadcast } = sentAt(world, logicalAddress);
+    assert.deepEqual({ confirmed: confirmed.length, broadcast: broadcast.length }, { confirmed: 1, broadcast: 1 }, `${lane} transmitted once`);
+    assert.equal(signaturesOfConfirm(world, world.node.confirms.indexOf(confirmed[0])), 1, `${lane} was signed once`);
+    const { network, chainIdentity, pinVersion } = broadcast[0].content.data[1].metadata.networkBinding;
+    assert.deepEqual({ network, chainIdentity, pinVersion }, approved, `${lane}'s signed CREATE carries the approved record's network binding`);
+  }
+});
+
+describe('each ordinary Vet artifact CREATE refuses before its signature and transmission if its publish check is absent', () => {
+  test('the seller-role Vet CREATE without its publish check refuses invalid after its component signature, and the buyer-role Vet never starts', LANE_TEST, async (t) => {
+    const run = await vetCheckRun(t, 'seller');
+    assert.match(run.refusal ?? '', /the context request was refused/, 'the job run ends at the Vet CREATE');
+    assert.deepEqual(run.effects.map(({ event }) => event), ['vet-sign'], 'one component signature, then no approval, signature or transmission');
+    assert.match(run.effects[0].operationId, /^vet-signature-[0-9a-f]{64}$/);
+    assert.deepEqual(run.sent, { confirmed: [], broadcast: [] }, 'nothing was confirmed or sent');
+    assert.deepEqual(run.steps, { seller: [{ state: 'complete', publishCauses: [] }, { state: 'failed', publishCauses: ['invalid'] }], buyer: [] },
+      'the seller-role component step completed, its CREATE step failed with the publish refusal invalid, and the buyer role never started');
+    assert.notEqual(run.readBack.seller, 'present', 'the seller-role Vet is not on the chain');
+  });
+
+  test('the buyer-role Vet CREATE without its publish check refuses invalid after its component signature, once the unchanged seller-role Vet CREATE completed', LANE_TEST, async (t) => {
+    const run = await vetCheckRun(t, 'buyer');
+    assert.match(run.refusal ?? '', /the context request was refused/, 'the job run ends at the Vet CREATE');
+    assert.deepEqual(run.effects.map(({ event }) => event), ['vet-sign', 'approve', 'sign', 'node:confirmTx', 'node:broadcastTx', 'vet-sign'],
+      'the seller-role signature and CREATE, then the buyer-role signature, then no approval, signature or transmission');
+    assert.notEqual(run.effects[5].operationId, run.effects[0].operationId, 'each role has its own component signature pass');
+    assert.deepEqual(run.sent, { confirmed: [run.addresses.seller], broadcast: [run.addresses.seller] }, 'only the seller-role Vet was confirmed and sent');
+    assert.equal(run.readBack.seller, 'present', 'the seller-role Vet kept its publish check and completed');
+    assert.notEqual(run.readBack.buyer, 'present', 'the buyer-role Vet is not on the chain');
+    assert.deepEqual(run.steps, { seller: [{ state: 'complete', publishCauses: [] }, { state: 'complete', publishCauses: [] }],
+      buyer: [{ state: 'complete', publishCauses: [] }, { state: 'failed', publishCauses: ['invalid'] }] }, 'the buyer-role CREATE step failed with the publish refusal invalid');
+  });
+});
+
+test('on the Deliverable CREATE, another job\'s claim of the same settlement waits through the final authority cut, the Deliverable is sent once and the first job delivered, and only then is the other claim refused with no Deliverable or evidence of its own', LANE_TEST, async (t) => {
+  const calibration = await unchangedCalibration(t, 'deliverable');
+  const run = await parkedBehindHeldClaim(t, 'deliverable', calibration);
+  const { world, a, b, shared, hold } = run;
+  // Released from its barrier, B waits at A's signing gate: for the whole bound (ROW_WAIT_MS, polled every ROW_POLL_MS) its claim
+  // stays unbound and its request unanswered. A stays parked for about that bound, which leaves more than 6 s of the CREATE
+  // pass's 10 s deadline.
+  run.barrier.release();
+  await assert.rejects(rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.claims.length !== 1 || run.answeredB.settled),
+    /no seller-state row matched/, 'B neither bound nor was answered while A was parked');
+  assert.deepEqual(world.settlementRow(shared.settlementId), run.claimA, 'only A\'s claim is bound while A is parked');
+  const deliverableA = deliverableAddress(a.jobId);
+  const answeredAtBroadcast = [];
+  world.trace.onEvent({ event: 'node:broadcastTx' }, () => { answeredAtBroadcast.push(run.answeredB.settled); });
+  assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.index, length: calibration.length });
+  const [answerA, answerB] = await Promise.all([run.payingA, run.payingB]);
+  const sentA = sentAt(world, deliverableA);
+  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 1 }, 'A\'s Deliverable was confirmed and sent once');
+  assert.equal(sentA.confirmed[0].hash, sentA.broadcast[0].hash);
+  assert.equal(signaturesOfConfirm(world, world.node.confirms.indexOf(sentA.confirmed[0])), 1, 'A\'s Deliverable was signed once');
+  assert.deepEqual(answeredAtBroadcast, [false], 'B was unanswered when A\'s Deliverable was sent');
+  assert.equal((await world.port.artifactAnchor.readRetained({ logicalAddress: deliverableA, artifactKind: 'Deliverable' })).status, 'present', 'A\'s Deliverable reads back');
+  assert.deepEqual([answerA.status, answerA.body.delivery?.status, answerA.body.delivery?.evidencePublication], [200, 'delivered', 'native-read-back'], `A's answer: ${JSON.stringify(answerA.body)}`);
+  assert.deepEqual([answerB.status, answerB.body], [200, refusedForAnotherOrder(a.jobId)], `B's answer: ${JSON.stringify(answerB.body)}`);
+  await assertNoCreateOf(world, b);
+  const afterPark = world.node.confirms.slice(world.node.confirms.indexOf(sentA.confirmed[0])).map(addressOf);
+  assert.ok(afterPark.every((address) => [deliverableA, deliveryEvidenceAddress(a.jobId)].includes(address)), `only A's CREATEs were confirmed after the park: ${afterPark.join(', ')}`);
+});
+
+test('on the commitment CREATE, a repeated request for the same job and settlement obligation refuses seller_effect_pending, sends no second CREATE, and the first commitment is sent once', LANE_TEST, async (t) => {
+  const calibration = await unchangedCalibration(t, 'commitment');
+  const world = await hostWorld(t);
+  const address = finalityCommitmentAddress(JOB_ONCE);
+  // The hold is armed before the commit request, so the first CREATE parks at its final authority read.
+  const hold = world.holdAuthority({ logicalAddress: address, calibration });
+  const first = world.job.runTo('commitment', { jobId: JOB_ONCE });
+  await Promise.race([hold.reached, first.then(({ outcome }) => assert.fail(`the first commitment ended without being parked: ${JSON.stringify(outcome.body)}`))]);
+  const parked = world.trace.events().length, charged = world.reservationCount(JOB_ONCE);
+  const repeat = await world.job.repeatCommit(JOB_ONCE);
+  assert.deepEqual([repeat.status, repeat.body.error], [503, 'seller_effect_pending'], `the repeated request's named refusal: ${JSON.stringify(repeat.body)}`);
+  // The live attempt's gate refuses before the accounting charges the request; the wire journal's own refusal comes after it.
+  assert.equal(world.reservationCount(JOB_ONCE), charged, 'the repeated request was refused before any reservation');
+  assert.deepEqual(effectsIn(world.trace.events().slice(parked)), [], 'the repeated request approved, signed and sent nothing');
+  assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.index, length: calibration.length });
+  assert.equal((await first).outcome.body.status, 'committed');
+  const { confirmed, broadcast } = sentAt(world, address);
+  assert.deepEqual({ confirmed: confirmed.length, broadcast: broadcast.length }, { confirmed: 1, broadcast: 1 }, 'the commitment was confirmed and sent once');
+  assert.equal(confirmed[0].hash, broadcast[0].hash);
 });
 
 test('a hold armed with only an address is refused when that address has no completed unheld window, and no hold is left so the CREATE completes', LANE_TEST, async (t) => {
@@ -187,6 +428,30 @@ test('a hold armed with only an address does not borrow another job\'s window of
     await hold.release();
     assert.equal((await run).outcome.body.status, 'committed');
     assert.throws(() => heldWorld.authorityCalibration(addressC), TypeError);
+  });
+});
+
+test('a repeated commit request is refused with a TypeError for an unknown job and for one whose commit request is not sent yet, and during a parked commit it resolves the answer instead of throwing', LANE_TEST, async (t) => {
+  const world = await hostWorld(t);
+  const reads = world.node.reads.length;
+  await assert.rejects(world.job.repeatCommit(JOB_UNKNOWN), TypeError, 'an unknown job');
+  assert.equal(world.node.reads.length, reads, 'the refused repeat reached nothing');
+  // The job's state exists as soon as runTo is called, and its commit request is sent only after its challenge and context.
+  const first = world.job.runTo('commitment', { jobId: JOB_B });
+  await assert.rejects(world.job.repeatCommit(JOB_B), TypeError, 'a job whose commit request is not sent yet');
+  assert.equal((await first).outcome.body.status, 'committed');
+  const calibration = world.authorityCalibration(finalityCommitmentAddress(JOB_B));
+
+  await t.test('in a second fresh world the repeat during a parked commit resolves its HTTP answer', async (fresh) => {
+    const parkedWorld = await hostWorld(fresh);
+    const hold = parkedWorld.holdAuthority({ logicalAddress: finalityCommitmentAddress(JOB_C), calibration });
+    const parked = parkedWorld.job.runTo('commitment', { jobId: JOB_C });
+    await hold.reached;
+    const repeat = await parkedWorld.job.repeatCommit(JOB_C);
+    assert.deepEqual(Object.keys(repeat).sort(), ['body', 'status']);
+    assert.equal(typeof repeat.status, 'number');
+    await hold.release();
+    assert.equal((await parked).outcome.body.status, 'committed', 'the parked commit still completes');
   });
 });
 

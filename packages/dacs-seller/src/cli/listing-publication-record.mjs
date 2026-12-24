@@ -1,6 +1,6 @@
 // The seller's Listing publication record: up to five stage files under <dataDirectory>/listing/<listingId>/, each published
 // once and never replaced. Stages 1 to 4 keep a publication in progress (intent, presentation signature, draft, Listing
-// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address and its CREATE's reference.
+// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address, its signed CREATE and that CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
 import { initHistory } from '../dacs/effect-history.mjs';
@@ -62,7 +62,7 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 // readback refuses before any chain answer counts.
 const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isListingBody(record.listing)
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
-  && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
+  && referenceValid(record.reference) && isPlainRecord(record.signedProjection)
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
 
 const STAGE_CHECKS = Object.freeze({

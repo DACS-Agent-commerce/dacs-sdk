@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { link, open, unlink } from 'node:fs/promises';
+import { link, open, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 const PRIVATE_FILE_MODE=0o600;
@@ -25,9 +25,17 @@ export async function readFileUpTo(path,maxBytes){
 }
 
 // A failed open or sync is rethrown with the path in its message, the original error as `cause` and its `code`.
+function syncError(path,cause){return Object.assign(new Error(`cannot sync ${path}: ${cause?.message??cause}`,{cause}),{code:cause?.code});}
+
 async function syncPath(path){
   try{const handle=await open(path,'r');try{await handle.sync();}finally{await handle.close();}}
-  catch(cause){throw Object.assign(new Error(`cannot sync ${path}: ${cause?.message??cause}`,{cause}),{code:cause?.code});}
+  catch(cause){throw syncError(path,cause);}
+}
+
+/** Flushes a file written through `handle` to disk. Throws an error naming `path`, with the original as `cause`, if the sync fails. */
+async function syncHandle(handle,path){
+  try{await handle.sync();}
+  catch(cause){throw syncError(path,cause);}
 }
 
 /** Flushes the entries of a directory to disk. Throws an error naming the directory, with the original as `cause`, if it cannot be opened or synced. */
@@ -40,7 +48,28 @@ export const syncFile=syncPath;
  * The sync steps durable publishing takes: `file(handle, path)` for a file written through `handle`,
  * `directory(path)` for the entries of a directory. A caller may pass its own to observe or fail them.
  */
-export const DURABLE_SYNC=Object.freeze({file:(handle)=>handle.sync(),directory:syncDirectory});
+export const DURABLE_SYNC=Object.freeze({file:syncHandle,directory:syncDirectory});
+
+const temporaryName=(path)=>`${path}.${process.pid}.${randomBytes(TEMPORARY_SUFFIX_BYTES).toString('hex')}.tmp`;
+
+// Writes `text` to the new file `temporary`, exactly mode 0600, and syncs it.
+async function writeTemporary(temporary,text,sync){
+  const handle=await open(temporary,'wx',PRIVATE_FILE_MODE);
+  try{await handle.chmod(PRIVATE_FILE_MODE);await handle.writeFile(text,{encoding:'utf8'});await sync.file(handle,temporary);}finally{await handle.close();}
+}
+
+/**
+ * Replaces the file at `path`, or creates it, so that a reader sees the whole old text or the whole new `text` and never a part.
+ * The text goes to a synced temporary file next to `path`, exactly mode 0600, which is renamed over it, and the directory is
+ * synced before this returns. For a file with one writer. Any error is thrown; the temporary file is removed in every case
+ * except a crash, which leaves it unpublished and never read.
+ */
+export async function replaceFile(path,text,sync=DURABLE_SYNC){
+  const temporary=temporaryName(path);
+  try{await writeTemporary(temporary,text,sync);await rename(temporary,path);}
+  catch(error){await unlink(temporary).catch(()=>{});throw error;}
+  await sync.directory(dirname(path));
+}
 
 /**
  * Writes `text` to a new file at `path`, exactly mode 0600 whatever the umask, so that the file is there whole or not at all.
@@ -52,11 +81,10 @@ export const DURABLE_SYNC=Object.freeze({file:(handle)=>handle.sync(),directory:
  * except a crash, which leaves it unpublished and never read.
  */
 export async function publishFileExclusive(path,text,sync=DURABLE_SYNC){
-  const temporary=`${path}.${process.pid}.${randomBytes(TEMPORARY_SUFFIX_BYTES).toString('hex')}.tmp`;
+  const temporary=temporaryName(path);
   let published=false;
   try{
-    const handle=await open(temporary,'wx',PRIVATE_FILE_MODE);
-    try{await handle.chmod(PRIVATE_FILE_MODE);await handle.writeFile(text,{encoding:'utf8'});await sync.file(handle,temporary);}finally{await handle.close();}
+    await writeTemporary(temporary,text,sync);
     try{await link(temporary,path);published=true;}
     catch(error){if(error?.code!=='EEXIST')throw error;}
   }finally{await unlink(temporary).catch(()=>{});}

@@ -15,12 +15,16 @@ test('an observed source nonce fences stale RPC preparation, including a restart
 });
 test('different artifacts serialize nonce reservations and retain the floor across restart',async()=>{
  const w=await anchorFixture(),anchor=w.open();w.source.binding=async()=>({disposition:'pending'});
- let firstSigned;w.controls.request=async request=>{const signedTransaction=await signSdkCreate(request.transaction);firstSigned??=signedTransaction;await w.journal.put('demo/wallet/signed',{stage:'broadcast-started',hash:signedTransaction.hash,signedTransaction});return {success:false,error:{code:'internal_error'}};};
+ let firstSigned,signatures=0;w.controls.request=async request=>{signatures++;const signedTransaction=await signSdkCreate(request.transaction);firstSigned??=signedTransaction;await w.journal.put('demo/wallet/signed',{stage:'broadcast-started',hash:signedTransaction.hash,signedTransaction});return {success:false,error:{code:'internal_error'}};};
+ // No lock is held while an approval is asked, so both writes are asked at the one nonce; only one is signed and the other is
+ // refused when its own issue finds that nonce taken.
  const results=await Promise.allSettled(JOBS.map(id=>w.publish(anchor,id)));
- assert.equal(results.filter(r=>r.status==='rejected').length,1);assert.equal(w.captured.length,1);assert.equal(w.captured[0].transaction.content.nonce,1);
- await assert.rejects(w.publish(w.open(),JOBS[1]),/requires readback|nonce RPC has not caught up/);assert.equal(w.captured.length,1);
+ assert.equal(results.filter(r=>r.status==='rejected').length,1);assert.equal(signatures,1);assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,1]);
+ // A restarted anchor refuses before asking: the retained signed bytes keep the floor.
+ const asked=w.captured.length;
+ await assert.rejects(w.publish(w.open(),JOBS[1]),/requires readback|nonce RPC has not caught up/);assert.equal(w.captured.length,asked);assert.equal(signatures,1);
  w.controls.nonce=1;await w.journal.put('demo/wallet/signed',{stage:'broadcast-accepted',hash:firstSigned.hash,signedTransaction:firstSigned});
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured[1].transaction.content.nonce,2);
+ assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured[asked].transaction.content.nonce,2);
  assert.deepEqual([...w.journal.rows.values()].find(r=>r.input?.artifact.jobId===JOBS[0]).signedTransaction,firstSigned);
 });
 test('a publish whose node qualification preflight refuses authorizes no native intent or wallet request',async()=>{
@@ -131,19 +135,25 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  assert.equal((await w.journal.get(key)).stage,'rejected');
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured.length,2);
 });
-test('a source writer arriving between reservation scan and intent cannot enter the shared wallet lane',async()=>{
- const w=await anchorFixture(),put=w.journal.put;let other,entered=false;
+// The lane is held from the reservation scan until the intent is stored, and released while the operator decides; a writer that
+// took the CREATE's nonce meanwhile refuses it before its pass.
+test('a source writer waiting from the reservation scan enters the shared wallet lane only once the intent is stored, and a CREATE whose nonce it took is refused before it is signed',async()=>{
+ const w=await anchorFixture(),put=w.journal.put;let other,entered=false,enteredBeforeIntent=null;
  w.journal.put=async(key,value)=>{
   if(!other&&key.startsWith('demo/artifact/'))other=w.source.withWalletNonceLock({owner:w.owner,network:'local-only',chainIdentity:'local-only'},async()=>{
    entered=true;
    await w.sourceJournal.put('other',{stage:'observed',signedTransaction:{content:{from:w.owner,nonce:w.controls.nonce+1}}});
   });
-  return put(key,value);
+  const stored=await put(key,value);
+  enteredBeforeIntent??=entered;
+  return stored;
  };
- w.controls.request=async()=>{assert.equal(entered,false);w.controls.nonce=1;return {success:false,error:{code:'internal_error'}};};
- await w.publish(w.open(),JOBS[0]);await other;
- assert.equal(entered,true);assert.equal(w.captured[0].transaction.content.nonce,1);
- assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,2);
+ w.controls.request=async()=>assert.fail('the CREATE whose nonce was taken reached its pass');
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',message:/nonce lane changed/});await other;
+ assert.deepEqual([enteredBeforeIntent,entered],[false,true],'the writer entered only after the intent was stored');
+ assert.equal(w.captured[0].transaction.content.nonce,1);
+ assert.equal((await w.sourceJournal.get('other')).signedTransaction.content.nonce,1);
+ assert.deepEqual([...w.journal.rows.values()].map(({stage,error})=>[stage,error]),[['unsigned','nonce-lane-changed']]);
 });
 test('a host without a shared source-wallet lane cannot request a new CREATE',async()=>{
  const w=await anchorFixture();delete w.source.withWalletNonceLock;
@@ -211,21 +221,52 @@ test('a node that is not a staked validator answers a definite refusal, never an
 });
 test('a not-found lookup proves absence only once the node searched through the last block that could execute the write',()=>{
  const status={result:200,response:{state:'unknown'},require_reply:false,extra:''},R=100;
+ const currentStatus=(checkedThroughBlock)=>({result:404,response:{state:'unknown',checkedThroughBlock},extra:{reason:'not_found'},require_reply:false});
  const notFound=(extra)=>({result:404,response:null,require_reply:false,extra});
- assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+2}),R),true);
+ const txAbsent=notFound({reason:'not_found',checkedThroughBlock:R+2});
+ const olderTxAbsent={result:400,response:'error',require_reply:false,extra:null};
+ assert.equal(storageWriteAbsent(status,txAbsent,R),true);
  assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+50}),R),true);
- for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1])
+ assert.equal(storageWriteAbsent({...status,extra:null},txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+50),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),olderTxAbsent,R),true);
+ for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:through}),R),false,String(through));
- for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER])
+  assert.equal(storageWriteAbsent(currentStatus(through),txAbsent,R),false,`status:${String(through)}`);
+  assert.equal(storageWriteAbsent(currentStatus(through),olderTxAbsent,R),false,`older-tx-status:${String(through)}`);
+ }
+ for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:Number.MAX_SAFE_INTEGER}),reference),false,String(reference));
+  assert.equal(storageWriteAbsent(currentStatus(Number.MAX_SAFE_INTEGER),txAbsent,reference),false,`status-ref:${String(reference)}`);
+ }
+ for(const badStatus of [
+  {...currentStatus(R+2),unexpected:true},
+  currentStatus(String(R+2)),
+  currentStatus(-1),
+  {...currentStatus(R+2),extra:{reason:'other'}},
+  {result:200,response:{state:'unknown',checkedThroughBlock:R+2},extra:'',require_reply:false},
+  {result:404,response:null,extra:{reason:'not_found'},require_reply:false},
+ ]){
+  assert.equal(storageWriteAbsent(badStatus,txAbsent,R),false,JSON.stringify(badStatus));
+  assert.equal(storageWriteAbsent(badStatus,olderTxAbsent,R),false,JSON.stringify(badStatus));
+ }
  for(const answer of [notFound({reason:'not_found'}),notFound({checkedThroughBlock:R+2}),notFound({reason:'not_found',checkedThroughBlock:R+2,extra:1}),notFound({reason:'missing',checkedThroughBlock:R+2}),
   notFound(null),{...notFound({reason:'not_found',checkedThroughBlock:R+2}),response:'error'},{...notFound({reason:'not_found',checkedThroughBlock:R+2}),result:400},
   {...notFound({reason:'not_found',checkedThroughBlock:R+2}),require_reply:true},{result:500,response:null,require_reply:false,extra:{reason:'lookup_failed',error:'TEST'}},
   {result:500,response:null,require_reply:false,extra:{reason:'not_found',checkedThroughBlock:R+2}}])
   assert.equal(storageWriteAbsent(status,answer,R),false,JSON.stringify(answer));
- assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},notFound({reason:'not_found',checkedThroughBlock:R+2}),R),false);
+ assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},txAbsent,R),false);
  // The node 61b8e75 answer keeps its reading, with or without a kept reference block.
- for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,{result:400,response:'error',require_reply:false,extra:null},reference),true);
+ for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,olderTxAbsent,reference),true);
+ // A write absent across two current misses below R+2 and then confirmed on the third check is never marked absent.
+ const sequence=[
+  [currentStatus(R),notFound({reason:'not_found',checkedThroughBlock:R})],
+  [currentStatus(R+1),notFound({reason:'not_found',checkedThroughBlock:R+1})],
+  [{result:200,response:{state:'included',blockNumber:R+2},require_reply:false,extra:null},{result:200,response:{hash:'a'.repeat(64),status:'confirmed',blockNumber:R+2},require_reply:false,extra:null}],
+ ];
+ assert.deepEqual(sequence.map(([s,tx])=>storageWriteAbsent(s,tx,R)),[false,false,false]);
+ assert.equal(sequence[2][0].response.state,'included');
 });
 test('confirmation envelopes reject incomplete or malformed node signatures and confirmation projections',()=>{
  const response={data:{valid:true,reference_block:1,message:'ok',gas_operation:null,transaction:{}},signature:{type:'ed25519',data:'0x'+'a'.repeat(128)},rpc_public_key:{type:'ed25519',data:'0x'+'b'.repeat(64)}};

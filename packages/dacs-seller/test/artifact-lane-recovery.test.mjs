@@ -37,6 +37,14 @@ for(const method of ['read','readRetained','publish'])for(const sourceCopy of [f
  assert.equal((await resendingCall(w.open(),method,input)).status,'present');
  assert.equal(w.resends.length,1);
 });
+for(const sourceCopy of [false,true])test(`a publish with resend: false sends no retained CREATE again, its own or another job's (${sourceCopy?'both journals':'the wallet alone'})`,async()=>{
+ const w=await world({sourceCopy});
+ await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ const input=[...w.journal.rows.values()].find(r=>r.input).input;
+ assert.notEqual((await w.open().publish({...input,authorize:allowResend,resend:false})).status,'present');
+ await assert.rejects(w.open().publish({logicalAddress:core.finalityCommitmentAddress(jobs[1]),artifact:await w.artifact(jobs[1]),artifactKind:'FinalityCommitmentRecord',authorize:allowResend,resend:false}),{code:'indeterminate'});
+ assert.equal(w.resends.length,0);assert.equal(w.captured.length,1);
+});
 for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wallet':'wallet-only'} CREATE frees the wallet lane for another job and retains its original bytes, which its own read then sends again once`,async()=>{
  const w=await world({sourceCopy,refused:true});
  await w.publish(w.open(),jobs[0]);
@@ -117,6 +125,18 @@ for(const outcome of ['crash','unknown','unbound','hash-save-crash'])test(`accep
  assert.equal((await w.publish(w.open(),jobs[0])).status,'present');
  assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);
  assert.equal(w.resends.length,0);
+});
+for(const [changed,damage] of [['content',row=>{row.signedTransaction.content.timestamp+=1;}],['signature',row=>{row.signedTransaction.signature.data='00'.repeat(64);}]])test(`a wallet lane whose signed ${changed} differs from the public copy stays held until the exact CREATE is read back`,async()=>{
+ const w=await world({sourceCopy:true});await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
+ w.include();w.controls.nonce=1;
+ const original=await w.journal.get('demo/wallet/lane'),damaged=structuredClone(original);damage(damaged);
+ await w.journal.put('demo/wallet/lane',damaged);
+ for(let restart=0;restart<2;restart++)await assert.rejects(w.publish(w.open(),jobs[1]),{code:'indeterminate',message:/differs from its original public projection/});
+ assert.deepEqual(await w.journal.get('demo/wallet/lane'),damaged);
+ assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
+ await w.journal.put('demo/wallet/lane',original);
+ await assert.rejects(w.publish(w.open(),jobs[1]),/interrupted/);
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,0);
 });
 test('successive accepted crashes retain each signature before overwriting the wallet lane',async()=>{
  const third='01ARZ3NDEKTSV4RRFFQ69G5FAY',w=await acceptedWorld(['crash','crash']);

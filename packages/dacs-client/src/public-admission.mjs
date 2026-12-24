@@ -1,7 +1,8 @@
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
 import { PURCHASE_ADMISSION } from './dacs/purchase-admission-state.mjs';
+import { SDK_GAS_OS, signedFeeOs, signedFeesOs } from './wallet/signed-write-fees.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal } from './host-stop.mjs';
 
 const ADMITTED_STATE = 'testnet-tp1';
@@ -12,14 +13,56 @@ const NODE_VERSION = /^v(\d+)\.(\d+)\.(\d+)$/;
 /** K0's aggregate deadline for the authority read behind one admitted call. */
 export const AUTHORITY_READ_DEADLINE_MS = 10_000;
 
-/** A positive OS amount: decimal digits with no sign, point or leading zero. Used for the host's per-write fee ceiling. */
+/** A positive OS amount: decimal digits with no sign, point or leading zero. Used for the host's fee ceiling for each write and the purchase total. */
 export const POSITIVE_OS_AMOUNT = /^[1-9][0-9]*$/;
 
 /** The storage fee held for a buyer Agreement CREATE, in OS: the native wallet bounds a CREATE at 24 KiB, charged 1 DEM per 10 KiB, so three chunks. The client root re-exports it. */
 export const CREATE_STORAGE_RESERVE_OS = '3000000000';
 
+/** Returns the cost of both writes at the quoted fee plus the maximum Agreement storage, in OS. */
+export function expectedPurchaseChargeOs(fee) {
+  return 2n * fee + BigInt(CREATE_STORAGE_RESERVE_OS);
+}
+
+function unreadableCharge(cause) {
+  throw new OperationError('write-fee-cap', 'the signed Agreement CREATE cost cannot be read', { reason: 'agreement_fee_unreadable' }, { cause });
+}
+
+/** Returns the purchase's signed CREATE cost in OS. Throws OperationError(write-fee-cap) for an unreadable charge. */
+export function retainedCreateChargeOs(operation) {
+  const agreement = operation?.state?.protocol?.agreement;
+  const signed = agreement?.signedProjection;
+  const content = signed?.content;
+  const buyer = operation?.terms?.buyer?.wallet;
+  if (operation?.kind !== 'purchase' || !buyer || content?.from !== buyer || !Array.isArray(content.gcr_edits)
+    || signed.hash !== agreement.anchorReceipt?.transactionRef?.value) unreadableCharge();
+  let hash;
+  try { hash = sha256Hex(JSON.stringify(content)); } catch (cause) { unreadableCharge(cause); }
+  if (hash !== signed.hash) unreadableCharge();
+  const fees = signedFeesOs(content.transaction_fee);
+  const edits = content.gcr_edits.filter((edit) => edit?.type === 'balance');
+  if (fees === null || edits.length !== 2) unreadableCharge();
+  return edits.reduce((total, edit) => {
+    const amount = signedFeeOs(edit.amount);
+    if (edit.operation !== 'remove' || edit.account !== buyer || amount === null) unreadableCharge();
+    return total + BigInt(amount);
+  }, fees);
+}
+
+/** Returns decimal OS left for payment fees after the CREATE and gas. Invalid inputs or insufficient gas throw OperationError(write-fee-cap). */
+export function paymentFeeAllowanceOs(operation, feeCeilingOs) {
+  const used = retainedCreateChargeOs(operation) + SDK_GAS_OS;
+  assertWithinFeeCeiling(feeCeilingOs, used);
+  return String(BigInt(feeCeilingOs) - used);
+}
+
+/** Returns the payment pass limit including gas, or throws the same OperationError as paymentFeeAllowanceOs. The client root exports this one. */
+export function paymentFeeCeilingOs(operation, feeCeilingOs) {
+  return String(BigInt(paymentFeeAllowanceOs(operation, feeCeilingOs)) + SDK_GAS_OS);
+}
+
 /**
- * assertWithinFeeCeiling(feeCeilingOs, fee) returns undefined when the network `fee` of one paid write (a non-negative bigint) is at most
+ * assertWithinFeeCeiling(feeCeilingOs, fee) returns undefined when a write fee or purchase total (a non-negative bigint) is at most
  * `feeCeilingOs`; a fee equal to the ceiling passes. The amount the write pays is not part of the comparison. It throws
  * OperationError(write-fee-cap), as the wallet's effect boundary does, when the fee is over the ceiling, and also when the ceiling is not a
  * positive OS amount or the fee is not a non-negative bigint.
@@ -84,7 +127,7 @@ function readPassiveOnly(options) {
   return options.passiveOnly === true;
 }
 
-// The host's per-write fee ceiling and the chain that reads each write's network fee. Checks the fee reader's shape only;
+// The host's fee ceiling for each write and the purchase total and the chain that reads each write's network fee. Checks the fee reader's shape only;
 // it is never called here, so construction reads nothing. The checked options reach the factory unchanged.
 function readFeeCeiling({ feeCeilingOs, chain }) {
   if (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs) || typeof chain?.getTransactionFees !== 'function') {
@@ -154,7 +197,7 @@ async function callAdmitted(original, receiver, args, admission, purchase, hostS
  * original rejects with a host stop refusal, `onStopRefused(original, name, args, refusal)` runs before the refusal is thrown. `actionsAdmitted` is a construction-time snapshot, never
  * authority. `onCreated(publicObject, original)` runs once after construction.
  * When `hostStop` is set, `passiveOnly: true` builds the object from the names in `passive` and the non-function members only: no other function is wrapped or exposed.
- * When `feeCeiling` is set, a factory that is not `passiveOnly` also requires `feeCeilingOs`, the host's per-write fee ceiling as a positive OS amount, and a
+ * When `feeCeiling` is set, a factory that is not `passiveOnly` also requires `feeCeilingOs`, the host's fee ceiling for each write and the purchase total as a positive OS amount, and a
  * `chain` with a `getTransactionFees` function, which is not called here; there is no default, and no option the caller passes turns the check off.
  * Throws, in this order and before building anything: TypeError(admission_required | admission_input_untrusted); for purchase factories, OperationError(runtime_unsupported);
  * TypeError(stop_seam_invalid); when `hostStop` is set, TypeError(passive_only_invalid) for a `passiveOnly` that is neither true nor absent; and when `feeCeiling`

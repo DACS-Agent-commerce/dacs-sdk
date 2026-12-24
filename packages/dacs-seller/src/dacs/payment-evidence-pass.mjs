@@ -2,8 +2,10 @@
 // signature and the send then run in one 'payment-evidence' pass each, with the approval hold as the kit boundary's approval
 // and the caller's check as the pass's current authorization.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { runAheadApproval, runAheadOperation } from '../devnet-demo/create-operation.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
+import { askInTurn, keptBytesAskWindow } from './payment-ask-turns.mjs';
 
 const OPERATION_CLASS = 'payment-evidence';
 
@@ -24,7 +26,8 @@ function assertApprovalHold(approval) {
  * payment-evidence adapter). Returns a frozen `{ approveAhead, signCreate, approveSendAhead, broadcast, readAccountNonce,
  * readTransactionState }`:
  * - `approveAhead(input, { signal, authorize })` and `approveSendAhead(retained, { signal, authorize })` ask the adapter's
- *   approval outside every pass and resolve its answer (`{ approval }`, or `{ answer }` for bytes it already holds);
+ *   approval outside every pass and resolve its answer (`{ approval }`, or `{ answer }` for bytes it already holds); in a payment
+ *   claim the first waits for the order's turn (payment-ask-turns.mjs), the second does not;
  * - `signCreate(input, { signal, approval, authorize })` resolves `{ signedTransaction, txHash, nonce }` and
  *   `broadcast(retained, { signal, approval, authorize, jobId })` the adapter's send answer. Each runs the adapter's call once,
  *   in one runCreate pass on the job's lane, with `approval` (the hold) as the pass's approval and `authorize` as its
@@ -36,12 +39,17 @@ function assertApprovalHold(approval) {
  * pass's or the adapter's own error.
  */
 export function createPaymentEvidencePass({ runCreate, adapter }) {
-  const passFor = (operationId, lane, authorize, approval) => ({ operationId, lane, operationClass: OPERATION_CLASS, currentAuthorization: authorize, approvalRef: approval });
+  // The payment evidence has a journal file of its own. In the wallet journals these passes only overwrite the signer reservation, whose
+  // row is always kept, so they need no room there.
+  const passFor = (operationId, lane, authorize, approval) => ({ operationId, lane, operationClass: OPERATION_CLASS, currentAuthorization: authorize, approvalRef: approval, addsNoRow: true, resumesAfterStop: true });
+  // An operator ask made ahead of the pass belongs to the caller's call: it ends once `signal` aborts or `authorize` stops answering true.
+  const askedAhead = (signal, authorize, ask, askWindowMs) => runAheadOperation({ operationId: null, operationClass: OPERATION_CLASS, currentAuthorization: authorize, askWindowMs },
+    () => runAheadApproval({ signal }, ask));
   return Object.freeze({
     async approveAhead(input, { signal, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveAhead');
       assertAuthorization(authorize);
-      return adapter.approveAhead(input, { signal });
+      return askInTurn(() => askedAhead(signal, authorize, () => adapter.approveAhead(input, { signal })));
     },
     async signCreate(input, { signal, approval, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.signCreate');
@@ -53,7 +61,7 @@ export function createPaymentEvidencePass({ runCreate, adapter }) {
     async approveSendAhead(retained, { signal, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveSendAhead');
       assertAuthorization(authorize);
-      return adapter.approveSendAhead(retained, { signal });
+      return askedAhead(signal, authorize, () => adapter.approveSendAhead(retained, { signal }), keptBytesAskWindow());
     },
     async broadcast(retained, { signal, approval, authorize, jobId } = {}) {
       assertKitOperationAdmitted('paymentEvidence.broadcast');

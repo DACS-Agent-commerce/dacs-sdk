@@ -64,7 +64,7 @@ test('discovery refuses another method and a request that carries a body, with n
 
 test('a discovery document the wire refuses to sign is answered with the wire\'s own code and no document', async (t) => {
   const w = await world(t);
-  await w.withWire({ publicEndpoint: 'http://seller.example.invalid' }, async () => {
+  await w.withWire({ publicOrigin: 'http://seller.example.invalid' }, async () => {
     const answer = await fetchDiscovery(w);
     assert.deepEqual({ status: answer.status, error: JSON.parse(answer.text).error }, { status: 500, error: 'discovery_invalid' });
   });
@@ -79,9 +79,9 @@ test('a connection changed after binding refuses discovery with nothing signed',
   assert.equal(w.signing.calls, 0);
 });
 
-test('a host given no public endpoint serves no discovery document', async (t) => {
+test('a handler given no public routes serves no discovery document', async (t) => {
   const w = await world(t);
-  await w.withWire({ publicEndpoint: null }, async () => {
+  await w.withWire({ publicRoutes: null }, async () => {
     const answer = await fetchDiscovery(w);
     assert.deepEqual({ status: answer.status, error: JSON.parse(answer.text).error }, { status: 404, error: 'not_found' });
   });

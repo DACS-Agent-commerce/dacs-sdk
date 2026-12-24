@@ -1,0 +1,10 @@
+{
+  "name": "dacs-dev-workspace-links",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Only holds the development link from the workspaces to the core package; it is not released.",
+  "files": [],
+  "devDependencies": {
+    "@kynesyslabs/dacs": "file:../.."
+  }
+}

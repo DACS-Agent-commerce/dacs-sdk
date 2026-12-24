@@ -3,10 +3,15 @@
 // transactionHandlers.ts there). The classifiers run directly, then through the real transport, boundary and durable
 // journal against a scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { classifyStorageWriteSubmission, storageWriteAbsent } from '../src/devnet-demo/storage-write-recovery.mjs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
+import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const HASH = 'a'.repeat(64), R = 41;
 const mempoolReply = (hash, extra = {}) => ({ result: 200, response: null, require_reply: false,
@@ -108,4 +113,113 @@ test('a not-found lookup is no absence proof for a write whose confirmation carr
   c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: Number.MAX_SAFE_INTEGER }) : undefined);
   assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+const currentUnknownStatus = (checkedThroughBlock) => ({
+  result: 404,
+  response: { state: 'unknown', checkedThroughBlock },
+  extra: { reason: 'not_found' },
+  require_reply: false,
+});
+
+const statusNearMisses = [
+  ['extra member', { ...currentUnknownStatus(R + 2), unexpected: true }],
+  ['checkedThroughBlock as text', currentUnknownStatus(String(R + 2))],
+  ['negative checkedThroughBlock', currentUnknownStatus(-1)],
+  ['another reason', { ...currentUnknownStatus(R + 2), extra: { reason: 'other' } }],
+  ['result 200 with checkedThroughBlock', { result: 200, response: { state: 'unknown', checkedThroughBlock: R + 2 }, extra: '', require_reply: false }],
+  ['result 404 with null', { result: 404, response: null, extra: { reason: 'not_found' }, require_reply: false }],
+];
+
+test('storageWriteAbsent accepts a current 404 unknown status only when checkedThroughBlock reaches R+2 and rejects near misses', () => {
+  const txAbsent = notFound({ reason: 'not_found', checkedThroughBlock: R + 2 });
+  const olderTxAbsent = { result: 400, response: 'error', require_reply: false, extra: null };
+  for (const status of [unknownStatus, { ...unknownStatus, extra: null }, currentUnknownStatus(R + 2), currentUnknownStatus(R + 20)]) {
+    assert.equal(storageWriteAbsent(status, txAbsent, R), true);
+    assert.equal(storageWriteAbsent(status, olderTxAbsent, R), true);
+  }
+  for (const height of [R + 1, R, 0]) {
+    assert.equal(storageWriteAbsent(currentUnknownStatus(height), txAbsent, R), false, `status height ${height}`);
+    assert.equal(storageWriteAbsent(currentUnknownStatus(height), olderTxAbsent, R), false, `older tx with status height ${height}`);
+  }
+  for (const reference of [undefined, null, -1, 1.5, Number.MAX_SAFE_INTEGER]) {
+    assert.equal(storageWriteAbsent(currentUnknownStatus(Number.MAX_SAFE_INTEGER), txAbsent, reference), false, String(reference));
+  }
+  for (const [label, status] of statusNearMisses) {
+    assert.equal(storageWriteAbsent(status, txAbsent, R), false, label);
+    assert.equal(storageWriteAbsent(status, olderTxAbsent, R), false, label);
+  }
+});
+
+test('recovery resends once on a current 404 status at R+2, refuses below R+2 and on near misses, and finds a write once after two current misses', async (t) => {
+  const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
+  c.answer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 1)
+    : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
+  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, 'below R+2 sends nothing');
+
+  for (const [label, badStatus] of statusNearMisses) {
+    c.answer = (message) => (message === 'getTransactionStatus' ? badStatus
+      : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
+    assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, label);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, label);
+  }
+
+  c.answer = (message, call) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 2)
+    : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 })
+    : message === 'broadcastTx' ? mempoolReply(call.data.response.data.transaction.hash) : undefined);
+  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'resends exact bytes once at R+2');
+  await c.world.recover(tx);
+  assert.equal(c.calls.broadcastTx, 2, 'never resends a second time');
+});
+
+test('a storage write that appears after two current 404 misses is read back pending twice and then included once without resending', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'storage-write-current-misses-'));
+  const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
+  let tx = null, misses = 0, broadcasts = 0;
+  const world = createWorld({
+    journal,
+    referenceBlock: () => R,
+    storageProgram: () => {
+      const op = tx.content.data[1];
+      return {
+        success: true, owner: tx.content.from, storageAddress: tx.content.to, programName: op.programName,
+        data: op.data, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash],
+      };
+    },
+    answer: (message, call) => {
+      if (message === 'broadcastTx') {
+        broadcasts += 1;
+        return mempoolReply(call.data.response.data.transaction.hash);
+      }
+      if (message === 'getTransactionStatus') {
+        if (misses < 2) {
+          misses += 1;
+          return currentUnknownStatus(R + 1);
+        }
+        return { result: 200, response: { state: 'included', blockNumber: R + 2 }, require_reply: false, extra: null };
+      }
+      if (message === 'getTxByHash') {
+        if (misses < 2) return notFound({ reason: 'not_found', checkedThroughBlock: R + 1 });
+        return { result: 200, response: nodeTransactionAnswer(tx, { blockNumber: R + 2 }), require_reply: false, extra: null };
+      }
+      if (message === 'getBlockByNumber' && call.data?.blockNumber === R + 2) {
+        return { result: 200, response: { number: R + 2, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [tx.hash] } }, require_reply: false, extra: null };
+      }
+      return undefined;
+    },
+  });
+  tx = await world.makeCreate(JOB_IDS[0], 1);
+  const lease = await world.lease();
+  const confirmation = await world.confirm(tx);
+  await world.broadcast(lease, confirmation, tx.hash);
+  assert.equal((await world.readback(tx.hash)).disposition, 'pending');
+  assert.equal((await world.readback(tx.hash)).disposition, 'pending');
+  assert.equal(broadcasts, 1);
+  const included = await world.readback(tx.hash);
+  assert.equal(included.disposition, 'included');
+  assert.equal(included.receipt.hash, tx.hash);
+  assert.equal(broadcasts, 1);
 });

@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS, openWireEnvelope } from '@kynesyslabs/dacs/wire';
 import { fixtureListing } from './fixtures/listings.mjs';
-import { commitmentFixture } from './helpers/commitment-fixture.mjs';
+import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { presentationFor } from './helpers/context-wire-world.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { ORCHESTRATOR_MODE } from './helpers/proposal-admission-fixture.mjs';
@@ -207,7 +207,8 @@ async function runningHost(t) {
   delete config.durableDirectory;
   delete config.commitOnSignature;
   delete config.vetMode;
-  const host = await startSellerHost({ ...config, artifactAnchor: nativeArtifactAnchor, dataDirectory, ...hostAuthority(), listener: proxyListener() });
+  const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...withoutPaymentEvidence(config), ...paymentEvidenceFor(lease),
+    artifactAnchor: nativeArtifactAnchor, ...hostAuthority(), listener: proxyListener() }) });
   t.after(async () => { await host.close(); await rm(dataDirectory, { recursive: true, force: true }); });
   return { f, host };
 }

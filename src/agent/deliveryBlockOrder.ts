@@ -1,0 +1,69 @@
+import { isAnchorReceipt } from "../artifacts/validators.js";
+import { isRecord } from "../internal/isRecord.js";
+
+/** The chain facts of a verified payment that order its delivery. */
+interface PaidPurchase {
+  commitment: { finalizedAt: number };
+  settlementIdentity:
+    | { kind: "demos"; blockNumber: number; includedAt: number }
+    | { kind: "evm" };
+  evidenceInput: { observedAt: number };
+}
+
+/** The saved session, whose commitment step holds the commitment's receipt. */
+interface SavedSession {
+  phaseResults: readonly { step: { kind: string }; contextDelta: Record<string, unknown> }[];
+}
+
+/** Where a transaction is on its chain. `number` is absent when the record that names it has none. */
+interface BlockPlace {
+  number?: number;
+  timestamp: number;
+}
+
+/** The numbers are the order. Block times decide only when one of the two has no number. */
+const isBefore = (left: BlockPlace, right: BlockPlace): boolean =>
+  left.number !== undefined && right.number !== undefined
+    ? left.number < right.number
+    : left.timestamp < right.timestamp;
+
+const COMMITMENT_STEP = "commit-payee-bound-agreement";
+const HEIGHT_RE = /^(?:0|[1-9][0-9]*)$/;
+
+function commitmentBlock(purchase: PaidPurchase, session: SavedSession): BlockPlace {
+  const timestamp = purchase.commitment.finalizedAt;
+  // Only this step's receipt was compared with the verified commitment. The same field in another step proves nothing.
+  const step = session.phaseResults.find((phase) => phase.step.kind === COMMITMENT_STEP);
+  const output = step?.contextDelta[COMMITMENT_STEP];
+  if (!isRecord(output) || !isAnchorReceipt(output.anchorReceipt)) return { timestamp };
+  const height = output.anchorReceipt.blockRef?.height;
+  const number = height !== undefined && HEIGHT_RE.test(height) ? Number(height) : undefined;
+  return number !== undefined && Number.isSafeInteger(number) ? { number, timestamp } : { timestamp };
+}
+
+/**
+ * True when the delivery's block proves no delivery before the commitment or the payment.
+ * Only chain values are compared; no clock of this computer decides.
+ *
+ * A payment on the delivery's own chain must not be in a later block. When the payment is on another chain, the delivery
+ * must be in a block after the commitment's: the seller sends only after it has verified the payment, and only the
+ * transaction it saved is read back.
+ *
+ * Known limit: a commitment saved without a block number leaves only the block times.
+ */
+export function deliveryBlockIsInOrder(
+  delivery: { blockNumber: number; observedAt: number },
+  purchase: PaidPurchase,
+  session: SavedSession,
+): boolean {
+  const { settlementIdentity: payment, evidenceInput } = purchase;
+  const block: BlockPlace = { number: delivery.blockNumber, timestamp: delivery.observedAt };
+  const commitment = commitmentBlock(purchase, session);
+  if (payment.kind === "evm" && commitment.number !== undefined) {
+    return delivery.blockNumber > commitment.number;
+  }
+  const paid: BlockPlace = payment.kind === "demos"
+    ? { number: payment.blockNumber, timestamp: payment.includedAt }
+    : { timestamp: evidenceInput.observedAt };
+  return !isBefore(block, commitment) && !isBefore(block, paid);
+}

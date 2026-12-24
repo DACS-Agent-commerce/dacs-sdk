@@ -1,4 +1,5 @@
-// A release set as the publish job's `release:set:verify --strict` writes it, with real npm-pack-shaped archives, and a reviewed
+// A release set as the publish job's `release:set:verify --strict` writes it, with real npm-pack-shaped archives and
+// normalized SBOMs rooted at them, and a reviewed
 // qualification manifest for it. Every manifest returned has passed the real validator. Digests are computed here, never
 // written as literals.
 import { createHash } from "node:crypto";
@@ -28,6 +29,7 @@ const qualification: QualificationModule = await import(qualificationPath);
 const { packages, plannedVersion, RELEASE_PACKAGE_LABELS }: ReleaseChecksModule = await import(releaseChecksPath);
 
 const REPOSITORY_URL = "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git";
+const ENGINES = "^20.19.0 || >=22.12.0";
 const PLUGINS = ["http-mcp", "stdio"];
 const TEST_RUN_KINDS = ["r1", "r2", ...PLUGINS.map((plugin) => `plugin-regression:${plugin}`)];
 const CONSUME_PHASES = ["without-native", "with-native"];
@@ -35,11 +37,15 @@ const seededHex = (seed: string, length = 64) => sha256Hex(seed).slice(0, length
 
 /** A packed `package.json`. */
 export type PackageManifest = { name: string; version: string; exports: Record<string, string>; [field: string]: unknown };
-type SbomComponent = { type: string; name: string; version: string; hashes?: { alg: string; content: string }[] };
-/** A package's CycloneDX SBOM, as far as admission reads it. */
-export type Sbom = { bomFormat: string; specVersion: string; metadata: { component: SbomComponent }; components: SbomComponent[] };
+type SbomComponent = { "bom-ref": string; type: string; name: string; version: string; description?: string; hashes?: { alg: string; content: string }[] };
+/** A package's normalized CycloneDX SBOM, rooted at its archive, as far as admission reads it. */
+export type Sbom = {
+  bomFormat: string; specVersion: string; metadata: { component: SbomComponent }; components: SbomComponent[];
+  dependencies: { ref: string; dependsOn: string[] }[];
+};
 type ProvenancePackage = {
   filename: string; bytes: number; sha256: string; shasum: string; integrity: string; reproduciblePackCount: number; sbom: string; sbomSha256: string;
+  sbomSubjectSha512: string; sbomGraph?: string;
 };
 /** `release-provenance.json` as the strict release set run writes it. */
 export type Provenance = {
@@ -54,10 +60,12 @@ export type ReleaseSet = { directory: string; archives: ReleaseArchive[]; proven
 /**
  * `editPackage(name, manifest, files)` changes a package before it is packed, `editSbom(name, sbom)` an SBOM before it is
  * written (digests follow both), and `editProvenance(provenance)` the provenance last, so its digests can go stale.
+ * `archives` (package name to bytes) replaces the generated archives with real packed ones.
  */
 export type ReleaseSetOptions = {
   source: ReleaseSource;
   toolchain: Toolchain;
+  archives?: Record<string, Buffer>;
   editPackage?: (name: string, manifest: PackageManifest, files: Record<string, string>) => void;
   editSbom?: (name: string, sbom: Sbom) => void;
   editProvenance?: (provenance: Provenance) => void;
@@ -72,18 +80,22 @@ function exportTarget(definition: PolicyPackage, key: string) {
 function packageArchive(definition: PolicyPackage, editPackage: ReleaseSetOptions["editPackage"]) {
   const targets = Object.fromEntries(definition.requiredExports.map((key) => [key, `./${exportTarget(definition, key)}`]));
   const manifest: PackageManifest = { name: definition.name, version: plannedVersion, license: "MIT", type: "module",
-    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, exports: targets };
+    repository: { type: "git", url: REPOSITORY_URL }, publishConfig: { access: "public", provenance: true }, engines: { node: ENGINES }, exports: targets };
   if (definition.name === "@kynesyslabs/dacs-node") manifest.peerDependencies = { "@kynesyslabs/dacs": plannedVersion };
   const files = Object.fromEntries(Object.values(targets).map((target) => [target.slice(2), "export {};\n"]));
   editPackage?.(definition.name, manifest, files);
   return packTarball({ "package.json": JSON.stringify(manifest), ...files });
 }
 
+const sha512Hex = (bytes: Buffer) => createHash("sha512").update(bytes).digest("hex");
+
+// The SBOM the release set writes for an archive with no dependencies: the archive is the subject.
 function sbomOf(name: string, version: string, archive: Buffer): Sbom {
+  const ref = `${name}@${version}`;
   return {
     bomFormat: "CycloneDX", specVersion: "1.5",
-    metadata: { component: { type: "library", name: `sbom-${RELEASE_PACKAGE_LABELS[name]}`, version } },
-    components: [{ type: "library", name, version, hashes: [{ alg: "SHA-512", content: createHash("sha512").update(archive).digest("hex") }] }],
+    metadata: { component: { "bom-ref": ref, type: "library", name, version, hashes: [{ alg: "SHA-512", content: sha512Hex(archive) }] } },
+    components: [], dependencies: [{ ref, dependsOn: [] }],
   };
 }
 
@@ -91,12 +103,13 @@ function sbomOf(name: string, version: string, archive: Buffer): Sbom {
 export function buildReleaseSet(directory: string, options: ReleaseSetOptions): ReleaseSet {
   mkdirSync(directory, { recursive: true });
   const archives = packages.map((definition): ReleaseArchive => {
-    const bytes = packageArchive(definition, options.editPackage);
+    if (options.archives !== undefined && options.archives[definition.name] === undefined) throw new Error(`no archive given for ${definition.name}`);
+    const bytes = options.archives?.[definition.name] ?? packageArchive(definition, options.editPackage);
     const label = RELEASE_PACKAGE_LABELS[definition.name] ?? "";
     const filename = `${definition.name.replace("@", "").replace("/", "-")}-${plannedVersion}.tgz`;
     const sbom = sbomOf(definition.name, plannedVersion, bytes);
     options.editSbom?.(definition.name, sbom);
-    const sbomBytes = Buffer.from(`${JSON.stringify(sbom, null, 2)}\n`);
+    const sbomBytes = Buffer.from(`${canonicalize(sbom)}\n`);
     writeFileSync(join(directory, filename), bytes);
     writeFileSync(join(directory, `${label}.cdx.json`), sbomBytes);
     return { name: definition.name, version: plannedVersion, integrity: sri(bytes), filename, bytes, sha256: sha256Hex(bytes), sbomSha256: sha256Hex(sbomBytes) };
@@ -108,7 +121,7 @@ export function buildReleaseSet(directory: string, options: ReleaseSetOptions): 
     packages: Object.fromEntries(archives.map((archive) => [archive.name, {
       filename: archive.filename, bytes: archive.bytes.length, sha256: archive.sha256,
       shasum: createHash("sha1").update(archive.bytes).digest("hex"), integrity: archive.integrity, reproduciblePackCount: 2,
-      sbom: `${RELEASE_PACKAGE_LABELS[archive.name]}.cdx.json`, sbomSha256: archive.sbomSha256,
+      sbom: `${RELEASE_PACKAGE_LABELS[archive.name]}.cdx.json`, sbomSha256: archive.sbomSha256, sbomSubjectSha512: sha512Hex(archive.bytes),
     }])),
   };
   options.editProvenance?.(provenance);

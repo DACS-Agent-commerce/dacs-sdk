@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { installPackedPair, lockMissingEntries, sdkDir } from './helpers/packed-install.mjs';
+import { copyWithAdmission, installPackedPair, lockMissingEntries, sdkDir } from './helpers/packed-install.mjs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
 
 let installed;
@@ -39,6 +39,8 @@ test('the packed client, dacs-node and core installed outside the checkout with 
 });
 
 test('the packed client subpath exposes the held createDevnetDeliveryTransport; while held, active rpc and recovery reject profile_not_admitted with node calls 0; missing admission or wrong SettlementEvidence or Deliverable policy and authority refuses before any write; the broad private source path remains unexported', t => {
+  // The held state is the packed client re-held: a copy whose purchase hold constant is 'held'.
+  const held = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held'), installedDependencyGraph: true });
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
   const child = runFreshChild(t, `
@@ -55,7 +57,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
     const rows=new Map(), journal={get:async k=>rows.get(k)??null,put:async(k,v)=>rows.set(k,structuredClone(v)),entries:async()=>[...rows],withWalletLock:async(k,work)=>work()};
     const boundaryCalls=[];
     const boundary=Object.fromEntries(['holdFence','withOperation','signPass','dispatchPass','signAuthentication'].map(name=>[name,async()=>{boundaryCalls.push(name); throw new Error('boundary reached');}]));
-    // The package is held: no admission hook is installed in this install.
+    // This install is held: no admission hook is installed in it.
     const admission={binding,currentLocal:owner.currentLocal};
     const {profile,local}=binding;
     const settlementPublication={artifactKind:'SettlementEvidence',authority:'TEST-seller-settlement',phase:'pay-dem',phaseIndex:2,policy:api.DEVNET_SETTLEMENT_POLICY,railId:'demos-native:DEM'};
@@ -86,7 +88,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
     }
     await delivery.close(); owner.close();
     writeFileSync('result.json', JSON.stringify({refused: refused.length}));
-  `, [], { directory: installed.app });
+  `, [], { directory: held.app });
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stdout, '');
   assert.equal(childOwnStderr(child.stderr), '');
@@ -96,6 +98,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
 test('in a fresh child in the consumer directory, the packed node-wallet entry constructs a wallet from a generated valid mnemonic, completes an offline native-send control and writes nothing to stdout or stderr', t => {
   const { app } = installed;
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
+  cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
@@ -106,6 +109,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
     import {entropyToMnemonic} from '@scure/bip39';
     import {wordlist} from '@scure/bip39/wordlists/english.js';
     import {installPurchaseAdmissionHook,loadAdmissionDouble} from './purchase-admission-hook.mjs';
+    import {nodeHistoryPage,nodeStorageAnswer,nodeTransactionAnswer} from './node-transaction-answer.mjs';
     installPurchaseAdmissionHook(); (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
     const api = await import('@kynesyslabs/dacs-client/node-wallet');
     const {bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD} = await import('@kynesyslabs/dacs/wire');

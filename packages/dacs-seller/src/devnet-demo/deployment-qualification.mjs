@@ -18,15 +18,16 @@ export const QUALIFIED_NODE_BUILDS = deepFreeze([
   // The approved testnet's node, commit e6af8f4 as deployed with local edits (dirty, accepted only for that chain). The digest
   // is of our own rebuild of that commit with its wstcp stage pinned to rust:1.99.1-slim@sha256:e6cd1d294a300601eaaa4a294b337e5f0826f427fb2d481e9f76e69e7981e244,
   // because the commit's unpinned stage no longer builds; nothing claims the deployed binary matches this digest.
-  { chainIdentity: 'd59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc', reportedVersion: '0.9.9 RC', commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9',
+  // `reportedVersion` is the `nodeVersion.version` of the node's `getNetworkInfo` answer; its `/version` page names another version.
+  { chainIdentity: 'd59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc', reportedVersion: '0.9.8', commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9',
     artifactSha256: 'c75d2b327254e70152de16747760c78415199e47a1e440e16a3ed2f27f8ae5fb', dirty: true, qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'],
     evidenceMaxAgeMs: 2_592_000_000 },
 ]);
 
 // The packaged record's SHA-256 and the deployer's raw Ed25519 key; both change only in a reviewed release. The key is a
 // testnet-only test key and proves nothing about mainnet: while it is the pin, every build and record must be the approved testnet's.
-const PINNED_DEPLOYMENT_SHA256 = 'c504b401230874fc1918d5257b7850b1cd8859b5dcb879a30eaaed2d9446c1c0';
-const PINNED_DEPLOYER_PUBLIC_KEY = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
+export const PINNED_DEPLOYMENT_SHA256 = '2e7de649d88b0a3586a0bd73052f34fa2e18c8882d6d56b3a2fee07fb1825dbd';
+export const PINNED_DEPLOYER_PUBLIC_KEY = '99937d163c9aa5e723e76860cc2e991c0ad17260ce96f0fa70ca9270a25ba1bc';
 const PINNED_DEPLOYER_KEY_TESTNET_ONLY = true;
 const APPROVED_TESTNET_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 for (const build of QUALIFIED_NODE_BUILDS) {
@@ -40,6 +41,9 @@ const RECORD_DIRECTORY = new URL('../../vectors/testnet-records/', import.meta.u
 const READ_MAX_BYTES = 4 * 1024 * 1024;
 const DEPLOYMENT_EVIDENCE_MAX_AGE_MS = 2_592_000_000;
 const QUALIFICATION_DEADLINE_MS = 10_000;
+// What an accepted order may still need after its deadline, while the record must stay valid: the longest buyer session (24 h), in
+// which its payment can still be claimed, and two hours for the seller's delivery writes.
+const ORDER_COMPLETION_MARGIN_MS = 26 * 60 * 60 * 1000;
 const RELEASE_OBSERVATION_MAX_AGE_MS = 10_000;
 const EVIDENCE_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 13, maxDepth: 3, maxListEntries: 4 });
 const NODE_INFO_LIMITS = Object.freeze({ maxBytes: READ_MAX_BYTES, maxValues: 256, maxDepth: 8, maxListEntries: 64 });
@@ -98,6 +102,16 @@ export function createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMa
   };
 }
 
+/**
+ * Resolves when (ms) the 30 days of this package's deployment record end, also once they have. Every other check of the record applies:
+ * rejects as readPackagedDeploymentRecord and verifyDeploymentRecord.
+ */
+export async function packagedDeploymentRecordEnd() {
+  const recordBytes = await readPackagedDeploymentRecord(), recordTime = () => JSON.parse(Buffer.from(recordBytes).toString('utf8')).payload.observedAt;
+  const { observedAt } = await createVerifiedDeploymentEvidenceReader({ recordBytes, evidenceMaxAgeMs: DEPLOYMENT_EVIDENCE_MAX_AGE_MS, clock: { now: recordTime } })();
+  return observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS;
+}
+
 // A read, then its bounded copy: a failed read is a timeout (signal ended or observer timeout) or unavailable, cause kept.
 async function boundedRead(read, signal, limits, what) {
   let answer;
@@ -108,6 +122,19 @@ async function boundedRead(read, signal, limits, what) {
     throw refusal(signal.aborted || cause?.code === 'tp1_authority_timeout' ? 'node_build_timeout' : 'node_build_unavailable', `the ${what} read did not answer`, cause);
   }
   try { return limits ? boundedResolutionValue(answer, limits) : answer; } catch (cause) { return unverified(`the ${what} is over its read limits or not JSON`, cause); }
+}
+
+/**
+ * Resolves the last time (ms) at which a seller may take a new order whose deadline is `deadlineSecAfterCommit` seconds away, so that
+ * the deployment evidence is still within its 30 days once the order's deadline and ORDER_COMPLETION_MARGIN_MS have passed;
+ * 0 when no order fits. An order counts from its own time, the scope's generatedAt, which may be ahead of the seller's clock. Reads `readDeploymentEvidence({signal})` once, within 10 s. Rejects deployment_unqualified, or the read's deadline error.
+ */
+export async function lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit }) {
+  const evidence = await resolveWithDeadline(({ signal }) => boundedRead(() => readDeploymentEvidence({ signal }), signal, EVIDENCE_LIMITS, 'deployment evidence'),
+    { timeoutMs: QUALIFICATION_DEADLINE_MS });
+  const problem = deploymentEvidenceProblem(evidence);
+  if (problem) unverified(problem);
+  return Math.max(0, evidence.observedAt + DEPLOYMENT_EVIDENCE_MAX_AGE_MS - ORDER_COMPLETION_MARGIN_MS - deadlineSecAfterCommit * 1000);
 }
 
 // The reviewed build the evidence names, for the bound endpoint and chain, with exactly the native write operations, current on `clock`.
