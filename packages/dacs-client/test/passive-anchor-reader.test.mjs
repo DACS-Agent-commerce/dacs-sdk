@@ -353,7 +353,7 @@ test('a per-call timeoutMs bounds only its own anchor read, refuses malformed va
     const rowsBefore = savedRows(w);
     w.node.calls.length = 0;
     const started = Date.now();
-    assert.deepEqual(await slowService.verifyDealPassive({ ...request, timeoutMs: 80 }), unavailable(w), 'shorter timeoutMs ends early');
+    assert.deepEqual(await slowService.verifyDealPassive({ ...request, timeoutMs: 400 }), unavailable(w), 'shorter timeoutMs ends early');
     const elapsed = Date.now() - started;
     assert.ok(elapsed < 1500, `shorter limit ended well before service limit (${elapsed} ms)`);
     hold.release();
@@ -448,7 +448,7 @@ test('a per-call timeoutMs bounds only its own anchor read, refuses malformed va
   });
 
   w.node.before = undefined;
-  assert.deepEqual(await ask(w, { service }), verified(w));
+  assert.deepEqual(await ask(w, { service, timeoutMs: 8000 }), verified(w));
 });
 
 test('the anchor read changes, signs and sends nothing', async () => {

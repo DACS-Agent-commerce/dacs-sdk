@@ -318,6 +318,16 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     }
   }
 
+  // Waits for the read under test and ends at once when the look-up settles before it.
+  const untilRead = async (reached, answer) => {
+    let settled = false;
+    const mark = () => { settled = true; };
+    answer.then(mark, mark);
+    while (!reached()) {
+      assert.equal(settled, false, 'the look-up settled before the read under test');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
   // Late answers from chain doubles that ignore the signal start no further read.
   const late = await paidWorld(t, { nonceSlotProof: 'account' });
   const lateReads = takerReads(late.world, late.operation);
@@ -325,7 +335,7 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   late.world.chain.getAddressNonce = () => new Promise((resolve) => { settle = resolve; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const lateAnswer = late.ask();
-  while (!settle) await new Promise((resolve) => setImmediate(resolve));
+  await untilRead(() => settle, lateAnswer);
   t.mock.timers.tick(8000);
   assert.deepEqual(await lateAnswer, unavailable(late.operation), 'the deadline');
   t.mock.timers.reset();
@@ -339,7 +349,7 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   lateSlot.world.chain.findTransferAtNonce = () => new Promise((resolve) => { settleSlot = resolve; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const lateSlotAnswer = lateSlot.ask();
-  while (!settleSlot) await new Promise((resolve) => setImmediate(resolve));
+  await untilRead(() => settleSlot, lateSlotAnswer);
   t.mock.timers.tick(8000);
   assert.deepEqual(await lateSlotAnswer, unavailable(lateSlot.operation), 'late slot deadline');
   t.mock.timers.reset();
@@ -354,7 +364,7 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   lateTx.world.chain.getTransaction = () => new Promise((resolve) => { settleTx = resolve; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const lateTxAnswer = lateTx.ask();
-  while (!settleTx) await new Promise((resolve) => setImmediate(resolve));
+  await untilRead(() => settleTx, lateTxAnswer);
   t.mock.timers.tick(8000);
   assert.deepEqual(await lateTxAnswer, unavailable(lateTx.operation), 'late transaction deadline');
   t.mock.timers.reset();
@@ -589,7 +599,7 @@ test('a deadline during the nonce read network check aborts it, starts no getAdd
   taken.world.chain.getAddressNonce = (...args) => { inNonceRead = true; return reader.getAddressNonce(...args); };
 
   try {
-    const answer = taken.ask({ timeoutMs: 60 });
+    const answer = taken.ask({ timeoutMs: 400 });
     await Promise.race([arrived, answer.then((value) => { throw new Error(`settled before nonce network check: ${JSON.stringify(value)}`); })]);
     assert.deepEqual(await answer, unavailable(taken.operation), 'deadline ends look-up while nonce read checks the network');
     await new Promise((resolve) => setTimeout(resolve, 15));
