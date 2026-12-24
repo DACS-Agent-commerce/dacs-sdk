@@ -2506,7 +2506,9 @@ async function assertInlineSizeRefused(w) {
     status: 409, code: 'unsupported_inline_delivery', message: /the context request was refused/,
     detail: 'unsupported Listing: inline storage delivery requires expectedSizeBytes equal to 209 or between 214 and 16384',
   });
-  assert.equal(w.effects.componentSigns.length, 0, 'no Vet or Agreement signature is made');
+  // The seller signs its own saved state, its discovery document and its HTTP answers; it signs nothing else.
+  const own = ['dacs-chatgpt-plugin:offline-seller-state:v1:', DACS_SELLER_HTTP_DOMAINS.discovery, DACS_SELLER_HTTP_DOMAINS.response];
+  assert.deepEqual(w.effects.componentSigns.filter((bytes) => !own.some((domain) => bytes.startsWith(domain))), [], 'no Vet or Agreement signature is made');
   assert.equal(w.effects.published.length, 0, 'no chain write is published');
   assert.equal(w.effects.publishCalls.length, 0, 'no chain publish is attempted');
   assert.equal(w.effects.signCreate.length, 0, 'no CREATE is signed');
