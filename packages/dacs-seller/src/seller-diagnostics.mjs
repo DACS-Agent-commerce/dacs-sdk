@@ -68,8 +68,8 @@ const CONTEXT_VALUES = Object.freeze({
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse, and report size diagnostics.
     'retained-signature', 'missing-size', 'size-varies', 'sample-refused',
-    // Why the pre-sign deliverable check refused a proposal (dacs/seller-agent.mjs).
-    'producer-failed', 'producer-async', 'report-invalid', 'size-mismatch', 'schema-invalid'],
+    // Why the deliverable check refused a proposal or commitment, or logged a committed order (dacs/seller-agent.mjs).
+    'producer-failed', 'producer-async', 'report-invalid', 'size-mismatch', 'schema-invalid', 'schema-unavailable', 'agreement-mismatch'],
   operation: ['release', 'deletion'],
   category: ['transient', 'permanent', 'counterparty', 'substrate'],
   writerCause: ['conflict', 'binding-changed', 'denied', 'rejected', 'indeterminate', 'invalid', 'closed', 'not-pending', 'capacity', 'busy', 'failed'],
