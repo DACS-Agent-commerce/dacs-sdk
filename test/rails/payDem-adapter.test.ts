@@ -18,9 +18,11 @@ import {
   executePayDemFundedRun,
   readPayDemFundedPreparedTransfer,
 } from "../integration/pay-dem-funded-run.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const OTHER_TX_HASH = "34".repeat(32);
@@ -105,6 +107,7 @@ beforeEach(() => {
       ],
       gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   }));
   sdk.confirm.mockImplementation(async (input?: {
     hash: string;
@@ -238,7 +241,7 @@ describe("createPayDemRail nonce coordination", () => {
           amount: "1000000000",
         }],
       },
-      signature: { type: "ed25519", data: "00" },
+      signature: SIGNER.signHash(TX_HASH),
       hash: TX_HASH,
       status: "pending",
       blockNumber: 0,
@@ -432,6 +435,7 @@ describe("createPayDemRail nonce coordination", () => {
         amount: amountOs.toString(),
         data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
       },
+      signature: SIGNER.signHash(TX_HASH),
     }));
     const journalPreparedTransfer = vi.fn(async () => undefined);
     const rail = await createPayDemRail({
@@ -494,6 +498,7 @@ describe("createPayDemRail nonce coordination", () => {
           { nativeOperation: "send", args: [RECIPIENT, "2"] },
         ],
       },
+      signature: SIGNER.signHash(TX_HASH),
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -613,7 +618,7 @@ describe("createPayDemRail nonce coordination", () => {
       expect(prepared).toEqual({
         txHash: TX_HASH,
         nonce: 7,
-        payer: "ab".repeat(32),
+        payer: SIGNER.publicKeyHex,
         payee: "cd".repeat(32),
         amountOs: "1000000000",
         denomination: "os",
@@ -1329,6 +1334,7 @@ describe("pay-dem waits for the node's nonce read before signing the next paymen
           nonce: node.nonce + 1, type: "native", from: WALLET, to, amount: amountOs.toString(),
           data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
         },
+        signature: SIGNER.signHash(TX_HASH),
       };
     });
     sdk.waitForNonce.mockImplementation(async (_address: string, nonce: number) => {
@@ -1452,7 +1458,7 @@ describe("payDemSettle requires a prepared-transfer journal unless the caller al
 describe("pay-dem books what the chain debits, not the record's declared fee (#604)", () => {
   const DEM = 1_000_000_000n;
   const AMOUNT = 50n * DEM;
-  const PAYER = `0x${"ab".repeat(32)}`;
+  const PAYER = WALLET;
   // A node2 record (test/fixtures/demos-node2-records.json) declares
   // network_fee + rpc_fee = 2 DEM; its execution edits remove the amount and a
   // 1 DEM gas burn from the payer: a 300 DEM balance ends at 249.

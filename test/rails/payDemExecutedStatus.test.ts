@@ -1,4 +1,5 @@
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +15,8 @@ import {
 // as `failed`. `createPayDemRail().settle()` must report success only when the
 // node's transaction record shows the exact prepared transfer executed.
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const PAYEE_HEX = "cd".repeat(32);
 const RECIPIENT = `0x${PAYEE_HEX}`;
 const TX_HASH = "85".repeat(32);
@@ -175,6 +177,7 @@ beforeEach(() => {
       ],
       gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   }));
   sdk.confirm.mockImplementation(async (signed: {
     hash: string;
@@ -297,7 +300,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     ).resolves.toEqual({
       ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
       failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+        blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: "cd".repeat(32), amountOs: AMOUNT_OS },
     });
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
@@ -527,7 +530,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     await expect(settle(payDem)).resolves.toEqual({
       ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
       failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+        blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: "cd".repeat(32), amountOs: AMOUNT_OS },
     });
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
@@ -775,12 +778,12 @@ describe("no failed or indeterminate execution causes another broadcast (#338)",
       ok: false,
       txHash: TX_HASH,
       chainId: "demos",
-      payer: "ab".repeat(32),
+      payer: SIGNER.publicKeyHex,
       payee: request.expectedPayee,
       ...(_case === "a failed record" ? {
         errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
         failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-          blockNumber: BLOCK, payer: "ab".repeat(32), payee: request.expectedPayee, amountOs: AMOUNT_OS },
+          blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: request.expectedPayee, amountOs: AMOUNT_OS },
       } : {}),
     };
     const first = settleOnce(request);

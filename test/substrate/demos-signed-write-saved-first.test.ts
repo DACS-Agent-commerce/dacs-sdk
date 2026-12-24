@@ -20,7 +20,10 @@ import {
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const PAYEE = "cd".repeat(32);
 const KEY = { chainIdentity: "test-chain", wallet: WALLET };
 const BLOCK = 42;
@@ -30,6 +33,7 @@ const WAIT = { timeoutMs: 1_000, pollMs: 1 };
 interface SignedWrite {
   hash: string;
   content: { nonce: number; [field: string]: unknown };
+  signature: { type: "ed25519"; data: string };
 }
 
 /** What the node answers to `confirm`, or does instead of answering. */
@@ -251,8 +255,9 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
   raw.storagePrograms.read = async (address: string) => node.program(address);
   raw.storagePrograms.sign = async (payload: Record<string, unknown>, options: { nonce: number }) => {
     await halt("before signing");
+    const hash = `tx-${node.signed.length + 1}`;
     const write: SignedWrite = {
-      hash: `tx-${node.signed.length + 1}`,
+      hash,
       content: {
         type: "storageProgram",
         from: WALLET,
@@ -261,6 +266,7 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
         data: ["storageProgram", payload],
         transaction_fee: { network_fee: "1", rpc_fee: "0", additional_fee: "0" },
       },
+      signature: SIGNER.signHash(hash),
     };
     node.signed.push(write);
     return write;

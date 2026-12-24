@@ -42,6 +42,7 @@ import {
   createDacsPayDemWalletSpendRecoveryAuthenticatorV1,
   type DacsPayDemBuyerPaymentAuthorityV1,
 } from "../src/payDemPayment.js";
+import { generateKeyPairSync, sign as ed25519Sign } from "node:crypto";
 import { createMemoryEffectDatabase } from "./helpers/memoryEffectDatabase.js";
 import { retainAgreement, signedAgreement } from "./helpers/payDemAgreement.js";
 
@@ -49,10 +50,13 @@ const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
 const OTHER_JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
 const BUYER = "did:example:pay-dem-buyer";
 const SELLER = "did:example:pay-dem-seller";
-const PAYER = "11".repeat(32);
+const PAYER_KEYS = generateKeyPairSync("ed25519");
+const PAYER_PUBLIC_KEY = Uint8Array.from(
+  PAYER_KEYS.publicKey.export({ format: "der", type: "spki" }).subarray(12),
+);
+const PAYER = Buffer.from(PAYER_PUBLIC_KEY).toString("hex");
 const PAYEE = "22".repeat(32);
 const WALLET = `0x${PAYER}`;
-const PAYER_PUBLIC_KEY = Uint8Array.from({ length: 32 }, () => 0x11);
 const AMOUNT_OS = "1000000000";
 const FEE_OS = "500000000";
 const PAID_OS = "1500000000";
@@ -129,7 +133,11 @@ const INSIDE_THE_SAVE = "between the wallet hold and the wallet's journal row";
 const BEFORE_THE_BEGIN = "after the payment is saved and before the wallet records that sending begins";
 type Stop = (typeof STOPS)[number]["stop"] | typeof INSIDE_THE_SAVE | typeof BEFORE_THE_BEGIN;
 
-interface Signed { hash: string; content: Record<string, unknown> }
+interface Signed {
+  hash: string;
+  content: Record<string, unknown>;
+  signature: { type: "ed25519"; data: string };
+}
 type ConfirmAnswer = (signed: Signed) => Promise<unknown>;
 
 /** The fee a wallet signs into each write; a write under a ceiling must show one. */
@@ -156,7 +164,12 @@ function fakeNode() {
     executes: false,
     confirmAnswer: confirmed,
     sign(content: Signed["content"]): Signed {
-      const write = { hash: (signed.length + 1).toString(16).padStart(2, "0").repeat(32), content };
+      const hash = (signed.length + 1).toString(16).padStart(2, "0").repeat(32);
+      const signature = {
+        type: "ed25519" as const,
+        data: `0x${ed25519Sign(null, Buffer.from(hash, "utf8"), PAYER_KEYS.privateKey).toString("hex")}`,
+      };
+      const write = { hash, content, signature };
       signed.push(write);
       return write;
     },

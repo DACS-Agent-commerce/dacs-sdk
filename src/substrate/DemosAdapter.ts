@@ -1256,6 +1256,7 @@ export class DemosAdapter implements SubstrateAdapter {
         signed,
         () => this.readActiveOsDenomination(ctx, "signed-unsaved"),
         ceilings,
+        this.#requireDemos().getAddress(),
       );
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;

@@ -15,6 +15,7 @@ import {
   type PayDemSettlementRecoveryContext,
 } from "../../../src/rails/payDem.js";
 import type { SettleRequest } from "../../../src/rails/settlementTypes.js";
+import { createTestEd25519Signer } from "../../helpers/ed25519-test-signer.js";
 import { nativeSendEdits, type NativeSendEdit } from "../../support/payDemEdits.js";
 
 // A pay-dem payment over the real rail, bridge and settlement store, with only
@@ -23,7 +24,8 @@ import { nativeSendEdits, type NativeSendEdit } from "../../support/payDemEdits.
 // module mocks the Demos SDK with `MockDemos` and calls `resetRetainedHarness`
 // before each test and `restoreRetainedHarness` after it.
 
-export const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+export const PAYER = SIGNER.address;
 export const PAYEE = `0x${"cd".repeat(32)}`;
 export const NONCE = 7;
 export const BLOCK = 42;
@@ -123,11 +125,16 @@ export function resetRetainedHarness() {
   demosSdk.waitForNonce.mockResolvedValue(undefined);
   demosSdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => {
     signed += 1;
+    const hash = hashOf(signed);
     const content = {
       nonce: NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
       data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
     };
-    return { hash: hashOf(signed), content: { ...content, gcr_edits: sendEdits(content) } };
+    return {
+      hash,
+      content: { ...content, gcr_edits: sendEdits(content) },
+      signature: SIGNER.signHash(hash),
+    };
   });
   demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => {
     const { gcr_edits: signedEdits, ...content } = input.content;

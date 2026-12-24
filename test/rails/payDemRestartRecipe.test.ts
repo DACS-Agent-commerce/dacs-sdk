@@ -14,6 +14,7 @@ import {
   type PayDemSettlementRecoveryContext,
 } from "../../src/rails/payDem.js";
 import type { SettleRequest } from "../../src/rails/settlementTypes.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 // Walks the documented restart recipe (docs/pay-dem-execution.md, "Recovering a
@@ -25,7 +26,8 @@ import { nativeSendEdits } from "../support/payDemEdits.js";
 // is recovered once and that nothing is signed or broadcast again, not that
 // value moved once.
 
-const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const PAYER = SIGNER.address;
 const PAYEE = `0x${"cd".repeat(32)}`;
 const FIRST_NONCE = 7;
 const INCLUSION_BLOCK = 42;
@@ -106,12 +108,14 @@ beforeEach(() => {
   demosSdk.waitForNonce.mockResolvedValue(undefined);
   demosSdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => {
     signed += 1;
+    const hash = hashOf(signed);
     return {
-      hash: hashOf(signed),
+      hash,
       content: {
         nonce: FIRST_NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
         data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
       },
+      signature: SIGNER.signHash(hash),
     };
   });
   demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => ({

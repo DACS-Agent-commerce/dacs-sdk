@@ -115,3 +115,30 @@ export async function readActiveDemosNetworkInfo(
   assertSignatureDomainReadable(info, stage);
   return info;
 }
+
+/**
+ * Verifies after signing and before saving or sending that `signature` is a valid
+ * Ed25519 signature by `sender` over the exact message required by `networkInfo`
+ * for `hash`. Refuses with `substrate.signature_domain_required` and
+ * `; a transaction was signed and nothing was saved or sent` otherwise.
+ */
+export function assertDemosSignedTransactionMatchesNetwork(
+  networkInfo: unknown,
+  sender: string,
+  hash: string,
+  signature: unknown,
+): void {
+  const message = demosCurrentSignedMessage(networkInfo, hash);
+  if (message === null) {
+    throw new SubstrateError(
+      "the node does not report a readable signature domain; a transaction was signed and nothing was saved or sent",
+      { code: "substrate.signature_domain_required" },
+    );
+  }
+  if (!demosSignedBy(sender, message, signature)) {
+    throw new SubstrateError(
+      "the signed transaction signature does not match the node's signature domain for the sender; a transaction was signed and nothing was saved or sent",
+      { code: "substrate.signature_domain_required" },
+    );
+  }
+}

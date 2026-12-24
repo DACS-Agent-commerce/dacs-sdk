@@ -19,10 +19,17 @@ import {
   sha256Hex,
 } from "../../src/canonical/index.js";
 
+import { createTestEd25519Signer, type TestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 import { nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const walletSigners = new Map<string, TestEd25519Signer>();
+function nextWallet(): string {
+  const signer = createTestEd25519Signer();
+  walletSigners.set(signer.address, signer);
+  return signer.address;
+}
+const WALLET = nextWallet();
 let fixtureId = 0;
 const writeJournal = createInMemoryDemosWriteJournal();
 
@@ -74,6 +81,7 @@ function signedStorageTransaction(
   payload: Record<string, unknown>,
   nonce: number,
 ) {
+  const signer = walletSigners.get(wallet);
   return {
     hash,
     content: {
@@ -83,6 +91,7 @@ function signedStorageTransaction(
       nonce,
       data: ["storageProgram", payload],
     },
+    ...(signer === undefined ? {} : { signature: signer.signHash(hash) }),
   };
 }
 
@@ -170,9 +179,7 @@ async function makeAdapter(options?: {
   fixtureId += 1;
   const id = fixtureId;
   const rpc = options?.rpc ?? `https://node-${id}.test`;
-  const wallet =
-    options?.wallet ??
-    `${WALLET.slice(0, -4)}${id.toString(16).padStart(4, "0")}`;
+  const wallet = options?.wallet ?? nextWallet();
   const adapter = new DemosAdapter({
     rpc,
     chainIdentity: "test-chain",
@@ -191,7 +198,7 @@ async function makeAdapter(options?: {
   let signedCount = 0;
   const signedPayloads = new Map<
     string,
-    { payload: Record<string, unknown>; nonce?: number }
+    { payload: Record<string, unknown>; nonce?: number; signature?: unknown }
   >();
   let lastObservedTxRef = "";
 
@@ -222,8 +229,8 @@ async function makeAdapter(options?: {
         options?.nonce ?? (await raw.getAddressNonce(wallet)) + 1;
       signedCount += 1;
       const hash = `tx-${id}-${signedCount}`;
-      signedPayloads.set(hash, { payload, nonce });
       const signed = signedStorageTransaction(wallet, hash, payload, nonce);
+      signedPayloads.set(hash, { payload, nonce, signature: signed.signature });
       return { ...signed, content: { ...signed.content, ...signedFee } };
     },
   );
@@ -255,6 +262,7 @@ async function makeAdapter(options?: {
               data: ["storageProgram", signed.payload],
               ...signedFee,
             },
+            ...(signed.signature === undefined ? {} : { signature: signed.signature }),
           }),
     };
   });
@@ -965,9 +973,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("continues from canonical confirmed nonce while the account index lags", async () => {
     fixtureId += 1;
     const rpc = `https://nonce-lag-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let accountNonce = 0;
@@ -1008,9 +1014,7 @@ describe("DemosAdapter.anchorAndWait", () => {
 
   it("updates the durable native slot when the name index is unavailable", async () => {
     fixtureId += 1;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `https://binding-first-${fixtureId}.test`,
       wallet,
@@ -1074,9 +1078,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("does not release the wallet lane from secondary included status alone", async () => {
     fixtureId += 1;
     const rpc = `https://secondary-included-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let canonicalConfirmed = false;
@@ -1130,9 +1132,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("coordinates accepted writes across adapter instances sharing a wallet", async () => {
     fixtureId += 1;
     const rpc = `https://shared-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let firstIncluded = false;
@@ -1171,9 +1171,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("coordinates equivalent spellings of the same RPC endpoint", async () => {
     fixtureId += 1;
     const endpointId = fixtureId;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `HTTPS://EQUIVALENT-${endpointId}.TEST:443/`,
       wallet,
@@ -1213,9 +1211,7 @@ describe("DemosAdapter.anchorAndWait", () => {
 
   it("coordinates distinct RPC endpoints for the same chain and wallet", async () => {
     fixtureId += 1;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `https://primary-${fixtureId}.test`,
       wallet,
@@ -1253,9 +1249,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("keeps anchorWriteOnce and anchorAndWait serialized through nonce advancement", async () => {
     fixtureId += 1;
     const rpc = `https://cross-surface-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const immutable = await makeAdapter({ rpc, wallet });
     const mutable = await makeAdapter({ rpc, wallet });
     const name = "immutable";
@@ -2110,9 +2104,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("bounds hung anchorWriteOnce preparation without poisoning the shared queue", async () => {
     fixtureId += 1;
     const rpc = `https://hung-immutable-sign-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const immutable = await makeAdapter({ rpc, wallet });
     const mutable = await makeAdapter({ rpc, wallet });
     immutable.raw.storagePrograms.sign.mockImplementation(
@@ -2141,9 +2133,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("includes queueing in the total timeout and never signs a timed-out write", async () => {
     fixtureId += 1;
     const rpc = `https://queue-timeout-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let recover = false;
@@ -2335,9 +2325,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("uses hash inclusion despite a never-settling broadcast response", async () => {
     fixtureId += 1;
     const rpc = `https://hung-broadcast-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     first.raw.tx.broadcast.mockImplementation(() => deferred<unknown>().promise);
@@ -2487,9 +2475,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("treats a thrown transport timeout as ambiguous until hash reconciliation", async () => {
     fixtureId += 1;
     const rpc = `https://transport-timeout-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let firstIncluded = false;

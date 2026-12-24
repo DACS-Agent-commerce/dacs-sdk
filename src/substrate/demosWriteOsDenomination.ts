@@ -5,7 +5,10 @@
  * signing path requires `forks.osDenomination.activated === true` and canonical
  * decimal OS text for amounts, fees and balance edits.
  */
-import { readActiveDemosNetworkInfo } from "../crypto/demosTransactionSignature.js";
+import {
+  assertDemosSignedTransactionMatchesNetwork,
+  readActiveDemosNetworkInfo,
+} from "../crypto/demosTransactionSignature.js";
 import { SubstrateError } from "../errors.js";
 import { isRecord } from "../internal/isRecord.js";
 import {
@@ -101,10 +104,14 @@ export async function verifyDemosSignedWriteOs(
   signed: unknown,
   readActiveNetworkInfo: () => Promise<unknown>,
   ceilings: readonly bigint[],
+  sender: string,
 ): Promise<{ feeOs?: bigint; problem?: string }> {
   const content = isRecord(signed) ? signed.content : undefined;
   assertPresentOsTextFields(content);
-  await readActiveNetworkInfo();
+  const networkInfo = await readActiveNetworkInfo();
+  const hash = isRecord(signed) && typeof signed.hash === "string" ? signed.hash : "";
+  const signature = isRecord(signed) ? signed.signature : undefined;
+  assertDemosSignedTransactionMatchesNetwork(networkInfo, sender, hash, signature);
   if (ceilings.length === 0) return {};
   const fee = isRecord(content) ? content.transaction_fee : undefined;
   const feeOs = demosOsTransactionFee(fee);

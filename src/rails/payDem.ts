@@ -15,7 +15,10 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
-import { readActiveDemosNetworkInfo } from "../crypto/demosTransactionSignature.js";
+import {
+  assertDemosSignedTransactionMatchesNetwork,
+  readActiveDemosNetworkInfo,
+} from "../crypto/demosTransactionSignature.js";
 import {
   assertPresentOsTextFields,
 } from "../internal/osDenomination.js";
@@ -2010,8 +2013,14 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         );
       }
       const signedNonce = signedNonceValue as number;
-      await readActiveOsDenomination("signed-unsaved");
+      const afterSignNetwork = await readActiveOsDenomination("signed-unsaved");
       assertPresentOsTextFields(signedContent);
+      assertDemosSignedTransactionMatchesNetwork(
+        afterSignNetwork,
+        `0x${normalizedDemosAccount(address)!}`,
+        signedHash,
+        (signed as Record<string, unknown>).signature,
+      );
       const transferBinding = {
         payer: address,
         payee: to,

@@ -9,7 +9,10 @@ import {
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const PAYEE = "cd".repeat(32);
 const KEY = { chainIdentity: "test-chain", wallet: WALLET };
 const BLOCK = 42;
@@ -40,6 +43,7 @@ const INACTIVE_INFO = {
 interface SignedWrite {
   hash: string;
   content: Record<string, unknown>;
+  signature: { type: "ed25519"; data: string };
 }
 
 let rpcSeq = 0;
@@ -115,8 +119,10 @@ async function makeWorld(options: {
   };
   raw.storagePrograms.sign = async (payload: Record<string, unknown>, opts: { nonce: number }) => {
     options.onSign?.();
+    const hash = `tx-${signed.length + 1}`;
+    const networkInfo = await networkInfoFn().catch(() => ACTIVE_INFO);
     const write: SignedWrite = {
-      hash: `tx-${signed.length + 1}`,
+      hash,
       content: {
         type: "storageProgram",
         from: WALLET,
@@ -130,6 +136,7 @@ async function makeWorld(options: {
           { type: "nonce", operation: "add", isRollback: false, account: WALLET, txhash: "", amount: 1 },
         ],
       },
+      signature: SIGNER.signHash(hash, networkInfo),
     };
     options.mutateSigned?.(write);
     signed.push(write);
