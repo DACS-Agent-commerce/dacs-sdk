@@ -638,7 +638,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
   };
   const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
-    : cause?.code === 'deliverable_producer_invalid' ? 'report-invalid' : 'producer-failed');
+    : ['deliverable_producer_invalid', 'deliverable_report_invalid'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
   const reportProblemDetail = (problem) => (problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch');
   const schemaProblem = (verdict) => (isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable');
   // Runs the native deliverable producer once for the exact Agreement, reusing
@@ -1965,6 +1965,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return { status: 'not-ready', reason: 'authenticated DEM delivery context is unavailable' };
     }
     const terms = agreementTerms(session.agreement);
+    const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(session.jobId, ...found); };
+    // Every step of the delivery makes the report again until one is sent, so each tells the operator when the module gives none.
+    const currentReport = () => {
+      try { return deliveryReport(session, work.intake.settlementId); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; }
+    };
     const paymentRef = signedFixtureRef(work.address, work.intake.evidenceHash);
     recordPhase(session, terms.paymentPhaseIndex, work.intake.evidenceInput.observedAt, {
       ok: true,
@@ -2002,7 +2007,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     };
     const readDelivery = async (logicalAddress, fulfilmentId=session.deliveryAdapter?.fulfilmentId) => {
       if (!fulfilmentId) return null;
-      const report=deliveryReport(session,work.intake.settlementId);
+      const report=currentReport();
       const result=await readNativeDemDelivery(nativeDelivery,{jobId:session.jobId,logicalAddress,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:deliveryBinding(fulfilmentId)});
       if(result.status==='present')return{status:'present',artifact:result.artifact,receipt:result.receipt,signedProjection:result.signedProjection,demosEvidence:result.demosEvidence};
       if(result.status==='rejected')throw new SellerAgentError('delivery_readback_invalid',result.reason,503);
@@ -2023,9 +2028,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program' || logicalAddress !== deliverableAddress(session.jobId)) {
           return { status: 'rejected', reason: 'delivery preparation scope differs' };
         }
-        const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(jobId, ...found); };
-        let report;
-        try { report = deliveryReport(session, work.intake.settlementId); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; }
+        const report = currentReport();
         preparedCanonical = canonicalize(report);
         const measuredBytes = Buffer.byteLength(preparedCanonical, 'utf8');
         // A producer can be corrected after payment; a size disagreement must not become the core's permanent preparation-failed handoff.
@@ -2084,7 +2087,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // A withheld Deliverable was never transmitted. With an explicit resume this read sends nothing and answers that absence, so
         // the runner goes on to its submission, whose fenced reconciliation (reconcileDeliverySubmission) alone sends it.
         if(unusedResumeFor(PAYMENT_PATHS)&&await withheldKind(session.jobId,'Deliverable'))return{status:'absent',reason:'the withheld Deliverable CREATE was never transmitted'};
-        const report=deliveryReport(session,work.intake.settlementId);
+        const report=currentReport();
         const binding=deliveryBinding(input.fulfilmentId);
         let answer;
         try{answer=await reconcileNativeDemDelivery(nativeDelivery,{...input,jobId:session.jobId,logicalAddress:deliverableAddress(session.jobId),report,
@@ -2117,7 +2120,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (record.status === 'indeterminate') return { status: 'indeterminate', reason: `canonical delivery readback is unavailable: ${record.reason}` };
         if (!reportMatches(record.artifact, session, work.intake.settlementId)) return { status: 'rejected', reason: 'canonical delivery bytes differ' };
         // The read is authenticated whole: its signed projection must prove the receipt it arrived with, not only the bytes.
-        const report = deliveryReport(session, work.intake.settlementId);
+        const report = currentReport();
         const verdict = await verifyNativeDemDeliveryReceipt(nativeDelivery, { jobId: session.jobId, logicalAddress, report, receipt: record.receipt,
           receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId),
           ...(record.signedProjection ? { signedProjection: record.signedProjection } : {}) });
@@ -2128,7 +2131,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if(purpose!=='delivery' || expectedWriter.primaryClaim!==claim)return{disposition:'invalid',reason:'only the seller Deliverable receipt is authenticated here'};
         const fulfilmentId=session.deliveryAdapter?.fulfilmentId;
         if(!fulfilmentId)return{disposition:'indeterminate',reason:'native delivery fulfilment binding is unavailable'};
-        const report=deliveryReport(session,work.intake.settlementId);
+        const report=currentReport();
         const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
         return{disposition:verdict==='valid'?'valid':verdict==='indeterminate'?'indeterminate':'invalid',...(verdict==='valid'?{}:{reason:'native delivery receipt authentication failed'})};
       },
@@ -2170,7 +2173,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (!(session.deliverySubmitted ?? []).includes(input.fulfilmentId)) return { status: 'absent', reason: 'this seller never submitted the Deliverable for this fulfilment' };
         const resumeRefused = await resumeWithheldDeliverable(input.fulfilmentId, input.fence);
         if (resumeRefused) return resumeRefused;
-        const report = deliveryReport(session, work.intake.settlementId);
+        const report = currentReport();
         let read;
         try { read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: input.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(input.fulfilmentId) }, deliverableResendFor(session.jobId)); }
         catch (error) {
