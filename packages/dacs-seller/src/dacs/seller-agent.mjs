@@ -25,7 +25,7 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
-import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -56,7 +56,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport, RAIL_REGISTRY_VERSION, verifyDelivery, verifyPaymentEvidence } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
-import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
@@ -71,6 +71,8 @@ export class SellerAgentError extends Error {
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
 const NATIVE_PROFILE_FIXTURE = Object.freeze({ read: fixtureDisabled, write: fixtureDisabled });
 const DELIVERY_SCHEMA_DEADLINE_MS = 10_000;
+const PLACEHOLDER_SETTLEMENT_ID = canonicalSellerSettlementId({ kind: 'demos', txHash: '0'.repeat(64) });
+const PLACEHOLDER_AGREEMENT_SIGNATURE = Buffer.alloc(64, 0).toString('base64url');
 // The seller agent's profile gates, each thrown only before any read, write,
 // signature or send of its operation. They are definite refusals that keep no
 // effect in the journal, so a request refused while the operator's
@@ -84,7 +86,7 @@ export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required',
 // (seller_native_evidence_conflict) is refused before anything of it runs, and
 // so is a payment whose transaction hash is not 64 hexadecimal digits (payment_tx_hash_invalid).
 // A first commitment at or after the Agreement deadline (agreement_deadline_passed) is refused before any write, signature or send.
-export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', ...SELLER_PRE_EFFECT_REFUSALS]);
+export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', 'deliverable_unavailable', ...SELLER_PRE_EFFECT_REFUSALS]);
 const NO_EFFECT_CODES = new Set(NO_EFFECT_ERRORS);
 // The two bundle routes that run an attempt; the buyer-copy route is a read.
 const BUNDLE_PATHS = new Set(['/dacs/v1/bundles/request', '/dacs/v1/bundles/countersignature']);
@@ -368,6 +370,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch (error) { return { disposition: 'indeterminate', reason: `schema verifier failed: ${String(error?.message ?? error).slice(0, 160)}` }; }
     finally { clearTimeout(timer); }
   };
+  const verifyReportSchema = async (cleartextPayload) => {
+    const verdict = verifySchema ? await boundedSchemaVerdict({ schemaUrl, cleartextPayload: structuredClone(cleartextPayload) }) : { disposition: 'invalid' };
+    if (verdict?.disposition === 'valid' && canonicalize(Object.keys(verdict).sort()) !== canonicalize(['disposition'])) {
+      return { disposition: 'indeterminate', reason: 'schema verifier returned a malformed disposition' };
+    }
+    return verdict;
+  };
   const pin = listingPin(listing);
   const durable = durableDirectory ? await createSellerDurableState({ dir: durableDirectory, integritySigner, listingPin: pin, maxJobs, jobSlotReleased }) : null;
   let closed=false;
@@ -583,6 +592,41 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(report?.jobId!==session.jobId || report.agreementHash!==contentHash(session.agreement) || report.settlementId!==settlementId) throw new SellerAgentError('deliverable_producer_invalid','the application deliverable is not bound to this Agreement and settlement',503);
     return report;
   };
+  // Runs the native deliverable producer once for the exact candidate Agreement
+  // before the first seller signature, reusing deliveryReport, reportProblem and
+  // the delivery schema check. Discards the report and refuses deliverable_unavailable
+  // with bounded owner diagnostics and no module text for the buyer.
+  async function verifyDeliverableBeforeSigning({ jobId, agreement }) {
+    const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
+    const refuse = (detail, { measuredBytes, cause } = {}) => {
+      const context = { jobId, detail, ...(declaredBytes === undefined ? {} : { declaredBytes }), ...(measuredBytes === undefined ? {} : { measuredBytes }) };
+      writeDiagnosticLine(`seller-deliverable: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
+      const error = new SellerAgentError('deliverable_unavailable', 'the seller cannot produce a valid deliverable for this Agreement', 503, cause === undefined ? {} : { cause });
+      error.detail = detail;
+      if (declaredBytes !== undefined || measuredBytes !== undefined) {
+        error.details = { ...(declaredBytes === undefined ? {} : { declaredBytes }), ...(measuredBytes === undefined ? {} : { measuredBytes }) };
+      }
+      throw error;
+    };
+    let report;
+    try { report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID); } catch (cause) {
+      const detail = cause?.code === 'deliverable_producer_async' ? 'producer-async'
+        : cause?.code === 'deliverable_producer_invalid' ? 'report-invalid' : 'producer-failed';
+      refuse(detail, { cause });
+    }
+    let measuredBytes, problem;
+    try {
+      measuredBytes = Buffer.byteLength(canonicalize(report), 'utf8');
+      problem = reportProblem(report);
+    } catch (cause) {
+      refuse('report-invalid', { cause });
+    }
+    if (problem !== null) refuse(problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch', { measuredBytes });
+    if (schemaUrl !== undefined) {
+      const verdict = await verifyReportSchema(report);
+      if (verdict?.disposition !== 'valid') refuse('schema-invalid', { measuredBytes });
+    }
+  }
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
     : 'source-native-one-node-delivery; fixture Vet/Listing/commitment remain';
@@ -879,6 +923,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return signature;
     };
     let contextFailure=null;
+    let deliverableRefusal=null;
     const unavailable=(cause,reason)=>{contextFailure=cause;return{disposition:'indeterminate',reason:`VET_RECORD_UNVERIFIED: ${reason}`};};
     const progress = await respondToFixedPriceAgreementProposalDurable(
       { proposal, transportIdentity, seller: { party: claim, algorithm: 'ed25519', sign: signUnderPin } },
@@ -913,7 +958,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           const observedAt = signed && priorAdmission ? priorAdmission.observedAt : now();
           const timeProblem = timeProblemAt(observedAt);
           if (timeProblem) return { disposition: 'rejected', reason: timeProblem };
-          if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
           if (deliveryContext) {
             const retained = session.demDeliveryContext;
             const resolved = retained ?? await resolveDemDeliverySellerContext(deliveryContext, { jobId, listing, buyerBundle: session.buyerBundle, generatedAt });
@@ -979,6 +1023,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               catch (cause) { return unavailable(cause,`the ${role} Vet record read or authentication is unavailable`); }
               if (verdict !== 'valid') return verdict==='invalid'?{disposition:'rejected',reason:`VET_RECORD_UNVERIFIED: ${role}: invalid Vet receipt`}:unavailable(new Error('Vet receipt verification is indeterminate'),`the ${role} Vet receipt verification is indeterminate`);
             }
+            let derivedPlan = null;
+            try { derivedPlan = createFixedPriceAgreementSigningPlan(deriveFixedPriceAgreement(structuredClone(resolved.input))); } catch { /* authenticateRequest rejects malformed context */ }
+            const alreadySigned = signed || (derivedPlan !== null && durable?.signature(`signature:${sha256Hex(fixedPriceAgreementSignedBytes(derivedPlan))}`).disposition === 'present');
+            if (nativeProfile && deliverableProducer && !alreadySigned && derivedPlan !== null && derivedPlan.agreementHash === query.agreementHash) {
+              const buyerSig = proposal?.buyerContribution?.signature;
+              const buyerSigValid = buyerSig && buyerSig.party === session.buyerBundle.presentedBy && typeof buyerSig.algorithm === 'string' && typeof buyerSig.value === 'string'
+                && contributionVerifier({ role: 'buyer', party: buyerSig.party, algorithm: buyerSig.algorithm, value: buyerSig.value, signedBytes: fixedPriceAgreementSignedBytes(derivedPlan) }) === 'valid';
+              if (buyerSigValid) {
+                const candidateAgreement = JSON.parse(canonicalize({
+                  ...derivedPlan.draft,
+                  signatures: [
+                    { party: buyerSig.party, algorithm: buyerSig.algorithm, value: buyerSig.value },
+                    { party: claim, algorithm: 'ed25519', value: PLACEHOLDER_AGREEMENT_SIGNATURE },
+                  ],
+                }));
+                try { await verifyDeliverableBeforeSigning({ jobId, agreement: candidateAgreement }); } catch (error) {
+                  deliverableRefusal = error;
+                  return { disposition: 'rejected', reason: error.code };
+                }
+              }
+            }
             // The clock is read again after every authenticated read: the
             // admitted route's deadline is absolute, so the first completed
             // signature must not be made once it has passed.
@@ -986,6 +1051,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               const lateProblem = timeProblemAt(now());
               if (lateProblem) return { disposition: 'rejected', reason: lateProblem };
             }
+            if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
             session.demDeliveryContext = structuredClone(resolved);
             session.sellerBundle = structuredClone(sessionSeller);
             session.vetCheckpoint = { buyer: structuredClone(resolved.input.buyer.vetRecordRef), seller: structuredClone(resolved.input.seller.vetRecordRef) };
@@ -995,6 +1061,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             const lateProblem = timeProblemAt(now());
             if (lateProblem) return { disposition: 'rejected', reason: lateProblem };
           }
+          if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
           return { disposition: 'present', value: agreementInput({ jobId, listing, buyerBundle: session.buyerBundle, generatedAt }) };
         },
         verifyContribution: contributionVerifier,
@@ -1023,6 +1090,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         },
       },
     );
+    if (deliverableRefusal) {
+      if (!existing && !session.agreementSignatureKey && !session.sellerContribution) sessions.delete(jobId);
+      throw deliverableRefusal;
+    }
     if (progress.disposition !== 'complete') {
       if(!existing&&!session.agreementSignatureKey&&!session.sellerContribution){sessions.delete(jobId);}
       const answer={disposition:progress.disposition,stage:progress.stage,reason:progress.reason};
@@ -1920,8 +1991,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           return { disposition: 'invalid', reason: 'report schema/bindings differ' };
         }
         if (verifiedSchemaPayload === canonicalize(cleartextPayload)) return { disposition: 'valid' };
-        const verdict = verifySchema ? await boundedSchemaVerdict({ schemaUrl, cleartextPayload: structuredClone(cleartextPayload) }) : { disposition: 'invalid' };
-        if (verdict?.disposition === 'valid' && canonicalize(Object.keys(verdict).sort()) !== canonicalize(['disposition'])) return { disposition: 'indeterminate', reason: 'schema verifier returned a malformed disposition' };
+        const verdict = await verifyReportSchema(cleartextPayload);
         if (verdict?.disposition === 'valid') verifiedSchemaPayload = canonicalize(cleartextPayload);
         // Preserve unavailable/malformed verifier answers for the core's
         // retryable classification; only an explicit invalid verdict fails.
