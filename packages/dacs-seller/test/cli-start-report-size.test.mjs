@@ -224,7 +224,7 @@ test('a date-dependent module whose size differs at proposal time is refused bef
   writeFileSync(modulePath, `export default ({ agreement }) => 'Ordered on day ' + new Date(agreement.generatedAt).getUTCDate();\n`);
   const size = await resolveServiceReportSize({ ...completeConfig('/x'), service: { kind: 'text-module', modulePath } }, SELLER_CLAIM, 1);
   const world = await purchaseWorld(t, { keepChain: true, config: (config) => ({ ...config, service: { kind: 'text-module', modulePath, expectedSizeBytes: size } }) });
-  // Advance five days from T0 (2026-10-27) to 2026-11-01 (single-digit UTC day -> 1 byte shorter).
+  // Advance five days from T0 to land on a single-digit UTC day (1 byte shorter).
   world.wall.offsetMs = 5 * 24 * 3600_000;
   const started = await world.start();
   const client = await createProposalClient(world, started);
