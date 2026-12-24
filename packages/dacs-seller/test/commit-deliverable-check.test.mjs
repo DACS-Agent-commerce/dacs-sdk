@@ -18,7 +18,7 @@ const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { wireBuyer } = await import('./helpers/wire-buyer.mjs');
 const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
 const { proposalAdmissionFixture } = await import('./helpers/proposal-admission-fixture.mjs');
-const { buyer, JOB } = await import('./helpers/protocol-fixture.mjs');
+const { buyer, JOB, NOW } = await import('./helpers/protocol-fixture.mjs');
 const { FIXTURE_MNEMONIC, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { completeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { deriveWalletIdentity } = await import('../src/cli/node-identity.mjs');
@@ -338,6 +338,32 @@ test('already committed job after restart with differing module size keeps byte-
   const paidAfterFix = await client.postPayment(job, { txHash: job.txHash });
   assert.equal(paidAfterFix.status, 200, JSON.stringify(paidAfterFix.body));
   assert.equal(broadcastsAt(world, deliverableAddress(job.jobId)).length, 1);
+
+  // Once the report is sent, a module that answers differently is no longer reported for this job.
+  mod.setState({ badJobs: [job.jobId], badText: 'normal-report-body-shifted' });
+  await started3.close();
+  const started4 = await world.start(withRail);
+  client.moveTo(started4);
+  lines.length = 0;
+  const afterDelivery = await client.postCommit(job);
+  assert.equal(afterDelivery.status, 200, JSON.stringify(afterDelivery.body));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.deepEqual(lines.filter((line) => line.startsWith('seller-deliverable:')), []);
+});
+
+test('a first commitment whose deliverable check ends after the Agreement deadline is refused and leaves no commitment work', async (t) => {
+  const f = await commitmentFixture(t);
+  let onVerify = () => {};
+  f.config.deliverySchemaVerifier = { schemaUrl: f.listing.offering.deliverable.schemaUrl, verify: () => { onVerify(); return { disposition: 'valid' }; } };
+  const { agent, agreement } = await f.prepare();
+  let verified = 0;
+  onVerify = () => { verified += 1; f.advance(agreement.terms.deadline - NOW); };
+  const signaturesBefore = protocolSignatures(f);
+  await assert.rejects(agent.commit({ jobId: JOB }), (error) => error.code === 'agreement_deadline_passed' && error.status === 409);
+  assert.equal(verified, 1);
+  assert.equal(agent.retainsCommitmentWork(JOB), false);
+  assert.equal(protocolSignatures(f), signaturesBefore);
+  assert.equal(f.local.writes.length, 0);
 });
 
 test('a commitment CREATE asked for with an unknown outcome stays readback-only and is not refused by the deliverable check', async (t) => {

@@ -671,6 +671,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
   const scheduleCommittedDeliverableDiagnostic = (jobId, agreement) => {
     if (!nativeProfile || !deliverableProducer || !agreement || committedDeliverableChecksInFlight.has(jobId)) return;
+    // A retained report is delivered as it is; what the module answers now no longer matters for this job.
+    if (sessions.get(jobId)?.deliverySentReport) return;
     const snapshot = structuredClone(agreement);
     committedDeliverableChecksInFlight.add(jobId);
     const timer = setImmediate(() => {
@@ -1335,13 +1337,18 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
     // A payment is accepted only when included before the Agreement's deadline, so a first commitment at or after it could never be paid.
     // Work already retained (an attempt, a publication request or the commitment) is finished or read back as before.
+    const assertBeforeDeadline = () => {
+      if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
+          && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+    };
+    assertBeforeDeadline();
     const firstCommitmentAttempt = !readbackOnly && !session.commitment && session.commitCreatedAt === undefined
       && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked && !session.signatureCommitmentHeld;
-    if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
-        && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
     let checkedCommitAgreementHash = null;
     if (nativeProfile && deliverableProducer && firstCommitmentAttempt) {
       await verifyDeliverableBeforeSigning({ jobId, agreement });
+      // The schema verifier may take its whole time limit, so the clock is read again.
+      assertBeforeDeadline();
       checkedCommitAgreementHash = session.agreementHash;
     }
     // Retain public proof only after ordinary native authentication, before any
