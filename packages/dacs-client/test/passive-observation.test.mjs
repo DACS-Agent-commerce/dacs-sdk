@@ -199,7 +199,7 @@ for (const initial of ['pending', 'body error']) {
     } });
     const before = await w.journal.entries();
     await assertReadOnlyAttempt(w, before, async () => assert.equal((await passive(w)).status, initial === 'pending' ? 'pending' : 'unavailable'), initial === 'pending' ? 0 : 1);
-    w.statusAnswer.state = 'included'; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
+    w.statusAnswer = { state: 'included', blockNumber: 7 }; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
     await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
   });
 }
