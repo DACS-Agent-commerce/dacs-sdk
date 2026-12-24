@@ -79,6 +79,24 @@ for (const [label, history, openBecause] of [
   assert.deepEqual([next.outcome, next.reason], openBecause === null ? ['approved', undefined] : ['refused', 'sign-authorization-open']);
 });
 
+test('a saved signature whose own line was released keeps a line that was never asked open at its number', async (t) => {
+  const l = await ledger(t), policy = l.policy(), earlier = 'TEST-operation-earlier', gone = randomUUID();
+  const approve = async (request, operationId) => {
+    announceWalletAsk(request);
+    assert.equal(await inOperation(() => policy.prepare(request), operationId), true);
+    return request;
+  };
+  const signed = await approve(requestFor({ nonce: NONCE }), earlier);
+  recordWalletAsk(signed);
+  await policy.settle(signed, 'released');
+  await approve(requestFor({ job: JOBS[1], nonce: NONCE }));
+  const [, { reservationId }] = (await l.rows()).filter((row) => row.signAuthorized);
+  await writeFile(l.path, (await l.text()).replaceAll(reservationId, gone));
+  const { released, held } = await l.policy().reconcile(null, l.prove(signedRows({ operationId: earlier })));
+  assert.deepEqual([released, held.map((row) => [row.reservationId, row.openBecause])], [[], [[gone, 'signature-recorded']]]);
+  assert.deepEqual((await l.rows()).filter((row) => row.signAuthorized).map((row) => row.outcome), ['released', null]);
+});
+
 test('a line whose key was asked, one that promised no wallet-asked line, one this process wrote and one whose directory lock does not cover its ledger all stay open under a clean history', async (t) => {
   const open = async (l, proof) => (await l.policy().reconcile(null, proof)).held.map((row) => row.openBecause);
   const asked = await ledger(t);

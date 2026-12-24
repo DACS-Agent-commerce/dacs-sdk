@@ -2187,7 +2187,8 @@ it can run. Before the key is called, the ledger names the write's account numbe
 transaction refers to. The chain accepts a signed write only for a few blocks after that one. Once they
 have passed, the seller reads the last block and saves it. It then needs every block of the same span
 and a margin after the saved one, the account number still unused, and a node whose build it knows. That
-is at least 27 blocks in all. The printed line names the entry, the order and the account number, and
+is at least 27 blocks in all. A signature that another write saved at the same number does not stop this;
+when it refers to a later block, the count starts there. The printed line names the entry, the order and the account number, and
 says how many blocks must still pass. A second line, `seller-policy-sign-line ended`, says when the
 number is free (`never-executed`). Nothing is signed for that entry by itself: a new write is approved
 as usual.

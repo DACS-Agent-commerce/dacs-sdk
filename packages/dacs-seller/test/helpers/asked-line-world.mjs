@@ -1,9 +1,10 @@
 // Unshipped test helper: an open sign line whose key was asked and whose signature nobody saved, as a process that is gone left it,
 // over the real policy ledger and the real seller lock, and a scripted chain that answers the reads of its proof.
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { runAheadOperation } from '../../src/devnet-demo/create-operation.mjs';
 import { createNeverSignedProof } from '../../src/devnet-demo/never-signed-line.mjs';
@@ -70,7 +71,8 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {
  * - `approve(request, operationId)`: the policy's approval of a request whose wallet announced it, in its operation;
  * - `reconcile()`: the reconciliation of a start, `{ released, held }` with the reasons of the lines it kept;
  * - `ownWrite(change)`: the transaction this line's request approved, signed by its wallet, with `change(content)` applied before;
- * - `otherWrite(signer)`: another transfer of the wallet at the line's number, signed by `signer`.
+ * - `otherWrite(signer, named)`: another transfer of the wallet at the line's number, signed by `signer`, with the members `named`;
+ * - `saveSigned(tx, operationId)`: puts the signed bytes of `tx` in the history, as `operationId` saved them before their confirmation.
  */
 export async function askedLineSeller(t, { named = true } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'TEST-asked-line-')));
@@ -111,7 +113,13 @@ export async function askedLineSeller(t, { named = true } = {}) {
     // A seller's CREATE is signed with sorted members, then its edits and its reference block.
     return signedTransaction({ ...Object.fromEntries(Object.entries(content).sort(([left], [right]) => (left < right ? -1 : 1))), gcr_edits, reference_block: REFERENCE_BLOCK }, key.signHex);
   };
-  seller.otherWrite = (signer = key) => signedTransaction(nativePaymentContent({ from: key.address, to: RECEIVER, amount: '1', nonce: NONCE, timestamp: T0 }), signer.signHex);
+  seller.otherWrite = (signer = key, named = {}) => signedTransaction({ ...nativePaymentContent({ from: key.address, to: RECEIVER, amount: '1', nonce: NONCE, timestamp: T0 }), ...named }, signer.signHex);
+  seller.saveSigned = (tx, operationId) => {
+    const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = createHash('sha256').update(bytes).digest('hex'), lane = nativeWalletLaneKey(sourceBinding, key.address);
+    for (const state of ['signed', 'confirmTx-started']) {
+      history.push([`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/${state}`, { lane, artifactHash, passId: 'p1', state, operationId, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) }]);
+    }
+  };
   return seller;
 }
 

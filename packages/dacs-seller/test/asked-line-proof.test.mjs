@@ -148,6 +148,51 @@ test('a saved signature, a history that cannot be read or a lock that is not hel
   await assertEnds(seller);
 });
 
+test('a signature another operation saved at the number of an asked line leaves the line to the chain: it ends after its window, or by the proven transaction that used the number', async (t) => {
+  for (const used of [false, true]) {
+    const seller = await askedLineSeller(t), earlier = seller.otherWrite(seller.key, { reference_block: REFERENCE_BLOCK });
+    seller.saveSigned(earlier, 'TEST-operation-earlier');
+    if (used) seller.chain.include(earlier, REFERENCE_BLOCK);
+    else {
+      seller.chain.head = CLOSES_AT;
+      await assertHeld(seller, 'wallet-asked');
+      seller.chain.head = OVER_AT;
+    }
+    await assertEnds(seller);
+  }
+});
+
+test('a signature another operation saved at the number of an asked line for a later block keeps the number until that one cannot run either', async (t) => {
+  // Once with the later signature saved before the line has its closing block, and once after it.
+  for (const saved of [false, true]) {
+    const seller = saved ? await closedSeller(t) : await askedLineSeller(t), later = CLOSES_AT + 5;
+    seller.saveSigned(seller.otherWrite(seller.key, { reference_block: later }), 'TEST-operation-later');
+    for (const head of [later - 1, later, later + 15]) {
+      seller.chain.head = head;
+      await assertHeld(seller, 'wallet-asked');
+    }
+    seller.chain.head = later + 16;
+    await assertEnds(seller);
+  }
+  const seller = await closedSeller(t), told = toldLines(t);
+  seller.saveSigned(seller.otherWrite(), 'TEST-operation-unnamed');
+  await assertHeld(seller, 'chain-unproven');
+  assert.ok(told()[0].says.includes('another signature saved at this number names no reference block'), told()[0].says);
+});
+
+test('a saved signature of the operation of an asked line keeps the line held at any height, and no block is read for it', async (t) => {
+  for (const change of [() => {}, (content) => { content.nonce = NONCE + 1; }]) {
+    const seller = await closedSeller(t);
+    seller.saveSigned(seller.ownWrite(change), 'TEST-operation-delivery');
+    seller.chain.head = OVER_AT * 100;
+    seller.chain.reads.length = 0;
+    await assertHeld(seller, 'wallet-asked');
+    assert.deepEqual(seller.chain.reads, []);
+    seller.history.length = 0;
+    await assertEnds(seller);
+  }
+});
+
 test('an asked line that names no reference block stays readable and held, and no block is read for it', async (t) => {
   const seller = await askedLineSeller(t, { named: false }), told = toldLines(t);
   seller.chain.head = OVER_AT * 10;
