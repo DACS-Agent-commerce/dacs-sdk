@@ -163,7 +163,7 @@ async function walletWorld(t, { networkInfoFn = () => inactiveInfo(), signWithCh
   const wallet = createSdkWalletSession({
     DemosCtor: TestDemos, isDacsProof, bindingRelay, relayOrigin: ORIGIN, anchorJournal: journal,
     transactionTransport: createDevnetAgreementWalletTransport(profile, { relayOrigin: ORIGIN }),
-    approve: async (request) => { await onApprove?.(request); return true; },
+    approve: async (request) => (await onApprove?.(request)) !== false,
   });
   await wallet.create();
   const sendNative = (txNonce = nonce + 1) => wallet.request({
@@ -290,8 +290,22 @@ for (const [label, badInfo] of [
 }
 
 test('sdk-provider never reverts from active signature domain back to bare hash while the session lives', async (t) => {
-  let info = activeInfo(7);
-  const w = await walletWorld(t, { networkInfoFn: () => info, signWithChainId: () => (info.forks.signatureDomain.activated ? 7 : null) });
+  let info = activeInfo(7), approve = false, asked = 0;
+  const w = await walletWorld(t, { networkInfoFn: () => info, signWithChainId: () => (info.forks.signatureDomain.activated ? 7 : null), onApprove: () => { asked++; return approve; } });
+  // A declined write leaves nothing pending, so only the active form this session has seen can refuse the next one.
+  for (const send of ['sendNative', 'sendCreate']) {
+    info = activeInfo(7);
+    approve = false;
+    assert.equal((await w[send](1)).error.code, 'user_rejected');
+    info = inactiveInfo();
+    approve = true;
+    const before = asked, reverted = await w[send](1);
+    assert.equal(reverted.success, false, JSON.stringify(reverted));
+    assert.equal(reverted.error.code, 'upstream_unavailable');
+    assert.match(reverted.error.message, /did not report a usable signature domain; nothing was signed/);
+    assert.deepEqual([asked - before, w.counts.sign, w.counts.broadcast], [0, 0, 0], `${send}: no approval, signature or broadcast`);
+  }
+  info = activeInfo(7);
   const first = await w.sendNative(1);
   assert.equal(first.success, true, JSON.stringify(first));
   // Flip the node answer back to inactive and try a second transaction on the same transport/session.

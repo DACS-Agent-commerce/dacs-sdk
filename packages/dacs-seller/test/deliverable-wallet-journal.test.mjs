@@ -145,6 +145,36 @@ test('a broadcast that never answers leaves the CREATE live: reconcile answers p
   assert.equal(w.calls.sign, 1);
 });
 
+// A Deliverable signed over the hash alone that is in no block when the fork activates at block 5: blocks 5 to 55 may still hold it,
+// so it is neither sent again nor signed anew, whatever the wallet's reads say of a block up to the last of them.
+test('a Deliverable signed before the fork activates and in no block is held: nothing is signed or sent again', async (t) => {
+  const w = wallet(t), activationHeight = 5;
+  let networkInfo = null, height = 4;
+  const open = () => w.open(w.path, options => createDeliverableWalletJournal({ ...options,
+    readAccountNonce: async () => (height === null ? w.node.accountNonce() : { nonce: w.node.accountNonce(), blockHeight: height }),
+    readTransactionState: async ({ txHash }) => ({ state: w.node.transactionState(txHash), ...(height === null ? {} : { checkedThroughBlock: height }) }),
+    readNetworkInfo: async () => networkInfo ?? readInactiveForkNetworkInfo() }));
+  let journal = open();
+  t.after(() => journal.close());
+  w.faults.broadcast.push('drop');
+  const { reconciliationId: txHash } = await submit(journal, w.input());
+  networkInfo = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } }, chainId: 7 };
+  for (const restart of [false, true]) {
+    if (restart) { journal.close(); journal = open(); }
+    for (height of [null, activationHeight, activationHeight + 49]) {
+      await assert.rejects(resume(journal, w.input()), { code: 'wallet_journal_conflict' }, `resume at ${height}`);
+      await assert.rejects(submit(journal, w.input()), { code: 'wallet_journal_conflict' }, `submit at ${height}`);
+      assert.equal((await journal.readSignedProjection(w.input())).hash, txHash, 'the signed CREATE stays kept');
+    }
+  }
+  assert.equal(w.calls.sign, 1, 'nothing is signed again');
+  assert.equal(w.calls.broadcast.length, 1, 'nothing is sent again');
+  height = activationHeight + 50;
+  const answer = await resume(journal, w.input());
+  assert.deepEqual([answer.status, answer.txHash], ['unsigned', txHash], 'absent through the last block that may hold it, it can never be executed');
+  assert.equal(w.calls.broadcast.length, 1);
+});
+
 test('a CREATE another write of the account overtook is superseded: the address is unsigned again and one new CREATE is signed', async (t) => {
   const w = wallet(t);
   const journal = w.open();

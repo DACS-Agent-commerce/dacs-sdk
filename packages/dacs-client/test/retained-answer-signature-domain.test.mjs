@@ -2,11 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { canonicalize, demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
-import { retainedAnswerProblem, replacementAnswerProblem } from '../src/dacs/seller-session-lifecycle.mjs';
-import { createSignatureDomainLatch, signatureDomainFromNetworkInfo } from '../src/dacs/transaction-signature-domain.mjs';
-import { SUPPORTED_PIPELINE } from '../src/dacs/purchase-protocol.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
-import { retainedAnswerFixture, boundTerms, FIXTURE_LISTING } from './helpers/retained-answer-fixture.mjs';
+
+// Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { approvedPaidPurchase, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
+const { retainedAnswerProblem, replacementAnswerProblem } = await import('../src/dacs/seller-session-lifecycle.mjs');
+const { createSignatureDomainLatch, signatureDomainFromNetworkInfo } = await import('../src/dacs/transaction-signature-domain.mjs');
+const { SUPPORTED_PIPELINE } = await import('../src/dacs/purchase-protocol.mjs');
+const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
+const { retainedAnswerFixture, boundTerms, FIXTURE_LISTING } = await import('./helpers/retained-answer-fixture.mjs');
 
 const activeInfo = (chainId = 1337, activationHeight = 0) => ({
   forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } },
@@ -94,4 +99,35 @@ test('protocol-purchases reads node getNetworkInfo through its signature domain 
   assert.match(source, /createSignatureDomainLatch/);
   assert.match(source, /getNetworkInfo/);
   assert.match(source, /replacementAnswerProblem\([^)]*,\s*\{\s*domain\s*\}\)/);
+});
+
+test('a paid purchase keeps the seller answer only in the form the node names when the answer is checked', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), { node } = b.native;
+  // Every reader asks for the form right after it read a transaction's status; the check of the seller's answer asks for it by itself.
+  // `named` answers only that check: an answer to give, or null for a node that does not answer.
+  let named = null, previous = null, checks = 0;
+  const { fetchImpl } = node;
+  node.fetchImpl = async (url, options = {}) => {
+    const message = options.body ? JSON.parse(options.body).params[0].message : 'program';
+    if (message === 'getBlockByNumber') return fetchImpl(url, options);
+    const alone = message === 'getNetworkInfo' && previous !== 'getTransactionStatus';
+    previous = message;
+    if (!alone) return fetchImpl(url, options);
+    checks += 1;
+    return named === null ? new Response('{}', { status: 503 }) : new Response(JSON.stringify({ result: 200, response: named }), { headers: { 'content-type': 'application/json' } });
+  };
+  const outcome = () => { const { stage, sellerAnswer, nativeEvidence } = protocolOf(b, p); return [stage, sellerAnswer !== undefined, nativeEvidence.sellerAnswerNotRetained ?? null, checks]; };
+
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.deepEqual(outcome(), ['delivered', false, 'the node signature domain could not be read', 1]);
+  for (const [label, info, kept, reason] of [
+    ['active from block 0', activeInfo(1337, 0), false, 'its signed projection lacks the seller\'s authorization'],
+    ['inactive after it was active', inactiveInfo(), false, 'the node signature domain could not be read'],
+    ['active from a block after the seller\'s write', activeInfo(1337, 1000), true, null],
+  ]) {
+    named = info;
+    const before = checks;
+    await p.call('protocolRecheck');
+    assert.deepEqual(outcome(), ['delivered', kept, reason, before + 1], label);
+  }
 });

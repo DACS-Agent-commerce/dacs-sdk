@@ -14,6 +14,7 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/d
 import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
+import { networkInfo } from './helpers/network-info.mjs';
 
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 
@@ -50,6 +51,20 @@ test('nothing is confirmed or sent inside the gap, also after a restart', async 
   assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
   assert.deepEqual((await c.world.readback(tx.hash)).tries, { count: 1, nextAt: NOW + GAP + 2 * GAP }, 'the next gap is twice as long');
   for (const row of await rowsOf(c.journal, c.world, tx)) assert.deepEqual([row.storageWriteTries, row.storageWriteResends], [{ count: 1, lastAt: NOW + GAP }, 1]);
+});
+
+test('a write signed before the signature domain activates and in no block is held: it is not confirmed or sent again, also after a restart', async (t) => {
+  const { c, tx } = await lostWrite(t);
+  c.answer = (message) => (message === 'getNetworkInfo' ? envelope(200, networkInfo(true, 7, 1), null) : undefined);
+  for (const [restart, elapsedMs] of [[false, GAP], [true, 3 * GAP]]) {
+    if (restart) c.restart();
+    c.elapsedMs = elapsedMs;
+    assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+    assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+    await assert.rejects(c.world.lease(), { code: 'outcome_unknown' }, 'the wallet stays held, so no other write is signed in its place');
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+    for (const row of await rowsOf(c.journal, c.world, tx)) assert.deepEqual(row.signedTransaction, tx, 'the signed bytes stay kept');
+  }
 });
 
 test('a clock set back starts the gap again and a clock set forward sends the same bytes', async (t) => {

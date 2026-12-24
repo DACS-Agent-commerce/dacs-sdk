@@ -6,6 +6,7 @@ import { seller, buyer, JOB } from './helpers/protocol-fixture.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { DEVNET_DEMO_ARTIFACT_POLICY } from '../src/dacs/devnet-source.mjs';
 import { privateModule } from './helpers/private-module.mjs';
+import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 
 const { assembleArtifactAnchor } = await privateModule(new URL('../src/devnet-demo/artifact-anchor.mjs', import.meta.url), ['assembleArtifactAnchor']);
 const activeInfo = (chainId = 1337, activationHeight = 0) => ({
@@ -23,23 +24,18 @@ async function signWithChainId(transaction, chainId) {
   return signed;
 }
 
-function makeReceipt(logicalAddress, artifact, hash, blockHeight = 1) {
-  return {
-    receiptVersion: '1',
-    substrate: 'demos',
-    finalityProfile: 'demos-bft-confirmed-native-read',
-    logicalAddress,
-    nativeAddress: `stor-${'1'.repeat(40)}`,
-    contentHash: core.contentHash(artifact),
-    transactionRef: { kind: 'demos-storage-program', value: hash },
-    writer: seller.claim,
-    nonce: '1',
-    state: 'finalized',
-    observationDisposition: 'established',
-    observedAt: 1800000000000,
-    blockRef: { id: '2'.repeat(64), height: String(blockHeight), timestamp: 1800000000000 },
-    evidence: { kind: 'demos-bft-write-proof-v1', value: 'e30' },
-  };
+// The seller's own SR-2 reader over a scripted node that holds this signed CREATE in this block and gives this getNetworkInfo answer.
+function readerAt(signedProjection, blockHeight, networkInfo) {
+  const { state, adapter } = readbackFixture({ signedTransaction: signedProjection, networkInfo });
+  state.tx.blockNumber = blockHeight;
+  state.block.number = blockHeight;
+  return adapter;
+}
+
+// The receipt of a bare CREATE in this block, as that reader gives it while the signature domain is not active.
+async function receiptAt(signedProjection, blockHeight = 1) {
+  const { logicalAddress } = signedProjection.content.data[1].metadata;
+  return (await readerAt(signedProjection, blockHeight, inactiveInfo()).read(logicalAddress, { expectedWriter: seller.claim, signedProjection })).receipt;
 }
 
 async function openDomainAnchor({ networkInfo, signChainId, blockHeight = () => 1 }) {
@@ -62,12 +58,10 @@ async function openDomainAnchor({ networkInfo, signChainId, blockHeight = () => 
     f.controls.nonce = signed.content.nonce;
     return { success: true, data: { hash: signed.hash } };
   };
-  f.controls.reader.read = async (logicalAddress, { signedProjection }) => {
-    const artifact = signedProjection.content.data[1].data;
-    const receipt = makeReceipt(logicalAddress, artifact, signedProjection.hash, blockHeight());
-    return { status: 'present', artifact, receipt, demosEvidence: { txHash: signedProjection.hash } };
-  };
-  f.controls.reader.verifyReceipt = async () => 'valid';
+  f.controls.reader.read = async (logicalAddress, { signedProjection, expectedWriter }) =>
+    readerAt(signedProjection, blockHeight(), await networkInfo()).read(logicalAddress, { signedProjection, expectedWriter });
+  f.controls.reader.verifyReceipt = async (request, options) =>
+    readerAt(request.signedProjection, Number(request.receipt.blockRef.height), await networkInfo()).verifyReceipt(request, options);
 
   // Build anchor with explicit readNetworkInfo wired to the node's getNetworkInfo RPC.
   const openWithReader = () => {
@@ -139,7 +133,7 @@ test('artifact-anchor refuses bare-signed CREATE under active signatureDomain (p
 
   // Foreign bare-signed projection passed to verifyReceipt at block 1 -> invalid.
   const [bareProjection] = [...ctx.applied.values()];
-  const receipt = makeReceipt(logicalAddress, artifact, bareProjection.hash, 1);
+  const receipt = await receiptAt(bareProjection, 1);
   const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt, signedProjection: bareProjection, fresh: true });
   assert.equal(verdict, 'invalid');
 });
@@ -162,13 +156,15 @@ test('artifact-anchor recognizes pre-activation bare CREATE after activation, ha
   // (3) Pre-activation block 99: readRetained, retainedSignedCreate and verifyReceipt still accept, 0 second signatures.
   assert.equal((await anchor.readRetained({ logicalAddress, artifactKind: 'FinalityCommitmentRecord' })).status, 'present');
   assert.equal((await anchor.retainedSignedCreate({ logicalAddress, artifactKind: 'FinalityCommitmentRecord' }))?.hash, published.signedProjection.hash);
-  assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, artifact, published.signedProjection.hash, 99), signedProjection: published.signedProjection, fresh: true }), 'valid');
+  assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: await receiptAt(published.signedProjection, 99), signedProjection: published.signedProjection, fresh: true }), 'valid');
   assert.equal(ctx.walletCalls(), 1);
 
   // The own bare write in a block of the activation window (100 to 150) is undecided, like any other bare write there.
   for (const h of [100, 103, 150]) {
-    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, artifact, published.signedProjection.hash, h), signedProjection: published.signedProjection, fresh: true });
+    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: await receiptAt(published.signedProjection, h), signedProjection: published.signedProjection, fresh: true });
     assert.equal(verdict, 'indeterminate', `own bare write undecided at block ${h}`);
+    const reader = readerAt(published.signedProjection, h, info);
+    assert.equal(await reader.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', expectedWriter: seller.claim, receipt: await receiptAt(published.signedProjection, h), signedProjection: published.signedProjection }), 'indeterminate', `the reader gives the same answer at block ${h}`);
   }
   assert.equal(ctx.walletCalls(), 1, 'nothing is signed or sent for an undecided write');
 
@@ -179,10 +175,10 @@ test('artifact-anchor recognizes pre-activation bare CREATE after activation, ha
   otherTx.hash = core.sha256Hex(JSON.stringify(otherTx.content));
   otherTx.signature = { type: 'ed25519', data: '0x' + seller.signBytes(Buffer.from(otherTx.hash, 'utf8')).toString('hex') };
   for (const h of [100, 103, 150]) {
-    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact: otherArtifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, otherArtifact, otherTx.hash, h), signedProjection: otherTx, fresh: true });
+    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact: otherArtifact, artifactKind: 'FinalityCommitmentRecord', receipt: await receiptAt(otherTx, h), signedProjection: otherTx, fresh: true });
     assert.equal(verdict, 'indeterminate', `unkept bare write held undecided at block ${h}`);
   }
-  assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact: otherArtifact, artifactKind: 'FinalityCommitmentRecord', receipt: makeReceipt(logicalAddress, otherArtifact, otherTx.hash, 151), signedProjection: otherTx, fresh: true }), 'invalid', 'bare write refused past 50-block pool grace at block 151');
+  assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact: otherArtifact, artifactKind: 'FinalityCommitmentRecord', receipt: await receiptAt(otherTx, 151), signedProjection: otherTx, fresh: true }), 'invalid', 'bare write refused past 50-block pool grace at block 151');
 
   // (4) Strip signatureDomain from stored artifact row (older row without the member) -> still opens as bare hash.
   const [artifactKey, artifactRow] = [...ctx.f.journal.rows.entries()].find(([k]) => k.startsWith('demo/artifact/'));
@@ -249,8 +245,7 @@ test('artifact-anchor verifyReceipt gives the caller the reason for an undecided
     const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt, signedProjection, fresh: true }, { onIndeterminate: (error) => reasons.push([error.code, error.message]) });
     return [verdict, reasons];
   };
-  const receiptIn = (blockHeight) => makeReceipt(logicalAddress, artifact, signedProjection.hash, blockHeight);
-  const inWindow = receiptIn(120), { blockRef: _blockRef, ...withoutBlock } = inWindow;
+  const inWindow = await receiptAt(signedProjection, 120), { blockRef: _blockRef, ...withoutBlock } = inWindow;
 
   info = activeInfo(1337, 100);
   assert.deepEqual(await check(inWindow), ['indeterminate', [['indeterminate', 'the signature in a block of the activation window cannot be decided from here']]]);
@@ -260,7 +255,7 @@ test('artifact-anchor verifyReceipt gives the caller the reason for an undecided
 
   // A decided answer has no such reason.
   info = activeInfo(1337, 100);
-  assert.deepEqual(await check(receiptIn(99)), ['valid', []]);
-  assert.deepEqual(await check(receiptIn(151)), ['invalid', []]);
+  assert.deepEqual(await check(await receiptAt(signedProjection, 99)), ['valid', []]);
+  assert.deepEqual(await check(await receiptAt(signedProjection, 151)), ['invalid', []]);
   assert.equal(ctx.walletCalls(), 1);
 });
