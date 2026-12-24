@@ -230,6 +230,16 @@ test('foreign programs with readable other owner are skipped regardless of data,
   }
 });
 
+test('a name-index miss needs every listed program read: a row with another name leaves the read undecided', async () => {
+  for (const [label, names, miss] of [['32 rows of the name', Array(32).fill(null), true], ['a row with another name', [null, 'another-name'], false]]) {
+    const f = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    addManyForeign(f, names.length);
+    f.world.rows.forEach((row, index) => { row.programName = names[index] ?? row.programName; });
+    await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim }),
+      (error) => error?.code === 'indeterminate' && error.observation === (miss ? 'name-index-miss' : undefined), label);
+  }
+});
+
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
   const cases = [
     ['malformed row', () => [{ storageAddress: 'bad-address', programName: 42 }]],
@@ -423,6 +433,28 @@ test('two readable own records refuse with multiple-owned both with and without 
       `withKnown=${withKnown}`,
     );
   }
+});
+
+test('a failed read of the known address is the answer when the list names another own program: the receipt check stays indeterminate', async () => {
+  const sound = createSellerNodeWorld(), { receipt } = await sound.adapter.read(sound.logicalAddress, { expectedWriter: seller.claim });
+  for (const [label, reply] of [['HTTP 500', () => json({}, 500)], ['a malformed reply', () => json({ success: true })]]) {
+    const f = createSellerNodeWorld({ includeOwnInList: false }), twin = addressOf(77), known = f.native.storageAddress;
+    f.world.rows = [listRow(twin, f.native.programName)];
+    f.world.programs.set(twin, () => ({ ...structuredClone(f.native), storageAddress: twin }));
+    f.world.programs.set(known, reply);
+    await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, nativeAddress: known }),
+      (error) => error?.code === 'indeterminate' && error.observation === undefined, `read: ${label}`);
+    assert.equal(await f.adapter.verifyReceipt({ receipt, logicalAddress: f.logicalAddress, artifact: f.artifact, expectedWriter: seller.claim, artifactKind: f.native.metadata.artifactKind }),
+      'indeterminate', `verifyReceipt: ${label}`);
+  }
+});
+
+test('a failed read of the known address is no miss when a listed program answers 404', async () => {
+  const f = createSellerNodeWorld({ includeOwnInList: false }), known = f.native.storageAddress;
+  addUnreadableForeign(f, 'http-404');
+  f.world.programs.set(known, () => json({}, 500));
+  await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, nativeAddress: known }),
+    (error) => error?.code === 'indeterminate' && error.observation === undefined && /500/.test(error.message));
 });
 
 test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {

@@ -217,7 +217,7 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
   ];
 
   for (const [label, populate] of scenarios) {
-    // Own record at a known address: signedProjection.content.to, supplied nativeAddress, retained plan, receipt recheck.
+    // Own record at a known address: signedProjection.content.to (adapter and public reader), retained plan, receipt recheck.
     const wProj = createNodeWorld();
     populate(wProj);
     const rProj = await wProj.adapter({ signal: new AbortController().signal }).read(fixture.logical, {
@@ -226,13 +226,13 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
     });
     assert.equal(rProj.status, 'present', `signedProjection: ${label}`);
 
-    const wSupplied = createNodeWorld();
-    populate(wSupplied);
-    const rSupplied = await wSupplied.adapter({ signal: new AbortController().signal }).read(fixture.logical, {
+    const wPublic = createNodeWorld();
+    populate(wPublic);
+    const rPublic = await wPublic.reader().read(fixture.logical, {
       expectedWriter: WRITER,
-      nativeAddress: wSupplied.op.storageAddress,
+      signedProjection: wPublic.projection,
     });
-    assert.equal(rSupplied.status, 'present', `nativeAddress: ${label}`);
+    assert.equal(rPublic.status, 'present', `public reader: ${label}`);
 
     const wRetained = createNodeWorld();
     populate(wRetained);
@@ -326,6 +326,41 @@ test('foreign programs with readable other owner are skipped regardless of data,
   }
 });
 
+test('a CREATE is planned only when every listed program was read and none is the wallet\'s own; a denied hold also needs at most 32 listed', async () => {
+  const ownElsewhere = (w, address) => { w.state.programs.set(address, () => ({ ...clone(w.ownNative), storageAddress: address })); };
+  const answers500 = (w, address) => { w.state.programs.set(address, () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } })); };
+  // Label, whether the hold ends, whether the CREATE is planned, and the node's programs.
+  const cases = [
+    ['32 others, all read', true, true, (w) => addManyForeign(w, 32)],
+    ['33 others, all read', false, true, (w) => addManyForeign(w, 33)],
+    ['399 others, all read', false, true, (w) => addManyForeign(w, 399)],
+    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400)],
+    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }],
+    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }],
+    ['a row with another name that holds the own program', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; ownElsewhere(w, addressOf(8)); }],
+    ['a row with another name that answers 500', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; answers500(w, addressOf(8)); }],
+    ['the own program beside 32 others, all read', false, false, (w) => { addManyForeign(w, 32); w.state.rows.push(listRow(addressOf(88), w.op.programName)); ownElsewhere(w, addressOf(88)); }],
+  ];
+  for (const [label, holdEnds, planned, populate] of cases) {
+    const held = createNodeWorld({ includeOwnInList: false, ownPresent: false });
+    populate(held);
+    const journal = createInMemoryDemosSr2Journal([held.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined })]);
+    const retire = held.adapter({ journal }).retireDeniedHandoff({ logicalAddress: fixture.logical, writer: WRITER, walletAddress: fixture.owner, provesUnsigned: async () => true });
+    if (holdEnds) assert.equal((await retire).stage, DENIED_UNSIGNED, label);
+    else await assert.rejects(retire, { code: 'indeterminate', message: 'the name index does not prove the program absent' }, label);
+    assert.equal((await journal.records())[0].stage, holdEnds ? DENIED_UNSIGNED : 'handoff-issued', `hold: ${label}`);
+
+    if (label.startsWith('the own program')) continue;
+    const free = createNodeWorld({ includeOwnInList: false, ownPresent: false }), plans = createInMemoryDemosSr2Journal();
+    populate(free);
+    const plan = free.adapter({ journal: plans }).planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' });
+    if (planned) assert.equal((await plan).stage, 'prepared', label);
+    else await assert.rejects(plan, { code: 'indeterminate' }, label);
+    assert.deepEqual([(await plans.records()).length, free.state.nonceReads, free.state.sends], planned ? [1, 1, 0] : [0, 0, 0], `CREATE: ${label}`);
+    if (planned) assert.equal(free.state.calls.filter((call) => call.kind === 'program').length, free.state.rows.length, `every listed program read: ${label}`);
+  }
+});
+
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
   const cases = [
     ['malformed row', () => [{ storageAddress: 'bad-address', programName: 42 }]],
@@ -366,7 +401,7 @@ test('a failed read at the known address and a failed list read each end undecid
     if (place === 'list') w.state.searchOverride = () => brokenReply(thrown);
     else w.state.programs.set(w.op.storageAddress, () => brokenReply(thrown));
     await assert.rejects(
-      w.adapter().read(fixture.logical, { expectedWriter: WRITER, ...(place === 'list' ? {} : { nativeAddress: w.op.storageAddress }) }),
+      w.adapter().read(fixture.logical, { expectedWriter: WRITER, ...(place === 'list' ? {} : { signedProjection: w.projection }) }),
       (error) => error?.code === 'indeterminate' && error.contradiction === undefined && causes(error).includes(fault),
     );
     assert.equal(w.state.calls.filter((call) => call.message === 'searchStoragePrograms').length, 1, 'one list read');
@@ -508,6 +543,20 @@ test('two readable own records refuse with multiple-owned both with and without 
   }
 });
 
+test('a failed read of the known address is the answer when the list names another own program', async () => {
+  const sound = createNodeWorld(), { receipt } = await sound.adapter().read(fixture.logical, { expectedWriter: WRITER, signedProjection: sound.projection });
+  for (const [label, reply] of [['HTTP 500', () => new Response('{}', { status: 500 })], ['HTTP 404', () => new Response('{}', { status: 404 })], ['a malformed reply', () => ({ success: true })]]) {
+    const w = createNodeWorld({ includeOwnInList: false }), twin = addressOf(77);
+    w.state.rows = [listRow(twin, w.op.programName)];
+    w.state.programs.set(twin, () => ({ ...clone(w.ownNative), storageAddress: twin }));
+    w.state.programs.set(w.op.storageAddress, reply);
+    const options = { expectedWriter: WRITER, signedProjection: w.projection };
+    await assert.rejects(w.adapter().read(fixture.logical, options), { code: 'indeterminate' }, `read: ${label}`);
+    await assert.rejects(w.adapter().recheck(receipt, options), { code: 'indeterminate' }, `recheck: ${label}`);
+    await assert.rejects(w.adapter({ journal: createInMemoryDemosSr2Journal([w.retainedRecord()]) }).read(fixture.logical, { expectedWriter: WRITER }), { code: 'indeterminate' }, `retained: ${label}`);
+  }
+});
+
 test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {
   // Deadline passes while foreign program stalls -> present.
   const wDeadline = createNodeWorld();
@@ -542,6 +591,28 @@ test('a deadline expiring while reading foreign programs preserves a known own r
     }),
     (error) => error?.code === 'source-read-timeout' && demosSr2LookupCause(error) === cancelReason,
   );
+});
+
+test('beside a known own program at most 32 others are read, and the caller\'s deadline during those reads keeps it', async () => {
+  const known = (w) => ({ expectedWriter: WRITER, signedProjection: w.projection });
+  const programReads = (w) => w.state.calls.filter((call) => call.kind === 'program').map((call) => call.address);
+  const many = createNodeWorld();
+  addManyForeign(many, 120);
+  assert.equal((await many.adapter().read(fixture.logical, known(many))).status, 'present');
+  assert.deepEqual(programReads(many), [many.op.storageAddress, ...Array.from({ length: 32 }, (_, index) => addressOf(index + 1))]);
+  many.state.programs.set(addressOf(32), () => ({ ...clone(many.ownNative), storageAddress: addressOf(32) }));
+  await assert.rejects(many.adapter().read(fixture.logical, known(many)), { code: 'indeterminate', message: /multiple programs belong/ }, 'a second own program among the 32');
+
+  // The deadline ends at the third of 120 foreign programs.
+  for (const [label, options, present] of [['known address', known, true], ['no known address', () => ({ expectedWriter: WRITER }), false]]) {
+    const w = createNodeWorld(), controller = new AbortController(), ended = new DOMException('TEST deadline', 'TimeoutError');
+    addManyForeign(w, 120);
+    w.state.programs.set(addressOf(3), () => { controller.abort(ended); return new Promise(() => {}); });
+    const read = w.adapter({ signal: controller.signal }).read(fixture.logical, options(w));
+    if (present) assert.deepEqual([(await read).status, (await read).receipt.nativeAddress], ['present', w.op.storageAddress], label);
+    else await assert.rejects(read, (error) => error?.code === 'source-read-timeout' && demosSr2LookupCause(error) !== undefined, label);
+    assert.equal(programReads(w).at(-1), addressOf(3), `${label}: nothing is read after the deadline`);
+  }
 });
 
 test('full client purchase succeeds and frees the wallet when an unreadable foreign program shares the Agreement name, both live and after a restart', async (t) => {
