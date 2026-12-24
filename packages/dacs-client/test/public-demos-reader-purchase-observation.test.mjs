@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeNode, TESTNET_IDENTITY } from './helpers/public-demos-reader-node.mjs';
-import { HASH, paymentAnswers, paymentBody, purchaseWorld } from './helpers/public-demos-reader-purchase.mjs';
+import { HASH, WALLET, paymentAnswers, paymentBody, purchaseWorld } from './helpers/public-demos-reader-purchase.mjs';
 
 const NO_SOURCE = { status: 'unavailable', reason: 'native source evidence unavailable from public reader' };
 
@@ -22,14 +22,15 @@ test('observeTransfer returns the same included transfer unchanged', async () =>
 });
 
 // Each node answer and the observation status it gives.
-for (const [status, answers] of [
+for (const [status, answers, detail = ''] of [
   ['failed', paymentAnswers({ state: 'failed' })],
   ['pending', paymentAnswers({ state: 'pending' })],
   ['not-found', paymentAnswers({ state: 'not-found' })],
-  ['invalid', paymentAnswers({ body: { ...paymentBody(), hash: '2'.repeat(64) } })],
+  ['invalid', paymentAnswers({ body: { ...paymentBody(), content: { ...paymentBody().content, to: WALLET } } })],
   ['unavailable', paymentAnswers({ state: 'TEST-unsupported' })],
+  ['unavailable', paymentAnswers({ body: { ...paymentBody(), hash: '2'.repeat(64) } }), ' for another transaction'],
 ]) {
-  test(`observePurchaseTransfer passes a ${status} observation through unchanged`, async () => {
+  test(`observePurchaseTransfer passes a ${status} observation${detail} through unchanged`, async () => {
     const node = fakeNode({ answer: answers }), reader = node.reader();
     const expected = await reader.observeTransfer(HASH);
     assert.equal(expected.status, status);
