@@ -7,7 +7,7 @@ import test from 'node:test';
 
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
-const { jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
+const { jsonResponse } = await import('./helpers/seller-node-wallet-world.mjs');
 const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
