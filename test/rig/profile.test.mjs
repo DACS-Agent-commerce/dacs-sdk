@@ -440,6 +440,36 @@ test('assertPrivateChain and profile validation refuse public, mainnet, fixture,
     });
     assert.throws(() => parseRigProfile(withFixture.bytes, sample.observedAt, withFixture.operator.b64), refusal('chain_invalid'));
   }
+
+  // Public testnet signature chain id (1) is refused as number, numeric text, or signatureChainId with null/named chainId
+  for (const deniedId of [1, '1', '01', '1.0', '1e0', '0x1']) {
+    assert.throws(() => assertPrivateChain(validGenesis, deniedId), /rig_chain_refused/, String(deniedId));
+  }
+  for (const [chainId, signatureChainId, reason] of [
+    [1, 1, 'chain_invalid'],
+    ['1', 1, 'chain_invalid'],
+    ['01', 1, 'chain_invalid'],
+    [null, 1, 'signature_chain_invalid'],
+    ['private-test', 1, 'signature_chain_invalid'],
+  ]) {
+    const denied = buildProfile({
+      observedAt: sample.observedAt,
+      chain: { chainId, genesisHash: sha256Hex('denied-' + String(chainId)), genesisDataHash: sha256Hex('denied-d-' + String(chainId)) },
+      signatureChainId,
+    });
+    assert.throws(() => parseRigProfile(denied.bytes, sample.observedAt, denied.operator.b64), refusal(reason));
+  }
+  assert.throws(() => rigSignatureDomain({ chainId: 1, forks: { signatureDomain: { activated: true, activationHeight: 0 } } }), refusal('network_chain_invalid'));
+
+  // Other private chain ids such as 1337 stay accepted
+  for (const [chainId, signatureChainId] of [[1337, 1337], ['1337', 1337], [null, 1337]]) {
+    const allowed = buildProfile({
+      observedAt: sample.observedAt,
+      chain: { chainId, genesisHash: sha256Hex('ok-1337-' + String(chainId)), genesisDataHash: sha256Hex('ok-d-' + String(chainId)) },
+      signatureChainId,
+    });
+    assert.equal(parseRigProfile(allowed.bytes, sample.observedAt, allowed.operator.b64).signatureChainId, 1337);
+  }
 });
 
 test('v3 and other unsupported versions are refused with migration hint in both modes', async t => {

@@ -8,7 +8,7 @@ import { contentHash, sha256Hex } from "../canonical/hash.js";
 import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import { activeRig, rigScope, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
-import { assertPrivateChain } from "./rig-deny.js";
+import { assertPrivateChain, DENIED_SIGNATURE_CHAIN_IDS } from "./rig-deny.js";
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from "./profile.js";
 
 export { activeRig, assertPrivateChain };
@@ -166,7 +166,7 @@ function validStatusReply(reply: unknown): boolean {
 /** Read and validate the active signature domain from a fresh getNetworkInfo response. Throws {@link RigProfileError}. */
 export function rigSignatureDomain(info: unknown) {
   const network = attempt("network_chain_invalid", () => ownedFields(info, ["chainId", "forks"]));
-  check(isUint(network.chainId), "network_chain_invalid");
+  check(isUint(network.chainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(network.chainId), "network_chain_invalid");
   const { signatureDomain } = attempt("network_fork_invalid", () => ownedFields(network.forks, ["signatureDomain"]));
   const fork = attempt("network_fork_invalid", () => ownedFields(signatureDomain, ["activated", "activationHeight"]));
   check(typeof fork.activated === "boolean", "network_fork_invalid");
@@ -199,7 +199,7 @@ function validate(file: unknown, now: number, operator: string | undefined, read
   const { chainId, genesisHash } = chain;
   attempt("chain_invalid", () => assertPrivateChain(genesisHash, chainId));
   check(!TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(genesisHash), "chain_invalid");
-  check(isUint(signatureChainId), "signature_chain_invalid");
+  check(isUint(signatureChainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(signatureChainId), "signature_chain_invalid");
   // Named chains can have a separate signature domain. Numeric text must be canonical.
   if (typeof chainId === "number") check(chainId === signatureChainId, "signature_chain_mismatch");
   if (typeof chainId === "string" && !Number.isNaN(Number(chainId))) check(chainId === String(signatureChainId), "signature_chain_mismatch");

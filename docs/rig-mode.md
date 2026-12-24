@@ -22,8 +22,9 @@ Only `http:` and `https:` origins for literal loopback (`127.0.0.0/8` or `[::1]`
 DNS names, public IP addresses, and non-canonical IP spellings are refused.
 
 The profile chain identity is verified by `assertPrivateChain`.
-Known public testnet genesis hashes, refused fixture chain identities, malformed hashes, and chain labels naming `main`, `mainnet`, or `production` are refused.
+Known public testnet genesis hashes, the public testnet signature chain id (`1`), refused fixture chain identities, malformed hashes, and chain labels naming `main`, `mainnet`, or `production` are refused.
 When `chain.chainId` is a number or numeric text, it must match `signatureChainId` in canonical decimal form.
+Never use the same wallet key on two networks.
 
 ## Generating a signed profile
 
