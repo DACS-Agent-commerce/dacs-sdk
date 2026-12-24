@@ -26,6 +26,9 @@ Known public testnet genesis hashes, the public testnet signature chain id (`1`)
 When `chain.chainId` is a number or numeric text, it must match `signatureChainId` in canonical decimal form.
 Never use the same wallet key on two networks.
 
+The refusal list holds only the public genesis values and the signature chain id this release knows.
+It cannot recognize a public network that starts later: until that network's values are added, only the private and loopback origin rule stands against using it.
+
 ## Generating a signed profile
 
 Start the private nodes from the intended node build and wait for two confirmed blocks.
@@ -86,7 +89,7 @@ Import the explicit selector from `@kynesyslabs/dacs/rig`:
 
 - `parseRigProfile(bytes, now, operator)` verifies canonical JSON bytes (at most 64 KiB, strict UTF-8, no BOM, JCS-canonical), v4 structure, operator signature, chain rules, origins, deployer build attestation, freshness (not in the future and at most 30 days old), rail steward signature, and distinct keys. It returns a deeply frozen `RigProfile` without entering a scope.
 - `loadRigProfile(path, pins?)` reads an absolute non-symlink regular file, verifies it against `DACS_RIG_OPERATOR_PUBLIC_KEY`, and optionally checks independent `RigProfilePins` (`hash` and a fresh `getNetworkInfo` signature domain and activation height).
-- `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Leaving `run` ends the scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
+- `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Once `run` has settled, code outside has no scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. Work that `run` starts and does not await keeps the scope after `run` has settled, so await everything `run` starts. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
 - `withRigRecovery(path, run, stderr?, pins?)` enters a read-only scope that retains every check except the 30-day maximum age. Calling `assertRigWrite()` inside recovery mode throws `read_only`.
 - `stampEvidence(record)`, `readEvidence(record)`, and `networkStamp()` separate local records by network. Outside a rig scope, records stay unstamped and any `networkProfile` field is refused. Inside a rig scope, records carry `{ kind: "rig", hash }` and records from TP-1 or a different profile hash are refused with `network_profile_mismatch`.
 
