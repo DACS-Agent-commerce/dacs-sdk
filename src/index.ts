@@ -321,6 +321,10 @@ export {
   type DemosReferenceBlockInput,
   type DemosSignedTransactionInput,
 } from "./substrate/demosSignedContent.js";
+export {
+  decodeDemosUnknownTransactionStatus,
+  type DemosUnknownTransactionStatus,
+} from "./substrate/demosTransactionStatus.js";
 // Pure error value: exporting this directly does not eagerly load demosdk.
 export { AnchorWaitError } from "./substrate/AnchorWaitError.js";
 export { DemosChainIdentityError } from "./substrate/demosChainIdentity.js";

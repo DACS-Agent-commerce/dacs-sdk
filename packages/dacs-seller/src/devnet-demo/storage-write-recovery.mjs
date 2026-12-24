@@ -1,5 +1,6 @@
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
+import { decodeDemosUnknownTransactionStatus } from '@kynesyslabs/dacs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 
 export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
@@ -62,19 +63,23 @@ export function classifyStorageWriteSubmission(answer, hash) {
     && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
 }
 
+const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)
+  && blockNumber(referenceBlock) && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && checkedThroughBlock>=referenceBlock+2;
+
 // `referenceBlock` is the reference block R of the write's kept confirmation. The
 // node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so a current node's not-found answer proves absence only once it
-// has searched through R+2. An older relay node's not-found answer names no block. A
-// failed lookup never proves absence.
+// it as failed), so a not-found answer that names a searched block proves absence
+// only once it has searched through R+2. An older answer names no block. A failed
+// lookup never proves absence.
 export function storageWriteAbsent(status, transaction, referenceBlock) {
+  const unknown=decodeDemosUnknownTransactionStatus(status);
+  if(unknown===null) return false;
+  if(unknown.checkedThroughBlock!==null && !searchedThrough(unknown.checkedThroughBlock,referenceBlock)) return false;
   const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
     || (transaction?.response===null && rpcEnvelope(transaction,404,extra=>
       exactFields(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found'
-      && blockNumber(extra.checkedThroughBlock) && blockNumber(referenceBlock)
-      && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && extra.checkedThroughBlock>=referenceBlock+2));
-  return rpcEnvelope(status,200,'') && status.response?.state==='unknown'
-    && Object.keys(status.response).length===1 && notFound;
+      && searchedThrough(extra.checkedThroughBlock,referenceBlock)));
+  return notFound;
 }
 
 export function storageWriteAccountNonce(value) {

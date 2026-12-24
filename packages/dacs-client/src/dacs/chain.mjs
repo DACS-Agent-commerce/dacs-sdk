@@ -6,8 +6,10 @@
 // params:[{message,data}]} -> {result:200,response}). Transfer observation is
 // delegated to the SDK's observePayDemTransferCore.
 import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
@@ -139,13 +141,23 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
   let simulated = false;
 
+  const assertRigRpcOrigin = () => {
+    const rig = selectedDirectoryPolicy();
+    if (rig && !rig.rpcOrigins.includes(base)) {
+      throw new OutboundError('invalid', 'chain RPC origin not in rig profile');
+    }
+    return rig;
+  };
+
   const observingFetch = async (input, init) => {
+    assertRigRpcOrigin();
     const response = await fetchImpl(input, { ...init, redirect: 'manual', credentials: 'omit' });
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;
   };
 
   function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    assertRigRpcOrigin();
     return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
@@ -161,6 +173,11 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     const payload = await nodePayload(message, data, observingFetch, signal);
     if (!payload || payload.result !== 200 || !Object.hasOwn(payload, 'response')) {
       throw new OutboundError('unavailable', `Demos RPC ${message} returned a non-200 result`);
+    }
+    // Under a rig profile, reject unexpected extra metadata on account and fee reads.
+    if (selectedDirectoryPolicy() && ['getAddressInfo', 'getAddressNonce', 'getNetworkParameters'].includes(message)
+        && Object.hasOwn(payload, 'extra') && !emptyOrNull(payload.extra)) {
+      throw new OutboundError('invalid', 'Unexpected metadata on a Demos account or fee read');
     }
     return payload.response;
   }
@@ -203,6 +220,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   async function readStorageProgram(locator) {
+    assertRigRpcOrigin();
     if (!LOCATOR.test(locator)) throw new OutboundError('invalid', 'storage program locator is malformed');
     let body;
     try {

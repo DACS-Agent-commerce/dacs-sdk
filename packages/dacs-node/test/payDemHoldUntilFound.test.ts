@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createInMemoryWalletSpendStateStore,
   createWalletSpendAuthorityV1,
+  payDemUnbegunHoldEvidenceHash,
 } from "@kynesyslabs/dacs";
 
 import { createDacsFixedPricePayDemBuyerReconciliationV1 } from "../src/fixedPricePayDemBuyerPayment.js";
@@ -502,7 +503,10 @@ describe("a DEM payment behind another payment of its wallet", { timeout: 60_000
     expect(await subject.paymentTrack(LATER_JOB_ID))
       .toMatchObject({ state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid" });
     expect(subject.record.signed).toEqual([CONFIRMED_HASH]);
-    expect(subject.hold(LATER_JOB_ID)).toBeUndefined();
+    const later = subject.hold(LATER_JOB_ID);
+    expect(later).toMatchObject({
+      stage: "released", evidenceHash: payDemUnbegunHoldEvidenceHash(later?.reservationId ?? "", "unpaid"),
+    });
   });
 
   it("does not wait while the wallet has room for another hold", async () => {

@@ -482,10 +482,21 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
         .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-paid" });
     });
 
-    it("stays when its record is missing or cannot be read", async () => {
+    it("may end unpaid, and in no other way, when no hold is stored for it", async () => {
       const missing = await world(stateOf());
       await expect(missing.rule.check(hold, neverBegun("unpaid")))
-        .resolves.toEqual({ accepted: false, reasonCode: "wallet-spend-dem-hold-missing" });
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-never-held" });
+      for (const claim of [
+        neverBegun("retake"), { ...neverBegun("unpaid"), disposition: "terminal-absent" as const },
+        { ...neverBegun("unpaid"), evidenceHash: PREPARED_HASH },
+      ]) {
+        await expect(missing.rule.check(hold, claim))
+          .resolves.toEqual({ accepted: false, reasonCode: "wallet-spend-dem-hold-missing" });
+      }
+      expect([missing.calls, missing.reports]).toEqual([[], []]);
+    });
+
+    it("stays when its record cannot be read", async () => {
       const unreadable = createDacsWalletSpendTestnetDemRecoveryV1({
         policy: POLICY,
         reader: { observeTransfer: async () => { throw new Error("expected no chain read"); } },
