@@ -207,7 +207,7 @@ test('without a profile the admission log skips a line that holds no record and 
   const node = await fakeNode(t);
   const dataDirectory = makeTempDir(t), path = join(dataDirectory, TESTNET_ADMISSION_LOG_FILE);
   const record = (digit) => ({ admissionId: digit.repeat(64), listingCanonical: '{}' });
-  const lines = ['null', '7', '"TEST"', '[]', '{"admissionId":"TEST-torn', JSON.stringify(record('a'))];
+  const lines = ['null', '7', '"TEST"', '[]', '{"admissionId":{"toString":null}}', '{"admissionId":"TEST-torn', JSON.stringify(record('a'))];
   writeFileSync(path, `${lines.join('\n')}\n`, { mode: 0o600 });
   const log = createTestnetListingAdmissionLog({ dataDirectory });
   await log.append(record('a'));

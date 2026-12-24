@@ -112,7 +112,7 @@ function completeIds(text) {
     let parsed;
     try { parsed = JSON.parse(line); } catch { continue; /* an incomplete line is skipped */ }
     const { admissionId } = readEvidence(parsed) ?? {};
-    if (HASH.test(admissionId ?? '')) ids.add(admissionId);
+    if (typeof admissionId === 'string' && HASH.test(admissionId)) ids.add(admissionId);
   }
   return ids;
 }
