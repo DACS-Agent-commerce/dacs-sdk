@@ -320,6 +320,34 @@ describe("resolveOwnedStorageProgram", () => {
     expect((await lookup({ count: 5, abortAt: addr(2) })).result, "deadline without an own program").toBe(deadline);
   });
 
+  it("reports a failed list first, then a failed known read, then a listed program's failure and a marked miss last", async () => {
+    const [knownAddr, listedAddr] = [addr(1), addr(2)];
+    const known = new Error("known 500");
+    const listed = Object.assign(new Error("listed 404"), { observation: "native-address-miss" });
+    const list = new Error("list 503");
+    const miss = Object.assign(new Error("known 404"), { observation: "native-address-miss" });
+    const lookup = (knownError: Error, listError?: Error) =>
+      resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses: [knownAddr],
+        readListPage: async () => {
+          if (listError) throw listError;
+          return [row(listedAddr)];
+        },
+        readProgram: async (a) => {
+          throw a === knownAddr ? knownError : listed;
+        },
+      });
+    const failed = (address: string, cause: Error) => ({ status: "indeterminate", reason: "program-read-failed", address, cause });
+    expect(await lookup(known), "known and listed program fail").toEqual(failed(knownAddr, known));
+    const listFailed = { status: "indeterminate", reason: "list-read-failed", cause: list };
+    expect(await lookup(known, list), "known and list fail").toEqual(listFailed);
+    expect(await lookup(miss), "marked miss and listed program fails").toEqual(failed(listedAddr, listed));
+    expect(await lookup(miss, list), "marked miss and list fails").toEqual(listFailed);
+  });
+
   it("enforces maxIndexedCandidates and propagates caller cancellation even after a known own record is found", async () => {
     const overBudget = await resolveOwnedStorageProgram({
       logicalAddress: LOGICAL,

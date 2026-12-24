@@ -130,11 +130,13 @@ function inspectProgram(
  * owner before payload fields, continues scanning the index to detect duplicate
  * owned programs, preserves a known owned record across index or foreign-read
  * failures (ending only on caller cancellation or a second owned record), reads
- * at most 32 others beside it and none once `isDeadlineReached`, and reports `absent` only when the list completes cleanly and every candidate has
- * a readable other owner. A row that gives another name is not a candidate and
- * is not read, so it leaves the answer incomplete. A known address whose read
- * failed answers with that failure, not with an own program found elsewhere,
- * unless the reader marked the failure as a miss at that address.
+ * at most 32 others beside it and none once `isDeadlineReached`, and reports
+ * `absent` only when the list completes cleanly and every candidate has a
+ * readable other owner. A row that gives another name is not a candidate and is
+ * not read, so it leaves the answer incomplete. A known address whose read
+ * failed answers with that failure, not with an own program found elsewhere or
+ * a listed program's failure, unless the reader marked it as a miss at that
+ * address: a marked miss is the last failure reported.
  */
 export async function resolveOwnedStorageProgram(
   options: ResolveOwnedStorageProgramOptions,
@@ -349,7 +351,7 @@ export async function resolveOwnedStorageProgram(
       ...(state.listFailure.cause !== undefined ? { cause: state.listFailure.cause } : {}),
     };
   }
-  const failure = state.indexFailure ?? state.knownFailure ?? state.knownMiss;
+  const failure = state.knownFailure ?? state.indexFailure ?? state.knownMiss;
   if (failure !== null) return undecided(failure);
   return { status: "absent", complete: isComplete() };
 }

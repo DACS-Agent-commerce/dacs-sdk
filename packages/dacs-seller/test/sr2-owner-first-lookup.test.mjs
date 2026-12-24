@@ -449,6 +449,14 @@ test('a failed read of the known address is the answer when the list names anoth
   }
 });
 
+test('a failed read of the known address is no miss when a listed program answers 404', async () => {
+  const f = createSellerNodeWorld({ includeOwnInList: false }), known = f.native.storageAddress;
+  addUnreadableForeign(f, 'http-404');
+  f.world.programs.set(known, () => json({}, 500));
+  await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, nativeAddress: known }),
+    (error) => error?.code === 'indeterminate' && error.observation === undefined && /500/.test(error.message));
+});
+
 test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {
   // Deadline passes while foreign program stalls -> present.
   const fDeadline = createSellerNodeWorld({ adapterOptions: { timeoutMs: 40 } });
