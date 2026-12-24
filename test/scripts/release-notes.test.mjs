@@ -23,7 +23,7 @@ const ARTIFACT_WORKFLOW = ".github/workflows/package-artifact.yml";
 const GATED_WORKFLOW = ".github/workflows/publish-prerelease-gated.yml";
 const GATED_JOBS = ["registry-container-acceptance", "publish-environment", "verify", "publish"];
 
-const TAG_AND_EXCEPTION = "Published under the npm `next` tag as a testnet prerelease. This is a testnet exception, not a production release and not an exemption for production use.";
+const TAG_AND_EXCEPTION = "This version ships under the npm `next` tag as a testnet prerelease. This is a testnet exception, not a production release and not an exemption for production use.";
 const HEADINGS = [`# ${policy.plannedVersion} (testnet prerelease)`, "## Packages", "## What this release contains", "## Payment changes",
   "## Payment recovery rules and known limits", "## How the release is prepared and gated", "## Where the evidence is"];
 const RECOVERY_TERMS = ["restart", "resume", "held", "second debit", "replacement debit"];

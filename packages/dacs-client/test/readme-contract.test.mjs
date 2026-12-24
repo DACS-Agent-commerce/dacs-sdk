@@ -24,6 +24,7 @@ const PAYER = '0x' + 'b'.repeat(64), PAYEE = '0x' + 'c'.repeat(64);
 const diagnostics = ['status', 'portalOperation', 'portalEvidence', 'verifyDeal'];
 const readers = ['network', 'pinnedIdentity', 'networkIdentity', 'observePassiveTransfer'];
 const passive = ['assertBuyerAccess', 'supportsMode', 'readIssued', 'readIssuedPayment', 'observeReportedPayment', 'assertSellerReceiptReservation', 'readRetainedNativePaymentLane', 'readClaimedCreate'];
+const beforeHandoff = ['agreement_pending', 'awaiting_approval', 'approved'];
 const codes = ['purchase_store_persistent_attachment', 'purchase_store_unsupported_attachment',
   'purchase_store_unsupported_journal_mode', 'purchase_store_unsupported_synchronous',
   'purchase_store_unsupported_temp_journal_mode'];
@@ -370,7 +371,7 @@ probe('README required schema table exactly matches the exported schema', [], t 
 });
 probe('README delegated approval reader: each answer over the saved row, the session\'s own binding, and the refusals of a wrong input and of a store without the column',
   ['createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})', '{readBeginState, read}', 'readBeginState', 'read', 'db', 'binding', '{current: true}', '{current: false, code}',
-    'approval_missing', 'approval_terminal', 'approval_withdrawn', 'approval_unreadable', "TypeError('approval_reader_invalid')", 'withdrawn_at', 'schema_migration_required'], t => {
+    'approval_missing', 'approval_terminal', 'approval_withdrawn', 'approval_unreadable', "TypeError('approval_reader_invalid')", 'withdrawn_at', 'schema_migration_required', ...beforeHandoff], t => {
   const { db } = database(t), store = client.createSqlitePurchaseStore(), deadline = new Date(NOW + 3600000).toISOString();
   db.prepare('INSERT INTO accounts(id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
   const makeOps = () => client.createPurchaseOperations({ db, store, handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now: () => NOW }), ops = makeOps();
@@ -386,6 +387,10 @@ probe('README delegated approval reader: each answer over the saved row, the ses
   for (const [column, value, code] of [['expires_at', 'TEST', 'approval_unreadable'], ['status', 'cancelled', 'approval_terminal'], ['withdrawn_at', deadline, 'approval_withdrawn']]) {
     save(column, value);
     assert.deepEqual(both(), Array(2).fill(closed(code)));
+  }
+  for (const status of beforeHandoff) {
+    save('status', status);
+    assert.deepEqual(both(), Array(2).fill(closed('approval_withdrawn')), `a withdrawal closes a purchase that is ${status}`);
   }
   assert.throws(() => client.createDelegatedPurchaseApprovalReader({ ...inputs, now: Date.now }), { name: 'TypeError', message: 'approval_reader_invalid' });
   db.exec('ALTER TABLE operations DROP COLUMN withdrawn_at');

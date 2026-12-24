@@ -19,9 +19,13 @@ const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
 const OS_PER_DEM = 1_000_000_000n;
 // Buyer stages that mean the seller delivered.
 const DELIVERED_STAGES = ['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed'];
-// An unsigned uncertain answer leaves the command pending for a byte-identical retry.
+// An unsigned uncertain answer leaves the command pending; the payment is then asked about again under new command IDs.
 const UNCERTAIN_ANSWER = Object.freeze({ status: 503, error: 'operation_uncertain', delivery: false });
+// The seller's answer while the attempt of the fenced holder still has its lease.
+const IN_PROGRESS_ANSWER = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
 const RECHECKS = 2;
+// How long one recheck asks. Both end well inside the attempt's five-minute lease.
+const RECHECK_TIMEOUT_MS = 10_000;
 
 const deliverableAddress = (jobId) => `dacs4:deliverable:${jobId}`;
 const createsSince = (before, snapshot) => snapshot.creates.filter((create) => !before.creates.some((old) => old.hash === create.hash));
@@ -135,16 +139,21 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
   const initialPayment = completedPayment(cut);
-  const initialNonce = derivedNonce(cut, initialPayment);
+  const initialNonce = derivedNonce(cut, initialPayment), command = JSON.parse(initialPayment.request.body), asked = new Set([command.requestId]);
+  await world.buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: RECHECK_TIMEOUT_MS });
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
-    assert.equal(payments.length, 1, `recheck ${attempt} retries the pending payment command once`);
-    assert.deepEqual(payments[0].request, initialPayment.request, 'the same command ID and exact saved bytes are retried');
-    assert.deepEqual(answerOf(payments[0]), UNCERTAIN_ANSWER);
-    assert.equal(payments[0].verified, null, 'the retry still has no authenticated answer');
-    const requestId = JSON.parse(initialPayment.request.body).requestId;
-    const pending = (await buyerState(cut)).commandHandoffs[requestId];
+    assert.ok(payments.length > 0, `recheck ${attempt} asks about the payment`);
+    for (const payment of payments) {
+      const { requestId, body } = JSON.parse(payment.request.body);
+      assert.ok(!asked.has(requestId), 'each ask has a command ID of its own');
+      asked.add(requestId);
+      assert.deepEqual(body, command.body, 'and names the same payment');
+      assert.deepEqual([payment.response.status, JSON.parse(Buffer.from(payment.response.body, 'base64').toString('utf8'))], [200, IN_PROGRESS_ANSWER]);
+      assert.equal(payment.verified, true, 'the answer is authenticated');
+    }
+    const pending = (await buyerState(cut)).commandHandoffs[command.requestId];
     assert.equal(pending.stage, 'pending');
     assert.equal(Buffer.from(pending.bodyB64, 'base64url').toString('utf8'), initialPayment.request.body);
     assert.equal(derivedNonce(cut, initialPayment), initialNonce, 'the retained signed request keeps its nonce');

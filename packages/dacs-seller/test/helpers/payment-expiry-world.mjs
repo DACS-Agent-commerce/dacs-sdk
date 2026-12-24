@@ -40,7 +40,7 @@ export async function expiryWorld(t, { onAgent, beforeTransfer, nativeOptions, c
   // Registered before the world, so a failed test lets the held payment finish before the world closes its host.
   const holds = [];
   t.after(() => { for (const held of holds) held.release(); });
-  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
+  const w = await paidDelegatedHostWorld(t, { onAgent, nativeOptions: { walletTimeoutMs: HELD.timeout, ...nativeOptions }, capabilities: (built) => ({ ...capabilities(built), afterPaymentObservation: async () => {
     const held = observing;
     observing = null;
     held?.reach();

@@ -52,14 +52,14 @@ const headerValue = (value) => (Array.isArray(value) ? value.join(', ') : value)
 
 /**
  * A `fetch` for one started host that sends `Host: authority` (the Listing's by default). A host in tls mode needs `ca`, the CA its
- * certificate was issued under. Supports the request methods, headers, string bodies and `signal` the seller clients use.
+ * certificate was issued under. Each request gets a connection of its own, as the shipped client's do, unless `agent` keeps them. Supports the request methods, headers, string bodies and `signal` the seller clients use.
  */
-export function fetchAsHost({ authority = LISTING_AUTHORITY, ca } = {}) {
+export function fetchAsHost({ authority = LISTING_AUTHORITY, ca, agent = false } = {}) {
   return (input, init = {}) => new Promise((resolve, reject) => {
     const url = new URL(input);
     const secure = url.protocol === 'https:';
     const tls = secure ? { ca, servername: authority.split(':')[0] } : {};
-    const request = (secure ? httpsRequest : httpRequest)(url, { method: init.method ?? 'GET', headers: { host: authority, ...init.headers }, signal: init.signal, agent: false, ...tls }, (res) => {
+    const request = (secure ? httpsRequest : httpRequest)(url, { method: init.method ?? 'GET', headers: { host: authority, ...init.headers }, signal: init.signal, agent, ...tls }, (res) => {
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, headers: Object.entries(res.headers).map(([name, value]) => [name, headerValue(value)]) })));

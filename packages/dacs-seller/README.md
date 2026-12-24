@@ -394,9 +394,13 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // is the client's createAuthorityReader over it; finalize({ binding, effectBoundary,
                          // stopped, feeCeilingOs, stateLock, dataDirectory }) resolves the session, with close();
                          // stopped is the host's stop check, answered synchronously (true or false).
-                         // After the lock and the factory, before any state of its own, the host binds the SDK's approved TP-1 record (no option,
-                         // environment variable or file names one) through its production reader over this
-                         // session, each read within 10,000 ms (tp1_authority_timeout). Under the lock it finalizes it.
+                         // After the lock and the factory, before any state of its own, the host binds the SDK's
+                         // approved TP-1 record (no option, environment variable or file names one) through its
+                         // production reader over this session. That bind does one start-up authority read and keeps
+                         // the reader on the binding, so the wire also reads authority fresh on each signed request
+                         // and when signing each wire answer (signWireResponse runs assertTp1Binding and
+                         // assertTp1Authority against the reader). Each authority read is bounded to 10,000 ms
+                         // (tp1_authority_timeout). Under the lock the host finalizes the session.
                          // createSellerWalletSession(...) is the production port (below); with it, artifactAnchor
                          // must be walletSession.artifactAnchor, or the host refuses with a TypeError
   participantImplementations, // { entriesFor(claim) -> [{ claim, profile, modules, evidence, revoked }] }: the

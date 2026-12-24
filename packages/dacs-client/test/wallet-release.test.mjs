@@ -37,6 +37,7 @@ const laneOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address
 const isIntent = (key) => key.startsWith('devnet/native-transfer/');
 const statesOf = async (w) => (await createEffectHistory({ journal: w.durable }).readLane({ lane: laneOf(w) })).map((record) => record.state);
 const eventsOf = (w, p, type) => w.history(p).filter((event) => event.type === type);
+const usedByWallet = (w) => JSON.parse(w.table('wallet_nonce_consumptions')).map((row) => row.tx_hash);
 
 let purchases = 0;
 const nextKey = () => `TEST-next-${purchases++}`;
@@ -46,13 +47,27 @@ async function staysOpen(w, p, why) {
   assert.equal(w.operation(p).status, 'payment_uncertain', why);
   await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'), why);
 }
-// The purchase blocks the wallet until it is cancelled, and the next purchase is then handed out.
+// The purchase blocks the wallet until it is cancelled; the next purchase is then handed out, paid once and settled.
 async function canBeCancelled(w, p, why) {
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'), why);
   const ended = await cancel(w, p);
   assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled'], why);
   const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
   assert.equal(w.operation(next).status, 'payment_handoff', why);
+  const nextRequest = await signPayment(w, next), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+  try { await sendPayment(relay, nextRequest); } finally { await relay.transport.close(); }
+  assert.deepEqual([relay.confirms, relay.broadcasts], [[nextRequest.hash], [nextRequest.hash]], why);
+  w.node.set(next, { hash: nextRequest.hash, mode: 'executed', content: nextRequest.tx.content });
+  w.chainNonce = next.expectedNonce;
+  const settled = await w.reportPortal(next, nextRequest.hash);
+  assert.deepEqual([settled.operation.status, settled.verification.outcome], ['settled_verified', 'verified'], why);
+  assert.equal((await verifyDeal(w, next, nextRequest.hash)).verification.outcome, 'verified', why);
+  const nextCoords = w.coordinates.get(next.operationId);
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).verifiedAt], ['cancelled', null], why);
+  assert.deepEqual([w.operation(next).status, nextCoords.reportedTxHash, nextCoords.verifiedAt !== null], ['settled_verified', nextRequest.hash, true], why);
+  assert.equal(eventsOf(w, next, 'settled_verified').length, 1, why);
+  assert.deepEqual(usedByWallet(w), [nextRequest.hash], why);
+  assert.equal(w.sends(), 0, why);
 }
 
 // ---- the harmful order ----

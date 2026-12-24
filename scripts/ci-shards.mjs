@@ -314,6 +314,7 @@ export const WEIGHTS = {
     "seller-payment-evidence-live-selection.test.mjs": 3.5,
     "seller-payment-dispatch.test.mjs": 0.5,
     "seller-payment-expiry.test.mjs": 48,
+    "seller-payment-late-send.test.mjs": 10,
     "seller-payment-observation-callback.test.mjs": 13.1,
     "seller-payment-pending.test.mjs": 16,
     "seller-payment-resume.test.mjs": 4,

@@ -216,10 +216,12 @@ test('a payment made before the Agreement deadline is delivered once after it, a
 });
 
 
-// Let the caller's monotonic clock spend the budget only on the pauses. Each command still goes through
+// Let the caller's monotonic clock spend the budget only on the pauses and the seller's waits. Each command still goes through
 // the delegated buyer, its store, the loopback connector, the seller and both signature checks.
-test('a full payment budget asks once per second with one transfer and only fresh session requests', async (t) => {
-  const { b, p, held, outlast } = await heldPayment(t), ASKS = PAYMENT_BUDGET_MS / 1_000;
+test('a full payment budget asks a second after each answer with one transfer and only fresh session requests', async (t) => {
+  const { b, p, held, outlast } = await heldPayment(t);
+  // Every ask after the first waits at the seller for the running payment, and the buyer pauses a second before it.
+  const LATER_ASK_MS = PAYMENT_ANSWER_WAIT_MS + 1_000, ASKS = 2 + Math.floor((PAYMENT_BUDGET_MS - 2_000) / LATER_ASK_MS);
   const txHash = b.buyerPays(p), before = b.host.counts.delegatedSignatures, wallet = b.signatures();
   const records = b.records(p.id).length, events = b.events(p.id).length;
   const timer = globalThis.setTimeout, pauses = [];
@@ -233,6 +235,11 @@ test('a full payment budget asks once per second with one transfer and only fres
       b.advanceBoth(ms);
       return setImmediate(callback);
     }
+    if (new Error().stack.includes('at runningPayment (')) {
+      elapsed += PAYMENT_ANSWER_WAIT_MS;
+      b.advanceBoth(PAYMENT_ANSWER_WAIT_MS);
+      return setImmediate(callback);
+    }
     return timer(callback, ms, ...args);
   });
   const call = p.call('reportWalletResult', { txHash });
@@ -241,7 +248,7 @@ test('a full payment budget asks once per second with one transfer and only fres
   const entries = entriesOn(b, p), asks = b.commandSends(PAYMENTS);
   assert.equal(asks.length, ASKS);
   assert.deepEqual(pauses, Array(ASKS - 1).fill(1_000));
-  assert.deepEqual(b.deadlines(PAYMENTS), Array.from({ length: ASKS }, (_, i) => PAYMENT_BUDGET_MS - 1_000 * i));
+  assert.deepEqual(b.deadlines(PAYMENTS), Array.from({ length: ASKS }, (_, i) => (i === 0 ? PAYMENT_BUDGET_MS : PAYMENT_BUDGET_MS - 1_000 - LATER_ASK_MS * (i - 1))));
   assert.deepEqual(idsOf(asks), entries.map(([id]) => id));
   assertReasks(entries);
   for (const [, entry] of entries) assert.deepEqual(entry.answer.result.answer, IN_PROGRESS);
@@ -258,7 +265,9 @@ test('a full payment budget asks once per second with one transfer and only fres
   const saved = b.records(p.id).reduce((sum, [, row]) => sum + row.bodyB64.length + row.answer.bodyB64.length
     + Object.values(row.answer.headers).reduce((length, value) => length + value.length, 0), 0);
   const handoffs = Object.values(state.protocol.delegatedCommandHandoffs).reduce((sum, row) => sum + row.bodyB64.length + canonicalize(row.answer).length, 0);
-  assert.ok(saved < 16 * 1024 * 1024 && handoffs < 64 * 1024 * 1024 && Buffer.byteLength(JSON.stringify(state)) < 128 * 1024 * 1024);
+  // A seller that has no place left for a waiting command answers at once: the limits hold for one ask a second, too.
+  const busiest = PAYMENT_BUDGET_MS / 1_000 / ASKS;
+  assert.ok(saved * busiest < 16 * 1024 * 1024 && handoffs * busiest < 64 * 1024 * 1024 && Buffer.byteLength(JSON.stringify(state)) * busiest < 128 * 1024 * 1024);
   t.diagnostic(JSON.stringify({ records: records + asks.length, saved, handoffs, stateBytes: Buffer.byteLength(JSON.stringify(state)),
     history: b.events(p.id).length, addedEvents: b.events(p.id).length - events, journal: b.host.counts.journalRows,
     commands: b.commandSends().length, maxRequest: Math.max(...entries.map(([, entry]) => Buffer.from(entry.bodyB64, 'base64url').length)),
