@@ -18,7 +18,7 @@ const networkTrap=installNoNetworkTrap();
 const { composeSellerApproval,createExactOperatorApproval,createSellerContextAdmission,parsePolicyLedger,heldPolicyBudget,serializedPolicy }=await import('../src/devnet-demo/operator-approval.mjs');
 after(()=>{networkTrap.restore();assert.deepEqual(networkTrap.calls,[],'the retained approval tests made a network call');});
 const MAX_TOTAL_OS='50000000000',LOCK_FILE='seller-state.lock',OPERATION_TIMEOUT_MS=30_000;
-const purchase=()=>({seller,buyer,listingPin:pin,sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
+const purchase=()=>({seller,buyer,listingPin:pin,sourceBinding,verifiedAgreementBinding:sourceBinding,agreementHash:'e'.repeat(64),amountOs:'1000000000',paymentObserved:true,paymentTxRef:{...PAYMENT_TX_REF},prePaymentOpen:false});
 const unpaid=()=>({...purchase(),paymentObserved:false,paymentTxRef:null,prePaymentOpen:true});
 const evidence=(options={})=>requestFor({artifactKind:'SettlementEvidence',phase:'pay-dem',...options});
 const secondEvidence=()=>evidence({job:JOBS[1],nonce:2});
@@ -52,7 +52,7 @@ const withinTimeout=(work)=>Promise.race([work,new Promise((_,fail)=>setTimeout(
 const rejectsWith=(work,code)=>assert.rejects(work,error=>error.code===code);
 // The policy lock's identity while it is held: its file text and inode, read from inside a purchase read.
 const lockToken=(directory)=>{const path=join(directory,'approvals.jsonl.policy-lock',LOCK_FILE);assert.ok(existsSync(path),'the policy lock is held while the operation runs');const stat=statSync(path,{bigint:true});return `${readFileSync(path,'utf8')}${stat.ino}:${stat.ctimeNs}`;};
-const manualApprover=(fixture,{authorize=async()=>true,signal=null,now=()=>T0}={})=>createExactOperatorApproval({maxTotalOs:fixture.maxTotalOs,evidencePath:fixture.evidencePath,authorize,signal,now});
+const manualApprover=(fixture,{authorize=async()=>true,signal=null,now=()=>T0}={})=>createExactOperatorApproval({maxTotalOs:fixture.maxTotalOs,evidencePath:fixture.evidencePath,sellerApproval:{mode:'manual'},authorize,signal,now});
 
 test('in policy mode retained.prepare writes one sign-authorized line and returns its ledgerId and exact requestText; manual mode returns ledgerId null and writes no reservation',async t=>{
  const fixture=await ledgerFixture(t),request=evidence(),approval=fixture.compose(fixture.restart());

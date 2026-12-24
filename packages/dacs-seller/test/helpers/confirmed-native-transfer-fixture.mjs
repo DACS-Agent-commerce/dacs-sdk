@@ -6,7 +6,7 @@ export const FIXTURE_SIGNED_NONCE = 1;
 
 export function confirmedNativeTransferNode({ txHash, payer, payee, amountOs, blockNumber, includedAt, nonce = FIXTURE_SIGNED_NONCE }) {
   const transaction = { hash: txHash, status: 'confirmed', blockNumber,
-    content: { type: 'native', from: payer, to: payee, amount: amountOs, nonce,
+    content: { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount: Number(amountOs), nonce: String(nonce),
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }] } };
   const block = { number: blockNumber, status: 'confirmed', content: { timestamp: includedAt, ordered_transactions: [txHash] } };
   return {

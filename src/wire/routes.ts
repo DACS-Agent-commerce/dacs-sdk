@@ -3,6 +3,9 @@
 // The seven routes, commit-on-signature and the context route are the buyer
 // plugins' (taken from the plugin implementation; test/wire/wire.test.ts pins
 // them here); the context challenge route and discovery are new.
+// The four session routes' requests carry no signed envelope header: the
+// table lists them so the buyer's connector admits them, and the seller's
+// session handlers authenticate each request themselves.
 // Paths are matched exactly against the raw request target: no query string,
 // alternate spelling or encoded alias reaches a handler.
 
@@ -43,26 +46,55 @@ export const DACS_SELLER_HTTP_PATHS = Object.freeze({
 
 export type DacsSellerHttpPath = (typeof DACS_SELLER_HTTP_PATHS)[keyof typeof DACS_SELLER_HTTP_PATHS];
 
+/**
+ * The seller's delegated session routes: a session claim (`begin`), the
+ * buyer's delegation (`bootstrap`), its identity (`identity`) and the
+ * commands sent under the session (`commands`). They are not signed wire
+ * routes, so they are kept apart from `DACS_SELLER_HTTP_PATHS`.
+ */
+export const DACS_SELLER_SESSION_PATHS = Object.freeze({
+  begin: "/dacs/v1/sessions/begin",
+  bootstrap: "/dacs/v1/sessions/bootstrap",
+  identity: "/dacs/v1/sessions/identity",
+  commands: "/dacs/v1/sessions/commands",
+} as const);
+
+export type DacsSellerSessionPath = (typeof DACS_SELLER_SESSION_PATHS)[keyof typeof DACS_SELLER_SESSION_PATHS];
+
+/** Longest request body of any route; also the body cap of each session route. */
+const MAX_REQUEST_BODY_BYTES = 64 * 1024;
+
 export interface DacsSellerHttpRoute {
-  readonly path: DacsSellerHttpPath | typeof DACS_SELLER_DISCOVERY_PATH;
+  readonly path: DacsSellerHttpPath | DacsSellerSessionPath | typeof DACS_SELLER_DISCOVERY_PATH;
   readonly method: "POST" | "GET";
-  /** `signed`: request and response carry signed envelopes. `discovery`: the body is a signed document. */
-  readonly auth: "signed" | "discovery";
+  /**
+   * `signed`: request and response carry signed envelopes. `discovery`: the
+   * body is a signed document. `session`: a category for the buyer's transport
+   * to admit; the request carries no signed envelope header and is not a
+   * signed wire read.
+   */
+  readonly auth: "signed" | "discovery" | "session";
   /**
    * `read` routes never start a seller effect (as in the plugin): they have no
    * journal operation. That is not `isReadRoute`, which also says a route is
-   * answered as readback.
+   * answered as readback. On a session route `read` means only that the route
+   * has no wire journal operation; the seller keeps its own records for it.
    */
   readonly effect: "effect" | "read";
   /** A seller option the route is mounted under; `null` means always mounted. */
   readonly option: "commit-on-signature" | "context-route" | null;
+  /** The route's own request body cap in bytes, checked before any connection; set only on session routes. */
+  readonly maxRequestBodyBytes?: number;
 }
 
 const route = (
-  path: DacsSellerHttpRoute["path"],
+  path: DacsSellerHttpPath,
   effect: DacsSellerHttpRoute["effect"],
   option: DacsSellerHttpRoute["option"] = null,
 ): DacsSellerHttpRoute => Object.freeze({ path, method: "POST", auth: "signed", effect, option });
+
+const sessionRoute = (path: DacsSellerSessionPath): DacsSellerHttpRoute =>
+  Object.freeze({ path, method: "POST", auth: "session", effect: "read", option: null, maxRequestBodyBytes: MAX_REQUEST_BODY_BYTES });
 
 export const DACS_SELLER_HTTP_ROUTES: readonly DacsSellerHttpRoute[] = Object.freeze([
   route(DACS_SELLER_HTTP_PATHS.proposals, "effect"),
@@ -76,6 +108,10 @@ export const DACS_SELLER_HTTP_ROUTES: readonly DacsSellerHttpRoute[] = Object.fr
   route(DACS_SELLER_HTTP_PATHS.context, "effect", "context-route"),
   route(DACS_SELLER_HTTP_PATHS.contextChallenge, "read", "context-route"),
   Object.freeze({ path: DACS_SELLER_DISCOVERY_PATH, method: "GET", auth: "discovery", effect: "read", option: null }),
+  sessionRoute(DACS_SELLER_SESSION_PATHS.begin),
+  sessionRoute(DACS_SELLER_SESSION_PATHS.bootstrap),
+  sessionRoute(DACS_SELLER_SESSION_PATHS.identity),
+  sessionRoute(DACS_SELLER_SESSION_PATHS.commands),
 ]);
 
 /** Find the route for an exact method and raw request target, or null. */
@@ -103,7 +139,7 @@ export const isReadRoute = (path: string): boolean =>
 
 /** Limits kept from the plugin (pinned by test/wire/wire.test.ts). */
 export const DACS_SELLER_HTTP_LIMITS = Object.freeze({
-  maxRequestBodyBytes: 64 * 1024,
+  maxRequestBodyBytes: MAX_REQUEST_BODY_BYTES,
   maxResponseBodyBytes: 512 * 1024,
   /** Widest window a receiver accepts: expiresAt at most this after its own clock. */
   maxMessageLifetimeMs: 60_000,

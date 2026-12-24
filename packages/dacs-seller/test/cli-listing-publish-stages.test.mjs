@@ -6,12 +6,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chainFile, commandWorld, fixtureIdentity, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
+import { losingNode } from './helpers/lost-write-node.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
@@ -319,9 +320,14 @@ async function dispatch(argv, options = {}) {
   const status = await main(argv, { stdout, stderr, identity: fixtureIdentity, ...options });
   return { status, stdout: stdout.text, stderr: stderr.text };
 }
+// What the command prints for a Listing that was not sent and that no later run sends.
+const NOT_SENT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
+const NOT_SENT_HELD = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
+const NOT_SENT_UNKNOWN = 'This Listing was not sent, and no later run sends it. Whether a retained write still holds the wallet could not be read; run dacs-seller status before publishing a new listingId.\n';
 /** Runs `w`'s command: `{ stdout, error }`. */
 async function runCommand(w, options) {
-  try { return { stdout: await w.run(options), error: null }; } catch (error) { return { stdout: '', error }; }
+  const stdout = sink();
+  try { await w.run({ ...options, stdout }); return { stdout: stdout.text, error: null }; } catch (error) { return { stdout: stdout.text, error }; }
 }
 /** The logical address of the Listing `w`'s stored draft and Listing signature make. */
 async function storedLogicalAddress(w) {
@@ -369,12 +375,16 @@ const chainSends = (w) => {
 };
 
 /**
- * Records each attempt to open a packaged evidence file (under `vectors/testnet-records/`) until the test ends; the loader
- * opens them through node:fs/promises.
+ * Records each attempt to open a packaged evidence file (under `vectors/testnet-records/`) until the test ends, and answers
+ * it as a missing file; the loader opens them through node:fs/promises.
  */
-function recordEvidenceOpens(t) {
+function missingEvidenceOpens(t) {
   const opened = [], original = fsp.open;
-  fsp.open = async (path, ...rest) => { if (String(path).includes('testnet-records')) opened.push(String(path)); return original(path, ...rest); };
+  fsp.open = async (path, ...rest) => {
+    if (!String(path).includes('testnet-records')) return original(path, ...rest);
+    opened.push(String(path));
+    throw Object.assign(new Error(`TEST ${path} is missing`), { code: 'ENOENT' });
+  };
   syncBuiltinESMExports();
   t.after(() => { fsp.open = original; syncBuiltinESMExports(); });
   return opened;
@@ -466,10 +476,10 @@ test('the Listing CREATE approval binds the exact approval hash; any other answe
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
 });
 
-test('with the guard admitted and a publication branch selected, the real dispatcher passes the evidence loader to the command, which reads the packaged rail files and refuses listing_evidence_unavailable with zero key and wallet openings; a node_build_* deployment refusal from the loader reports deployment_unqualified with that cause as its detail', async (t) => {
+test('with the guard admitted and a publication branch selected, the real dispatcher passes the evidence loader to the command, which reads the packaged rail files and, with them missing, refuses listing_evidence_unavailable with zero key and wallet openings; a node_build_* deployment refusal from the loader reports deployment_unqualified with that cause as its detail', async (t) => {
   const w = await commandWorld(t);
   await storeIntent(w);
-  const opens = recordEvidenceOpens(t);
+  const opens = missingEvidenceOpens(t);
   const before = directorySnapshot(w.dataDirectory);
   const result = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory]);
   assert.deepEqual({ status: result.status, report: JSON.parse(result.stderr) }, { status: 1, report: { code: 'listing_evidence_unavailable' } });
@@ -634,6 +644,39 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
   assert.deepEqual(effectsOf(w), ONE_OF_EACH);
 });
 
+test('listing publish sends a lost Listing again when it is due, with no new signature or approval', async (t) => {
+  const realNow = Date.now, MINUTE = 60_000;
+  for (const lost of ['forgotten', 'refused']) {
+    let offset = 0;
+    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t), control = losingNode(w, { next: lost });
+    // The node lists no program for a write it does not have.
+    const losing = w.node.reply;
+    w.node.reply = (row) => (w.node.applied.size === 0 && row.body?.params?.[0]?.message === 'searchStoragePrograms' ? jsonResponse(ok([])) : losing(row));
+    assert.ok((await runCommand(w)).error !== null, `${lost}: the lost CREATE is not reported published`);
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, lost);
+    const [first] = structuredClone(w.node.broadcasts), asked = w.asked.length, sentBy = Date.now();
+    offset = 9 * MINUTE;
+    const early = await runCommand(w);
+    assert.deepEqual([early.error?.code, early.stdout], ['listing_publication_unresolved', ''], `${lost}: a CREATE that was sent is not called unsent`);
+    const messages = [];
+    for (let error = early.error; error instanceof Error; error = error.cause) messages.push(error.message);
+    const due = messages.map((message) => /its same bytes may be sent again after (\S+Z)/.exec(message)).find((match) => match !== null);
+    assert.ok(due !== undefined, `${lost}: the refusal says when the bytes may go out again: ${messages.join(' | ')}`);
+    const wait = Date.parse(due[1]) - sentBy;
+    assert.ok(wait > 9 * MINUTE && wait <= 10 * MINUTE, `${lost}: ten minutes after the first send`);
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, `${lost}: nothing is signed or sent before that`);
+    offset = 10 * MINUTE;
+    control.next = 'lands';
+    const landed = await runCommand(w);
+    assert.equal(landed.error, null, lost);
+    assert.equal(landed.stdout, report((await storedStages(w))[4].logicalAddress), lost);
+    assert.deepEqual(w.node.broadcasts, [first, first], `${lost}: the same signed CREATE`);
+    assert.deepEqual(effectsOf(w), { ...ONE_OF_EACH, confirms: 2, broadcasts: 2 }, `${lost}: no new signature`);
+    assert.equal(w.asked.length, asked, `${lost}: no new approval`);
+    clock.mock.restore();
+  }
+});
+
 test('a stop while the final stop check is pending, and a stop after it answered, before the confirmation of the CREATE and before its broadcast, for a new publication and for a retained-byte dispatch, sends nothing for the stage it guarded and keeps the signed bytes; the client records that stage unknown, never withheld, so the rerun after a stopped confirmation refuses listing_publication_unresolved{confirmation-unknown} and sends nothing, and a stopped broadcast after a successful confirmation is recorded as broadcast-stage, never as a withheld confirmation, and its rerun stays readback-only and is never reported unsent', async (t) => {
   const numbers = { publication: await stopCheckNumbers(t), retained: await stopCheckNumbers(t, { retained: true }) };
   for (const retained of [false, true]) {
@@ -750,8 +793,9 @@ test('a crash after the fresh confirmation of a retained dispatch and its broadc
   assert.equal(states.filter((state) => state === 'confirm-acknowledged').length, 2, String(states));
   assert.equal(states.at(-1), 'dispatch-started', String(states));
   assert.deepEqual(chainSends(w), { confirms: 2, broadcasts: 0 });
-  const { error } = await runCommand(w);
-  assert.equal(error?.code, 'listing_publication_unresolved', 'a possible broadcast is never reported unsent');
+  const { error, stdout } = await runCommand(w);
+  assert.deepEqual([error?.code, error?.detail], ['listing_publication_unresolved', 'not-sent'], 'the wallet saves a send before the bytes leave, and it holds none');
+  assert.equal(stdout, NOT_SENT, 'the seller reads that it was not sent and what to do');
   assert.deepEqual(effectsOf(w), { presentation: 0, listing: 0, creates: 0, confirms: 2, broadcasts: 0 }, 'the rerun only read back');
   assert.deepEqual(retainedEvidence(w), evidence, 'every stage file and kit record is kept');
 });
@@ -772,8 +816,8 @@ test('a lost confirmation answer, a refused or byte-different confirmation answe
     const sent = effectsOf(w), evidence = retainedEvidence(w);
     assert.equal(sent.broadcasts, 0, `${label}: nothing was broadcast`);
     for (let run = 0; run < 2; run += 1) {
-      const { error } = await runCommand(w);
-      assert.deepEqual({ code: error?.code, detail: error?.detail }, { code: 'listing_publication_unresolved', detail }, `${label}: ${states.join(' ')}`);
+      const { error, stdout } = await runCommand(w);
+      assert.deepEqual({ code: error?.code, detail: error?.detail, stdout }, { code: 'listing_publication_unresolved', detail, stdout: NOT_SENT }, `${label}: ${states.join(' ')}`);
       assert.deepEqual(effectsOf(w), sent, `${label}: nothing was confirmed or broadcast again`);
       assert.deepEqual(retainedEvidence(w), evidence, label);
       assert.deepEqual(statesOf(await createHistory(w)), states, `${label}: every record was kept`);
@@ -910,4 +954,229 @@ test('a repeat after success confirms through the production passive reader alon
   assert.deepEqual(journals(recovered).map(([name]) => name), before.map(([name]) => name));
   assert.deepEqual(approvalLines(recovered), ledger, 'the recovery adds no approval record');
   assert.deepEqual(effectsOf(recovered), { presentation: 0, listing: 0, creates: 0, ...chainSends(recovered) });
+});
+
+test('a complete seller.json published through listing publish carries its exact usable report size with no hand-set size', async (t) => {
+  const { contentHash } = await import('@kynesyslabs/dacs');
+  const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+  const { inlineDeliverySizeProblem } = await import('../src/dacs/inline-delivery.mjs');
+  const { JOB } = await import('./helpers/protocol-fixture.mjs');
+
+  const w = await commandWorld(t);
+  await w.run();
+  const stages = await storedStages(w);
+  const published = stages[4].listing;
+  assert.equal(inlineDeliverySizeProblem(published), null, 'published Listing passes inline size admission');
+  const producer = await loadServiceProducer(w.config.service, w.claim);
+  const delivered = producer({
+    agreement: { jobId: JOB, listingRef: { listingId: published.listingId, version: published.listingVersion, contentHash: contentHash(published) } },
+    listing: published,
+    settlementId: `demos:${'11'.repeat(32)}`,
+  });
+  assert.equal(published.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(delivered), 'utf8'));
+});
+
+test('an unfinished pre-size publication attempt is kept and refused listing_terms_differ_from_attempt without signing or sending', async (t) => {
+  const { publishListingStage } = await import('../src/cli/listing-publication-record.mjs');
+  const { buildUnsignedIdentityBundle } = await import('../src/dacs/listing.mjs');
+  const w = await commandWorld(t);
+  const presentedAt = Date.now(), notBefore = presentedAt - 60_000;
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+  const preSizeTerms = {
+    seller: w.claim, ...w.config.listing, publicEndpoint: w.config.publicOrigin, priceDem: '1',
+  };
+  await publishListingStage(w.dataDirectory, LISTING_ID, 1, {
+    listingVersion: 1, terms: preSizeTerms, presentedAt, notBefore, notAfter: notBefore + 30 * 24 * 3600_000,
+    unsignedIdentityBundle: bundle, bundleHash, message,
+  });
+  const before = directorySnapshot(w.dataDirectory);
+  const refused = await runCommand(w);
+  assert.equal(refused.error?.code, 'listing_terms_differ_from_attempt');
+  assert.deepEqual(effectsOf(w), NOTHING, 'nothing signed or sent');
+  assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the unfinished attempt is kept unchanged');
+  const reread = await storedStages(w);
+  assert.equal(reread.length, 1);
+  assert.equal(Object.hasOwn(reread[0].terms, 'expectedSizeBytes'), false);
+});
+
+test('text-module publish works out equal sample sizes without service.expectedSizeBytes, refuses varying or failing samples before signing, accepts explicit service.expectedSizeBytes when varying, and refuses a mismatch naming both numbers', async (t) => {
+  const { loadServiceProducer } = await import('../src/cli/service-producer.mjs');
+  const { contentHash } = await import('@kynesyslabs/dacs');
+
+  // 1. Equal-size text module: works out exact size without service.expectedSizeBytes, sampling two distinct purchases.
+  const equalWorld = await commandWorld(t);
+  const equalLog = join(equalWorld.parent, 'equal-calls.json');
+  const equalModule = join(equalWorld.parent, 'equal-service.mjs');
+  writeFileSync(equalModule, `import { appendFileSync } from 'node:fs';
+export default function produce({ agreement, listing, settlementId }) {
+  appendFileSync(${JSON.stringify(equalLog)}, JSON.stringify({
+    jobId: agreement.jobId,
+    buyer: agreement.parties?.find((p) => p.role === 'buyer')?.primaryClaim ?? null,
+    generatedAt: agreement.generatedAt,
+    deadline: agreement.terms?.deadline ?? null,
+    listingHash: agreement.listingRef?.contentHash ?? null,
+    settlementId,
+    listingId: listing.listingId,
+    title: listing.offering?.title ?? null,
+    version: listing.listingVersion,
+    price: listing.pricing?.price?.amount ?? null,
+  }) + '\\n');
+  return 'job=' + agreement.jobId + ';title=' + listing.offering.title;
+}
+`);
+  writeConfig(equalWorld.dataDirectory, {
+    ...equalWorld.config,
+    listing: { ...equalWorld.config.listing, priceDem: 1.5 },
+    service: { kind: 'text-module', modulePath: equalModule },
+  });
+  await equalWorld.run();
+  const equalStages = await storedStages(equalWorld);
+  const equalPublished = equalStages[4].listing;
+  const calls = readFileSync(equalLog, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.ok(calls.length >= 2, 'at least two sample purchases were called');
+  const [first, second] = calls;
+  assert.notEqual(first.jobId, second.jobId, 'sample jobIds differ');
+  assert.notEqual(first.buyer, second.buyer, 'sample buyers differ');
+  assert.notEqual(first.generatedAt, second.generatedAt, 'sample generatedAt times differ');
+  assert.notEqual(first.deadline, second.deadline, 'sample deadlines differ');
+  assert.notEqual(first.listingHash, second.listingHash, 'sample listing hashes differ');
+  assert.notEqual(first.settlementId, second.settlementId, 'sample settlementIds differ');
+  for (const sample of [first, second]) {
+    assert.equal(sample.listingId, equalWorld.config.listing.listingId);
+    assert.equal(sample.title, equalWorld.config.listing.title);
+    assert.equal(sample.version, 1);
+    assert.equal(sample.price, '1.5');
+  }
+  const realProducer = await loadServiceProducer({ kind: 'text-module', modulePath: equalModule }, equalWorld.claim);
+  const realReport = realProducer({
+    agreement: { jobId: '01J8N4YV7YVYQ4DB7M8T123456', listingRef: { listingId: equalPublished.listingId, version: equalPublished.listingVersion, contentHash: contentHash(equalPublished) } },
+    listing: equalPublished,
+    settlementId: `demos:${'ef'.repeat(32)}`,
+  });
+  assert.equal(equalPublished.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(realReport), 'utf8'));
+
+  // 2. Varying-size module without service.expectedSizeBytes: stops before any store write, network send, or signature.
+  const varyingWorld = await commandWorld(t);
+  const varyingLog = join(varyingWorld.parent, 'varying-calls.txt');
+  const varyingModule = join(varyingWorld.parent, 'varying-service.mjs');
+  writeFileSync(varyingModule, `import { appendFileSync } from 'node:fs';
+let count = 0;
+export default function produce({ agreement }) {
+  count += 1;
+  appendFileSync(${JSON.stringify(varyingLog)}, agreement.jobId + '\\n');
+  return 'x'.repeat(count * 10);
+}
+`);
+  writeConfig(varyingWorld.dataDirectory, { ...varyingWorld.config, service: { kind: 'text-module', modulePath: varyingModule } });
+  const beforeVarying = directorySnapshot(varyingWorld.dataDirectory);
+  const varyingRefusal = await runCommand(varyingWorld);
+  assert.equal(varyingRefusal.error?.code, 'service_report_size_required');
+  assert.match(varyingRefusal.error?.message, /service\.expectedSizeBytes/);
+  assert.match(varyingRefusal.error?.message, /changes from purchase to purchase/i);
+  assert.deepEqual(effectsOf(varyingWorld), NOTHING, 'zero signatures or sends when sample sizes vary');
+  assert.deepEqual(directorySnapshot(varyingWorld.dataDirectory), beforeVarying, 'no stage or store file written during sampling');
+  assert.equal(readFileSync(varyingLog, 'utf8').trim().split('\n').length, 2, 'module was called twice for the two samples');
+
+  // 3. With service.expectedSizeBytes set on the varying module: publish succeeds with that exact size.
+  const explicitSize = 600;
+  writeConfig(varyingWorld.dataDirectory, { ...varyingWorld.config, service: { kind: 'text-module', modulePath: varyingModule, expectedSizeBytes: explicitSize } });
+  await varyingWorld.run();
+  assert.equal((await storedStages(varyingWorld))[4].listing.offering.deliverable.expectedSizeBytes, explicitSize);
+
+  // 4. Module that refuses a sample: stops before signing and names service.expectedSizeBytes.
+  const refusingWorld = await commandWorld(t);
+  const refusingModule = join(refusingWorld.parent, 'refusing-service.mjs');
+  writeFileSync(refusingModule, `export default function produce() { throw new Error('TEST refuses sample'); }\n`);
+  writeConfig(refusingWorld.dataDirectory, { ...refusingWorld.config, service: { kind: 'text-module', modulePath: refusingModule } });
+  const beforeRefusing = directorySnapshot(refusingWorld.dataDirectory);
+  const refusingError = await runCommand(refusingWorld);
+  assert.equal(refusingError.error?.code, 'service_report_size_required');
+  assert.match(refusingError.error?.message, /service\.expectedSizeBytes/);
+  assert.deepEqual(effectsOf(refusingWorld), NOTHING);
+  assert.deepEqual(directorySnapshot(refusingWorld.dataDirectory), beforeRefusing);
+
+  // 5. Declared service.expectedSizeBytes differing from worked-out equal size: refuses and names both numbers.
+  const mismatchWorld = await commandWorld(t);
+  const measured = equalPublished.offering.deliverable.expectedSizeBytes;
+  const declared = measured + 7;
+  writeConfig(mismatchWorld.dataDirectory, { ...mismatchWorld.config, service: { kind: 'text-module', modulePath: equalModule, expectedSizeBytes: declared } });
+  const beforeMismatch = directorySnapshot(mismatchWorld.dataDirectory);
+  const mismatchRefusal = await runCommand(mismatchWorld);
+  assert.equal(mismatchRefusal.error?.code, 'service_report_size_mismatch');
+  assert.match(mismatchRefusal.error?.message, new RegExp(String(declared)));
+  assert.match(mismatchRefusal.error?.message, new RegExp(String(measured)));
+  assert.deepEqual(mismatchRefusal.error?.details, { declaredBytes: declared, measuredBytes: measured });
+  assert.deepEqual(effectsOf(mismatchWorld), NOTHING);
+  assert.deepEqual(directorySnapshot(mismatchWorld.dataDirectory), beforeMismatch);
+});
+
+test('when a Listing was not sent and the wallet is free a new listingId publishes; when a withheld broadcast\'s later confirmation fails, the command says the wallet stays held and a new listingId is refused', async (t) => {
+  // Case 1: first-run confirmation-unknown leaves the wallet free, so publishing a new listingId succeeds.
+  const free = await commandWorld(t);
+  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  assert.notEqual((await runCommand(free)).error, null);
+  free.node.reply = null;
+  const unresolvedFree = await runCommand(free);
+  assert.deepEqual({ code: unresolvedFree.error?.code, detail: unresolvedFree.error?.detail, stdout: unresolvedFree.stdout },
+    { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT });
+  writeConfig(free.dataDirectory, { ...free.config, listing: { ...free.config.listing, listingId: `${LISTING_ID}-next` } });
+  const publishedNext = await runCommand(free);
+  assert.equal(publishedNext.error, null, `a new listingId publishes when the wallet is free: ${publishedNext.error?.message}`);
+
+  // Case 2: a publish stopped after `demo/wallet/...` reached `broadcast-started` and before the transport lane row was written.
+  // When its rerun's fresh confirmation then fails (`confirmation-unknown` or `confirmation-not-usable`), the next rerun prints
+  // NOT_SENT_HELD and publishing a new listingId is refused because the unsent write still holds the wallet.
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
+  for (const [label, detail, confirmReply] of [
+    ['lost fresh confirmation', 'confirmation-unknown', () => { throw new Error('TEST fresh confirm lost'); }],
+    ['refused fresh confirmation', 'confirmation-not-usable', (call) => jsonResponse(ok({ data: { valid: false, message: 'TEST-refused', gas_operation: null, transaction: call.data } }))],
+  ]) {
+    const w = await killedAt(t, 'confirmed', { requests: CONFIRMED_ONLY_REQUEST });
+    const history = await createHistory(w), tx = history.signed.tx;
+    const artifactJournal = openDurableWalletJournal({ path: join(w.dataDirectory, SELLER_ISSUANCE_JOURNALS[1]), mode: 'open' });
+    try {
+      await artifactJournal.put(`demo/wallet/${JSON.stringify([tx.content.network, tx.content.chainIdentity, tx.content.from])}`,
+        { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx });
+    } finally {
+      await artifactJournal.close();
+    }
+    // Rerun dispatches the retained CREATE and hits the failing fresh confirmation.
+    w.node.reply = (row) => (row.body?.params[0].extra === 'confirmTx' ? confirmReply(row.body.params[0]) : undefined);
+    const failedDispatch = await runCommand(w);
+    assert.equal(failedDispatch.error?.code, 'listing_publication_held', `${label}: ${failedDispatch.error?.code}`);
+    w.node.reply = null;
+    // Next rerun hits confirmation-unknown / confirmation-not-usable while the wallet is still held.
+    const rerun = await runCommand(w);
+    assert.deepEqual({ code: rerun.error?.code, detail: rerun.error?.detail, stdout: rerun.stdout },
+      { code: 'listing_publication_unresolved', detail, stdout: NOT_SENT_HELD }, label);
+    // Attempting a new listingId is refused because the unsent write still holds the wallet, with zero new creates or broadcasts.
+    const before = effectsOf(w);
+    writeConfig(w.dataDirectory, { ...w.config, listing: { ...w.config.listing, listingId: `${LISTING_ID}-blocked` } });
+    const blocked = await runCommand(w);
+    assert.equal(blocked.error?.code, 'listing_publication_unresolved', `${label}: a new listingId is refused while held`);
+    assert.deepEqual({ creates: effectsOf(w).creates, broadcasts: effectsOf(w).broadcasts }, { creates: before.creates, broadcasts: before.broadcasts }, label);
+  }
+});
+
+test('when a Listing was not sent and the held-write check itself fails, the command says the wallet state could not be read', async (t) => {
+  const { StatementSync } = await import('node:sqlite');
+  const w = await commandWorld(t);
+  w.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  assert.notEqual((await runCommand(w)).error, null);
+  w.node.reply = null;
+  const { all } = StatementSync.prototype;
+  let tripped = 0;
+  t.mock.method(StatementSync.prototype, 'all', function failArtifactEntries(...args) {
+    const rows = Reflect.apply(all, this, args);
+    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/'))) {
+      tripped += 1;
+      throw new Error('TEST artifact journal read failed');
+    }
+    return rows;
+  });
+  const unresolved = await runCommand(w);
+  assert.equal(tripped, 1, 'heldWrite read failed once');
+  assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail, stdout: unresolved.stdout },
+    { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT_UNKNOWN });
 });

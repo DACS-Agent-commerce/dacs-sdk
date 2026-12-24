@@ -4,14 +4,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { contentHash, encodeAddressSegment, signedBytes } from '@kynesyslabs/dacs';
-import * as readOnly from '../src/dacs/listing-read-only.mjs';
-import * as listingModule from '../src/dacs/listing.mjs';
-import * as verificationModule from '../src/dacs/verification.mjs';
-import { createDirectoryClient } from '../src/dacs/directory.mjs';
-import { fetchBoundedJson, RESPONSE_BYTE_LIMIT } from '../src/util/http.mjs';
-import { addressForClaim } from '../src/signatures.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const readOnly = await import('../src/dacs/listing-read-only.mjs');
+const listingModule = await import('../src/dacs/listing.mjs');
+const verificationModule = await import('../src/dacs/verification.mjs');
+const { createDirectoryClient } = await import('../src/dacs/directory.mjs');
+const { fetchBoundedJson, RESPONSE_BYTE_LIMIT } = await import('../src/util/http.mjs');
+const { addressForClaim } = await import('../src/signatures.mjs');
 
 const CHECKED_AT = Date.UTC(2026, 2, 1);
 const HOUR_MS = 3_600_000;

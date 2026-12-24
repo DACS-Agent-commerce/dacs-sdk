@@ -10,13 +10,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { setPurchaseAdmission } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { createWorld, JOB_IDS, operation } from './helpers/native-create-world.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { createWorld, JOB_IDS, NOW, operation } = await import('./helpers/native-create-world.mjs');
 
 const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
 const SETTLED = () => {};
+// The first gap before a lost CREATE's same bytes may go out again.
+const GAP = 10 * 60_000;
 
 function tempJournal(t, options = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'native-lock-order-'));
@@ -38,7 +42,7 @@ async function killedChild(t, { path, scenario }) {
   return { signal, reports };
 }
 
-test('a real child killed at broadcast-started, and separately after recovery reserves its sole resend, then reopened: the lock is reclaimed, the native lane stays readback-only and recovery never resends twice', async (t) => {
+test('a real child killed at broadcast-started, and separately after recovery counts its resend, then reopened: the lock is reclaimed, the native lane stays readback-only and recovery resends nothing inside the next gap', async (t) => {
   {
     const { path, journal } = tempJournal(t);
     const world = createWorld({ journal });
@@ -52,7 +56,7 @@ test('a real child killed at broadcast-started, and separately after recovery re
     assert.equal(lane.stage, 'broadcast-started');
     assert.equal(lane.hash, leased.hash);
 
-    assert.deepEqual(await world.readback(leased.hash), { disposition: 'pending', hash: leased.hash, nonce: 2, noResend: true, referenceBlock: 0 });
+    assert.deepEqual(await world.readback(leased.hash), { disposition: 'pending', hash: leased.hash, nonce: 2, noResend: true, referenceBlock: 0, tries: { count: 0, nextAt: NOW + GAP } });
     assert.deepEqual(journal.inspectLocks(), [], 'the readback reclaimed the dead holder\'s lock');
     assert.ok(!journal.inspectLocks().some((lock) => lock.key === world.reservationKey), 'the readback cleared the dead holder\'s reservation lock row');
     assert.equal(await journal.get(world.reservationKey), undefined, 'the readback wrote no reservation record');
@@ -70,14 +74,14 @@ test('a real child killed at broadcast-started, and separately after recovery re
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
     assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited']]);
     const lane = await journal.get(world.laneKey);
-    assert.equal(lane.storageWriteResends, 1, 'the sole resend was reserved before the kill');
+    assert.deepEqual([lane.storageWriteResends, lane.storageWriteTries], [1, { count: 1, lastAt: NOW }], 'the resend was counted before the kill');
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true });
+      assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true, reason: 'resend_not_due' });
     }
     assert.deepEqual(journal.inspectLocks(), []);
     assert.deepEqual(await journal.get(world.laneKey), lane, 'the lane record is untouched');
-    assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'recovery never resends after the reservation');
+    assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'recovery resends nothing inside the gap');
   }
 });
 
@@ -131,6 +135,7 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   let lanes;
   const whole = await boundedCreateWorld(t, { events, wrap: (journal) => (lanes = countingLanes(journal, events)) });
   const { tx } = await operation.run('send', () => whole.send(JOB_IDS[0], 1));
+  whole.elapsedMs = GAP;
   await operation.run('recovery', () => whole.world.recover(tx));
   assert.deepEqual(lanes.reacquired, []);
   assert.equal((await whole.states(tx)).length, 12, 'every history record was appended');
@@ -140,19 +145,20 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   for (const arrival of ['confirmation', 'broadcast']) {
     const read = await boundedOverlap(t, { name: 'readback', arrival });
     assert.equal(read.leasedOutcome, 'accepted', `readback during ${arrival}`);
-    assert.deepEqual(read.other, { disposition: 'pending', hash: read.retained.hash, nonce: 1, noResend: true, referenceBlock: null });
+    assert.deepEqual(read.other, { disposition: 'pending', hash: read.retained.hash, nonce: 1, noResend: true, referenceBlock: null, tries: { count: 0, nextAt: null } });
     assert.deepEqual(read.lanes.reacquired, []);
     assert.deepEqual(read.c.calls, { confirmTx: 1, broadcastTx: 1 });
   }
   const recovery = await boundedOverlap(t, { name: 'recovery', arrival: 'confirmation' });
   assert.equal(recovery.leasedOutcome, 'outcome_unknown');
-  assert.deepEqual(recovery.other, { disposition: 'pending', hash: recovery.retained.hash, noResend: true });
+  assert.deepEqual(recovery.other, { disposition: 'pending', hash: recovery.retained.hash, noResend: true, reason: 'sent_again' });
+  assert.deepEqual(recovery.c.world.sent.broadcasts, [recovery.retained.hash], 'the one broadcast is the resend');
   assert.deepEqual(recovery.lanes.reacquired, []);
   assert.deepEqual(recovery.events.filter((e) => e.op === 'recovery').map((e) => e.kind), ['fence', 'lane']);
   assert.deepEqual(recovery.c.calls, { confirmTx: 3, broadcastTx: 1 }, 'recovery confirmed, and its resend waited for the lease to end');
   const duringBroadcast = await boundedOverlap(t, { name: 'recovery', arrival: 'broadcast' });
   assert.equal(duringBroadcast.leasedOutcome, 'accepted');
-  assert.deepEqual(duringBroadcast.other, { disposition: 'pending', hash: duringBroadcast.retained.hash, noResend: true });
+  assert.deepEqual(duringBroadcast.other, { disposition: 'pending', hash: duringBroadcast.retained.hash, noResend: true, reason: 'not_sent_again' });
   assert.deepEqual(duringBroadcast.lanes.reacquired, []);
   assert.deepEqual(duringBroadcast.events.filter((e) => e.op === 'recovery').map((e) => e.kind).slice(0, 2), ['fence', 'lane']);
   assert.deepEqual(duringBroadcast.c.calls, { confirmTx: 2, broadcastTx: 1 }, 'only the leased CREATE was broadcast');

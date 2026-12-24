@@ -35,7 +35,7 @@ const heldPassOnly = (records) => records.length === 2 && records[0].state === '
 
 /**
  * Returns what the retained Listing CREATE history `{ signed: { tx }, records }` allows, deciding by stage before anything else:
- * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (only a passive readback may follow);
+ * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (the readback may send the same bytes again when they are due);
  * `{ action: 'dispatch' }` for one explicit send of the retained bytes, when the latest confirmation that may have reached the
  * node is usable or nothing may have reached it; `{ action: 'dispatch', signedHeld: true }` for the first send of a CREATE the
  * client held right after its signature, when the history holds that held pass and nothing else; otherwise a refusal

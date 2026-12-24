@@ -14,11 +14,6 @@
       "count": 2
     }
   },
-  "packages/dacs-client/src/dacs/protocol-purchases.mjs": {
-    "no-unused-vars": {
-      "count": 3
-    }
-  },
   "packages/dacs-client/src/dacs/purchase-protocol.mjs": {
     "no-unused-vars": {
       "count": 1
@@ -362,9 +357,6 @@
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
     "no-unsafe-finally": {
       "count": 1
-    },
-    "no-unused-vars": {
-      "count": 4
     }
   },
   "packages/dacs-seller/src/dacs/seller-transport-auth.mjs": {
@@ -388,11 +380,6 @@
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {
-    "no-useless-assignment": {
-      "count": 1
-    }
-  },
-  "packages/dacs-seller/src/devnet-demo/seller-state-lock.mjs": {
     "no-useless-assignment": {
       "count": 1
     }
@@ -780,7 +767,7 @@
   },
   "test/agent/runDurableFulfilment.test.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 6
+      "count": 3
     }
   },
   "test/agent/runFulfilment.test.ts": {
@@ -998,11 +985,6 @@
     }
   },
   "test/seller/x402Spine.test.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "test/substrate/anchor-and-wait.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     }

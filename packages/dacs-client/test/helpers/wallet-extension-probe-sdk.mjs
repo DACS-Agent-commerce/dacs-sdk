@@ -20,6 +20,8 @@ export async function createSdkWallet() {
   const privateKey = createPrivateKey({ key: Buffer.concat([PKCS8_ED25519, Buffer.from(demos.keypair.privateKey).subarray(0, 32)]), format: 'der', type: 'pkcs8' });
   let postFork = false, networkParameters = null, queue = Promise.resolve();
   demos._getNetworkParametersCached = async () => networkParameters;
+  demos.getLastBlockNumber = async () => 1;
+  demos.getNetworkInfo = async () => ({ chainId: 7, forks: { osDenomination: { activated: postFork }, signatureDomain: { activated: false } } });
   demos._isPostForkCached = async () => postFork;
   return {
     address,

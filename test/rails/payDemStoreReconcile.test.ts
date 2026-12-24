@@ -95,11 +95,11 @@ describe("the store's recovery of an expired pay-dem intent", () => {
     await expect(outcomeOf(request)).resolves.toBeNull();
   });
 
-  it("a recovered success takes its fee from the node and the journal, not from the reconciler", async () => {
+  it("a recovered success takes its fee from the node, not from the reconciler", async () => {
     setConfirmedFee(DECLARED_FEE);
     const request = requestFor("expired-fees");
     await payAndLoseOutcome(request);
-    expect(journal[0]).toMatchObject({ confirmedRecordFeeOs: "2000000000" });
+    expect(journal[0]).not.toHaveProperty("confirmedRecordFeeOs");
 
     const misreporting = await restartedBridge({ reconcile: reconcileByKeyReporting({ networkFeeOs: "1" }) });
     await expect(misreporting.bridge(request)).rejects.toThrow("the reported fee differs from the debit the node record shows");
@@ -107,9 +107,11 @@ describe("the store's recovery of an expired pay-dem intent", () => {
     await expect(outcomeOf(request)).resolves.toBeNull();
 
     const silent = await restartedBridge({ reconcile: reconcileByKey, restartNumber: 2 });
-    await expect(silent.bridge(request)).resolves.toMatchObject({ ok: true, networkFeeOs: NODE_DEBIT_FEE, recordFeeOs: "2000000000" });
+    await expect(silent.bridge(request)).resolves.toMatchObject({ ok: true, networkFeeOs: NODE_DEBIT_FEE });
     expect(silent.effects()).toMatchObject({ outcomes: 1, signed: 1, broadcastCalls: 1 });
-    await expect(outcomeOf(request)).resolves.toMatchObject({ networkFeeOs: NODE_DEBIT_FEE, recordFeeOs: "2000000000" });
+    const persisted = await outcomeOf(request);
+    expect(persisted).toMatchObject({ networkFeeOs: NODE_DEBIT_FEE });
+    expect(persisted).not.toHaveProperty("recordFeeOs");
   });
 
   it("a checked recovered success whose outcome write fails is checked again on the next recovery and nothing is sent", async () => {

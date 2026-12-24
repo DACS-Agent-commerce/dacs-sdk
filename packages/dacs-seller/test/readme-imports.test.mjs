@@ -7,28 +7,22 @@ const readme = readFileSync(new URL('README.md', packageUrl), 'utf8');
 const PACKAGE = '@kynesyslabs/dacs-seller';
 
 const namesIn = (list) => [...list.matchAll(/[A-Za-z_$][\w$]*/g)].map((match) => match[0]);
-// The package root maps to src/index.mjs and `./src/*` to the file of that path (package.json exports).
+// The package exports only its root (src/index.mjs), package.json and PROFILE.json, so a code sample imports the root.
 // A `node:` specifier names a built-in module and is imported as it is.
 function moduleFor(specifier) {
   if (specifier.startsWith('node:')) return specifier;
-  if (specifier === PACKAGE) return new URL('src/index.mjs', packageUrl);
-  assert.ok(specifier.startsWith(PACKAGE + '/src/'), `${specifier} must be the package or one of its src/ subpaths`);
-  return new URL(specifier.slice(PACKAGE.length + 1), packageUrl);
+  assert.equal(specifier, PACKAGE, `${specifier} must be the package root`);
+  return new URL('src/index.mjs', packageUrl);
 }
 
-test('every import in the README names an export of the module it imports from', async () => {
+test('every import in the README names an export of the package root', async () => {
   const imports = [...readme.matchAll(/^import \{([^}]*)\} from '([^']+)';$/gm)];
-  assert.ok(imports.length > 0, 'the README shows at least one import');
+  assert.ok(imports.some(([, , specifier]) => specifier === PACKAGE), 'the README shows an import of the package root');
+  assert.deepEqual(readme.match(/^import .*$/gm).filter((line) => !/^import \{[^}]*\} from '[^']+';$/.test(line)), [], 'every README import names its bindings');
   for (const [, list, specifier] of imports) {
     const exported = await import(moduleFor(specifier));
     for (const name of namesIn(list)) assert.ok(name in exported, `${specifier} does not export ${name}`);
   }
-});
-
-test('every package path the README names is a module of the package', () => {
-  const paths = [...readme.matchAll(/`(@kynesyslabs\/dacs-seller\/src\/[^`]+\.mjs)`/g)].map((match) => match[1]);
-  assert.ok(paths.length > 0, 'the README names at least one package path');
-  for (const path of paths) assert.doesNotThrow(() => readFileSync(moduleFor(path)), `${path} exists`);
 });
 
 test('the README lists exactly the exports of the package root', async () => {
@@ -44,9 +38,7 @@ test('the package root exports the context routes a host mounts', async () => {
   for (const name of ['createSellerContextRoute', 'createWireSellerContextRoute']) assert.equal(typeof exported[name], 'function', `the root exports ${name}`);
 });
 
-test('the README names the module the handler agent comes from; it exports createSellerAgent and the root does not', async () => {
-  assert.ok(readme.includes(`\`${PACKAGE}/src/dacs/seller-agent.mjs\``), 'the README names the seller agent module path');
-  assert.equal(typeof (await import(moduleFor(`${PACKAGE}/src/dacs/seller-agent.mjs`))).createSellerAgent, 'function');
+test('the package root does not export createSellerAgent', async () => {
   assert.equal('createSellerAgent' in (await import(new URL('src/index.mjs', packageUrl))), false);
 });
 

@@ -5,11 +5,11 @@ import { buyer, seller, NOW } from './helpers/protocol-fixture.mjs';
 
 const transfer = { txHash: 'ab'.repeat(32), payer: buyer.address, payee: seller.address, amountOs: '2500000000', blockNumber: 8, includedAt: NOW + 3000 };
 
-test('the confirmed transfer fixture serves a transaction with a valid signed nonce', async () => {
+test('the confirmed transfer fixture serves a transaction whose nonce text reads back as the signed nonce', async () => {
   const { response: transaction } = await confirmedNativeTransferNode(transfer).getTxByHash(transfer.txHash);
   assert.equal(transaction.status, 'confirmed');
-  assert.equal(transaction.content.nonce, FIXTURE_SIGNED_NONCE);
-  assert.ok(Number.isSafeInteger(transaction.content.nonce) && transaction.content.nonce >= 0);
+  assert.equal(transaction.content.nonce, String(FIXTURE_SIGNED_NONCE));
+  assert.equal((await observeConfirmedNativeTransfer(transfer)).nonce, FIXTURE_SIGNED_NONCE);
 });
 
 test('the confirmed transfer fixture is read back as an included transfer with the requested facts', async () => {
@@ -23,5 +23,5 @@ test('the confirmed transfer fixture is read back as an included transfer with t
 
 test('a nonce chosen for the fixture is the nonce the confirmed transaction carries', async () => {
   const { response: transaction } = await confirmedNativeTransferNode({ ...transfer, nonce: 7 }).getTxByHash(transfer.txHash);
-  assert.equal(transaction.content.nonce, 7);
+  assert.equal(transaction.content.nonce, '7');
 });

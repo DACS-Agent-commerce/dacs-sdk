@@ -35,7 +35,7 @@ const REQUIRED = [
 // A module that can create or use a private key names one of these.
 const SIGNING = /\b(?:createPrivateKey|privateKeyFromSeed|ed25519Sign|signArtifact|signComponentArtifact|buildComponentSignature)\b|import\s*\{[^}]*\bsign\b[^}]*\}\s*from\s*["']node:crypto["']/;
 const CORE_KEYS = ['DACS_STANDARD_PIN', 'VERSION', 'canonicalize', 'contentHash', 'ed25519Verify', 'identityBundleHash', 'isIdentityBundle',
-  'isListingDraft', 'isRevocationBinding', 'publicKeyFromRaw', 'signedBytes', 'validateListingArtifact'];
+  'isListingDraft', 'isRevocationBinding', 'publicKeyFromRaw', 'selectedDirectoryPolicy', 'signedBytes', 'validateListingArtifact'];
 
 // The installed file an import specifier names, or null for a Node builtin.
 function resolveImport(modules, from, specifier) {

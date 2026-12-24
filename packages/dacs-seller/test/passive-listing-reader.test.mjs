@@ -12,6 +12,7 @@ import { listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { createNodeTransportOwner } from '@kynesyslabs/dacs-client/node-wallet';
 import { installNoNetworkTrap } from './helpers/no-network-trap.mjs';
+import { nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const networkTrap = installNoNetworkTrap();
 const lookups = [];
@@ -44,7 +45,8 @@ function signAgain(signed) {
 /**
  * The seller's Listing CREATE as a TP-1 node holds it once confirmed. The signed content carries `network` and `chainIdentity`
  * (`signedNetwork`, `signedChain`) and the metadata carries `networkBinding`; `executed(content)` gives the content the node
- * reports for the confirmed transaction (the signed content by default).
+ * reports for the confirmed transaction (the signed content by default). The program answer is the richer one, which names the
+ * transaction that made it; passive-listing-history.test.mjs reads a Listing from answers without it.
  */
 function publishedListing({ signedNetwork = RECORD.network, signedChain = CHAIN, networkBinding = SELLER_BINDING, executed = (content) => content } = {}) {
   const listing = fixtureListing(seller, { now: NOW });
@@ -118,13 +120,51 @@ function recordIdentityReads(node, change = () => {}) {
 
 const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
 
+test('a recorded Listing signed without a reference block passes every check up to the pin version it was signed for, whatever attrs holds', async () => {
+  const { reads } = JSON.parse(readFileSync(new URL('../../../test/substrate/fixtures/demos-node-replies/transactions/kit-listing.json', import.meta.url), 'utf8'));
+  const program = reads.storageProgram, { networkBinding } = program.metadata, signed = signedFromRecordedCreate(reads.getTxByHash, networkBinding);
+  assert.equal(signed.hash, reads.getTxByHash.hash, 'the recorded CREATE was signed without the field');
+  assert.deepEqual([networkBinding.network, networkBinding.chainIdentity, networkBinding.pinVersion === RECORD.pinVersion], [RECORD.network, CHAIN, false]);
+  for (const attrs of [reads.getTxByHash.attrs, { reference_block: 7 }, undefined]) {
+    const node = scriptedNode({ tx: { ...reads.getTxByHash, attrs }, native: program, block: reads.getBlockByNumber, rows: reads.searchStoragePrograms, networkInfo: reads.getNetworkInfo });
+    const error = await refusal(passiveAdapter(node).read(program.metadata.logicalAddress,
+      { expectedWriter: `did:demos:agent:${program.owner.slice(2)}`, signedProjection: signed, nativeAddress: program.storageAddress }));
+    assert.deepEqual([error.code, error.message], ['invalid', 'signed CREATE does not bind the approved identity record']);
+  }
+});
+
+test('a Listing CREATE reads back when the node returns its reference block in attrs, and is refused when the answer does not prove that value', async (t) => {
+  const { published, read } = readerWorld(t), signed = published.projection;
+  signed.content = signedCreateContent(signed.content, { referenceBlock: 5 });
+  signAgain(signed);
+  delete published.native.createdByTx; delete published.native.interactionTxs;
+  published.block.content.ordered_transactions = [signed.hash];
+  const served = nodeTransactionAnswer(signed), adapter = passiveAdapter(scriptedNode(published));
+  published.tx = served;
+  const { receipt } = await read();
+  assert.equal(receipt.transactionRef.value, signed.hash);
+  assert.deepEqual(published.tx, nodeTransactionAnswer(signed), 'the answer is not changed');
+  const verdict = () => adapter.verifyReceipt({ receipt, logicalAddress: published.logicalAddress, artifact: published.listing, expectedWriter: seller.claim, artifactKind: 'Listing', signedProjection: signed });
+  assert.equal(await verdict(), 'valid');
+  // Only an answer that changes another signed member speaks against the CREATE; one that just does not prove the block is unknown.
+  const contradicted = ['another timestamp', 'another nonce', 'another amount', 'another fee', 'another edit'];
+  for (const [name, change] of Object.entries(unprovedReferenceBlocks(served, 5))) {
+    published.tx = { ...served, ...change };
+    const expected = contradicted.includes(name) ? 'invalid' : 'indeterminate';
+    assert.equal((await refusal(read())).code, expected, name);
+    assert.equal(await verdict(), expected, name);
+  }
+  published.tx = served;
+  assert.equal(await verdict(), 'valid', 'the same receipt is valid once the node returns the signed value');
+});
+
 test('a Listing published on the bound chain reads back with its receipt, and the reader opens no journal, wallet or anchor', async (t) => {
   const { published, node, reader, read } = readerWorld(t);
   assert.ok(Object.isFrozen(reader));
   assert.deepEqual(Object.keys(reader).sort(), ['close', 'readPublishedListing']);
   const result = await read();
   assert.ok(Object.isFrozen(result));
-  assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'status']);
+  assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'signedProjection', 'status']);
   assert.deepEqual({ status: result.status, evidenceMode: result.evidenceMode, finality: result.finality }, { status: 'present', evidenceMode: PASSIVE_MODE, finality: 'not-established' });
   assert.deepEqual(result.listing, published.listing);
   const { receipt } = result;
@@ -355,23 +395,50 @@ test('an aborted signal refuses before any read, and an abort during the read st
   assert.ok(during.node.calls.at(-1).startsWith('GET '), 'the storage read is the last one started');
 });
 
-test('a canonical HTTPS root reaches the observer and Listing readback; plain http, even for the approved testnet address, is refused by the reader and the passive adapter before any read', async (t) => {
-  const { published, node, read } = readerWorld(t, { endpoint: HTTPS_ROOT });
-  assert.deepEqual((await read()).listing, published.listing);
-  assert.equal(node.calls[0], 'getBlockByNumber');
-  assert.ok(node.calls.includes(`GET /storage-program/${published.native.storageAddress}`));
-  assert.deepEqual([...new Set(node.requests.map(({ origin }) => `${origin}/`))], [HTTPS_ROOT]);
-  assert.deepEqual([...new Set(node.requests.map(({ redirect }) => redirect))], ['error'], 'every read refuses a redirect');
+const approvedRoots = [HTTP_ROOT, 'http://localhost:53550/', HTTPS_ROOT];
 
-  const refusedNode = scriptedNode(publishedListing());
-  for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
-    assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: refusedNode.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(refusedNode, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
+function checkPublishedRead(result, published, node, endpoint, redirect) {
+  const { receipt } = result;
+  assert.equal(result.finality, 'not-established');
+  assert.equal(result.evidenceMode, PASSIVE_MODE);
+  assert.equal(result.demosEvidence.chainIdentity, CHAIN);
+  assert.equal(receipt.writer, seller.claim);
+  assert.equal(receipt.logicalAddress, published.logicalAddress);
+  assert.equal(receipt.nativeAddress, published.native.storageAddress);
+  assert.equal(receipt.transactionRef.value, published.projection.hash);
+  assert.equal(receipt.contentHash, published.projection.content.data[1].metadata.contentHash);
+  assert.ok(node.calls.includes(`GET /storage-program/${published.native.storageAddress}`));
+  for (const request of node.requests) {
+    assert.equal(request.origin, new URL(endpoint).origin);
+    assert.equal(request.redirect, redirect);
   }
-  assert.deepEqual(refusedNode.calls, []);
+}
+
+test('the passive Listing reader authenticates a Listing over approved testnet HTTP and HTTPS roots', async (t) => {
+  for (const endpoint of approvedRoots) {
+    const { published, node, read } = readerWorld(t, { endpoint });
+    const result = await read();
+    assert.ok(Object.isFrozen(result));
+    assert.deepEqual(Object.keys(result).sort(), ['demosEvidence', 'evidenceMode', 'finality', 'listing', 'receipt', 'signedProjection', 'status']);
+    assert.equal(result.status, 'present');
+    assert.deepEqual(result.listing, published.listing);
+    assert.equal(node.calls[0], 'getBlockByNumber');
+    checkPublishedRead(result, published, node, endpoint, 'error');
+  }
 });
 
-test('an endpoint that is not a canonical HTTPS root, or a redirect, refuses before any read', async (t) => {
+test('the passive adapter authenticates a Listing over approved testnet HTTP and HTTPS roots', async () => {
+  for (const rpcUrl of approvedRoots) {
+    const published = publishedListing(), node = scriptedNode(published);
+    const adapter = passiveAdapter(node, { rpcUrl });
+    const result = await adapter.read(published.logicalAddress, { expectedWriter: seller.claim, expectedArtifactKind: 'Listing',
+      signedProjection: published.projection, nativeAddress: published.native.storageAddress });
+    assert.deepEqual(result.artifact, published.listing);
+    checkPublishedRead(result, published, node, rpcUrl, 'manual');
+  }
+});
+
+test('passive HTTP admission preserves pin, root, record and redirect refusals', async (t) => {
   for (const chainIdentity of [undefined, 'd'.repeat(64)]) {
     for (const endpoint of [HTTP_ROOT, 'http://localhost:53550/']) {
       assert.throws(() => createNodeTransportOwner({ endpoint, transportAuthority: 'TEST-direct-owner', fetchImpl: async () => assert.fail('no read'), chainIdentity }),
@@ -379,27 +446,29 @@ test('an endpoint that is not a canonical HTTPS root, or a redirect, refuses bef
     }
   }
   const node = scriptedNode(publishedListing());
-  for (const endpoint of ['https://rpc.example.invalid/rpc', 'https://u:p@rpc.example.invalid/', 'https://rpc.example.invalid/?q=1', 'https://rpc.example.invalid/#f',
-    'https://RPC.example.invalid/', 'https://rpc.example.invalid', 'http://203.0.113.7:53550/rpc']) {
-    assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: node.fetch }), { code: 'transport_mismatch' }, endpoint);
-    assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }), { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS root endpoint' }, endpoint);
+  for (const scheme of ['http', 'https']) {
+    const root = `${scheme}://rpc.example.invalid/`;
+    for (const endpoint of [root + 'rpc', root + '?q=1', root + '#f', root.replace('rpc', 'RPC'),
+      root.slice(0, -1), root.replace('rpc', 'u:p@rpc')]) {
+      assert.throws(() => createPassiveListingReader({ endpoint, fetchImpl: node.fetch }), { code: 'transport_mismatch' }, endpoint);
+      assert.throws(() => passiveAdapter(node, { rpcUrl: endpoint }),
+        { code: 'offline-only', message: 'passive SR-2 requires a canonical HTTPS or approved testnet HTTP root endpoint' }, endpoint);
+    }
+    for (const fetchImpl of [undefined, 'TEST-not-a-function']) {
+      assert.throws(() => createPassiveListingReader({ endpoint: root, fetchImpl }), { code: 'transport_mismatch' });
+    }
+    assert.doesNotThrow(() => passiveAdapter(node, { rpcUrl: root }));
+    for (const [identityRecord, code] of [[{ ...RECORD, chainIdentity: 'd'.repeat(64) }, 'tp1_identity_unapproved'],
+      [{ ...RECORD, chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, 'tp1_identity_fixture'], [null, 'tp1_identity_unapproved']]) {
+      assert.throws(() => passiveAdapter(node, { rpcUrl: root, identityRecord }), { code }, String(identityRecord?.chainIdentity));
+    }
+    assert.deepEqual(node.calls, []);
+    const redirected = readerWorld(t, { endpoint: root });
+    redirected.node.respond = () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example.invalid/' } });
+    await refusal(redirected.read());
+    assert.deepEqual(redirected.node.calls, ['getBlockByNumber'], 'the redirected identity read is the only request');
+    assert.deepEqual(redirected.node.requests.map(({ redirect }) => redirect), ['error']);
   }
-  assert.throws(() => createPassiveListingReader({ endpoint: HTTPS_ROOT, fetchImpl: 'TEST-not-a-function' }), { code: 'transport_mismatch' });
-  assert.deepEqual(node.calls, []);
-
-  // The passive adapter admits an https root under the approved identity record; any other record refuses before the endpoint is judged.
-  assert.doesNotThrow(() => passiveAdapter(node, { rpcUrl: HTTPS_ROOT }));
-  for (const [identityRecord, code] of [[{ ...RECORD, chainIdentity: 'd'.repeat(64) }, 'tp1_identity_unapproved'],
-    [{ ...RECORD, chainIdentity: TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES[0] }, 'tp1_identity_fixture'], [null, 'tp1_identity_unapproved']]) {
-    assert.throws(() => passiveAdapter(node, { rpcUrl: HTTPS_ROOT, identityRecord }), { code }, String(identityRecord?.chainIdentity));
-  }
-  assert.deepEqual(node.calls, []);
-
-  const redirected = readerWorld(t);
-  redirected.node.respond = () => new Response(null, { status: 302, headers: { location: 'https://elsewhere.example.invalid/' } });
-  await refusal(redirected.read());
-  assert.deepEqual(redirected.node.calls, ['getBlockByNumber'], 'the redirected identity read is the only request');
-  assert.deepEqual(redirected.node.requests.map(({ redirect }) => redirect), ['error']);
 });
 
 test('close ends the reader: a later read rejects transport_closed', async (t) => {

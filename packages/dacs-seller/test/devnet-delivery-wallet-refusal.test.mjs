@@ -10,6 +10,7 @@ import * as core from '@kynesyslabs/dacs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {anchorFixture} from './helpers/anchor-isolated-fixture.mjs';
+import {ebWorld} from './helpers/effect-boundary-fixture.mjs';
 import {privateModule} from './helpers/private-module.mjs';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
 import {createDevnetDemoDeliveryCapability} from '../src/devnet-demo/native-delivery.mjs';
@@ -92,6 +93,25 @@ for (const restart of [false, true]) test(`a settlement contested while the wall
  assert.equal(w.captured.length,1,'the wallet was asked once and signed nothing');
  const opened=restart?w.open():anchor;
  assert.equal(isProvenUnsignedAbsence(await readNativeDemDelivery(capability(opened),input)),true);
+});
+
+test('a Deliverable CREATE stopped before its signature is signed after the stop, and stays suspended while a signature of it is kept', async (t) => {
+ for (const kept of [false, true]) {
+  const {w,input,capability}=await composed(),eb=await ebWorld(t),{boundary,suspensions}=eb.build();
+  let operationId,walletRequests=0;
+  w.controls.runCreate=Object.assign(async(op,work)=>{
+   operationId=op.operationId;
+   return boundary.withFence(eb.op({operationId,resumesUnsigned:op.resumesUnsigned}),()=>work({guardedSigner:sign=>sign}));
+  },{recordStoppedBeforePass:()=>{}});
+  w.controls.request=async()=>{walletRequests++;return {success:false,error:{code:'internal_error'}};};
+  const submit=()=>submitNativeDemDelivery(capability(w.open()),input).then(()=>null,(error)=>error.code);
+  eb.control.stopped=true;
+  assert.equal(await submit(),'seller_stopped');
+  if(kept)await w.sourceJournal.put('eb/TEST-1',{operationId,state:'signed'});
+  eb.control.stopped=false;
+  assert.equal(await submit(),kept?'seller_stopped':null);
+  assert.deepEqual([(await suspensions.latest(operationId)).state,walletRequests],kept?['suspended',0]:['resumed',1],`signature kept: ${kept}`);
+ }
 });
 
 test('a guarded Deliverable is not published through a wallet that cannot check it right before signing', async () => {
@@ -246,6 +266,7 @@ test('a guarded write withdrawn during the SDK signature\'s own network read is 
   // Stand-ins for the node's answers to the reads the SDK makes inside sign(), after its entry; the write is
   // withdrawn while the fee read is pending.
   demos.nodeCall=async(message)=>{
+   if(message==='getLastBlockNumber')return 1;
    if(message==='getNetworkParameters'){await new Promise(resolve=>setImmediate(resolve));withdrawn=contested;return {networkFee:1,rpcFee:0};}
    return message==='getNetworkInfo'?{forks:{osDenomination:{activated:true}}}:null;
   };
@@ -255,6 +276,7 @@ test('a guarded write withdrawn during the SDK signature\'s own network read is 
    try{const signed=await demos.sign(tx,{nonce:1});return {signed:Boolean(signed.signature?.data)};}catch(error){return {code:error.code};}
   },()=>withdrawn?'TEST withdrawn during the SDK read':true);
   assert.equal(withdrawn,contested,'the SDK made its fee read inside sign()');
+  if(!contested)assert.equal(tx.content.reference_block,1,'the SDK signed at the fixture height');
   assert.deepEqual(result,contested?{code:'not-authorized'}:{signed:true},`contested ${contested}`);
   assert.ok(demos.crypto&&typeof demos.crypto.sign==='function','the wallet keeps its own key after a guarded signature');
  }

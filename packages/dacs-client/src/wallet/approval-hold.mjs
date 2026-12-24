@@ -26,7 +26,8 @@ function readGeneration(revocationGeneration) {
  * private `attempt`. It records `revocationGeneration()` once. `revision()` answers `approvalHash` while the hold is `held` or
  * `taken`, `stopped()` answers exactly false, and `revocationGeneration()` still answers the recorded count; otherwise null. It
  * never throws. `release()` ends a hold still `held` and returns `settle(attempt)`'s promise; a repeat returns that same promise,
- * and a hold already `taken` or `ended` without a release resolves undefined. `settle` must never reject, so neither does `release()`.
+ * and a hold already `taken` or `ended` without a release resolves a frozen `{ released: false }`. `settle` must never reject, so
+ * neither does `release()`.
  */
 export function createApprovalHold({ requestText, attempt, stopped, revocationGeneration, settle }) {
   const recorded = readGeneration(revocationGeneration), approvalHash = sha256Hex(requestText);
@@ -38,7 +39,7 @@ export function createApprovalHold({ requestText, attempt, stopped, revocationGe
   const hold = Object.freeze({ approvalHash, requestText, revision: () => (entry.current() ? approvalHash : null),
     release() {
       if (entry.state === 'held') { entry.state = 'ended'; entry.released = settle(attempt); }
-      return entry.released ?? Promise.resolve(undefined);
+      return entry.released ?? Promise.resolve(Object.freeze({ released: false }));
     },
   });
   holds.set(hold, entry);
@@ -60,7 +61,7 @@ export function takeApprovalHold(hold, owns) {
   return entry.attempt;
 }
 
-/** Ends a hold whose call has settled: `revision()` answers null from now on and `release()` resolves undefined. */
+/** Ends a hold whose call has settled: `revision()` answers null from now on and `release()` resolves `{ released: false }`. */
 export function endApprovalHold(hold) {
   const entry = holds.get(hold);
   if (entry) entry.state = 'ended';

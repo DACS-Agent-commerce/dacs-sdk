@@ -1,10 +1,10 @@
-import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 // Opt-in host-local recovery for the SIMULATED seller adapter. This retains
 // seller-authenticated application context beside the pinned SDK stores. It
 // never obtains a buyer key or reconstructs facts from a cached HTTP answer.
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { isMainThread } from 'node:worker_threads';
@@ -220,6 +220,12 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     function effect(id) {
       const row = get('SELECT value FROM seller_effects WHERE id=?', id);
       return row ? verified(row.value, 'effect', id) : null;
+    }
+    function settlement(id) {
+      const row = get('SELECT * FROM seller_settlements WHERE id=?', id);
+      if (!row) return null;
+      const retained = verified(row.value, 'settlement', id);
+      return row.job === retained.job ? retained : fail('seller_state_corrupt');
     }
     function putEffect(id, value) { run('INSERT INTO seller_effects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value', id, authenticated('effect', id, value)); }
     const buyerCommitment = (buyer) => typeof buyer === 'string' && buyer.length >= 1 && buyer.length <= MAX_BUYER_LENGTH
@@ -526,19 +532,19 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         if (typeof settlementId !== 'string' || settlementId.length < 1 || settlementId.length > 512 || !isCanonicalJobId(jobId)) fail('seller_state_binding_invalid');
         return transaction(() => {
           fence(jobId);
-          const row = get('SELECT * FROM seller_settlements WHERE id=?', settlementId);
-          const previous = row ? verified(row.value, 'settlement', settlementId) : null;
-          if (previous && row.job !== previous.job) fail('seller_state_corrupt');
+          const previous = settlement(settlementId);
           const claims = previous?.claims ?? [], contested = previous?.contested === true;
           const credited = () => !contested && claims.length === 1 && claims[0].jobId === jobId && Number.isSafeInteger(claims[0].phaseIndex);
           if (claim === null) return credited();
           if (!claim || typeof claim !== 'object' || Array.isArray(claim) || !Number.isSafeInteger(claim.phaseIndex) || claim.phaseIndex < 0) fail('seller_state_binding_invalid');
+          // The job of the first claim keeps the payment: another job's claim is refused with nothing written.
+          if (claims.length > 0 && claims[0].jobId !== jobId) return false;
           // A repeat of a kept job and phase keeps its first claim: an SB-2
           // retry may move the observation time, and the receipt store decides.
           const body = clone(claim);
           if (claims.some(c => c.jobId === jobId && c.phaseIndex === body.phaseIndex)) return credited();
-          // A contested id keeps its first two claims as witnesses and grows no
-          // further: no claimant is credited, however many more arrive.
+          // An id contested by two phases of its job keeps both claims as witnesses
+          // and grows no further: neither is credited, however many more arrive.
           if (contested) return false;
           claims.push({ jobId, phaseIndex: body.phaseIndex, claim: body });
           const value = { job: previous?.job ?? jobId, claims, ...(claims.length > 1 ? { contested: true } : {}) };
@@ -547,12 +553,11 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         });
       },
       settlementJob(settlementId) {
-        const row = get('SELECT * FROM seller_settlements WHERE id=?', settlementId);
-        if (!row) return null;
-        const retained = verified(row.value, 'settlement', settlementId);
-        if (row.job !== retained.job) fail('seller_state_corrupt');
-        return retained.contested !== true && retained.claims?.length === 1 && Number.isSafeInteger(retained.claims[0].phaseIndex) ? retained.job : null;
+        const retained = settlement(settlementId);
+        return retained && retained.contested !== true && retained.claims?.length === 1 && Number.isSafeInteger(retained.claims[0].phaseIndex) ? retained.job : null;
       },
+      // The receipt claim that bound the settlement first, whose job keeps the payment, or null.
+      keptSettlementClaim: (settlementId) => settlement(settlementId)?.claims[0].claim ?? null,
       // Whether a verified payment was first claimed for this job, credited or contested.
       settlementBoundTo: (jobId) => Boolean(get('SELECT 1 FROM seller_settlements WHERE job=?', jobId)),
       // A signature leaves signOnce only after its completion record, written

@@ -16,6 +16,7 @@ import { OperationError } from '../src/operations.mjs';
 import { qualificationInputs } from './helpers/qualification-inputs.mjs';
 import { ENDPOINT, sellerWalletWorld, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { jsonResponse, scriptedNode } from './helpers/kit-wallet-session.mjs';
+import { RECORDED_NETWORK_INFO_TEXT } from './helpers/recorded-testnet-node.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 
 const SCRIPT_URL = new URL('../../../scripts/node-qualification-record.mjs', import.meta.url);
@@ -180,10 +181,10 @@ test('a crash before the node record is linked leaves no record, and a fresh ret
   assert.equal((await record(readObservation, clock, lost, 'TEST-invocation-2')).outcome, 'created', 'the rerun after power loss creates the record');
 });
 
-// A scripted read-only TP-1 node at the command's root; `networkInfo` answers getNetworkInfo with the reviewed version.
+// A scripted read-only TP-1 node at the command's root; `networkInfo` answers getNetworkInfo as recorded from the testnet node.
 function commandNode() {
   const node = scriptedNode();
-  node.networkInfo = () => nodeAnswer({ nodeVersion: { name: 'TEST-node', version: RECORDED_REVIEWED_BUILD.reportedVersion, commit: RECORDED_REVIEWED_BUILD.commit, dirty: true } });
+  node.networkInfo = () => jsonResponse(RECORDED_NETWORK_INFO_TEXT);
   node.blocks = () => undefined;
   node.intercept = ({ call }) => (call.message === 'getNetworkInfo' ? node.networkInfo() : node.blocks(call));
   return node;
@@ -347,7 +348,8 @@ async function commandWithRecordDirectory(t, change) {
   const commandUrl = `${SCRIPT_URL.href}?record-directory=${instances}`;
   const qualification = readFileSync(qualificationModule, 'utf8')
     .replace(/^const RECORD_DIRECTORY = .*;$/m, () => `const RECORD_DIRECTORY = new URL(${JSON.stringify(pathToFileURL(`${directory}/`).href)});`);
-  const command = readFileSync(SCRIPT_URL, 'utf8').replace('"@kynesyslabs/dacs-seller/src/devnet-demo/deployment-qualification.mjs"', () => JSON.stringify(qualificationUrl));
+  const command = readFileSync(SCRIPT_URL, 'utf8').replace('"../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs"', () => JSON.stringify(qualificationUrl));
+  assert.ok(command.includes(JSON.stringify(qualificationUrl)), 'the command imports the copy of the qualification module that reads this record directory');
   register(LOAD_HOOK, { data: { sources: [[qualificationUrl, qualification], [commandUrl, command]] } });
   return (await import(commandUrl)).main;
 }

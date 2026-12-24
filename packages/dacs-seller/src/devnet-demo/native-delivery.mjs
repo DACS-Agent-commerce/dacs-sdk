@@ -70,7 +70,9 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
     reconcile:async(input)=>{
       const value=await read(input);
       // A refused CREATE that can no longer be included is as absent as one that was never signed; every other refusal stays indeterminate.
-      return value.status==='present' ? {status:'complete',reconciliationId:value.receipt.transactionRef.value,observedAt:value.receipt.blockRef.timestamp} : {status:value.status==='absent'||isDeadRefusedCreate(value)?'absent':'indeterminate',reason:value.reason};
+      // The block's number goes with its time: the runner orders the delivery by it, not by the seller's clock.
+      const height=value.receipt?.blockRef?.height;
+      return value.status==='present' ? {status:'complete',reconciliationId:value.receipt.transactionRef.value,observedAt:value.receipt.blockRef.timestamp,...(height===undefined?{}:{blockNumber:Number(height)})} : {status:value.status==='absent'||isDeadRefusedCreate(value)?'absent':'indeterminate',reason:value.reason};
     },
     read,
     verifyReceipt:async(input)=>{

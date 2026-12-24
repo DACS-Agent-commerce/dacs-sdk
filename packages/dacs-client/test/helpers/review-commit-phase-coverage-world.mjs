@@ -24,6 +24,7 @@ import { createSellerTransportClientAuth } from './legacy-seller-client-auth.mjs
 import { createSellerTransportStore, createSellerTransportServerAuth } from '../../../dacs-seller/src/dacs/seller-transport-auth.mjs';
 import { buildUnsignedIdentityBundle, attachIdentityPresentation } from '../../src/dacs/listing.mjs';
 import { planAgreement, exchangeAgreement, listingPin } from '../../src/dacs/purchase-protocol.mjs';
+import { acceptingProposalResultGate } from './accepting-proposal-result-gate.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
 import { fixtureListing } from '../fixtures/listings.mjs';
 
@@ -137,8 +138,9 @@ export async function phaseWorld(t, { create = createSellerAgent, nativeEvidence
   const sellerSide = client
     ? { propose: (input) => client.propose(input), agreementState: (identity) => client.agreementState(identity) }
     : { propose: (input) => agent.receiveProposal(input), agreementState: (identity) => agent.agreementState(identity) };
+  const agreementSignature = buyer.signHex(planned.agreementMessage);
   await exchangeAgreement({ plan: planned.plan, draft: planned.draft, buyerClaim: buyer.claim, buyerBundle,
-    agreementSignature: buyer.signHex(planned.agreementMessage), anchorSignature: buyer.signHex(planned.anchorMessage),
+    agreementSignature, anchorSignature: buyer.signHex(planned.anchorMessage), proposalResultGate: acceptingProposalResultGate({ plan: planned.plan, agreementSignature }),
     seller: sellerSide, anchors: refusedAnchors, retainTransportIdentity: () => {},
     anchorAdapter: {
       anchorAgreement: async (input) => { agreement = clone(input.artifact); return { disposition: 'submitted' }; },

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
 
 import {
-  DEMOS_HISTORY_MAX_PAGE_SIZE,
   DemosChainIdentityError,
   canonicalWalletSpendWalletV1,
+  decodeDemosUnknownTransactionStatus,
   observePayDemTransferCore,
   type DemosTransferObservation,
   type WalletSpendAuthorityDependenciesV1,
@@ -26,31 +26,18 @@ export interface DacsWalletSpendDemosReaderV1 {
     observation: Readonly<DemosTransferObservation>;
     record?: unknown;
   }>>;
-  /** The policy wallet's highest confirmed account nonce. An answer that is not one is refused, never read as 0. */
-  readAccountNonce(): Promise<number>;
-  /** The nonce the wallet's next transfer signs with: the confirmed account nonce plus one. */
+  /** The nonce the wallet's next transfer signs with: the confirmed account nonce plus one. An answer that is
+   * not a nonce is refused, never read as 0. */
   plannedTransferNonce(): Promise<number>;
-  /** The node's `getTxByHash` answer for `txHash`, unparsed. */
-  readRecord(txHash: string): Promise<unknown>;
-  /**
-   * The hash and block number of the wallet's one own confirmed transaction at `nonce` on its newest
-   * history page, or undefined when the page does not show exactly one. They only locate the
-   * transaction; the caller reads its record back and requires the same block before deciding anything.
-   */
-  findTransactionAtNonce(nonce: number): Promise<DemosHistorySlot | undefined>;
 }
 
-/** The own history row that took a nonce. */
-export type DemosHistorySlot = Readonly<{ hash: string; blockNumber: number }>;
-
 const RECORD_ANSWER_BYTES = 64 * 1024;
-/** A block or a history page lists many transactions, so it gets a larger limit than a record. */
+/** A block lists many transactions, so it gets a larger limit than a record. */
 const LIST_ANSWER_BYTES = 4 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 5_000;
 const MAX_TIMEOUT_MS = 30_000;
 const OS_PER_DEM = 1_000_000_000n;
 const AMOUNT_RE = /^(?:0|[1-9][0-9]*)$/;
-const TX_HASH_RE = /^[0-9a-f]{64}$/;
 const RESPONSE_INVALID = "wallet-spend-demos-rpc-response-invalid";
 const RESPONSE_TOO_LARGE = "wallet-spend-demos-rpc-response-too-large";
 
@@ -67,52 +54,9 @@ function nodeNonce(value: unknown): number | null {
   return typeof nonce === "number" && Number.isSafeInteger(nonce) && nonce >= 0 ? nonce : null;
 }
 
-/** A Demos account as `0x` and 64 lowercase hex digits, or null. */
-function demosAccount(value: unknown): string | null {
-  const account = canonicalWalletSpendWalletV1(value);
-  return account?.length === 66 ? account : null;
-}
-
-/**
- * One history row of `wallet`: "skip" when it says nothing about the wallet's nonce (a failed row, or
- * another readable payer), the own confirmed row's nonce, hash and block number, or "unknown" for
- * anything else, which makes the whole page unknown. The payer is `from_ed25519_address` when present,
- * else `from`.
- */
-function slotRow(row: unknown, wallet: string): "skip" | "unknown" | (DemosHistorySlot & Readonly<{ nonce: number }>) {
-  if (!isObject(row) || (row.status !== "confirmed" && row.status !== "failed")) return "unknown";
-  if (row.status === "failed") return "skip";
-  if (!isObject(row.content)) return "unknown";
-  const { content } = row;
-  const payer = demosAccount(content.from_ed25519_address === undefined ? content.from : content.from_ed25519_address);
-  if (payer === null) return "unknown";
-  if (payer !== wallet) return "skip";
-  const nonce = nodeNonce(content.nonce);
-  const blockNumber = row.blockNumber;
-  if (demosAccount(content.from) !== wallet || typeof blockNumber !== "number" || !Number.isSafeInteger(blockNumber) ||
-      blockNumber < 0 || typeof row.hash !== "string" || !TX_HASH_RE.test(row.hash) || nonce === null) {
-    return "unknown";
-  }
-  return { nonce, hash: row.hash, blockNumber };
-}
-
-/** The one own row at `nonce` on a page whose own rows are newest first by nonce, else undefined. */
-function ownRowAtNonce(page: readonly unknown[], wallet: string, nonce: number): DemosHistorySlot | undefined {
-  let found: DemosHistorySlot | undefined;
-  let last = Number.POSITIVE_INFINITY;
-  for (const row of page) {
-    const slot = slotRow(row, wallet);
-    if (slot === "unknown") return undefined;
-    if (slot === "skip") continue;
-    if (slot.nonce > last || (slot.nonce === nonce && found !== undefined)) return undefined;
-    last = slot.nonce;
-    if (slot.nonce === nonce) found = { hash: slot.hash, blockNumber: slot.blockNumber };
-  }
-  return found;
-}
-
-/** The live node's two not-found replies to `getTransactionStatus`, with exactly these two members. */
+/** The node's not-found replies to `getTransactionStatus`: the standard unknown envelopes and the older two-member error/null envelopes. */
 function isNotFoundEnvelope(envelope: Record<string, unknown>): boolean {
+  if (decodeDemosUnknownTransactionStatus(envelope) !== null) return true;
   return Object.keys(envelope).length === 2 && Object.hasOwn(envelope, "response") &&
     ((envelope.result === 400 && envelope.response === "error") ||
       (envelope.result === 404 && envelope.response === null));
@@ -173,7 +117,7 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
   }
 
   /** One `nodeCall`, bounded in size and time. Only `{result: 200, response}` is an answer, except the
-   * two not-found replies to `getTransactionStatus`, which become `{state: "not-found"}`. */
+   * not-found replies to `getTransactionStatus`, which become `{state: "not-found"}`. */
   async function nodeCall(message: string, data: Readonly<Record<string, unknown>>, maximumBytes: number) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -199,7 +143,10 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
       } catch {
         return invalid();
       }
-      if (message === "getTransactionStatus" && isNotFoundEnvelope(envelope)) return { state: "not-found" };
+      if (message === "getTransactionStatus") {
+        if (isNotFoundEnvelope(envelope)) return { state: "not-found" };
+        if (envelope.result === 200 && isObject(envelope.response) && envelope.response.state === "unknown") invalid();
+      }
       if (envelope.result !== 200 || !Object.hasOwn(envelope, "response")) invalid();
       return envelope.response;
     } catch (error) {
@@ -256,27 +203,16 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
     return Object.freeze(record === undefined ? { observation } : { observation, record: record.value });
   }
 
-  async function readAccountNonce(): Promise<number> {
+  async function plannedTransferNonce(): Promise<number> {
     const answer = await nodeCall("getAddressNonce", { address: policy.wallet }, RECORD_ANSWER_BYTES);
     // A node answers with the nonce itself or with `{ nonce }`; a missing member is never read as 0.
-    return nodeNonce(isObject(answer) ? answer.nonce : answer) ?? invalid();
-  }
-
-  async function findTransactionAtNonce(nonce: number): Promise<DemosHistorySlot | undefined> {
-    const page = await nodeCall("getTransactionHistory", {
-      address: policy.wallet, type: "all", start: 0, limit: DEMOS_HISTORY_MAX_PAGE_SIZE,
-    }, LIST_ANSWER_BYTES);
-    if (!Array.isArray(page) || page.length > DEMOS_HISTORY_MAX_PAGE_SIZE) return invalid();
-    return ownRowAtNonce(page, policy.wallet, nonce);
+    return (nodeNonce(isObject(answer) ? answer.nonce : answer) ?? invalid()) + 1;
   }
 
   return Object.freeze({
     assertNetwork,
     readBalance,
     observeTransfer,
-    readAccountNonce,
-    plannedTransferNonce: async () => (await readAccountNonce()) + 1,
-    readRecord: (txHash: string) => nodeCall("getTxByHash", { hash: txHash }, RECORD_ANSWER_BYTES),
-    findTransactionAtNonce,
+    plannedTransferNonce,
   });
 }

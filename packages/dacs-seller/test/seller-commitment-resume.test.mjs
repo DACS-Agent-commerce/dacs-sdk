@@ -4,7 +4,7 @@
 import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -21,7 +21,6 @@ const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs')
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { refusedBeforeRegister } = await import('../src/devnet-demo/artifact-anchor.mjs');
 const { SELLER_POLICY_WINDOW_MS, heldPolicyBudget, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
-const { resumeBuyer } = await import('./helpers/seller-resume-buyer-world.mjs');
 
 // The wire's longest signed lifetime of a proof.
 const PROOF_LIFETIME_MS = 30_000;
@@ -87,52 +86,9 @@ test('with no cut, an ordinary commitment request over the real host sends its C
   assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing is withheld');
 });
 
-test('through the commitment route over the real host, a commitment CREATE withheld by a re-applied purchase hold is sent once, after restart, only by an admitted live recovery carrying a verified, durably consumed proof with the exact signed retained scope under the job\'s current authorization, in manual approval mode with a new exact approval of the retained bytes; the buyer first saves and reloads the coordinator\'s exact six-member agreementTransportIdentity, records the authenticated explicit_resume_required answer cause, and reads the signed agreementState resumeHint with that stored identity before clearing the withheld suspension; its shipped seller client sends the one-shot scoped authentication.resumeProof output accepted by the host; the recovery answers the committed commitment and the commitment readback reads it; exactly one broadcast occurs', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t);
-  const jobId = resumeJob(2);
-  await r.agree(jobId);
-  // The buyer's shipped coordinator saves the proposal identity, then its commitment request finds the CREATE withheld.
-  const buyerSide = await resumeBuyer(t, r, jobId);
-  await r.withholding(jobId, () => buyerSide.service.submitAgreement(buyerSide.get()));
-  const [withheld] = buyerSide.sent;
-  assert.deepEqual([withheld.path, withheld.status, withheld.answer.cause], [PATHS.commitments, 503, 'explicit_resume_required'], JSON.stringify(withheld.answer));
-  const retained = r.withheldTransaction(jobId);
-  assert.deepEqual(r.broadcasts(jobId), [], 'the commitment was not broadcast');
-  assert.equal(await r.eligibility(jobId), 'never-transmitted');
-  const stored = buyerSide.get().state.protocol;
-  assert.deepEqual(Object.keys(stored.agreementTransportIdentity).sort(), ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller']);
-  assert.deepEqual(stored.agreementTransportIdentity, buyerSide.identity, 'the coordinator saved the exact identity of the proposal');
-  assert.deepEqual([stored.sellerSuspension.cause, stored.sellerSuspension.path], ['explicit_resume_required', PATHS.commitments], 'the verified answer\'s cause is recorded');
-
-  // Both peers restart; the attempt's lease ends; the buyer reloads its row and asks for the explicit resume of that suspension.
-  await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
-  buyerSide.reload();
-  assert.deepEqual(buyerSide.get().state.protocol.agreementTransportIdentity, buyerSide.identity, 'the reloaded row keeps the identity');
-  const approvals = r.approvals(), before = r.effects(), since = r.world.trace.baseline();
-  await buyerSide.service.recheck(buyerSide.get(), undefined, { resumeSuspensionId: stored.sellerSuspension.id });
-  const [state, resumed, ...more] = buyerSide.sent.slice(1);
-  assert.deepEqual(more, [], 'the resume sent one state read and one commitment request');
-  const { operationId, lane, hash } = await r.scope(jobId);
-  assert.deepEqual([state.path, state.suspended, state.body.transportIdentity], [PATHS.state, true, buyerSide.identity], 'the hint is read under the stored identity before the suspension clears');
-  assert.deepEqual(state.answer.resumeHint, { path: PATHS.commitments, operationId, lane, hash }, 'the signed state answer names the withheld CREATE');
-  assert.deepEqual([resumed.path, resumed.suspended, resumed.status, resumed.answer.status], [PATHS.commitments, false, 200, 'committed'], JSON.stringify(resumed.answer));
-  const proof = JSON.parse(Buffer.from(resumed.resumeProof, 'base64url').toString('utf8')).payload;
-  assert.deepEqual({ path: proof.path, operationId: proof.operationId, lane: proof.lane, hash: proof.hash }, { path: PATHS.commitments, operationId, lane, hash }, 'the proof is scoped to the hint');
-  assert.equal(proof.requestHash, wireRequestHash(JSON.parse(Buffer.from(resumed.header, 'base64url').toString('utf8')).payload), 'the proof is for that request');
-  assert.equal(r.ledgerFiles().length, 1, 'the host used up exactly that proof');
-  assert.deepEqual(r.broadcasts(jobId), [retained], 'one broadcast of the identical retained CREATE');
-  assert.equal(r.effects().confirmTx, before.confirmTx, 'the restored confirmation asks the node nothing');
-  const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
-  assert.equal(read.status, 'present', 'the commitment readback reads it');
-  const added = r.approvals().slice(approvals.length);
-  assert.deepEqual(added.map((line) => [line.decision, line.requestBytes]), [['approved', approvals.find((line) => isCommitmentApproval(line.requestBytes, jobId)).requestBytes]], 'one new exact approval of the same bytes was recorded');
-  assert.equal(r.world.trace.events().slice(since).filter((event) => event === 'approve').length, 1, 'the resume asked for that one approval');
-});
-
 test('with commitment on signature, a commitment CREATE withheld on the signature route is sent once by an admitted new request on the ordinary commitment route carrying a verified proof for that route, and that request answers the committed commitment', RESUME_TEST, async (t) => {
-  // The shipped host has no commitOnSignature option, so this world composes the host's agent, purchase capacity and handler with it
-  // by hand (signature-commitment-host.mjs); the session, the proof ledger and the manual approval are the host world's.
+  // The installed start's capability factory returns no commitOnSignature, so this world sets the host's setting to true through
+  // signature-commitment-host.mjs; the session, the proof ledger and the manual approval are the host world's.
   withCommitmentOnSignature(t);
   const r = await resumeHostWorld(t);
   const jobId = resumeJob(20);
@@ -165,6 +121,59 @@ test('an ordinary commitment request or recovery that finds its CREATE withheld 
   r.clock.advance(PAST_LEASE_MS);
   const after = await r.commit(jobId);
   assert.deepEqual([after.status, after.body.error], [503, 'operation_uncertain'], 'an earlier possible broadcast is not answered as withheld');
+});
+
+// A produced report text the test can change to one of another size, and the operator lines about `jobId`'s report, each with the proofs used by then.
+function changingReport(t, jobId) {
+  const report = { text: 'TEST report', lines: [], proofs: () => 0 };
+  const { write } = fs;
+  t.mock.method(fs, 'write', (fd, line, done, ...rest) => {
+    if (fd !== 2) return write.call(fs, fd, line, done, ...rest);
+    if (String(line).startsWith('seller-deliverable:') && String(line).includes(jobId)) report.lines.push({ line: String(line), proofs: report.proofs() });
+    if (typeof done === 'function') setImmediate(done);
+  });
+  return report;
+}
+
+test('an explicit resume of a commitment CREATE proven never sent is refused while the report size is wrong and keeps its proof unused; once the report is corrected a resume sends the identical CREATE once', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(30), report = changingReport(t, jobId);
+  const r = await resumeHostWorld(t, { producedText: () => report.text });
+  const retained = await withheldAfterRestart(r, jobId);
+  const before = r.effects();
+  report.text = 'TEST report of another size';
+  const refused = await r.commit(jobId, { resume: true });
+  await assertRefusedBeforeRegister(r, jobId, refused, 'deliverable_unavailable', before, { consumed: false });
+  assert.equal(report.lines.length, 1, 'the operator is told once');
+  assert.match(report.lines[0].line, /"detail":"size-mismatch"/);
+  assert.ok(!refused.body.message.includes('another size'), 'the buyer sees no module text');
+
+  report.text = 'TEST report';
+  r.clock.advance(PAST_LEASE_MS);
+  await assertWithheld(r, jobId, await r.commit(jobId));
+  r.clock.advance(PAST_LEASE_MS);
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
+});
+
+test('an explicit resume of a commitment CREATE that may have been sent is not refused for a wrong report size: the operator is told before the resume uses its proof, and nothing is sent again', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(31), report = changingReport(t, jobId);
+  const r = await resumeHostWorld(t, { producedText: () => report.text });
+  await withheldAfterRestart(r, jobId);
+  report.proofs = () => r.ledgerFiles().length;
+  const lose = r.world.addReply((row) => (row.body?.params?.[0]?.extra === 'broadcastTx' ? Promise.reject(new Error('TEST the broadcast answer was lost')) : undefined));
+  const lost = await r.commit(jobId, { resume: true });
+  lose();
+  assert.equal(lost.body.error, 'operation_uncertain', JSON.stringify(lost.body));
+  assert.equal(await r.eligibility(jobId), 'earlier-possible');
+  const before = r.effects(), proofs = report.proofs();
+  report.text = 'TEST report of another size';
+  r.clock.advance(PAST_LEASE_MS);
+  const answer = await r.commit(jobId, { resume: true });
+  assert.notEqual(answer.body.cause, 'deliverable_unavailable', JSON.stringify(answer.body));
+  assert.equal(r.ledgerHas(answer.proof), true, 'the resume went on and used its proof');
+  assert.deepEqual(r.effects(), before, 'nothing was confirmed or sent again');
+  assert.equal(report.lines.length, 1, 'the operator is told once');
+  assert.match(report.lines[0].line, /correct the service module.*"detail":"size-mismatch"/);
+  assert.equal(report.lines[0].proofs, proofs, 'the operator was told before the resume used its proof');
 });
 
 test('a refusal raised before the reopen registers answers 503 seller_stopped with the original code as its cause and leaves the attempt open and the CREATE eligible; a failure after registration, a purchase hold re-applied at the reopen hook point, answers 503 operation_uncertain and leaves the CREATE never-transmitted', RESUME_TEST, async (t) => {

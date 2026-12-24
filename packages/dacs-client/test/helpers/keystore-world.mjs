@@ -59,7 +59,10 @@ export async function keystoreWorld(t, keystorePath, input = {}) {
   return Object.assign(w, { passOwner });
 }
 
-/** Counts the key signatures of the session's SDK instance (`inner`, source authentication included) and those made inside its SDK sign (`inSign`). */
+/**
+ * Counts the key signatures of the session's SDK instance (`inner`, source authentication included) and those made inside its SDK sign (`inSign`).
+ * While `held` is a pending promise, an SDK sign that has signed returns only once it resolves.
+ */
 export async function buildCountingSigns(t, w) {
   const { Demos } = await (await import('../../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
   const connect = Demos.prototype.connectWallet;
@@ -71,7 +74,7 @@ export async function buildCountingSigns(t, w) {
   t.mock.method(sdkCrypto, 'sign', function spyInner(...args) { counts.inner += 1; return Reflect.apply(innerSign, this, args); });
   t.mock.method(proto, 'sign', async function spySign(...args) {
     const before = counts.inner;
-    try { return await Reflect.apply(sign, this, args); } finally { counts.inSign += counts.inner - before; }
+    try { return await Reflect.apply(sign, this, args); } finally { counts.inSign += counts.inner - before; await counts.held; }
   });
   return counts;
 }

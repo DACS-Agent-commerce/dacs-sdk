@@ -8,7 +8,7 @@ import boundedTransport from "../../scripts/bounded-npm-http.cjs";
 
 const { NPM_JSON_MAX_ENTRIES, NPM_METADATA_MAX_BYTES } = boundedTransport;
 const NAME = "@kynesyslabs/dacs";
-const VERSION = "0.1.0-alpha.1";
+const VERSION = "0.1.0-alpha.2";
 const INTEGRITY = "sha512-ZmFrZSBpbnRlZ3JpdHkgZm9yIHJlYWRlciB0ZXN0cw==";
 const TARBALL = `${REGISTRY_ORIGIN}/${NAME}/-/dacs-${VERSION}.tgz`;
 const ONE_MEBIBYTE = 1024 * 1024;
@@ -138,11 +138,11 @@ test("malformed JSON, a wrong name or version, a missing integrity or a non-cano
   const bad = {
     "malformed JSON": "{",
     "wrong name": versionDocument({ name: "@kynesyslabs/other" }),
-    "wrong version": versionDocument({ version: "0.1.0-alpha.2" }),
+    "wrong version": versionDocument({ version: "0.1.0-alpha.3" }),
     "missing integrity": versionDocument({ dist: { tarball: TARBALL } }),
     "integrity of another algorithm": versionDocument({ dist: { integrity: "sha1-abc", tarball: TARBALL } }),
     "tarball on another host": versionDocument({ dist: { integrity: INTEGRITY, tarball: `https://example.invalid/${NAME}/-/dacs-${VERSION}.tgz` } }),
-    "tarball of another version": versionDocument({ dist: { integrity: INTEGRITY, tarball: `${REGISTRY_ORIGIN}/${NAME}/-/dacs-0.1.0-alpha.2.tgz` } }),
+    "tarball of another version": versionDocument({ dist: { integrity: INTEGRITY, tarball: `${REGISTRY_ORIGIN}/${NAME}/-/dacs-0.1.0-alpha.3.tgz` } }),
     "no dist": versionDocument({ dist: undefined }),
     "a JSON array": [],
   };

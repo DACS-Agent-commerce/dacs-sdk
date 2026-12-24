@@ -53,7 +53,8 @@ const ACCOUNTING_TABLES = ['peer_effects', 'kit_reservations'];
 /** The world's clock starts here; a session delegation lasts `DELEGATION_MS` from it, and the Agreement deadline is later still. */
 export { T0, DELEGATION_MS };
 const clone = (value) => structuredClone(value);
-const demToOs = (amount) => { const [whole, fraction = ''] = amount.split('.'); return (BigInt(whole) * 10n ** 9n + BigInt(fraction.padEnd(9, '0'))).toString(); };
+/** The amount in OS (10^9 per DEM) of a DEM amount string such as `'2.5'`. */
+export const demToOs = (amount) => { const [whole, fraction = ''] = amount.split('.'); return (BigInt(whole) * 10n ** 9n + BigInt(fraction.padEnd(9, '0'))).toString(); };
 const walletOf = (tag) => { const wallet = testWallet(tag); return { ...wallet, sign: wallet.signBytes, signWallet: (message) => `0x${wallet.signBytes(Buffer.from(message)).toString('hex')}` }; };
 // The same shape for a signer `{ claim, signBytes }` the caller holds.
 const keyOf = ({ claim, signBytes }) => ({ claim, address: addressForClaim(claim), signBytes, sign: signBytes, signWallet: (message) => `0x${Buffer.from(signBytes(Buffer.from(message))).toString('hex')}` });
@@ -74,6 +75,7 @@ let jobSequence = 0;
  *
  * `faults.walletSignature`, `faults.walletBroadcast` and `faults.responseSignature` each fail that many next steps
  * (the wallet faults fail before the step, so nothing is signed or sent). `hold(point)` stops the seller after that step until `release()`.
+ * The wallet journal gives a wallet call 10 seconds; `walletTimeoutMs` sets another limit, for a hold of a wallet step that lasts longer.
  *
  * What the seller really did: `counts` (evidence, wallet, broadcast and response signatures, plus `resends` of an accepted CREATE the node
  * does not show yet and the `rpcSignatures` that authenticated each resend), `evidenceCreates`, `deliverableWrites`,
@@ -111,14 +113,37 @@ let jobSequence = 0;
  * `startAt` (default `T0`) is the clock's first reading and the time the Listing and the session delegation start from; with
  * `ticking` the clock also moves with real time from the world's start.
  *
+ * With `stampedAt(kind, now)` each block carries that time (see `scriptedDemosNode`) and the host's clock no longer follows the
+ * blocks. `setClock(ms)` sets the host's clock, also back; what `performance.now` reads stays as it is. `deadlineSecAfterCommit` is the
+ * Listing's term, by default a second longer than the delegation.
+ *
  * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
  * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
  * hostAdvancedMs })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
  * the capabilities carry the port and its own artifact anchor and no payment-evidence pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
+ *
+ * Without `walletSession`, `startHost({ dataDirectory, buildCapabilities })` (default `startSellerHost`) starts each host. With
+ * `listingNotAfterMs` the Listing's validity ends `listingNotAfterMs` after `startAt`; without it the Listing has no end. `priceDem`
+ * (default `'2.5'`) is the Listing's price. With
+ * `vettedContext` (`'seller'` or `'independent'`) the seller's context provider answers a buyer's context request with the full
+ * Agreement input over the presentation the request carries and both parties' Vet records, the seller's own record signed by the seller
+ * or by a separate verifier; without it, with a fixed present answer. A buyer that
+ * reaches the host through another route than its direct challenge route hands the identity bundle it presented to
+ * `takeBuyerBundle(jobId, bundle)`, and the Agreement it finalized with the seller to `takeAgreement(jobId, plan, contributions)`,
+ * which finalizes it as `purchase()` does, keeps it under the job's Agreement address and resolves with a copy. Each refuses, with a
+ * `TEST` error and no change, a second, different value for the job; `takeAgreement` also refuses contributions the finalize refuses
+ * or an Agreement whose hash is not the plan's. `inputOf(jobId)` resolves with a copy of the job's vetted Agreement input, and
+ * `agreementOf(jobId)` is a copy of the Agreement kept for the job, or undefined.
+ *
+ * With `sourceBinding` (`{ network, chainIdentity, transportBinding }`, without `walletSession`) the seller's artifact anchor and its
+ * payment-evidence CREATEs name that network and chain and bind that source, so a buyer whose source has those pins can verify them;
+ * without it the anchor keeps its local-only pins and the evidence CREATEs carry no binding.
  */
 export async function nativePaymentWorld(t, worldOptions = {}) {
-  const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false } = worldOptions;
+  const { directories = null, retained = null, onEvent = () => {}, contextSessionState = null, walletSession = null, startAt = T0, ticking = false,
+    startHost = startSellerHost, listingNotAfterMs, vettedContext = null, sourceBinding = null, stampedAt = null, deadlineSecAfterCommit = DELEGATION_MS / 1000 + 1,
+    priceDem = PRICE_DEM } = worldOptions;
   const publishSignedCreates = Object.hasOwn(worldOptions, 'publishSignedCreates') ? worldOptions.publishSignedCreates : true;
   let afterPaymentObservation = worldOptions.afterPaymentObservation ?? null;
   const sellerKey = walletSession === null ? walletOf(17) : keyOf(walletSession.signer);
@@ -129,9 +154,10 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // also moves with real time from the world's start.
   let node = null;
   const realStart = Date.now(), elapsed = () => (ticking ? Date.now() - realStart : 0);
-  const clock = () => Math.max(wallClock + elapsed(), node?.latestBlockMs() ?? 0);
-  node = scriptedDemosNode(clock, { onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
+  const clock = () => Math.max(wallClock + elapsed(), stampedAt === null ? node?.latestBlockMs() ?? 0 : 0);
+  node = scriptedDemosNode(clock, { stampedAt, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
   const advance = (milliseconds) => { wallClock = clock() - elapsed() + milliseconds; advancedMs += milliseconds; };
+  const setClock = (milliseconds) => { wallClock = milliseconds - elapsed(); };
   // The wire times an admission with `performance.now`, which moves forward with the world's clock.
   const monotonicNow = performance.now.bind(performance);
   mock.method(performance, 'now', () => monotonicNow() + advancedMs);
@@ -141,7 +167,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey, now: clock });
   const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, startAt - 1000), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'native-payment-wire', listingVersion: 1, title: 'Native payment report', description: 'A paid report delivered through the wire handler.',
-    category: 'services.market-report', tags: ['native'], priceDem: PRICE_DEM, notBefore: startAt - 60000, deadlineSecAfterCommit: DELEGATION_MS / 1000 + 1 });
+    category: 'services.market-report', tags: ['native'], priceDem, notBefore: startAt - 60000, deadlineSecAfterCommit,
+    ...(listingNotAfterMs === undefined ? {} : { notAfter: startAt + listingNotAfterMs }) });
   delete draft.offering.deliverable.schemaUrl;
   const pinOf = (listing) => ({ listingId: listing.listingId, version: listing.listingVersion, contentHash: core.contentHash(listing) });
   const produce = createDevnetPurchasedReportProducer({ producer: sellerKey.claim, produce: () => 'A report bought through the wire handler.' });
@@ -152,7 +179,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
-  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature` and `walletBroadcast`.
+  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature`, `walletSend`
+  // (before the node receives anything), `walletBroadcast` and `deliverableBlock`.
   const holds = new Map();
   const hold = (point) => {
     const held = {};
@@ -202,9 +230,27 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     }
     return clone(inputs.get(jobId));
   };
+  // Keeps `value` under `key` in `records` once; another value for the same key is refused with `TEST` and changes nothing.
+  const keepOnce = (records, key, value, what) => {
+    if (records.has(key) && core.canonicalize(records.get(key)) !== core.canonicalize(value)) throw new Error(`TEST another ${what} is already kept for ${key}`);
+    records.set(key, clone(value));
+    return clone(value);
+  };
+  const takeBuyerBundle = (jobId, bundle) => { keepOnce(buyerBundles, jobId, bundle, 'buyer bundle'); };
+  const takeAgreement = async (jobId, plan, contributions) => {
+    let finalized;
+    try { finalized = await core.finalizeFixedPriceAgreementContributions(plan, contributions, seller.contributionVerifier); } catch (cause) {
+      throw new Error('TEST the Agreement contributions do not finalize', { cause });
+    }
+    if (core.contentHash(finalized) !== plan.agreementHash) throw new Error('TEST the finalized Agreement is not the plan\'s');
+    return keepOnce(agreements, core.fixedPriceAgreementLogicalAddress(jobId), finalized, 'Agreement');
+  };
+  const agreementOf = (jobId) => { const kept = agreements.get(core.fixedPriceAgreementLogicalAddress(jobId)); return kept === undefined ? undefined : clone(kept); };
   // A test stand-in: Agreements are read back from `agreements`, not from the node, and carry a made-up transaction reference.
+  // While `agreementReads.hide` is set, a read of a logical address it accepts finds nothing.
+  const agreementReads = { hide: null };
   const agreementAnchor = { source: 'TEST-native-payment-wire/agreement',
-    readAgreement: async ({ logicalAddress }) => (agreements.has(logicalAddress)
+    readAgreement: async ({ logicalAddress }) => (agreements.has(logicalAddress) && !agreementReads.hide?.(logicalAddress)
       ? { disposition: 'present', artifact: clone(agreements.get(logicalAddress)), ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: core.contentHash(agreements.get(logicalAddress)) },
         native: { source: 'TEST-native-payment-wire/agreement', evidenceMode: 'TEST-scripted', nativeAddress: 'TEST-native-agreement', txRef: { kind: 'demos', txHash: 'c3'.repeat(32), blockNumber: 1 } } }
       : { disposition: 'absent', reason: 'TEST not anchored' }) };
@@ -225,7 +271,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // Over the production port the port's own anchor does all of this, and none of it is built.
   let anchors, anchorJournals = [], artifactAnchor = null;
   if (walletSession === null) {
-    anchors = await anchorFixture({ writer: { claim: sellerKey.claim, sign: sellerKey.sign }, now: clock,
+    const pinned = sourceBinding === null ? {} : { pins: { network: sourceBinding.network, chainIdentity: sourceBinding.chainIdentity }, transportBinding: sourceBinding.transportBinding };
+    anchors = await anchorFixture({ writer: { claim: sellerKey.claim, sign: sellerKey.sign }, now: clock, ...pinned,
       artifactKinds: ['FinalityCommitmentRecord', 'CompositeVerificationRecord', 'Deliverable', 'SettlementEvidence'],
       signRpc: async () => { counts.rpcSignatures++; return 'TEST rpc authentication'; } });
     // The one resend of an accepted CREATE the node does not show yet: the stored bytes go to the node again, which keeps them once per nonce.
@@ -238,12 +285,15 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     anchors.controls.reader = { read: (address, options) => readerFor(options?.expectedArtifactKind).read(address, options),
       verifyReceipt: (input) => readerFor(input.artifactKind).verifyReceipt(input) };
     anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(sellerKey.address), require_reply: false, extra: null });
-    anchors.source.binding = async ({ hash }) => ({ disposition: node.hasTransaction(hash) ? 'included' : 'absent' });
+    anchors.source.binding = async ({ hash }) => (node.hasTransaction(hash) ? { disposition: 'included' } : { disposition: 'pending', tries: { count: 0, nextAt: 0 } });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
+    if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
       node.apply(signed);
+      if (signed.content.data[1].metadata.artifactKind === 'Deliverable') await holdHere('deliverableBlock');
+      await node.committed(signed.hash);
       const { metadata, data } = signed.content.data[1];
       if (metadata.artifactKind === 'FinalityCommitmentRecord') {
         const included = node.inclusion(signed.hash);
@@ -268,12 +318,13 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   node.script.onRead = ({ message, hash }) => steps.push({ step: message, hash, locks: lockedJobs() });
   const walletDirectory = walletSession !== null ? null : directories?.wallet ?? realpathSync(mkdtempSync(join(tmpdir(), 'TEST-native-payment-wallet-')));
   const openWallet = () => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, 'wallet-journal.sqlite'),
+    ...(worldOptions.walletTimeoutMs ? { readTimeoutMs: worldOptions.walletTimeoutMs } : {}),
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
       onEvent('workSaved');
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
       if (faults.walletSignature > 0) { faults.walletSignature--; throw new Error('TEST wallet failed before signing'); }
       counts.walletSignatures++;
-      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }), signedTransaction = JSON.stringify(signed);
+      const signed = node.create(sellerKey, { logicalAddress, artifact, artifactKind }, sourceBinding), signedTransaction = JSON.stringify(signed);
       onEvent('walletSigned', { bytesHash: core.sha256Hex(signedTransaction) });
       await holdHere('walletSignature');
       return { signedTransaction, txHash: signed.hash, nonce: signed.content.nonce };
@@ -286,19 +337,37 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       onEvent('evidenceSigned');
       // A broadcast that fails before the node receives anything: the signed CREATE stays in the wallet journal.
       if (faults.walletBroadcast > 0) { faults.walletBroadcast--; throw new Error('TEST wallet broadcast failed'); }
+      await holdHere('walletSend');
       if (JSON.parse(signedTransaction).hash === txHash) node.receive(signedTransaction);
+      // While the node makes timed blocks the send returns once the CREATE is in one, so one payment run waits for its evidence.
+      await node.included(txHash);
       await holdHere('walletBroadcast');
     },
     readNetworkInfo: readInactiveForkNetworkInfo });
   let wallet = walletSession === null ? openWallet() : null;
+  // The full derive input over the presentation the buyer's context request carries, with both parties' Vet records; the seller's
+  // own record is signed by the seller, or with `vettedContext: 'independent'` by a separate verifier.
+  // Each job's answer is kept, and a passive read of the job's retained records gives it back, so the seller can read its planned
+  // Agreement for a state read before the proposal.
+  const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : sellerKey, vettedAnswers = new Map();
+  const vettedContextAnswer = async ({ scope, buyerIdentityBundle }) => {
+    const input = seller.agreementInput({ jobId: scope.jobId, listing, buyerBundle: buyerIdentityBundle, generatedAt: scope.generatedAt });
+    const buyerRef = await admission.vetRecord(scope.jobId, buyerKey.claim, buyerIdentityBundle, { requirement: listing.buyerRequirement });
+    const sellerRef = await admission.vetRecord(scope.jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: sellerVerifier });
+    const answer = { disposition: 'present', value: { scope: clone(scope), input: { ...input, buyer: { ...input.buyer, vetRecordRef: buyerRef }, seller: { identityBundle: listing.seller.identity, vetRecordRef: sellerRef } } } };
+    vettedAnswers.set(scope.jobId, answer);
+    return clone(answer);
+  };
   const demDeliveryContext = createDemDeliveryContext({ authority: AUTHORITY, vetMode: KIT_TP1_VET_MODE,
-    resolveBuyer: async (input) => presentContextAnswer(input),
-    recoverBuyer: async () => null, resumableBuyer: async () => null, bindRetainedScope: () => ({ sellerBundlePresentedBy: sellerKey.claim }),
+    resolveBuyer: async (input) => (vettedContext ? vettedContextAnswer(input) : presentContextAnswer(input)),
+    recoverBuyer: async ({ scope }) => (vettedAnswers.has(scope?.jobId) ? clone(vettedAnswers.get(scope.jobId)) : null), resumableBuyer: async () => null,
+    bindRetainedScope: () => ({ sellerBundlePresentedBy: sellerKey.claim }),
+    // A job whose context the provider answered proposes over that answer's input and Vet records.
     resolveSeller: async ({ jobId }) => {
-      const input = await vettedInput(jobId);
+      const vetted = vettedAnswers.has(jobId), input = vetted ? clone(vettedAnswers.get(jobId).value.input) : await vettedInput(jobId);
       const invocation = (party, claim, verifier) => ({ vetRecordRef: input[party].vetRecordRef, evaluatedParty: claim, requirement: clone(party === 'buyer' ? listing.buyerRequirement : SELLER_REQUIREMENT),
         verifier, freshness: [], dealSpecific: [] });
-      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, sellerKey.claim)] } };
+      return { disposition: 'present', value: { input, vetRequirements: [invocation('buyer', buyerKey.claim, sellerKey.claim), invocation('seller', sellerKey.claim, vetted ? sellerVerifier.claim : sellerKey.claim)] } };
     } });
   const readCommitmentReceipt = Object.assign(async (commitment) => artifactAnchor.verifyReceipt({
     logicalAddress: commitment.anchorReceipt.logicalAddress, artifact: commitment.record, artifactKind: 'FinalityCommitmentRecord', receipt: commitment.anchorReceipt,
@@ -361,7 +430,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     return built;
   };
   const start = async () => {
-    const running = await (walletSession === null ? startSellerHost : walletSession.startHost)({ dataDirectory, buildCapabilities });
+    const running = await (walletSession === null ? startHost : walletSession.startHost)({ dataDirectory, buildCapabilities });
     hosts.push(running);
     return running;
   };
@@ -535,8 +604,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       allocations: db.prepare('SELECT allocationId, state, rev FROM kit_allocations WHERE jobId = ?').all(p.jobId) })) });
   const retain = () => ({ node: node.retain(), finalized: finalized.retain(), admission: admission.retain(), journals: anchorJournals.map(({ rows }) => [...rows]),
     agreements: [...agreements], inputs: [...inputs], buyerBundles: [...buyerBundles] });
-  return { node, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, host: () => host,
-    hold, steps, lockedJobs, snapshot, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
+  return { node, agreementReads, anchors, artifactAnchor, purchase, restart, closeJob, closure, retain, faults, counts, dataDirectory, listing, sellerKey, buyerKey, advance, setClock, host: () => host,
+    hold, steps, lockedJobs, snapshot, inputOf: vettedInput, agreementOf, takeBuyerBundle, takeAgreement, leaseMs: JOURNAL_LEASE_MS, leaseUntil: openLeaseUntil, clock, hostAdvancedMs: () => advancedMs, grantedReceipts, answers, buyerReader, createsAt,
     lookupWith: (replacement) => {
       if (walletSession !== null) throw new TypeError('TEST-lookupWith-not-with-walletSession');
       lookup = replacement;
@@ -550,11 +619,11 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),
-    /** Another job takes the transfer's settlement, so this job loses its settlement credit. */
-    withdrawCredit: (p, otherJobId) => inDurableState((state) => state.withJob(p.jobId, (session) => {
-      const { settlementId } = session.nativeEvidenceWork.intake;
-      return state.withJob(otherJobId, () => state.bindSettlement(settlementId, otherJobId, { jobId: otherJobId, phaseIndex: 2 }));
-    })),
+    /** Saves the job's payment work as an earlier version did, without `field`; the host starts again after it. */
+    workWithout: (p, field) => inDurableState((state) => state.withJob(p.jobId, (session) => { delete session.nativeEvidenceWork[field]; state.saveSession(session); })),
+    /** Another payment phase of the job claims the transfer's settlement too, so the job loses its settlement credit. */
+    withdrawCredit: (p) => inDurableState((state) => state.withJob(p.jobId, (session) =>
+      state.bindSettlement(session.nativeEvidenceWork.intake.settlementId, p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex + 1 }))),
     receiptsFile,
     wireState: (p) => { const journal = openWireRequestJournal(join(dataDirectory, 'wire-journal'), { leaseMs: JOURNAL_LEASE_MS, clock }); return inspectWireOperation(journal, { seller: sellerKey.claim, jobId: p.jobId, path: PAYMENTS_PATH }); },
     evidenceCreates: (p) => createsAt(core.paymentEvidenceAddress(p.jobId, p.payout.railId, p.payout.phaseIndex)),

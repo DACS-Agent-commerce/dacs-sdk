@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { canonicalize, contentHash, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createSellerNodeWallet, fixtureClaim, inWalletPass, keyRecordBytes, privateDataDirectory, replayNode, sellerWalletWorld, T0 } from './seller-node-wallet-world.mjs';
-import { agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, pin, PAYMENT_TX_REF, requestFor, sourceBinding as fixtureBinding } from './d5-policy-fixtures.mjs';
+import { agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, pin, PAYMENT_TX_REF, requestFor, sourceBinding as fixtureBinding, transportBinding } from './d5-policy-fixtures.mjs';
 import { journalOverAdapter } from './payment-evidence-test-journals.mjs';
 
 const { composeSellerApproval, createExactOperatorApproval, heldPolicyBudget, parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
@@ -55,8 +55,12 @@ export function policyApprovalFor({ t, evidencePath, inputs, now = () => T0, lim
  */
 export async function ledgerWorld(t, { limits = {}, node = replayNode(), directory = privateDataDirectory(t) } = {}) {
   const claim = await fixtureClaim(), address = `0x${claim.slice(CLAIM_PREFIX.length)}`;
-  const sourceBinding = { ...fixtureBinding, network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity };
-  const paid = { seller: claim, buyer, listingPin: pin, sourceBinding, agreementHash, amountOs: '1000000000', paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false };
+  // The buyer's binding over `tuple`'s network, chain identity and pin version, with the fixture's endpoint and authority.
+  const buyerBindingOver = (tuple) => transportBinding({ network: tuple.network, chainIdentity: tuple.chainIdentity, pinVersion: tuple.pinVersion,
+    endpoint: fixtureBinding.endpoint, transportAuthority: fixtureBinding.transportAuthority });
+  const sourceBinding = buyerBindingOver({ ...fixtureBinding, network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
+  const paid = { seller: claim, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: { ...sourceBinding }, agreementHash, amountOs: '1000000000',
+    paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false };
   const state = { purchase: paid, paid, now: T0, purchaseError: null, confirmations: { shared: 0, retained: 0 }, retainedCalls: [], faults: {} };
   const evidencePath = join(directory, LEDGER_FILE);
   const policyInputs = { address, seller: claim, sourceBinding, artifactAuthority, listingPin: () => pin, paymentPhaseIndex: () => PAYMENT_PHASE_INDEX, deliveryPhaseIndex: () => 3,
@@ -82,7 +86,8 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
   // authority and shares only the tuple with it. The fixture binding above only lets the policy be constructed before the wallet.
   const sellerBinding = JSON.parse(canonicalize(world.wallet.sourceCapability.transportBinding));
   policyInputs.sourceBinding = sellerBinding;
-  paid.sourceBinding = { ...fixtureBinding, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map(key => [key, sellerBinding[key]])) };
+  paid.sourceBinding = buyerBindingOver(sellerBinding);
+  paid.verifiedAgreementBinding = { ...paid.sourceBinding };
   const assertBindings = () => {
     const transportBinding = canonicalize(world.wallet.sourceCapability.transportBinding);
     assert.equal(canonicalize(policyInputs.sourceBinding), transportBinding, 'the policy binds the seller transport');

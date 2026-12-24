@@ -7,7 +7,7 @@
  *
  * @param {Map<string, Promise<void>>} gates settlement id -> promise settled when that submission returns
  * @param {string} settlementId the settlement to bind
- * @param {() => boolean} bind binds the settlement; returns false when another job also claims it
+ * @param {() => boolean} bind binds the settlement; returns false when the job does not hold it alone
  * @returns {Promise<boolean>} what `bind` returned
  * @throws whatever `bind` throws
  */

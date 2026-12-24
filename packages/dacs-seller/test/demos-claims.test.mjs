@@ -225,8 +225,12 @@ test('CI runs every seller Node regression file with VM isolation and serial exe
   assert.equal(invoked[0],process.execPath);
   const args=Array.from(invoked[1]);
   for(const flag of ['--experimental-vm-modules','--test','--test-concurrency=1'])assert.ok(args.includes(flag),flag);
-  const files=readdirSync(new URL('./',import.meta.url)).filter(name=>name.endsWith('.test.mjs')).sort().map(name=>'packages/dacs-seller/test/'+name);
+  const files=readdirSync(new URL('./',import.meta.url)).filter(name=>name.endsWith('.test.mjs')&&name!=='node20-root-import.test.mjs').sort().map(name=>'packages/dacs-seller/test/'+name);
   assert.deepEqual(args.filter(arg=>arg.endsWith('.test.mjs')),files);
+  // The Node 20 file needs its own Node binary, so it runs under its own root script and CI job, outside build-test-result.
+  assert.equal(manifest.scripts['seller:node20-root-import'],'node --test packages/dacs-seller/test/node20-root-import.test.mjs');
+  assert.match(workflow,/run: npm run seller:node20-root-import/);
+  assert.doesNotMatch(workflow,/run: node[^\n]*node20-root-import\.test\.mjs/);
   assert.equal(invoked[2].cwd,fileURLToPath(new URL('../../../',import.meta.url)));
   // Every test process gets the unshipped guard fixture loader, appended to any NODE_OPTIONS already set.
   const guardFixture=pathToFileURL(fileURLToPath(new URL('./helpers/kit-guard-fixture.mjs',import.meta.url))).href;
