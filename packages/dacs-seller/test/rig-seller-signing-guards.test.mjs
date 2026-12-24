@@ -34,7 +34,8 @@ import { localAnchor } from './helpers/local-anchor-fixture.mjs';
 import { seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
 import { buildListingDraft, buildUnsignedIdentityBundle, attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../src/dacs/listing.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
+import { createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS } from '../src/devnet-demo/operator-approval.mjs';
+import { address as policyAddress, agreementHash, artifactAuthority, buyer as policyBuyer, JOBS, pin, requestFor, seller as policySeller, transportBinding } from './helpers/d5-policy-fixtures.mjs';
 import { appendApprovalLedgerLine } from '../src/devnet-demo/approval-ledger-append.mjs';
 
 function makeEd25519Identity() {
@@ -536,4 +537,32 @@ test('artifact anchor accepts empty string and null extra on getAddressNonce, re
       { code: 'network_profile_mismatch' });
   }, silentStderr());
   assert.equal(rigWalletCalls, 1);
+});
+
+test('policy approval takes a signature chain id only under the profile that names it', async (t) => {
+  const node = await fakeNode(t);
+  // An otherwise approvable commitment write on `chainIdentity`, with the extra request members a selected network may add.
+  const refusalOf = (chainIdentity, extra = {}) => {
+    const sourceBinding = transportBinding({ network: 'demos-devnet', chainIdentity, endpoint: 'https://node.test.invalid/', pinVersion: 'TEST-pin', transportAuthority: 'TEST-owner' });
+    const request = requestFor({ artifactKind: 'FinalityCommitmentRecord', sourceBinding });
+    Object.assign(request.content, extra);
+    const purchase = { jobId: JOBS[0], seller: policySeller, buyer: policyBuyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash,
+      amountOs: '1000000000', paymentObserved: false, paymentTxRef: null, prePaymentOpen: true };
+    return policyRefusal(request, { address: policyAddress, seller: policySeller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: () => purchase,
+      paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: () => null }, SELLER_POLICY_DEFAULTS);
+  };
+  const publicChain = 'd'.repeat(64), chainId = node.info.chainId;
+  assert.equal(await refusalOf(publicChain), null, 'without a profile the plain request is approved as before');
+  for (const signatureChainId of [chainId, 1, 0, null, undefined]) {
+    assert.equal(await refusalOf(publicChain, { signatureChainId }), 'request-shape', `no profile, ${signatureChainId}`);
+  }
+  assert.equal(await refusalOf(node.chain.genesisHash, { signatureChainId: chainId }), 'request-shape', 'no profile, the private chain');
+
+  await withRigProfile(node.options.out, async (rig) => {
+    assert.equal(rig.signatureChainId, chainId);
+    assert.equal(await refusalOf(rig.chain.genesisHash, { signatureChainId: chainId }), null);
+    for (const signatureChainId of [1, chainId + 1, String(chainId), null, undefined]) {
+      assert.equal(await refusalOf(rig.chain.genesisHash, { signatureChainId }), 'request-shape', `under the profile, ${signatureChainId}`);
+    }
+  }, silentStderr());
 });
