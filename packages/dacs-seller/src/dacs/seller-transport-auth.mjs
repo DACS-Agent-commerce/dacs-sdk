@@ -219,7 +219,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   try {
     if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_meta'").get()) {
       const existingConfig = db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
-      if (existingConfig) readEvidence(JSON.parse(existingConfig.value));
+      let saved = {};
+      try { saved = JSON.parse(existingConfig?.value ?? '{}'); } catch { /* bind refuses a config that is not its own */ }
+      if (existingConfig) readEvidence(saved);
     }
   } catch (error) { db.close(); throw error; }
   db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000');

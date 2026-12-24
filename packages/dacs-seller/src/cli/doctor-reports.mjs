@@ -120,7 +120,9 @@ function readStoreReport(dataDirectory, project, maxBytes = MAX_REPORT_BYTES) {
     if (!STORE_TABLES.every((name) => hasTable(opened.db, name))) return ended('dirty', 'store_schema_unknown');
     if (hasTable(opened.db, 'peer_meta')) {
       const row = opened.db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
-      if (row) readEvidence(JSON.parse(row.value));
+      let saved = {};
+      try { saved = JSON.parse(row?.value ?? '{}'); } catch { /* bind refuses a config that is not its own */ }
+      if (row) readEvidence(saved);
       else if (activeRig()) throw new Error('network_profile_mismatch');
     } else if (activeRig()) throw new Error('network_profile_mismatch');
     const report = project(opened.db);
