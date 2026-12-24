@@ -26,7 +26,7 @@ import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/walle
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
-import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -49,10 +49,7 @@ function keptSignatureDomain(record) {
   if (typeof kept.chainId !== 'number' || !Number.isSafeInteger(kept.chainId) || kept.chainId < 0) {
     fail('authorization-required', 'the kept wallet signature domain is malformed');
   }
-  return signatureDomainFromNetworkInfo({
-    forks: { osDenomination: { activated: true }, signatureDomain: { activated: true } },
-    chainId: kept.chainId,
-  });
+  return signatureDomainFromSavedRecord(kept);
 }
 
 export class DemosSr2BridgeError extends Error {

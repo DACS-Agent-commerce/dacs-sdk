@@ -59,3 +59,26 @@ export const selectedRig = (): RigSelection | undefined => rigScope.getStore();
 
 /** Return the active verified rig profile for the current async context, or undefined when unselected. */
 export const activeRig = (): RigProfile | undefined => selectedRig()?.profile;
+
+/** Checks that later work still runs on the network that was selected when it was prepared. */
+export interface NetworkGuard {
+  /** Throws `network_profile_mismatch` under another profile, or when a profile was selected or lost since. */
+  readonly assertSame: () => void;
+  /** The same check, and under a profile also that this scope is still open and may write. */
+  readonly assertWrite: () => void;
+}
+
+/**
+ * Remember the network selected now: the active rig profile, or the public testnet without one. A session, approval or
+ * transport keeps the guard and asks it directly before each signature, send or saved record.
+ */
+export function rememberNetwork(): NetworkGuard {
+  const remembered = activeRig()?.hash;
+  const assertSame = () => {
+    if (activeRig()?.hash !== remembered) throw Object.assign(new Error("network_profile_mismatch"), { code: "network_profile_mismatch" });
+  };
+  return Object.freeze({
+    assertSame,
+    assertWrite: () => { assertSame(); selectedRig()?.assertWrite(); },
+  });
+}

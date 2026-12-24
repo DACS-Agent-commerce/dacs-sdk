@@ -3,7 +3,10 @@
 // Once it is active, the sender signs `demos-tx:v1:<chainId>:<hash>`, with the
 // node's chain id in decimal. The node reports both in getNetworkInfo; an
 // answer that does not say whether the fork is active gives no usable domain.
+// A selected network profile never supplies the form: under one, an answer or a
+// domain that differs from the profile is refused.
 import { verifyDemosSignature } from '../signatures.mjs';
+import { activeRig, matchesRigDomain } from '../util/network-selection.mjs';
 
 const SIGNATURE_DOMAIN_TAG = 'demos-tx:v1';
 const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
@@ -28,7 +31,8 @@ function malformed(message) {
  * Both `forks.osDenomination.activated` and `forks.signatureDomain.activated`
  * must be booleans. An inactive fork selects the bare hash without requiring
  * `chainId`; an active fork requires `chainId` to be a safe nonnegative integer.
- * Throws an Error with code `signature_domain_malformed` for any other reply.
+ * Throws an Error with code `signature_domain_malformed` for any other reply,
+ * and under a selected network profile for a reply that differs from it.
  */
 export function signatureDomainFromNetworkInfo(info) {
   if (!isObject(info) || !isObject(info.forks) || !isObject(info.forks.osDenomination) || typeof info.forks.osDenomination.activated !== 'boolean') {
@@ -38,6 +42,7 @@ export function signatureDomainFromNetworkInfo(info) {
   if (!isObject(fork) || typeof fork.activated !== 'boolean') {
     throw malformed('does not report a boolean signatureDomain fork flag');
   }
+  if (!matchesRigDomain(info)) throw malformed('does not match the signature domain of the selected profile');
   if (!fork.activated) {
     const domain = Object.freeze({ activated: false, chainId: null });
     fromNetworkInfo.add(domain);
@@ -120,16 +125,29 @@ export function inSignatureDomainPoolGrace(domain, blockNumber) {
   return height(activationHeight) && activationHeight > 0 && blockNumber >= activationHeight && blockNumber <= activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS;
 }
 
+// Under a selected profile only its own active domain counts, and no block below its activation height. A domain from a
+// saved record carries no activation height of its own.
+function allowedByProfile(domain, blockNumber) {
+  const rig = activeRig();
+  if (!rig) return true;
+  const { signatureChainId, signatureDomainActivationHeight } = rig;
+  return domain.activated && domain.chainId === signatureChainId
+    && (activationHeights.get(domain) ?? signatureDomainActivationHeight) === signatureDomainActivationHeight
+    && (blockNumber === undefined || blockNumber >= signatureDomainActivationHeight);
+}
+
 /**
  * Returns the exact message a transaction signature over `hash` covers under
  * `domain` (and optional `blockNumber` for a block-included transaction), or
  * null if `domain` was not produced from a node reply or saved record, `hash`
  * is not 64 lowercase hex digits, or `blockNumber` is invalid or cannot be
- * judged because an active domain has no `activationHeight`.
+ * judged because an active domain has no `activationHeight`. Under a selected
+ * network profile also null for a domain or a block that the profile excludes.
  */
 export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!fromNetworkInfo.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
   if (blockNumber !== undefined && !height(blockNumber)) return null;
+  if (!allowedByProfile(domain, blockNumber)) return null;
   if (!domain.activated) return hash;
   if (blockNumber !== undefined) {
     const activationHeight = activationHeights.get(domain);
@@ -179,10 +197,11 @@ export const signatureDomainPrefix = (chainId) => `${SIGNATURE_DOMAIN_TAG}:${cha
  */
 export async function readTransactionSignaturePrefix(nodeCall, inclusionHeight) {
   const info = await nodeCall('getNetworkInfo', {});
-  if (typeof info?.forks?.osDenomination?.activated !== 'boolean') return null;
+  if (!matchesRigDomain(info) || typeof info?.forks?.osDenomination?.activated !== 'boolean') return null;
   const fork = info.forks.signatureDomain;
   if (typeof fork?.activated !== 'boolean') return null;
   if (!fork.activated) return '';
   if (!height(info.chainId) || !height(fork.activationHeight) || !height(inclusionHeight)) return null;
+  if (activeRig() && inclusionHeight < fork.activationHeight) return null;
   return inclusionHeight < fork.activationHeight ? '' : signatureDomainPrefix(info.chainId);
 }

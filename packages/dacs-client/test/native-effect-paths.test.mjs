@@ -119,6 +119,44 @@ test('a transport refuses a missing or malformed boundary with a TypeError and s
   assert.equal(answer.result, 200);
 });
 
+test('a transaction signed with its own attrs is confirmed, broadcast once and kept byte for byte, and attrs the node adds are refused', async t => {
+  const own = world(t);
+  own.open({});
+  const lease = await own.lease(), tx = { ...own.signedTransfer(1), attrs: { note: 'TEST-own-attrs' } };
+  const confirmation = await own.confirm(tx);
+  await own.prepareBroadcast(lease.leaseId, tx.hash);
+  assert.equal((await own.broadcast(confirmation)).result, 200);
+  assert.deepEqual(own.node.broadcasts, [tx.hash]);
+  const [, lane] = (await own.journalEntries()).find(([key]) => key.startsWith(LANE_PREFIX));
+  assert.equal(JSON.stringify(lane.signedTransaction), JSON.stringify(tx), 'the stored signed bytes are the signed bytes');
+
+  // Attributes that were not signed change the confirmed bytes.
+  const added = world(t);
+  added.open({}, { fetchImpl: async (url, init) => {
+    const response = await added.node.fetch(url, init);
+    if (JSON.parse(init.body).params[0].extra !== 'confirmTx') return response;
+    const reply = await response.json();
+    reply.response.data.transaction.attrs = { reference_block: 1, total_fee: '2000000000' };
+    return new Response(JSON.stringify(reply), { headers: { 'content-type': 'application/json' } });
+  } });
+  await added.lease();
+  await assert.rejects(added.confirm(added.signedTransfer(1)), { code: 'signed_bytes_changed' });
+  assert.deepEqual(added.node.broadcasts, []);
+});
+
+test('a write starts after the caller\'s current step, like every other call of the transport', async t => {
+  const w = world(t);
+  w.open({});
+  const tx = w.signedTransfer(1);
+  let read = false;
+  const body = { method: 'execute', get params() { read = true; return [{ extra: 'confirmTx', data: tx }]; } };
+  await w.lease();
+  const confirming = w.transport().rpc(body, w.authHeaders());
+  assert.equal(read, false);
+  assert.equal((await confirming).result, 200);
+  assert.equal(read, true);
+});
+
 test('a reconnect made behind the fence while the signer is awaited leaves signed-held; a fenced replacement waits', async t => {
   const bound = await bindFixture(), w = world(t, { bound });
   w.open({});

@@ -2,6 +2,7 @@
 // Records are only appended: removing KILL, a restart or the guard switched back on changes none; only `resumeIfLatest` clears one.
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { WireError } from '@kynesyslabs/dacs/wire';
 import { DEFAULT_HISTORY_IO, SUSPENSIONS_ROOT, createAppendOnlyLanes } from './effect-history.mjs';
 
@@ -43,8 +44,8 @@ const laneOf = (operationId) => { if (isOperationId(operationId)) return sha256H
 // `suspended` record it clears, which carries the mark when the mark cleared it. A record of another operation than the lane's is a foreign entry.
 function parseSuspensionRecord(text, seq, lane, previous) {
   let record;
-  try { record = JSON.parse(text); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
-  const valid = record !== null && typeof record === 'object' && `${canonicalize(record)}\n` === text && Object.hasOwn(MEMBERS, record.state)
+  try { record = readEvidence(JSON.parse(text)); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  const valid = record !== null && typeof record === 'object' && `${canonicalize(stampEvidence(record))}\n` === text && Object.hasOwn(MEMBERS, record.state)
     && MEMBERS[record.state].includes(Object.keys(record).sort().join()) && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && [undefined, true].includes(record.unsigned) && (record.state === 'suspended'
       ? SUSPENSION_CAUSES.includes(record.cause) && SUSPENSION_BOUNDARIES.includes(record.boundary) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0
       : record.of === seq - 1 && previous?.state === 'suspended' && (record.unsigned === true ? previous.unsigned === true : resumeHashOf(record) !== null));

@@ -5,7 +5,7 @@
 // boundary records as the operation's suspension, while SIGINT or SIGTERM is seller_stopped carrying the host's graceful-close
 // reason, which records none, so a rerun in a fresh process continues from the stored stages.
 import { join } from 'node:path';
-import { WireError } from '@kynesyslabs/dacs/wire';
+import { WireError, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim, decodeSignature } from '../dacs/demos-claims.mjs';
 import { openSellerStages } from '../dacs/host-stages.mjs';
@@ -81,13 +81,15 @@ const storedStage = async (dataDirectory, listingId, stage) => (await readListin
 
 // The publisher's `sign`: for the stored draft's Listing signing bytes, the stored stage-4 signature with no signer call;
 // otherwise one key signature, normalized, checked for the seller and published as stage 4 before it is returned.
-function storedListingSigner({ dataDirectory, listingId, key }) {
+function storedListingSigner({ dataDirectory, listingId, key, network }) {
   return async (bytes) => {
+    network.assertWrite();
     const message = Buffer.from(bytes), draft = await storedStage(dataDirectory, listingId, 3), stored = await storedStage(dataDirectory, listingId, 4);
     if (stored !== undefined && draft !== undefined && message.equals(Buffer.from(listingSigningMessage(draft.draft)))) {
       if (stored.signature.signer !== key.claim) throw listingRefusal('seller_key_claim_mismatch');
       return stored.signature.value;
     }
+    network.assertWrite();
     const signature = { algorithm: 'ed25519', signer: key.claim, value: signatureText(await key.sign(Uint8Array.from(message))) };
     if (!verifyComponent({ signedBytes: message, signature })) throw new Error('the seller key\'s Listing signature does not verify for the seller');
     await publishListingStage(dataDirectory, listingId, 4, { signature });
@@ -97,12 +99,14 @@ function storedListingSigner({ dataDirectory, listingId, key }) {
 
 // Signs stage 1's presentation message once in its retained pass and resolves the signature stage 2 holds. Inside the pass's
 // signer, a stored stage 2 is reused; otherwise the key signs, the presentation is verified and stage 2 is published first.
-async function signStoredPresentation({ runCreate, dataDirectory, listingId, key, intent, currentAuthorization }) {
+async function signStoredPresentation({ runCreate, dataDirectory, listingId, key, intent, currentAuthorization, network }) {
+  network.assertWrite();
   const op = { runCreate, operationId: `listing-presentation-${intent.bundleHash}`, lane: LISTING_PRESENTATION_LANE, operationClass: LISTING_PASS_CLASS,
     currentAuthorization };
   const value = await signRetainedInPass(op, async () => {
     const stored = await storedStage(dataDirectory, listingId, 2);
     if (stored !== undefined) return stored.presentationSignature;
+    network.assertWrite();
     const signed = signatureText(await key.sign(Buffer.from(intent.message, 'utf8')));
     attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, signed);
     await publishListingStage(dataDirectory, listingId, 2, { presentationSignature: signed });
@@ -142,6 +146,7 @@ async function closeInOrder(steps) {
  */
 export async function openListingPublication({ dataDirectory, config, expectedClaim, identity, stateLock, authorize, version, historyScanner, railAuthority,
   readDeploymentEvidence, connection, reader, openKey = openSellerKey, isStopped = createStopCheck(dataDirectory), policyApproval = null, now = () => Date.now() }) {
+  const network = rememberNetwork();
   if (typeof now !== 'function') throw listingRefusal('listing_input_invalid', { detail: 'now' });
   const loadRailResolution = sellerListingRailResolution(railAuthority);
   const { listingId } = config.listing, openOrders = readOpenOrders(dataDirectory);
@@ -173,12 +178,12 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     const { session } = await stages.finalize({ dataDirectory, stopped, stopCheck, assertLocalEffectAdmission, stateLock, now });
     session.journalRoom.bindOpenOrders(() => openOrders.orders);
     const publisher = createDevnetDemoListingPublisher({ anchor: port.artifactAnchor, runCreate: port.runCreate, reader, currentAuthorization: publicationRunning,
-      earlyCheck: () => earlyPublicationRunning(dataDirectory), sign: storedListingSigner({ dataDirectory, listingId, key }), loadRailResolution,
+      earlyCheck: () => earlyPublicationRunning(dataDirectory), sign: storedListingSigner({ dataDirectory, listingId, key, network }), loadRailResolution,
       scanOwnListings: (prefix) => historyScanner({ owner: addressForClaim(key.claim), prefix }) });
     const opened = { key, exact, stages };
     return Object.freeze({
       publisher,
-      signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning }),
+      signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning, network }),
       readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
       dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
         currentAuthorization: publicationRunning, signedHeldListingCreate }),

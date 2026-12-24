@@ -27,34 +27,20 @@ import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
-import {
-  ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity,
-  contentHash,
-  isCompositeVerificationRecord,
-  isFinalityCommitmentRecord,
-  isCanonicalJobId,
-  logicalToStorageProgramName,
-  sha256Hex,
-  sellerFulfilmentVetModeOf,
-  SELLER_FULFILMENT_VET_MODES,
-} from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
+  isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { createAnchorProjectionChecker, indexKeptSignatureDomains, projectionShapeAdmitted, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
-import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
 import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
-import {
-  DEVNET_AGREEMENT_PROFILE,
-  DEVNET_DEMO_ARTIFACT_KIND,
-  DEVNET_DEMO_ARTIFACT_POLICY,
-  DEVNET_DEMO_ARTIFACT_TYPES,
-  isDevnetDemoTransport,
-} from '../dacs/devnet-source.mjs';
+import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
@@ -221,6 +207,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const immutable=createImmutableReadbacks();
   const cachedKinds=new Set(['Listing','CompositeVerificationRecord','FinalityCommitmentRecord']);
   const cacheScope=(input,projection,receipt)=>({purchaseId:input.artifact.jobId ?? null,locator:input.logicalAddress,contentHash:input.receiptContentHash,scope:{input,projection,receipt,binding:sourceCapability.transportBinding}});
+  const networkGuard=rememberNetwork();
   const kinds=new Set(sourceCapability.demoArtifactPublication.artifactKinds);
   let delegate;
   const wallet=walletFactory({anchorJournal:{get:(key)=>delegate.get(key),put:(key,value)=>delegate.put(key,value),withWalletLock:(key,work)=>delegate.withWalletLock(key,work)}});
@@ -230,12 +217,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   if(!wallet || typeof wallet.request!=='function' || typeof wallet.getPublicAccount!=='function' || typeof wallet.getWriteProfile!=='function') throw new TypeError('the packaged seller wallet contract is unavailable');
   const owner=wallet.getPublicAccount()?.address;
   const claim=owner ? `did:demos:agent:${owner.slice(2)}` : null;
-  const checker=createAnchorProjectionChecker({owner,sourceCapability,readNetworkInfo,domainLatch,readsNode:readNetworkInfo!==null||isDevnetDemoTransport(sourceCapability)});
+  const checker=createAnchorProjectionChecker({owner,sourceCapability,readNetworkInfo,domainLatch,readsNode:readNetworkInfo!==null||isDevnetDemoTransport(sourceCapability)||Boolean(activeRig())});
   const projectionAuthentic=(projection,receipt,options)=>checker.projectionAuthentic(projection,receipt,options);
   const reader=ports.reader ?? createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),sourceCapability,binding,observeIdentity,ownWriter:claim,now});
   // The same node and connection read without the source's lock and fence, which a CREATE holds until it is in a block.
   const boundChain=async limits=>{const seen=await passiveSource.observeIdentity(limits);if(seen!==sourceCapability.transportBinding.chainIdentity) throw new Error('the observed chain identity is not the bound one');return seen;};
-  const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:TP1_APPROVED_IDENTITY_RECORD,
+  const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:networkIdentityRecord(),
     fetchImpl:passiveSource.fetchImpl,observeIdentity:boundChain,now});
   // The passive reader accepts any writer's record, so this checks that it names the exact binding, as the source does for the seller's own CREATE. A verdict
   // counts only when the connection is that binding's and the chain the bound one, before and after the read. Else it throws why: the check stays open.
@@ -271,10 +258,17 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
     }
     const snapshot=nonceAnswer(response?.response);
-    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+    if(!rpcEnvelope(response,200,activeRig()?extra=>extra===null || extra==='':null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
+  async function createReferenceBlock() {
+    let answer;
+    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]},limits),NONCE_READ_LIMITS); }
+    catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
+    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0) fail('indeterminate','seller CREATE reference block is unavailable');
+    return answer.response;
+  }
   async function liveSourceRows() {
     const sourceRows=await sourceCapability.journal.entries();
     const state=publicationSnapshot(sourceRows,await journal.entries());
@@ -498,6 +492,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // pass ('job-create' for a Listing too) and its synchronous current-authorization check, which runCreate
   // asks last before the signature and each transmission. Without them nothing is read, stored or sent.
   async function publish({logicalAddress,artifact,artifactKind,writer=claim,verifier=writer,deliveryBinding,authorize,authorizeSigning,reaskDenied=false,awaitInclusion=false,resend=true,operationClass,currentAuthorization}) {
+    networkGuard.assertWrite();
     assertKitOperationAdmitted('publish');
     if(typeof operationClass!=='string'||typeof currentAuthorization!=='function') fail('invalid','publish needs the pass\'s operationClass and currentAuthorization check; nothing was read, stored or sent');
     if(typeof wallet.approveAhead!=='function') fail('not-authorized','the wallet cannot take the operator approval before the create pass; nothing was read, stored or sent');
@@ -560,6 +555,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
       transaction.content.chainIdentity=sourceCapability.pins.chainIdentity;
+      if(activeRig()) transaction.content.reference_block=await createReferenceBlock();
       const metadata=transaction.content.data[1].metadata;
       metadata.contentHash=receiptContentHash;
       metadata.envelopeHash=exactHash(value);
@@ -628,8 +624,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // signed, stays suspended.
         const operation=operationOf(keyFor(logicalAddress),intent.supersedes), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
           &&!(await sourceCapability.journal.entries()).some(([key,row])=>key.startsWith('eb/')&&row?.operationId===operation.operationId);
+        networkGuard.assertWrite();
         answer=await runCreate({...operation,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
-          ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
+          ()=>{networkGuard.assertWrite();return wallet.request(createWalletRequest(transaction),{approval:ahead.approval});});
       }
       if(answer?.error?.code===OPERATOR_CLOSING) {
         // Not a decision: the custody reports it only when the approval was

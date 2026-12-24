@@ -1,3 +1,4 @@
+import { readEvidence, rememberNetwork, selectedRig, stampEvidence } from '../util/network-selection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -158,7 +159,7 @@ export function parsePolicyLedger(text){
   const rows=[],byReservationId=new Map();
   for(const line of text.split('\n')){
     if(!line.trim())continue;
-    const row=JSON.parse(line);
+    const row=readEvidence(JSON.parse(line));
     if(row?.format===ATTEMPT_FORMAT){
       if(!exact(row,['format','reservationId','approvalHash','outcome','recordedAt'])||typeof row.reservationId!=='string'||!row.reservationId||!HASH.test(row.approvalHash??'')
         ||!['spent','released'].includes(row.outcome)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
@@ -301,12 +302,15 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   if(policyMode&&(!policy||typeof policy.resolvePurchase!=='function'||typeof policy.listingPin!=='function'||!policy.sourceBinding||!/^0x[0-9a-f]{64}$/.test(policy.address??'')||policy.seller!==`did:demos:agent:${policy.address.slice(2)}`))throw new TypeError('seller policy requires exact operator-owned purchase and source context');
   const reservations=new WeakMap();
   const preparations=new WeakMap(),path=resolve(evidencePath);
+  const network=rememberNetwork(),rigSelection=selectedRig();
+  const stamp=(record)=>{network.assertWrite();return rigSelection?rigSelection.stampEvidence(record):stampEvidence(record);};
   const dropPreparation=(request)=>{
     const hold=preparations.get(request);if(!hold)return;
     const holds=provisionalHolds.get(path);holds.delete(hold);if(!holds.size)provisionalHolds.delete(path);
     preparations.delete(request);
   };
   const decide=async(input,validity,{preparing=false,manualApproved=false,provisional=null}={})=>{
+    network.assertWrite();
     const confirmedTotal=validity===undefined?undefined:confirmedWriteOs(validity,input);
     const declaredTotal=input?.content?.debit?.totalOs;
     const declared=typeof declaredTotal==='string'&&OS.test(declaredTotal)?BigInt(declaredTotal):null;
@@ -359,8 +363,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     // request changed while the answer was pending is refused and left unfrozen.
     if(!policyMode&&accepted){accepted=hasRequestBytes(request,requestBytes);if(accepted)freezeRequest(request);}
     const asked=policyMode?request:JSON.parse(requestBytes);
-    appendFileSync(evidencePath,`${JSON.stringify({format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:asked?.method??null,address:asked?.address??null,totalOs:total??null,decision:accepted?'approved':'rejected',
-      ...(policyMode&&!manualApproved?{approvalMode:'policy',policyReason,reservationId}:{}),...(validity===undefined?{}:{confirmation:validity,declaredTotalOs:declaredTotal??null,confirmedRemovalsOs:confirmedTotal?.toString()??null,countedTotalOs:total??null,...(manualApproved?{manualApproved:true}:{})}),recordedAt:policyMode?at:now()})}\n`,{encoding:'utf8',mode:0o600});
+    appendFileSync(evidencePath,`${JSON.stringify(stamp({format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:asked?.method??null,address:asked?.address??null,totalOs:total??null,decision:accepted?'approved':'rejected',
+      ...(policyMode&&!manualApproved?{approvalMode:'policy',policyReason,reservationId}:{}),...(validity===undefined?{}:{confirmation:validity,declaredTotalOs:declaredTotal??null,confirmedRemovalsOs:confirmedTotal?.toString()??null,countedTotalOs:total??null,...(manualApproved?{manualApproved:true}:{})}),recordedAt:policyMode?at:now()}))}\n`,{encoding:'utf8',mode:0o600});
     if(policyMode&&accepted&&!manualApproved)reservations.set(input,{reservationId,approvalHash});
     return accepted;
   };
@@ -397,7 +401,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       if(!row||row.outcome!==null)throw new Error('seller policy reservation is unavailable');
       const recordedAt=now();
       if(!Number.isSafeInteger(recordedAt)||recordedAt<row.recordedAt)throw new Error('seller policy completion time is unavailable');
-      appendFileSync(evidencePath,`${JSON.stringify({format:ATTEMPT_FORMAT,...reservation,outcome,recordedAt})}\n`,{encoding:'utf8',mode:0o600});
+      appendFileSync(evidencePath,`${JSON.stringify(stamp({format:ATTEMPT_FORMAT,...reservation,outcome,recordedAt}))}\n`,{encoding:'utf8',mode:0o600});
       reservations.delete(request);
     });
   };
