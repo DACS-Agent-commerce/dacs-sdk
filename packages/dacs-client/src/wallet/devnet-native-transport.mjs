@@ -19,6 +19,7 @@ import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runIn
 import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent, withheldBroadcast } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
+import { provenUsedNumberContent } from './used-number-proof.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
@@ -1241,8 +1242,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const noted=lostArtifact ? await context() : null;
           const status=await readStatus(consumedByHash);
           const tx=await node('getTxByHash',{hash:consumedByHash});
-          const c=tx?.content;
-          if(status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
+          // Every check below reads the content the other transaction signed, never the node's answer.
+          const c=await provenUsedNumberContent({transaction:tx,hash:consumedByHash,held:r.signedTransaction,address,pins:pinned,
+            rows:[await journal.get(intent(consumedByHash)),latest?.hash===consumedByHash?latest:undefined],readNetworkInfo:()=>node('getNetworkInfo',{})});
+          if(c===null || status?.state!=='included' || !Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx?.hash!==consumedByHash || tx.status!=='confirmed' || tx.blockNumber!==status.blockNumber
             || (lostArtifact ? c?.from!==address || !stepsNonceOf(c,address) || sameLogicalAddress(c,r.signedTransaction.content.data[1]) : c?.type!=='native')
             || c.from_ed25519_address!==address || !executedMatches(c.nonce,r.nonce,consumedByHash,['nonce'])
             || (Object.hasOwn(c,'network') && c.network!==pinned.network) || (Object.hasOwn(c,'chainIdentity') && c.chainIdentity!==pinned.chainIdentity))fail('readback_unverified','the competing transaction does not prove this bound sender nonce was consumed');

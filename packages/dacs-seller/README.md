@@ -2160,7 +2160,9 @@ at most once.
 If another transaction of the wallet used the write's account number, the write can never land and is not
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
 the chain that it is in a block, that the wallet signed it and that it used this number, and the node must
-clearly not know the lost write. The seller saves this first; then the wallet is free. The record is signed
+clearly not know the lost write. A transaction that the seller's own journal does not hold must be signed in the
+same form as the lost write: both over the transaction hash alone, or both with the same chain id. The seller
+saves this first; then the wallet is free. The record is signed
 again once, at a new account number and with a new approval: an order's record on the order's next request,
 a Listing only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without
 the full proof the wallet stays held and `reason` says why; no command skips the proof.

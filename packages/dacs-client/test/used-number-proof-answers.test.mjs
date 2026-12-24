@@ -1,0 +1,89 @@
+// The proof of a used account number over recorded answers of real nodes: payments and storage CREATEs signed over their hash alone, and
+// two of one wallet signed with the chain id. No network, chain or funds.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
+import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
+
+const fixture = (path) => JSON.parse(readFileSync(new URL(`../../../test/${path}`, import.meta.url), 'utf8'));
+const recorded = (name) => fixture(`substrate/fixtures/demos-node-replies/transactions/${name}.json`);
+const sha = (value) => createHash('sha256').update(value).digest('hex');
+const CHAIN = 'c'.repeat(64);
+
+const chainIdSigned = recorded('chain-id-signed'), listing = recorded('kit-listing').reads;
+const [PAYMENT, CREATE] = Object.values(chainIdSigned.reads).map((read) => read.getTxByHash);
+const OWN_PINS = { network: chainIdSigned.network, chainIdentity: chainIdSigned.chainIdentity }, PUBLIC_PINS = { network: 'testnet', chainIdentity: CHAIN };
+const { network, chainIdentity } = listing.storageProgram.metadata.networkBinding;
+const [SENT, REFUSED] = Object.values(fixture('fixtures/demos-node2-records.json').getTxByHash).map((envelope) => envelope.response);
+const BARE = {
+  'a payment': [recorded('native-payment').reads.getTxByHash, PUBLIC_PINS],
+  'a payment of another wallet': [SENT, PUBLIC_PINS],
+  'a storage CREATE with a network': [listing.getTxByHash, { network, chainIdentity }],
+  'a storage CREATE without a network': [recorded('plain-listing').reads.getTxByHash, PUBLIC_PINS],
+};
+
+const signedOf = (transaction, pins) => rebuildDemosSignedTransaction({ hash: transaction.hash, transaction, ...pins });
+// Proves `transaction` for the held write `held`, by default one the wallet signed in the same form, and counts the network reads.
+async function prove(transaction, pins, { held = transaction, rows = [], networkInfo = null } = {}) {
+  let reads = 0;
+  const content = await provenUsedNumberContent({ transaction, hash: transaction.hash, held: signedOf(held, pins), address: held.content.from, pins, rows,
+    readNetworkInfo: async () => { reads += 1; return networkInfo; } });
+  return { content, reads };
+}
+
+test('a recorded transaction signed over its hash is proven without reading the chain id', async () => {
+  for (const [name, [transaction, pins]] of Object.entries(BARE)) {
+    const { content, reads } = await prove(transaction, pins);
+    assert.equal(sha(JSON.stringify(content)), transaction.hash, name);
+    assert.equal(content.nonce, Number(transaction.content.nonce), name);
+    assert.equal(reads, 0, name);
+  }
+  // Two recorded payments of one wallet: each is proven beside the other.
+  assert.equal((await prove(SENT, PUBLIC_PINS, { held: REFUSED })).content.nonce, 28);
+  assert.equal((await prove(REFUSED, PUBLIC_PINS, { held: SENT })).content.nonce, 9);
+});
+
+test('recorded transactions signed with a chain id are proven for a held write of the same wallet, only with that chain id', async () => {
+  const { getNetworkInfo: networkInfo } = chainIdSigned;
+  for (const [transaction, held] of [[PAYMENT, CREATE], [CREATE, PAYMENT]]) {
+    const { content, reads } = await prove(transaction, OWN_PINS, { held, networkInfo });
+    assert.deepEqual([sha(JSON.stringify(content)), content.nonce, content.type, reads], [transaction.hash, transaction.content.nonce, transaction.content.type, 1]);
+    for (const chainId of [1, 1338, '1337', null, undefined, -1337]) {
+      assert.deepEqual(await prove(transaction, OWN_PINS, { held, networkInfo: { ...networkInfo, chainId } }), { content: null, reads: 1 }, `chain id ${chainId}`);
+    }
+    await assert.rejects(provenUsedNumberContent({ transaction, hash: transaction.hash, held: signedOf(held, OWN_PINS), address: held.content.from, pins: OWN_PINS, rows: [],
+      readNetworkInfo: async () => { throw new Error('TEST the node is down'); } }), /TEST the node is down/, 'a failed read is the caller\'s');
+  }
+});
+
+test('a recorded answer that differs from the signed transaction in one member proves nothing', async () => {
+  const changes = {
+    type: (content) => ({ type: content.type === 'native' ? 'storageProgram' : 'native' }), from: () => ({ from: `0x${'a'.repeat(64)}` }), to: () => ({ to: `0x${'a'.repeat(64)}` }),
+    from_ed25519_address: () => ({ from_ed25519_address: `0x${'a'.repeat(64)}` }), amount: () => ({ amount: 7 }), nonce: (content) => ({ nonce: Number(content.nonce) + 1 }),
+    timestamp: () => ({ timestamp: 1 }), data: () => ({ data: ['native', {}] }), transaction_fee: () => ({ transaction_fee: null }),
+    gcr_edits: ({ gcr_edits: edits }) => ({ gcr_edits: edits.map((edit) => (edit.type === 'nonce' ? { ...edit, amount: 2 } : edit)) }), network: () => ({ network: 'TEST-other' }),
+  };
+  const cases = [...Object.values(BARE).map(([transaction, pins]) => [transaction, pins, {}]), ...[PAYMENT, CREATE].map((transaction) => [transaction, OWN_PINS, { networkInfo: chainIdSigned.getNetworkInfo }])];
+  for (const [transaction, pins, options] of cases) for (const [member, change] of Object.entries(changes)) {
+    const changed = { ...transaction, content: { ...transaction.content, ...change(transaction.content) } };
+    assert.deepEqual(await prove(changed, pins, { held: transaction, ...options }), { content: null, reads: 0 }, `${transaction.hash.slice(0, 8)} ${member}`);
+  }
+});
+
+test('a recorded signature proves only its own transaction, and a kept row only the bytes it holds', async () => {
+  const { getNetworkInfo: networkInfo } = chainIdSigned, networkBinding = { ...OWN_PINS, pinVersion: 'TEST' }, unsigned = { ...PAYMENT, signature: null };
+  assert.equal((await prove({ ...PAYMENT, signature: CREATE.signature }, OWN_PINS, { held: CREATE, networkInfo })).content, null, 'the signature of another transaction of the wallet');
+  assert.equal((await prove({ ...SENT, signature: recorded('native-payment').reads.getTxByHash.signature }, PUBLIC_PINS, { held: REFUSED })).content, null, 'a signature of another wallet');
+  const kept = { networkBinding, signedTransaction: signedOf(PAYMENT, OWN_PINS) }, rows = (row) => ({ held: CREATE, rows: [undefined, row], networkInfo });
+  assert.deepEqual(await prove(unsigned, OWN_PINS, rows(kept)), { content: kept.signedTransaction.content, reads: 0 }, 'the row holds the signed bytes');
+  for (const [name, row] of Object.entries({
+    'a row of another network': { ...kept, networkBinding: { ...networkBinding, network: 'TEST-other' } },
+    'a row of another chain': { ...kept, networkBinding: { ...networkBinding, chainIdentity: CHAIN } },
+    'a row without a binding': { ...kept, networkBinding: undefined },
+    'a row with other bytes': { ...kept, signedTransaction: signedOf(CREATE, OWN_PINS) },
+    'a row without bytes': { ...kept, signedTransaction: undefined },
+  })) assert.deepEqual(await prove(unsigned, OWN_PINS, rows(row)), { content: null, reads: 0 }, name);
+  assert.equal((await prove({ ...PAYMENT, content: null }, OWN_PINS, rows(kept))).content, null, 'a kept row does not replace the answer');
+});

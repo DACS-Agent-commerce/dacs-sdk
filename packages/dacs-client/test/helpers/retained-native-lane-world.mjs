@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, generateCanonicalJobId, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
+import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { NATIVE_AGREEMENT_PAYMENT } from '../../src/dacs/native-agreement-payment-consumer.mjs';
@@ -240,14 +241,20 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     return { ...purchase, guard: guard.record, expectedNonce: world.coordinates.get(purchase.operationId).expectedNonce };
   };
 
+  // The purchase's transfer as the wallet signs it: `{ hash, content, signature }` with its true hash. `change` replaces members of the
+  // content, as another transfer of the same purchase has them. A test that counts the wallet's own signatures does not see these.
+  const { signHex } = wallet;
+  world.signedTransfer = (purchase, change = {}) => signedTransaction({ ...transferContent(world.coordinates.get(purchase.operationId)), ...change }, signHex);
+  const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
+
   // The node answers one transfer under `hash`: executed, pending, not-found or failed. Its `content` is the purchase's saved tuple
-  // unless a test gives another.
+  // unless a test gives another, and its signature is the wallet's over `hash`.
   const node = {
     set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)) }) {
       const answer = NODE_MODES[mode];
       if (!answer) throw new Error(`TEST unknown node mode ${mode}`);
       applyNode = (native) => {
-        native.transaction = { hash, content: structuredClone(content), status: answer.status, blockNumber: NODE_BLOCK };
+        native.transaction = { hash, content: structuredClone(content), signature: signatureOf(hash), status: answer.status, blockNumber: NODE_BLOCK };
         native.block.content.ordered_transactions = [hash];
         native.statusAnswer = answer.state === 'included' ? { state: 'included', blockNumber: NODE_BLOCK } : { state: answer.state };
       };
@@ -262,7 +269,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.sendRecorded = async (purchase, { stage = 'broadcast-accepted', hash, nonce, laneOnly = false } = {}) => {
     const coords = world.coordinates.get(purchase.operationId);
     const content = transferContent({ ...coords, expectedNonce: nonce ?? coords.expectedNonce });
-    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content }, networkBinding: await world.native.source.observeBinding() };
+    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content, signature: signatureOf(hash) }, networkBinding: await world.native.source.observeBinding() };
     await world.durable.put(nativeWalletLaneKey(world.native.source.pins, coords.from), row);
     if (!laneOnly) await world.durable.put(`devnet/native-transfer/${hash}`, row);
     return row;
