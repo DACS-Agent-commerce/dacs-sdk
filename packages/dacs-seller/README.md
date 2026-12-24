@@ -166,20 +166,26 @@ version, title and fixed-width purchase identifiers. The entire report must fit 
 For `text-module`, `listing publish` loads the module and builds the full report for
 sample purchases using the Listing's terms; when all sample sizes match, that size is
 used automatically. The module must return a report of the same size for every
-purchase. When sample sizes differ or the module refuses a sample, `listing publish`
-stops before signing and asks for the optional `service.expectedSizeBytes` member in
+purchase. A module whose default export returns a Promise is refused
+(`service_module_async`), even when `service.expectedSizeBytes` is set. When sample
+sizes differ or the module refuses a sample for another reason, `listing publish` stops
+before signing and asks for the optional `service.expectedSizeBytes` member in
 `seller.json`. If `service.expectedSizeBytes` is set and the worked-out size differs,
 `listing publish` refuses and names both numbers (`service_report_size_mismatch`).
 
 `listing publish`, `doctor` and every `start` call the module's default export with two
-sample purchases that nobody made, and a real purchase may call it more than once. The
-module must therefore have no side effects: it saves no order, uses up no licence and
-makes no network call. It returns its text synchronously, and the same text each time it
-is called for the same purchase.
+sample purchases that nobody made. The module is also called once for each new purchase
+before the seller signs its Agreement, and a differing size or failure refuses that
+purchase (`deliverable_unavailable`); a real purchase may call it again at delivery.
+The module must therefore have no side effects: it saves no order, uses up no licence
+and makes no network call. It returns its text synchronously, and the same text each
+time it is called for the same purchase. A module whose size changes between the
+Agreement and the payment (such as from a clock or random values) can still block a
+delivery, and the order stays open until the module is corrected.
 
 When the configured text or module no longer gives the size the published Listing
 declares, `doctor` and `start` refuse with `listing_expected_size_mismatch` (or, for a
-`text-module`, one of the two `service_report_size_` codes) and
+`text-module`, `service_module_async` or one of the two `service_report_size_` codes) and
 `hint: restore-published-service`. First restore the text or module this Listing was
 published with and start again, so that open orders can be delivered. Use a new
 `listingId` only for new sales: `listing publish` never replaces a published Listing.
