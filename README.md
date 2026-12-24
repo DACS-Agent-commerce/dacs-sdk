@@ -590,6 +590,8 @@ again even when the hook is set. The journal makes recovery possible; recover
 from it before any retry. With neither durable mechanism, the SDK cannot prove
 that a lost response did not move value, so applications must not
 automatically retry.
+A direct call to the SDK's DEM payment functions takes no wallet hold and never
+reports a payment as unpaid; the buyer in `@kynesyslabs/dacs-node` does both.
 The x402, direct ERC-20, and native DEM payment bridges require a caller-supplied
 settlement store when constructed. The SDK cannot check that the store is durable:
 production callers must supply one backed by durable, atomic storage, because an

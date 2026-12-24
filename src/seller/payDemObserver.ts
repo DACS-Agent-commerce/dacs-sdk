@@ -1,6 +1,7 @@
 import { types as nodeTypes } from "node:util";
 
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { decodeDemosUnknownTransactionStatus } from "../internal/demosTransactionStatus.js";
 import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
@@ -276,10 +277,15 @@ export async function observePayDemTransferCore(
   } catch {
     return { status: "unavailable", reason: "transaction status read failed" };
   }
+  if (decodeDemosUnknownTransactionStatus(statusValue) !== null) {
+    return { status: "not-found", reason: "transaction state is unknown" };
+  }
   const rig = selectedRig();
   if (rig && isRecord(statusValue) && Object.hasOwn(statusValue, "response") && !rig.validStatusReply(statusValue)) {
     return { status: "unavailable", reason: "transaction status envelope is malformed" };
   }
+  const wrappedStatus = isRecord(statusValue) &&
+    Object.prototype.hasOwnProperty.call(statusValue, "response");
   const statusResponse = unwrapNodeResponse(statusValue);
   if (statusResponse.status === "unavailable") {
     return { status: "unavailable", reason: "transaction status read failed" };
@@ -289,6 +295,9 @@ export async function observePayDemTransferCore(
     return { status: "unavailable", reason: "transaction status response is malformed" };
   }
   const state = status.state.toLowerCase();
+  if (wrappedStatus && state === "unknown") {
+    return { status: "unavailable", reason: "transaction status response is malformed" };
+  }
   if (FAILED_STATES.has(state)) {
     return { status: "failed", reason: `transaction state is ${state}` };
   }
@@ -558,6 +567,17 @@ export function createPayDemSellerObserver(
             maxResponseBytes,
             controller.signal,
           );
+          if (message === "getTransactionStatus") {
+            if (decodeDemosUnknownTransactionStatus(payload) !== null) {
+              return { state: "unknown" };
+            }
+            if (isRecord(payload) && payload.result === 200 &&
+                isRecord(payload.response) &&
+                typeof payload.response.state === "string" &&
+                payload.response.state.toLowerCase() === "unknown") {
+              throw new Error("Demos RPC returned a malformed response");
+            }
+          }
           if (!isRecord(payload) || payload.result !== 200 ||
               !Object.prototype.hasOwnProperty.call(payload, "response")) {
             throw new Error("Demos RPC returned a malformed response");

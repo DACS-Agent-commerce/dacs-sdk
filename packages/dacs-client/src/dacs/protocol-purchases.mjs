@@ -2197,8 +2197,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
   // `refused` is true for a handoff that the refused call itself retired: the wallet's proof stands, and no host record is read.
   function recordMissingAnchor(current, proof, requestHash, refused) {
+    assertPurchaseOpen();
     if (proof.recorded && requestHash === undefined) return;
     transaction(db, () => {
+      assertPurchaseOpen();
       const latest = ops.get(current.accountId, current.id);
       if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
       const { recorded, logicalAddress, agreementHash, writer } = unsentAnchorProof(latest);
@@ -2216,8 +2218,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // Re-read under the same lock as submission. The argument identifies the purchase but cannot prove its state.
   async function retireUnsentAgreementPlan(operation) {
-    assertPurchaseActionsAdmitted();
-    hostStop.assert();
+    assertPurchaseOpen();
     const { accountId, id } = operation ?? {};
     if (typeof accountId !== 'string' || !accountId || typeof id !== 'string' || !id) {
       throw new OperationError('not_found', 'purchase not found for this account');
@@ -2230,6 +2231,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The one release of an unsent plan, for the host's call above and for the trigger in agreement-create-claim.mjs.
   // The caller holds the purchase's Agreement lock.
   async function retireUnsentPlanOf(accountId, id) {
+    assertPurchaseOpen();
     const current = ops.get(accountId, id);
     if (current?.kind !== 'purchase' || current.accountId !== accountId || current.id !== id) {
       throw new OperationError('not_found', 'purchase not found for this account');
@@ -2291,7 +2293,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   const createClaim = createAgreementCreateClaim({ db, ops, transaction, now, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
-    isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
+    isSuspended: (row) => Boolean(row?.state?.protocol?.sellerSuspension), isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
     preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
     // The running submission holds its own purchase's Agreement lock already.
     retire: ({ accountId, id }, currentId) => (id === currentId ? retireUnsentPlanOf(accountId, id) : withAgreementLock(id, () => retireUnsentPlanOf(accountId, id))) });
@@ -2424,7 +2426,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         if (!previous) {
           // Only a bridge that lets the purchase claim its CREATE under the wallet lock may be asked for one.
           if (!createPath) return { disposition: 'indeterminate', reason: 'this wallet bridge cannot claim the Agreement CREATE; nothing was sent' };
-          try { await createClaim.releaseUnusedPlans(writer, operation.id); } catch (error) { return bridgeError(error); }
+          try { await createClaim.releaseUnusedPlans(writer, operation.id); assertPurchaseOpen(); } catch (error) { return bridgeError(error); }
           current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;

@@ -117,6 +117,11 @@ export interface DacsLiveEffectTrackOptionsV1<
   buildInput(
     input: Readonly<OperationInput>,
   ): Promise<Readonly<Input>> | Readonly<Input>;
+  /**
+   * Called instead of `buildInput` for a stored input that no worker ever claimed, so nothing of its effect was
+   * executed. It renews what the worker that stored it held; a `DacsLiveEffectInputControlError` ends the turn.
+   */
+  beforeFirstClaim?(effectInput: Readonly<Input>, input: Readonly<OperationInput>): Promise<void>;
   adapter: Readonly<DacsLiveEffectAdapterV1<Input, Result>>;
   projectResult(
     result: Readonly<Result>,
@@ -134,7 +139,7 @@ export class DacsLiveEffectError extends Error {
 }
 
 /**
- * An outcome before effect input is stored, including a hold reserved for bytes
+ * An outcome before an effect is first claimed, including a hold reserved for bytes
  * not yet stored when nothing has been sent. Once submission might have
  * happened, adapters must use the normal
  * reconciliation path instead.
@@ -459,6 +464,7 @@ export function createDacsLiveEffectTrackV1<
       (options.role !== "buyer" && options.role !== "seller") ||
       typeof options.track !== "string" || typeof options.kind !== "string" ||
       typeof options.buildInput !== "function" ||
+      (options.beforeFirstClaim !== undefined && typeof options.beforeFirstClaim !== "function") ||
       typeof options.projectResult !== "function" ||
       !plainDataObject(options.adapter) ||
       typeof options.adapter.execute !== "function" ||
@@ -484,6 +490,7 @@ export function createDacsLiveEffectTrackV1<
   const track = options.track;
   const kind = options.kind;
   const buildInput = options.buildInput.bind(options);
+  const beforeFirstClaim = options.beforeFirstClaim?.bind(options);
   const projectResult = options.projectResult.bind(options);
   const execute = options.adapter.execute.bind(options.adapter);
   const reconcile = options.adapter.reconcile.bind(options.adapter);
@@ -507,6 +514,11 @@ export function createDacsLiveEffectTrackV1<
         retained === undefined ? await buildInput(operationInput) : retained,
         "effect-input",
       ) as Readonly<Input>;
+      const stored = beforeFirstClaim && retained !== undefined ? database.loadEffect(kind, effectId) : undefined;
+      // Every claim raises the generation, so an intent at zero was never claimed.
+      if (stored?.state === "intent" && stored.generation === 0 && stored.bindingHash === bindingHash) {
+        await beforeFirstClaim?.(effectInput, operationInput);
+      }
     } catch (error) {
       if (error instanceof DacsLiveEffectInputControlError) {
         if (error.status === "operator-action") {
