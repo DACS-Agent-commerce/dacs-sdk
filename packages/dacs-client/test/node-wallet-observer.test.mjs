@@ -93,7 +93,7 @@ test('an observer refuses a node whose reviewed blocks change between two observ
   await w.observer.observe({});
   await w.observer.observe({});
   answerWith(w, { ...recordedAnswers, 2: recordedBlock(2, body => { body.response.content.timestamp += 1; return body; }) });
-  await assert.rejects(w.observer.observe({}), { code: 'identity_mismatch', message: 'the reviewed Node2 blocks changed between identity reads' });
+  await assert.rejects(w.observer.observe({}), ({ code, cause }) => code === 'unavailable' && cause.message.endsWith('the reviewed Node2 blocks changed between identity reads'));
 });
 
 test('one aggregate deadline covers every read of an observation; past it the observation refuses tp1_authority_timeout and a late answer authorizes nothing', async t => {

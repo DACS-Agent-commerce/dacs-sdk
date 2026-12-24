@@ -126,7 +126,7 @@ test('unselected journal and receipt store bytes match start-2 exact layout with
   const journal = openWireRequestJournal(jdir, { clock: () => 1_750_000_000_000, leaseMs: 60_000 });
   const seller = 'did:demos:agent:' + '11'.repeat(32);
   const jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0';
-  const path = '/dacs/v1/proposals';
+  const path = '/dacs/v1/agreements/proposals';
   const reservation = { key: '22'.repeat(32), seller, jobId, path, binding: '33'.repeat(32), requestHash: '44'.repeat(32) };
   const effect = reserveEffect(journalStore(journal), reservation);
   completeWireEffect(journal, effect, { status: 200, text: '{"ok":true}' });
@@ -153,7 +153,7 @@ test('journal and receipt store stamp under rig, refuse mismatched networks, and
   const rigB = await makeRigFixture(t, 1);
   const seller = 'did:demos:agent:' + '11'.repeat(32);
   const jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0';
-  const path = '/dacs/v1/proposals';
+  const path = '/dacs/v1/agreements/proposals';
   const reservation = { key: '22'.repeat(32), seller, jobId, path, binding: '33'.repeat(32), requestHash: '44'.repeat(32) };
 
   const jdir = await mkdtemp(join(rigA.dir, 'journal-'));
@@ -218,7 +218,7 @@ test('unawaited journal save started by run either finishes before withRigProfil
     key: '66'.repeat(32),
     seller: 'did:demos:agent:' + '11'.repeat(32),
     jobId: '01JABCDEFGHJKMNPQRSTVWXYZ9',
-    path: '/dacs/v1/proposals',
+    path: '/dacs/v1/agreements/proposals',
     binding: '33'.repeat(32),
     requestHash: '44'.repeat(32),
   };

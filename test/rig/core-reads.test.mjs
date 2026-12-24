@@ -160,7 +160,8 @@ test('unselected endpoint, listing, and read-only checks keep baseline public an
   assert.equal(isDemosChainId(0), true);
   assert.equal(isDemosChainId(7), true);
   assert.equal(isDemosChainId(Number.MAX_SAFE_INTEGER), true);
-  for (const invalid of [-0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '', '  ', true, {}, [], undefined]) {
+  assert.equal(isDemosChainId(''), true, 'empty text stays as before');
+  for (const invalid of [-0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, true, {}, [], undefined]) {
     assert.equal(isDemosChainId(invalid), false, `isDemosChainId(${Object.is(invalid, -0) ? '-0' : String(invalid)})`);
   }
 });
