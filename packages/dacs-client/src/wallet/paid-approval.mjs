@@ -7,7 +7,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
 import { OS_DENOMINATION_REQUIRED, assertCanonicalOsSignedContent, requireOsDenominationActive } from '../dacs/os-denomination.mjs';
-import { sameSignatureDomain, signatureDomainFromNetworkInfo } from '../dacs/transaction-signature-domain.mjs';
+import { sameSignatureDomain, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../dacs/transaction-signature-domain.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -223,7 +223,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
         request: (request, ...options) => enter(viewToken, send, request, options),
       };
     },
-    approvalCheck(callback) {
+    approvalCheck(callback, networkInfo) {
       const record = requestScope.getStore();
       if (!record) {
         if (callback?.method === 'sendTransaction') throw refusePaid('paid_approval_required');
@@ -231,10 +231,15 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       if (record.state !== 'inFlight') throw refusePaid('paid_approval_used');
       if (canonicalOrNull(approvalContent(callback, record.feeCeilingOs, record.referenceBlock)) !== record.callbackCanonical) throw refusePaid('paid_approval_mismatch');
+      if (networkInfo !== undefined) {
+        let providerDomain;
+        try { providerDomain = signatureDomainFromNetworkInfo(networkInfo); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
+        if (!sameSignatureDomain(providerDomain, record.signatureDomain)) throw refusePaid('paid_approval_mismatch');
+      }
       record.state = 'consumed';
       return true;
     },
-    signedContentCheck(content, debit) {
+    signedContentCheck(content, debit, signed) {
       assertCanonicalOsSignedContent(content, { errorFactory: (message, cause) => new EmbeddedWalletError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? {} : { cause }) });
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
@@ -243,6 +248,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       let signedCanonical;
       try { signedCanonical = strictPaidJson(content); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
       if (signedCanonical !== record.signedCanonical) throw refusePaid('paid_approval_mismatch', new Error('the finalized Demos content differs from the prepared content'));
+      if (signed !== undefined) {
+        const expectedMessage = transactionSignatureMessage(record.signatureDomain, signed.hash);
+        if (expectedMessage === null || !(signed.message instanceof Uint8Array) || !Buffer.from(signed.message).equals(Buffer.from(expectedMessage, 'utf8'))) {
+          throw refusePaid('paid_approval_mismatch', new Error('the signed transaction message differs from the approved signature domain'));
+        }
+      }
       if (record.createLimit !== undefined) {
         // The purchase already reserved maximum storage. The finalized CREATE matches the approved edits above.
         const fees = signedGasAndFeesOs(content.transaction_fee);

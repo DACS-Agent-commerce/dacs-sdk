@@ -853,3 +853,72 @@ test('bridge permit path retires the handoff when the signature domain changed o
     assert.equal(w.counts.inSign, 1, `${label}: 1 signature`);
   }
 });
+
+test('signature domain changing between enter check and provider read refuses paid_approval_mismatch with zero signatures for payment and CREATE', async t => {
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
+
+  // 1. Native payment: prepare (read 1) and enter (read 2) see inactive; provider's read (read 3+) sees active.
+  {
+    const w = await paidWorld(t);
+    let infoReads = 0;
+    w.node.intercept = row => {
+      if (row.body?.params?.[0]?.message !== 'getNetworkInfo') return null;
+      infoReads += 1;
+      return jsonReply(ok(infoReads <= 2 ? inactiveDomain() : activeDomain(7)));
+    };
+    const request = w.request();
+    const { permit } = await permitFor(w.session.wallet, request);
+    assert.equal(infoReads, 1, 'preparePaidWrite performed one getNetworkInfo read');
+    const refused = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+    assert.equal(refused.success, false, `payment: ${JSON.stringify(refused)}`);
+    assert.equal(refused.error?.code, 'paid_approval_mismatch', `payment: ${JSON.stringify(refused)}`);
+    assert.equal(w.counts.inSign, 0, 'payment: 0 signatures');
+    assert.equal(w.effects().length, 0, 'payment: 0 execute calls');
+    assert.equal(w.node.broadcasts.length, 0, 'payment: 0 broadcasts');
+    assert.ok(infoReads >= 3, 'provider read getNetworkInfo after enter');
+  }
+
+  // 2. Storage CREATE through the bridge: bridge pre-check (read 1), prepare (read 2) and enter (read 3) see inactive;
+  //    provider's read (read 4+) sees active. Must refuse paid_approval_mismatch with 0 signatures and retire the handoff.
+  {
+    const w = await paidWorld(t);
+    readableNode(w.node, w.session.transport.pins.chainIdentity);
+    const baseIntercept = w.node.intercept;
+    let infoReads = 0;
+    w.node.intercept = async row => {
+      if (row.body?.params?.[0]?.message === 'getNetworkInfo') {
+        infoReads += 1;
+        return jsonReply(ok(infoReads <= 3 ? inactiveDomain() : activeDomain(7)));
+      }
+      return baseIntercept(row);
+    };
+    const input = await agreementInput(w);
+    const nextInput = await agreementInput(w, SECOND_JOB);
+    const makeBridge = () => createDemosSr2WalletBridge({
+      ...agreementConfiguration(w),
+      obtainPaidWritePermit: async (request, members) => {
+        const preview = await members.preparePaidWrite(request, FEE);
+        return members.authorizePaidWrite(preview.prepared, preview.content);
+      },
+      walletFactory: options => {
+        const wallet = w.session.walletFactory(options);
+        return { ...wallet, request: (...args) => inPlainPass(w, () => wallet.request(...args), FEE.feeCeilingOs) };
+      },
+    });
+    const refused = await makeBridge().anchor(input);
+    assert.equal(refused.status, 'rejected', `CREATE: ${JSON.stringify(refused)}`);
+    assert.equal(refused.code, 'paid_approval_mismatch', `CREATE: ${JSON.stringify(refused)}`);
+    assert.equal(w.counts.inSign, 0, 'CREATE: 0 signatures');
+    assert.equal(w.effects().length, 0, 'CREATE: 0 execute calls');
+    assert.equal(w.node.broadcasts.length, 0, 'CREATE: 0 broadcasts');
+    assert.ok(infoReads >= 4, 'provider read getNetworkInfo after enter');
+    const plan = (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
+    assert.equal(plan.stage, 'denied-unsigned', 'CREATE handoff retired by existing proof');
+    assert.deepEqual(plan.retirement, { reason: 'refused-before-signature', observedAccountNonce: 0 });
+
+    const sent = await makeBridge().anchor(nextInput);
+    assert.equal(sent.status, 'native-read-visible', `CREATE follow-up: ${JSON.stringify(sent)}`);
+    assert.equal(w.counts.inSign, 1, 'CREATE follow-up: 1 signature');
+  }
+});

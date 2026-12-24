@@ -423,7 +423,7 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
     if (!scope) { gate.admitLocal(); return inner.sign(algorithm, message); }
-    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message)); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
+    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message), { hash: scope.transaction.hash, message }); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
     return gate.pass({ phase: 'sign', checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
@@ -748,7 +748,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const requestLimit = createRequestFeeLimit({ EmbeddedWalletError });
-    const paidChecks = requirePass ? { approvedContent: (content, debit) => paidApproval.signedContentCheck(content, debit), paidApprovalCheck: callback => paidApproval.approvalCheck(callback), keyCallStarts: content => paidApproval.keyCallStarts(content) } : { approvedContent: requestLimit.signedContentCheck };
+    const paidChecks = requirePass ? { approvedContent: (content, debit, signed) => paidApproval.signedContentCheck(content, debit, signed), paidApprovalCheck: (callback, networkInfo) => paidApproval.approvalCheck(callback, networkInfo), keyCallStarts: content => paidApproval.keyCallStarts(content) } : { approvedContent: requestLimit.signedContentCheck };
     const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts });
     session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });

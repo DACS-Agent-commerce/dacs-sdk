@@ -1166,8 +1166,8 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     return current + 1;
   }
 
-  async function approvedWrite(started, request) {
-    if (paidApprovalCheck?.(request) === true) return stillCurrent(started);
+  async function approvedWrite(started, request, networkInfo) {
+    if (paidApprovalCheck?.(request, networkInfo) === true) return stillCurrent(started);
     if (typeof approve !== 'function') throw new EmbeddedWalletError('not_configured', 'no approval handler is configured for this wallet');
     const answer = await approve(request);
     stillCurrent(started);
@@ -1282,7 +1282,7 @@ function broadcastTaken(answer, hash) {
     // The live nonce was compared with the planned one above (the loopback fixture reads none).
     const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params }, transaction: tx, address, binding: networkFence, fee, postFork: approvedPostFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
     stillCurrent(started);
-    await approvedWrite(started, callback);
+    await approvedWrite(started, callback, approvedNetwork?.info);
     if(transport.devnetNative) {
       // The lease names its transfer and the digest of its exact payload, so
       // the operator's source refuses it, before anything is signed, if a
@@ -1295,7 +1295,7 @@ function broadcastTaken(answer, hash) {
       const recheckedNetwork = await readOsActiveNetworkInfo(demos, started);
       const recheckedDomain = admitSignatureDomain(recheckedNetwork);
       if (!sameSignatureDomain(recheckedDomain, approvedDomain)) {
-        throw new EmbeddedWalletError('payload_mismatch', 'the node signature domain changed during approval; nothing was signed');
+        throw new EmbeddedWalletError(paidApprovalCheck ? 'paid_approval_mismatch' : 'payload_mismatch', 'the node signature domain changed during approval; nothing was signed');
       }
       if(await nextNonce(demos,started,address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan','the native nonce changed during approval; nothing was signed');
     }
@@ -1353,7 +1353,7 @@ function broadcastTaken(answer, hash) {
       if (previous && previous.stage !== 'broadcast-accepted') throw Object.assign(new EmbeddedWalletError('outcome_unknown', 'an issued anchor owns this wallet nonce lane; no other payload may be issued'), { data: { hash: previous.hash, nonce: previous.nonce } });
       stillCurrent(started);
       await connectRpc(demos, started);
-      const { postFork, domain: approvedDomain } = await readNetworkDomain(demos, started, (v) => transport.devnetAgreement || (v?.simulated === true && v?.chainIdentity === DACS_STORAGE_ANCHOR_CHAIN_IDENTITY));
+      const { info: approvedNetworkInfo, postFork, domain: approvedDomain } = await readNetworkDomain(demos, started, (v) => transport.devnetAgreement || (v?.simulated === true && v?.chainIdentity === DACS_STORAGE_ANCHOR_CHAIN_IDENTITY));
       if (await nextNonce(demos, started, address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce differs from the approved CREATE coordinate');
       const fee = await nodeRead(demos, started, 'getNetworkParameters', {}, (v) => typeof v?.networkFee === 'number' && typeof v?.rpcFee === 'number');
       const debit = nativeDebit({ amountOs: plan.storageFeeOs }, fee);
@@ -1363,13 +1363,13 @@ function broadcastTaken(answer, hash) {
       // The live nonce was compared with the planned one above.
       const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params: [request] }, transaction: request, address, binding, fee, postFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
       stillCurrent(started);
-      await approvedWrite(started, callback);
+      await approvedWrite(started, callback, approvedNetworkInfo);
       if (demos.rpc_url !== transport.rpcUrl) throw new EmbeddedWalletError('payload_mismatch', 'the approved anchor RPC route changed; nothing was signed');
       const recheckedNetwork = await readOsActiveNetworkInfo(demos, started);
       const recheckedDomain = admitSignatureDomain(recheckedNetwork);
       if ((!transport.devnetAgreement && (recheckedNetwork.simulated !== true || recheckedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY))
         || !sameSignatureDomain(recheckedDomain, approvedDomain)) {
-        throw new EmbeddedWalletError('payload_mismatch', 'the approved fixture network or signature domain changed; nothing was signed');
+        throw new EmbeddedWalletError(paidApprovalCheck && !sameSignatureDomain(recheckedDomain, approvedDomain) ? 'paid_approval_mismatch' : 'payload_mismatch', 'the approved fixture network or signature domain changed; nothing was signed');
       }
       if (await nextNonce(demos, started, address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce changed during approval; nothing was signed');
       if(transport.devnetAgreement){lease=await sourcePhase({phase:'signature',binding});binding=lease.binding;}
