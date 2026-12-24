@@ -219,7 +219,7 @@ function validate(file: unknown, now: number, operator: string | undefined, read
  * Parse and verify canonical v4 rig profile bytes without activating a scope.
  * Returns a deeply frozen {@link RigProfile}; throws {@link RigProfileError} on any violation.
  */
-export function parseRigProfile(bytes: Uint8Array, now = Date.now(), operator = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY): RigProfile {
+export function parseRigProfile(bytes: Uint8Array, now: number, operator: string): RigProfile {
   return verifyProfile(bytes, now, operator, false);
 }
 

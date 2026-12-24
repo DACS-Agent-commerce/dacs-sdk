@@ -340,6 +340,8 @@ test('operator env var, parsing, and loading never activate rig mode by themselv
   assert.equal(networkStamp(), undefined);
 
   const parsed = parseRigProfile(sample.bytes, Date.now(), sample.operator.b64);
+  assert.throws(() => parseRigProfile(sample.bytes, Date.now(), undefined), refusal('operator_key_missing'));
+  assert.throws(() => parseRigProfile(sample.bytes, Date.now()), refusal('operator_key_missing'));
   const loaded = loadRigProfile(file);
   assert.equal(parsed.hash, sample.hash);
   assert.equal(loaded.hash, sample.hash);

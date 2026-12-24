@@ -84,7 +84,7 @@ Existing output files are refused (`EEXIST`).
 
 Import the explicit selector from `@kynesyslabs/dacs/rig`:
 
-- `parseRigProfile(bytes, now?, operator?)` verifies canonical JSON bytes (at most 64 KiB, strict UTF-8, no BOM, JCS-canonical), v4 structure, operator signature, chain rules, origins, deployer build attestation, freshness (not in the future and at most 30 days old), rail steward signature, and distinct keys. It returns a deeply frozen `RigProfile` without entering a scope.
+- `parseRigProfile(bytes, now, operator)` verifies canonical JSON bytes (at most 64 KiB, strict UTF-8, no BOM, JCS-canonical), v4 structure, operator signature, chain rules, origins, deployer build attestation, freshness (not in the future and at most 30 days old), rail steward signature, and distinct keys. It returns a deeply frozen `RigProfile` without entering a scope.
 - `loadRigProfile(path, pins?)` reads an absolute non-symlink regular file, verifies it against `DACS_RIG_OPERATOR_PUBLIC_KEY`, and optionally checks independent `RigProfilePins` (`hash` and a fresh `getNetworkInfo` signature domain and activation height).
 - `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Leaving `run` ends the scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
 - `withRigRecovery(path, run, stderr?, pins?)` enters a read-only scope that retains every check except the 30-day maximum age. Calling `assertRigWrite()` inside recovery mode throws `read_only`.
