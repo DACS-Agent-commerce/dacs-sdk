@@ -52,6 +52,7 @@ import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payme
 import { createPaymentCreateMarkers } from '../../src/dacs/payment-create-markers.mjs';
 import { createPaymentAskTurns } from '../../src/dacs/payment-ask-turns.mjs';
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
+import { createReplacements } from '../../src/dacs/payment-evidence-replacements.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
 import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/approval-hold.mjs';
@@ -323,6 +324,7 @@ export function capabilityBuilders(t) {
       return paymentEvidenceWalletJournalOf(journal.anchorEvidence);
     }],
     ['src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal', () => onClose(createSignedCreateJournal({ ...journalOptions(directory(), 'creates.sqlite'), table: 'inventory_creates' }))],
+    ['src/dacs/payment-evidence-replacements.mjs#createReplacements', () => createReplacements({ db: onClose(new Database(':memory:')), table: 'evidence_creates', now: () => 0, readState: never('readState') })],
     ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),

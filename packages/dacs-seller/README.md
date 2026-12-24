@@ -1520,6 +1520,16 @@ must send the public `Host`, or it is answered 421.
   CREATE may carry the same proof, `{ state: 'pending', checkedThroughBlock }`;
   it does not release the CREATE, it only lets a bare-hash CREATE be replaced
   once the signature-domain fork is active.
+  A reader that proves from the chain that the kept CREATE can never be executed
+  answers `{ state: 'never-executed', numberUsedBy, sameLogicalAddress }`, as the
+  production wallet session's reader does. `numberUsedBy` is null while the
+  CREATE's account number is unused, otherwise the hash of the transaction that
+  used it. The journal then supersedes the CREATE, and the next anchor signs the
+  same evidence as `signCreate`'s next `attempt`, at the same number while it is
+  unused. A record is signed again at most three times; then the journal refuses
+  with `payment_evidence_person_required`. It signs nothing when the other
+  transaction writes the same address (`sameLogicalAddress`). If the chain
+  executed a superseded CREATE after all, that one is the record again.
   The journal keeps the signed CREATE and its nonce in its SQLite file (a
   private 0600 file) before it broadcasts it, and keeps at most one live signed
   CREATE per address. Its `readSignedProjection({ logicalAddress })` answers
@@ -2208,8 +2218,8 @@ next request, the next write, or `dacs-seller listing publish`. The first try ma
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
 Each try asks the node again first. The node must clearly not know the write, the write's account number
 must be the next one, and the node must confirm the same bytes at the same fee. Otherwise nothing is
-sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: it is sent again
-at most once.
+sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: the same bytes are
+sent again at most once, and a record that can never land is replaced (below).
 
 If another transaction of the wallet used the write's account number, the write can never land and is not
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
@@ -2221,6 +2231,15 @@ saves this first; then the wallet is free. The record is signed
 again once, at a new account number and with a new approval: an order's record on the order's next request,
 a Listing only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without
 the full proof the wallet stays held and `reason` says why; no command skips the proof.
+
+A payment record is replaced more often. The chain accepts a signed write only for a few blocks. Once it has
+passed them and a margin, the seller reads those blocks. If the record was not carried out and its account
+number is still unused, or if another transaction used that number, the seller signs the record again on the
+order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
+free for other orders. A refusal by the node or the time that passed is no proof: without a clear answer from
+the chain the record stays held. A record is signed again at most three times. After that, the payment answer
+has `anchorError.code: "payment_evidence_person_required"`, and nothing more is signed for that order: check
+the seller's node and wallet, then decide about the order.
 
 A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
 free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were

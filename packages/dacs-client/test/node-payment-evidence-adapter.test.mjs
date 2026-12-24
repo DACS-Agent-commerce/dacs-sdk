@@ -1302,18 +1302,20 @@ test("a broadcast whose reservation ended while the approval checked its confirm
 
 test("a broadcast that reaches its send while another holder has the signer lock waits for it, and sends nothing when that holder ended the reservation", async t => {
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), key = signerReservationKey(TP1_APPROVED_IDENTITY_RECORD, signerOf(w));
-  let approved;
-  const approvalAnswered = new Promise(resolve => { approved = resolve; });
-  w.approval.confirmResult = () => { approved(); return true; };
-  // The holder stands for a native write's broadcast claim or a readback's consume: it takes the signer lock before the broadcast
-  // starts, and ends the reservation only some turns after the approval answered.
-  const holder = w.journal().withWalletLock(key, async () => {
-    await approvalAnswered;
-    for (let turn = 0; turn < 20; turn += 1) await settle();
-    const record = await recordOf(w);
-    await w.journal().put(key, { ...record, revision: record.revision + 1, floor: record.active.nonce + 1, active: null });
-  });
-  await settle();
+  let holder, heldLock;
+  const lockAcquired = new Promise(resolve => { heldLock = resolve; });
+  // The holder stands for a native write's broadcast claim or a readback's consume: it takes the signer lock after
+  // confirmation (before dispatchHeld reaches its send) and ends the reservation only some turns after the approval answered.
+  w.approval.confirmResult = async () => {
+    holder = w.journal().withWalletLock(key, async () => {
+      heldLock();
+      for (let turn = 0; turn < 20; turn += 1) await settle();
+      const record = await recordOf(w);
+      await w.journal().put(key, { ...record, revision: record.revision + 1, floor: record.active.nonce + 1, active: null });
+    });
+    await lockAcquired;
+    return true;
+  };
   await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
   await holder;
   assert.equal(w.node.broadcasts.length, 0, 'no broadcastTx');

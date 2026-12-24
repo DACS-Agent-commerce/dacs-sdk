@@ -92,3 +92,28 @@ export {
 } from "./storageProgramLookup.js";
 
 export { DemosChainIdentityError, type DemosChainIdentity } from "./demosChainIdentity.js";
+export {
+  EXECUTION_WINDOW_BLOCKS,
+  FATE_UNPROVEN,
+  QUALIFIED_LEGACY_ROOM1_COMMIT,
+  REFERENCE_BLOCK_WINDOW_RULES,
+  SAFETY_MARGIN_BLOCKS,
+  StorageWriteFateError,
+  includedInBlock,
+  proveNeverExecuted,
+  rpcEnvelope,
+  storageWriteAbsentThrough,
+  storageWriteAccountNonce,
+  usedAccountNumber,
+  writesSameLogicalAddress,
+  type ReferenceBlockWindowRule,
+  type StorageWriteClosingBlock,
+  type StorageWriteFateCreate,
+  type StorageWriteFateInput,
+  type StorageWriteFatePins,
+  type StorageWriteFateProof,
+  type StorageWriteFateReads,
+  type StorageWriteQualifiedBuild,
+  type StorageWriteTransactionAtResult,
+  type UsedAccountNumberInput,
+} from "./storageWriteFate.js";

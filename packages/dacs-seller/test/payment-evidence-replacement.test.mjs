@@ -1,0 +1,264 @@
+// A paid order whose signed payment record the chain never executes: the seller signs it again only on the chain's proof, at most three
+// times, and the order ends with one record and one delivery. The seller's journal and pass run over the client's adapter and a
+// scripted chain (helpers/evidence-replacement-world.mjs); signatures, sends, records and deliveries are counted in every test.
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { closeAt, evidenceSeller, FIRST_BLOCK, overAt } from './helpers/evidence-replacement-world.mjs';
+
+const { evidenceAdapter, evidenceOf } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
+const { openDurableWalletJournal } = await import('../../dacs-client/src/wallet/durable-journal.mjs');
+const { sha256Hex } = await import('@kynesyslabs/dacs');
+const { QUALIFIED_NODE_BUILDS } = await import('../src/devnet-demo/deployment-qualification.mjs');
+const { openEvidenceJournal } = await import('./helpers/evidence-replacement-world.mjs');
+
+const CHILD = fileURLToPath(new URL('./helpers/evidence-replacement-child.mjs', import.meta.url));
+const CLOSE_AT = closeAt(FIRST_BLOCK), OVER = overAt(CLOSE_AT), AGENT_MESSAGE_LIMIT = 240;
+const lands = (chain) => { chain.onBroadcast = () => {}; };
+const drops = (chain) => { chain.onBroadcast = () => 'dropped'; };
+const fails = (state) => (chain) => { chain.onBroadcast = () => 'fails'; chain.failedState = state; };
+const refuses = (chain) => { chain.onConfirm = () => 'busy'; };
+// Advances the chain past the fair-chance window, closes the held write (without freeing it), and advances to 16 blocks past the closing block.
+async function closeAndAdvance(s, label = 'a') {
+  const closing = Math.max(closeAt(s.chain.head), s.chain.head);
+  s.chain.head = closing;
+  await s.ask(label);
+  s.chain.head = overAt(closing);
+  return overAt(closing);
+}
+
+const WAYS = [
+  { title: 'was refused at its confirmation', fault: refuses, sends: 0 },
+  { title: 'was accepted and never put in a block', fault: drops, sends: 1 },
+  { title: 'was recorded in a block as failed, with the status failed', fault: fails('failed'), sends: 1 },
+  { title: 'was recorded in a block as failed, with the status included', fault: fails('included'), sends: 1 },
+];
+for (const { title, fault, sends } of WAYS) {
+  test(`a paid order whose record ${title} gets one record and one delivery, and the next paid order goes on`, async (t) => {
+    const s = await evidenceSeller(t);
+    fault(s.chain);
+    await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 1, sends, records: 0, deliveries: 0 });
+    const closing = Math.max(CLOSE_AT, s.chain.head), over = overAt(closing);
+    s.chain.head = closing;
+    await s.ask('b');
+    assert.deepEqual([s.order('b').error?.code, s.counts().signatures], ['signer_lane_busy', 1], 'closing alone frees nothing');
+    s.chain.head = over - 1;
+    await s.ask('b');
+    assert.deepEqual([s.order('b').error?.code, s.counts().signatures], ['signer_lane_busy', 1], 'one block before the end the next order waits');
+    s.chain.head = over;
+    s.chain.onConfirm = () => {};
+    lands(s.chain);
+    await s.ask();
+    await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 2, sends: sends + 1, records: 1, deliveries: 1 });
+    await s.ask('b');
+    await s.ask('b');
+    assert.deepEqual(s.counts('b'), { signatures: 3, sends: sends + 2, records: 1, deliveries: 1 });
+    // The approval of the last write is settled when the wallet next reads that write.
+    assert.deepEqual([...s.approval.settled.values()], ['released', 'spent']);
+  });
+}
+
+test('a paid order whose record is over does not hold the next paid order, which is asked first', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.head = CLOSE_AT;
+  await s.ask('b');
+  assert.equal(s.order('b').error?.code, 'signer_lane_busy', 'first pass closes without freeing');
+  s.chain.head = OVER;
+  lands(s.chain);
+  await s.ask('b');
+  await s.ask('b');
+  assert.deepEqual(s.counts('b'), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+  await s.ask();
+  await s.ask();
+  assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
+});
+
+test('a busy node holds the record, and the same bytes go out at the first request after it answers', async (t) => {
+  const s = await evidenceSeller(t);
+  refuses(s.chain);
+  for (let request = 0; request < 3; request += 1) assert.equal(await s.ask(), 'outcome_unknown');
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 0, records: 0, deliveries: 0 });
+  s.chain.onConfirm = () => {};
+  await s.ask();
+  await s.ask();
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 1, deliveries: 1 });
+});
+
+// Every save and every other step of the request that replaces a record, in order. Bytes signed but not saved never left the process,
+// so only that stop leads to one more signature.
+const STEPS = [
+  ...['the end of the first hold', 'the new claim of the number', 'the approval request', 'the approval', 'the new signed bytes'].flatMap((name, put) => ['before', 'after'].map((when) => (
+    { title: `${when} ${name} ${put === 4 ? 'are' : 'is'} saved`, point: { put, when }, signatures: put === 4 && when === 'before' ? 3 : 2 }))),
+  { title: 'before the kept replacement is confirmed', point: 'confirmation', signatures: 2 },
+  { title: 'after the replacement is sent', point: 'send', signatures: 2 },
+  { title: 'before the agent keeps the answer for the replacement', point: 'answer', signatures: 2 },
+];
+for (const { title, point, signatures } of STEPS) {
+  test(`a seller stopped ${title} ends with one replacement after a restart`, async (t) => {
+    const s = await evidenceSeller(t);
+    drops(s.chain);
+    await s.ask();
+    await closeAndAdvance(s);
+    if (point === 'answer') drops(s.chain); else lands(s.chain);
+    s.stopAt(point);
+    await s.ask();
+    assert.equal(s.stopped, true, 'the replacement reached that step');
+    await s.restart();
+    lands(s.chain);
+    await s.ask();
+    await s.ask();
+    const replaced = [...new Set(s.chain.broadcasts.map(({ hash }) => hash))];
+    assert.deepEqual([replaced.length, s.records(), s.counts().signatures, s.counts().deliveries], [2, [replaced[1]], signatures, 1]);
+  });
+}
+
+test('a replacement stopped before the agent kept its answer is sent again as the same bytes, not refused as unknown', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  s.stopAt('answer');
+  await s.ask();
+  await s.restart();
+  assert.equal(await s.ask(), 'submitted');
+  assert.deepEqual([s.order('a').error, s.counts().signatures, new Set(s.chain.broadcasts.map(({ hash }) => hash)).size], [null, 2, 2]);
+});
+
+test('two seller processes that replace the same record at once sign one replacement', { timeout: 60_000 }, async (t) => {
+  const s = await evidenceSeller(t), { directory, chain, approval } = s;
+  const reservations = openDurableWalletJournal({ path: join(directory, 'reservations.sqlite'), mode: 'create' });
+  const first = evidenceAdapter({ chain, journal: reservations, approval }), evidence = openEvidenceJournal({ directory, wallet: first });
+  drops(chain);
+  await evidence.ensureEvidence({ ...evidenceOf('a'), expectedJournalId: evidence.journalId, authorize: () => true });
+  chain.head = CLOSE_AT;
+  await first.adapter.readTransactionState({ txHash: chain.broadcasts[0].hash });
+  evidence.close();
+  reservations.close();
+  chain.head = OVER;
+  lands(chain);
+  const targets = { ...approval, handle: chain.handle, program: async (url) => { const answer = await chain.fetchImpl(url); return { status: answer.status, body: await answer.json() }; } };
+  const sellers = [0, 1].map(() => {
+    const child = fork(CHILD, [directory]), seller = { child };
+    seller.ready = new Promise((resolve) => { seller.isReady = resolve; });
+    seller.done = new Promise((resolve, reject) => { seller.isDone = resolve; child.once('exit', (code) => reject(new Error(`TEST-the seller process exited with ${code}`))); });
+    child.on('message', async ({ id, target, args = [] }) => {
+      if (target === 'ready') { seller.isReady(); return; }
+      if (target === 'done') { seller.isDone(args[0]); return; }
+      try { child.send({ id, value: await targets[target](...args) }); } catch (error) { child.send({ id, error: { code: error.code, message: error.message } }); }
+    });
+    return seller;
+  });
+  await Promise.all(sellers.map(({ ready }) => ready));
+  for (const { child } of sellers) child.send({ id: 'go' });
+  const answers = await Promise.all(sellers.map(({ done }) => done)), hashes = new Set(chain.broadcasts.map(({ hash }) => hash));
+  assert.equal(answers[0].signatures + answers[1].signatures, 1, JSON.stringify(answers));
+  assert.deepEqual([hashes.size, s.records().length], [2, 1]);
+  await s.ask();
+  assert.deepEqual([s.order('a').deliveries.size, s.records()], [1, [[...hashes][1]]]);
+});
+
+test('a record that lands after its replacement was sent is the one record of the order, and nothing more is signed', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  await s.ask();
+  const [first, second] = s.chain.broadcasts.map(({ hash }) => hash);
+  assert.notEqual(second, undefined, 'a replacement was sent');
+  s.chain.injectConfirmed(first);
+  await s.ask();
+  await s.restart();
+  await s.ask();
+  assert.deepEqual([s.records(), [...s.order('a').deliveries], s.counts().signatures], [[first], [first], 2]);
+  // The journal keeps it as the live record again, also for a request that raced with the readback.
+  const { logicalAddress } = evidenceOf('a');
+  const answer = await s.journal.ensureEvidence({ ...evidenceOf('a'), expectedJournalId: s.journal.journalId, authorize: () => true, attempt: { outcome: 'sent', answer: { status: 'submitted', txHash: second } } });
+  assert.deepEqual([answer, (await s.journal.readSignedProjection({ logicalAddress })).hash, s.chain.broadcasts.length], [{ status: 'applied', txHash: first }, first, 2]);
+  lands(s.chain);
+  await s.ask('b');
+  await s.ask('b');
+  assert.deepEqual(s.counts('b'), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
+});
+
+test('two records of one order that both show as executed count as one', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  lands(s.chain);
+  await s.ask();
+  const [first] = s.chain.broadcasts;
+  s.chain.record(first, 'confirmed');
+  await s.ask();
+  await s.ask();
+  assert.deepEqual([s.records().length, s.counts().deliveries, s.counts().signatures], [2, 1, 2]);
+});
+
+test('a record whose number another transaction used is signed again at the next number, once the history shows which one', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.spend();
+  lands(s.chain);
+  for (const history of [{ result: 503, response: null }, { result: 200, response: 'TEST-no-list' }, { result: 200, response: [] }]) {
+    s.chain.reply = (message) => (message === 'getTransactionHistory' ? { require_reply: false, extra: null, ...history } : undefined);
+    s.chain.onConfirm = () => 'busy';
+    await s.ask();
+    await s.ask('b');
+    assert.deepEqual([s.order('b').error.code, s.counts()], ['signer_lane_busy', { signatures: 1, sends: 1, records: 0, deliveries: 0 }], JSON.stringify(history));
+  }
+  s.chain.reply = () => {};
+  s.chain.onConfirm = () => {};
+  await s.ask();
+  await s.ask();
+  assert.deepEqual([s.counts(), s.chain.broadcasts.map(({ content }) => content.nonce)], [{ signatures: 2, sends: 2, records: 1, deliveries: 1 }, [1, 2]]);
+});
+
+test('a record whose number another write for the same address used is never signed again', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  const { to, data } = s.chain.broadcasts[0].content;
+  s.chain.spend({ type: 'storageProgram', to, data: ['storageProgram', { ...data[1], metadata: { logicalAddress: 'TEST-other' } }] });
+  assert.equal(await s.ask(), 'wallet_journal_conflict');
+  assert.match(s.order('a').error.message, /another write for the same address/);
+  assert.equal(await s.ask(), 'wallet_journal_conflict');
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+});
+
+test('a record that failed four times stops for a person with a plain text, and a late one still finishes the order', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  for (let attempt = 1; attempt <= 4; attempt += 1) {
+    await s.ask();
+    assert.equal(s.counts().signatures, attempt, `signature ${attempt}`);
+    await closeAndAdvance(s);
+  }
+  for (let request = 0; request < 2; request += 1) {
+    assert.equal(await s.ask(), 'payment_evidence_person_required');
+    await s.restart();
+  }
+  const { message } = s.order('a').error;
+  assert.ok(message.length <= AGENT_MESSAGE_LIMIT, `${message.length} characters`);
+  assert.match(message, /signed 4 times.*Nothing more is signed.*a person must check/);
+  assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 0, deliveries: 0 });
+  // Each signature ran as an operation of its own, which a stop of the first one also covers.
+  const first = `payment-evidence-sign-${sha256Hex(evidenceOf('a').logicalAddress)}`, signing = s.operations.filter(({ operationId }) => operationId.startsWith(first));
+  assert.deepEqual(signing.map(({ operationId, suspensionOf }) => [operationId, suspensionOf]), [[first, undefined], ...[2, 3, 4].map((attempt) => [`${first}-${attempt}`, [first]])]);
+  // Another order is not held by it, and the last one of the four landing late is the record.
+  s.chain.injectConfirmed(s.chain.broadcasts[3].hash);
+  await s.ask();
+  assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 1, deliveries: 1 });
+});
+
+test('every qualified node build without referenceBlockRoom10 is matched by the proof\'s verified-build rule', () => {
+  // The proof closes signed bytes first and counts 11 + 5 blocks from the saved closing block; on a node without
+  // forks.referenceBlockRoom10 it accepts only commits identified by qualified deployment evidence on the same connection.
+  assert.deepEqual(QUALIFIED_NODE_BUILDS.map(({ commit }) => commit), ['e6af8f4023fa4e77f482503dae97f1ca00834bf9']);
+});
