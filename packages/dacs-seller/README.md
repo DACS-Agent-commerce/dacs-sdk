@@ -1426,13 +1426,15 @@ must send the public `Host`, or it is answered 421.
   decided from here: the transaction is neither accepted nor refused for good.
   After that block a bare-hash signature is refused, and so is any other
   message in any block (a kept CREATE the node already executed is
-  not checked again against the present answer). A kept bare-hash CREATE that
-  the node has not executed, absent or still pending in its queue, and which the
-  node proves not executed through block `activationHeight` + 50 of an active
-  fork, can no longer be executed:
-  the journal supersedes it, and the next signature may use the same nonce. One
-  not proved that far stays refused as another evidence
-  (`wallet_journal_conflict`) and is not sent again. The journal reads the
+  not checked again against the present answer). The readback of the payment
+  evidence reads the seller's own CREATE in the form it was signed in: when
+  this journal keeps exactly the bytes that are read back and they are signed
+  over the bare hash, they are accepted in whatever block lists them. A kept bare-hash CREATE from
+  before the fork activated is not over because of the fork. It stays held in
+  the form it was signed in (`wallet_journal_conflict`), is not sent again, and
+  nothing is signed in its place until the chain proves that it can never be
+  executed (`never-executed`, below); its replacement is signed in the form the
+  node then uses and counts among the three. The journal reads the
   answer through `readNetworkInfo({ signal })` on every call (like the other
   wallet reads it is given `readTimeoutMs`, and its reader limits the size of
   the reply); a read that fails,
@@ -1518,10 +1520,18 @@ must send the public `Host`, or it is answered 421.
   `{ state: 'absent', checkedThroughBlock }` from a complete authenticated
   transaction index, including failed transactions, on the same chain.
   `checkedThroughBlock` must be at least the nonce snapshot's `blockHeight`.
-  A bare nonce or an unfenced absence never authorizes supersession. A pending
-  CREATE may carry the same proof, `{ state: 'pending', checkedThroughBlock }`;
-  it does not release the CREATE, it only lets a bare-hash CREATE be replaced
-  once the signature-domain fork is active.
+  A bare nonce or an unfenced absence never authorizes supersession, and
+  neither does any absence while the CREATE's own nonce is not reached.
+  A reader that proves from the chain that the kept CREATE can never be executed
+  answers `{ state: 'never-executed', numberUsedBy, sameLogicalAddress }`, as the
+  production wallet session's reader does. `numberUsedBy` is null while the
+  CREATE's account number is unused, otherwise the hash of the transaction that
+  used it. The journal then supersedes the CREATE, and the next anchor signs the
+  same evidence as `signCreate`'s next `attempt`, at the same number while it is
+  unused. A record is signed again at most three times; then the journal refuses
+  with `payment_evidence_person_required`. It signs nothing when the other
+  transaction writes the same address (`sameLogicalAddress`). If the chain
+  executed a superseded CREATE after all, that one is the record again.
   The journal keeps the signed CREATE and its nonce in its SQLite file (a
   private 0600 file) before it broadcasts it, and keeps at most one live signed
   CREATE per address. Its `readSignedProjection({ logicalAddress })` answers
@@ -1540,8 +1550,15 @@ must send the public `Host`, or it is answered 421.
   authenticated index proves non-execution through that snapshot height, the
   journal marks it superseded (and keeps it). It then answers `unsigned`, and the next anchor signs the same evidence
   anew, with a higher nonce. A read that fails, times out (`readTimeoutMs`,
-  10 s by default) or answers anything else never supersedes it. Timeouts and malformed
-  replies stay held. A complete name/native-address miss can ask only the
+  10 s by default; the production wallet session gives 45 s, because its proof
+  that a CREATE can never be executed makes about 30 node reads in one call) or
+  answers anything else never supersedes it. In one payment claim an account
+  number is proven once for every CREATE signed with it, and again right before
+  a new signature. The proofs of superseded CREATEs share 4/3 of `readTimeoutMs`
+  per claim, except the newest one's while none is live, and at most half of
+  that before the operator is asked; beyond it nothing is signed, the claim
+  answers `held` and spends no attempt.
+  Timeouts and malformed replies stay held. A complete name/native-address miss can ask only the
   retained owning journal; the miss alone never authorizes a send.
 
   SR-2 readback and the core Demos write-evidence checks support only the
@@ -2212,8 +2229,8 @@ next request, the next write, or `dacs-seller listing publish`. The first try ma
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
 Each try asks the node again first. The node must clearly not know the write, the write's account number
 must be the next one, and the node must confirm the same bytes at the same fee. Otherwise nothing is
-sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: it is sent again
-at most once.
+sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: the same bytes are
+sent again at most once, and a record that can never land is replaced (below).
 
 If another transaction of the wallet used the write's account number, the write can never land and is not
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
@@ -2227,6 +2244,15 @@ it is signed in. The seller saves this first; then the wallet is free. The recor
 at a new account number and with a new approval: an order's record on the order's next request, a Listing
 only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
 the wallet stays held and `reason` says why; no command skips the proof.
+
+A payment record is replaced more often. The chain accepts a signed write only for a few blocks. Once it has
+passed them and a margin, the seller reads those blocks. If the record was not carried out and its account
+number is still unused, or if another transaction that the wallet provably signed used that number, the seller
+signs the record again on the order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
+free for other orders. A refusal by the node or the time that passed is no proof: without a clear answer from
+the chain the record stays held. A record is signed again at most three times. After that, the payment answer
+has `anchorError.code: "payment_evidence_person_required"`, and nothing more is signed for that order: check
+the seller's node and wallet, then decide about the order.
 
 A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
 free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were

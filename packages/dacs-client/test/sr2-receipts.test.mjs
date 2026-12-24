@@ -313,17 +313,54 @@ test('the public source reader enforces one MiB before decoding and a thirty sec
   }
 });
 
+test('a chain identity read that the thirty second deadline ends is refused as a timeout', async t => {
+  const w = world(), stalled = [];
+  const observeBinding = ({ signal }) => new Promise((_resolve, reject) => {
+    stalled.push(signal);
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pending = w.reader({ sourceCapability: recordingSource(w.source, [], { observeBinding }) })
+    .read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection }).then(() => assert.fail('a stalled read resolved'), error => error);
+  for (let turn = 0; stalled.length === 0 && turn < 1000; turn += 1) await settle();
+  assert.equal(stalled.length, 1, 'the binding observation stalls');
+  t.mock.timers.tick(OPERATION_MS);
+  const error = await pending;
+  assert.ok(refusal('source-read-timeout')(error), String(error?.code));
+});
+
+test('the thirty second deadline keeps the authenticated program when only another program of the name is still being read', async t => {
+  const w = world(), rows = [{ storageAddress: nativeAddress(5), programName: w.op.programName }, ...w.state.pages[0]];
+  // The list answers, then the read of the other program stalls.
+  Object.defineProperty(w.state, 'pages', { get() { w.state.stall = 'storage-program'; return [rows]; } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const pending = w.reader().read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection }).finally(() => { settled = true; });
+  while (w.stalled.length === 0 && !settled) await settle();
+  t.mock.timers.tick(OPERATION_MS - 1);
+  await settle(); await settle();
+  assert.equal(settled, false, 'still waiting before thirty seconds');
+  t.mock.timers.tick(1);
+  const present = await pending;
+  assert.deepEqual([present.status, present.receipt.nativeAddress], ['present', w.op.storageAddress]);
+  assert.equal(w.stalled[0].signal.aborted, true, 'the stalled request is aborted');
+  assert.equal(w.calls.filter(message => message === 'storage-program').length, 2, 'nothing is read after the deadline');
+});
+
 test('the public source reader refuses unbounded pages records and artifacts', async () => {
   const readOf = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection });
+  const readWithoutKnown = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer });
   const foreignRow = index => ({ storageAddress: nativeAddress(index), programName: 'TEST-other-program' });
 
   const oversizedPage = world();
   oversizedPage.state.pages = [Array.from({ length: 51 }, (_, index) => foreignRow(index))];
-  await assert.rejects(readOf(oversizedPage), refusal('indeterminate'));
+  await assert.rejects(readWithoutKnown(oversizedPage), refusal('indeterminate'));
+  assert.equal((await readOf(oversizedPage)).status, 'present');
   const eightPages = world();
   eightPages.state.pages = Array.from({ length: 8 }, (_, page) => Array.from({ length: 50 }, (_, index) => foreignRow(page * 50 + index)));
-  await assert.rejects(readOf(eightPages), refusal('source-read-over-limit'));
+  await assert.rejects(readWithoutKnown(eightPages), refusal('source-read-over-limit'));
   assert.equal(eightPages.calls.filter(message => message === 'searchStoragePrograms').length, 8);
+  assert.equal((await readOf(eightPages)).status, 'present');
 
   for (const [label, records] of [['401 retained rows', Array.from({ length: 401 }, (_, index) => ({ planId: `TEST-${index}` }))],
     ['retained rows over one MiB', [{ planId: 'TEST-large', ...sized(1048576) }]]]) {

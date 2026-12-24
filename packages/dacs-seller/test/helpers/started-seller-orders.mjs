@@ -1,0 +1,111 @@
+// Unshipped test helper: paid orders at a seller that runs as `dacs-seller start` runs it, over the purchase world
+// (cli-start-purchase-world.mjs), with a node a test can put its own answers in front of. The node confirms more blocks before each
+// payment request, pages the wallet's history and lists a write it recorded as failed in that record's block. The test file
+// registers installFactoryStandIns() before this module loads.
+import assert from 'node:assert/strict';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+
+const { jsonResponse, ok } = await import('./seller-node-wallet-world.mjs');
+const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
+const { brief } = await import('./claim-moments.mjs');
+const { deliverableAddress, paymentEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
+const { recordedReads } = await import('../../../dacs-client/test/helpers/tp1-node-fixture.mjs');
+
+const RAIL = 'demos-native:DEM', PAYMENT_PHASE = 2;
+// More blocks than a signed write's 11-block execution window and 5-block margin.
+const BLOCKS_BETWEEN_REQUESTS = 20;
+const field = (fill, bytes) => ({ type: 'ed25519', data: `0x${fill.repeat(bytes * 2)}` });
+
+/** The attributes of a node's record of a write whose signed reference block had expired. */
+export const TOO_OLD = Object.freeze({ code: 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE', message: 'Reference block expired. Expected: 898 - 899 got 1', reference_block: 1 });
+/** The JSON-RPC call of a node request, or undefined for a read of a storage program. */
+export const callOf = (row) => row.body?.params?.[0];
+/** The transaction a node request carries at `stage`, 'confirmTx' or 'broadcastTx', or null. */
+export function transactionIn(row, stage) {
+  const call = callOf(row);
+  if (call?.extra !== stage) return null;
+  return stage === 'confirmTx' ? call.data : call.data.response.data.transaction;
+}
+/** The logical address a storage CREATE writes, or undefined. */
+export const addressOf = (transaction) => transaction?.content?.data?.[1]?.metadata?.logicalAddress;
+/** The node's refusal of the confirmation of `transaction`: it names no transaction, as a busy node's does. */
+export const refusedConfirmation = (transaction) => jsonResponse(ok({ data: { valid: false, reference_block: transaction.content.reference_block + BLOCKS_BETWEEN_REQUESTS, message: 'TEST-refused', gas_operation: null, transaction: null },
+  signature: field('5', 64), rpc_public_key: field('6', 32) }));
+/** Asserts that `answer`, to a payment request, delivered the order: `delivery-ready` is the last answer of a seller that publishes no delivery evidence, the default. */
+export const assertDelivered = (answer, label) => assert.deepEqual([answer.status, answer.body?.status, answer.body?.delivery?.status, answer.body?.delivery?.reason], [200, 'payment-evidenced', 'delivery-ready', undefined], `${label}: ${brief(answer)}`);
+export { brief };
+
+// The node of `world` as a chain that goes on: `chain.head` is its last block, and `chain.first` answers a request before anything else.
+function advancingChain(world) {
+  const { node } = world, failed = new Map(), chain = { head: 1, first: () => undefined };
+  const failedIn = (blockNumber) => [...failed].filter(([, block]) => block === blockNumber).map(([hash]) => hash);
+  // A block above the scripted ones, in the recorded shape: it lists the writes the node included there and those it recorded there as failed.
+  const block = (number) => {
+    const { response } = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
+    const included = [...node.applied.values()].filter((transaction) => node.blockOf(transaction) === number).map(({ hash }) => hash);
+    return { ...response, number, content: { ...response.content, ordered_transactions: [...included, ...failedIn(number)] } };
+  };
+  const previous = node.reply;
+  node.reply = async (row) => {
+    const answer = await chain.first(row), call = callOf(row);
+    if (answer) {
+      const body = call?.message === 'getTxByHash' ? (await answer.clone().json()).response : null;
+      if (body?.status === 'failed') failed.set(body.hash, body.blockNumber);
+      return answer;
+    }
+    if (call?.message === 'getLastBlockNumber') return jsonResponse(ok(chain.head));
+    if (call?.message === 'getBlockByNumber' && (failedIn(call.data.blockNumber).length > 0 || (call.data.blockNumber > PAYMENT_PHASE && call.data.blockNumber <= chain.head))) return jsonResponse(ok(block(call.data.blockNumber)));
+    if (call?.message === 'getTxByHash' && !node.applied.has(call.data.hash)) return jsonResponse({ result: 400, response: 'error', require_reply: false, extra: null });
+    if (call?.message === 'getTransactionHistory' && call.data.type === 'all') {
+      const { address, start, limit } = call.data, rows = [...node.applied.values()].filter(({ content }) => content.from === address).reverse();
+      return jsonResponse(ok(rows.slice(start, start + limit).map((transaction) => nodeTransactionAnswer(transaction, { blockNumber: node.blockOf(transaction) }))));
+    }
+    return previous?.(row);
+  };
+  return chain;
+}
+
+/**
+ * Starts a seller with an empty order book. Resolves:
+ * - `committed()`: a new order with its Agreement committed, ready to be paid; resolves its job id;
+ * - `pay(order)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks; resolves the
+ *   host's `{ status, body }`;
+ * - `restart()`: closes the seller and starts it again over the same data directory and chain;
+ * - `answerFirst(reply)`: `reply(row)` sees each node request before the scripted node and may answer it;
+ * - `addresses(order)`: `{ paymentRecord }`, the logical address of the order's payment record;
+ * - `broadcasts(address)`: the writes for that address the seller sent to the node;
+ * - `executed(order)`: `{ paymentRecords, deliverables }`, how many writes of each kind the chain executed for the order.
+ */
+export async function startedSeller(t) {
+  const world = await purchaseWorld(t), chain = advancingChain(world), transfers = new Map();
+  const executedAt = (address) => [...world.node.applied.values()].filter((transaction) => addressOf(transaction) === address).length;
+  let seller = await world.start();
+  // The buyer reads the commitment back through the seller that runs now. A receipt reader names its chain.
+  const { chainIdentity } = seller.walletSession.readCommitmentReceipt;
+  const buyer = await buyerDriver(world, { host: seller.host, binding: seller.binding, walletSession: {
+    readCommitmentReceipt: Object.assign((...args) => seller.walletSession.readCommitmentReceipt(...args), { chainIdentity }),
+    artifactAnchor: { readRetained: (query) => seller.walletSession.artifactAnchor.readRetained(query) },
+  } });
+  return {
+    async committed() {
+      const { jobId } = await buyer.agree(buyer.newJobId()), answer = await buyer.commit(jobId);
+      assert.equal(answer.body?.status, 'committed', `the order is committed: ${brief(answer)}`);
+      return jobId;
+    },
+    async pay(order) {
+      chain.head += BLOCKS_BETWEEN_REQUESTS;
+      const include = world.transfers.include;
+      if (!transfers.has(order)) world.transfers.include = (transfer) => { transfers.set(order, include(transfer)); return transfers.get(order); };
+      try { return await buyer.pay(order, { txHash: transfers.get(order) ?? null }); } finally { world.transfers.include = include; }
+    },
+    async restart() {
+      await seller.close();
+      seller = await world.start();
+      buyer.moveTo(seller.host);
+    },
+    answerFirst: (reply) => { chain.first = reply; },
+    addresses: (order) => ({ paymentRecord: paymentEvidenceAddress(order, RAIL, PAYMENT_PHASE) }),
+    executed: (order) => ({ paymentRecords: executedAt(paymentEvidenceAddress(order, RAIL, PAYMENT_PHASE)), deliverables: executedAt(deliverableAddress(order)) }),
+    broadcasts: (address) => world.node.broadcasts.filter((transaction) => addressOf(transaction) === address),
+  };
+}

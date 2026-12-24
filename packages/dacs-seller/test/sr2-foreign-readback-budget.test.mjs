@@ -8,11 +8,12 @@ import { seller } from './helpers/protocol-fixture.mjs';
 const FOREIGN_ROWS = 40;
 const RPC_ORIGIN = 'http://127.0.0.1:9922';
 const MISSING_ADDRESS = `stor-${'f'.repeat(40)}`;
+const OTHER_OWNER = `0x${'22'.repeat(32)}`;
 const foreignAddress = index => `stor-${index.toString(16).padStart(40, '0')}`;
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
 
 // The fixture's own program plus `count` same-name programs owned by someone else.
-function foreignFixture({ count = FOREIGN_ROWS, retainedNativeAddress, ownRowInIndex = true, indexDown = false } = {}) {
+function foreignFixture({ count = FOREIGN_ROWS, retainedNativeAddress, ownRowInIndex = true, indexDown = false, foreignOwner = OTHER_OWNER } = {}) {
   const foreignReads = [];
   const probe = readbackFixture();
   const foreignRows = Array.from({ length: count }, (_, index) => ({ programName: probe.native.programName, storageAddress: foreignAddress(index + 1) }));
@@ -27,7 +28,7 @@ function foreignFixture({ count = FOREIGN_ROWS, retainedNativeAddress, ownRowInI
     if (indexDown && init?.body &&JSON.parse(init.body).params[0].message === 'searchStoragePrograms') return json({ error: 'TEST name index unavailable' }, 503);
     if (pathname.startsWith('/storage-program/stor-') && pathname.slice('/storage-program/'.length) !== state.native.storageAddress) {
       foreignReads.push(pathname);
-      return json({ ...state.native, storageAddress: pathname.slice('/storage-program/'.length), owner: 'TEST-other-owner' });
+      return json({ ...state.native, storageAddress: pathname.slice('/storage-program/'.length), owner: foreignOwner });
     }
   } });
   f.rows.splice(0, f.rows.length, ...(ownRowInIndex ? f.rows : []), ...foreignRows);
@@ -98,4 +99,10 @@ test('a supplied native address that is not found stays a miss when the name ind
 test('a supplied native address that is not found is not a miss while the name index is unavailable', async () => {
   const f = foreignFixture({ count: 3, indexDown: true });
   await assert.rejects(read(f, { nativeAddress: MISSING_ADDRESS }), error => error.observation !== 'native-address-miss' && /503/.test(error.message));
+});
+
+test('a same-name program with a non-canonical owner stays unreadable rather than proving a miss', async () => {
+  const f = foreignFixture({ count: 3, ownRowInIndex: false, foreignOwner: 'TEST-other-owner' });
+  await assert.rejects(read(f), error => error.code === 'indeterminate' && error.observation !== 'name-index-miss');
+  await assert.rejects(read(f, { nativeAddress: MISSING_ADDRESS }), error => error.code === 'indeterminate' && error.observation !== 'native-address-miss');
 });

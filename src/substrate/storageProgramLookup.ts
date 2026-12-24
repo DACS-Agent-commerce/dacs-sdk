@@ -1,0 +1,362 @@
+import { isRecord } from "../internal/isRecord.js";
+
+const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
+const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
+const DEFAULT_PAGE_SIZE = 50;
+const DEFAULT_MAX_PAGES = 8;
+/** The most other programs read beside an own one at a known address. */
+const MAX_OTHERS = 32;
+
+export type OwnedStorageProgramInvalidReason =
+  | "malformed-known-address"
+  | "program-name-mismatch"
+  | "program-payload-malformed"
+  | "logical-address-mismatch";
+
+export type OwnedStorageProgramIndeterminateReason =
+  | "list-read-failed"
+  | "list-page-malformed"
+  | "list-row-malformed"
+  | "list-pagination-limit"
+  | "list-candidate-limit"
+  | "program-read-failed"
+  | "program-unreadable";
+
+/**
+ * `complete` is true only when the list ended and the owner of every program it named was read, whatever name its row gave.
+ * `others` counts the programs the list named that are not the own one, read or not; it does not change `complete`.
+ * Only a complete answer may end a wallet hold or allow a CREATE; how many others a caller accepts is its own rule.
+ */
+export type OwnedStorageProgramResolution<
+  TProgram extends Record<string, unknown> = Record<string, unknown>,
+> =
+  | { status: "present"; program: TProgram; source: "known" | "index"; complete: boolean; others: number }
+  | { status: "absent"; complete: boolean; others: number }
+  | { status: "multiple-owned"; addresses: [string, string] }
+  | { status: "invalid"; reason: OwnedStorageProgramInvalidReason; address: string }
+  | {
+      status: "indeterminate";
+      reason: OwnedStorageProgramIndeterminateReason;
+      address?: string;
+      cause?: unknown;
+    };
+
+export interface ResolveOwnedStorageProgramOptions {
+  logicalAddress: string;
+  programName: string;
+  expectedOwner: string;
+  knownAddresses?: readonly (string | undefined | null)[];
+  cancelSignal?: AbortSignal;
+  isCancelled?: (error: unknown) => boolean;
+  isDeadlineReached?: () => boolean;
+  pageSize?: number;
+  maxPages?: number;
+  maxIndexedCandidates?: number;
+  readListPage: (offset: number, limit: number) => Promise<unknown>;
+  readProgram: (address: string) => Promise<unknown>;
+  validateOwnProgram?: (program: Record<string, unknown>) => void;
+  afterKnownFound?: (
+    program: Record<string, unknown>,
+    runListCheck: () => Promise<void>,
+  ) => Promise<void>;
+}
+
+type ProgramInspection =
+  | { kind: "owned"; program: Record<string, unknown> }
+  | { kind: "foreign" }
+  | { kind: "unreadable" }
+  | { kind: "invalid"; reason: OwnedStorageProgramInvalidReason };
+
+type ReadFailure = { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown };
+
+const undecided = ({ reason, address, cause }: ReadFailure): OwnedStorageProgramResolution => ({
+  status: "indeterminate",
+  reason,
+  address,
+  ...(cause !== undefined ? { cause } : {}),
+});
+
+/** Whether the reader marked `cause` as the node's own answer that it holds nothing at the address. */
+const isAddressMiss = (cause: unknown): boolean => isRecord(cause) && cause.observation === "native-address-miss";
+
+/**
+ * Checks a raw storage-program answer with owner-first ordering:
+ * 1. `success === true`, exact requested `storageAddress`, and `owner` in exact
+ *    `0x` + 64 lowercase hex form. Anything else is unreadable.
+ * 2. A readable owner different from `expectedOwner` is skipped without reading
+ *    `programName`, `data`, `metadata` or size.
+ * 3. A readable owner matching `expectedOwner` must satisfy `programName`,
+ *    `data`, `metadata`, `metadata.logicalAddress` and `validateOwnProgram`.
+ */
+function inspectProgram(
+  address: string,
+  value: unknown,
+  expectedOwner: string,
+  programName: string,
+  logicalAddress: string,
+  validateOwnProgram?: (program: Record<string, unknown>) => void,
+): ProgramInspection {
+  if (
+    !isRecord(value) ||
+    value.success !== true ||
+    value.storageAddress !== address ||
+    typeof value.owner !== "string" ||
+    !EXACT_OWNER.test(value.owner)
+  ) {
+    return { kind: "unreadable" };
+  }
+  if (value.owner !== expectedOwner) {
+    return { kind: "foreign" };
+  }
+  if (typeof value.programName !== "string") {
+    return { kind: "invalid", reason: "program-payload-malformed" };
+  }
+  if (value.programName !== programName) {
+    return { kind: "invalid", reason: "program-name-mismatch" };
+  }
+  if (!isRecord(value.data) || !isRecord(value.metadata)) {
+    return { kind: "invalid", reason: "program-payload-malformed" };
+  }
+  if (value.metadata.logicalAddress !== logicalAddress) {
+    return { kind: "invalid", reason: "logical-address-mismatch" };
+  }
+  validateOwnProgram?.(value);
+  return { kind: "owned", program: value };
+}
+
+/**
+ * Resolves a logical address to the expected writer's storage program.
+ *
+ * Reads known addresses before the name index, validates each candidate's exact
+ * owner before payload fields, continues scanning the index to detect duplicate
+ * owned programs, preserves a known owned record across index or foreign-read
+ * failures (ending only on caller cancellation or a second owned record), reads
+ * at most 32 others beside it and none once `isDeadlineReached`, and reports
+ * `absent` only when the list completes cleanly and every candidate has a
+ * readable other owner. A row that gives another name is not a candidate and is
+ * not read, so it leaves the answer incomplete. A known address whose read
+ * failed answers with that failure, not with an own program found elsewhere or
+ * a listed program's failure, unless the reader marked it as a miss at that
+ * address: a marked miss is the last failure reported.
+ */
+export async function resolveOwnedStorageProgram(
+  options: ResolveOwnedStorageProgramOptions,
+): Promise<OwnedStorageProgramResolution> {
+  const {
+    logicalAddress,
+    programName,
+    expectedOwner,
+    knownAddresses = [],
+    cancelSignal,
+    isCancelled,
+    isDeadlineReached,
+    pageSize = DEFAULT_PAGE_SIZE,
+    maxPages = DEFAULT_MAX_PAGES,
+    maxIndexedCandidates,
+    readListPage,
+    readProgram,
+    validateOwnProgram,
+    afterKnownFound,
+  } = options;
+
+  // An own program found only by the list is the answer once the list ended and every candidate was tried: a second one may follow it.
+  // When one of the others could not be read, the answer is still `present`, with `complete: false`: that one can be a second own
+  // program. Such an answer says which record was found; it ends no wallet hold and allows no first CREATE.
+  const ownIsKnown = (): boolean => owned.length === 1 && knownSet.has(owned[0]!.address);
+  // While other programs are read beside a known own one, a passed deadline ends that search and not the lookup.
+  let readingOthers = false;
+  const signalEnds = (): boolean =>
+    Boolean(cancelSignal?.aborted) && !(readingOthers && ownIsKnown() && isDeadlineReached?.());
+  const cancelled = (error?: unknown): boolean =>
+    signalEnds() || Boolean(error !== undefined && isCancelled?.(error));
+  const checkCancelled = (): void => {
+    if (signalEnds()) throw cancelSignal!.reason;
+  };
+
+  if (!EXACT_OWNER.test(expectedOwner)) {
+    return { status: "indeterminate", reason: "program-unreadable" };
+  }
+
+  const known: string[] = [];
+  const knownSet = new Set<string>();
+  for (const candidate of knownAddresses) {
+    if (candidate === undefined || candidate === null) continue;
+    if (!NATIVE_ADDRESS.test(candidate)) {
+      return { status: "invalid", reason: "malformed-known-address", address: candidate };
+    }
+    if (!knownSet.has(candidate)) {
+      knownSet.add(candidate);
+      known.push(candidate);
+    }
+  }
+
+  const owned: Array<{ address: string; program: Record<string, unknown> }> = [];
+  // Every address the list named, and every address whose owner was read.
+  const listed = new Set<string>();
+  const ownerRead = new Set<string>();
+  let listEnded = false;
+  const listFacts = (): { complete: boolean; others: number } => ({
+    complete: listEnded && [...listed].every((address) => ownerRead.has(address)),
+    others: [...listed].filter((address) => address !== owned[0]?.address).length,
+  });
+  const state: {
+    knownFailure: ReadFailure | null;
+    knownMiss: ReadFailure | null;
+    listFailure: { reason: OwnedStorageProgramIndeterminateReason; cause?: unknown } | null;
+    indexFailure: ReadFailure | null;
+    invalidOwn: { status: "invalid"; reason: OwnedStorageProgramInvalidReason; address: string } | null;
+    multipleOwned: { status: "multiple-owned"; addresses: [string, string] } | null;
+  } = {
+    knownFailure: null,
+    knownMiss: null,
+    listFailure: null,
+    indexFailure: null,
+    invalidOwn: null,
+    multipleOwned: null,
+  };
+
+  const readCandidate = async (
+    address: string,
+    onFailure: (failure: ReadFailure) => void,
+  ): Promise<"ok" | "failed" | "stop"> => {
+    checkCancelled();
+    let raw: unknown;
+    try {
+      raw = await readProgram(address);
+    } catch (error) {
+      if (cancelled(error)) throw error;
+      onFailure({ reason: "program-read-failed", address, cause: error });
+      return "failed";
+    }
+    checkCancelled();
+    const inspected = inspectProgram(address, raw, expectedOwner, programName, logicalAddress, validateOwnProgram);
+    if (inspected.kind === "unreadable") {
+      onFailure({ reason: "program-unreadable", address });
+      return "failed";
+    }
+    ownerRead.add(address);
+    if (inspected.kind === "foreign") return "ok";
+    if (inspected.kind === "invalid") {
+      state.invalidOwn = { status: "invalid", reason: inspected.reason, address };
+      return "stop";
+    }
+    owned.push({ address, program: inspected.program });
+    if (owned.length > 1) {
+      state.multipleOwned = { status: "multiple-owned", addresses: [owned[0]!.address, owned[1]!.address] };
+      return "stop";
+    }
+    return "ok";
+  };
+
+  // Phase 1: known addresses before any list read.
+  for (const address of known) {
+    const outcome = await readCandidate(address, (failure) => {
+      if (isAddressMiss(failure.cause)) state.knownMiss ??= failure;
+      else state.knownFailure ??= failure;
+    });
+    if (outcome === "stop") {
+      return state.knownFailure !== null ? undecided(state.knownFailure) : (state.invalidOwn ?? state.multipleOwned!);
+    }
+  }
+
+  // Phase 2 & 3: read list pages, then read distinct indexed candidates.
+  const runListAndIndexPhase = async (): Promise<void> => {
+    const indexed: string[] = [];
+    const indexedSet = new Set<string>();
+
+    for (let page = 0; page < maxPages; page += 1) {
+      checkCancelled();
+      let rows: unknown;
+      try {
+        rows = await readListPage(page * pageSize, pageSize);
+      } catch (error) {
+        if (cancelled(error)) throw error;
+        state.listFailure = { reason: "list-read-failed", cause: error };
+        break;
+      }
+      checkCancelled();
+      if (!Array.isArray(rows) || rows.length > pageSize) {
+        state.listFailure = { reason: "list-page-malformed" };
+        break;
+      }
+      let badRow = false;
+      for (const row of rows) {
+        if (
+          !isRecord(row) ||
+          typeof row.storageAddress !== "string" ||
+          !NATIVE_ADDRESS.test(row.storageAddress) ||
+          typeof row.programName !== "string"
+        ) {
+          state.listFailure = { reason: "list-row-malformed" };
+          badRow = true;
+          break;
+        }
+        listed.add(row.storageAddress);
+        if (
+          row.programName === programName &&
+          !knownSet.has(row.storageAddress) &&
+          !indexedSet.has(row.storageAddress)
+        ) {
+          indexedSet.add(row.storageAddress);
+          indexed.push(row.storageAddress);
+        }
+      }
+      if (badRow) break;
+      if (maxIndexedCandidates !== undefined && indexed.length > maxIndexedCandidates) {
+        state.listFailure = { reason: "list-candidate-limit" };
+        break;
+      }
+      if (rows.length < pageSize) {
+        listEnded = true;
+        break;
+      }
+    }
+
+    if (!listEnded && state.listFailure === null) {
+      state.listFailure = { reason: "list-pagination-limit" };
+    }
+    if (state.listFailure !== null) return;
+
+    readingOthers = true;
+    let othersRead = 0;
+    for (const address of indexed) {
+      // Beside a known own program the others are read only to find a second one: at most MAX_OTHERS, and none past the deadline.
+      if (ownIsKnown() && (othersRead >= MAX_OTHERS || isDeadlineReached?.())) return;
+      const outcome = await readCandidate(address, (failure) => {
+        state.indexFailure ??= failure;
+      });
+      if (outcome === "stop") return;
+      if (owned[0]?.address !== address) othersRead += 1;
+    }
+  };
+
+  if (owned.length === 1 && state.knownFailure === null && afterKnownFound) {
+    await afterKnownFound(owned[0]!.program, runListAndIndexPhase);
+  } else {
+    await runListAndIndexPhase();
+  }
+
+  checkCancelled();
+  // A known address that could not be read is not answered by an own program at another one.
+  if (state.knownFailure !== null && (owned.length > 0 || state.invalidOwn !== null)) return undecided(state.knownFailure);
+  if (state.invalidOwn !== null) return state.invalidOwn;
+  if (state.multipleOwned !== null) return state.multipleOwned;
+  if (owned.length === 1) {
+    return {
+      status: "present",
+      program: owned[0]!.program,
+      source: knownSet.has(owned[0]!.address) ? "known" : "index",
+      ...listFacts(),
+    };
+  }
+  if (state.listFailure !== null) {
+    return {
+      status: "indeterminate",
+      reason: state.listFailure.reason,
+      ...(state.listFailure.cause !== undefined ? { cause: state.listFailure.cause } : {}),
+    };
+  }
+  const failure = state.knownFailure ?? state.indexFailure ?? state.knownMiss;
+  if (failure !== null) return undecided(failure);
+  return { status: "absent", ...listFacts() };
+}

@@ -19,7 +19,7 @@ import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalH
 import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.mjs';
 import { runAheadApproval } from './create-operation.mjs';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
-import { assertQualifiedDeployment } from './deployment-qualification.mjs';
+import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
@@ -327,6 +327,16 @@ function qualificationStep({ admission, readDeploymentEvidence, clock = { now: (
   };
 }
 
+// Verified deployment observation of the serving connection for the payment-evidence fate proof on legacy builds.
+function qualifiedBuildReader({ admission, readDeploymentEvidence, clock = { now: () => Date.now() } }, compositionOf) {
+  return async ({ signal } = {}) => {
+    const composition = compositionOf();
+    if (composition === undefined) throw new OperationError('deployment_unqualified', 'the seller composition is not built yet', 'node_build_unavailable');
+    return readQualificationObservation({ binding: admission.binding, currentLocal: admission.currentLocal, observer: composition.observer,
+      source: composition.transport, readDeploymentEvidence, clock, signal });
+  };
+}
+
 async function composeWallet(options, opened) {
   // The journal module needs node:sqlite, so it loads here, after the guard, the Node floor and the ownership checks, and
   // never when the package root is imported.
@@ -339,8 +349,9 @@ async function composeWallet(options, opened) {
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
   let composition;
   const qualify = qualificationStep(options, () => composition);
+  const readQualifiedBuild = qualifiedBuildReader(options, () => composition);
   composition = await createNodeSellerComposition({ admission, owner, journal: issuingJournal(compositionJournal, approvalAttempt), key: mnemonicCopy(keyRecord),
-    approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify,
+    approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify, readQualifiedBuild,
     publications, approveConfirmedWrite: approvalMode === 'policy' ? approve.confirm : null, stateOwnership, paymentEvidenceApproval: approve.retained });
   opened.push(() => composition.close());
   const address = composition.wallet.getPublicAccount().address;

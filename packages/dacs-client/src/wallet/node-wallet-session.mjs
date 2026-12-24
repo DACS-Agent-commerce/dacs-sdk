@@ -690,15 +690,15 @@ async function composeStages({ owner, journal, key, identityRecord, listings, pu
 // `requirePass` is set only by the keystore entry's composition; no option reaches it.
 async function buildNodeComposition(options, seller, requirePass = false) {
   const key = options?.key, network = rememberNetwork();
-  let keyCopy, transport, session, sellerAddress, evidenceDemos, paidApproval;
+  let keyCopy, transport, session, sellerAddress, evidenceDemos, paidApproval, paymentEvidenceAdapter = null;
   try {
-    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() },
+    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, readQualifiedBuild, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() },
       assertLocalEffectAdmission = () => {} } = checkConstruction(options).options;
     const admission = { ...options.admission };
     if (seller && approveConfirmedWrite !== null && typeof approveConfirmedWrite !== 'function') throw new TypeError('approveConfirmedWrite must be a function or an explicit null');
     if (!(key instanceof Uint8Array)) fail('invalid_mnemonic');
     keyCopy = Uint8Array.from(key);
-    if (qualify !== undefined && (!seller || typeof qualify !== 'function')) fail('invalid_params');
+    if ((qualify !== undefined && (!seller || typeof qualify !== 'function')) || (readQualifiedBuild !== undefined && (!seller || typeof readQualifiedBuild !== 'function'))) fail('invalid_params');
     if (seller && typeof stateOwnership?.held !== 'function') fail('state_ownership_required');
     if (seller && !PAYMENT_EVIDENCE_APPROVAL_MEMBERS.every(name => typeof paymentEvidenceApproval?.[name] === 'function')) fail('invalid_params');
     const { Demos, validateMnemonic } = await loadNodeDemos();
@@ -734,7 +734,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
         deliveryPublication: { ...deliveryPublication, authority: deliveryAuthority } });
     } else if (seller) {
       transport = createDevnetDemoTransport({ ...transportOptions, settlementPublication: publications?.settlementPublication, deliveryPublication: publications?.deliveryPublication,
-        demoArtifactPublication: publications?.demoArtifactPublication,
+        demoArtifactPublication: publications?.demoArtifactPublication, readReservedWrite: reserved => paymentEvidenceAdapter.readTransactionState(reserved),
         ...(approveConfirmedWrite === null ? {} : { approveConfirmedWrite: routeConfirmedWrite(approveConfirmedWrite, () => sellerAddress) }) });
     } else transport = createDevnetAgreementTransport(transportOptions);
     const transactionTransport = activeRig()
@@ -773,9 +773,9 @@ async function buildNodeComposition(options, seller, requirePass = false) {
       evidenceDemos = new NodeDemos();
       await evidenceDemos.connectWallet(normalizeMnemonic(mnemonic), { algorithm: 'ed25519' });
     }
-    const paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
+    paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
       demos: evidenceDemos, observer, journal, pins: expected, transportBinding: transport.transportBinding, clock, rpcUrl: transactionTransport.rpcUrl, isWalletLocked: () => session.isLocked(),
-      owner, fetchImpl, stamps, stopped, recordCause })) : null;
+      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild })) : null;
     const wallet = walletFactory();
     network.assertSame();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,
