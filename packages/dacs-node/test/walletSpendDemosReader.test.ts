@@ -270,5 +270,49 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
     const afterIncluded = await observe(recordMissing.url);
     expect(afterIncluded.observation.status).toBe("unavailable");
     expect(afterIncluded.record).toBeUndefined();
+
+    const currentUnknown = {
+      result: 404,
+      response: { state: "unknown", checkedThroughBlock: 498_446 },
+      extra: { reason: "not_found" },
+      require_reply: false,
+    };
+    const olderUnknown = { result: 200, response: { state: "unknown" }, extra: "", require_reply: false };
+    for (const body of [olderUnknown, { ...olderUnknown, extra: null }, currentUnknown]) {
+      const [notFound, stub] = await statusAnswered(body);
+      expect(notFound.observation.status).toBe("not-found");
+      expect(notFound.record).toBeUndefined();
+      expect(stub.calls.some((call) => call.message === "getTxByHash")).toBe(false);
+    }
+
+    for (const body of [
+      { ...currentUnknown, unexpected: true },
+      { ...currentUnknown, response: { state: "unknown", checkedThroughBlock: "498446" } },
+      { ...currentUnknown, response: { state: "unknown", checkedThroughBlock: -1 } },
+      { ...currentUnknown, extra: { reason: "other" } },
+      { result: 200, response: { state: "unknown", checkedThroughBlock: 498_446 }, extra: "", require_reply: false },
+      { result: 404, response: null, extra: { reason: "not_found" }, require_reply: false },
+    ]) {
+      const [unavailable] = await statusAnswered(body);
+      expect(unavailable.observation.status).toBe("unavailable");
+      expect(unavailable.record).toBeUndefined();
+    }
+
+    let misses = 0;
+    const delayed = await demosNodeStub(recordedDemosState(APPROVED), {
+      answer: (call) => {
+        if (call.message === "getTransactionStatus" && misses < 2) {
+          misses += 1;
+          return { status: 200, body: currentUnknown };
+        }
+        return undefined;
+      },
+    });
+    expect((await observe(delayed.url)).observation.status).toBe("not-found");
+    expect((await observe(delayed.url)).observation.status).toBe("not-found");
+    const found = await observe(delayed.url);
+    expect(found.observation.status).toBe("included");
+    expect(found.record).toEqual(recordedTransaction(CONFIRMED_HASH));
+    expect(delayed.calls.filter((call) => call.message === "getTxByHash")).toHaveLength(1);
   });
 });

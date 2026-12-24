@@ -121,6 +121,54 @@ describe("a DEM payment whose worker stops", { timeout: 60_000 }, () => {
   });
 
   it.each([
+    { next: "a new worker", go: async () => undefined },
+    { next: "a restarted buyer", go: (subject: Buyer) => subject.restartBuyer() },
+  ])("after the stored input waits for the lease of its hold, then $next holds again and pays once", async ({ go }) => {
+    const { subject, number } = await stoppedAt("after the stored input");
+    await go(subject);
+    showExecuted(subject.node);
+    await subject.passAtOnce();
+    expect(await subject.paymentTrack())
+      .toMatchObject({ state: "pending-retry", reasonCode: "wallet-spend-reconciliation-required" });
+    expect(subject.record).toEqual(NOTHING);
+    expect(subject.hold()).toMatchObject({ stage: "reserved", generation: number });
+
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject(PAID);
+    expect(subject.record).toEqual(PAID_ONCE);
+    expect(subject.hold()?.generation).toBeGreaterThan(number ?? 0);
+  });
+
+  it("after the stored input waits while the wallet does not answer, and then pays once", async () => {
+    const { subject } = await stoppedAt("after the stored input");
+    showExecuted(subject.node);
+    await subject.stopWalletAuthority();
+    await subject.pass();
+    expect(await subject.paymentTrack())
+      .toMatchObject({ state: "pending-retry", reasonCode: "wallet-spend-authority-unavailable" });
+    expect(subject.record).toEqual(NOTHING);
+    await subject.restartWalletAuthority();
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject(PAID);
+    expect(subject.record).toEqual(PAID_ONCE);
+  });
+
+  it("after the stored input is not signed again once another database began to send it", async () => {
+    const { subject } = await stoppedAt("after the stored input");
+    const second = await subject.secondDatabase();
+    endWalletLeases();
+    await second.start();
+    expect(subject.record).toEqual(PAID_ONCE);
+    await subject.pass(2);
+    expect(await subject.paymentTrack()).toMatchObject(HOLD_UNCLEAR);
+    subject.passDeadline();
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject(HOLD_UNCLEAR);
+    expect(subject.record).toEqual(PAID_ONCE);
+    expect(subject.hold()).toMatchObject({ stage: "effect-pending" });
+  });
+
+  it.each([
     { step: "before signing" as const, signed: [] },
     { step: "after signing" as const, signed: [CONFIRMED_HASH] },
     { step: "after the prepared checkpoint" as const, signed: [CONFIRMED_HASH], open: SAVED_OPEN },
@@ -321,6 +369,15 @@ describe("a DEM payment stored without a hold", { timeout: 60_000 }, () => {
     await subject.pass();
     expect(await subject.paymentTrack()).toMatchObject(PAID);
     expect(subject.record).toEqual(PAID_ONCE);
+  });
+
+  it("ends unpaid at the deadline when no worker had claimed it, and the wallet stores that end", async () => {
+    const subject = await storedWithoutHold(false);
+    subject.passDeadline();
+    await subject.pass();
+    expect(await subject.paymentTrack()).toMatchObject(UNPAID);
+    expect(subject.hold()).toMatchObject({ stage: "released", evidenceHash: unpaidEvidence(subject) });
+    expect(subject.record).toEqual(NOTHING);
   });
 
   it("stops for an operator at the deadline when a worker had claimed it, and is never called unpaid", async () => {

@@ -890,6 +890,19 @@ export function createDacsPayDemBuyerPaymentTrackV1(
     },
   });
 
+  /** With the SDK's own rail, takes the hold of a payment that no worker has claimed; `execute` gets its permit. */
+  const holdBeforeClaim = async (
+    input: unknown, { fence }: Readonly<FixedPricePayDemTrackOperationInput>, deadlineSeen = false,
+  ): Promise<void> => {
+    if (holds === undefined) return;
+    const payment = capturePaymentInput(input);
+    const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+    if (wallet === null) {
+      throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
+    }
+    await holds.holdBeforeClaim(holdOrder(payment, wallet, fence.idempotencyKey), fence, deadlineSeen);
+  };
+
   const readChain = async (
     payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
     fence: Readonly<DacsLiveEffectFenceV1>,
@@ -945,18 +958,12 @@ export function createDacsPayDemBuyerPaymentTrackV1(
           authority.phaseIndex,
         ),
       });
-      if (holds === undefined) {
-        await requireFreeDemWallet(walletSpendAuthority);
-        return payment;
-      }
-      const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
-      if (wallet === null) {
-        throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
-      }
-      await holds.holdBeforeStoring(
-        holdOrder(payment, wallet, operation.fence.idempotencyKey), operation.fence, deadlineSeen);
+      if (holds === undefined) await requireFreeDemWallet(walletSpendAuthority);
+      await holdBeforeClaim(payment, operation, deadlineSeen);
       return payment;
     },
+    // The permit of the worker that stored this payment ended with that worker.
+    beforeFirstClaim: (input, operation) => holdBeforeClaim(input, operation),
     adapter: {
       async execute({ input, fence }) {
         const payment = capturePaymentInput(input);
@@ -974,9 +981,8 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
         const order = holdOrder(payment, wallet, fence.effectId);
         const { reservation } = order;
-        const end = await holds?.endAtDeadline(order) ?? "not-due";
-        if (end === "kept") return control(WALLET_HOLD_UNRESOLVED);
-        if (end !== "not-due") {
+        const end = await holds?.endAtDeadline(order, { tookHold: true }) ?? "not-due";
+        if (end === "ended") {
           // This stored payment was never signed: only its first claim gets here.
           return Object.freeze({
             effectControlVersion: "1" as const,
@@ -984,12 +990,12 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             reasonCode: PAY_DEM_DEADLINE_PASSED_UNPAID,
           });
         }
+        if (end !== "not-due") return control(WALLET_HOLD_UNRESOLVED);
         let permit = holds?.carriedPermit(reservation.reservationId);
         if (permit === undefined) {
           let claim: WalletSpendReservationClaimV1;
           try {
-            claim = await (holds === undefined
-              ? walletSpendAuthority.reserve(reservation) : holds.take(reservation));
+            claim = await walletSpendAuthority.reserve(reservation);
           } catch {
             return control("pay-dem-wallet-reservation-unavailable");
           }
@@ -1137,7 +1143,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
         if (saved && captured.status !== "indeterminate") return captured;
         // The payment is not signed again. The node gets nothing before the wallet records that sending
         // began, so at the deadline the wallet says if the order is unpaid.
-        const end = await holds.endAtDeadline(order);
+        const end = await holds.endAtDeadline(order, { tookHold: true });
         if (saved && end !== "ended") {
           // The state stays as open as it is before the deadline; only the code says that the deadline has passed.
           return end === "not-due" ? captured

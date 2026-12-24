@@ -103,6 +103,7 @@ export function createAccountingTestWalletSpendAuthorityV1(input: Readonly<{
     bindAuthorizationValidBefore: async () => 4_102_444_800,
     authenticateRecovery: async () => true,
     owner: "test-accounting-authority",
-    leaseDurationMs: 1_000,
+    // The product's own lease: no test of this authority waits for it to end.
+    leaseDurationMs: 300_000,
   });
 }

@@ -12,6 +12,7 @@ import { vi } from "vitest";
 
 import {
   createPayDemSellerObserver,
+  payDemUnbegunHoldEnd,
   settlementKey,
   type PayDemRail,
   type WalletSpendAuthorityV1,
@@ -168,7 +169,8 @@ export const STEPS = [
   "before the hold", "after the hold", "after the stored input", "before signing", "after signing",
   "after the prepared checkpoint", "after sending began", "after the broadcast",
 ] as const;
-export type Step = (typeof STEPS)[number];
+/** Besides the steps of a payment, a worker can stop once the wallet has stored that its order ends unpaid. */
+export type Step = (typeof STEPS)[number] | "after the unpaid end is stored";
 type At = (step: Step) => Promise<void>;
 
 /**
@@ -225,6 +227,13 @@ function watchedWallet(wallet: Readonly<WalletSpendAuthorityV1>, at: At): Readon
         await claim.permit.beginEffect();
         await at("after sending began");
       } } };
+    },
+    async reconcile(reservation, observation) {
+      const answer = await wallet.reconcile(reservation, observation);
+      if (payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) === "unpaid") {
+        await at("after the unpaid end is stored");
+      }
+      return answer;
     },
   };
 }
@@ -285,7 +294,10 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
   const hold = (jobId = JOB_ID) => headStateFile(lane.dataDirectory).reservations
     .find(({ reservation }) => reservation.jobId === jobId);
 
-  async function openBuyer(name: string) {
+  /** How far a buyer's clock is behind when it shows this many milliseconds after the deadline. */
+  const behindAt = (afterDeadlineMs: number): number => Date.now() - deadline - afterDeadlineMs;
+
+  async function openBuyer(name: string, clockOfDatabase = clock) {
     let databaseName = name;
     const openDatabase = async () => {
       const opened = await openDacsNodeSqliteDatabase({
@@ -293,7 +305,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
         role: "buyer", authority: BUYER,
       });
       const readTime = opened.readTime.bind(opened);
-      vi.spyOn(opened, "readTime").mockImplementation(() => readTime() - clock.behindMs);
+      vi.spyOn(opened, "readTime").mockImplementation(() => readTime() - clockOfDatabase.behindMs);
       return opened;
     };
     let database = await openDatabase();
@@ -480,8 +492,11 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
       }
       wallet = await connectWallet();
     },
-    /** Another database of the same buyer, on the same wallet authority. */
-    secondDatabase: () => openBuyer("second.sqlite"),
+    /** Another database of the same buyer, on the same wallet authority; with a time of its own if one is given. */
+    secondDatabase: (afterDeadlineMs?: number) => openBuyer(
+      "second.sqlite", afterDeadlineMs === undefined ? clock : { behindMs: behindAt(afterDeadlineMs) }),
+    /** Sets the buyer's clock to this many milliseconds after the orders' deadline, or before it when negative. */
+    setClock: (afterDeadlineMs: number) => { clock.behindMs = behindAt(afterDeadlineMs); },
     /** Moves the buyer's clock past the orders' deadline. */
     passDeadline: () => { clock.behindMs = 0; },
     /** Moves the buyer's clock back to before the deadline. */

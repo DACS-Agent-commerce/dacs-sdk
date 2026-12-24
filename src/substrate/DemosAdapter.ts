@@ -19,6 +19,7 @@ import {
   rawPublicKey,
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
+import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
   createDemosClient,
   TransactionPostNotSentError,
@@ -34,6 +35,11 @@ import { AnchorWaitError } from "./AnchorWaitError.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
+import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
+import {
+  compareTransactionWithKeptWrite,
+  failedStorageWriteMismatchReason,
+} from "./demosWriteComparison.js";
 import {
   assertDemosWriteEvidence,
   decodeDemosAnchorReceiptProof,
@@ -450,12 +456,16 @@ type DemosStatusAnswer =
   | { state: "failed"; blockNumber: number | undefined };
 
 /**
- * The node answers `{state:"pending"}`, `{state:"unknown"}` (never seen),
+ * The node answers `{state:"pending"}`, `{state:"unknown"}` (with optional
+ * non-negative safe integer `checkedThroughBlock`, never seen),
  * `{state:"included", blockNumber}` or `{state:"failed", ...}`. The SDK's
  * transport-failure answer and the node's own read-error answer are
  * `transport-failure`; anything else is unrecognised.
  */
 function demosStatusAnswer(value: unknown): DemosStatusAnswer {
+  if (decodeDemosUnknownTransactionStatus(value) !== null) {
+    return { state: "unknown" };
+  }
   if (isDemosTransportFailure(value) || isDemosNodeReadError(value)) {
     return { state: "transport-failure" };
   }
@@ -463,8 +473,20 @@ function demosStatusAnswer(value: unknown): DemosStatusAnswer {
   const blockNumber = demosNonNegativeInteger(value.blockNumber);
   switch (value.state) {
     case "pending":
-    case "unknown":
-      return { state: value.state };
+      return { state: "pending" };
+    case "unknown": {
+      if (Array.isArray(value)) return { state: "unrecognised" };
+      const keys = Object.keys(value);
+      const isPlain = keys.length === 1 && Object.hasOwn(value, "state");
+      const isCheckedThrough =
+        keys.length === 2 &&
+        Object.hasOwn(value, "state") &&
+        Object.hasOwn(value, "checkedThroughBlock") &&
+        isNonNegativeBlockNumber(value.checkedThroughBlock);
+      return isPlain || isCheckedThrough
+        ? { state: "unknown" }
+        : { state: "unrecognised" };
+    }
     case "included":
       return blockNumber === undefined
         ? { state: "unrecognised" }
@@ -2176,6 +2198,7 @@ export class DemosAdapter implements SubstrateAdapter {
     ctx: AnchorContext,
     signedNonce: number | undefined,
     broadcastPromise?: Promise<unknown>,
+    expectedStorageWrite?: DemosWriteJournalRecord | null,
   ): Promise<"included" | "failed"> {
     // A transport-failure answer tells nothing about the write, so the wait
     // polls on. If no other answer arrives by the deadline, the wait ends
@@ -2286,6 +2309,15 @@ export class DemosAdapter implements SubstrateAdapter {
         : undefined) ?? statusBlockNumber;
 
       if (row?.status === "failed" || status?.state === "failed") {
+        if (expectedStorageWrite !== undefined) {
+          await this.assertFailedStorageWriteMatches(
+            txRef,
+            ctx,
+            signedNonce,
+            expectedStorageWrite,
+            row,
+          );
+        }
         ctx.receipt.state = "failed";
         ctx.receipt.lastObservedState = "failed";
         if (observedBlockNumber !== undefined) {
@@ -2600,6 +2632,42 @@ export class DemosAdapter implements SubstrateAdapter {
     }
   }
 
+  private async assertFailedStorageWriteMatches(
+    txRef: string,
+    ctx: AnchorContext,
+    signedNonce: number | undefined,
+    record: DemosWriteJournalRecord | null,
+    row: DemosRowAnswer | undefined,
+  ): Promise<void> {
+    let reason: string | null;
+    try {
+      reason = await failedStorageWriteMismatchReason({
+        txRef,
+        record,
+        failedRow: row?.status === "failed" ? row.row : undefined,
+        readNetworkInfo: () => this.waitFor(
+          ctx,
+          () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+          "signature domain read",
+        ),
+      });
+    } catch (error) {
+      if (error instanceof AnchorWaitError && error.code === "demos-write-unresolved") {
+        throw error;
+      }
+      reason = "the failed transaction row could not be compared with the kept signed bytes";
+    }
+    if (reason !== null) {
+      throw this.unresolvedWrite(
+        ctx,
+        txRef,
+        signedNonce,
+        await this.readLastBlock(ctx),
+        reason,
+      );
+    }
+  }
+
   private async authenticateCanonicalWrite(
     record: DemosWriteJournalRecord,
     ctx: AnchorContext,
@@ -2630,75 +2698,19 @@ export class DemosAdapter implements SubstrateAdapter {
         `canonical Demos transaction hash ${String(transaction.hash)} does not match ${record.txRef}`,
       );
     }
-    if (
-      !record.signedTransaction ||
-      !record.signedTransactionHash
-    ) {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} has an invalid signed envelope hash`,
-      );
-    }
-    let signed: unknown;
-    try {
-      signed = JSON.parse(record.signedTransaction) as unknown;
-      if (canonicalize(signed) !== record.signedTransaction) throw new Error();
-    } catch {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} is not canonical JSON`,
-      );
-    }
-    if (demosSignedTransactionProofHash(signed) !== record.signedTransactionHash) {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} has an invalid signed envelope hash`,
-      );
-    }
-    if (!isRecord(signed) || signed.hash !== record.txRef) {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction does not bind hash ${record.txRef}`,
-      );
-    }
-    const content = isRecord(signed.content) ? signed.content : undefined;
-    const compared = await this.transactionToCompare(
+    const comparison = await compareTransactionWithKeptWrite({
+      record,
       transaction,
-      record.txRef ?? "",
-      record.owner,
-      content,
-      () => this.waitFor(
+      readNetworkInfo: () => this.waitFor(
         ctx,
         () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
         "signature domain read",
       ),
-    ) as Record<string, unknown>;
-    const canonicalContent = isRecord(compared.content)
-      ? compared.content
-      : undefined;
-    const contentDifferences = content && canonicalContent
-      ? demosTransactionContentDifferencePaths(
-          content,
-          canonicalContent,
-          record.txRef ?? "",
-        )
-      : ["content"];
-    // An answer in which only the signed reference block is missing or
-    // different does not prove that block and says nothing against the write.
-    if (
-      contentDifferences.length > 0 &&
-      content?.reference_block !== undefined &&
-      isRecord(transaction.content) &&
-      demosTransactionContentDifferencePaths(
-        content,
-        { ...transaction.content, reference_block: content.reference_block },
-        record.txRef ?? "",
-      ).length === 0
-    ) {
+    });
+    if (comparison.status === "uncomparable") {
+      throw this.fail(ctx, "inclusion-failed", comparison.reason);
+    }
+    if (comparison.status === "unproved-reference-block") {
       throw this.unresolvedWrite(
         ctx,
         record.txRef ?? "",
@@ -2709,15 +2721,16 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     if (
       transaction.content !== undefined &&
-      contentDifferences.length > 0
+      comparison.status === "mismatch"
     ) {
       throw this.fail(
         ctx,
         "inclusion-failed",
         `canonical Demos transaction ${record.txRef} changed its signed content at ` +
-          contentDifferences.join(", "),
+          comparison.differences.join(", "),
       );
     }
+    const content = comparison.signedContent;
     const payloadTuple = Array.isArray(content?.data) ? content.data : [];
     const payload = isRecord(payloadTuple[1]) ? payloadTuple[1] : undefined;
     const expectedOperation = record.operation === "create"
@@ -3098,6 +3111,8 @@ export class DemosAdapter implements SubstrateAdapter {
           retained.txRef,
           ctx,
           retained.nonce,
+          undefined,
+          current,
         );
         if (terminal === "failed") {
           // A write whose broadcast was never started ends only when it is found as executed.
@@ -3211,7 +3226,13 @@ export class DemosAdapter implements SubstrateAdapter {
     // re-establish canonical terminal state before releasing the wallet lane.
     const terminal = canonicalConfirmed
       ? "included"
-      : await this.waitForTerminal(txRef, ctx, signedNonce);
+      : await this.waitForTerminal(
+          txRef,
+          ctx,
+          signedNonce,
+          undefined,
+          this.activeWriteRecord ?? null,
+        );
     if (terminal === "included") {
       void key;
       if (this.activeWriteRecord?.nonce !== signedNonce) {
@@ -3499,6 +3520,7 @@ export class DemosAdapter implements SubstrateAdapter {
           ctx,
           signedNonce,
           broadcastPromise,
+          this.activeWriteRecord ?? null,
         );
         if (terminal === "failed") {
           await this.putActiveWrite("canonical-failed");
@@ -3691,7 +3713,13 @@ export class DemosAdapter implements SubstrateAdapter {
     }
 
     try {
-      const terminal = await this.waitForTerminal(txRef, ctx, signedNonce);
+      const terminal = await this.waitForTerminal(
+        txRef,
+        ctx,
+        signedNonce,
+        undefined,
+        this.activeWriteRecord ?? null,
+      );
       if (terminal === "failed") {
         await this.putActiveWrite("canonical-failed");
         return {
@@ -4241,6 +4269,7 @@ export class DemosAdapter implements SubstrateAdapter {
               ctx,
               signedNonce,
               broadcastPromise,
+              this.activeWriteRecord ?? null,
             );
           } catch (error) {
             // A thrown submission/transport/timeout error does not prove absence.

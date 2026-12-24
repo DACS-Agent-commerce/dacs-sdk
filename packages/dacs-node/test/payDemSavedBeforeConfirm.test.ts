@@ -126,7 +126,8 @@ const STOPS = [
   { stop: "after the broadcast", saved: true, signed: 1, confirms: 1, broadcasts: 1 },
 ] as const;
 const INSIDE_THE_SAVE = "between the wallet hold and the wallet's journal row";
-type Stop = (typeof STOPS)[number]["stop"] | typeof INSIDE_THE_SAVE;
+const BEFORE_THE_BEGIN = "after the payment is saved and before the wallet records that sending begins";
+type Stop = (typeof STOPS)[number]["stop"] | typeof INSIDE_THE_SAVE | typeof BEFORE_THE_BEGIN;
 
 interface Signed { hash: string; content: Record<string, unknown> }
 type ConfirmAnswer = (signed: Signed) => Promise<unknown>;
@@ -300,17 +301,24 @@ function openWorld() {
 }
 type World = ReturnType<typeof openWorld>;
 
-/** One buyer process. With `stop`, the call at that step never returns; `kill` then ends the process. */
+/**
+ * One buyer process. With `stop`, the call at that step does not return until `resume`; without it `kill`
+ * ends the process.
+ */
 async function startBuyer(world: World, stop?: Stop) {
   const { node, database, now } = world;
   processCount += 1;
   let reached!: () => void;
   const stopped = new Promise<void>((resolve) => { reached = resolve; });
+  let resume!: () => void;
+  const resumed = new Promise<void>((resolve) => { resume = resolve; });
+  const journalRows: string[] = [];
   const halt = async (at: string) => {
     if (at !== stop) return;
     reached();
-    await new Promise<never>(() => undefined);
+    await resumed;
   };
+  const refusedBegins: string[] = [];
   const leases: DemosWriteJournalLease[] = [];
   const journal: DemosWriteJournal = {
     async acquire(key) {
@@ -321,6 +329,7 @@ async function startBuyer(world: World, stop?: Stop) {
         if (record.stage === "prepared") await halt(INSIDE_THE_SAVE);
         if (record.stage === "broadcast-intent") await halt("after confirm and before the broadcast mark");
         await put(record);
+        journalRows.push(record.stage);
         if (record.stage === "prepared") await halt("after the save and before confirm");
         if (record.stage === "broadcast-intent") await halt("after the broadcast mark");
       };
@@ -401,7 +410,20 @@ async function startBuyer(world: World, stop?: Stop) {
     operations: {
       agreement: success,
       payment: createDacsPayDemBuyerPaymentTrackV1({
-        walletSpendAuthority: wallet,
+        walletSpendAuthority: {
+          ...wallet,
+          async reserve(reservation, options) {
+            const claim = await wallet.reserve(reservation, options);
+            if (claim.status !== "reserved") return claim;
+            return { ...claim, permit: { ...claim.permit, async beginEffect() {
+              await halt(BEFORE_THE_BEGIN);
+              await claim.permit.beginEffect().catch((error: Error) => {
+                refusedBegins.push(error.message);
+                throw error;
+              });
+            } } };
+          },
+        },
         database,
         workerId: `payment-${processCount}`,
         rail: runtime.payDem!.rail,
@@ -414,6 +436,9 @@ async function startBuyer(world: World, stop?: Stop) {
   });
   return {
     stopped,
+    resume,
+    journalRows,
+    refusedBegins,
     wallet,
     async pay(jobId: string) {
       putDacsLiveOrderInputV1({ database, order: order(jobId), application: {} });
@@ -539,6 +564,29 @@ describe("a DEM payment whose process stops", () => {
     expect(await dem(buyer)).toMatchObject({ reservedWorstCaseDebit: MAX_TOTAL_OS });
     expect(counts(world)).toEqual({ signed: 1, confirms: 0, broadcasts: 0 });
   });
+});
+
+it("a DEM process that wakes up after its order ended unpaid cannot begin: the node gets nothing and nothing is stored", async () => {
+  const world = openWorld();
+  const late = await startBuyer(world, BEFORE_THE_BEGIN);
+  const payment = late.pay(JOB_ID).catch(() => undefined);
+  await late.stopped;
+
+  world.clock.now = deadlineOf(JOB_ID);
+  const next = await startBuyer(world);
+  await next.pass();
+  const unpaid = { state: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid" };
+  expect(await next.paymentTrack(JOB_ID)).toMatchObject(unpaid);
+  const ended = await next.wallet.inspect();
+  expect(ended).toMatchObject({ activeEffects: 0, retainedReservations: 1 });
+
+  late.resume();
+  await payment;
+  expect(late.refusedBegins).toEqual(["wallet spend reservation cannot begin an effect"]);
+  expect(counts(world)).toEqual({ signed: 1, confirms: 0, broadcasts: 0 });
+  expect(late.journalRows).toEqual([]);
+  expect(await next.wallet.inspect()).toEqual(ended);
+  expect(await next.paymentTrack(JOB_ID)).toMatchObject(unpaid);
 });
 
 describe("a DEM payment that the node does not confirm", () => {
