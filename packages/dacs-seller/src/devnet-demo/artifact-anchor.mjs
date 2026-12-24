@@ -351,25 +351,23 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     }
   }
 
-  // The wallet overwrites its accepted row: keep every signed CREATE in its
-  // artifact intent before another request. Only started rows need readback
-  // before releasing the lane; accepted rows are never resent here, a refused one is while its nonce is free. A superseded
-  // CREATE, and the released one this publish is replacing (its artifact lock is
-  // held), are skipped: their lane is already free.
+  // The wallet overwrites its accepted row: keep every signed CREATE in its artifact intent before another request. Only started
+  // rows need readback before releasing the lane; accepted rows are never resent, a refused one is while its nonce is free.
+  // A released or superseded hash skips only the artifact-lock step (this publish holds it, or the replacement owns the address).
   async function reconcilePriorWalletLane(releasedHash) {
     const state=await snapshot();
-    for(const [key,value] of state.walletRows.filter(([key,value])=>key.startsWith('demo/wallet/')&&value?.signedTransaction?.content?.from===owner&&!(releasedHash&&value.hash===releasedHash)&&!state.superseded.has(value.hash))){
+    for(const [key,value] of state.walletRows.filter(([key,value])=>key.startsWith('demo/wallet/')&&value?.signedTransaction?.content?.from===owner)){
       const projection=state.projection(value.hash),address=projection?.content?.data?.[1]?.metadata?.logicalAddress;
       if(!projection||!projectionAuthentic(projection,{transactionRef:{value:value.hash}})||canonicalize(projection)!==canonicalize(value.signedTransaction)) fail('indeterminate','the retained seller wallet CREATE differs from its original public projection');
-      const artifactKey=keyFor(address);
-      await journal.withWalletLock(artifactKey,async()=>{
-        const retained=await journal.get(artifactKey);
+      const skipped=(releasedHash&&value.hash===releasedHash)||state.superseded.has(value.hash);
+      if(!skipped) await journal.withWalletLock(keyFor(address),async()=>{
+        const retained=await journal.get(keyFor(address));
         if(!retained||canonicalize(retained.transaction.content.data)!==canonicalize(projection.content.data)) fail('indeterminate','the retained wallet CREATE has no matching artifact intent');
         if(retained.hash&&retained.hash!==value.hash) fail('indeterminate','the retained artifact intent names another signed CREATE');
-        if(!retained.signedTransaction) await journal.put(artifactKey,{...retained,hash:value.hash,signedTransaction:projection});
+        if(!retained.signedTransaction) await journal.put(keyFor(address),{...retained,hash:value.hash,signedTransaction:projection});
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
-      const observed=await observeSource(value.hash,projection,undefined,laneResend);
+      const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:laneResend);
       if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed)}`);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);

@@ -93,20 +93,20 @@ export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey,
       },
     };
   }
-  // The next write finishes the wallet row of a released write itself.
-  const released = new Set(sourceRows.filter(([, row]) => isReleasedRow(row)).map(([, row]) => row.hash));
-  const walletEntry = artifactRows.find(([key, row]) => isBlockingWalletLaneRow(key, row) && !released.has(row.hash));
+  const walletEntry = artifactRows.find(([key, row]) => isBlockingWalletLaneRow(key, row));
   if (walletEntry !== undefined) {
     const [, walletRow] = walletEntry;
+    const sourceRow = typeof walletRow.hash === 'string' ? sourceRows.find(([, row]) => row?.hash === walletRow.hash)?.[1] : undefined;
+    const recovery = typeof walletRow.hash === 'string' ? artifactRows.find(([key]) => key === recoveryKeyOf(walletRow.hash))?.[1] : undefined;
     return {
       state: 'held',
       write: {
         hash: walletRow.hash,
         kind: walletRow.signedTransaction?.content?.data?.[1]?.metadata?.artifactKind,
         nonce: walletRow.nonce ?? walletRow.signedTransaction?.content?.nonce,
-        tries: undefined,
-        lastTryAt: undefined,
-        reason: 'stopped_before_send',
+        tries: sourceRow?.storageWriteTries?.count,
+        lastTryAt: sourceRow?.storageWriteTries?.lastAt,
+        reason: sourceRow ? (recovery?.reason ?? 'none') : 'stopped_before_send',
       },
     };
   }

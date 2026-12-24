@@ -114,3 +114,32 @@ test('a superseded refused transport intent does not hold the wallet once its re
     isNativeWalletLaneKey: isLane,
   }), { state: 'free' });
 });
+
+test('a wallet row at broadcast-started stays held even when its transport row is released, and is free at broadcast-accepted', () => {
+  const released = transportRow('failed', {
+    failure: { blockNumber: 42, supersededByHash: COMPETING_HASH },
+    storageWriteTries: { count: 0, lastAt: 1000 },
+  });
+  const walletRow = { stage: 'broadcast-started', hash: HASH_A, nonce: 7, signedTransaction: released.signedTransaction };
+  assert.deepEqual(findHeldWrite({
+    sourceRows: [[LANE_KEY, released], [`devnet/native-transfer/${HASH_A}`, released]],
+    artifactRows: [['demo/wallet/lane', walletRow]],
+    isNativeWalletLaneKey: isLane,
+  }), {
+    state: 'held',
+    write: { hash: HASH_A, kind: 'Listing', nonce: 7, tries: 0, lastTryAt: 1000, reason: 'none' },
+  });
+  assert.deepEqual(findHeldWrite({
+    sourceRows: [[LANE_KEY, released], [`devnet/native-transfer/${HASH_A}`, released]],
+    artifactRows: [['demo/wallet/lane', walletRow], [`demo/recovery/${HASH_A}`, { stage: 'held', reason: 'number_used_proof_refused' }]],
+    isNativeWalletLaneKey: isLane,
+  }), {
+    state: 'held',
+    write: { hash: HASH_A, kind: 'Listing', nonce: 7, tries: 0, lastTryAt: 1000, reason: 'number_used_proof_refused' },
+  });
+  assert.deepEqual(findHeldWrite({
+    sourceRows: [[LANE_KEY, released], [`devnet/native-transfer/${HASH_A}`, released]],
+    artifactRows: [['demo/wallet/lane', { ...walletRow, stage: 'broadcast-accepted' }]],
+    isNativeWalletLaneKey: isLane,
+  }), { state: 'free' });
+});

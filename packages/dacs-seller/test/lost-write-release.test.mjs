@@ -612,3 +612,53 @@ test('listing publish releases a lost Listing and publishes it again only with a
   assert.equal((await run()).error, null);
   assert.deepEqual(effects(), [2, 2, asked + 2, 1], 'a later run only reads it back');
 });
+
+test('a refused or unanswered Listing whose number is used finishes the wallet row, replaces once and frees the next write', { timeout: 4 * ROW_TIMEOUT_MS }, async (t) => {
+  for (const next of ['refused', 'unanswered']) {
+    for (const restart of [true, false]) {
+      const label = `${next} restart=${restart}`;
+      const w = await lostWorld(t, { next }), lost = await w.lose();
+      const walletRow = async () => (await w.world.session.artifactJournal.entries()).find(([key]) => key.startsWith('demo/wallet/'))?.[1];
+      assert.equal((await walletRow())?.stage, 'broadcast-started', `${label}: wallet row stays started after ${next}`);
+      assert.deepEqual([w.approvals(), w.effects()], [1, [1, 1]], `${label}: initial counts`);
+      w.spend();
+      if (!restart) {
+        assert.ok(isDeadRefusedCreate(await w.read(active)), `${label}: active read releases transport row`);
+        assert.equal((await w.held()).state, 'held', `${label}: status stays held while wallet row is broadcast-started`);
+        assert.deepEqual([w.approvals(), w.effects()], [1, [1, 1]], `${label}: active read asks and signs nothing`);
+      } else {
+        await w.world.restart();
+      }
+      w.control.next = 'lands';
+      const replaced = await w.publish();
+      assert.equal(replaced.status, 'present', `${label}: ${replaced.reason}`);
+      assert.deepEqual([w.approvals(), w.effects()], [2, [2, 2]], `${label}: one new approval, signature and send`);
+      await assertReplacedOnce(w, lost, label);
+      assert.equal((await walletRow())?.stage, 'broadcast-accepted', `${label}: wallet row finished`);
+      assert.deepEqual(await w.held(), { state: 'free' }, `${label}: status is free once wallet row is accepted`);
+      const unrelated = await w.publishNext();
+      assert.equal(unrelated.status, 'present', `${label}: unrelated write passes wallet gate after status free`);
+      assert.deepEqual([w.approvals(), w.effects(), w.node.broadcasts.map(({ content }) => content.nonce)], [3, [3, 3], [1, 2, 3]], `${label}: final counts`);
+    }
+  }
+});
+
+test('a superseded wallet row whose readback is pending stays held with zero approvals and zero signatures', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t, { next: 'refused' }), lost = await w.lose();
+  const walletRow = async () => (await w.world.session.artifactJournal.entries()).find(([key]) => key.startsWith('demo/wallet/'))?.[1];
+  assert.equal((await walletRow())?.stage, 'broadcast-started');
+  w.spend();
+  assert.ok(isDeadRefusedCreate(await w.read(active)));
+  const [artifactKey, artifactRow] = (await w.world.session.artifactJournal.entries()).find(([, row]) => row?.input?.logicalAddress === w.listing.logicalAddress);
+  const { hash: _h, signedTransaction: _s, error: _e, ...base } = artifactRow;
+  await w.world.session.artifactJournal.put(artifactKey, { ...base, stage: 'intent', supersedes: { hash: lost.hash, transaction: lost } });
+  w.control.shown.set(lost.hash, SHOWN.pending);
+  const beforeApprovals = w.approvals(), beforeEffects = w.effects();
+  await assert.rejects(w.publish(), { code: 'indeterminate', message: /wallet CREATE requires readback \(pending\)/ });
+  assert.deepEqual([w.approvals() - beforeApprovals, w.effects()[0] - beforeEffects[0], w.effects()[1] - beforeEffects[1]], [0, 0, 0]);
+  assert.equal((await w.held()).state, 'held');
+  await assert.rejects(w.publishNext(), { code: 'indeterminate', message: /wallet CREATE requires readback \(pending\)/ });
+  assert.deepEqual([w.approvals() - beforeApprovals, w.effects()[0] - beforeEffects[0], w.effects()[1] - beforeEffects[1]], [0, 0, 0]);
+  assert.equal((await w.held()).state, 'held');
+  assert.equal((await walletRow())?.stage, 'broadcast-started');
+});
