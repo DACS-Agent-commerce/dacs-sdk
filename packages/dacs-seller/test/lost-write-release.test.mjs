@@ -682,3 +682,11 @@ test('read and readRetained never answer nothing signed when a replacement was s
     await assert.rejects(call(), { code: 'indeterminate', message: /^it is unknown whether this replacement was signed/ }, name);
   }
 });
+
+test('README documents the 500-row search limit for number_used_other_not_found and that waiting does not help past it', () => {
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const row = readme.split('\n').find((line) => line.startsWith('| `number_used_other_not_found` |'));
+  assert.ok(row, 'README documents number_used_other_not_found in the held-write table');
+  assert.match(row, /\b500\b/, 'names the 500-row history search limit');
+  assert.match(row, /waiting does not help/i, 'states that waiting does not help once the search ends at the limit');
+});
