@@ -83,5 +83,12 @@ export type {
   OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 export { classifyAnchorResolution } from "./anchorResolution.js";
+export {
+  resolveOwnedStorageProgram,
+  type OwnedStorageProgramIndeterminateReason,
+  type OwnedStorageProgramInvalidReason,
+  type OwnedStorageProgramResolution,
+  type ResolveOwnedStorageProgramOptions,
+} from "./storageProgramLookup.js";
 
 export { DemosChainIdentityError, type DemosChainIdentity } from "./demosChainIdentity.js";
