@@ -49,13 +49,15 @@ async function injectedCommitment(sourceCapability, { record } = {}) {
 
 test('ordinary commitment, delivery and payment evidence reads retain verified evidence on a foreign fault and evict a receipt cache after failed reauthentication', async (t) => {
   await t.test('a foreign fault at the source leaves each read indeterminate with its cause', async () => {
-    const node = await commitmentFixtureNode(), injected = new Error('TEST foreign fault');
-    node.fail('searchStoragePrograms', injected);
-    const chain = createBuyerChainReadback({ sourceCapability: node.sourceCapability, now: () => FIRST_OBSERVATION_MS });
+    // The commitment read fails at the record itself, the other two at the name index.
+    const recordNode = await commitmentFixtureNode(), listNode = await commitmentFixtureNode(), injected = new Error('TEST foreign fault');
+    recordNode.fail('storage', injected);
+    listNode.fail('searchStoragePrograms', injected);
+    const [recordChain, chain] = [recordNode, listNode].map(({ sourceCapability }) => createBuyerChainReadback({ sourceCapability, now: () => FIRST_OBSERVATION_MS }));
     const agreementHash = 'd'.repeat(64), payloadHash = 'e'.repeat(64);
     const deliveryBinding = { jobId: JOB_ID, agreementHash, listing: listingPin(LISTING), payloadHash };
     const reads = {
-      commitment: chain.readCommitment({ agreement: AGREEMENT, listing: LISTING, seller: SELLER.claim, signedProjection: node.projection, fresh: true }),
+      commitment: recordChain.readCommitment({ agreement: AGREEMENT, listing: LISTING, seller: SELLER.claim, signedProjection: recordNode.projection, fresh: true }),
       deliverable: chain.readDeliverable({ jobId: JOB_ID, agreementHash, listing: LISTING, seller: SELLER.claim, deliveryBinding, receiptContentHash: payloadHash, settlementId: 'TEST-settlement',
         signedProjection: signedCreate({ TEST: 'deliverable' }, { logicalAddress: deliverableAddress(JOB_ID), artifactKind: 'Deliverable' }) }),
       deliveryEvidence: chain.readDeliveryEvidence({ agreement: AGREEMENT, listing: LISTING, seller: SELLER.claim,

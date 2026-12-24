@@ -3,14 +3,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE } from '../src/wallet/devnet-native-transport.mjs';
 import {
   createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, DENIED_UNSIGNED,
 } from '../src/dacs/demos-sr2-adapter.mjs';
 import { createAuthenticatedReceiptReader } from '../src/dacs/sr2-receipts.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
-import { nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
@@ -371,6 +371,52 @@ test('a failed read at the known address and a failed list read each end undecid
     );
     assert.equal(w.state.calls.filter((call) => call.message === 'searchStoragePrograms').length, 1, 'one list read');
   });
+});
+
+test('a failed list read does not stop the lookup of a known own record: the answer is that record', async () => {
+  const w = createNodeWorld();
+  w.state.searchOverride = () => brokenReply(new Error('TEST list fault'));
+  const answer = await w.adapter({ journal: createInMemoryDemosSr2Journal([w.retainedRecord()]) }).read(fixture.logical, { expectedWriter: WRITER });
+  assert.equal(answer.status, 'present');
+  assert.deepEqual(answer.artifact, w.ownNative.data);
+  assert.deepEqual([answer.receipt.nativeAddress, answer.receipt.transactionRef.value, answer.receipt.writer], [w.op.storageAddress, w.projection.hash, WRITER]);
+  assert.equal(w.state.calls.filter((call) => call.message === 'searchStoragePrograms').length, 1, 'the list is read once and fails');
+});
+
+test('a failed list read without an own record is undecided with its error as cause and keeps the wallet held: the next purchase is refused, nothing is signed or sent and no saved row changes', async (t) => {
+  const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+  const w = agreementCreateWorld(t), first = w.purchase(), second = w.purchase(), fault = new Error('TEST list fault');
+  // The wallet stops before it signs, so the issued plan holds the wallet and the chain has no record for it.
+  w.at = (point) => { if (point === 'handoff') throw new Error('TEST wallet closed'); };
+  await w.submit(first);
+  w.at = undefined;
+  const plan = await w.planOf(first), { network, endpoint } = w.source.pins;
+  assert.equal(plan.stage, 'handoff-issued');
+  const bridge = createDemosSr2WalletBridge({ rpcUrl: endpoint, network, journal: w.journal, sourceCapability: w.source, fetchImpl: w.node.fetch,
+    walletFactory: () => ({ getPublicAccount: () => ({ address: w.buyer.address }), request: () => assert.fail('nothing is asked of the wallet'),
+      getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network, transactionKinds: [DEVNET_AGREEMENT_KIND] }) }) });
+  const release = () => bridge.retireDenied({ logicalAddress: plan.logicalAddress, artifact: plan.artifact, writer: plan.writer, artifactKind: plan.artifactKind });
+  const undecided = (error) => error?.code === 'indeterminate' && causes(error).includes(fault);
+  const rows = await w.journal.entries(), effects = () => [w.wallet.requests, w.node.broadcasts, w.node.created.length], before = effects();
+
+  w.node.before = (name) => { if (name === 'searchStoragePrograms') throw fault; };
+  await assert.rejects(bridge.read(plan.logicalAddress, { expectedWriter: plan.writer }), undecided, 'lookup');
+  await assert.rejects(release(), undecided, 'release of the held plan');
+  await w.submit(second);
+  assert.equal(w.row(second).state.protocol.stage, 'agreement-signing');
+  assert.equal(await w.planOf(second), undefined, 'the next purchase gets no plan');
+  assert.deepEqual(effects(), before);
+  assert.deepEqual(await w.journal.entries(), rows);
+
+  // Once the list answers, the plan still holds the wallet until its absence is proven; then the next purchase goes through.
+  w.node.before = undefined;
+  const third = w.purchase();
+  await w.submit(third);
+  assert.match(w.row(third).state.protocol.attempts.at(-1).reason, /wallet-fenced/);
+  assert.deepEqual(await w.journal.entries(), rows);
+  assert.equal((await release()).stage, DENIED_UNSIGNED);
+  await w.submit(third);
+  assert.equal(w.row(third).state.protocol.stage, 'agreement-anchored');
 });
 
 test('retireDeniedHandoff refuses a failed list or program read as a marked source failure with its error, and keeps the plan', async () => {
