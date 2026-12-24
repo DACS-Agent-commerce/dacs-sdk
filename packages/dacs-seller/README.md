@@ -2152,6 +2152,33 @@ Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a wai
 undecided, with nothing signed, and the next start asks again. A paid order's write that is not
 answered in time is also left undecided, and the buyer's next claim asks again.
 
+A yes to a paid order's write can come too late: another write took its wallet number, or a limit was
+reached while you decided. That yes is not used, now or later. Nothing is signed, the order stays
+open, and a later claim asks you again with the new wallet number and price. A yes waives one limit,
+so while a second limit has no room you are not asked. Each time, the seller prints one line to
+stderr, `seller-policy-held-write not signed for now: {"reason":...}`:
+
+- `sign-authorization-open`: another write has the wallet number.
+- `hourly-write-limit` or `hourly-dem-limit`: the write waits until the hour has room.
+- `job-write-limit`: the order has used its six writes. When the write is also above
+  `sellerApproval.maxWriteTotalOs`, it waits until you raise that limit.
+
+Your no is final.
+
+An approved write keeps its wallet number until the ledger shows how it ended. When the seller stops
+between an approval and the signature, the next start frees that number, as `never-signed`, once it
+has proven that nothing was signed: the ledger has no line saying the key was asked, and the wallet's
+whole history holds no signature of that operation or at that number. Otherwise the approval stays
+open, no other write uses the number, and the start prints one line to stderr,
+`seller-policy-sign-line stays open: {"reason":...}`:
+
+- `wallet-asked` or `signature-recorded`: the write may be signed. It ends once the chain shows it.
+- `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
+  data directory as it is and find out why before you start it again.
+- `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
+- `seller-lock-not-held`: the approvals are not in the data directory this seller has locked.
+- `clock-before-line`: this computer's clock shows a time before the approval. Correct the clock.
+
 ### A write the node lost
 
 A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one

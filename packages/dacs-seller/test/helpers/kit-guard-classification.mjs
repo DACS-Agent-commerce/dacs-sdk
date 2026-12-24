@@ -193,6 +193,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'lastNewOrderAt', 'packagedDeploymentRecordEnd', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
+  'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['createNeverSignedProof'] },
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'replaceFile', 'syncDirectory', 'syncFile'] },
   'src/devnet-demo/late-write-watch.mjs': { effect: {  }, pure: ['lateWriteWatchOpen', 'watchLateWrite'] },
@@ -210,6 +211,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
+  // The wallet's asks link a request to its sign line and have the ledger save that the key was asked; they sign and send nothing.
+  'src/devnet-demo/wallet-asks.mjs': { effect: {}, pure: ['announceWalletAsk', 'announcedOperation', 'linkSignLine', 'recordWalletAsk', 'signLineOfThisProcess'] },
   // The wallet journals' room reads stored rows and free disk space and answers or refuses; it signs, sends and stores nothing.
   'src/devnet-demo/wallet-journal-room.mjs': { effect: {  }, pure: ['createWalletJournalRoom', 'freeDiskBytes', 'journalRowFacts', 'walletJournalReport'] },
   // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
@@ -479,6 +482,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: ['waitsFor'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
+  // The proof reads the ledger line, the lock and the wallet's history, and answers; it stores nothing.
+  'src/devnet-demo/never-signed-line.mjs#createNeverSignedProof': { role: [], effect: {}, pure: ['()'] },
   // The approval only decides: it signs and sends nothing, and the write it approves signs inside the guarded boundary.
   'src/devnet-demo/operator-approval.mjs#composeSellerApproval': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/operator-approval.mjs#createExactOperatorApproval': { role: [], effect: {}, pure: ['()'] },

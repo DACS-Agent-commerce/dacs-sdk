@@ -20,6 +20,7 @@ import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.
 import { runAheadApproval } from './create-operation.mjs';
 import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
+import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
 // The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
@@ -129,7 +130,8 @@ function decisionAnswer(attempt, failure) {
 // write still counts as sent. When the request ends, each recorded request is settled: released if nothing was sent; spent if
 // the transport itself proved inclusion or the node refused the broadcast; otherwise unknown, which keeps the hold. A 200 reply
 // alone proves nothing. A shutdown that ended the approval answers the request with OPERATOR_CLOSING, which the caller keeps
-// askable. `signingCheck` asks the current request's check again at every gate phase before transmission.
+// askable. `signingCheck` asks the current request's check again at every gate phase before transmission, and then has the ledger
+// save each of the attempt's approved requests as asked of the key, right before the key signs; when that fails, nothing is signed.
 // Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
 // signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
 // the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
@@ -137,7 +139,7 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
   const scope = new AsyncLocalStorage();
   const outcomeOf = (attempt, result) => !attempt.sent ? 'released'
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
-  const newAttempt = (authorize, mode = null) => ({ sent: false, closing: false, requests: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
+  const newAttempt = (authorize, mode = null) => ({ sent: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
@@ -146,12 +148,15 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
   // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
   const settleSentAttempt = (attempt, result) => { attempt.sent = true; return settleAttempt(attempt, result); };
   async function ask(request) {
+    const current = scope.getStore();
     let accepted;
+    if (current) announceWalletAsk(request);
     try { accepted = await approve(request); } catch (error) {
-      if (error?.code === OPERATOR_CLOSING) { const attempt = scope.getStore(); if (attempt) attempt.closing = true; }
+      if (error?.code === OPERATOR_CLOSING && current) current.closing = true;
       throw error;
     }
-    if (accepted && approve.settle) scope.getStore()?.requests.push(request);
+    if (accepted) current?.approved.push(request);
+    if (accepted && approve.settle) current?.requests.push(request);
     if (accepted === true) checkRequest(scope.getStore(), 'after its approval');
     return accepted;
   }
@@ -173,7 +178,12 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       if (attempt?.mode === HOLD) return answerFromHold(attempt, request);
       return ask(request);
     },
-    signingCheck: ({ phase }) => { if (!TRANSMISSION_STAGES.includes(phase)) checkRequest(scope.getStore(), 'before it was signed'); },
+    signingCheck: ({ phase }) => {
+      if (TRANSMISSION_STAGES.includes(phase)) return;
+      const attempt = scope.getStore();
+      checkRequest(attempt, 'before it was signed');
+      for (const request of attempt?.approved ?? []) recordWalletAsk(request);
+    },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }
     },
@@ -380,7 +390,8 @@ async function composeWallet(options, opened) {
  * `approvalMode` 'policy' (none in 'manual'). Every request of `walletFactory` runs as one approval attempt: the requests `approve`
  * accepts are settled in its ledger when the request ends, released if nothing was written to the transport journal or to the
  * journal selected for the factory as a broadcast-started record, spent if the transport proved inclusion or the node refused the
- * broadcast, and unknown (the hold stays) otherwise. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
+ * broadcast, and unknown (the hold stays) otherwise. Before the key signs an approved request, a ledger that keeps sign lines saves it
+ * as asked (wallet-asks.mjs), in the same synchronous run; when it cannot, nothing is signed. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
  * settlement failure's, goes to `diagnostics` only as `sellerDiagnostic(code)`, and whatever it opened is closed.
  * Each `walletFactory` view says `guardsSigning: true`. Its `request(input, { authorize })` asks `authorize()` (never awaited)
  * as the approval answer `true` returns, and again right before each transaction signature of that request; it is not asked

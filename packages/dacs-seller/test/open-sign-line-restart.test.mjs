@@ -1,0 +1,145 @@
+// A seller process that stops between the approval of a write and its signature leaves an open sign line on the wallet number. The
+// next start ends that line only when it is proven that nothing was signed under it: real processes, killed at a cut, over the
+// production wallet session, the real policy ledger and the wallet's own durable history. Every other line stays open, the operator
+// is told why, and no second signature is made on its number.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs, { readFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
+import { COMPOSITION_JOURNAL, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
+
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+const { acquireSellerStateLock } = await import('../src/devnet-demo/seller-state-lock.mjs');
+
+const PROCESS_TEST_TIMEOUT_MS = 300_000;
+const ledgerText = ({ directory }) => readFileSync(join(directory, APPROVAL_LEDGER), 'utf8');
+// Collects what this process writes to stderr while the test runs.
+function stderrOf(t) {
+  const written = [], write = process.stderr.write;
+  t.mock.method(process.stderr, 'write', function capture(text, ...rest) { written.push(String(text)); return Reflect.apply(write, this, [text, ...rest]); });
+  return () => written.filter((line) => line.startsWith('seller-policy-sign-line stays open: ')).map((line) => JSON.parse(line.slice(line.indexOf('{'))));
+}
+// The next publication on the number an open line holds: refused as contention, with nothing signed and the line as it was.
+async function assertNumberStaysTaken(seller, files, signatures) {
+  const before = openLines(files.directory).map(({ reservationId }) => reservationId);
+  const answer = await writeKind(seller, 'commitment', JOBS[1]);
+  assert.equal(answer.status, 'indeterminate');
+  assert.match(answer.reason, /^sign-authorization-open/);
+  assert.deepEqual([openLines(files.directory).map(({ reservationId }) => reservationId), signatures.length, seller.node.broadcasts.length], [before, 0, 0], 'the line is open, nothing signed or sent');
+}
+
+for (const [kind, artifactKind, cut, where] of [
+  ['commitment', 'FinalityCommitmentRecord', 'approved', 'before its create pass'],
+  ['delivery', 'Deliverable', 'before-key', 'at the last check before its key'],
+]) test(`a seller process killed after a ${artifactKind} was approved, ${where}, leaves a sign line that the next start ends as never signed, and the write is then signed and sent once`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, cut, kind);
+  const [line] = openLines(files.directory);
+  assert.equal(line.artifactKind, artifactKind, 'the killed process left the sign line open');
+  const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
+  assert.deepEqual(signLines(files.directory).ended, [{ reservationId: line.reservationId, outcome: 'released', reason: 'never-signed' }], 'the start ended exactly that line');
+  const answer = await writeKind(seller, kind);
+  assert.equal(answer.status, 'present', answer.reason);
+  assert.deepEqual([signatures.length, seller.sent()], [1, [artifactKind]], 'one signature, one send');
+  await writeKind(seller, kind);
+  assert.deepEqual([signatures.length, seller.sent()], [1, [artifactKind]], 'a repeat reads the write back');
+});
+
+test('a seller process killed after its payment evidence was approved leaves a line that the next start ends, and the evidence and a later write of the wallet are each signed once', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, 'approved', 'paymentEvidence');
+  assert.deepEqual(openLines(files.directory).map(({ retained }) => retained), [true], 'the killed process left the evidence\'s line open');
+  const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
+  assert.deepEqual(openLines(files.directory), []);
+  await writeKind(seller, 'paymentEvidence');
+  assert.equal((await writeKind(seller, 'commitment', JOBS[1])).status, 'present');
+  assert.deepEqual([signatures.length, seller.sent()], [2, ['SettlementEvidence', 'FinalityCommitmentRecord']]);
+});
+
+for (const [cut, where] of [['after-key', 'after its key signed and before the signature was saved'], ['recorded', 'after its signature was saved and before it was sent']]) {
+  test(`a seller process killed ${where} keeps its sign line open at the next start, which tells the operator why, and nothing is signed on that number`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+    const files = sellerFiles(t), told = stderrOf(t);
+    await killedSeller(t, files, cut, 'delivery');
+    const [line] = openLines(files.directory);
+    assert.equal(line.walletAsked, true, 'the line says that the key was asked');
+    const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
+    assert.deepEqual(told(), [{ reason: 'wallet-asked', jobId: JOBS[0], artifactKind: 'Deliverable', reservationId: line.reservationId }]);
+    if (cut === 'after-key') await assertNumberStaysTaken(seller, files, signatures);
+    else {
+      assert.notEqual((await writeKind(seller, 'delivery')).status, 'rejected');
+      assert.deepEqual([openLines(files.directory).length, signatures.length], [1, 0], 'the readback has not decided, and nothing is signed again');
+    }
+  });
+}
+
+// Adds `record` to the wallet's history in the files a killed process left, through the client's own journal.
+async function plantRecord({ directory }, record) {
+  const lock = await acquireSellerStateLock(directory), journal = openDurableWalletJournal({ path: join(directory, COMPOSITION_JOURNAL), mode: 'open' });
+  try {
+    const key = `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${record.passId}/${record.state}`;
+    await journal.withOwnedOrAcquiredLane(record.lane, () => journal.appendUnderLock(record.lane, key, record));
+  } finally { journal.close(); lock.release(); }
+}
+
+test('a record of the wallet\'s history that cannot be judged keeps a never-signed line open, and the operator is told that the history is the reason', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), told = stderrOf(t);
+  await killedSeller(t, files, 'approved', 'commitment');
+  const [line] = openLines(files.directory), { network, chainIdentity, wallet } = line.request.content;
+  await plantRecord(files, { lane: nativeWalletLaneKey({ network, chainIdentity }, wallet), artifactHash: 'd'.repeat(64), passId: 'p1', state: 'confirmTx-started', operationId: 'TEST-another-operation' });
+  const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
+  assert.deepEqual(told().map(({ reason, reservationId }) => ({ reason, reservationId })), [{ reason: 'history-unreadable', reservationId: line.reservationId }]);
+  await assertNumberStaysTaken(seller, files, signatures);
+  assert.equal(told().length, 1, 'told once, not at every write');
+});
+
+test('a sign line of a process that still runs is never ended: a second start is refused and changes nothing, and once the process is gone the next start ends the line', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), living = sellerProcess(t, files, 'alive', 'commitment');
+  await living.heard('held');
+  const before = ledgerText(files), second = sellerProcess(t, files, 'start', 'commitment');
+  await second.heard('ready');
+  second.send('go');
+  assert.equal((await second.heard('done')).refused, 'seller_state_locked');
+  assert.equal(ledgerText(files), before, 'the ledger is byte for byte the same');
+  assert.equal(openLines(files.directory).length, 1);
+  living.kill('SIGKILL');
+  await living.exited;
+  await openSignLineWorld(t, files, { open: true });
+  assert.deepEqual(signLines(files.directory).ended.map(({ reason }) => reason), ['never-signed']);
+});
+
+test('two seller processes started at once over a never-signed line end it once and sign and send its write once', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, 'approved', 'delivery');
+  const starts = [0, 1].map(() => sellerProcess(t, files, 'start', 'delivery'));
+  await Promise.all(starts.map((start) => start.heard('ready')));
+  for (const start of starts) start.send('go');
+  const results = await Promise.all(starts.map((start) => start.heard('done')));
+  assert.ok(results.every(({ status, refused }) => status === 'present' || refused === 'seller_state_locked'), JSON.stringify(results));
+  assert.ok(results.some(({ status }) => status === 'present'), 'one of them delivered');
+  const { signed, asked, ended } = signLines(files.directory);
+  assert.deepEqual([signed.length, asked.length, ended.map(({ outcome, reason }) => reason ?? outcome)], [2, 1, ['never-signed', 'spent']]);
+  assert.equal(JSON.parse(readFileSync(files.stateFile, 'utf8')).broadcasts.length, 1);
+});
+
+test('the wallet-asked line is the ledger\'s last line when the key is called, and a write whose wallet-asked line cannot be saved is not signed and its sign line is released', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), atKey = [];
+  const signatures = await spyTransactionSignatures(t.mock, undefined, { onInnerSign: ({ inTransaction }) => { if (inTransaction) atKey.push(JSON.parse(ledgerText(files).trimEnd().split('\n').at(-1)).format); } });
+  const seller = await openSignLineWorld(t, files), { openSync } = fs;
+  let failed = 0;
+  t.after(() => { fs.openSync = openSync; syncBuiltinESMExports(); });
+  // Only the append after an open sign line fails, once: the wallet-asked line's.
+  fs.openSync = (path, flags, ...rest) => {
+    if (failed === 0 && flags === 'a+' && String(path).endsWith(APPROVAL_LEDGER) && openLines(files.directory).length === 1) { failed += 1; throw Object.assign(new Error('TEST the disk is full'), { code: 'ENOSPC' }); }
+    return openSync(path, flags, ...rest);
+  };
+  syncBuiltinESMExports();
+  const refused = await writeKind(seller, 'commitment');
+  assert.deepEqual([refused.status, failed, signatures.length, seller.sent()], ['indeterminate', 1, 0, []], refused.reason);
+  assert.deepEqual(signLines(files.directory).ended.map(({ outcome }) => outcome), ['released']);
+  assert.equal((await writeKind(seller, 'commitment')).status, 'present', 'the same write is asked again and signed');
+  assert.deepEqual([atKey, signatures.length, seller.sent()], [['dacs-node2-seller-policy-wallet-asked/v1'], 1, ['FinalityCommitmentRecord']]);
+});
