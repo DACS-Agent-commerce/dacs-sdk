@@ -672,6 +672,7 @@ export const WEIGHTS = {
     "test/rails/demos-rails-write-once.test.ts": 1.9,
     "test/rails/evmErc20.test.ts": 1.0,
     "test/rails/payDem-adapter.test.ts": 1.5,
+    "test/rails/payDem-os-denomination.test.ts": 0.5,
     "test/rails/walletSpendAuthority.test.ts": 1.4,
     "test/rails/x402BuyerSettlement.test.ts": 4.6,
     "test/rootExports.test.ts": 5.4,

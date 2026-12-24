@@ -526,7 +526,8 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
-    ).rejects.toThrow(/denomination fork state is unavailable/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(sdk.transfer).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
@@ -967,7 +968,7 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
-    ).rejects.toThrow(/do not bind the requested native transfer/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
@@ -1110,55 +1111,9 @@ describe("createPayDemRail nonce coordination", () => {
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
-  it("converts pre-fork numeric amounts and fees from DEM to OS", async () => {
+  it("refuses signing when osDenomination is not active", async () => {
     sdk.getNetworkInfo.mockResolvedValue({
       forks: { osDenomination: { activated: false } },
-    });
-    sdk.transfer.mockResolvedValue({
-      hash: TX_HASH,
-      content: {
-        nonce: 7,
-        type: "native",
-        from: WALLET,
-        to: RECIPIENT,
-        amount: 1,
-        data: [
-          "native",
-          { nativeOperation: "send", args: [RECIPIENT, 1] },
-        ],
-        gcr_edits: nativeSendEdits({ payer: WALLET, payee: RECIPIENT, amount: 1 }),
-      },
-    });
-    sdk.confirm.mockResolvedValue({
-      response: {
-        data: {
-          gas_operation: null,
-          transaction: {
-            hash: TX_HASH,
-            content: {
-              nonce: 7,
-              type: "native",
-              from: WALLET,
-              to: RECIPIENT,
-              amount: 1,
-              data: [
-                "native",
-                { nativeOperation: "send", args: [RECIPIENT, 1] },
-              ],
-              transaction_fee: {
-                network_fee: 1,
-                rpc_fee: 0,
-                additional_fee: 0,
-              },
-              gcr_edits: [
-                { type: "balance", operation: "remove", isRollback: false, account: WALLET, txhash: "", amount: 1 },
-                { type: "balance", operation: "add", isRollback: false, account: RECIPIENT, txhash: "", amount: 1 },
-                { type: "balance", operation: "remove", isRollback: false, account: WALLET, txhash: "", amount: 1 },
-              ],
-            },
-          },
-        },
-      },
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -1168,7 +1123,9 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
-    ).rejects.toThrow(/exceeds maxTotalDebitOs/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.confirm).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 

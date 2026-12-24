@@ -189,8 +189,8 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
       void edits;
       return { hash: TX_HASH, content };
     }), refusal: /shows no readable debit/ },
-    { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /fork state is unavailable/ },
-    { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /network read failed/ },
+    { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /OS denomination fork/ },
+    { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /OS denomination fork/ },
   ])("refuses $fault before the save and before confirm", async ({ arrange, refusal }) => {
     arrange();
     const journal = vi.fn(async () => undefined);

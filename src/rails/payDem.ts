@@ -15,6 +15,10 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
+import {
+  assertPresentOsTextFields,
+  requireOsDenominationActive,
+} from "../internal/osDenomination.js";
 import { createDemosClient, watchTransactionPosts } from "./demosClient.js";
 import {
   confirmedEditDebitOs,
@@ -1957,6 +1961,13 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           );
         }
       }
+      const readActiveOsDenomination = () =>
+        requireOsDenominationActive(async () =>
+          snapshotCanonicalJsonRead(
+            await getNetworkInfo(),
+            "pay-dem network information",
+          ));
+      await readActiveOsDenomination();
       // The transaction is already signed. Demos nodes compare GCR edits via
       // order-sensitive JSON bytes, so JCS key sorting here would invalidate
       // an otherwise valid signature/confirmation payload.
@@ -1994,24 +2005,14 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         );
       }
       const signedNonce = signedNonceValue as number;
-      const networkInfo = snapshotCanonicalJsonRead(
-        await getNetworkInfo(),
-        "pay-dem network information",
-      ) as {
-        forks?: { osDenomination?: { activated?: unknown } };
-      };
-      const postFork = networkInfo?.forks?.osDenomination?.activated;
-      if (typeof postFork !== "boolean") {
-        throw new DacsError(
-          "pay-dem: denomination fork state is unavailable; refusing broadcast",
-        );
-      }
+      await readActiveOsDenomination();
+      assertPresentOsTextFields(signedContent);
       const transferBinding = {
         payer: address,
         payee: to,
         amountOs,
         nonce: signedNonce,
-        postFork,
+        postFork: true,
       } as const;
       if (!nativeTransferBodyMatches(signed as Record<string, unknown>, transferBinding, "signed")) {
         throw unboundTransferBodies();
@@ -2038,7 +2039,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         payer: canonicalPayer,
         payee: canonicalPayee,
         amountOs: amountOs.toString(),
-        denomination: postFork ? "os" : "dem",
+        denomination: "os",
         // The recovery context carries this payment's own label, which
         // payDemSettleCore has already bound to the call.
         network: recovery?.network ?? network ?? "demos",
