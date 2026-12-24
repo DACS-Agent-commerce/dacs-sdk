@@ -20,7 +20,7 @@ import {
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { canonicalSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { readTransactionSignaturePrefix } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, readTransactionSignaturePrefix, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 
 // Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
@@ -646,7 +646,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   // The caller must supply the exact signed/approved envelope retained by the
   // injected wallet journal, not an RPC body or an untrusted hash pointer.
-  async function adoptWalletAuthorization({ planId, walletRecord }) {
+  async function adoptWalletAuthorization(request) {
+    assertNoCallerSignatureDomain(request);
+    const { planId, walletRecord, domain = BARE_HASH_DOMAIN } = request ?? {};
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
@@ -660,7 +662,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || approved.contentHash !== current.hash || approved.envelopeHash !== current.envelopeHash || (current.artifactKind !== undefined && approved.artifactKind !== current.artifactKind)
         || canonicalize(approved.transaction?.content) !== canonicalize(current.payload.content)
         || signed.hash !== walletRecord.hash || !HASH.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
-        || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: signed.hash, signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
+        || signed.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address: current.owner, hash: signed.hash, signature: signed.signature.data, domain })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
       const initial = current.payload.content;
       if (c.from !== current.owner || c.from_ed25519_address !== current.owner || c.to !== current.nativeAddress || c.nonce !== current.nonce
         || c.timestamp !== initial.timestamp || wireInteger(c.amount) !== 0 || c.network !== initial.network || c.chainIdentity !== initial.chainIdentity

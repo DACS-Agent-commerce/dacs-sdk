@@ -628,6 +628,7 @@ export const WEIGHTS = {
     "test/sqlite-statement-boundary.test.mjs": 1,
     "test/sqlite-statement-policy.test.mjs": 1,
     "test/sqlite-write-lease.test.mjs": 1,
+    "test/sr2-adopt-signature-domain.test.mjs": 1,
     "test/sr2-receipts.test.mjs": 1,
     "test/stabilised-genesis-binding.test.mjs": 1,
     "test/started-payment-not-cancelled.test.mjs": 18.2,
