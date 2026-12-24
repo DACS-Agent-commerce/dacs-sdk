@@ -66,6 +66,18 @@ type ProgramInspection =
   | { kind: "unreadable" }
   | { kind: "invalid"; reason: OwnedStorageProgramInvalidReason };
 
+type ReadFailure = { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown };
+
+const undecided = ({ reason, address, cause }: ReadFailure): OwnedStorageProgramResolution => ({
+  status: "indeterminate",
+  reason,
+  address,
+  ...(cause !== undefined ? { cause } : {}),
+});
+
+/** Whether the reader marked `cause` as the node's own answer that it holds nothing at the address. */
+const isAddressMiss = (cause: unknown): boolean => isRecord(cause) && cause.observation === "native-address-miss";
+
 /**
  * Checks a raw storage-program answer with owner-first ordering:
  * 1. `success === true`, exact requested `storageAddress`, and `owner` in exact
@@ -120,7 +132,9 @@ function inspectProgram(
  * failures (ending only on caller cancellation or a second owned record), and
  * reports `absent` only when the list completes cleanly and every candidate has
  * a readable other owner. A row that gives another name is not a candidate and
- * is not read, so it leaves the answer incomplete.
+ * is not read, so it leaves the answer incomplete. A known address whose read
+ * failed answers with that failure, not with an own program found elsewhere,
+ * unless the reader marked the failure as a miss at that address.
  */
 export async function resolveOwnedStorageProgram(
   options: ResolveOwnedStorageProgramOptions,
@@ -175,13 +189,15 @@ export async function resolveOwnedStorageProgram(
     [...listed].every((address) => ownerRead.has(address)) &&
     [...listed].filter((address) => address !== owned[0]?.address).length <= MAX_OTHERS;
   const state: {
-    knownFailure: { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown } | null;
+    knownFailure: ReadFailure | null;
+    knownMiss: ReadFailure | null;
     listFailure: { reason: OwnedStorageProgramIndeterminateReason; cause?: unknown } | null;
-    indexFailure: { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown } | null;
+    indexFailure: ReadFailure | null;
     invalidOwn: { status: "invalid"; reason: OwnedStorageProgramInvalidReason; address: string } | null;
     multipleOwned: { status: "multiple-owned"; addresses: [string, string] } | null;
   } = {
     knownFailure: null,
+    knownMiss: null,
     listFailure: null,
     indexFailure: null,
     invalidOwn: null,
@@ -190,7 +206,7 @@ export async function resolveOwnedStorageProgram(
 
   const readCandidate = async (
     address: string,
-    onFailure: (failure: { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown }) => void,
+    onFailure: (failure: ReadFailure) => void,
   ): Promise<"ok" | "failed" | "stop"> => {
     checkCancelled();
     let raw: unknown;
@@ -224,10 +240,11 @@ export async function resolveOwnedStorageProgram(
   // Phase 1: known addresses before any list read.
   for (const address of known) {
     const outcome = await readCandidate(address, (failure) => {
-      state.knownFailure ??= failure;
+      if (isAddressMiss(failure.cause)) state.knownMiss ??= failure;
+      else state.knownFailure ??= failure;
     });
     if (outcome === "stop") {
-      return state.invalidOwn ?? state.multipleOwned!;
+      return state.knownFailure !== null ? undecided(state.knownFailure) : (state.invalidOwn ?? state.multipleOwned!);
     }
   }
 
@@ -298,13 +315,15 @@ export async function resolveOwnedStorageProgram(
     }
   };
 
-  if (owned.length === 1 && afterKnownFound) {
+  if (owned.length === 1 && state.knownFailure === null && afterKnownFound) {
     await afterKnownFound(owned[0]!.program, runListAndIndexPhase);
   } else {
     await runListAndIndexPhase();
   }
 
   checkCancelled();
+  // A known address that could not be read is not answered by an own program at another one.
+  if (state.knownFailure !== null && (owned.length > 0 || state.invalidOwn !== null)) return undecided(state.knownFailure);
   if (state.invalidOwn !== null) return state.invalidOwn;
   if (state.multipleOwned !== null) return state.multipleOwned;
   if (owned.length === 1) {
@@ -322,21 +341,7 @@ export async function resolveOwnedStorageProgram(
       ...(state.listFailure.cause !== undefined ? { cause: state.listFailure.cause } : {}),
     };
   }
-  if (state.indexFailure !== null) {
-    return {
-      status: "indeterminate",
-      reason: state.indexFailure.reason,
-      address: state.indexFailure.address,
-      ...(state.indexFailure.cause !== undefined ? { cause: state.indexFailure.cause } : {}),
-    };
-  }
-  if (state.knownFailure !== null) {
-    return {
-      status: "indeterminate",
-      reason: state.knownFailure.reason,
-      address: state.knownFailure.address,
-      ...(state.knownFailure.cause !== undefined ? { cause: state.knownFailure.cause } : {}),
-    };
-  }
+  const failure = state.indexFailure ?? state.knownFailure ?? state.knownMiss;
+  if (failure !== null) return undecided(failure);
   return { status: "absent", complete: isComplete() };
 }

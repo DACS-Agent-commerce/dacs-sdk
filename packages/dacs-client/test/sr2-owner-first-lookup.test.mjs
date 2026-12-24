@@ -538,6 +538,20 @@ test('two readable own records refuse with multiple-owned both with and without 
   }
 });
 
+test('a failed read of the known address is the answer when the list names another own program', async () => {
+  const sound = createNodeWorld(), { receipt } = await sound.adapter().read(fixture.logical, { expectedWriter: WRITER, signedProjection: sound.projection });
+  for (const [label, reply] of [['HTTP 500', () => new Response('{}', { status: 500 })], ['HTTP 404', () => new Response('{}', { status: 404 })], ['a malformed reply', () => ({ success: true })]]) {
+    const w = createNodeWorld({ includeOwnInList: false }), twin = addressOf(77);
+    w.state.rows = [listRow(twin, w.op.programName)];
+    w.state.programs.set(twin, () => ({ ...clone(w.ownNative), storageAddress: twin }));
+    w.state.programs.set(w.op.storageAddress, reply);
+    const options = { expectedWriter: WRITER, signedProjection: w.projection };
+    await assert.rejects(w.adapter().read(fixture.logical, options), { code: 'indeterminate' }, `read: ${label}`);
+    await assert.rejects(w.adapter().recheck(receipt, options), { code: 'indeterminate' }, `recheck: ${label}`);
+    await assert.rejects(w.adapter({ journal: createInMemoryDemosSr2Journal([w.retainedRecord()]) }).read(fixture.logical, { expectedWriter: WRITER }), { code: 'indeterminate' }, `retained: ${label}`);
+  }
+});
+
 test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {
   // Deadline passes while foreign program stalls -> present.
   const wDeadline = createNodeWorld();

@@ -435,6 +435,20 @@ test('two readable own records refuse with multiple-owned both with and without 
   }
 });
 
+test('a failed read of the known address is the answer when the list names another own program: the receipt check stays indeterminate', async () => {
+  const sound = createSellerNodeWorld(), { receipt } = await sound.adapter.read(sound.logicalAddress, { expectedWriter: seller.claim });
+  for (const [label, reply] of [['HTTP 500', () => json({}, 500)], ['a malformed reply', () => json({ success: true })]]) {
+    const f = createSellerNodeWorld({ includeOwnInList: false }), twin = addressOf(77), known = f.native.storageAddress;
+    f.world.rows = [listRow(twin, f.native.programName)];
+    f.world.programs.set(twin, () => ({ ...structuredClone(f.native), storageAddress: twin }));
+    f.world.programs.set(known, reply);
+    await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, nativeAddress: known }),
+      (error) => error?.code === 'indeterminate' && error.observation === undefined, `read: ${label}`);
+    assert.equal(await f.adapter.verifyReceipt({ receipt, logicalAddress: f.logicalAddress, artifact: f.artifact, expectedWriter: seller.claim, artifactKind: f.native.metadata.artifactKind }),
+      'indeterminate', `verifyReceipt: ${label}`);
+  }
+});
+
 test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {
   // Deadline passes while foreign program stalls -> present.
   const fDeadline = createSellerNodeWorld({ adapterOptions: { timeoutMs: 40 } });

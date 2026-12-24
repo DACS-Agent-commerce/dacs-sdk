@@ -235,6 +235,40 @@ describe("resolveOwnedStorageProgram", () => {
     expect(brokenData).toEqual({ status: "invalid", reason: "program-payload-malformed", address: a1 });
   });
 
+  it("answers a failed known read with that failure instead of an own program at another address, except a marked miss", async () => {
+    const [knownAddr, ownAddr] = [addr(1), addr(2)];
+    const lookup = (failure: () => unknown, own: Record<string, unknown> = {}, knownAddresses = [knownAddr]) =>
+      resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses,
+        readListPage: async () => [row(ownAddr)],
+        readProgram: async (a) => (a === knownAddr ? failure() : ownProgram(ownAddr, own)),
+        afterKnownFound: async () => {
+          throw new Error("an own program at another address is not used");
+        },
+      });
+    const failed = new Error("500");
+    const fails = () => {
+      throw failed;
+    };
+    const readFailed = { status: "indeterminate", reason: "program-read-failed", address: knownAddr, cause: failed };
+    expect(await lookup(fails), "listed own program").toEqual(readFailed);
+    expect(await lookup(fails, { programName: "wrong" }), "listed own program with a wrong name").toEqual(readFailed);
+    expect(await lookup(fails, {}, [knownAddr, ownAddr]), "second known address").toEqual(readFailed);
+    expect(await lookup(fails, { programName: "wrong" }, [knownAddr, ownAddr]), "second known address with a wrong name").toEqual(readFailed);
+    expect(await lookup(() => ({ success: true })), "malformed reply").toEqual({
+      status: "indeterminate",
+      reason: "program-unreadable",
+      address: knownAddr,
+    });
+    const miss = () => {
+      throw Object.assign(new Error("404"), { observation: "native-address-miss" });
+    };
+    expect(await lookup(miss), "marked miss").toMatchObject({ status: "present", source: "index" });
+  });
+
   it("enforces maxIndexedCandidates and propagates caller cancellation even after a known own record is found", async () => {
     const overBudget = await resolveOwnedStorageProgram({
       logicalAddress: LOGICAL,
