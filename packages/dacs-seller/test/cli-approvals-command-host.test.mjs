@@ -18,7 +18,7 @@ import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mj
 installFactoryStandIns();
 
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
-const { runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
+const { approveAsk, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { channelWorld, jobOperation, privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
 const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
 const { JOBS, requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
@@ -159,9 +159,9 @@ const abortFile = (dataDirectory, name) => join(approvalPaths(dataDirectory).abo
 // The fixture node's signing and broadcast requests.
 const signingRequests = (world) => world.https.requests.filter(({ message }) => ['confirmTx', 'broadcastTx'].includes(message));
 // A started child whose HELD_JOB context request waits on the operator's answer to its seller Vet write. Resolves the child, its
-// buyer, the challenge and the pending context answer.
-async function heldContext(world) {
-  const child = runStartChild(world), buyer = await child.buyer(), issued = await buyer.challenge(HELD_JOB);
+// buyer, the challenge and the pending context answer. `options` are runStartChild's.
+async function heldContext(world, options) {
+  const child = runStartChild(world, options), buyer = await child.buyer(), issued = await buyer.challenge(HELD_JOB);
   assert.equal(issued.status, 200, issued.text);
   const context = buyer.context(HELD_JOB, issued.body.sessionNonce);
   await child.recorded('manualAsk');
@@ -183,6 +183,31 @@ test('approvals abort <jobId> makes the host compensate that admission through t
   assert.notEqual(continuation, 200, 'the compensated job serves no challenge or continuation');
   for (const jobId of [UNKNOWN_JOB, HELD_JOB]) await eventually(() => !existsSync(abortFile(world.dataDirectory, `${jobId}.json`)), `the final request for ${jobId} removed`);
   assert.deepEqual(signingRequests(world), [], 'nothing is signed or sent');
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, { code: 0, signal: null });
+});
+
+test('a running host delivers the abort request of a job that stays compensating again on a later pass and keeps its file, beside a final request whose file it removes', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
+  // The operator approved the held write and its host was killed just before the signature. With that approval in the ledger the next
+  // host cannot prove that the key was not asked, so the row stays open.
+  const world = await startChildWorld(t), { child: killed, context } = await heldContext(world, { haltAt: 'signature' });
+  context.catch(() => {});
+  await approveAsk(world, await killed.recorded('manualAsk'));
+  await killed.recorded('halted');
+  killed.signal('SIGKILL');
+  assert.deepEqual(await killed.exited, { code: null, signal: 'SIGKILL' });
+  const child = runStartChild(world);
+  await child.buyer();
+  await requested(world.dataDirectory, UNKNOWN_JOB);
+  await requested(world.dataDirectory, HELD_JOB);
+  const held = { event: 'operatorAbort', jobId: HELD_JOB, code: 'compensating' };
+  assert.deepEqual(await child.recorded('operatorAbort', 3), held, 'a later pass delivered the kept request again');
+  const [first, ...later] = child.recordsOf('operatorAbort');
+  assert.deepEqual([first, ...later], [{ event: 'operatorAbort', jobId: UNKNOWN_JOB, code: 'unknown_job' }, ...later.map(() => held)],
+    'every later pass answers the same, and the final request is delivered once');
+  await eventually(() => !existsSync(abortFile(world.dataDirectory, `${UNKNOWN_JOB}.json`)), 'the final request removed');
+  assert.ok(existsSync(abortFile(world.dataDirectory, `${HELD_JOB}.json`)), 'the compensating request is kept until its row is final');
+  assert.deepEqual([killed.recordsOf('transactionSigned'), child.recordsOf('transactionSigned'), signingRequests(world)], [[], [], []], 'nothing is signed or sent');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, { code: 0, signal: null });
 });
