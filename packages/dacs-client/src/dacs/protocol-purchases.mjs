@@ -77,6 +77,7 @@ import { admitNewSessionRequest, sealedSessionAnswer, sessionAnswerFits, session
 import { anchoredTupleMembers, matchesCommitmentSummary } from './continuation-evidence.mjs';
 import { readDemDeliveryReady } from './dem-delivery-consumer.mjs';
 import { CHAIN_POINTER_ASK_LIMIT, CHAIN_READBACK_OPERATOR_ACTION, chainPointerAskDue, deliveryPointerDiffers, missingChainPointers, replacementAnswerProblem } from './seller-session-lifecycle.mjs';
+import { createSignatureDomainLatch, hasSignatureDomainActivationHeight } from './transaction-signature-domain.mjs';
 import { NATIVE_DEM_DELIVERY_SOURCE, nativeDemDeliveryConfig } from './native-dem-delivery-consumer.mjs';
 import { DEVNET_NATIVE_COMMITMENT_MARKER, devnetNativeCommitmentConfig } from '../devnet-demo/commitment-consumer.mjs';
 import { createBuyerChainReadback, POINTER_MISSING, signedCreateBytes, signedCreateFor } from './buyer-chain-readback.mjs';
@@ -901,6 +902,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   if (!Number.isSafeInteger(planWaitMs) || planWaitMs < 1000 || planWaitMs > 90000) throw new TypeError('planWaitMs must be an integer from 1000 through 90000');
   const sourceCapability = walletConfig?.sourceCapability ?? null;
   if(sourceCapability && !isDevnetAgreementTransport(sourceCapability)) throw new TypeError('opaque Agreement source capability required');
+  const signatureDomainLatch = createSignatureDomainLatch();
+  async function readSignatureDomainForAnswer() {
+    if (typeof sourceCapability?.readRpc !== 'function') return null;
+    try {
+      const reply = await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+      if (reply?.result !== 200) return null;
+      const domain = signatureDomainLatch.observe(reply.response);
+      return hasSignatureDomainActivationHeight(domain) ? domain : null;
+    } catch { return null; }
+  }
   // The host's reader of a relay that takes signed payments elsewhere (decideWalletRelease).
   const signedLane = dacsProtocol?.signedLane;
   if (signedLane !== undefined && typeof signedLane !== 'function') throw new TypeError('signedLane must be a function');
@@ -2793,7 +2804,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         // A seller answer that cannot authenticate this readback is not
         // retained; whatever is stored stays, and the summary says why.
         const fresh = !retained && operation.state.protocol.sessionDelegation ? plainJson(answer) : null;
-        const refused = fresh && replacementAnswerProblem(operation, { ...operation.state.protocol, ...patch, sellerAnswer: fresh });
+        let refused = null;
+        if (fresh) {
+          const domain = await readSignatureDomainForAnswer();
+          refused = domain === null
+            ? 'the node signature domain could not be read'
+            : replacementAnswerProblem(operation, { ...operation.state.protocol, ...patch, sellerAnswer: fresh }, { domain });
+        }
         if (refused) summary.sellerAnswerNotRetained = refused;
         return settle('delivery', 'verified', null, patch, refused ? null : fresh);
       }

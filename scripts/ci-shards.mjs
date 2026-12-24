@@ -620,6 +620,7 @@ export const WEIGHTS = {
     "test/session-answer-proof.test.mjs": 1,
     "test/signature-effect-paths.test.mjs": 5,
     "test/client-seller-agent-signature-domain.test.mjs": 2,
+    "test/retained-answer-signature-domain.test.mjs": 2,
     "test/signature-domain-agreement.test.mjs": 1,
     "test/signature-form.test.mjs": 22,
     "test/signatures-claim-ref.test.mjs": 1,
