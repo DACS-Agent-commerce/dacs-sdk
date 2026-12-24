@@ -118,6 +118,7 @@ export const WEIGHTS = {
     "cli-start-delegated-sessions.test.mjs": 6,
     "cli-start-factory.test.mjs": 3.7,
     "cli-start-recovery.test.mjs": 80.6,
+    "cli-start-report-size.test.mjs": 95,
     "cli-start.test.mjs": 72.8,
     "cli-status.test.mjs": 8,
     "cli-templates.test.mjs": 3.1,
