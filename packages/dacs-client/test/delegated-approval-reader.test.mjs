@@ -9,7 +9,7 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
@@ -334,4 +334,28 @@ test('the delegated client sends nothing once the row has a withdrawal time', as
   b.restart();
   await assert.rejects(p.call('agreementDelegation', { delegationSignature: b.walletSign(delegation.message) }), { code: 'approval_withdrawn' });
   assert.equal(b.sent(BOOTSTRAP).length, 0);
+});
+
+test('a purchase withdrawn before its CREATE is claimed sends its seller no Agreement, at the submission, at each re-check and after a restart', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true });
+  b.setEndpoint((operation) => ({ endpoint: b.host.native.listing.seller.publicEndpoint,
+    approval: createDelegatedPurchaseApprovalReader({ db: b.db, accountId: operation.accountId, purchaseId: operation.id, binding: b.admission.binding }) }));
+  const { p } = await plannedPurchase(b), protocol = () => b.stored(p.id).state.protocol, sent = b.commandSends().length;
+  b.writeStore('UPDATE operations SET withdrawn_at = ? WHERE id = ?', new Date(b.now()).toISOString(), p.id);
+  const unsent = (attempts) => {
+    assert.equal(b.commandSends().length, sent, JSON.stringify(b.commandSends()));
+    assert.deepEqual([b.stored(p.id).status, protocol().stage, protocol().walletAnchor, protocol().walletAnchorClaimed], ['agreement_pending', 'agreement-signing', undefined, undefined]);
+    assert.equal(protocol().attempts.length, attempts);
+    const { outcome, reason } = protocol().attempts.at(-1);
+    assert.equal(outcome, 'indeterminate');
+    assert.match(reason, /the current purchase approval does not authorize this seller request/);
+  };
+  const before = protocol().attempts?.length ?? 0;
+  await p.call('agreementSubmit', { agreementSignature: b.walletSign(protocol().planned.agreementMessage) });
+  unsent(before + 1);
+  await p.call('protocolRecheck');
+  unsent(before + 2);
+  b.restart();
+  await p.call('protocolRecheck');
+  unsent(before + 3);
 });

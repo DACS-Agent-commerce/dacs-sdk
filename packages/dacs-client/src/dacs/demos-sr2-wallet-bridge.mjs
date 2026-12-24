@@ -187,12 +187,16 @@ export function agreementRequestHash(createRequest) {
 const planRequestHash = (network, plan) => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
   { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
 
-/** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan, and whether the refused call itself retired it. */
+/**
+ * Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request
+ * hash of an issued plan, whether the refused call itself retired it, and whether the journal and the chain confirmed a fetched one.
+ */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
   const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), hostRecord: readAgreementDelivery !== undefined,
-    recordNotIssued: (plan, refused) => recordNotIssued(plan && planRequestHash(network, plan), refused) });
+    signedInJournal: (plan) => signedInHistory({ journal, sourceCapability }, plan),
+    recordNotIssued: (plan, refused, confirmed) => recordNotIssued(plan && planRequestHash(network, plan), refused, confirmed) });
 }
 
 // Each `signed` record of this wallet's lane that is not a transfer, from the wallet journal and then the source's own. The bytes are
@@ -205,6 +209,14 @@ async function* signedCreateRecords({ journal, sourceCapability }, address) {
 }
 const signedTransactionOf = (record) => JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'));
 const namesPlan = ({ content }, plan) => content.to === plan.nativeAddress || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
+// Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. Unreadable bytes count as signed; an
+// unreadable history throws.
+async function signedInHistory(config, plan) {
+  for await (const record of signedCreateRecords(config, plan.owner)) {
+    try { if (namesPlan(signedTransactionOf(record), plan)) return true; } catch { return true; }
+  }
+  return false;
+}
 
 // Whether signed content makes exactly the edits of its plan (the storage fee, the program, gas and one nonce) and its gas and fees stay
 // within the limit it was claimed under. The wallet checks the same before it signs.
@@ -470,15 +482,6 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, address); } catch (error) { return observationError(error, plan); }
   }
 
-  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. Unreadable bytes count as signed; an
-  // unreadable history throws.
-  async function signedInHistory(plan, address) {
-    for await (const record of signedCreateRecords({ journal, sourceCapability }, address)) {
-      try { if (namesPlan(signedTransactionOf(record), plan)) return true; } catch { return true; }
-    }
-    return false;
-  }
-
   // The adapter holds this wallet's lane lock (the same key the wallet journal
   // uses), so the lane is read here without re-entering it: any signed record
   // naming this plan's address or nonce keeps the handoff fenced. The key is
@@ -492,7 +495,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
         const record = await journal.get(laneKey(address));
         if (record && (record.approved?.logicalAddress === plan.logicalAddress || record.nonce === plan.nonce
           || record.signedTransaction?.content?.nonce === plan.nonce)) return false;
-        return !await signedInHistory(plan, address);
+        return !await signedInHistory({ journal, sourceCapability }, plan);
       } });
   }
 
