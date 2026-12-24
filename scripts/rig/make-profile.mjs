@@ -125,12 +125,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const options = Object.fromEntries(['rpc', 'keys', 'artifact', 'enrollment', 'out'].map(name => [name, { type: 'string' }]));
     for (const role of ['seller', 'directory', 'policy']) options[role + '-origin'] = { type: 'string', multiple: true };
     const { values } = parseArgs({ options });
-    if (Object.keys(values).length !== Object.keys(options).length) refuse();
+    if (Object.keys(values).length !== Object.keys(options).length) throw new Error('rig_usage');
     const hash = await makeProfile({ ...values, sellerOrigins: values['seller-origin'],
       directoryOrigins: values['directory-origin'], policyOrigins: values['policy-origin'] });
     process.stderr.write(`WARNING rig mode profile sha256=${hash} — not testnet evidence\n`);
   } catch (error) {
     if (error instanceof RigProfileError) process.stderr.write(error.message + '\n');
+    else if (error?.code === 'EEXIST') process.stderr.write('Rig profile creation refused (EEXIST).\n');
+    else if (error?.message === 'rig_chain_refused' || error?.message === 'rig_input_invalid') process.stderr.write(error.message + '\n');
     else process.stderr.write('Rig profile creation refused. Expected --rpc <private origin> --seller-origin <origin> --directory-origin <origin> --policy-origin <origin> --keys <0700 dir> --artifact <file> --enrollment <public key file> --out <new file>\n');
     process.exitCode = 1;
   }

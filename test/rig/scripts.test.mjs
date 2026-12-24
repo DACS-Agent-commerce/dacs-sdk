@@ -90,8 +90,13 @@ test('make-profile CLI accepts repeated role flags, refuses invalid inputs, and 
   ];
   const run = (...extra) => execFileAsync(process.execPath, [makeProfileScript, ...args, ...extra]);
 
-  await assert.rejects(run(), { code: 1 });
+  await assert.rejects(run(), error => error.code === 1 && /Expected --rpc/.test(error.stderr));
   await assert.rejects(run('--policy-origin', 'https://buyer.example.com'), { code: 1 });
+  await assert.rejects(execFileAsync(process.execPath, [
+    makeProfileScript, '--rpc', 'https://buyer.example.com', '--keys', options.keys, '--artifact', options.artifact,
+    '--enrollment', options.enrollment, '--out', join(dir, 'bad-rpc.json'),
+    '--seller-origin', options.sellerOrigins[0], '--directory-origin', options.directoryOrigins[0], '--policy-origin', options.policyOrigins[0],
+  ]), error => error.code === 1 && /rig_input_invalid/.test(error.stderr));
 
   const { stdout, stderr } = await run('--policy-origin', options.policyOrigins[0]);
   assert.equal(stdout, '');
@@ -101,8 +106,18 @@ test('make-profile CLI accepts repeated role flags, refuses invalid inputs, and 
   assert.deepEqual(profile.directoryOrigins, options.directoryOrigins);
   assert.deepEqual(profile.policyOrigins, options.policyOrigins);
 
-  // Refuses to overwrite via CLI
-  await assert.rejects(run('--policy-origin', options.policyOrigins[0]), { code: 1 });
+  // Refuses to overwrite via CLI and surfaces EEXIST
+  await assert.rejects(run('--policy-origin', options.policyOrigins[0]), error => error.code === 1 && /EEXIST/.test(error.stderr));
+
+  // Refuses public TP-1 genesis via CLI and surfaces rig_chain_refused
+  const tp1Node = await fakeNode(t, {}, { generate: false });
+  tp1Node.chain.genesisHash = tp1.chainIdentity;
+  await assert.rejects(execFileAsync(process.execPath, [
+    makeProfileScript, '--rpc', tp1Node.options.rpc, '--keys', tp1Node.options.keys, '--artifact', tp1Node.options.artifact,
+    '--enrollment', tp1Node.options.enrollment, '--out', join(dir, 'tp1-cli.json'),
+    '--seller-origin', tp1Node.options.sellerOrigins[0], '--directory-origin', tp1Node.options.directoryOrigins[0],
+    '--policy-origin', tp1Node.options.policyOrigins[0],
+  ]), error => error.code === 1 && /rig_chain_refused/.test(error.stderr));
 
   // Verify no private key material appears in stdout, stderr, operator.pub, or profile JSON
   const outputText = stdout + stderr + (await readFile(out, 'utf8')) + (await readFile(join(options.keys, 'operator.pub'), 'utf8'));
@@ -187,8 +202,14 @@ test('make-enrollment writes 0600 canonical enrollment, refuses overwrite, and l
     }],
   });
 
-  // Refuses to overwrite existing enrollment file
+  // Refuses to overwrite existing enrollment file (API and CLI)
   await assert.rejects(makeEnrollment({ file: options.out, claim, out }, { write() {} }), { code: 'EEXIST' });
+  await assert.rejects(execFileAsync(process.execPath, [
+    makeEnrollmentScript,
+    '--network-profile', options.out,
+    '--seller-claim', claim,
+    '--out', out,
+  ], { env: { ...process.env, DACS_RIG_OPERATOR_PUBLIC_KEY: operatorPin } }), error => error.code === 1 && /EEXIST/.test(error.stderr));
 
   // Refuses invalid claim
   await assert.rejects(makeEnrollment({ file: options.out, claim: 'not-a-claim', out: join(dir, 'bad-claim.json') }, { write() {} }), /invalid seller/);

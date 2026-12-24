@@ -27,6 +27,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     await makeEnrollment({ file: values['network-profile'], claim: values['seller-claim'], out: values.out });
   } catch (error) {
     if (error instanceof RigProfileError) process.stderr.write(error.message + '\n');
+    else if (error?.code === 'EEXIST') process.stderr.write('Rig enrollment refused (EEXIST).\n');
     else process.stderr.write('Rig enrollment refused. Expected --network-profile <absolute file> --seller-claim <Demos claim> --out <new file>\n');
     process.exitCode = 1;
   }
