@@ -10,7 +10,8 @@ import { isRecord } from "../internal/isRecord.js";
 import {
   assertPresentOsTextFields,
   isCanonicalOsText,
-  requireOsDenominationActive,
+  readOsActiveNetworkInfo,
+  type DemosNodeCall,
 } from "../internal/osDenomination.js";
 
 export const DEMOS_OS_PER_DEM = 1_000_000_000n;
@@ -21,7 +22,6 @@ const GAS_DEM = 1n;
 export interface DemosWriteFundsReader {
   getAddress(): string;
   getAddressInfo(address: string): Promise<unknown>;
-  getNetworkInfo(): Promise<unknown>;
   nodeCall(message: string, args: Record<string, unknown>): Promise<unknown>;
 }
 
@@ -73,7 +73,7 @@ export async function readDemosWriteFunds(
   demos: DemosWriteFundsReader,
   data: Record<string, unknown>,
 ): Promise<{ balanceOs: bigint; costOs: bigint }> {
-  await requireOsDenominationActive(() => demos.getNetworkInfo());
+  await readOsActiveNetworkInfo((message, args) => demos.nodeCall(message, args));
   const [account, parameters] = await Promise.all([
     demos.getAddressInfo(demos.getAddress()),
     demos.nodeCall("getNetworkParameters", {}),
@@ -126,12 +126,12 @@ export async function verifyDemosSignedWriteOs(
  */
 export async function assertDemosConfirmedWriteFee(
   validity: unknown,
-  readNetworkInfo: () => Promise<unknown>,
+  nodeCall: DemosNodeCall,
   maximumFeeOs: bigint | undefined,
   requireConfirmedFee: boolean,
 ): Promise<bigint | undefined> {
   if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
-  await requireOsDenominationActive(readNetworkInfo);
+  await readOsActiveNetworkInfo(nodeCall);
   const confirmedFeeOs = demosOsValidityFee(validity);
   if (confirmedFeeOs === undefined) {
     throw new SubstrateError(

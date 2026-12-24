@@ -536,9 +536,14 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     vi.spyOn(raw, "getAddress").mockReturnValue(WALLET);
     vi.spyOn(raw, "getAddressInfo").mockResolvedValue({ balance: 1_000_000_000_000n } as never);
-    vi.spyOn(raw, "getNetworkInfo").mockResolvedValue(
-      { forks: { osDenomination: { activated: true } } } as never,
-    );
+    const networkInfo = {
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
+    };
+    vi.spyOn(raw, "getNetworkInfo").mockResolvedValue(networkInfo as never);
     vi.spyOn(raw, "getAddressNonce").mockImplementation(
       async () => state.signed.length as never,
     );
@@ -579,6 +584,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     // While a write is pending the node answers `pending` and has no row yet.
     vi.spyOn(raw, "nodeCall").mockImplementation(
       async (...args: unknown[]) => {
+        if (args[0] === "getNetworkInfo") return networkInfo as never;
         if (args[0] === "getAddressNonce") return state.signed.length as never;
         if (args[0] === "getNetworkParameters") return { networkFee: 1, rpcFee: 1 } as never;
         if (args[0] === "getLastBlockNumber") return 42 as never;

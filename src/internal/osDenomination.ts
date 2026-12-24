@@ -30,8 +30,18 @@ export class OsDenominationRequiredError extends DacsError {
 
 export type OsDenominationErrorFactory = (message: string, cause?: unknown) => Error;
 
+export type DemosNodeCall = (
+  message: string,
+  args: Record<string, unknown>,
+) => Promise<unknown>;
+
 const defaultError: OsDenominationErrorFactory = (message, cause) =>
   new OsDenominationRequiredError(message, cause === undefined ? undefined : { cause });
+
+const isNodeCallErrorAnswer = (value: unknown): boolean =>
+  isRecord(value) &&
+  ((typeof value.result === "number" && value.result !== 200) ||
+    Object.hasOwn(value, "error"));
 
 /** True when `value` is canonical non-negative decimal OS text. */
 export const isCanonicalOsText = (value: unknown): value is string =>
@@ -83,6 +93,40 @@ export async function requireOsDenominationActive<T>(
     );
   }
   return assertOsDenominationActive(info, { errorFactory });
+}
+
+/**
+ * Queries `nodeCall("getNetworkInfo", {})` directly on each call (bypassing any
+ * SDK cache) and verifies `forks.osDenomination.activated === true`. Any error,
+ * timeout, error answer, missing field, malformed value or `false` flag rejects
+ * with `os_denomination_required`, keeping any thrown cause.
+ */
+export async function readOsActiveNetworkInfo(
+  nodeCall: DemosNodeCall,
+  {
+    errorFactory = defaultError,
+    snapshot,
+  }: {
+    errorFactory?: OsDenominationErrorFactory;
+    snapshot?: (value: unknown) => unknown;
+  } = {},
+): Promise<Record<string, unknown>> {
+  let raw: unknown;
+  try {
+    raw = await nodeCall("getNetworkInfo", {});
+    if (snapshot) raw = snapshot(raw);
+  } catch (cause) {
+    throw errorFactory(
+      "the node could not confirm that the OS denomination fork is active; nothing was signed",
+      cause,
+    );
+  }
+  if (isNodeCallErrorAnswer(raw)) {
+    throw errorFactory(
+      "the node could not confirm that the OS denomination fork is active; nothing was signed",
+    );
+  }
+  return assertOsDenominationActive(raw, { errorFactory }) as Record<string, unknown>;
 }
 
 /**

@@ -43,7 +43,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connect = async () => undefined;
     readonly connectWallet = async () => undefined;
     readonly getNetworkInfo = sdk.getNetworkInfo;
-    readonly nodeCall = sdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? sdk.getNetworkInfo() : sdk.nodeCall(message, args);
     readonly transfer = sdk.transfer;
     readonly waitForNonce = async () => undefined;
 
@@ -88,7 +89,13 @@ beforeEach(() => {
     result: 200,
     response: { ...recorded(), status: "confirmed", blockNumber: BLOCK },
   })));
-  sdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: true } } });
+  sdk.getNetworkInfo.mockResolvedValue({
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
+  });
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
   sdk.transfer.mockImplementation(async () => {
     sdk.order.push("sign");

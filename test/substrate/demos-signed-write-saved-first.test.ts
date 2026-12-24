@@ -63,7 +63,13 @@ function fakeNode() {
     /** What the node answers about the wallet's balance, its unit and the fees. */
     funds: {
       account: async (): Promise<unknown> => ({ balance: 1_000n * OS_PER_DEM }),
-      network: async (): Promise<unknown> => ({ forks: { osDenomination: { activated: true } } }),
+      network: async (): Promise<unknown> => ({
+        forks: {
+          osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+          signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+        },
+        chainId: 1,
+      }),
       parameters: async (): Promise<unknown> => ({ networkFee: 1, rpcFee: 1 }),
     },
     execute(hash: string, content: SignedWrite["content"]) {
@@ -236,9 +242,10 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
   raw.getAddressInfo = async () => node.funds.account();
   raw.getNetworkInfo = async () => node.funds.network();
   raw.nodeCall = async (message: string, data?: { hash: string }) =>
-    message === "getTransactionStatus" ? node.status(data!.hash)
-      : message === "getAddressNonce" ? node.accountNonce()
-        : message === "getNetworkParameters" ? node.funds.parameters() : BLOCK;
+    message === "getNetworkInfo" ? raw.getNetworkInfo()
+      : message === "getTransactionStatus" ? node.status(data!.hash)
+        : message === "getAddressNonce" ? node.accountNonce()
+          : message === "getNetworkParameters" ? node.funds.parameters() : BLOCK;
   raw.getTxByHash = async (hash: string) => node.row(hash);
   raw.getBlockByNumber = async (number: number) => node.block(number);
   raw.storagePrograms.read = async (address: string) => node.program(address);

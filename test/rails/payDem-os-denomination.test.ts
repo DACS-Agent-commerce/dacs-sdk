@@ -22,8 +22,27 @@ const NONCE = 7;
 const AMOUNT_OS = "1000000000";
 const MAX_TOTAL_DEBIT_OS = 2_000_000_000n;
 const BLOCK = 42;
-const ACTIVE_INFO = { forks: { osDenomination: { activated: true } } };
-const INACTIVE_INFO = { forks: { osDenomination: { activated: false } } };
+const ACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+    signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
+const ALL_ACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+    signatureDomain: { activationHeight: 0, activated: true, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
+const INACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: null, activated: false, currentHeight: 198175 },
+    signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
 
 interface SignedTransfer {
   hash: string;
@@ -35,24 +54,90 @@ const sdk = vi.hoisted(() => ({
   transfer: vi.fn(),
   confirm: vi.fn(),
   broadcast: vi.fn(),
-  getNetworkInfo: vi.fn(),
+  networkInfo: vi.fn(),
   nodeCall: vi.fn(),
 }));
+
+const KNOWN_FORKS = ["osDenomination", "signatureDomain"] as const;
+const NETWORK_INFO_PENDING_FORK_TTL_MS = 30_000;
+const NETWORK_INFO_FAILURE_TTL_MS = 5_000;
 
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class MockDemos {
     _doPost = sdk.post;
+    rpc_url: string | null = null;
+    private _cachedNetworkInfo: Record<string, unknown> | null = null;
+    private _cachedNetworkInfoRpcUrl: string | null = null;
+    private _cachedNetworkInfoAt = 0;
+    private _cachedNetworkInfoFailed = false;
+    private _cachedNetworkInfoFailedAt = 0;
     readonly tx = { confirm: sdk.confirm };
     readonly broadcast = sdk.broadcast;
-    readonly connect = async () => undefined;
+    readonly connect = async (url: string) => { this.rpc_url = url; };
     readonly connectWallet = async () => undefined;
-    readonly getNetworkInfo = sdk.getNetworkInfo;
     readonly nodeCall = sdk.nodeCall;
     readonly transfer = sdk.transfer;
     readonly waitForNonce = async () => undefined;
 
     getAddress(): string {
       return PAYER;
+    }
+
+    private _cachedAnswerStillHolds(): boolean {
+      const forks = this._cachedNetworkInfo?.forks as Record<string, { activated?: unknown } | undefined> | undefined;
+      if (!forks) return false;
+      const knownPending = KNOWN_FORKS.some((name) => forks[name]?.activated !== true);
+      const reportedPending = Object.values(forks).some((fork) => fork && fork.activated === false);
+      if (!knownPending && !reportedPending) return true;
+      return Date.now() - this._cachedNetworkInfoAt < NETWORK_INFO_PENDING_FORK_TTL_MS;
+    }
+
+    async getNetworkInfo(): Promise<Record<string, unknown> | null> {
+      if (
+        this._cachedNetworkInfo &&
+        this._cachedNetworkInfoRpcUrl === this.rpc_url &&
+        this._cachedAnswerStillHolds()
+      ) {
+        return this._cachedNetworkInfo;
+      }
+      if (this._cachedNetworkInfo && this._cachedNetworkInfoRpcUrl !== this.rpc_url) {
+        this._cachedNetworkInfo = null;
+        this._cachedNetworkInfoRpcUrl = null;
+        this._cachedNetworkInfoFailed = false;
+        this._cachedNetworkInfoFailedAt = 0;
+        this._cachedNetworkInfoAt = 0;
+      }
+      if (
+        this._cachedNetworkInfoFailed &&
+        this._cachedNetworkInfoRpcUrl === this.rpc_url &&
+        Date.now() - this._cachedNetworkInfoFailedAt < NETWORK_INFO_FAILURE_TTL_MS
+      ) {
+        return this._cachedNetworkInfo;
+      }
+      let fresh: unknown = null;
+      try {
+        fresh = await this.nodeCall("getNetworkInfo", {});
+      } catch {
+        fresh = null;
+      }
+      const forks = (fresh as { forks?: { osDenomination?: { activated?: unknown } } } | null)?.forks;
+      if (
+        fresh &&
+        typeof fresh === "object" &&
+        forks?.osDenomination &&
+        typeof forks.osDenomination.activated === "boolean"
+      ) {
+        this._cachedNetworkInfo = fresh as Record<string, unknown>;
+        this._cachedNetworkInfoRpcUrl = this.rpc_url;
+        this._cachedNetworkInfoAt = Date.now();
+        this._cachedNetworkInfoFailed = false;
+        this._cachedNetworkInfoFailedAt = 0;
+        return this._cachedNetworkInfo;
+      }
+      this._cachedNetworkInfoFailed = true;
+      this._cachedNetworkInfoFailedAt = Date.now();
+      this._cachedNetworkInfoRpcUrl = this.rpc_url;
+      return this._cachedNetworkInfo ?? null;
     }
   },
 }));
@@ -86,8 +171,11 @@ beforeEach(() => {
     result: 200,
     response: { ...signedTransfer(), status: "confirmed", blockNumber: BLOCK },
   })));
-  sdk.getNetworkInfo.mockResolvedValue(ACTIVE_INFO);
-  sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
+  sdk.networkInfo.mockResolvedValue(ACTIVE_INFO);
+  sdk.nodeCall.mockImplementation(async (message: string) => {
+    if (message === "getNetworkInfo") return sdk.networkInfo();
+    return { state: "included", blockNumber: BLOCK };
+  });
   sdk.transfer.mockImplementation(async () => signedTransfer());
   sdk.confirm.mockImplementation(async (tx: SignedTransfer) => ({
     response: { data: { valid: true, transaction: tx } },
@@ -138,14 +226,25 @@ describe("pay-dem requires active OS text denomination before signing", () => {
   });
 
   it.each([
-    { label: "not active", arrange: () => sdk.getNetworkInfo.mockResolvedValue(INACTIVE_INFO) },
-    { label: "missing", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}) },
-    { label: "unreadable", arrange: () => sdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: "true" } } }) },
-    { label: "node error", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("node unreachable")) },
+    { label: "not active", arrange: () => sdk.networkInfo.mockResolvedValue(INACTIVE_INFO) },
+    { label: "missing", arrange: () => sdk.networkInfo.mockResolvedValue({}) },
+    { label: "unreadable", arrange: () => sdk.networkInfo.mockResolvedValue({ forks: { osDenomination: { activated: "true" } } }) },
+    { label: "error answer", arrange: () => sdk.networkInfo.mockResolvedValue({ result: 500, response: { error: "INTERNAL_ERROR" } }) },
+    { label: "node error", arrange: () => sdk.networkInfo.mockRejectedValue(new Error("node unreachable")) },
+    { label: "timeout", arrange: () => sdk.networkInfo.mockImplementation(() => new Promise(() => undefined)) },
   ])("refuses $label with os_denomination_required, 0 signatures, 0 sends and leaves the wallet free", async ({ arrange }) => {
     arrange();
     const saved: PayDemPreparedTransfer[] = [];
-    const rail = await makeRail(async (entry) => { saved.push(entry); });
+    const rail = await createPayDemRail({
+      rpc: nextRpc(),
+      secret: "test-secret",
+      maxTotalDebitOs: MAX_TOTAL_DEBIT_OS,
+      statusRequestTimeoutMs: 25,
+      transactionRecordTimeoutMs: 500,
+      inclusionTimeoutMs: 500,
+      inclusionPollIntervalMs: 1,
+      journalPreparedTransfer: async (entry) => { saved.push(entry); },
+    });
 
     const error = await rail.settle({ recipient: PAYEE, amount: AMOUNT_OS })
       .then(() => undefined, (caught: unknown) => caught);
@@ -157,15 +256,47 @@ describe("pay-dem requires active OS text denomination before signing", () => {
     expect(sdk.broadcast).not.toHaveBeenCalled();
 
     // Once active, the same wallet settles cleanly with no lingering hold.
-    sdk.getNetworkInfo.mockResolvedValue(ACTIVE_INFO);
+    sdk.networkInfo.mockResolvedValue(ACTIVE_INFO);
     const retried = await rail.settle({ recipient: PAYEE, amount: AMOUNT_OS });
     expect(retried.ok).toBe(true);
     expect(sdk.transfer).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 
+  it("queries nodeCall(getNetworkInfo) fresh on each payment instead of relying on Demos.getNetworkInfo cache", async () => {
+    sdk.networkInfo.mockResolvedValue(ALL_ACTIVE_INFO);
+    const saved: PayDemPreparedTransfer[] = [];
+    const rail = await makeRail(async (entry) => { saved.push(entry); });
+
+    // First payment succeeds while active (warms any SDK cache).
+    const first = await rail.settle({ recipient: PAYEE, amount: AMOUNT_OS });
+    expect(first.ok).toBe(true);
+    expect(saved).toHaveLength(1);
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+
+    // Subsequent replies on the same Demos instance must be read live via nodeCall.
+    const refusals: Array<{ label: string; arrange: () => void }> = [
+      { label: "not active", arrange: () => sdk.networkInfo.mockResolvedValue(INACTIVE_INFO) },
+      { label: "missing member", arrange: () => sdk.networkInfo.mockResolvedValue({ forks: {}, chainId: 1 }) },
+      { label: "error answer", arrange: () => sdk.networkInfo.mockResolvedValue({ result: 500, response: { error: "INTERNAL_ERROR" } }) },
+      { label: "node error", arrange: () => sdk.networkInfo.mockRejectedValue(new Error("node unreachable")) },
+    ];
+    for (const { label, arrange } of refusals) {
+      arrange();
+      const error = await rail.settle({ recipient: PAYEE, amount: AMOUNT_OS })
+        .then(() => undefined, (caught: unknown) => caught);
+      expect(error, label).toBeInstanceOf(DacsError);
+      expect((error as DacsError).code, label).toBe("os_denomination_required");
+      expect(sdk.transfer, label).toHaveBeenCalledTimes(1);
+      expect(saved, label).toHaveLength(1);
+      expect(sdk.confirm, label).toHaveBeenCalledTimes(1);
+      expect(sdk.broadcast, label).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("propagates os_denomination_required to payDemSettle callers with 0 signatures", async () => {
-    sdk.getNetworkInfo.mockResolvedValue(INACTIVE_INFO);
+    sdk.networkInfo.mockResolvedValue(INACTIVE_INFO);
     const saved: PayDemPreparedTransfer[] = [];
     const rail = await makeRail(async (entry) => { saved.push(entry); });
     const store = createIdempotencyStore(createInMemorySettlementLog());
@@ -186,7 +317,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
 
   it("refuses before sending when getNetworkInfo flips to inactive between check and signature", async () => {
     let info: unknown = ACTIVE_INFO;
-    sdk.getNetworkInfo.mockImplementation(async () => info);
+    sdk.networkInfo.mockImplementation(async () => info);
     sdk.transfer.mockImplementation(async () => {
       info = INACTIVE_INFO;
       return signedTransfer();
@@ -225,7 +356,11 @@ describe("pay-dem requires active OS text denomination before signing", () => {
     ];
     for (const badFields of cases) {
       vi.clearAllMocks();
-      sdk.getNetworkInfo.mockResolvedValue(ACTIVE_INFO);
+      sdk.networkInfo.mockResolvedValue(ACTIVE_INFO);
+      sdk.nodeCall.mockImplementation(async (message: string) => {
+        if (message === "getNetworkInfo") return sdk.networkInfo();
+        return { state: "included", blockNumber: BLOCK };
+      });
       sdk.transfer.mockResolvedValue(signedTransfer(badFields));
       const saved: PayDemPreparedTransfer[] = [];
       const rail = await makeRail(async (entry) => { saved.push(entry); });
@@ -266,7 +401,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
     expect(paid.ok).toBe(true);
     expect(sdk.transfer).toHaveBeenCalledTimes(1);
 
-    sdk.getNetworkInfo.mockResolvedValue(INACTIVE_INFO);
+    sdk.networkInfo.mockResolvedValue(INACTIVE_INFO);
     const paidReadback = await bridge(makeSettleRequest("job-paid"));
     expect(paidReadback.ok).toBe(true);
     expect(paidReadback.txHash).toBe(TX_HASH);

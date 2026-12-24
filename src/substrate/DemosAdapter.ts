@@ -23,7 +23,7 @@ import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js"
 import {
   OS_DENOMINATION_REQUIRED,
   OsDenominationRequiredError,
-  requireOsDenominationActive,
+  readOsActiveNetworkInfo,
 } from "../internal/osDenomination.js";
 import {
   createDemosClient,
@@ -1170,9 +1170,19 @@ export class DemosAdapter implements SubstrateAdapter {
   ): Promise<bigint | undefined> {
     return assertDemosConfirmedWriteFee(
       validity,
-      () => this.#requireDemos().getNetworkInfo(),
+      (message, args) => this.#requireDemos().nodeCall(message, args),
       this.config.maximumFeeOs,
       requireConfirmedFee,
+    );
+  }
+
+  private readActiveOsDenomination(ctx: AnchorContext): Promise<Record<string, unknown>> {
+    return readOsActiveNetworkInfo((message, args) =>
+      this.waitFor(
+        ctx,
+        () => this.#requireDemos().nodeCall(message, args),
+        "OS denomination check",
+      ),
     );
   }
 
@@ -1190,11 +1200,20 @@ export class DemosAdapter implements SubstrateAdapter {
       `Demos record ${ctx.receipt.name} was not signed and nothing was sent: ${why}`,
       cause,
     );
+    const demos = this.#requireDemos();
+    const fundsReader = {
+      getAddress: () => demos.getAddress(),
+      getAddressInfo: (address: string) => demos.getAddressInfo(address),
+      nodeCall: (message: string, args: Record<string, unknown>) =>
+        message === "getNetworkInfo"
+          ? this.waitFor(ctx, () => demos.nodeCall(message, args), "OS denomination check")
+          : demos.nodeCall(message, args),
+    };
     let funds: Awaited<ReturnType<typeof readDemosWriteFunds>>;
     try {
       funds = await this.waitFor(
         ctx,
-        () => readDemosWriteFunds(this.#requireDemos(), data),
+        () => readDemosWriteFunds(fundsReader, data),
         "wallet balance check",
       );
     } catch (error) {
@@ -1226,11 +1245,7 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       checked = await verifyDemosSignedWriteOs(
         signed,
-        () => this.waitFor(
-          ctx,
-          () => requireOsDenominationActive(() => this.#requireDemos().getNetworkInfo()),
-          "signed fee ceiling",
-        ),
+        () => this.readActiveOsDenomination(ctx),
         ceilings,
       );
     } catch (error) {

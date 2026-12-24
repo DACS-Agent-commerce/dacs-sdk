@@ -1,5 +1,5 @@
 /** DemosAdapter signs storage writes only when the node reports OS text denomination active. */
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { logicalToStorageProgramName } from "../../src/canonical/index.js";
 import {
@@ -15,8 +15,27 @@ const KEY = { chainIdentity: "test-chain", wallet: WALLET };
 const BLOCK = 42;
 const OS_PER_DEM = 1_000_000_000n;
 const WAIT = { timeoutMs: 1_000, pollMs: 1 };
-const ACTIVE_INFO = { forks: { osDenomination: { activated: true } } };
-const INACTIVE_INFO = { forks: { osDenomination: { activated: false } } };
+const ACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+    signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
+const ALL_ACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+    signatureDomain: { activationHeight: 0, activated: true, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
+const INACTIVE_INFO = {
+  forks: {
+    osDenomination: { activationHeight: null, activated: false, currentHeight: 198175 },
+    signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+  },
+  chainId: 1,
+};
 
 interface SignedWrite {
   hash: string;
@@ -54,12 +73,12 @@ async function makeWorld(options: {
   await adapter.initialize();
 
   const raw = adapter.raw as unknown as Record<string, any>;
-  raw.connect = async () => undefined;
+  raw.connect = async (url: string) => { raw.rpc_url = url; return true; };
   raw.getAddress = () => WALLET;
   raw.getAddressNonce = async () => chain.size;
   raw.getAddressInfo = async () => ({ balance: 1_000n * OS_PER_DEM });
-  raw.getNetworkInfo = async () => networkInfoFn();
   raw.nodeCall = async (message: string, data?: { hash?: string }) => {
+    if (message === "getNetworkInfo") return networkInfoFn();
     if (message === "getTransactionStatus") {
       return chain.has(data?.hash ?? "") ? { state: "included", blockNumber: BLOCK } : { state: "unknown" };
     }
@@ -172,6 +191,10 @@ const WRITE_PATHS = [
   },
 ] as const;
 
+beforeAll(async () => {
+  await import("@kynesyslabs/demosdk/websdk");
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -189,10 +212,16 @@ describe("DemosAdapter requires active OS text denomination before signing stora
       { label: "not active", networkInfo: async () => INACTIVE_INFO },
       { label: "missing", networkInfo: async () => ({}) },
       { label: "unreadable", networkInfo: async () => ({ forks: { osDenomination: { activated: "true" } } }) },
+      { label: "error answer", networkInfo: async () => ({ result: 500, response: { error: "INTERNAL_ERROR" } }) },
       { label: "node error", networkInfo: async () => { throw new Error("node unavailable"); } },
-    ])(`${kind} refuses $label with os_denomination_required, 0 signatures, 0 sends and frees the wallet`, async ({ networkInfo }) => {
+      { label: "timeout", networkInfo: () => new Promise<never>(() => undefined) },
+    ])(`${kind} refuses $label with os_denomination_required, 0 signatures, 0 sends and frees the wallet`, async ({ label, networkInfo }) => {
       const w = await makeWorld({ networkInfo });
-      const error = await run(w.adapter, "refused-record")
+      const fastWait = label === "timeout" ? { timeoutMs: 25, pollMs: 1 } : WAIT;
+      const runWithWait = kind === "anchorAndWait"
+        ? (name: string) => w.adapter.anchorAndWait(name, { value: 1 }, { completion: "included", ...fastWait })
+        : (name: string) => w.adapter.anchorWriteOnce(name, { value: 1 }, fastWait);
+      const error = await runWithWait("refused-record")
         .then(() => undefined, (caught: unknown) => caught);
       expect(error).toBeInstanceOf(AnchorWaitError);
       expect((error as AnchorWaitError).code).toBe("os_denomination_required");
@@ -204,6 +233,31 @@ describe("DemosAdapter requires active OS text denomination before signing stora
       const retried = await run(w.adapter, "refused-record");
       expect(retried.txRef).toBe("tx-1");
       expect(w.counts()).toEqual({ signed: 1, confirms: 1, broadcasts: 1 });
+    });
+
+    it(`${kind} queries nodeCall(getNetworkInfo) fresh on each write instead of relying on Demos.getNetworkInfo cache`, async () => {
+      const w = await makeWorld({ networkInfo: async () => ALL_ACTIVE_INFO });
+      const first = await run(w.adapter, "first-cached-record");
+      expect(first.txRef).toBe("tx-1");
+      expect(w.counts()).toEqual({ signed: 1, confirms: 1, broadcasts: 1 });
+      const rowsAfterFirst = (await w.rows()).length;
+
+      // Subsequent replies on the same real Demos instance must be read live via nodeCall.
+      const refusals: Array<{ label: string; reply: () => Promise<unknown> }> = [
+        { label: "not active", reply: async () => INACTIVE_INFO },
+        { label: "missing member", reply: async () => ({ forks: {}, chainId: 1 }) },
+        { label: "error answer", reply: async () => ({ result: 500, response: { error: "INTERNAL_ERROR" } }) },
+        { label: "node error", reply: async () => { throw new Error("node unavailable"); } },
+      ];
+      for (const { label, reply } of refusals) {
+        w.setNetworkInfo(reply);
+        const error = await run(w.adapter, `refused-after-cache-${label}`)
+          .then(() => undefined, (caught: unknown) => caught);
+        expect(error, label).toBeInstanceOf(AnchorWaitError);
+        expect((error as AnchorWaitError).code, label).toBe("os_denomination_required");
+        expect(w.counts(), label).toEqual({ signed: 1, confirms: 1, broadcasts: 1 });
+        expect((await w.rows()).length, label).toBe(rowsAfterFirst);
+      }
     });
   }
 

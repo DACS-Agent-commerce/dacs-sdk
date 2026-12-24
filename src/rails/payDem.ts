@@ -17,7 +17,7 @@ import { DacsError } from "../errors.js";
 import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
 import {
   assertPresentOsTextFields,
-  requireOsDenominationActive,
+  readOsActiveNetworkInfo,
 } from "../internal/osDenomination.js";
 import { createDemosClient, watchTransactionPosts } from "./demosClient.js";
 import {
@@ -1818,11 +1818,6 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
     "transfer",
     "pay-dem Demos.transfer",
   );
-  const getNetworkInfo = stableMethod<() => Promise<unknown>>(
-    demos,
-    "getNetworkInfo",
-    "pay-dem Demos.getNetworkInfo",
-  );
   const broadcast = stableMethod<(validity: unknown) => Promise<unknown>>(
     demos,
     "broadcast",
@@ -1962,11 +1957,20 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
         }
       }
       const readActiveOsDenomination = () =>
-        requireOsDenominationActive(async () =>
-          snapshotCanonicalJsonRead(
-            await getNetworkInfo(),
-            "pay-dem network information",
-          ));
+        readOsActiveNetworkInfo(async (message, args) => {
+          const reply = await boundedPromise(
+            Promise.resolve().then(() => nodeCall(message, args)),
+            statusRequestTimeoutMs,
+          );
+          if (reply.status === "timeout") {
+            throw new Error("timed out reading getNetworkInfo");
+          }
+          if (reply.status === "rejected") throw reply.reason;
+          return reply.value;
+        }, {
+          snapshot: (value) =>
+            snapshotCanonicalJsonRead(value, "pay-dem network information"),
+        });
       await readActiveOsDenomination();
       // The transaction is already signed. Demos nodes compare GCR edits via
       // order-sensitive JSON bytes, so JCS key sorting here would invalidate

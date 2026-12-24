@@ -50,7 +50,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connectWallet = sdk.connectWallet;
     readonly getNetworkInfo = sdk.getNetworkInfo;
     readonly getTxByHash = sdk.getTxByHash;
-    readonly nodeCall = sdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? sdk.getNetworkInfo() : sdk.nodeCall(message, args);
     readonly transfer = sdk.transfer;
     readonly waitForNonce = sdk.waitForNonce;
 
@@ -84,7 +85,11 @@ beforeEach(() => {
   sdk.connect.mockResolvedValue(undefined);
   sdk.connectWallet.mockResolvedValue(undefined);
   sdk.getNetworkInfo.mockResolvedValue({
-    forks: { osDenomination: { activated: true } },
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
   });
   sdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => ({
     hash: TX_HASH,
