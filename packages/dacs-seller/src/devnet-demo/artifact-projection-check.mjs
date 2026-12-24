@@ -1,6 +1,7 @@
 // Bounded signed-CREATE projection validation and signature-domain verification for
 // the seller's native artifact anchor (artifact-anchor.mjs).
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
 import {
   BARE_HASH_DOMAIN,
   createSignatureDomainLatch,
@@ -100,7 +101,8 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
     } catch (cause) {
       throw indeterminate(`seller network info read failed or exceeded its deadline: ${cause?.message ?? cause}`, cause);
     }
-    if (!rpcEnvelope(response, 200, null) || response.response === null || typeof response.response !== 'object' || Array.isArray(response.response)) {
+    // As the other reads, a node of a selected profile may answer an empty `extra` member.
+    if (!rpcEnvelope(response, 200, activeRig() ? (extra) => extra === null || extra === '' : null) || response.response === null || typeof response.response !== 'object' || Array.isArray(response.response)) {
       throw indeterminate('seller network info is unavailable');
     }
     return response.response;

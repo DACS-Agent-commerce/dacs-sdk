@@ -2,6 +2,7 @@
 // evidence and the audit-source commitment) are each made inside one sign pass of the host's effect boundary.
 // The key's effect role is called only from that pass's synchronous inner signer, once, over the exact bytes.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 
 /** The boundary operation a job's effect signature (and the answer that carries it) runs under: lane `job-<jobId>`. */
 export const agentEffectOperation = ({ jobId, operationId, k1Rev = null, pinVersion, resumesAfterStop = false }) => ({
@@ -31,12 +32,15 @@ function passSignerFor(effectSigner, exact) {
  * Resolves the signature bytes. Rejects with `recheck`'s error, the boundary's WireError or the durable state's error.
  */
 export function createAgentEffectSigner({ effectBoundary, effectSigner, durable, pinVersion }) {
+  const network = rememberNetwork();
   return async function sign(bytes, { jobId, recheck = () => {}, beforeSignature = () => {}, k1Rev = null, resumesAfterStop = false }) {
     const exact = Buffer.from(bytes);
     const bytesHash = sha256Hex(exact);
+    network.assertWrite();
     recheck();
     const { passSigner, during } = passSignerFor(effectSigner, exact);
     const innerSign = () => during(() => {
+      network.assertWrite();
       recheck();
       beforeSignature();
       return new Uint8Array(durable ? durable.signOnce(`signature:${bytesHash}`, exact, passSigner) : passSigner(exact));

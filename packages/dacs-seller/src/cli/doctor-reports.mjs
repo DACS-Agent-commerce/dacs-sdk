@@ -7,6 +7,7 @@
 import { lstatSync, opendirSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { JOURNAL_ACCOUNTING_FILE } from '../dacs/journal-accounting-file.mjs';
 import { admissionCleanupRead } from '../dacs/seller-admission-transaction.mjs';
 import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
@@ -117,6 +118,13 @@ function readStoreReport(dataDirectory, project, maxBytes = MAX_REPORT_BYTES) {
   if (opened.db === undefined) return ended(opened.status);
   try {
     if (!STORE_TABLES.every((name) => hasTable(opened.db, name))) return ended('dirty', 'store_schema_unknown');
+    if (hasTable(opened.db, 'peer_meta')) {
+      const row = opened.db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
+      let saved = {};
+      try { saved = JSON.parse(row?.value ?? '{}'); } catch { /* bind refuses a config that is not its own */ }
+      if (row) readEvidence(saved);
+      else if (activeRig()) throw new Error('network_profile_mismatch');
+    } else if (activeRig()) throw new Error('network_profile_mismatch');
     const report = project(opened.db);
     return Buffer.byteLength(JSON.stringify(report)) > maxBytes ? ended('report-limit') : deepFreeze(report);
   } catch (error) {

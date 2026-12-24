@@ -1,10 +1,8 @@
 // The seller doctor's read-only node connection and balance read: no wallet, key, journal, lock, file, signature or SQLite import.
-import { TP1_APPROVED_IDENTITY_RECORD, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { createNodeObserver, createNodeTransportOwner, readNodeAddressBalance } from '@kynesyslabs/dacs-client/node-wallet';
 import { SELLER_TRANSPORT_AUTHORITY, createConnectionAuthorityReader } from './connection-authority.mjs';
-
-// The pinned chain identity; binding checks the live node against it.
-const CHAIN_IDENTITY = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 
 /**
  * Opens one read-only connection to `rpcUrl` (a canonical https root, or http only under the approved TP-1 chain identity) and returns
@@ -16,9 +14,10 @@ const CHAIN_IDENTITY = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 export function openDoctorNode({ rpcUrl, sellerClaim, fetchImpl = globalThis.fetch }) {
   if (typeof sellerClaim !== 'string' || sellerClaim === '') throw new TypeError('sellerClaim must be a nonempty string');
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
-  const endpoint = canonicalNodeEndpoint(rpcUrl, { chainIdentity: CHAIN_IDENTITY });
+  const chainIdentity = networkIdentityRecord().chainIdentity;
+  const endpoint = selectedNodeEndpoint(rpcUrl, { chainIdentity });
   if (endpoint === null) throw new TypeError('rpcUrl must be a canonical node root URL: https, or http for the approved TP-1 testnet');
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl, chainIdentity: CHAIN_IDENTITY });
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl, chainIdentity });
   try {
     const { connectionAuthority } = createConnectionAuthorityReader({ owner, claim: () => sellerClaim });
     const nodeObserver = createNodeObserver({ owner, reviewedNodeReplies: true });

@@ -3,7 +3,7 @@ import { basename, dirname, isAbsolute, join, normalize } from 'node:path';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { SellerConfigError } from './config-error.mjs';
-import { filesystemCause } from './report-limits.mjs';
+import { filesystemCause, readBoundedFile } from './report-limits.mjs';
 import { usageError } from './usage-error.mjs';
 
 const EXIT_OK = 0, EXIT_REFUSED = 1, EXIT_USAGE = 2;
@@ -113,6 +113,37 @@ async function canonicalDirectory(value) {
   return canonical;
 }
 
+// Enter the verified profile scope before any command opens a store. The command's
+// own config parser still validates every field and checks the active digest.
+async function withSellerProfile(dataDirectory, run, stderr, passive) {
+  const snapshot = await readBoundedFile(join(dataDirectory, 'seller.json'));
+  if (snapshot.state !== 'ok') return run();
+  let config;
+  try { config = (await import('@kynesyslabs/dacs')).admitRawJson(snapshot.bytes, { maxBytes: 65_536 }); }
+  catch { return run(); }
+  if (!config || !Object.hasOwn(config, 'networkProfile')) return run();
+  const selector = config.networkProfile;
+  const invalid = () => new SellerConfigError('seller_config_invalid', 'networkProfile');
+  if (selector?.kind !== 'rig' || typeof selector.file !== 'string' || Object.keys(selector).length !== 2 ||
+      !isAbsolute(selector.file) || normalize(selector.file) !== selector.file) throw invalid();
+  const { RigProfileError, withRigProfile, withRigRecovery } = await import('@kynesyslabs/dacs/rig');
+  const select = passive ? withRigRecovery : withRigProfile;
+  let entered = false;
+  try {
+    return await select(selector.file, () => {
+      entered = true;
+      return run();
+    }, stderr);
+  } catch (error) {
+    if (!(error instanceof RigProfileError)) {
+      if (entered) throw error;
+      throw invalid();
+    }
+    stderr.write(JSON.stringify({ code: error.code, reason: error.reason, message: error.message }) + '\n');
+    return EXIT_REFUSED;
+  }
+}
+
 function parseSyntax(argv) {
   if (argv.length === 1 && argv[0] === '--help') return { help: true };
   const words = [], values = {};
@@ -207,8 +238,11 @@ export async function main(argv, { stdout = process.stdout, stderr = process.std
     // While the operation guard is off, `listing publish` is refused before its data directory, node or stages are read.
     if (command === 'listing publish') assertKitOperationAdmitted('runListingPublish');
     const dataDirectory = await canonicalDirectory(parsed.dataDirectory);
-    const status = await commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
+    const run = () => commands[command].run({ dataDirectory, stdout, identity, operands, output: parsed.output,
       ...(parsed.running ? { running: true } : {}) });
+    const passive = ['status', 'backup', 'doctor'].includes(command) ||
+      (command === 'approvals' && operands.length === 1 && operands[0] === 'list');
+    const status = await withSellerProfile(dataDirectory, run, stderr, passive);
     return status === EXIT_REFUSED ? EXIT_REFUSED : EXIT_OK;
   } catch (error) {
     if (error?.code === 'cli_usage') { stderr.write(error.message + '\n' + USAGE); return EXIT_USAGE; }

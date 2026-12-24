@@ -1,6 +1,7 @@
 // The passive Listing reader: one read-only connection to a node on the approved TP-1 chain, over which a published Listing is
 // read back and authenticated. It opens no wallet, key, journal or anchor, signs nothing and recovers nothing.
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createNodeObserver, createNodeTransportOwner } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, refuseSimulatedReply } from '../dacs/demos-sr2-adapter.mjs';
 
@@ -29,13 +30,16 @@ export function createPassiveListingReader({ endpoint, fetchImpl } = {}) {
     ? async (url, options) => { const response = await fetchImpl(url, options); await refuseSimulatedReply(response); return response; }
     : null;
   // Pin the owner to the same approved chain the observer checks on every read.
+  const network = rememberNetwork();
+  const identityRecord = networkIdentityRecord();
   const owner = createNodeTransportOwner({ endpoint, transportAuthority: PASSIVE_LISTING_READER_AUTHORITY,
-    chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, fetchImpl: readFetch });
+    chainIdentity: identityRecord.chainIdentity, fetchImpl: readFetch });
   const observer = createNodeObserver({ owner, reviewedNodeReplies: true });
   const adapter = createDemosSr2Adapter({ rpcUrl: endpoint, journal: createInMemoryDemosSr2Journal(), fetchImpl: owner.fetchImpl,
-    identityRecord: TP1_APPROVED_IDENTITY_RECORD, observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
+    identityRecord, observeIdentity: async ({ signal }) => (await observer.observe({ signal })).chainIdentity });
 
   async function readPublishedListing({ logicalAddress, writer, signedProjection, nativeAddress, signal } = {}) {
+    network.assertSame();
     signal?.throwIfAborted();
     owner.currentLocal();
     const { artifact, receipt, signedProjection: proven, demosEvidence, evidenceMode } = await adapter.read(logicalAddress,

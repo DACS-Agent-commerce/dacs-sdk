@@ -1,3 +1,4 @@
+import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
 // loopback reads are permitted. The adapter has no key and never broadcasts.
 // It plans immutable CREATEs, authenticates the exact wallet authorization,
@@ -193,6 +194,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
   if (!journal || ['get', 'put', 'records', 'withWalletLock'].some((k) => typeof journal[k] !== 'function')) reject('journal-required', 'an explicit offline write journal is required');
   const base = endpoint.origin;
+  const network = rememberNetwork();
   const expectedIdentity=sourceCapability.pins.chainIdentity;
   const mode='explicit-pinned-transport-single-node';
   const scope = canonicalize([base, expectedIdentity,...([sourceCapability.transportBinding.bindingId])]);
@@ -202,6 +204,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const holdsLane = (record, writer) => record.writer === writer && !['verified', DENIED_UNSIGNED].includes(record.stage);
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
+    network.assertWrite();
     await journal.put(record);
     const readback = await journal.get(record.planId);
     if (!readback || canonicalize(readback) !== canonicalize(record)) reject('journal-error', 'the exact adapter stage was not durably retained');
@@ -210,6 +213,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const readOptions = () => (signal === undefined ? undefined
     : { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]), maxBytes: SIGNALLED_REPLY_MAX_BYTES });
   async function call(path, body) {
+    network.assertSame();
     const options = readOptions();
     try {
       options?.signal.throwIfAborted();
@@ -225,6 +229,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] });
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
+  }
+  async function requireCommittedCreate(hash, blockNumber) {
+    if (activeRig() && !committedRigInclusion(await nodeCall('getTransactionStatus', { hash }), blockNumber)) {
+      reject('indeterminate', 'the storage CREATE result commitment is unverified');
+    }
   }
   async function chainIdentity() {
     {
@@ -375,6 +384,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!object(block) || block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
       || !integer(block.content?.timestamp) || !Array.isArray(block.content?.ordered_transactions) || !block.content.ordered_transactions.includes(txHash)
       || ((!object(block.validation_data) || Object.keys(block.validation_data).length===0 || (block.validation_data.chainIdentity!==undefined && block.validation_data.chainIdentity!==identity)))) reject('invalid', 'observed block does not establish source-bound inclusion');
+    await requireCommittedCreate(txHash, tx.blockNumber);
     const observedAt = now();
     if (!integer(observedAt)) reject('invalid', 'observation timestamp must be a nonnegative integer');
     const finalityProof = canonicalize(block.validation_data);
@@ -430,6 +440,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
       || !creationProvenanceMatches(native, txHash, Boolean(sourceCapability) && projected)) reject('invalid', 'current native readback differs from the authenticated receipt');
+    await requireCommittedCreate(txHash, Number(receipt.blockRef.height));
     return { status: 'present', evidenceMode: mode };
   }
 
@@ -656,6 +667,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // injected wallet journal, not an RPC body or an untrusted hash pointer.
   async function adoptWalletAuthorization(request) {
     assertNoCallerSignatureDomain(request);
+    network.assertWrite();
     const { planId, walletRecord, domain = BARE_HASH_DOMAIN } = request ?? {};
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { canonicalize, contentHash, isDemosChainId, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { isListingPublicEndpoint } from '@kynesyslabs/dacs/artifacts';
 import * as readOnlyListing from '@kynesyslabs/dacs/listing/read-only';
-import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
+import { createPayDemSellerObserver, observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { canonicalNodeEndpoint, TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
 import {
@@ -21,6 +21,21 @@ import {
 } from '@kynesyslabs/dacs/rig';
 
 const quiet = { write() {} };
+
+// Runs `start` and resolves the messages of the rejections nobody handled, in the order they were reported.
+async function unhandledFrom(start) {
+  const kept = process.listeners('unhandledRejection'), seen = [], note = error => { seen.push(error.message); };
+  process.removeAllListeners('unhandledRejection');
+  process.on('unhandledRejection', note);
+  try {
+    await start();
+    await new Promise(resolve => { setTimeout(resolve, 20); });
+  } finally {
+    process.off('unhandledRejection', note);
+    for (const listener of kept) process.on('unhandledRejection', listener);
+  }
+  return seen;
+}
 
 function keyPair() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -432,6 +447,33 @@ test('scope write fencing refuses late unawaited writes and awaits tracked in-fl
   assert.throws(() => readEvidence(stamped), { message: 'network_profile_mismatch' });
 });
 
+test('a remembered network refuses another profile, a lost or later one, and writes in a closed or read-only scope', async t => {
+  const rigA = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53561', seller: 'http://127.0.0.1:8791' });
+  const rigB = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53562', seller: 'http://127.0.0.1:8792' });
+  const other = { code: 'network_profile_mismatch', message: 'network_profile_mismatch' };
+  const refuses = guard => { assert.throws(guard.assertSame, other); assert.throws(guard.assertWrite, other); };
+  const publicGuard = wire.rememberNetwork();
+  publicGuard.assertSame();
+  publicGuard.assertWrite();
+  let guardA, late;
+  await withOperator(rigA.operatorKey, () => withRigProfile(rigA.path, () => {
+    guardA = wire.rememberNetwork();
+    guardA.assertSame();
+    guardA.assertWrite();
+    refuses(publicGuard);
+    late = new Promise(resolve => { setTimeout(resolve, 15); }).then(() => { guardA.assertSame(); guardA.assertWrite(); });
+    late.catch(() => {});
+  }, quiet));
+  await assert.rejects(late, error => error instanceof RigProfileError && error.reason === 'profile_mismatch', 'the scope has settled');
+  refuses(guardA);
+  await withOperator(rigB.operatorKey, () => withRigProfile(rigB.path, () => refuses(guardA), quiet));
+  await withOperator(rigA.operatorKey, () => withRigRecovery(rigA.path, () => {
+    guardA.assertSame();
+    assert.throws(guardA.assertWrite, error => error instanceof RigProfileError && error.reason === 'read_only');
+  }, quiet));
+  publicGuard.assertWrite();
+});
+
 test('an outer scope waits for an inner one that nobody awaited, and refuses one that starts too late', async t => {
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53563', seller: 'http://127.0.0.1:8793' });
   let innerDone = false, late;
@@ -447,4 +489,40 @@ test('an outer scope waits for an inner one that nobody awaited, and refuses one
     assert.equal(innerDone, true);
     await assert.rejects(late, error => error instanceof RigProfileError && error.reason === 'profile_mismatch');
   }));
+});
+
+test('an error of an unawaited inner scope or tracked write is reported, and an awaited one only reaches its caller', async t => {
+  const { rememberNetwork, trackNetworkWrite } = await import('../../packages/dacs-client/src/util/network-selection.mjs');
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53567', seller: 'http://127.0.0.1:8793' });
+  const failing = message => async () => { throw new Error(message); };
+  const starts = {
+    'an inner scope': message => withRigProfile(rig.path, failing(message), quiet),
+    'a tracked write': message => wire.selectedRig().trackWrite(failing(message)),
+    'a client write': message => trackNetworkWrite(rememberNetwork(), wire.selectedRig(), failing(message)),
+  };
+  for (const [name, start] of Object.entries(starts)) {
+    const inScope = run => withOperator(rig.operatorKey, () => withRigProfile(rig.path, run, quiet));
+    assert.deepEqual(await unhandledFrom(() => inScope(() => { void start(`TEST ${name}`); })), [`TEST ${name}`], `${name}, not awaited`);
+    assert.deepEqual(await unhandledFrom(() => inScope(() => assert.rejects(start(`TEST ${name}`), { message: `TEST ${name}` }))), [], `${name}, awaited`);
+  }
+});
+
+test('the core payment observer sends nothing to a node the selected profile does not list', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53568', seller: 'http://127.0.0.1:8793' });
+  const sent = [];
+  const observe = rpc => createPayDemSellerObserver({ rpc, fetchImpl: async url => {
+    sent.push(String(url));
+    return new Response(JSON.stringify({ result: 404, response: null, require_reply: false, extra: null }), { headers: { 'content-type': 'application/json' } });
+  } }).observeDemosTransfer('aa'.repeat(32));
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    for (const rpc of ['https://public-node.example', 'http://127.0.0.1:53569', 'http://127.0.0.1:53568/path', 'http://127.0.0.1:53568.example']) {
+      assert.equal((await observe(rpc)).status, 'unavailable', rpc);
+    }
+    assert.deepEqual(sent, []);
+    for (const rpc of ['http://127.0.0.1:53568', 'http://127.0.0.1:53568/']) await observe(rpc);
+    assert.deepEqual(sent.splice(0), ['http://127.0.0.1:53568', 'http://127.0.0.1:53568/']);
+  }, quiet));
+  // Without a profile the caller's node is read as before.
+  await observe('https://public-node.example');
+  assert.deepEqual(sent, ['https://public-node.example']);
 });

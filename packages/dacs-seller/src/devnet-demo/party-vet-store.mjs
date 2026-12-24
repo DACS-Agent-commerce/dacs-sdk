@@ -19,6 +19,8 @@
 // Errors carry the durable journal's codes (journal-capacity, journal-busy,
 // journal-integrity, journal-invalid). No key or secret is ever stored.
 import DatabaseSync from 'better-sqlite3';
+import { assertRigWrite, networkStamp } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, rmSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -101,6 +103,7 @@ const syncPath = (target, flags) => {
 
 // Publish a complete private database without replacing a concurrent winner.
 function initializePartyVetStore(path) {
+  assertRigWrite();
   const temporary = mkdtempSync(path + '.init-'), candidate = join(temporary, 'store.sqlite');
   let db;
   try {
@@ -109,7 +112,9 @@ function initializePartyVetStore(path) {
     db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; BEGIN IMMEDIATE');
     for (const sql of Object.values(STORE_TABLES)) db.exec(sql);
     const id = randomBytes(16).toString('hex'), insert = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
-    for (const [key, value] of [['format', PARTY_VET_STORE_FORMAT], ['version', String(PARTY_VET_STORE_VERSION)], ['store_id', id], ['totals', totalsRecord(id, 0, 0)]]) insert.run(key, value);
+    const stamp = networkStamp();
+    for (const [key, value] of [['format', PARTY_VET_STORE_FORMAT], ['version', String(PARTY_VET_STORE_VERSION)], ['store_id', id], ['totals', totalsRecord(id, 0, 0)],
+      ...(stamp ? [['network_profile', stamp]] : [])]) insert.run(key, value);
     db.exec('COMMIT'); db.close(); db = null;
     syncPath(candidate, constants.O_RDONLY | constants.O_NOFOLLOW);
     try { linkSync(candidate, path); } catch (error) { throw error.code === 'EEXIST' ? new PartyVetStoreError('journal-exists', 'another opener created the party Vet store first', { cause: error }) : error; }
@@ -163,6 +168,7 @@ function admitPath(path) {
 // after initialization (journal-exists otherwise); mode 'open' requires an
 // existing file of this format that is intact (journal-absent when missing).
 export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options } = {}) {
+  const network = rememberNetwork();
   if (mode !== 'create' && mode !== 'open') fail('journal-invalid', "mode must be explicitly 'create' or 'open'");
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.startsWith('file:')) fail('journal-invalid', 'an explicit absolute party Vet store path is required');
   path = resolve(path);
@@ -196,6 +202,7 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
   };
   let closed = false;
   const tx = (kind, fn) => {
+    if (kind === 'BEGIN') network.assertSame(); else network.assertWrite();
     if (closed) fail('journal-closed', 'the party Vet store is closed');
     try {
       db.exec(kind);
@@ -220,7 +227,8 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
       }
       let meta;
       try { meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((row) => [row.key, row.value])); } catch (error) { fail('journal-integrity', 'the party Vet store schema is absent or changed', { cause: error }); }
-      if (Object.keys(meta).sort().join() !== 'format,store_id,totals,version' || meta.format !== PARTY_VET_STORE_FORMAT || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      const stamp = networkStamp(), expectedKeys = stamp ? 'format,network_profile,store_id,totals,version' : 'format,store_id,totals,version';
+      if (Object.keys(meta).sort().join() !== expectedKeys || meta.format !== PARTY_VET_STORE_FORMAT || meta.network_profile !== stamp || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
       return meta.store_id;
     });
   } catch (error) { try { db?.close(); } catch { /* already failed */ } closed = true; throw translate(error); }

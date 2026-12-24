@@ -4,7 +4,10 @@
 // after the fork's `activationHeight`. A transaction in an earlier block, or one not
 // yet included, is judged by that block number alone. An answer that cannot be read
 // gives no domain, and no caller can name a chain-bound one. A verifier given no node
-// answer at all uses BARE_HASH_DOMAIN.
+// answer at all uses BARE_HASH_DOMAIN. A selected network profile never supplies the form:
+// under one, an answer or a domain that differs from the profile is refused.
+import { activeRig } from '@kynesyslabs/dacs/rig';
+
 const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1';
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -27,6 +30,15 @@ function malformedSaved(message) {
   return Object.assign(new Error(`the saved signature domain ${message}`), { code: 'signature_domain_malformed' });
 }
 
+// True unless the selected profile names another domain, or its domain starts after `blockNumber`. A saved domain has no
+// activation height and is compared by its chain id.
+function allowedByProfile({ chainId, activationHeight }, blockNumber) {
+  const rig = activeRig();
+  if (!rig) return true;
+  return Object.is(chainId, rig.signatureChainId) && (activationHeight === null || Object.is(activationHeight, rig.signatureDomainActivationHeight))
+    && (blockNumber === undefined || blockNumber >= rig.signatureDomainActivationHeight);
+}
+
 /**
  * The signature domain a node's `getNetworkInfo` answer selects: a frozen value to
  * give `transactionSignatureMessage`. Both `forks.osDenomination.activated` and
@@ -34,7 +46,8 @@ function malformedSaved(message) {
  * fork selects the bare hash without needing `chainId`. An active fork selects the
  * chain-bound message from its `activationHeight` on, and needs `chainId` and
  * `activationHeight` to be safe nonnegative integers.
- * Throws an error with code `signature_domain_unreadable` for any other answer.
+ * Throws an error with code `signature_domain_unreadable` for any other answer, and
+ * for one that differs from the selected profile.
  */
 export function signatureDomainFromNetworkInfo(info) {
   if (!object(info) || !object(info.forks) || !object(info.forks.osDenomination) || typeof info.forks.osDenomination.activated !== 'boolean') {
@@ -50,6 +63,7 @@ export function signatureDomainFromNetworkInfo(info) {
     activationHeight = fork.activationHeight;
   }
   const domain = Object.freeze({ chainId, activationHeight });
+  if (!allowedByProfile(domain)) throw unreadable('differs from the rig signature domain');
   readFromNode.add(domain);
   return domain;
 }
@@ -115,9 +129,10 @@ export function hasSignatureDomainActivationHeight(domain) {
 /**
  * True when `domain` is an active verified domain with a positive `activationHeight` and `blockNumber`
  * falls within `[activationHeight, activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS]`.
+ * Never true under a selected profile, where only the chain-bound form counts.
  */
 export function inSignatureDomainPoolGrace(domain, blockNumber) {
-  return readFromNode.has(domain) && domain.chainId !== null && safeCount(domain.activationHeight) && domain.activationHeight > 0
+  return !activeRig() && readFromNode.has(domain) && domain.chainId !== null && safeCount(domain.activationHeight) && domain.activationHeight > 0
     && safeCount(blockNumber) && blockNumber >= domain.activationHeight && blockNumber <= domain.activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS;
 }
 
@@ -125,7 +140,8 @@ export function inSignatureDomainPoolGrace(domain, blockNumber) {
  * The exact message a signature over transaction `hash` covers under `domain`, or
  * null when `domain` was not read from a node answer or saved record, `hash` is not
  * 64 lower-case hex digits, or `blockNumber` is given and is not a safe nonnegative
- * integer (or `domain` is active without an `activationHeight`).
+ * integer (or `domain` is active without an `activationHeight`). Under a selected
+ * profile it is also null for a domain or a block that differs from the profile.
  * `blockNumber` is the block that includes the transaction: before the fork's
  * activation height the message is the bare hash. Leave it out for a transaction
  * that is not included yet, which will land after the fork's activation.
@@ -133,6 +149,7 @@ export function inSignatureDomainPoolGrace(domain, blockNumber) {
 export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!readFromNode.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
   if (blockNumber !== undefined && !safeCount(blockNumber)) return null;
+  if (!allowedByProfile(domain, blockNumber)) return null;
   if (domain.chainId === null) return hash;
   if (blockNumber !== undefined) {
     if (!safeCount(domain.activationHeight)) return null;

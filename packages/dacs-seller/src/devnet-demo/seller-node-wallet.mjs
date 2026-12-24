@@ -18,6 +18,7 @@ import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from 
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.mjs';
 import { runAheadApproval } from './create-operation.mjs';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { assertQualifiedDeployment } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
@@ -239,8 +240,10 @@ function soleOption(options, approval) {
 // transaction signature passes the effect gate, where the check runs right before the key signs. The guarded request is
 // passed on as { method, params }, so the method the check was accepted for is the one the session runs.
 // It may instead be exactly { approval }, a hold approveAhead gave: the request then runs once on it, only for those bytes.
-function guardedRequest(wallet, approvalAttempt) {
+function guardedRequest(wallet, approvalAttempt, network) {
   return async (input, options) => {
+    if (input?.method === SEND) network.assertWrite();
+    else network.assertSame();
     if (options === undefined) return approvalAttempt.run(() => wallet.request(input));
     const { authorize, approval } = soleOption(options, true);
     const { method, params } = input ?? {};
@@ -251,12 +254,12 @@ function guardedRequest(wallet, approvalAttempt) {
 
 // The approval of a sendTransaction before its effect pass: the kit guard and a synchronous stop read, the capture of the exact
 // request the wallet presents, the same checks again, then the decision on that request.
-function aheadApproval(wallet, approvalAttempt, stopped) {
+function aheadApproval(wallet, approvalAttempt, stopped, network) {
   return async (input, options) => {
     const { authorize } = options === undefined ? {} : soleOption(options, false);
     const { method, params } = input ?? {};
     if (method !== SEND) return { answer: refused('not-authorized', 'only a sendTransaction can be approved before its pass; nothing was asked, signed or sent') };
-    const beforeAsking = () => { assertKitOperationAdmitted('approveAhead'); assertNotStoppedNow(stopped); };
+    const beforeAsking = () => { network.assertWrite(); assertKitOperationAdmitted('approveAhead'); assertNotStoppedNow(stopped); };
     beforeAsking();
     const captured = await approvalAttempt.capture(() => wallet.request({ method, params }));
     if (captured.answer !== undefined) return { answer: captured.answer };
@@ -268,49 +271,50 @@ function aheadApproval(wallet, approvalAttempt, stopped) {
 // The composition's walletFactory with every request run as an approval attempt, carrying its own signing check, and the
 // selected journal marking issuance. Each view says it runs that check (guardsSigning), and takes approvals before a pass
 // (approveAhead).
-function approvedWalletFactory(walletFactory, approvalAttempt, stopped) {
+function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network) {
   return (options = {}) => {
     const selected = options.anchorJournal;
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
     const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
-    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped),
+    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt, network), approveAhead: aheadApproval(wallet, approvalAttempt, stopped, network),
       // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact
       // request, resolved as approveAhead resolves it. With { preReleased: true } the caller already released what the earlier
       // decision left held (releaseRecordedUnsent), so the decision is asked with nothing released here.
       approveRecorded: async (request, { preReleased = false } = {}) => {
+        network.assertWrite();
         assertKitOperationAdmitted('approveRecorded');
         assertNotStoppedNow(stopped);
         return preReleased ? approvalAttempt.decide(request, JSON.stringify(request)) : approvalAttempt.redecide(request);
       },
       // Releases the open, unsent sign lines a recorded request's earlier decision left, for a resume that proved it unsent.
-      releaseRecordedUnsent: async (request) => { assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
+      releaseRecordedUnsent: async (request) => { network.assertWrite(); assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
   };
 }
 
-// Every pass made through this wallet carries the request's own signing check as its last synchronous check, on a copy of
+// Every pass made through this wallet carries the request's own signing check and network guard as its last synchronous checks, on a copy of
 // the caller's options. A list that is not an array is passed on unchanged, and the client refuses it.
-const passWithRequestCheck = (effectPass, check) => options => {
+const passWithRequestCheck = (effectPass, check, network) => options => {
   const copy = { ...options };
-  if (Array.isArray(copy.synchronousChecks)) copy.synchronousChecks = [...copy.synchronousChecks, check];
+  if (Array.isArray(copy.synchronousChecks)) copy.synchronousChecks = [...copy.synchronousChecks, () => { network.assertWrite(); return true; }, check];
   return effectPass(copy);
 };
 
-// The client's payment-evidence adapter with the kit operation guard checked at each effect call; its two reads are passive.
-function kitGuardedAdapter(adapter) {
+// The client's payment-evidence adapter with the kit operation guard and network guard checked at each effect call; its two reads are passive.
+function kitGuardedAdapter(adapter, network) {
   return Object.freeze({ ...adapter,
-    approveAhead: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead'); return adapter.approveAhead(...args); },
-    signCreate: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.signCreate'); return adapter.signCreate(...args); },
-    approveSendAhead: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead'); return adapter.approveSendAhead(...args); },
-    broadcast: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
+    approveAhead: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead'); return adapter.approveAhead(...args); },
+    signCreate: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.signCreate'); return adapter.signCreate(...args); },
+    approveSendAhead: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead'); return adapter.approveSendAhead(...args); },
+    broadcast: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
 }
 
 // The composition's withheld-broadcast reopen with the kit operation guard checked at `register`, `registerListingSignedHeld` and
 // `reopen`; `eligibility` is a read.
-function kitGuardedReopen(withheldReopen) {
+function kitGuardedReopen(withheldReopen, network) {
   return Object.freeze({ eligibility: withheldReopen.eligibility,
-    register: (scope) => { assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
-    registerListingSignedHeld: (scope) => { assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
-    reopen: async (request) => { assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
+    register: (scope) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
+    registerListingSignedHeld: (scope) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
+    reopen: async (request) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
 }
 
 // The effect gate's first step in every pass, over the composition's observer and transport (a call before it exists refuses).
@@ -341,17 +345,18 @@ async function composeWallet(options, opened) {
   opened.push(() => composition.close());
   const address = composition.wallet.getPublicAccount().address;
   if (claimForAddress(address) !== signer.claim) throw new SellerKeyError('seller_key_claim_mismatch');
+  const network = rememberNetwork();
   return Object.freeze({
     address,
-    walletFactory: approvedWalletFactory(composition.walletFactory, approvalAttempt, stopped),
+    walletFactory: approvedWalletFactory(composition.walletFactory, approvalAttempt, stopped, network),
     sourceCapability: composition.transport,
     observer: composition.observer,
-    effectPass: passWithRequestCheck(composition.effectPass, approvalAttempt.signingCheck),
+    effectPass: passWithRequestCheck(composition.effectPass, approvalAttempt.signingCheck, network),
     runInEffectPass: composition.runInEffectPass,
     artifactJournal,
     journalRoom: createWalletJournalRoom({ transportJournal: compositionJournal, artifactJournal, dataDirectory, artifactKinds: publications?.demoArtifactPublication?.artifactKinds ?? [] }),
-    paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter),
-    withheldReopen: kitGuardedReopen(composition.withheldReopen),
+    paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter, network),
+    withheldReopen: kitGuardedReopen(composition.withheldReopen, network),
     qualify,
     readBalance: () => readBalanceOf(composition.transport, address),
     close: () => closeAll(opened),

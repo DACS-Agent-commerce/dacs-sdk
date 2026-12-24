@@ -543,6 +543,10 @@ export function createPayDemSellerObserver(
   }
 
   const nodeCall = async (message: string, data: Record<string, unknown>) => {
+    const listed = selectedRig()?.profile.rpcOrigins;
+    if (listed && !listed.some((origin) => rpc === origin || rpc === `${origin}/`)) {
+      throw new Error("pay-DEM seller observer rpc is not an RPC origin of the selected profile");
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const timedOut = new Promise<never>((_resolve, reject) => {

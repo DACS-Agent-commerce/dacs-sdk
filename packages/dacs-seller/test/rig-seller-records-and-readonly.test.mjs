@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import Database from 'better-sqlite3';
+import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
+import { fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
+import { assertKitDataFormat } from '../src/dacs/kit-data-format.mjs';
+import { createEffectHistory } from '../src/dacs/effect-history.mjs';
+import { createOperationSuspensions } from '../src/dacs/operation-suspension.mjs';
+import { createSellerTransportStore } from '../src/dacs/seller-transport-auth.mjs';
+import { createPaymentEvidenceWalletJournal } from '../src/dacs/payment-evidence-wallet-journal.mjs';
+import { publishListingStage, readListingPublication } from '../src/cli/listing-publication-record.mjs';
+import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
+import { readOpenOrders } from '../src/cli/doctor-reports.mjs';
+import { createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-listing-admission.mjs';
+import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
+import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE } from '../src/cli/config.mjs';
+import { main } from '../src/cli/main.mjs';
+import { retainedCreateAction } from '../src/cli/listing-create-history.mjs';
+
+function makeTempDir(t) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-rig-rec-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function snapshotTree(root) {
+  const entries = [];
+  const walk = (dir, rel = '') => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const nextRel = rel ? `${rel}/${name}` : name;
+      const st = statSync(full);
+      if (st.isDirectory()) {
+        entries.push({ path: nextRel, kind: 'dir' });
+        walk(full, nextRel);
+      } else {
+        const bytes = readFileSync(full);
+        entries.push({ path: nextRel, kind: 'file', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') });
+      }
+    }
+  };
+  walk(root);
+  return entries;
+}
+
+test('saved seller records carry the rig stamp and refuse mismatched networks in both directions without modifying files', async (t) => {
+  const nodeA = await fakeNode(t);
+  const nodeB = await fakeNode(t, { sellerOrigins: ['http://127.0.0.1:8797'] });
+  const base = makeTempDir(t);
+  const rigDir = join(base, 'rig-shop');
+  const pubDir = join(base, 'pub-shop');
+  mkdirSync(rigDir, { mode: 0o700 });
+  mkdirSync(pubDir, { mode: 0o700 });
+
+  const addr = `0x${'1'.repeat(64)}`;
+  const seller = `did:demos:agent:${'1'.repeat(64)}`;
+  const listingPin = { listingId: 'l-1', version: 1, contentHash: 'b'.repeat(64) };
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addr, presentedAt: 1700000000, sessionNonce: 'a'.repeat(32) });
+  const stage1Fields = {
+    listingVersion: 1,
+    terms: { seller, listingId: 'l-1', displayName: 'Shop', title: 'T', description: 'D', category: 'c', tags: [], publicEndpoint: nodeA.options.sellerOrigins[0], priceDem: '1', deadlineSecAfterCommit: 60 },
+    presentedAt: 1700000000, notBefore: 1700000000, notAfter: 1700086400,
+    unsignedIdentityBundle: bundle, bundleHash, message,
+  };
+
+  // Write rig A records.
+  await withRigProfile(nodeA.options.out, async (rig) => {
+    await assertKitDataFormat(rigDir);
+    const kf = JSON.parse(readFileSync(join(rigDir, 'kit-format.json'), 'utf8'));
+    assert.deepEqual(kf.networkProfile, { kind: 'rig', hash: rig.hash });
+
+    await publishListingStage(rigDir, 'l-1', 1, stage1Fields);
+    const stages = await readListingPublication(rigDir, 'l-1');
+    assert.equal(stages.length, 1);
+
+    const history = createEffectHistory({ dataDirectory: rigDir });
+    await history.append('lane-1', { operationId: 'op-1', state: 'observed', pinVersion: rig.record.pinVersion, artifactHash: 'c'.repeat(64) });
+    assert.equal((await history.read('lane-1')).length, 1);
+
+    const susp = createOperationSuspensions({ dataDirectory: rigDir, now: () => 1700000000000 });
+    await susp.suspend({ operationId: 'op-1', cause: 'seller_stopped', boundary: 'EB1' });
+    assert.equal((await susp.latest('op-1')).state, 'suspended');
+
+    mkdirSync(join(rigDir, 'transport'), { mode: 0o700 });
+    const tr = createSellerTransportStore({ path: join(rigDir, 'transport', 'transport.sqlite') });
+    tr.bind({ seller, listingPin });
+    tr.close();
+    assert.equal(readOpenOrders(rigDir).status, 'ok');
+
+    const pe = createPaymentEvidenceWalletJournal({
+      path: join(rigDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
+      readAccountNonce: async () => 0, readTransactionState: async () => ({ state: 'absent' }),
+      readNetworkInfo: async () => nodeA.info,
+    });
+    pe.close();
+    const peDb = new Database(join(rigDir, 'pe.sqlite'), { readonly: true });
+    const stampRow = peDb.prepare("SELECT value FROM journal_meta WHERE key = 'network_profile'").get();
+    peDb.close();
+    assert.deepEqual(JSON.parse(stampRow.value), { kind: 'rig', hash: rig.hash });
+
+    const admLog = createTestnetListingAdmissionLog({ dataDirectory: rigDir });
+    await admLog.append({ admissionId: 'd'.repeat(64), listingCanonical: '{}', jobId: '01J8N4YV7YVYQ4DB7M8T4C7W0A', artifactKind: 'CompositeVerificationRecord', recordedAt: 1700000000000 });
+
+    const issuanceDir = join(rigDir, 'issuance');
+    mkdirSync(issuanceDir, { mode: 0o700 });
+    const fakeJournalOpener = ({ path }) => {
+      const idx = path.endsWith('node2-transport.sqlite') ? 'a' : path.endsWith('seller-artifacts.sqlite') ? 'b' : 'c';
+      return { journalId: idx.repeat(32), close() {} };
+    };
+    const issuance = await openSellerIssuanceJournals({
+      directory: issuanceDir,
+      openJournal: fakeJournalOpener,
+      now: () => 1700000000000,
+    });
+    issuance.stateLock.release();
+    const binding = JSON.parse(readFileSync(join(issuanceDir, 'evidence', 'seller-issuance-journals.json'), 'utf8'));
+    assert.deepEqual(binding.networkProfile, { kind: 'rig', hash: rig.hash });
+  }, silentStderr());
+
+  const beforeRefusals = snapshotTree(rigDir);
+  const fakeJournalOpener = ({ path }) => {
+    const idx = path.endsWith('node2-transport.sqlite') ? 'a' : path.endsWith('seller-artifacts.sqlite') ? 'b' : 'c';
+    return { journalId: idx.repeat(32), close() {} };
+  };
+
+  // Direction 1: Unselected refuses every rig A record without modifying it.
+  await assert.rejects(() => assertKitDataFormat(rigDir), { code: 'kit_store_format_unsupported' });
+  await assert.rejects(() => readListingPublication(rigDir, 'l-1'), { code: 'listing_records_disagree' });
+  await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), { code: 'eb_history_unavailable' });
+  await assert.rejects(() => createOperationSuspensions({ dataDirectory: rigDir, now: () => 1 }).latest('op-1'), { code: 'eb_history_unavailable' });
+  assert.equal(readOpenOrders(rigDir).status, 'unreadable');
+  assert.throws(() => createPaymentEvidenceWalletJournal({
+    path: join(rigDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
+    readAccountNonce: async () => 0, readTransactionState: async () => ({ state: 'absent' }),
+  }), { code: 'network_profile_mismatch' });
+  await assert.rejects(() => createTestnetListingAdmissionLog({ dataDirectory: rigDir }).append({
+    admissionId: 'e'.repeat(64), listingCanonical: '{}', jobId: '01J8N4YV7YVYQ4DB7M8T4C7W0A', artifactKind: 'CompositeVerificationRecord', recordedAt: 1700000000001,
+  }), /network_profile_mismatch/);
+  await assert.rejects(() => openSellerIssuanceJournals({
+    directory: join(rigDir, 'issuance'),
+    openJournal: fakeJournalOpener,
+    now: () => 1700000000000,
+  }), /network_profile_mismatch/);
+
+  // Direction 2: Rig B refuses every rig A record without modifying it.
+  await withRigProfile(nodeB.options.out, async () => {
+    await assert.rejects(() => assertKitDataFormat(rigDir), { code: 'kit_store_format_unsupported' });
+    await assert.rejects(() => readListingPublication(rigDir, 'l-1'), { code: 'listing_records_disagree' });
+    await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), { code: 'eb_history_unavailable' });
+    assert.equal(readOpenOrders(rigDir).status, 'unreadable');
+    assert.throws(() => createPaymentEvidenceWalletJournal({
+      path: join(rigDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
+      readAccountNonce: async () => 0, readTransactionState: async () => ({ state: 'absent' }),
+      readNetworkInfo: async () => nodeB.info,
+    }), { code: 'network_profile_mismatch' });
+    await assert.rejects(() => openSellerIssuanceJournals({
+      directory: join(rigDir, 'issuance'),
+      openJournal: fakeJournalOpener,
+      now: () => 1700000000000,
+    }), /network_profile_mismatch/);
+  }, silentStderr());
+
+  // Verify zero files changed during all cross-network refusals!
+  assert.deepEqual(snapshotTree(rigDir), beforeRefusals);
+
+  // Direction 3: Public records created unselected are refused under rig A without modifying them.
+  await assertKitDataFormat(pubDir);
+  mkdirSync(join(pubDir, 'transport'), { mode: 0o700 });
+  const pubTr = createSellerTransportStore({ path: join(pubDir, 'transport', 'transport.sqlite') });
+  pubTr.bind({ seller, listingPin });
+  pubTr.close();
+  const pubPe = createPaymentEvidenceWalletJournal({
+    path: join(pubDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
+    readAccountNonce: async () => 0, readTransactionState: async () => ({ state: 'absent' }),
+  });
+  pubPe.close();
+  const pubBefore = snapshotTree(pubDir);
+
+  await withRigProfile(nodeA.options.out, async () => {
+    await assert.rejects(() => assertKitDataFormat(pubDir), { code: 'kit_store_format_unsupported' });
+    assert.equal(readOpenOrders(pubDir).status, 'unreadable');
+    assert.throws(() => createPaymentEvidenceWalletJournal({
+      path: join(pubDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
+      readAccountNonce: async () => 0, readTransactionState: async () => ({ state: 'absent' }),
+      readNetworkInfo: async () => nodeA.info,
+    }), { code: 'network_profile_mismatch' });
+  }, silentStderr());
+  assert.deepEqual(snapshotTree(pubDir), pubBefore);
+
+  // Recovery mode refuses new writes.
+  await withRigRecovery(nodeA.options.out, async () => {
+    await assert.rejects(() => publishListingStage(rigDir, 'l-1', 2, { presentationSignature: 'A'.repeat(86) }),
+      (err) => err.code === 'rig_profile_invalid' && err.reason === 'read_only');
+    await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).append('lane-1', { operationId: 'op-2', state: 'observed', pinVersion: 'x', artifactHash: 'c'.repeat(64) }),
+      (err) => err.code === 'rig_profile_invalid' && err.reason === 'read_only');
+  }, silentStderr());
+  assert.deepEqual(snapshotTree(rigDir), beforeRefusals);
+});
+
+test('read-only CLI commands (status, backup, doctor, approvals list) leave the shop folder byte-identical under a rig profile', async (t) => {
+  const node = await fakeNode(t);
+  const base = makeTempDir(t);
+  const shopDir = join(base, 'shop');
+  const backupOut = join(base, 'backup-out');
+  mkdirSync(shopDir, { mode: 0o700 });
+
+  const cfg = {
+    format: SELLER_CONFIG_FORMAT,
+    dataDirectory: shopDir,
+    keyPath: join(shopDir, SELLER_KEY_FILE),
+    rpcUrl: `${node.options.rpc}/`,
+    publicOrigin: node.options.sellerOrigins[0],
+    listener: { mode: 'proxy', host: '127.0.0.1', port: 8787 },
+    directoryOrigin: node.options.directoryOrigins[0],
+    networkProfile: { kind: 'rig', file: node.options.out },
+    listing: {
+      listingId: 'listing-1', displayName: 'Shop', title: 'Report', description: 'Desc',
+      category: 'data.report', tags: ['rig'], priceDem: '1', deadlineSecAfterCommit: 300,
+    },
+    service: { kind: 'fixed-text', text: 'hello' },
+    sellerApproval: null,
+  };
+  writeFileSync(join(shopDir, SELLER_CONFIG_FILE), JSON.stringify(cfg), { mode: 0o600 });
+  await withRigProfile(node.options.out, async () => {
+    await assertKitDataFormat(shopDir);
+  }, silentStderr());
+
+  const before = snapshotTree(shopDir);
+  const captureOut = () => {
+    const out = { chunks: [], once: () => out };
+    out.write = (s, done) => { out.chunks.push(s); done?.(); return true; };
+    out.text = () => out.chunks.join('');
+    return out;
+  };
+
+  // status
+  await main(['status', '--data-dir', shopDir], { stdout: captureOut(), stderr: silentStderr() });
+  assert.deepEqual(snapshotTree(shopDir), before, 'status must not modify shop folder');
+
+  // approvals list
+  await main(['approvals', 'list', '--data-dir', shopDir], { stdout: captureOut(), stderr: silentStderr() });
+  assert.deepEqual(snapshotTree(shopDir), before, 'approvals list must not modify shop folder');
+
+  // doctor (no key/node needed to verify read-only shop folder invariants)
+  await main(['doctor', '--data-dir', shopDir], { stdout: captureOut(), stderr: silentStderr() });
+  assert.deepEqual(snapshotTree(shopDir), before, 'doctor must not modify shop folder');
+
+  // backup on an init shop (no kit-format.json, so only seller.json is required): writes only to --output
+  // (with rig stamp in MANIFEST.json and stdout), and leaves all shop stores/config unchanged (holders/ is
+  // the process-lifetime kernel lease taken by acquireSellerStateLock and is not a seller store).
+  const backupShop = join(base, 'backup-shop');
+  mkdirSync(backupShop, { mode: 0o700 });
+  const backupCfg = { ...cfg, dataDirectory: backupShop, keyPath: join(backupShop, SELLER_KEY_FILE) };
+  writeFileSync(join(backupShop, SELLER_CONFIG_FILE), JSON.stringify(backupCfg), { mode: 0o600 });
+  const backupBefore = snapshotTree(backupShop);
+
+  const backupStd = captureOut();
+  const backupCode = await main(['backup', '--data-dir', backupShop, '--output', backupOut], { stdout: backupStd, stderr: silentStderr() });
+  assert.equal(backupCode, 0);
+  const backupAfterWithoutHolders = snapshotTree(backupShop).filter((e) => e.path !== 'holders' && !e.path.startsWith('holders/'));
+  assert.deepEqual(backupAfterWithoutHolders, backupBefore, 'backup must not modify shop stores or leave seller-state.lock');
+  const manifest = JSON.parse(readFileSync(join(backupOut, 'MANIFEST.json'), 'utf8'));
+  assert.deepEqual(manifest.networkProfile, { kind: 'rig', hash: node.hash });
+  const stdoutSummary = JSON.parse(backupStd.text().trim());
+  assert.deepEqual(stdoutSummary.networkProfile, { kind: 'rig', hash: node.hash });
+});
+
+test('a retained Listing confirmation with node attributes is usable only under the profile and only for the same bytes', async (t) => {
+  const node = await fakeNode(t);
+  const content = { reference_block: 7, transaction_fee: { network_fee: '1', rpc_fee: '1', additional_fee: '0' } };
+  const tx = { hash: 'a'.repeat(64), content, signature: { type: 'ed25519', data: 'TEST-signature' } };
+  const action = (transaction) => retainedCreateAction({ signed: { tx }, records: [
+    { state: 'signed', passId: 'p1' }, { state: 'confirm-started', passId: 'p1' },
+    { state: 'confirm-acknowledged', passId: 'p1', gasOperation: null,
+      confirmation: { result: 200, response: { data: { valid: true, reference_block: 7, gas_operation: null, transaction } } } },
+  ] });
+  const attrs = { reference_block: 7, total_fee: '2' };
+  const unusable = { code: 'listing_publication_unresolved', detail: 'confirmation-not-usable' };
+  assert.deepEqual(action(tx), { action: 'dispatch' });
+  assert.deepEqual(action({ ...tx, attrs }), unusable);
+  await withRigProfile(node.options.out, async () => {
+    assert.deepEqual(action({ ...tx, attrs }), { action: 'dispatch' });
+    assert.deepEqual(action({ ...tx, hash: 'e'.repeat(64), attrs }), unusable);
+    assert.deepEqual(action({ ...tx, attrs: { ...attrs, total_fee: '3' } }), unusable);
+  }, silentStderr());
+});

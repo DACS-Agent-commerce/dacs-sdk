@@ -1,7 +1,6 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
-import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
-import { activeRig, selectedTransactionMessage } from '../util/network-selection.mjs';
+import { addressForClaim } from '../signatures.mjs';
 import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
@@ -101,8 +100,7 @@ export function retainedAnswerProblem(operation,options={}){
   let owner;
   try{owner=addressForClaim(seller);}catch{owner=null;}
   if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519')return'its signed projection lacks the seller\'s authorization';
-  // Inside a rig scope the signature form is the one of the rig's verified profile; outside it, the one `domain` names.
-  if(activeRig())return verifyDemosSignature({address:owner,message:selectedTransactionMessage(signed.hash),signature:signed.signature.data})?null:'its signed projection lacks the seller\'s authorization';
+  // The signature form is the one `domain` names, inside a rig scope too: there a domain that differs from the profile is refused.
   const blockNumber=receiptBlockHeight(receipt);
   if(domain?.activated&&(!hasSignatureDomainActivationHeight(domain)||blockNumber===undefined))return'its signed projection signature domain cannot be decided from here';
   if(!verifyTransactionSignature({address:owner,hash:signed.hash,signature:signed.signature.data,domain,blockNumber})){

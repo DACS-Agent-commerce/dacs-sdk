@@ -2,7 +2,7 @@
 // single-use signer per answer, so a re-held host still answers them. The key also admits exactly the delegated payment progress
 // answer, with the stop checks intact. Every other success on an effect or context route waits for the fence.
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, isReadRoute } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, isReadRoute, rememberNetwork } from '@kynesyslabs/dacs/wire';
 
 const REFUSAL_STATUS_MIN = 400;
 const REFUSAL_STATUS_MAX = 599;
@@ -22,18 +22,20 @@ const isSuccess = (status) => status >= 200 && status <= 299;
  * boundary's, or `signWith`'s own error.
  */
 export function createAnswerSigners({ roles, effectBoundary, binding, local }) {
+  const network = rememberNetwork();
   const readOnly = (purpose, text, live) => roles.readOnlyAnswerSigner({ purpose, binding, local: local(), body: text, live });
   async function signAnswer({ request, status, text, live, assertUnexpired }, signWith) {
-    if (isSuccess(status) && isReadRoute(request.path)) return signWith(await readOnly('read-answer', text));
-    if (status >= REFUSAL_STATUS_MIN && status <= REFUSAL_STATUS_MAX) return signWith(await readOnly('refusal', text, () => { assertUnexpired(); return true; }));
+    if (isSuccess(status) && isReadRoute(request.path)) { network.assertSame(); return signWith(await readOnly('read-answer', text)); }
+    if (status >= REFUSAL_STATUS_MIN && status <= REFUSAL_STATUS_MAX) { network.assertSame(); return signWith(await readOnly('refusal', text, () => { network.assertSame(); assertUnexpired(); return true; })); }
+    network.assertWrite();
     const op = { operationId: `answer-${sha256Hex(text)}`, lane: `job-${request.jobId}`, kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
       pinVersion: binding.profile.pinVersion, resumesAfterStop: request.path === DACS_SELLER_HTTP_PATHS.payments };
     if (request.path === DACS_SELLER_HTTP_PATHS.payments && status === 200 && JSON.parse(text)?.result?.answer?.reason === 'payment_in_progress') {
       const current = await effectBoundary.checkPaymentProgress(op);
-      return signWith(await readOnly('payment-progress', text, () => current() && live()));
+      return signWith(await readOnly('payment-progress', text, () => { network.assertSame(); return current() && live(); }));
     }
-    const effectRole = { claim: roles.claim, sign: (bytes) => { assertUnexpired(); return roles.sign(bytes); } };
-    return effectBoundary.withFence(op, (held) => signWith(effectBoundary.signerFor(held, effectRole)));
+    const effectRole = { claim: roles.claim, sign: (bytes) => { network.assertWrite(); assertUnexpired(); return roles.sign(bytes); } };
+    return effectBoundary.withFence(op, (held) => { network.assertWrite(); return signWith(effectBoundary.signerFor(held, effectRole)); });
   }
   return Object.freeze({ signAnswer });
 }

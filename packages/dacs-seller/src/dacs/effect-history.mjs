@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { chmod, lstat, mkdir, open, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { WireError } from '@kynesyslabs/dacs/wire';
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { WireError, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { DURABLE_SYNC, publishFileExclusive } from '../devnet-demo/durable-file.mjs';
 
 const EFFECTS_DIRECTORY = 'effects';
@@ -76,7 +77,7 @@ export async function initHistory(path, io = DEFAULT_HISTORY_IO) {
 
 function parseEffectRecord(text, seq, lane) {
   let record;
-  try { record = JSON.parse(text); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = readEvidence(JSON.parse(text)); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
   const hasText = (field) => typeof record?.[field] === 'string' && record[field].length > 0;
   // RegExp.test coerces its argument, so a one-element array would pass as its string: require strings first.
   const matches = (pattern, field) => typeof record[field] === 'string' && pattern.test(record[field]);
@@ -117,6 +118,7 @@ export function createEffectHistory({ dataDirectory, io = DEFAULT_HISTORY_IO }) 
  * 'lane-unreadable' (a list or read failed), the parser error's own `problem`, or 'lane-invalid'.
  */
 export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRecords, reservedLanes = [], io = DEFAULT_HISTORY_IO }) {
+  const network = rememberNetwork();
   const roots = root.map((_, index) => join(dataDirectory, ...root.slice(0, index + 1))), rootPath = join(dataDirectory, ...root);
 
   async function listRecords(lane, directory) {
@@ -137,6 +139,7 @@ export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRec
 
   // What a caller relies on is synced first: each root directory and the lane directory are made or re-synced.
   async function loadSynced(lane, { create }) {
+    network.assertSame();
     const directory = join(rootPath, laneNameOf(lane, reservedLanes));
     if (!create) {
       try { await io.lstat(directory); } catch (cause) {
@@ -149,11 +152,12 @@ export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRec
   }
 
   async function appendRecord(lane, fields) {
+    network.assertWrite();
     if (!fields || Object.hasOwn(fields, 'seq') || Object.hasOwn(fields, 'lane')) throw persistFailed('record fields cannot set the allocated sequence or lane');
     const records = await loadSynced(lane, { create: true });
     if (records.length >= maxRecords) throw persistFailed(`lane ${lane} is full`);
     const record = { seq: records.length + 1, lane, ...fields };
-    const text = `${canonicalize(record)}\n`;
+    const text = `${canonicalize(stampEvidence(record))}\n`;
     if (Buffer.byteLength(text) > MAX_RECORD_BYTES) throw persistFailed(`a record for lane ${lane} is over ${MAX_RECORD_BYTES} bytes`);
     try { parseRecord(text, record.seq, lane, records.at(-1)); } catch (cause) { throw persistFailed(`a new record for lane ${lane} is invalid`, cause); }
     const directory = join(rootPath, lane);
@@ -167,6 +171,7 @@ export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRec
   }
 
   async function readExisting(lane) {
+    network.assertSame();
     const directory = join(rootPath, laneNameOf(lane, reservedLanes));
     try { await io.lstat(directory); } catch (cause) {
       if (cause?.code === 'ENOENT') return null;
@@ -182,7 +187,8 @@ export function createAppendOnlyLanes({ dataDirectory, root, parseRecord, maxRec
     read: (lane) => loadSynced(lane, { create: false }),
     async append(lane, fields) {
       try { return await appendRecord(lane, fields); } catch (error) {
-        throw error instanceof WireError ? error : persistFailed(`a record for lane ${lane} could not be made durable`, error);
+        if (error instanceof WireError || error?.code === 'rig_profile_invalid' || error?.code === 'network_profile_mismatch') throw error;
+        throw persistFailed(`a record for lane ${lane} could not be made durable`, error);
       }
     },
     readExisting,

@@ -2,6 +2,7 @@
 // authority capability and its connection reader, which the host binds through. Under the state lock the host finalizes the
 // port with its binding and effect boundary: the port checks both, loads the key, builds the seller Node wallet over its own
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { join } from 'node:path';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
@@ -180,6 +181,7 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
 export function createSellerWalletSession(options) {
   assertKitOperationAdmitted('createSellerWalletSession');
   checkOptions(options);
+  const network = rememberNetwork();
   const { endpoint, transportAuthority, fetchImpl, signer, loadKeyRecord, approve, approvalMode, journalMode, publications, diagnostics,
     clock = { now: () => Date.now() }, buyerAccess = null, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
   const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl });
@@ -206,11 +208,13 @@ export function createSellerWalletSession(options) {
     return await observeConnectionIdentity(limits) === chainIdentity ? chainIdentity : undefined;
   } });
   const boundAnchor = () => {
+    network.assertSame();
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
     return anchor;
   };
   const boundRunCreate = () => {
+    network.assertWrite();
     if (closed) throw sessionClosed();
     if (finalizedRunCreate === null) throw notFinalized();
     return finalizedRunCreate;
