@@ -53,8 +53,9 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
       return answer({ data: { valid: confirm === 'accept', gas_operation: null, transaction: call.data } });
     }
     if (call.extra === 'broadcastTx') {
-      broadcasts.push(call.data.response.data.transaction.hash);
-      return answer({ message: 'TEST accepted' });
+      const txHash = call.data.response.data.transaction.hash;
+      broadcasts.push(txHash);
+      return new Response(JSON.stringify({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: txHash, disposition: 'mempool' } }), { headers: { 'content-type': 'application/json' } });
     }
     return answer(reads[call.message](call.data));
   };

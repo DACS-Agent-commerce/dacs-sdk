@@ -1174,6 +1174,21 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     return validity;
   }
 
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
+// Whether a broadcast reply is the node's acceptance of `hash`: result 200, no
+// failure reported on any part, at least one hash field naming `hash` and no
+// other hash, and mempool disposition whenever `extra` carries a hash or disposition.
+function broadcastTaken(answer, hash) {
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  const named = [response?.hash, response?.txHash, extra?.hash, extra?.txHash].filter((value) => value !== undefined);
+  if (named.length === 0 || !named.every((value) => value === hash)) return false;
+  if (isPlainObject(extra) && (extra.hash !== undefined || Object.hasOwn(extra, 'disposition')) && extra.disposition !== 'mempool') return false;
+  return true;
+}
+
   // Exactly one SDK broadcast. From here on nothing is retried and a lock no
   // longer changes the answer: the request may already have reached the node.
   async function broadcastOnce(demos, validity, nonce) {
@@ -1189,7 +1204,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       cause = error;
     }
     const status = res && typeof res === 'object' ? res.result : null;
-    if (status === 200) return { hash, nonce, status: 'broadcast_accepted', ...(transport.devnetNative && res.writeProof?.disposition==='included' && res.writeProof.receipt?.hash===hash ? {writeProof:structuredClone(res.writeProof)} : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
+    if (broadcastTaken(res, hash)) return { hash, nonce, status: 'broadcast_accepted', ...(transport.devnetNative && res.writeProof?.disposition==='included' && res.writeProof.receipt?.hash===hash ? {writeProof:structuredClone(res.writeProof)} : {}), evidenceMode: transport.devnetNative ? DEVNET_NATIVE_EVIDENCE_MODE : TRANSPORT_EVIDENCE_MODE };
     // The node's own JSON answer with a 4xx result. The SDK reports transport
     // failures (including relay refusals) as result 500: unknown.
     if (Number.isInteger(status) && status >= 400 && status < 500) {

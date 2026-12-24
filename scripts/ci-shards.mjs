@@ -407,6 +407,7 @@ export const WEIGHTS = {
   client: {
     "scripts/check-imports.test.mjs": 1,
     "scripts/test-layout.test.mjs": 1,
+    "test/accepted-broadcast.test.mjs": 48,
     "test/agreement-context-readback.test.mjs": 1,
     "test/agreement-context-resolver.test.mjs": 1,
     "test/agreement-context-wired.test.mjs": 12,
