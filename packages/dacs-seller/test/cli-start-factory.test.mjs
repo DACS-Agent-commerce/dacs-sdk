@@ -538,8 +538,8 @@ test('a Listing published through listing publish from seller.json signs a purch
   const request = await proposalForInput(actual, w.claim);
   const answer = await agent.receiveProposal(request);
   assert.equal(answer.disposition, 'complete', JSON.stringify(answer));
-  assert.ok(typeof answer.sellerContribution?.signature?.value === 'string');
-  const delivered = producer({ agreement: answer.agreement, listing: published, settlementId: `demos:${'11'.repeat(32)}` });
+  assert.equal(typeof answer.contribution.signature.value, 'string');
+  const delivered = producer({ agreement: { jobId: JOB, listingRef: listingPin(published) }, listing: published, settlementId: `demos:${'11'.repeat(32)}` });
   assert.equal(published.offering.deliverable.expectedSizeBytes, Buffer.byteLength(canonicalize(delivered), 'utf8'));
 });
 
