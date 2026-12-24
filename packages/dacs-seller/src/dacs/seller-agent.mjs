@@ -25,6 +25,7 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
+import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
 import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -265,6 +266,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch(error){if(error.code==='buyer_access_closed')return true;throw error;}
   };
   const claim = effectSigner.claim;
+  const signatureDomainLatch = createSignatureDomainLatch();
+  const readSignatureNetworkInfo = typeof nativeArtifactAnchor?.readNetworkInfo === 'function'
+    ? () => nativeArtifactAnchor.readNetworkInfo()
+    : typeof agreementAnchor?.readNetworkInfo === 'function'
+      ? () => agreementAnchor.readNetworkInfo()
+      : typeof anchors?.readNetworkInfo === 'function'
+        ? () => anchors.readNetworkInfo()
+        : null;
   const nativeEvidence = nativePaymentEvidenceConfig(nativePaymentEvidence);
   const deliveryContext = demDeliveryContextConfig(demDeliveryContext);
   // The agent's one Vet mode (default counterparty): the host composes it, and it
@@ -1189,9 +1198,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const projection = signedProjection ?? session.agreementSignedProjection;
     let candidate;
     if (early) {
+      let domain = BARE_HASH_DOMAIN;
+      if (readSignatureNetworkInfo !== null) {
+        try { domain = signatureDomainLatch.observe(await readSignatureNetworkInfo()); }
+        catch (error) { throw new SellerAgentError('substrate_unavailable', 'SR-2 signature domain is unavailable', 503, { cause: error }); }
+      }
       try {
         candidate = await verifySignatureAgreement(signatureAgreement, session, contributionVerifier);
-        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy);
+        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy, { domain });
       }
       catch (error) { throw new SellerAgentError('signature_agreement_invalid', String(error.message).slice(0, 240),422,{cause:error}); }
     }
