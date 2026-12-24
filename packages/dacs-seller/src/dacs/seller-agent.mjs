@@ -1,3 +1,4 @@
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createFixtureSettlement } from './fixture-settlement.mjs';
 import { operatorBuyerAccessConfig } from '../devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor } from '../devnet-demo/create-pass.mjs';
@@ -225,6 +226,7 @@ export function buildReport({ agreement, listing, settlementId }) {
 const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
 export async function createSellerAgent({ effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null }) {
   assertKitOperationAdmitted('createSellerAgent');
+  const network = rememberNetwork();
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
   if (typeof simulatedFixture !== 'boolean') throw new TypeError('simulatedFixture must be true or false');
@@ -591,7 +593,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
     : 'source-native-one-node-delivery; fixture Vet/Listing/commitment remain';
-  const persist = (session) => { durable?.saveSession(session); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
+  const persist = (session) => { network.assertWrite(); durable?.saveSession(session); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
   // The seller-state lock, checked last before an effect that leaves through
   // another journal: as the native publisher's authorize hook (called under its
   // address lock with nothing awaited before the CREATE intent), as its
@@ -605,7 +607,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const transportAuthority = new AsyncLocalStorage();
   const heldFor = (jobId) => {
     const transport = transportAuthority.getStore();
-    return () => { transport?.check(); assertSettlementCredit(jobId); return durable ? durable.assertHeld(jobId) : true; };
+    return () => { network.assertWrite(); transport?.check(); assertSettlementCredit(jobId); return durable ? durable.assertHeld(jobId) : true; };
   };
   // The pass of a job's native CREATE: heldFor's predicates and the lane's retained revision (`revisionOf` the job's current
   // session must still give `expected`), asked last before the CREATE is signed and before each transmission.
@@ -2022,6 +2024,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
 
   function nativeEvidenceResponse(work, delivery) {
+    network.assertWrite();
     assertSettlementCredit(work.intake.jobId);
     return { status: 'payment-evidenced', settlementId: work.intake.settlementId, evidenceAddress: work.address,
       evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt, signedProjection: retainedNativeEvidenceProjection(work),
@@ -2326,6 +2329,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (intake.reason === AMOUNT_UNREADABLE) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'indeterminate' ? { status: 'indeterminate', reason: intake.reason } : refusedPayment(intake, hash, jobId) };
+      network.assertWrite();
       paymentVerified = true;
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
@@ -2343,6 +2347,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       session.stage = 'native-payment-evidence-held'; persist(session);
       return { work };
     } catch (error) {
+      if (error?.code === 'network_profile_mismatch' || error?.code === 'rig_profile_invalid') { delete session.nativeEvidenceWork; throw error; }
       if (durable.loadSession(jobId)?.nativeEvidenceWork) throw error;
       delete session.nativeEvidenceWork;
       const cause = typeof error?.code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(error.code) ? error.code : step==='evidence-signing'?'evidence-signing-failed':'unclassified';

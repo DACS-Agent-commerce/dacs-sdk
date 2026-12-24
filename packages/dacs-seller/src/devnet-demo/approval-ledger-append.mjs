@@ -1,5 +1,6 @@
 import { closeSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readSync, statSync, writeSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
+import { assertRigWrite, stampEvidence } from '@kynesyslabs/dacs/rig';
 
 const NEWLINE=0x0a;
 // Whether a non-empty ledger of `size` bytes ends without a newline, read from its last byte alone.
@@ -32,12 +33,13 @@ export function assertApprovalLedgerDirectoryCreatable(evidencePath){
  * The caller serializes ledger transactions. Throws on read, write or sync failure: a failed write leaves
  * the ledger as it was, a failed sync leaves the complete line for a retry to sync. */
 export function appendApprovalLedgerLine(evidencePath,row){
+  assertRigWrite();
   const path=resolve(evidencePath);
   try{mkdirSync(dirname(path),{mode:0o700});}catch(error){if(error.code!=='EEXIST')throw error;}
   const descriptor=openSync(path,'a+',0o600);
   try{
     const size=fstatSync(descriptor).size;
-    const bytes=Buffer.from(`${endsMidLine(descriptor,size)?'\n':''}${JSON.stringify(row)}\n`);
+    const bytes=Buffer.from(`${endsMidLine(descriptor,size)?'\n':''}${JSON.stringify(stampEvidence(row))}\n`);
     // Nothing else appends under the caller's lock, so a failed write is undone to
     // the size it started at: the caller sees the original error and the ledger
     // holds no partial line. Should the undo itself fail, the original error

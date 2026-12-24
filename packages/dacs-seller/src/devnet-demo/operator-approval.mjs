@@ -1,3 +1,5 @@
+import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
 import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -118,7 +120,7 @@ export function parsePolicyLedger(text){
   try{for(const line of text.split('\n')){
     lineNumber++;
     if(!line.trim())continue;
-    const row=JSON.parse(line),first=!seenEntry;seenEntry=true;
+    const row=readEvidence(JSON.parse(line)),first=!seenEntry;seenEntry=true;
     if(row?.format===SELLER_LEDGER_HEADER_FORMAT){
       if(header||!first||!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
       header=row;continue;
@@ -589,10 +591,11 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // reason), the ids of its sign line once appended (signIds) and once retained (reservation). A record is
   // forgotten only once the ledger shows what it holds ended (endRecord, completeReservation). open: the attempt
   // and reservation ids this process still owns (reconcile keeps them unless inclusion proves them spent).
+  const network=rememberNetwork();
   const records=new Map(),open=new Set();
   const STOPPED=Symbol('stopped');
   let stopped=false,idle=null;const pauses=new Set(),flights=new Set(),halt=new AbortController();
-  const live=()=>{if(stopped)throw stoppedError(APPROVAL_STOPPED);};
+  const live=()=>{if(stopped)throw stoppedError(APPROVAL_STOPPED);network.assertWrite();};
   const fly=(flight)=>{
     const forget=()=>{flights.delete(flight);};
     flights.add(flight);flight.then(forget,forget);
@@ -620,6 +623,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       try{await cutTornContextLine(evidencePath);const snapshot=await readPolicyLedger(evidencePath);live();return snapshot;}
       catch(error){
         if(stopped)throw stoppedError(LEDGER_STOPPED);
+        if(error?.message==='network_profile_mismatch'||error?.code==='network_profile_mismatch'||error?.code==='rig_profile_invalid')throw error;
         if(waited%Math.max(1,Math.ceil(60_000/ledgerRetryMs))===0)process.stderr.write(`seller-policy-ledger unreadable: ${JSON.stringify(sellerDiagnostic('seller_policy_ledger_unreadable',{jobId:request?.content?.jobId,ledgerLine:error?.ledgerLine}))}\n`);
         await pause();
       }
@@ -789,6 +793,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   };
   // Exact manual approval of one request: the operator's answer, recorded with the exact bytes it approved.
   const decideManually=async(request,attemptId,waiverId=null)=>{
+    live();
     const declared=declaredOs(request);
     if(request?.method!=='sendTransaction'||declared===null||declared>BigInt(maxTotalOs))return false;
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
@@ -1198,7 +1203,7 @@ const PAYMENT_EVIDENCE_CREATE_KIND='payment-evidence-storage-create';
 const isPaymentEvidence=(request)=>{
   const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
   return (adapter||c?.kind===SETTLEMENT_EVIDENCE_KIND)&&c.artifactKind==='SettlementEvidence'&&exact(request,REQUEST_KEYS)
-    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS)&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
+    &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...(hasRigReference(c)?['referenceBlock']:[])])&&(!adapter||exact(c.debit,PAYMENT_EVIDENCE_DEBIT_KEYS));
 };
 const WRITE_KINDS=new Map([
   ['CompositeVerificationRecord',{kind:DEVNET_DEMO_ARTIFACT_KIND,
@@ -1261,11 +1266,20 @@ function admittedJson(text){
 // The request as the packaged wallet shows it, before any member is used:
 // exact members, this seller's wallet and network, and well-typed coordinates.
 // purpose, evidence, sending and debit.note are display text.
+// Only a selected rig CREATE can carry referenceBlock, pinned to the active rig genesis.
+function hasRigReference(c){
+  return Number.isSafeInteger(c?.referenceBlock) && c.referenceBlock>=0
+    && typeof c.chainIdentity==='string' && activeRig()?.chain.genesisHash===c.chainIdentity;
+}
 // With {listing:true} the request is a Listing's, which belongs to no job and names `listing:<listingId>` instead.
 function requestShapeValid(request,policy,{listing=false}={}){
   const c=request?.content,adapter=c?.kind===PAYMENT_EVIDENCE_CREATE_KIND;
+  const extra=[...(hasRigReference(c)?['referenceBlock']:[]),
+    ...(c?.kind===DEVNET_DEMO_ARTIFACT_KIND&&Number.isSafeInteger(c.signatureChainId)&&c.signatureChainId>=0
+      &&(!activeRig()||c.signatureChainId===activeRig().signatureChainId)?['signatureChainId']:[]),
+    ...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])];
   return exact(request,REQUEST_KEYS)&&request.method==='sendTransaction'&&request.address===policy.address&&typeof request.purpose==='string'
-    &&exact(c,adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:[...REQUEST_CONTENT_KEYS,...(c?.artifactKind==='Deliverable'?['deliveryBinding']:[])])&&c.action===CREATE_ACTION
+    &&exact(c,[...(adapter?PAYMENT_EVIDENCE_CONTENT_KEYS:REQUEST_CONTENT_KEYS),...extra])&&c.action===CREATE_ACTION
     &&(listing?c.artifactKind==='Listing'&&typeof c.jobId==='string'&&c.jobId.startsWith('listing:'):KINDS.has(c.artifactKind)&&isCanonicalJobId(c.jobId))&&c.owner===policy.seller&&c.wallet===policy.address
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
     &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
@@ -1459,8 +1473,11 @@ export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
+  const reference=hasRigReference(r);
   const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
   if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
+  if(reference&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
+  if(Object.hasOwn(r,'referenceBlock')&&r.kind!==PAYMENT_EVIDENCE_CREATE_KIND&&!reference)return null;
   if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
   if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity

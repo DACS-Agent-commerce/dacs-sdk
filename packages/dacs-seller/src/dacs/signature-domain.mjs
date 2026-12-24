@@ -5,6 +5,8 @@
 // yet included, is judged by that block number alone. An answer that cannot be read
 // gives no domain, and no caller can name a chain-bound one. A verifier given no node
 // answer at all uses BARE_HASH_DOMAIN.
+import { activeRig } from '@kynesyslabs/dacs/rig';
+
 const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1';
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -18,6 +20,10 @@ readFromNode.add(BARE_HASH_DOMAIN);
 
 function unreadable(message) {
   return Object.assign(new Error(`the node's getNetworkInfo answer ${message}`), { code: 'signature_domain_unreadable' });
+}
+
+function matchesRigDomain(rig, { chainId, activationHeight }) {
+  return Object.is(chainId, rig.signatureChainId) && Object.is(activationHeight, rig.signatureDomainActivationHeight);
 }
 
 /**
@@ -41,7 +47,9 @@ export function signatureDomainFromNetworkInfo(info) {
     chainId = info.chainId;
     activationHeight = fork.activationHeight;
   }
+  const rig = activeRig();
   const domain = Object.freeze({ chainId, activationHeight });
+  if (rig && !matchesRigDomain(rig, domain)) throw unreadable('differs from the rig signature domain');
   readFromNode.add(domain);
   return domain;
 }
@@ -57,8 +65,16 @@ export function signatureDomainFromNetworkInfo(info) {
 export function transactionSignatureMessage(domain, hash, blockNumber) {
   if (!readFromNode.has(domain) || typeof hash !== 'string' || !TRANSACTION_HASH.test(hash)) return null;
   if (blockNumber !== undefined && !safeCount(blockNumber)) return null;
+  const rig = activeRig();
+  if (rig && (!matchesRigDomain(rig, domain) || (blockNumber !== undefined && blockNumber < domain.activationHeight))) return null;
   if (domain.chainId === null || (blockNumber !== undefined && blockNumber < domain.activationHeight)) return hash;
   return `${SIGNATURE_DOMAIN_PREFIX}:${domain.chainId}:${hash}`;
+}
+
+/** Return the signing message for a transaction hash under the active rig domain, or the bare hash when unselected. */
+export function selectedTransactionMessage(hash) {
+  const rig = activeRig();
+  return rig ? `${SIGNATURE_DOMAIN_PREFIX}:${rig.signatureChainId}:${hash}` : hash;
 }
 
 /** Throws TypeError when `options` names a `signatureChainId`: the node's answer is the only source of the domain. */
