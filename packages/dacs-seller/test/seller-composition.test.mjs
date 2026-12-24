@@ -251,7 +251,7 @@ test('the retained local pin view counts distinct stage-5 pins by canonical byte
   const signer = await mnemonicSigner();
   const publish = (directory, listingId, listing = fixtureListing(signer, { listingId, now: T0 })) => publishListingStage(directory, listingId, 5, { origin: 'adopted', listing,
     logicalAddress: logicalListingAddress(listing), listingVersion: listing.listingVersion, reference: { nativeAddress: 'TEST-native', transactionRef: { value: 'a'.repeat(64) } },
-    signedProjection: null, contentHash: contentHash(listing), observedAt: T0 }).then(() => listing);
+    signedProjection: { TEST: 'projection' }, contentHash: contentHash(listing), observedAt: T0 }).then(() => listing);
   const directory = privateDataDirectory(t);
   assert.deepEqual(await composition.readRetainedListingPins(directory), new Set(), 'no listing directory is an empty view');
   const listings = [await publish(directory, 'TEST-a'), await publish(directory, 'TEST-b')];

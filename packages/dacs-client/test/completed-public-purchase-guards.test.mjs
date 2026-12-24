@@ -243,3 +243,60 @@ test("a lost payment answer never authorizes another payment after restart", asy
   assert.equal(w.events.attempts, 1);
   assert.equal(w.events.permits.length, 2);
 });
+
+test("a payment withheld before sending can be cancelled and a second purchase pays once, while a payment that may have been sent stays blocked", async t => {
+  await guardRow(t, 'signed and withheld before sending', async w => {
+    w.withholdPayment();
+    await assert.rejects(drive(w.inputs), { code: 'payment_unresolved' });
+    const first = w.operation(), withheldHash = w.events.withheldHash;
+    assert.equal(first.status, 'payment_handoff');
+    assert.equal(w.counts().payments, 0);
+    await w.nextListing();
+    await assert.rejects(drive(w.inputs), { code: 'unresolved_payment' });
+    const ended = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+    assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
+    const second = await drive(w.inputs);
+    assert.notEqual(second.jobId, first.terms.protocol.jobId);
+    assert.notEqual(w.operation().id, first.id);
+    assert.equal(w.operation().status, 'settled_verified');
+    assert.equal(second.transcript.deliverable.status, 'delivered');
+    assert.equal(w.counts().payments, 1);
+    assert.ok(w.node.applied.has(second.transcript.paymentTxHash));
+    assert.ok(!w.node.applied.has(withheldHash));
+  });
+
+  await guardRow(t, 'signed and withheld under a lease that later ends', async w => {
+    w.withholdPayment({ claimMs: 1000 });
+    await assert.rejects(drive(w.inputs), { code: 'payment_recovery_uncertain' });
+    const first = w.operation(), withheldHash = w.events.withheldHash;
+    assert.equal(first.status, 'payment_uncertain');
+    assert.equal(w.counts().payments, 0);
+    const held = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+    assert.deepEqual([held.cancelled, held.operation.status], [false, 'payment_uncertain']);
+    w.advanceTime(1001);
+    await w.nextListing();
+    await assert.rejects(drive(w.inputs), { code: 'unresolved_payment' });
+    const ended = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+    assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
+    const second = await drive(w.inputs);
+    assert.notEqual(second.jobId, first.terms.protocol.jobId);
+    assert.notEqual(w.operation().id, first.id);
+    assert.equal(w.operation().status, 'settled_verified');
+    assert.equal(second.transcript.deliverable.status, 'delivered');
+    assert.equal(w.counts().payments, 1);
+    assert.ok(w.node.applied.has(second.transcript.paymentTxHash));
+    assert.ok(!w.node.applied.has(withheldHash));
+  });
+
+  await guardRow(t, 'confirmation started before the wallet failed', async w => {
+    w.withholdPayment({ passes: [['p1', 'signed'], ['p1', 'confirm-started']] });
+    await assert.rejects(drive(w.inputs), { code: 'payment_recovery_uncertain' });
+    const first = w.operation();
+    assert.equal(first.status, 'payment_uncertain');
+    await w.nextListing();
+    const refused = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+    assert.deepEqual([refused.cancelled, refused.operation.status], [false, 'payment_uncertain']);
+    await assert.rejects(drive(w.inputs), { code: 'unresolved_payment' });
+    assert.equal(w.counts().payments, 0);
+  });
+});

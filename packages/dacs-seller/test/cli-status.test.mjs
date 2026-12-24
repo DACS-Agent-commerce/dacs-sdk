@@ -30,6 +30,7 @@ const { CONFIG_MAX_BYTES, SELLER_CONFIG_FILE, SELLER_KEY_FILE } = await import('
 const { REPORT_DIRECTORY_MAX_ENTRIES, REPORT_FILE_MAX_BYTES, STATUS_ROW_LIMIT, readBoundedFile } = await import('../src/cli/report-limits.mjs');
 const { MAX_RECORD_BYTES } = await import('../src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await import('../src/dacs/operation-suspension.mjs');
+const { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck } = await import('../src/dacs/payments-to-check.mjs');
 const { leaseFile, PROCESS_NAMESPACE } = await import('../src/dacs/process-lease.mjs');
 const { HOLDER_LEASE_PROBE_MAX_BYTES, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 
@@ -39,7 +40,8 @@ const CHILD_TIMEOUT_MS = 60_000;
 const LOCK_FORMAT = 'dacs-seller-state-lock/v2';
 // A read that returns at most this many bytes, standing for a file system that answers short reads.
 const SHORT_READ_BYTES = 64;
-const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none'];
+const NO_PAYMENTS = ['payments-to-check: ok', '  none'];
+const FRESH = ['guard: on', 'kill: absent', 'suspensions: ok', '  none', 'lock: absent', 'approvals: ok', '  none', ...NO_PAYMENTS];
 const host = /^[A-Za-z0-9._:/-]{1,128}$/.test(hostname()) ? hostname() : JSON.stringify(hostname());
 
 const sink = () => { const out = { text: '' }; out.write = (chunk) => { out.text += chunk; return true; }; return out; };
@@ -49,11 +51,16 @@ const suspensionsRoot = (dataDirectory) => join(dataDirectory, 'effects', 'suspe
 const suspend = (dataDirectory, operationId) => createOperationSuspensions({ dataDirectory, now: Date.now }).suspend({ operationId, cause: 'seller_stopped', boundary: 'EB2' });
 const suspensionRow = (operationId) => `  ${operationId} suspended cause=seller_stopped boundary=EB2 acknowledged=yes`;
 
-/** Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines }`. */
+const RECORD_LINE = /^(?:deployment-record: | {2}Paid orders )/;
+/**
+ * Runs `dacs-seller status` through main in this process: `{ status, stdout, stderr, lines, record }`. `record` is the deployment
+ * record's section, which depends on the date, and `lines` every other line.
+ */
 async function status(dataDirectory) {
   const stdout = sink(), stderr = sink();
   const code = await main(['status', '--data-dir', dataDirectory], { stdout, stderr });
-  return { status: code, stdout: stdout.text, stderr: stderr.text, lines: stdout.text.split('\n').filter((line) => line !== '') };
+  const all = stdout.text.split('\n').filter((line) => line !== '');
+  return { status: code, stdout: stdout.text, stderr: stderr.text, lines: all.filter((line) => !RECORD_LINE.test(line)), record: all.filter((line) => RECORD_LINE.test(line)) };
 }
 
 /** A private parent and its data directory, made by init unless `init` is false: `{ parent, dataDirectory }`. */
@@ -113,7 +120,7 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
 
   const running = await status(world.dataDirectory);
   assert.equal(running.status, 0, running.stderr);
-  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows]);
+  assert.deepEqual(running.lines.filter((line) => !line.startsWith('lock: ')), ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', '  none', 'approvals: ok', ...askRows, ...NO_PAYMENTS]);
   assert.equal(running.lines[4].replace(/ age=\d+s /, ' age=<n>s '), `lock: held host=${host} pid=${child.pid} age=<n>s liveness=live`);
   assert.notEqual(child.pid, process.pid, 'the holder is the start child, not this process');
 
@@ -123,13 +130,13 @@ test('status reports guard, KILL, lock holder and pending asks, while start runs
   await suspend(world.dataDirectory, 'TEST-operation');
   const stopped = await status(world.dataDirectory);
   assert.equal(stopped.status, 0, stopped.stderr);
-  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows]);
+  assert.deepEqual(stopped.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok', ...askRows, ...NO_PAYMENTS]);
 });
 
 test('status opens every store read-only and creates no file, before init too', async (t) => {
   const { parent, dataDirectory } = await seller(t, { init: false });
   const before = snapshotTree(parent);
-  assert.deepEqual(await status(dataDirectory), { status: 1, stdout: '', stderr: '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n', lines: [] });
+  assert.deepEqual(await status(dataDirectory), { status: 1, stdout: '', stderr: '{"code":"seller_data_directory_unavailable","reason":"ENOENT"}\n', lines: [], record: [] });
   assert.deepEqual(snapshotTree(parent), before, 'no data directory was created');
 
   await runInit({ dataDirectory, identity: identityDouble(), stdout: sink() });
@@ -148,7 +155,7 @@ test('status opens every store read-only and creates no file, before init too', 
   const used = await readOnlyStatus(t, parent, dataDirectory);
   assert.equal(used.run.status, 0, used.run.stderr);
   assert.deepEqual(used.run.lines, ['guard: on', 'kill: present{kill-present}', 'suspensions: ok', suspensionRow('TEST-operation'), 'lock: absent', 'approvals: ok',
-    `  ask ${ask.slice(0, -'.json'.length)} age=0s`]);
+    `  ask ${ask.slice(0, -'.json'.length)} age=0s`, ...NO_PAYMENTS]);
   assert.deepEqual(used.spy.sqliteOpens(), [], 'no lock file, so no lease was probed');
 
   const unguarded = snapshotTree(parent);
@@ -179,7 +186,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
   const at = (name) => rows.lines.indexOf(`${name}: ok`);
   assert.equal(rows.lines[at('suspensions') + STATUS_ROW_LIMIT + 1], '  ... and 2 more');
   assert.equal(rows.lines[at('approvals') + STATUS_ROW_LIMIT + 1], '  ... and 3 more');
-  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2), 'guard, kill, lock and two full sections, each with its count');
+  assert.equal(rows.lines.length, 3 + 2 * (STATUS_ROW_LIMIT + 2) + NO_PAYMENTS.length, 'guard, kill, lock, two full sections, each with its count, and no payment');
 
   const lockPath = join(dataDirectory, SELLER_STATE_LOCK_FILE);
   writeFileSync(lockPath, 'x'.repeat(REPORT_FILE_MAX_BYTES + 1));
@@ -191,7 +198,7 @@ test('status shows at most STATUS_ROW_LIMIT rows per section with an elided coun
     mkdirSync(join(suspensionsRoot(dataDirectory), createHash('sha256').update(`TEST-empty-lane-${index}`).digest('hex')), { mode: 0o700 });
   }
   const over = await status(dataDirectory);
-  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}']);
+  assert.deepEqual(over.lines, ['guard: on', 'kill: absent', 'suspensions: incomplete{report_limit_exceeded}', 'lock: absent', 'approvals: incomplete{report_limit_exceeded}', ...NO_PAYMENTS]);
 
   assert(PROCESS_NAMESPACE?.boot && PROCESS_NAMESPACE.start, 'TEST requires Linux boot identity');
   const leaseId = randomUUID(), lease = leaseFile(dataDirectory, leaseId);
@@ -334,6 +341,84 @@ test('status shows the suspensions section unreadable, with no rows, when a susp
   for (const run of [corrupt, foreign]) assert.equal(run.lines.includes('suspensions: ok'), false);
 });
 
+const paymentsDirectory = (dataDirectory) => join(dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY);
+const jobIdAt = (index) => `01K${String(index).padStart(23, '0')}`;
+const txHashAt = (index) => createHash('sha256').update(`TEST-transfer-${index}`).digest('hex');
+test('status shows when the deployment record ends, and after it that paid orders are kept until the seller is updated and nobody pays again', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const { payload } = JSON.parse(readFileSync(new URL('../vectors/testnet-records/deployment-record.json', import.meta.url), 'utf8'));
+  const end = payload.observedAt + 30 * 86_400_000, ends = new Date(end).toISOString();
+  let now = end;
+  t.mock.method(Date, 'now', () => now);
+  assert.deepEqual((await status(dataDirectory)).record, [`deployment-record: ok ends=${ends}`]);
+  now = end + 1;
+  const { status: code, record } = await status(dataDirectory);
+  assert.deepEqual([code, record], [0, [`deployment-record: ended ends=${ends}`,
+    "  Paid orders that are not delivered yet are kept and wait for this seller's update. Install the newer release and run start again. Buyers do not pay again."]]);
+});
+
+const paymentsOf = (run) => run.lines.slice(run.lines.findIndex((line) => line.startsWith('payments-to-check: ')));
+
+test('status lists the payments to check oldest first with their order, transfer, code and ages, and only reads them', async (t) => {
+  const { parent, dataDirectory } = await seller(t);
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), NO_PAYMENTS, 'no directory is no payment');
+  const directory = paymentsDirectory(dataDirectory), now = Date.now();
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), NO_PAYMENTS, 'an empty directory is no payment');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  await recordPaymentToCheck({ directory, jobId: jobIdAt(1), txHash: txHashAt(1), at: now - 90_500 });
+  await recordPaymentToCheck({ directory, jobId: jobIdAt(2), txHash: txHashAt(2), at: now - 7_200_500 });
+  await recordPaymentToCheck({ directory, jobId: jobIdAt(2), txHash: txHashAt(2), at: now - 5_500 });
+  const [name] = readdirSync(directory);
+  writeFileSync(join(directory, `${name}.${process.pid}.${'0a'.repeat(6)}.tmp`), '{');
+  const { run } = await readOnlyStatus(t, parent, dataDirectory);
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(paymentsOf(run), ['payments-to-check: ok',
+    `  order ${jobIdAt(2)} tx=${txHashAt(2)} code=demos-amount-unreadable first-seen=7200s last-seen=5s`,
+    `  order ${jobIdAt(1)} tx=${txHashAt(1)} code=demos-amount-unreadable first-seen=90s last-seen=90s`]);
+});
+
+test('status shows at most STATUS_ROW_LIMIT payments to check with the count of the rest, marks an order at its limit, and is incomplete past the directory bound', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const directory = paymentsDirectory(dataDirectory), now = Date.now();
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (let index = 0; index <= PAYMENTS_PER_ORDER; index += 1) await recordPaymentToCheck({ directory, jobId: jobIdAt(0), txHash: txHashAt(index), at: now - 60_000 });
+  for (let index = 1; index <= STATUS_ROW_LIMIT; index += 1) await recordPaymentToCheck({ directory, jobId: jobIdAt(index), txHash: txHashAt(100 + index), at: now });
+  const rows = paymentsOf(await status(dataDirectory));
+  assert.equal(rows.length, STATUS_ROW_LIMIT + 2);
+  assert.equal(rows.at(-1), `  ... and ${PAYMENTS_PER_ORDER} more`);
+  assert.equal(rows.filter((row) => row.startsWith(`  order ${jobIdAt(0)} `) && row.endsWith(' order-limit-reached')).length, PAYMENTS_PER_ORDER);
+  assert.equal(rows.filter((row) => row.endsWith(' order-limit-reached')).length, PAYMENTS_PER_ORDER, 'no other order is at its limit');
+  for (let index = readdirSync(directory).length; index <= REPORT_DIRECTORY_MAX_ENTRIES; index += 1) writeFileSync(join(directory, `${txHashAt(index)}.json`), '{}');
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: incomplete{report_limit_exceeded}']);
+});
+
+test('status shows the payments section unreadable, with no rows, for a directory or a record it cannot read', async (t) => {
+  const { dataDirectory } = await seller(t);
+  const directory = paymentsDirectory(dataDirectory);
+  mkdirSync(join(directory, '..'), { recursive: true, mode: 0o700 });
+  writeFileSync(directory, '');
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: unreadable{not-directory}']);
+  rmSync(directory);
+  await recordPaymentToCheck({ directory, jobId: jobIdAt(1), txHash: txHashAt(1), at: Date.now() });
+  const [name] = readdirSync(directory), saved = JSON.parse(readFileSync(join(directory, name), 'utf8'));
+  const [payment] = saved.payments;
+  const invalid = { 'not JSON': '{', 'another order': JSON.stringify({ ...saved, jobId: jobIdAt(2) }), 'no payment': JSON.stringify({ ...saved, payments: [] }),
+    'another code': JSON.stringify({ ...saved, payments: [{ ...payment, code: 'demos-unavailable' }] }),
+    'a hash with a line break': JSON.stringify({ ...saved, payments: [{ ...payment, txHash: `${payment.txHash}\n` }] }),
+    'a last time before the first': JSON.stringify({ ...saved, payments: [{ ...payment, lastSeenAt: payment.firstSeenAt - 1 }] }),
+    'one transfer twice': JSON.stringify({ ...saved, payments: [payment, payment] }), 'an unknown field': JSON.stringify({ ...saved, paid: true }) };
+  for (const [label, text] of Object.entries(invalid)) {
+    writeFileSync(join(directory, name), text);
+    assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: unreadable{record-invalid}'], label);
+  }
+  writeFileSync(join(directory, name), 'x'.repeat(REPORT_FILE_MAX_BYTES + 1));
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: incomplete{report_limit_exceeded}']);
+  rmSync(join(directory, name));
+  writeFileSync(join(directory, 'stray'), '');
+  assert.deepEqual(paymentsOf(await status(dataDirectory)), ['payments-to-check: unreadable{record-invalid}']);
+});
+
 test('the status spy records node:sqlite opens through ESM and require in order', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const spy = installStatusReadSpy();
@@ -375,4 +460,40 @@ test('the status spy excludes imports and database opens outside its window', as
   new Database(':memory:').close();
   spy.restore();
   assert.deepEqual(spy.sqliteOpens(), [{ path: ':memory:', readonly: false }]);
+});
+
+test('preloading count-database-opens with --import records static node:sqlite and better-sqlite3 opens', () => {
+  const countOpensUrl = new URL('./helpers/count-database-opens.mjs', import.meta.url).href;
+  const script = `
+    import Database from 'better-sqlite3';
+    import { createRequire } from 'node:module';
+    import { DatabaseSync } from 'node:sqlite';
+    import { databaseOpens } from ${JSON.stringify(countOpensUrl)};
+    new DatabaseSync(':memory:').close();
+    new DatabaseSync(':memory:', { readOnly: true }).close();
+    const deferred = new DatabaseSync(':memory:', { open: false });
+    const beforeDeferredOpen = databaseOpens.length;
+    deferred.open();
+    deferred.close();
+    const { DatabaseSync: Required } = createRequire(import.meta.url)('node:sqlite');
+    const fromRequire = new Required(':memory:', { readOnly: true });
+    const sameConstructor = fromRequire instanceof DatabaseSync;
+    fromRequire.close();
+    new Database(':memory:').close();
+    process.stdout.write(JSON.stringify({ beforeDeferredOpen, sameConstructor, opens: databaseOpens }));
+  `;
+  const child = spawnSync(process.execPath, [`--import=${countOpensUrl}`, '--input-type=module', '-e', script],
+    { cwd: packageDirectory, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), {
+    beforeDeferredOpen: 2,
+    sameConstructor: true,
+    opens: [
+      { path: ':memory:', readonly: false },
+      { path: ':memory:', readonly: true },
+      { path: ':memory:', readonly: false },
+      { path: ':memory:', readonly: true },
+      { path: ':memory:', readonly: false },
+    ],
+  });
 });

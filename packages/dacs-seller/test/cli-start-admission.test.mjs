@@ -13,8 +13,9 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
-const { serveStorageProgram, startWorld } = await import('./helpers/cli-start-world.mjs');
+const { startWorld } = await import('./helpers/cli-start-world.mjs');
 const { packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
@@ -282,7 +283,8 @@ function changedCopy(world, [from, to]) {
 
 /**
  * Puts on `world`'s fixture node the seller's signed revocation marker of its Listing, in a CREATE the seller signed on its
- * port's own transport `binding`, as a TP-1 node holds it once confirmed. Resolves the marker program's storage address.
+ * port's own transport `binding`, in richer answers than a TP-1 node gives: the transaction in the form it was signed in, and a
+ * program that names it. The marker reader holds no signed CREATE to compare. Resolves the marker program's storage address.
  */
 async function serveRevokedMarker(world, binding) {
   const { signer, node } = world, pin = listingPin(world.listing);
@@ -295,9 +297,16 @@ async function serveRevokedMarker(world, binding) {
   tx.content.data[1].metadata = { logicalAddress, artifactKind: 'RevocationMarker', contentHash: contentHash(marker), envelopeHash: sha256Hex(canonicalize(marker)), networkBinding: binding };
   tx.hash = sha256Hex(JSON.stringify(tx.content));
   tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
-  node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
-  serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(marker),
-    metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  node.applied.set(tx.hash, tx);
+  const answerOthers = node.intercept;
+  node.intercept = async (row) => {
+    const call = row.body?.params?.[0];
+    if (row.body === null && new URL(row.url).pathname === `/storage-program/${storageAddress}`) {
+      return nodeAnswer({ ...nodeStorageAnswer(tx), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+    }
+    if (call?.message === 'getTxByHash' && call.data.hash === tx.hash) return nodeAnswer({ result: 200, response: { ...tx, status: 'confirmed', blockNumber: 1 } });
+    return answerOthers(row);
+  };
   return storageAddress;
 }
 

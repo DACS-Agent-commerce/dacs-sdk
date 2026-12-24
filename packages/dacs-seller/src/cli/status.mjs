@@ -1,10 +1,13 @@
 // `dacs-seller status`: the operator's read-only view of a seller data directory. It shows the operation guard, the KILL file,
-// the recorded suspensions, the state lock's holder and the pending approval asks. The suspensions come from the suspension
-// store's own report; every other file and directory it reads is bounded before it is parsed. A source over its bound shows as
-// incomplete and an unreadable one as unreadable, never as healthy.
+// the recorded suspensions, the state lock's holder, the end of the package's deployment record, the pending approval asks and the
+// reported payments a person has to check.
+// The suspensions come from the suspension store's own report; every other file and directory it reads is bounded before it is
+// parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
+import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
+import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
@@ -25,6 +28,9 @@ const UUID_V4 = '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]
 const ASK_NAME = new RegExp(`^(${UUID_V4})\\.json$`);
 const ASK_TEMPORARY_NAME = new RegExp(`^${UUID_V4}\\.json\\.\\d+\\.[0-9a-f]{12}\\.tmp$`);
 const PENDING_ASKS = ['approvals', 'pending'];
+// Payments to check: one record per order, and the synced temporary a write in flight or a crash leaves beside it.
+const PAYMENT_RECORDS = ['seller', PAYMENTS_TO_CHECK_DIRECTORY];
+const PAYMENT_TEMPORARY_NAME = /^[0-9a-f]{64}\.json\.\d+\.[0-9a-f]{12}\.tmp$/;
 
 const escapeRawControls = (json) => [...json].map((character) => {
   const code = character.charCodeAt(0);
@@ -72,6 +78,14 @@ async function lockSection(dataDirectory, now) {
   return [header('lock', state, [...fields, ['liveness', text(liveness)]])];
 }
 
+// The end of the package's deployment record. Past it the seller writes nothing on chain, so the row says what happens to paid orders.
+async function deploymentRecordSection(now) {
+  const end = await packagedDeploymentRecordEnd(), fields = [['ends', text(new Date(end).toISOString())]];
+  if (now <= end) return [header('deployment-record', 'ok', fields)];
+  return [header('deployment-record', 'ended', fields), "  Paid orders that are not delivered yet are kept and wait for this seller's update."
+    + ' Install the newer release and run start again. Buyers do not pay again.'];
+}
+
 // One ask row; its age is the entry's modification time, read without opening it.
 async function askRow(directory, name, now) {
   let age = 'unknown';
@@ -92,6 +106,30 @@ async function approvalsSection(dataDirectory, now) {
   return listSection('approvals', rows, asks.length);
 }
 
+const paymentRow = (payment, now) => [`order ${payment.jobId}`, `tx=${payment.txHash}`, `code=${payment.code}`, `first-seen=${ageOf(now, payment.firstSeenAt)}`,
+  `last-seen=${ageOf(now, payment.lastSeenAt)}`, ...(payment.orderFull ? ['order-limit-reached'] : [])].join(' ');
+
+// The payments of every order's record, oldest first. A record that is not valid, or an entry that is none, makes the section unreadable.
+async function paymentsSection(dataDirectory, now) {
+  const name = 'payments-to-check', directory = join(dataDirectory, ...PAYMENT_RECORDS);
+  const listed = await readBoundedDirectory(directory);
+  if (listed.state === 'missing') return listSection(name, []);
+  if (listed.state !== 'ok') return boundedFailure(name, listed);
+  const payments = [];
+  for (const entry of listed.entries) {
+    if (entry.kind === 'file' && PAYMENT_TEMPORARY_NAME.test(entry.name)) continue;
+    const read = await readBoundedFile(join(directory, entry.name));
+    // Removed since the listing: the order's payment is verified.
+    if (read.state === 'missing') continue;
+    if (read.state !== 'ok') return boundedFailure(name, read);
+    const record = parsePaymentsToCheck(read.bytes, entry.name);
+    if (record === null) return [header(name, unreadable('record-invalid'))];
+    payments.push(...record.payments.map((payment) => ({ ...payment, jobId: record.jobId, orderFull: record.payments.length === PAYMENTS_PER_ORDER })));
+  }
+  payments.sort((left, right) => left.firstSeenAt - right.firstSeenAt);
+  return listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
+}
+
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
 async function section(name, produce) {
   try { return await produce(); } catch (error) {
@@ -100,8 +138,8 @@ async function section(name, produce) {
 }
 
 /**
- * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`
- * and `approvals` sections, each a header `<name>: <state>` and, for a complete list, at most STATUS_ROW_LIMIT rows and an
+ * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
+ * `deployment-record`, `approvals` and `payments-to-check` sections, each a header `<name>: <state>` and, for a complete list, at most STATUS_ROW_LIMIT rows and an
  * `... and <n> more` count. A source over its bound shows `incomplete{report_limit_exceeded}` and one that cannot be read
  * `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
  * network call and prints nothing from seller.json or the key. Rejects with readBoundSellerConfig's refusals before anything else
@@ -115,7 +153,9 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('kill', () => killSection(dataDirectory)),
     section('suspensions', () => suspensionsSection(dataDirectory)),
     section('lock', () => lockSection(dataDirectory, now)),
+    section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
+    section('payments-to-check', () => paymentsSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);
 }

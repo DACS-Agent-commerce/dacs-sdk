@@ -46,8 +46,8 @@ export function readSource({ node, now, journal, register }) {
   return source;
 }
 
-async function makeListing(signer, produce, now) {
-  const draft = structuredClone(fixtureListing(seller, { now: now() }));
+async function makeListing(signer, produce, now, version = 1) {
+  const draft = structuredClone(fixtureListing(seller, { version, now: now() }));
   delete draft.signature;
   draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
   delete draft.offering.deliverable.schemaUrl;
@@ -171,17 +171,17 @@ function agreementReader(node, reader) {
 }
 
 /** Builds the seller under its host lease. Each opened resource closes on startup failure too. */
-export async function createCompletedSellerPorts({ t, node, binding, observeIdentity, now }) {
+export async function createCompletedSellerPorts({ t, node, binding, observeIdentity, now, version = 1,
+  events = { calls: [], signatures: [], paths: [], received: [], permits: [], attempts: 0, published: [] } }) {
   const encryptionKey = new Uint8Array(32).fill(7);
   t.after(() => encryptionKey.fill(0));
-  const events = { calls: [], signatures: [], paths: [], received: [], permits: [], attempts: 0, published: [] };
   const signer = { claim: seller.claim, sign: seller.signBytes };
   signer.integritySigner = integrityRoleOf(signer);
   const readOnly = readOnlyRoleOf(signer);
   signer.readOnlyAnswerSigner = async request => request.purpose === 'session-answer'
     ? Object.freeze({ claim: seller.claim, sign: seller.signBytes }) : readOnly(request);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => 'A report bought through the wire handler.' });
-  const listing = await makeListing(signer, deliverableProducer, now);
+  const listing = await makeListing(signer, deliverableProducer, now, version);
   const receiptFeeCeilings = { payFeeCeilingOs: PAID_WRITE_FEE_CEILING_OS, anchorFeeCeilingOs: PAID_WRITE_FEE_CEILING_OS };
   const resources = { opened: [], closed: [], listing, receiptFeeCeilings, encryptionKey };
   async function buildCapabilities(lease) {

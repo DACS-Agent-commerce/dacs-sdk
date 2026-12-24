@@ -6,7 +6,7 @@
   "seller-node:broadcast-refusal": [
     { "file": "packages/dacs-seller/test/seller-payment-evidence-authority.test.mjs", "title": "withdrawn authority prevents the next wallet signature or broadcast" },
     { "file": "packages/dacs-seller/test/seller-payment-evidence-authority.test.mjs", "title": "a closed payment authority cannot authorize a later wallet effect" },
-    { "file": "packages/dacs-seller/test/seller-payment-evidence-final-checks.test.mjs", "title": "the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state" },
+    { "file": "packages/dacs-seller/test/seller-payment-evidence-final-checks.test.mjs", "title": "the payment-evidence signature refuses a settlement contested before its final authority read, signs and sends once without it, also when another job claims the payment over real HTTP, and a stop at the signature, confirmation and broadcast checks ends each in its own state" },
     { "file": "packages/dacs-seller/test/seller-effect-paths.test.mjs", "title": "run the final pause-and-resume subcases at the real final authority and stop awaits through the composed host and the real seller routes: issuance and reclamation, rollback, closure and restart, each with its expected outcome and refusal cause; closed authority grants no signature or transmission, and the unchanged authorized control succeeds; the payment-evidence leg and reachable CREATE-lane matrix included" }
   ],
   "client-node:signature-refusal": [

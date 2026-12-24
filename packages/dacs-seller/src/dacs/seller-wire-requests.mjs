@@ -258,9 +258,11 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
  * (`{ body, read, readbackOnly(), recheck(), assertLive(), delegation }`; a read route reserves nowhere, an effect route reserves with the
  * request's tuple; `assertLive()` throws once the request or its delegation has expired), `sign` signs an answer under the tuple
  * kept for the job (`undefined` for a request that names another seller, which cannot be signed for: its refusal goes out
- * unsigned), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
+ * unsigned; for an admitted payment request that has expired when the key would sign it throws `peer_expired` 408 and signs
+ * nothing), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
  * reservation coordinator and ends each attempt through the completion port. Deferred reserve rechecks expiry; an expired recovery
- * claim grants read-only work and settles no retry or null end. `readbackOnly()` reads the clock each time too. Throws a TypeError
+ * claim grants read-only work and settles no retry or null end, except a payment's: once its request is reserved, neither the
+ * request's age nor its delegation's end stops the payment's work. `readbackOnly()` reads the clock each time too. Throws a TypeError
  * for a `wire` that createWireContext did not make, and an Error for one made for another agent than `agent`: its checks would read
  * one agent's records while the other serves the request.
  */
@@ -269,7 +271,8 @@ export function wireAuthenticator(wire, agent) {
   if (madeFor === undefined) throw new TypeError('the wire option must be a createWireContext context');
   if (madeFor !== agent) throw new Error('the wire context must be made for the handler\'s agent');
   // A retained effect is claimed and settled inside the agent's job fence after asynchronous waits. Recovery is
-  // read-only once the request or delegation expires. A request this authenticator did not admit is expired.
+  // read-only once the request or delegation expires, unless it is a payment's (`workLapse`). A request this authenticator did not
+  // admit is expired.
   // An expiry once seen is kept, as the old guard's read-back set kept it: a clock that later reads earlier (a correction)
   // never makes the request live again.
   const limits = new WeakMap(), lapsed = new WeakMap(), admitted = new WeakMap();
@@ -283,6 +286,9 @@ export function wireAuthenticator(wire, agent) {
     return code;
   };
   const expired = (request) => lapse(request) !== null;
+  // The age and session end that stop work already reserved. A payment has none: the buyer has paid, so its age and its delegation
+  // decide only whether `reserve` accepts it, and what stops its work is `owned` (lease, attempt, request hash and binding).
+  const workLapse = (request) => (request.path === DACS_SELLER_HTTP_PATHS.payments ? null : lapse(request));
   const refuse = (code = 'peer_reconciliation_conflict', status = 503) => { throw new SellerTransportError(code, status); };
   // As the old store's guards did, proposal work ends with its context session; the session is read at each check, after the
   // agent's own waits, because accounting's start check cannot cover work that follows it. Other routes are not fenced by it.
@@ -327,7 +333,7 @@ export function wireAuthenticator(wire, agent) {
         return Object.freeze({ disposition: 'cached', ...effect.outcome });
       }
       const receipt = wire.completion.capture({ effect, key: requestNonceKey(request) });
-      const reservation = Object.freeze({ disposition: effect.state === 'new' ? 'perform' : 'uncertain', effectKey: effect.operationId });
+      const reservation = Object.freeze({ disposition: effect.state === 'new' ? 'perform' : 'uncertain', effectKey: effect.operationId, leaseUntil: effect.leaseUntil });
       reservations.set(reservation, { effect, request, receipt });
       return reservation;
     },
@@ -335,13 +341,14 @@ export function wireAuthenticator(wire, agent) {
     claim: (reservation, request, { live = true } = {}) => {
       const kept = owned(reservation);
       if (kept.request !== request || reservation.disposition !== 'uncertain' || claimed.has(reservation)) return refuse();
-      const canAct = live && !expired(request);
+      const canAct = live && workLapse(request) === null;
       // Read-only recovery is not fenced: it settles nothing and signs nothing.
       if (canAct && sessionEnded(request)) return refuse('seller_unavailable', 503);
       claimed.add(reservation);
       const check = () => {
         owned(reservation);
-        if (canAct && expired(request)) return refuse(lapse(request), 408);
+        const code = canAct ? workLapse(request) : null;
+        if (code !== null) return refuse(code, 408);
         if (canAct && sessionEnded(request)) return refuse('context_session_terminal', 409);
       };
       const claim = Object.freeze({ ...reservation, live: canAct, check });
@@ -355,9 +362,11 @@ export function wireAuthenticator(wire, agent) {
       finish(reservation, status, text, options);
     },
     finish,
+    // A request's expiry stops its work, except an accepted payment's (`workLapse`).
     assertPending: (reservation) => {
       const { request } = owned(reservation);
-      if (expired(request)) return refuse(lapse(request), 408);
+      const code = workLapse(request);
+      if (code !== null) return refuse(code, 408);
       if (sessionEnded(request)) return refuse('context_session_terminal', 409);
     },
     // The session check alone, for an answer written after its attempt ended: `assertPending` no longer holds then.
@@ -375,10 +384,31 @@ export function wireAuthenticator(wire, agent) {
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
       return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },
+    // Opens the seller's own attempt for a request it accepted before (`resumeAcceptedRequest`'s answer) with that request's body, in the
+    // shape `open` answers. The request's age and its session decided its acceptance then and are not asked again; `reserve` goes through
+    // the same accounting as a buyer's next request.
+    reopen: ({ request, reserve }, body) => {
+      limits.set(request, { request: Infinity, delegation: Infinity });
+      admitted.set(request, { checked: { body, reserve: async () => reserve() }, retainedWork: false });
+      return { body: structuredClone(body), read: false, readbackOnly: () => false, recheck: async () => {}, delegation: null };
+    },
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });
-      return wire.answers.signAnswer({ request, status, text }, signWith);
+      // Both are asked again right before the key signs. Only a freshly opened request has admission deadlines: a replay-only lookup
+      // signs against an archived envelope. Of a payment request that has expired, only the 408 that says so is signed.
+      const assertUnexpired = () => {
+        if (request.path === DACS_SELLER_HTTP_PATHS.payments && status !== 408 && admitted.has(request) && request.expiresAt <= wire.now()) refuse('peer_expired', 408);
+      };
+      // Whether the progress answer is still wanted; a lost settlement credit throws.
+      const live = () => {
+        agent.assertSettlementCredit(request.jobId);
+        if (wire.stopped() !== false) return false;
+        assertUnexpired();
+        return !admitted.has(request) || !expired(request);
+      };
+      // The read-only role refuses with what the check threw as its cause.
+      try { return await wire.answers.signAnswer({ request, status, text, live, assertUnexpired }, signWith); } catch (error) { throw error?.cause?.code === 'peer_expired' ? error.cause : error; }
     },
   });
 }

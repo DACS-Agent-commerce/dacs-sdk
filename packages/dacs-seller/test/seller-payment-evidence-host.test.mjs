@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 
 const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
+const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
 setPurchaseAdmission('held');
 
 const PRODUCTION_PAIR_REFUSAL = 'with the production walletSession, the payment-evidence journal is the session\'s: do not pass nativePaymentEvidence or reconcilePaymentEvidence';
@@ -183,7 +184,7 @@ test('the optional host callback waits after the production payment observation 
       const answerA = await a.claimOnWire(txHash, { lapse: false });
       assert.deepEqual([answerA.status, answerA.body.status], [200, 'payment-evidenced'], 'A reaches settlement and wins the bound credit');
     } finally { releaseB(); }
-    assert.deepEqual(await claimB, { status: 'indeterminate', reason: 'settlement-collision' }, 'B gets the collision outcome');
+    assert.deepEqual(await claimB, refusedForAnotherOrder(a.jobId), 'B is refused');
     assert.deepEqual(world.settlementRows().map((row) => row.job), [a.jobId]);
     assert.deepEqual([world.counts(b.jobId).transactionSignatures, world.counts(b.jobId).broadcasts], [0, 0], 'no evidence CREATE for B');
   });

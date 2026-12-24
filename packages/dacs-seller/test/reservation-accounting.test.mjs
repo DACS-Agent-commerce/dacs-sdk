@@ -149,7 +149,7 @@ test('P11b1-T09 two connections accounting for the last unit give one row and on
   assert.equal(f.rows()[0].state, 'new'); assert.equal(f.files().length, 0);
 });
 
-test('P11b1-T10 one payment transaction for two jobs suspends credit for both in either order and after restart; an inadmissible claim gains nothing', async t => {
+test('P11b1-T10 one payment transaction for two jobs credits the first to claim it in either order and after restart; an inadmissible claim gains nothing', async t => {
   for (const jobs of [[JOB, JOB2], [JOB2, JOB]]) {
     const f = await accountingFixture(t);
     const durableDir = join(f.dir, 'seller');
@@ -170,8 +170,8 @@ test('P11b1-T10 one payment transaction for two jobs suspends credit for both in
       f.reopen(); durable.close(); durable = await createSellerDurableState(config);
     }
     assert.equal(intake, 2); assert.equal(f.rows().length, 2); assert.equal(f.nonces().length, 2); assert.equal(claimCount(f), 1);
-    assert.equal(f.payments()[0].jobId, jobs[0]); assert.equal(durable.settlementJob(sha256Hex('one payment transaction')), null);
-    for (const jobId of jobs) assert.equal(await durable.withJob(jobId, () => durable.bindSettlement(sha256Hex('one payment transaction'), jobId)), false);
+    assert.equal(f.payments()[0].jobId, jobs[0]); assert.equal(durable.settlementJob(sha256Hex('one payment transaction')), jobs[0]);
+    for (const jobId of jobs) assert.equal(await durable.withJob(jobId, () => durable.bindSettlement(sha256Hex('one payment transaction'), jobId)), jobId === jobs[0]);
   }
 });
 

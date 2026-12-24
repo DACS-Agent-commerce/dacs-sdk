@@ -48,6 +48,7 @@ export {
   type Tp1AuthorityDecision,
   type Tp1AuthorityReader,
 } from "./profile.js";
+export { selectedRig } from "../internal/rig-context.js";
 export { canonicalNodeEndpoint } from "./node-endpoint.js";
 export {
   isWirePayload,
@@ -128,6 +129,7 @@ export {
   type CommitmentReceiptReader,
   type WireAnchoredCommitment,
 } from "./commitment.js";
+export { resumeAcceptedRequest, type AcceptedRequestResume } from "./acceptedRequest.js";
 export {
   MAX_EFFECT_ATTEMPTS,
   openWireRequestJournal,

@@ -10,6 +10,7 @@ import { createPaidApprovedWalletFactory, createTerminalApproval } from '../../s
 import { agreementRequest, ok, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { buildCountingSigns, keystoreDir, keystoreWorld } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
 import { deepFreeze } from '../../packages/dacs-client/src/util/deep-freeze.mjs';
+import { nodeTransactionAnswer } from '../helpers/node-transaction-answer.mjs';
 
 const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
 const { createDemosSr2WalletBridge } = await import('../../packages/dacs-client/src/dacs/demos-sr2-wallet-bridge.mjs');
@@ -129,6 +130,37 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
   refusedWith(await other.request(v.native(), { agreedAmountOs: PRICE_OS }), 'writes_stopped');
   assert.equal(v.latch.stopped(), true);
   assert.deepEqual(v.marks(), untouched);
+});
+
+test('an approved payment reads back in either form a node returns, and one changed value in the answer is refused', async (t) => {
+  for (const form of ['the reference block beside the content', 'the signed content as it is']) {
+    const w = await paidWorld(t), wallet = w.factory()();
+    assert.equal((await wallet.request(w.native(), { agreedAmountOs: PRICE_OS })).success, true, form);
+    const signed = w.node.broadcasts.at(-1), beside = nodeTransactionAnswer(signed), { reference_block: referenceBlock } = signed.content;
+    assert.ok(Number.isSafeInteger(referenceBlock));
+    assert.ok(!Object.hasOwn(beside.content, 'reference_block') && beside.attrs.reference_block === referenceBlock);
+    const answer = form === 'the signed content as it is' ? { ...beside, content: structuredClone(signed.content) } : beside, { content } = answer;
+    const serve = (transaction) => { w.node.intercept = (row) => (messageOf(row) === 'getTxByHash' ? jsonAnswer(transaction) : null); };
+    const readback = () => w.session.transport.binding({ phase: 'readback', address: w.session.wallet.getPublicAccount().address, hash: signed.hash });
+    const sent = w.marks(), [operation, call] = content.data;
+    for (const [name, changed] of Object.entries({
+      amount: { amount: Number(content.amount) + 1 }, payee: { to: '0x' + '3'.repeat(64) }, nonce: { nonce: String(Number(content.nonce) + 1) }, time: { timestamp: String(Number(content.timestamp) + 1) },
+      fee: { transaction_fee: { ...content.transaction_fee, network_fee: Number(content.transaction_fee.network_fee) + 1 } },
+      transfer: { data: [operation, { ...call, args: [call.args[0], plusOs(call.args[1], 1)] }] },
+      edit: { gcr_edits: content.gcr_edits.map((edit, index) => (index === 0 ? { ...edit, amount: 1 } : edit)) },
+    })) {
+      serve({ ...answer, content: { ...content, ...changed } });
+      await assert.rejects(readback(), { code: 'readback_unverified' }, `${form}: ${name}`);
+    }
+    for (const attrs of [{}, { reference_block: referenceBlock + 1 }]) {
+      serve({ ...beside, attrs });
+      await assert.rejects(readback(), { code: 'readback_unverified' }, `${form}: ${JSON.stringify(attrs)}`);
+    }
+    // The payment stayed open through every refused read: the true answer settles it, and nothing was signed or sent again.
+    serve(answer);
+    assert.equal((await readback()).disposition, 'included', form);
+    assert.deepEqual(w.marks(), sent, form);
+  }
 });
 
 test('a missing or invalid paid factory input refuses a paid request with paid_approval_unavailable before any view, prompt, pass or signature', async (t) => {

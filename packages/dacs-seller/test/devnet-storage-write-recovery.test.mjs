@@ -221,21 +221,52 @@ test('a node that is not a staked validator answers a definite refusal, never an
 });
 test('a not-found lookup proves absence only once the node searched through the last block that could execute the write',()=>{
  const status={result:200,response:{state:'unknown'},require_reply:false,extra:''},R=100;
+ const currentStatus=(checkedThroughBlock)=>({result:404,response:{state:'unknown',checkedThroughBlock},extra:{reason:'not_found'},require_reply:false});
  const notFound=(extra)=>({result:404,response:null,require_reply:false,extra});
- assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+2}),R),true);
+ const txAbsent=notFound({reason:'not_found',checkedThroughBlock:R+2});
+ const olderTxAbsent={result:400,response:'error',require_reply:false,extra:null};
+ assert.equal(storageWriteAbsent(status,txAbsent,R),true);
  assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+50}),R),true);
- for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1])
+ assert.equal(storageWriteAbsent({...status,extra:null},txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+50),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),olderTxAbsent,R),true);
+ for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:through}),R),false,String(through));
- for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER])
+  assert.equal(storageWriteAbsent(currentStatus(through),txAbsent,R),false,`status:${String(through)}`);
+  assert.equal(storageWriteAbsent(currentStatus(through),olderTxAbsent,R),false,`older-tx-status:${String(through)}`);
+ }
+ for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:Number.MAX_SAFE_INTEGER}),reference),false,String(reference));
+  assert.equal(storageWriteAbsent(currentStatus(Number.MAX_SAFE_INTEGER),txAbsent,reference),false,`status-ref:${String(reference)}`);
+ }
+ for(const badStatus of [
+  {...currentStatus(R+2),unexpected:true},
+  currentStatus(String(R+2)),
+  currentStatus(-1),
+  {...currentStatus(R+2),extra:{reason:'other'}},
+  {result:200,response:{state:'unknown',checkedThroughBlock:R+2},extra:'',require_reply:false},
+  {result:404,response:null,extra:{reason:'not_found'},require_reply:false},
+ ]){
+  assert.equal(storageWriteAbsent(badStatus,txAbsent,R),false,JSON.stringify(badStatus));
+  assert.equal(storageWriteAbsent(badStatus,olderTxAbsent,R),false,JSON.stringify(badStatus));
+ }
  for(const answer of [notFound({reason:'not_found'}),notFound({checkedThroughBlock:R+2}),notFound({reason:'not_found',checkedThroughBlock:R+2,extra:1}),notFound({reason:'missing',checkedThroughBlock:R+2}),
   notFound(null),{...notFound({reason:'not_found',checkedThroughBlock:R+2}),response:'error'},{...notFound({reason:'not_found',checkedThroughBlock:R+2}),result:400},
   {...notFound({reason:'not_found',checkedThroughBlock:R+2}),require_reply:true},{result:500,response:null,require_reply:false,extra:{reason:'lookup_failed',error:'TEST'}},
   {result:500,response:null,require_reply:false,extra:{reason:'not_found',checkedThroughBlock:R+2}}])
   assert.equal(storageWriteAbsent(status,answer,R),false,JSON.stringify(answer));
- assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},notFound({reason:'not_found',checkedThroughBlock:R+2}),R),false);
+ assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},txAbsent,R),false);
  // The node 61b8e75 answer keeps its reading, with or without a kept reference block.
- for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,{result:400,response:'error',require_reply:false,extra:null},reference),true);
+ for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,olderTxAbsent,reference),true);
+ // A write absent across two current misses below R+2 and then confirmed on the third check is never marked absent.
+ const sequence=[
+  [currentStatus(R),notFound({reason:'not_found',checkedThroughBlock:R})],
+  [currentStatus(R+1),notFound({reason:'not_found',checkedThroughBlock:R+1})],
+  [{result:200,response:{state:'included',blockNumber:R+2},require_reply:false,extra:null},{result:200,response:{hash:'a'.repeat(64),status:'confirmed',blockNumber:R+2},require_reply:false,extra:null}],
+ ];
+ assert.deepEqual(sequence.map(([s,tx])=>storageWriteAbsent(s,tx,R)),[false,false,false]);
+ assert.equal(sequence[2][0].response.state,'included');
 });
 test('confirmation envelopes reject incomplete or malformed node signatures and confirmation projections',()=>{
  const response={data:{valid:true,reference_block:1,message:'ok',gas_operation:null,transaction:{}},signature:{type:'ed25519',data:'0x'+'a'.repeat(128)},rpc_public_key:{type:'ed25519',data:'0x'+'b'.repeat(64)}};

@@ -3,8 +3,8 @@
 // command to the host's `command` function, which may dispatch it to one mapped Base path once, through a one-use grant that only
 // this closure makes, spends and reads. The command signs the Base answer through `signCommandAnswer`, which signs only a request
 // the dispatched Base route opened, and the mount writes what the command returns.
-import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, openWireEnvelope, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -15,12 +15,19 @@ const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
 export const DELEGATED_COMMANDS_PATH = '/dacs/v1/sessions/commands';
 /** The longest `x-dacs-derived-request` header a command answer may carry, in characters; the envelope inside keeps the wire's own limit. */
 export const SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH = 8192;
+/** The header, with the value `1`, that makes a payment command a lookup of what the seller stored for it (carryReplayOnly). */
+export const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
 const ANSWER_KEYS = ['status', 'text', 'derivedHeader', 'peerHeader'];
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 const identityRequired = () => refuse('seller_session_identity_required', 403);
+/** Whether a command request's `headers` ask for a lookup only. Any value of the header but `1` is refused bad_request (400). */
+export function carryReplayOnly(headers) {
+  const value = headers[REPLAY_ONLY_HEADER];
+  return value === undefined ? false : value === '1' || refuse('bad_request', 400);
+}
 const responseOpen = (res) => () => { if (res.destroyed || res.writableEnded) refuse('response_closed', 503); };
 // The value `text` is the canonical JSON of, or undefined when it is not canonical JSON.
 const canonicalValue = (text) => { try { const value = JSON.parse(text); return canonicalize(value) === text ? value : undefined; } catch { return undefined; } };
@@ -49,16 +56,17 @@ function writableAnswer(result, freshPass) {
 /**
  * Builds the command mount of one delegated host's HTTP handler (seller-http.mjs createSellerHttpHandler), which passes its own
  * pieces: `delegatedCommands` is `{ command, handlers }`, `wire` and `agent` the handler's, `auth` its wire authenticator,
- * `runBaseRoute({ path, header, rawBody, body, onOpened })` runs a Base route as a direct request would and resolves with its
+ * `runBaseRoute({ path, header, rawBody, body, request, onOpened })` runs a Base route as a direct request would and resolves with its
  * unsigned answer `{ status, text, creditOk, pass }`, `assertAnswerable(res, request)` is a co-signature pass's recheck, `write(res,
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
  * Agreement co-signature, `answerPass`. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
- * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, explicitResumeScope) }`: the first refuses a Base path
- * unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
+ * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, { explicitResumeScope, replayOnly }) }`: the first refuses
+ * a Base path unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
- * pointer, or null). `routes` (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may
- * dispatch to. Throws a TypeError for a malformed `delegatedCommands`.
+ * pointer, or null). A lookup's context also has `replayOnly: true`, and this mount signs its answer again (`lookupAnswer`). `routes`
+ * (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may dispatch to. Throws a TypeError for
+ * a malformed `delegatedCommands`.
  */
 export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes = DELEGATED_COMMAND_ROUTES }) {
   const { command, handlers: given } = exactKeys(delegatedCommands, ['command', 'handlers']) ? delegatedCommands : {};
@@ -122,7 +130,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       if (ran) identityRequired();
       ran = true;
       let settle = null;
-      const answer = await runBaseRoute({ path, header, rawBody, body, onOpened: (openedRequest) => {
+      const answer = await runBaseRoute({ path, header, rawBody, body, request: checked.payload, onOpened: (openedRequest) => {
         if (state.openedRequest !== null) throw new Error('a dispatched route opens one request');
         state.openedRequest = openedRequest;
         settle = recordOpened({ record, openedRequest, header });
@@ -149,6 +157,28 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     try { return await auth.sign(openedRequest, status, text); } finally { scope?.end(); }
   };
 
+  // `result`, the stored answer of a payment lookup, with a signature the buyer can still verify. The archived signed request, and the
+  // answer's archived signature if it has one, are authenticated first. The same answer is then signed again for that request, with a
+  // new life, although the request itself has run out: that is what a lookup is for. An answer the payment stored after its command
+  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again.
+  const lookupAnswer = async (body, result) => {
+    const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
+    const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header);
+    try {
+      const context = { binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(body.scope.jobId) };
+      const { payload } = await openWireEnvelope(header, 'request', { ...context, principal: body.scope.buyer, requireDelegation: true });
+      if (payload.path !== body.body.route || payload.jobId !== body.scope.jobId || payload.seller !== wire.signer.claim
+        || canonicalize(JSON.parse(result.text).request) !== canonicalize(request)) identityRequired();
+      if (result.peerHeader !== null) {
+        const { payload: proof } = await openWireEnvelope(result.peerHeader, 'response', { ...context, principal: wire.signer.claim });
+        const expected = { ...payload, kind: 'response', bodyHash: sha256Hex(result.text), expiresAt: proof.expiresAt, requestHash: wireRequestHash(payload), status: result.status };
+        if (canonicalize(proof) !== canonicalize(expected)) identityRequired();
+        if (proof.expiresAt > wire.now()) return result;
+      }
+      return { ...result, peerHeader: await auth.sign(payload, result.status, result.text) };
+    } finally { scope?.end(); }
+  };
+
   // Writes `result` once: directly, or inside the co-signature pass it carries (a replay's `answerPass`, or the fresh answer's pass
   // its signature took). A pass that refuses, or resolves without writing, gets only its refusal written.
   const writeAnswer = async (res, result, state) => {
@@ -166,14 +196,15 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   };
 
   // Answers one admitted command. An answer that fails the mount's checks is withheld: the connection closes with nothing written.
-  const serve = async (res, rawBody, body, explicitResumeScope) => {
+  const serve = async (res, rawBody, body, { explicitResumeScope, replayOnly }) => {
     const state = { dispatched: false, openedRequest: null, freshPass: null };
     let result;
     try {
       if (command === null) identityRequired();
       result = await command(Object.freeze({ rawBody, body, wire, agent,
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
-        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope }));
+        signCommandAnswer: (input) => signCommandAnswer(state, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
+      if (replayOnly) result = await lookupAnswer(body, result);
     } catch (error) {
       return await refuseUnsigned(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }

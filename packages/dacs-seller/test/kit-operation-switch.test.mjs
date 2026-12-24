@@ -68,8 +68,8 @@ const WITHHELD_AND_RECORDED_GROUPS = ['vet-resume', 'withheld-reopen', 'recorded
 const GROUPS = ['host', 'admission', 'state', 'journal', 'evidence', 'agreement', 'boundary', 'anchor', 'wallet', 'key', 'delegated-key', 'context-provider', 'agent-client', 'authority',
   'listing-publish', ...PAYMENT_GROUPS, ...START_AND_RESUME_GROUPS, ...WITHHELD_AND_RECORDED_GROUPS];
 // The members the start command's capability factory hands the host.
-const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'now',
-  'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
+const FACTORY_MEMBERS = ['afterFinalize', 'artifactAnchor', 'buyerAccess', 'deliverableProducer', 'deliverySchemaVerifier', 'listener', 'listing', 'maxJobs', 'maxRecords', 'newOrdersUntil',
+  'now', 'participantImplementations', 'receiptFeeCeilings', 'signer', 'walletSession'];
 // The held start child: the bin exits 1 with the closed projection of the guard's refusal, before it listens, reads the node,
 // reads the packaged evidence or seller.json, or signs.
 const HELD_START_CHILD = { exit: { code: 1, signal: null }, listened: false, stderr: '{"code":"kit_operation_guard_off"}\n',

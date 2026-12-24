@@ -19,7 +19,7 @@ import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { createOperatorBuyerAccess } from '../devnet-demo/buyer-access.mjs';
 import { SELLER_TRANSPORT_AUTHORITY } from '../devnet-demo/connection-authority.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
-import { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord } from '../devnet-demo/deployment-qualification.mjs';
+import { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, readPackagedDeploymentRecord } from '../devnet-demo/deployment-qualification.mjs';
 import { readFileUpTo } from '../devnet-demo/durable-file.mjs';
 import { authenticatedListingReadback, signedListingValid } from '../devnet-demo/listing.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
@@ -493,10 +493,11 @@ async function keyRecordBytes(keyPath) {
  *    port's payment observer), whose stop the lease calls once. A channel refusal `report_limit_exceeded` refuses the start as it
  *    is; any other failure refuses seller_capability_unavailable{approval} with it as the cause.
  * 5. Opens the enrollment source `enrollmentSourceFactory(...)` and the production wallet-session port, each in its step, with
- *    `readDeploymentEvidence` and the journal mode of sellerJournalMode.
+ *    `readDeploymentEvidence` and the journal mode of sellerJournalMode, then works out the last time a new order still fits the
+ *    deployment evidence (lastNewOrderAt), in a step of its own.
  * Everything opened is registered with the lease, which closes it on a failed start. The result holds the port, its artifact
  * anchor, the key as signer, the Listing, the listener, buyer access, producer, a delivery schema verifier for the Listing's schema
- * (valid only for the seller's own purchased report), enrollment source, maxJobs, maxRecords, `now`, the receipt fee ceilings and
+ * (valid only for the seller's own purchased report), enrollment source, maxJobs, maxRecords, `now`, the receipt fee ceilings, `newOrdersUntil` and
  * an `afterFinalize` hook. The hook binds the approvers to the finalized session's transport binding, then binds their testnet
  * Listing admission to that session and the confirmed stage-5 record (bindFinalizedAdmission),
  * then resolves the six session capabilities of buildSessionCapabilities (with `railAuthority`), each in its capabilityStep.
@@ -538,6 +539,7 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
       loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: config.sellerApproval.mode, journalMode,
       publications: sellerPublications(sellerPublicationAuthority()), clock: { now }, buyerAccess, participantImplementations: enrollmentSource,
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
+    const newOrdersUntil = await capabilityStep('deploymentRecord', () => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {
       approvers.bindSourceBinding(session.transport.transportBinding);
       approvers.bindFinalizedAdmission({ stage5, session, binding, observeIdentity });
@@ -546,6 +548,6 @@ export function createSellerCapabilityFactory(config, { identity, now, railAutho
     };
     return { walletSession: port, artifactAnchor: port.artifactAnchor, signer: key, listing, listener, buyerAccess, deliverableProducer,
       deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations: enrollmentSource, maxJobs: config.maxJobs,
-      maxRecords: config.maxRecords, now, receiptFeeCeilings, afterFinalize };
+      maxRecords: config.maxRecords, now, receiptFeeCeilings, newOrdersUntil, afterFinalize };
   };
 }

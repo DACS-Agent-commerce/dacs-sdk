@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { types as nodeTypes } from 'node:util';
 import { isCanonicalJobId } from '@kynesyslabs/dacs';
 import { SUSPENSION_BOUNDARIES, SUSPENSION_CAUSES } from './dacs/operation-suspension.mjs';
@@ -23,6 +24,8 @@ const DIAGNOSTIC_CODES = new Set([
   'seller_stop_observed',
   // An observed stop whose operation suspension could not be recorded, and an acknowledged resume whose clear was lost (dacs/effect-boundary.mjs).
   'seller_suspension_unrecorded', 'seller_suspension_resume_lost',
+  // An order's record of payments to check that could not be changed (dacs/payments-to-check.mjs).
+  'seller_payment_record_failed',
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
   'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
@@ -55,7 +58,7 @@ const DIAGNOSTIC_CODES = new Set([
 const CONTEXT_VALUES = Object.freeze({
   role: ['buyer', 'seller'],
   detail: ['owner-permissions', 'not-private', 'not-canonical',
-    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'history-unavailable',
+    'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'reference-block-unproven', 'history-unavailable',
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
     'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
@@ -70,7 +73,7 @@ const CONTEXT_VALUES = Object.freeze({
   fsCode: ['EACCES', 'EPERM', 'EIO', 'ELOOP', 'ENAMETOOLONG', 'ENOTDIR', 'ENOENT', 'other'],
   proofCause: ['input_invalid', 'trust_pin_invalid', 'chain_mismatch', 'proof_malformed', 'checkpoint_mismatch', 'finality_unproven', 'head_mismatch',
     'proof_invalid', 'marker_address_determinism_unresolved', 'marker_mismatch'],
-  capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'railAuthority', 'agreementAnchor',
+  capability: ['listener', 'buyerAccess', 'approval', 'deliverableProducer', 'enrollmentSource', 'walletSession', 'deploymentRecord', 'railAuthority', 'agreementAnchor',
     'nativeDemDelivery', 'demDeliveryContext', 'sessionAdmission', 'readCommitmentReceipt'],
   // The step a backup failed at, its bounded cause, and why its output was refused or the host could not listen.
   step: ['mkdir', 'copy', 'sqlite-backup', 'sqlite-close', 'chmod', 'file-sync', 'hash', 'dir-sync', 'manifest', 'rename', 'output-sync',
@@ -107,4 +110,75 @@ export function sellerDiagnostic(code, context) {
   const ids = valueOf('approvalIds');
   if (Array.isArray(ids) && !nodeTypes.isProxy(ids) && ids.length <= REPORT_DIRECTORY_MAX_ENTRIES && ids.every((id) => approvalIdOfName(`${id}.json`) === id)) diagnostic.approvalIds = [...ids];
   return diagnostic;
+}
+
+// An unsigned refusal can wrap an arbitrary exception. Keep only known codes and error classes,
+// never the error's name, detail, message or an unrecognised property supplied by the caller.
+// Every 5xx refusal of the wire (src/wire), so a line names what the seller could not do.
+const WIRE_REFUSAL_CODES = [
+  'body_too_large', 'commitment_reader_chain_mismatch', 'commitment_reader_invalid', 'commitment_reader_required', 'commitment_unverified',
+  'continuation_agreement_invalid', 'continuation_capability_invalid', 'continuation_commitment_invalid', 'continuation_listing_invalid',
+  'continuation_phase_unsupported', 'discovery_capabilities_unsupported', 'discovery_endpoint_mismatch', 'discovery_expired', 'discovery_invalid',
+  'discovery_listing_missing', 'discovery_signature_invalid', 'discovery_signer_wrong', 'discovery_too_large', 'endpoint_proof_mismatch',
+  'endpoint_proof_required', 'explicit_resume_ledger_failed', 'explicit_resume_ledger_full', 'listing_eligibility_mismatch',
+  'listing_eligibility_required', 'listing_unsupported', 'outgoing_body_rejected', 'peer_delegation_invalid', 'peer_envelope_invalid',
+  'peer_envelope_too_large', 'peer_request_unverified', 'peer_response_too_large', 'peer_signature_invalid', 'peer_signer_wrong',
+  'response_json_rejected', 'seller_commitment_required', 'seller_configuration_invalid', 'seller_effect_conflict', 'seller_effect_pending',
+  'seller_effect_superseded', 'seller_effect_unresolved', 'seller_not_ready', 'seller_readiness_required', 'seller_replay_guard_invalid',
+  'seller_replay_guard_required', 'seller_retained_agreement_required', 'tp1_authority_required', 'tp1_binding_required',
+  'tp1_connection_unverified', 'tp1_identity_fixture', 'tp1_identity_pin_missing', 'tp1_identity_record_invalid', 'tp1_identity_record_missing',
+  'tp1_identity_refused', 'tp1_identity_unapproved', 'tp1_local_binding_changed', 'tp1_local_binding_invalid', 'tp1_participant_profile_mismatch',
+  'tp1_profile_missing', 'wire_input_invalid', 'wire_route_requires_preagreement',
+];
+const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
+  'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
+  'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
+  'seller_endpoint_proof_unavailable', 'peer_reconciliation_conflict', 'response_closed', 'eb_send_in_flight',
+  'tp1_authority_timeout', 'upstream_unavailable', 'transport_closed', 'transport_mismatch', 'connection_changed', 'connection_in_use', 'invalid-chain',
+  'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);
+const ERROR_CLASSES = new Set(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AggregateError', 'WireError',
+  'SellerTransportError', 'SellerKeyError', 'OperationError', 'DacsError', 'SqliteError', 'SubstrateError', 'DemosSr2Error', 'OutboundError', 'DOMException']);
+const own = (object, key) => object && !nodeTypes.isProxy(object) ? Object.getOwnPropertyDescriptor(object, key)?.value : undefined;
+/** What an operator's line may say of `error`: its code, or `seller_diagnostic_unknown` for one that is not known, and its class, each null when it has none. */
+export function refusalIdentity(error) {
+  const code = own(error, 'code'), known = error !== null && typeof error === 'object' && !nodeTypes.isProxy(error);
+  const name = known ? own(own(Object.getPrototypeOf(error), 'constructor'), 'name') : undefined;
+  return { code: code === undefined ? null : REFUSAL_CODES.has(code) ? code : sellerDiagnostic(code).code,
+    class: ERROR_CLASSES.has(name) ? name : null };
+}
+
+/** One bounded diagnostic per known path and refusal code per ten seconds, with omissions since its previous line. A clock set back starts a new period. */
+export function createRefusalDiagnostics(paths, now) {
+  const recent = new Map();
+  return (path, status, error) => {
+    const route = paths.has(path) ? path : null;
+    const errors = [];
+    for (let i = 0; i <= 4 && error && typeof error === 'object' && !nodeTypes.isProxy(error); i++) {
+      errors.push(refusalIdentity(error));
+      error = own(error, 'cause');
+    }
+    const first = errors.shift() ?? { code: null, class: null };
+    const key = JSON.stringify([route, first.code]), last = recent.get(key), at = now();
+    if (last && at >= last.at && at - last.at < 10_000) { last.omitted++; return null; }
+    recent.set(key, { at, omitted: 0 });
+    return { route, status, ...first, causes: errors, omitted: last?.omitted ?? 0 };
+  };
+}
+
+const STDERR = 2;
+/** How many lines may wait while an earlier one is still being written; a line that finds no place is dropped. */
+export const DIAGNOSTIC_LINES_WAITING_MAX = 32;
+const waitingLines = [];
+let writingLine = false;
+function writeNextLine() {
+  const line = waitingLines.shift();
+  writingLine = line !== undefined;
+  // A failed write loses its line only.
+  if (writingLine) fs.write(STDERR, line, writeNextLine);
+}
+/** Writes `line` to the operator's log without waiting for it, one line at a time, so a slow or stuck stderr delays no answer. */
+export function writeDiagnosticLine(line) {
+  if (waitingLines.length >= DIAGNOSTIC_LINES_WAITING_MAX) return;
+  waitingLines.push(`${line}\n`);
+  if (!writingLine) writeNextLine();
 }

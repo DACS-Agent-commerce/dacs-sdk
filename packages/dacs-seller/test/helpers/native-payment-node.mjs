@@ -20,22 +20,54 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
  * signs; the node does not know it until it is sent), `receive` (the exact bytes a wallet broadcasts: applied once per nonce), `apply` (a
  * signed transaction that reaches the node), the reads the wallet journal needs: `accountNonce`, `transactionState`, `blockHeight`, and
  * `retain()` / `restore(state)`, which carry the node's records to a node in another process.
+ * A transaction is in its own block at once, and its result is committed. From `everyBlock(ms)` on the node makes a block every `ms` of
+ * real time instead, empty or not: a transaction that reaches it is pending until the next one, and its result is committed by the block
+ * after that. `everyBlock` returns the function that stops the blocks; `included(hash)` resolves once a transaction that reached the node
+ * is in a block and `committed(hash)` once its result is committed.
  */
 export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } = {}) {
   const chain = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
   const blocks = [{ number: 0, status: 'confirmed', hash: chain, content: { timestamp: 0, ordered_transactions: [] }, validation_data: { simulated: true, chainIdentity: chain } }];
   const transactions = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), applied = [];
   let clock = Math.ceil(now() / 1000);
-  const include = (transaction) => {
+  // The transactions that wait for the next timed block, or null while each one gets its own block at once.
+  let waiting = null;
+  // The transactions of the last block, whose results the next one commits.
+  const uncommitted = [];
+  const makeBlock = (entries) => {
+    const number = blocks.length, hashes = entries.map(({ transaction }) => transaction.hash);
+    blocks.push({ number, status: 'confirmed', hash: core.sha256Hex(`TEST-block:${number}:${hashes.join()}`), content: { timestamp: clock, ordered_transactions: hashes },
+      validation_data: { simulated: true, chainIdentity: chain } });
+    for (const { settle } of uncommitted.splice(0)) settle();
+    uncommitted.push(...entries);
+    for (const { transaction, executed: ran, enter } of entries) {
+      const executed = { ...clone(transaction), status: 'confirmed', blockNumber: number };
+      for (const edit of executed.content.gcr_edits ?? []) if (edit.txhash === '') edit.txhash = transaction.hash;
+      transactions.set(transaction.hash, executed);
+      ran();
+      enter();
+    }
+  };
+  // Gives a transaction its block; `executed` runs once it is in it.
+  const include = (transaction, executed) => {
+    const entry = { transaction, executed };
+    entry.entered = new Promise((resolve) => { entry.enter = resolve; });
+    entry.settled = new Promise((resolve) => { entry.settle = resolve; });
+    if (waiting !== null) { waiting.push(entry); return; }
     clock = stampedAt === null ? Math.max(clock + BLOCK_SPACING_S, Math.ceil(now() / 1000))
       : Math.floor(stampedAt(transaction.content.data[1].metadata?.artifactKind ?? transaction.content.type, now()) / 1000);
-    const number = blocks.length;
-    blocks.push({ number, status: 'confirmed', hash: core.sha256Hex(`TEST-block:${number}:${transaction.hash}`), content: { timestamp: clock, ordered_transactions: [transaction.hash] },
-      validation_data: { simulated: true, chainIdentity: chain } });
-    const executed = { ...clone(transaction), status: 'confirmed', blockNumber: number };
-    for (const edit of executed.content.gcr_edits ?? []) if (edit.txhash === '') edit.txhash = transaction.hash;
-    transactions.set(transaction.hash, executed);
-    return number;
+    makeBlock([entry]);
+  };
+  const waitingFor = (hash) => waiting?.find(({ transaction }) => transaction.hash === hash) ?? null;
+  const everyBlock = (ms) => {
+    waiting = [];
+    const timer = setInterval(() => { clock = Math.floor(now() / 1000); makeBlock(waiting.splice(0)); }, ms);
+    timer.unref();
+    return () => clearInterval(timer);
+  };
+  const included = async (hash) => { await waitingFor(hash)?.entered; };
+  const committed = async (hash) => {
+    if (waiting !== null) await (waitingFor(hash) ?? uncommitted.find(({ transaction }) => transaction.hash === hash))?.settled;
   };
   // `script.transferRead(hash, record, message)` answers a read of a transaction in place of the node's record (null reads as not found; a throw
   // as an unreachable node), and is told which read it answers (`getTransactionStatus` or `getTxByHash`); `script.programRead(record)` does the
@@ -53,7 +85,14 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
       case 'getBlockByNumber': return clone(blocks[data.blockNumber] ?? null);
       case 'getAddressNonce': return accountNonces.get(data.address) ?? 0;
       case 'getNetworkInfo': return clone(INACTIVE_FORK_NETWORK_INFO);
-      case 'getTransactionStatus': { const found = transactionRecord(message, String(data.hash).toLowerCase()); return found ? { state: found.status === 'failed' ? 'failed' : 'included', blockNumber: found.blockNumber } : { state: 'not-found' }; }
+      case 'getTransactionStatus': {
+        const hash = String(data.hash).toLowerCase(), found = transactionRecord(message, hash);
+        if (!found) return waitingFor(hash) ? { state: 'pending', checkedThroughBlock: blocks.length - 1 } : { state: 'not-found' };
+        if (found.status === 'failed') return { state: 'failed', blockNumber: found.blockNumber };
+        // The next block commits an included transaction's result. A node of single blocks reports that block with the inclusion.
+        const height = waiting === null ? found.blockNumber + 1 : blocks.length - 1, committed = height > found.blockNumber;
+        return { state: 'included', blockNumber: found.blockNumber, checkedThroughBlock: height, resultCommittedInBlock: committed ? found.blockNumber + 1 : null };
+      }
       case 'getTxByHash': return transactionRecord(message, String(data.hash).toLowerCase());
       case 'searchStoragePrograms': return [...programs.values()].filter((program) => program.programName === data.query).map(({ storageAddress, programName }) => ({ storageAddress, programName }));
       default: return undefined;
@@ -72,27 +111,29 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
       const call = JSON.parse(init.body).params[0];
       let response;
       try { response = nodeCall(call.message, call.data ?? {}); } catch (error) { return answer(503, { error: error.message }); }
-      return answer(200, response === undefined ? { result: 400, response: 'unknown method' } : { result: 200, response });
+      return answer(200, response === undefined ? { result: 400, response: 'unknown method' }
+        : { result: 200, response, ...(call.message === 'getTransactionStatus' ? { require_reply: false, extra: null } : {}) });
     }
     return answer(404, { error: 'not found' });
   };
   // A signed CREATE reaches the node: it is included, its program is created and its writer's account nonce moves up.
   const apply = (signed, bytes = null) => {
     const [, operation] = signed.content.data, owner = signed.content.from_ed25519_address ?? signed.content.from;
-    include(signed);
-    accountNonces.set(owner, signed.content.nonce);
-    if (operation?.operation === 'CREATE_STORAGE_PROGRAM') {
-      programs.set(operation.storageAddress, { success: true, storageAddress: operation.storageAddress, owner, programName: operation.programName, data: clone(operation.data),
-        metadata: clone(operation.metadata), createdByTx: signed.hash, interactionTxs: [signed.hash] });
-    }
-    const entry = { logicalAddress: operation?.metadata?.logicalAddress, artifactKind: operation?.metadata?.artifactKind, hash: signed.hash };
-    applied.push(entry);
-    onApply(entry, bytes);
+    include(signed, () => {
+      accountNonces.set(owner, signed.content.nonce);
+      if (operation?.operation === 'CREATE_STORAGE_PROGRAM') {
+        programs.set(operation.storageAddress, { success: true, storageAddress: operation.storageAddress, owner, programName: operation.programName, data: clone(operation.data),
+          metadata: clone(operation.metadata), createdByTx: signed.hash, interactionTxs: [signed.hash] });
+      }
+      const entry = { logicalAddress: operation?.metadata?.logicalAddress, artifactKind: operation?.metadata?.artifactKind, hash: signed.hash };
+      applied.push(entry);
+      onApply(entry, bytes);
+    });
   };
   // A wallet's broadcast: the node holds the transaction only from the bytes it is sent, and a nonce it already passed is not applied again.
   const receive = (text) => {
     const signed = JSON.parse(text), owner = signed.content.from_ed25519_address ?? signed.content.from;
-    if (signed.content.nonce <= (accountNonces.get(owner) ?? 0)) return false;
+    if (signed.content.nonce <= (accountNonces.get(owner) ?? 0) || waitingFor(signed.hash)) return false;
     apply(signed, text);
     return true;
   };
@@ -101,8 +142,7 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
     nonces.set(from, nonce);
     const content = { type: 'native', from, from_ed25519_address: from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: now() };
     const transfer = { hash: core.sha256Hex(JSON.stringify(content)), content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' } };
-    include(transfer);
-    accountNonces.set(from, nonce);
+    include(transfer, () => { accountNonces.set(from, nonce); });
     return transfer.hash;
   };
   // What demosdk signs for a storage CREATE: the node's fee and the execution edits written before the hash exists. With `source`
@@ -135,8 +175,9 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
     clock = state.clock;
   };
   const reader = createDemosSr2Adapter({ rpcUrl: RPC_URL, journal: createInMemoryDemosSr2Journal(), fetchImpl, now });
-  return { fetchImpl, reader, pay, create, receive, apply, retain, restore, applied, rpcUrl: RPC_URL, script, counts,
+  return { fetchImpl, reader, pay, create, receive, apply, everyBlock, included, committed, retain, restore, applied, rpcUrl: RPC_URL, script, counts,
     inclusion: (hash) => { const { blockNumber } = transactions.get(hash); return { blockNumber, includedAt: blocks[blockNumber].content.timestamp * 1000 }; },
-    accountNonce: (owner) => accountNonces.get(owner) ?? 0, transactionState: (hash) => (transactions.has(String(hash).toLowerCase()) ? 'applied' : 'absent'),
+    accountNonce: (owner) => accountNonces.get(owner) ?? 0,
+    transactionState: (hash) => (transactions.has(String(hash).toLowerCase()) ? 'applied' : waitingFor(String(hash).toLowerCase()) ? 'pending' : 'absent'),
     blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000, hasTransaction: (hash) => transactions.has(hash) };
 }

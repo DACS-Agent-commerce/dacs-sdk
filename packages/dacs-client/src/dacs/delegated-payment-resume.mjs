@@ -5,6 +5,7 @@
 // Its entry keeps `resumeOf` (the withheld entry's request ID), `explicitResumeScope`, `resumeSuspension` (the suspension the act
 // cleared), `retryOf` after a resume the seller refused before broadcast, and while an act sends it, `inFlight: {act, until}`.
 // The resume entries of one withheld entry form a chain; its head is the one no other entry names in `retryOf`.
+import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { isRecord } from './chain.mjs';
 import { routeEntries } from './delegated-commands.mjs';
@@ -42,30 +43,34 @@ export function resumeReadbackDue(row, now) {
 
 /**
  * The suspension to write back on purchase `row` at time `now`, or null: with no suspension stored, a chain head that stands for
- * its suspension (unanswered, or refused by the seller before broadcast) and that no act is sending gives the one it cleared.
+ * its suspension (unanswered, or refused by the seller before broadcast) and that no act is sending gives the one it cleared. An
+ * unanswered one read back as broadcast stands for none: that readback was saved together with the suspension, so a buyer act
+ * cleared it since, and the payment's answer is only asked for.
  */
 export function suspensionToRestore(row, now) {
   const p = row.state.protocol, [, head] = resumeHead(p) ?? [];
-  return !p.sellerSuspension && head && (unanswered(head) || head.refusedUnsent) && !sendingAt(head, now) ? head.resumeSuspension : null;
+  const standsFor = head && (head.refusedUnsent || (unanswered(head) && head.resumeReadback !== 'included'));
+  return !p.sellerSuspension && standsFor && !sendingAt(head, now) ? head.resumeSuspension : null;
 }
 
 /**
  * Reads back from the chain, without the seller, whether resume entry `entry` of purchase `row` was broadcast: `'included'` only
  * when the seller's retained CREATE its scope names authenticates at the scope's lane under the seller's claim, through the
- * read-only SR-2 adapter over `sourceCapability`, else `'unknown'`. The node's copy of the transaction carries the transaction
- * hash in each `gcr_edits[].txhash` the writer signed empty, so those (and nothing else) are reset before the adapter checks the
- * signed CREATE. One deadline bounds both reads. Never throws, writes or signs.
+ * read-only SR-2 adapter over `sourceCapability`, else `'unknown'`. The node returns the transaction in its own form, so the signed
+ * CREATE is first rebuilt from that answer under the source's network and chain identity; only content with exactly the scope's
+ * hash is checked further. One deadline bounds both reads. Never throws, writes or signs.
  */
 export async function readResumeOutcome({ sourceCapability, now }, row, entry) {
   if (!sourceCapability) return 'unknown';
   const { lane, hash } = entry.explicitResumeScope, writer = row.terms.seller.claim, signal = AbortSignal.timeout(OUTCOME_READ_TIMEOUT_MS);
   try {
-    const answer = await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash } }] }, { signal }), tx = answer?.response;
-    if (answer?.result !== 200 || !isRecord(tx) || tx.hash !== hash || !isRecord(tx.content) || !Array.isArray(tx.content.gcr_edits) || !isRecord(tx.signature)) return 'unknown';
-    const content = { ...tx.content, gcr_edits: tx.content.gcr_edits.map((edit) => (isRecord(edit) && edit.txhash === hash ? { ...edit, txhash: '' } : edit)) };
+    const answer = await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash } }] }, { signal });
+    if (answer?.result !== 200 || !isRecord(answer.response) || answer.response.hash !== hash) return 'unknown';
+    const { network, chainIdentity } = sourceCapability.pins, signedProjection = rebuildDemosSignedTransaction({ hash, transaction: answer.response, network, chainIdentity });
+    if (!isRecord(signedProjection?.signature)) return 'unknown';
     const reader = createDemosSr2Adapter({ rpcUrl: sourceCapability.pins.endpoint, sourceCapability, now, signal,
       journal: { ...createInMemoryDemosSr2Journal(), put: async () => { throw new Error('the resume outcome reader is read-only'); } } });
-    const { status, receipt } = await reader.read(lane, { expectedWriter: writer, signedProjection: { hash, content, signature: tx.signature } });
+    const { status, receipt } = await reader.read(lane, { expectedWriter: writer, signedProjection });
     return status === 'present' && receipt?.transactionRef?.value === hash && receipt.writer === writer && receipt.logicalAddress === lane ? 'included' : 'unknown';
   } catch {
     return 'unknown';

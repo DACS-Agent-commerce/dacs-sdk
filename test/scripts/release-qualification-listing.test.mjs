@@ -423,7 +423,7 @@ test("the read sends only node read requests and nothing to the seller or a dire
   assert.ok(node.urls.length > 0);
   assert.equal(node.calls.length, node.urls.length);
   for (const url of node.urls) assert.equal(new URL(url).origin, new URL(RPC_URL).origin);
-  const allowed = ["getChainIdentity", "getBlockByNumber", "getNetworkInfo", "searchStoragePrograms", "getTxByHash",
+  const allowed = ["getChainIdentity", "getBlockByNumber", "getNetworkInfo", "searchStoragePrograms", "getTransactionHistory", "getTxByHash",
     ...[node.v1, node.v2].map(version => "GET /storage-program/" + version.native.storageAddress)];
   for (const message of node.calls) assert.ok(allowed.includes(message), message);
 });

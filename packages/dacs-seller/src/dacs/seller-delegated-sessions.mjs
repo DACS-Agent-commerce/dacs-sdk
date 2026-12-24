@@ -139,9 +139,10 @@ function refusalBinding(path, requestBytes) {
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
  * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID. The identity step mints
  * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
- * `commitOnSignature` throws a TypeError.
+ * `commitOnSignature` throws a TypeError. A begin whose order time is past `newOrdersUntil` (default none) is refused `context_generated_at`.
+ * Once `now()` is past it, a begin with a new request ID is refused `seller_not_ready` (503) with nothing stored, and a stored one goes on.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false }) {
+export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
   const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
   const inFlight = new Set();
@@ -169,6 +170,15 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return complete(path, requestId, requestBytes);
   };
 
+  // Once the host's own time is past the last one for new orders, refuses a request ID with no stored row, a new order. A stored one
+  // goes on. The begin route calls it in the same synchronous turn as the reservation.
+  const assertTakesOrder = (requestId) => {
+    if (now() <= newOrdersUntil) return;
+    let stored;
+    try { stored = store.readAnswerRow({ seller, requestId, lease: hostLease }); } catch (error) { unavailable(error); }
+    if (stored === null) refuseUnsigned('seller_not_ready', 503);
+  };
+
   // Reserves the request ID, or finds its row, then reads the row in the same synchronous turn: that row alone decides what follows.
   const reservedRow = ({ requestId, scope, challengeScope, buyerProof }, rawBody) => {
     try {
@@ -189,7 +199,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
       return stageAdmittedRefusal({ path: SESSION_BEGIN_PATH, requestId, requestBytes: rawBody, row, request: sessionRequest(SESSION_BEGIN_PATH, requestId, bodyHash),
         status: 409, code });
     };
-    const problem = scopeTermsProblem(challengeScope, null, { seller, pin, support, now });
+    const problem = scopeTermsProblem(challengeScope, null, { seller, pin, support, now, newOrdersUntil });
     if (problem !== null) return refuseAdmitted(problem);
     assertOpen(signal);
     let claim;
@@ -212,13 +222,15 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return complete(SESSION_BEGIN_PATH, requestId, rawBody);
   };
 
-  // Nothing is written before the reservation: a stopped host, a malformed body and an unauthenticated proof are refused unsigned.
+  // Nothing is written before the reservation: a stopped host, a malformed body, an unauthenticated proof and a new order past the last
+  // time for one are refused unsigned.
   const handleBegin = async ({ rawBody, body, signal }) => {
     if (readStopPredicate(wire.stopped).stopped) refuseUnsigned('seller_stopped', 503);
     admitBeginBody(rawBody, body, now());
     if (!proofAuthentic(body)) refuseUnsigned('seller_session_proof_invalid', 401);
     assertOpen(signal);
     const { requestId } = body;
+    assertTakesOrder(requestId);
     let claimed = false;
     try {
       const row = reservedRow(body, rawBody);

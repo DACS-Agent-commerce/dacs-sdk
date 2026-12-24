@@ -15,11 +15,11 @@ const MAX_OPERATION_ID_LENGTH = 256;
 // Most root entries suspensionState reads; one item stands for every entry past it.
 const MAX_SUSPENSION_ENTRIES = 4096;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
-// A `resumed` record names what cleared it: the wire hash of a buyer's explicit request, or the hash of the retained CREATE an
-// operator's command resumed. The member's name says which, so neither is read as the other.
+// A `resumed` record names what cleared it: the wire hash of a buyer's explicit request, the hash of the retained CREATE an
+// operator's command resumed, or `unsigned: true`, the mark of a suspension whose pass signed nothing. The member's name says which.
 const RESUME_HASHES = ['requestHash', 'retainedHash'];
-const MEMBERS = { suspended: ['boundary,cause,lane,observedAt,operationId,seq,state'],
-  resumed: RESUME_HASHES.map((hash) => ['lane', 'of', 'operationId', hash, 'seq', 'state'].sort().join()) };
+const MEMBERS = { suspended: ['boundary,cause,lane,observedAt,operationId,seq,state', 'boundary,cause,lane,observedAt,operationId,seq,state,unsigned'],
+  resumed: [...RESUME_HASHES, 'unsigned'].map((clearedBy) => ['lane', 'of', 'operationId', clearedBy, 'seq', 'state'].sort().join()) };
 
 const unavailable = (detail, cause) => new WireError('eb_history_unavailable', 500, detail, cause);
 
@@ -40,14 +40,14 @@ export function resumeHashOf(value) {
 const laneOf = (operationId) => { if (isOperationId(operationId)) return sha256Hex(operationId); throw new TypeError(`operationId must be a non-empty string of at most ${MAX_OPERATION_ID_LENGTH} characters`); };
 
 // One record against the one before it: exact members in canonical form, and a `resumed` record directly after the
-// `suspended` record it clears. A record of another operation than the lane's is a foreign entry.
+// `suspended` record it clears, which carries the mark when the mark cleared it. A record of another operation than the lane's is a foreign entry.
 function parseSuspensionRecord(text, seq, lane, previous) {
   let record;
   try { record = JSON.parse(text); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
   const valid = record !== null && typeof record === 'object' && `${canonicalize(record)}\n` === text && Object.hasOwn(MEMBERS, record.state)
-    && MEMBERS[record.state].includes(Object.keys(record).sort().join()) && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && (record.state === 'suspended'
+    && MEMBERS[record.state].includes(Object.keys(record).sort().join()) && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && [undefined, true].includes(record.unsigned) && (record.state === 'suspended'
       ? SUSPENSION_CAUSES.includes(record.cause) && SUSPENSION_BOUNDARIES.includes(record.boundary) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0
-      : record.of === seq - 1 && previous?.state === 'suspended' && resumeHashOf(record) !== null);
+      : record.of === seq - 1 && previous?.state === 'suspended' && (record.unsigned === true ? previous.unsigned === true : resumeHashOf(record) !== null));
   if (!valid) throw unavailable(`suspension record ${seq} of lane ${lane} is not a valid record`);
   if (sha256Hex(record.operationId) !== lane) throw Object.assign(unavailable(`suspension record ${seq} of lane ${lane} names another operation`), { problem: 'foreign-entry' });
   return Object.freeze(record);
@@ -58,11 +58,13 @@ const lanesOver = (dataDirectory, io) => createAppendOnlyLanes({ dataDirectory, 
 /**
  * The suspension store under `<dataDirectory>/effects/suspensions/`; `now()` is the host's wall clock in milliseconds and `io`
  * the effect history's filesystem steps. `latest(operationId)` resolves the last record (null when never suspended) after a
- * sync. `suspend({ operationId, cause, boundary })` appends a `suspended` record `{ seq, lane, operationId, state, cause,
- * boundary, observedAt }` unless the latest already is one, and resolves `{ record, created }` once it and its directories are
- * synced. `resumeIfLatest({ operationId, of, requestHash })` or `resumeIfLatest({ operationId, of, retainedHash })` (exactly one,
- * see resumeHashOf), the compare-and-set run under the boundary's fence, appends `{ seq, lane, operationId, state: 'resumed', of }`
- * with that hash member only while the latest record is suspension `of`, else resolves null. Reads reject `eb_history_unavailable`
+ * sync. `suspend({ operationId, cause, boundary, unsigned })` appends a `suspended` record `{ seq, lane, operationId, state, cause,
+ * boundary, observedAt }`, with the mark `unsigned: true` when the pass proved that it signed nothing, unless the latest already is
+ * one, and resolves `{ record, created }` once it and its directories are synced. So a later stop never puts its mark over an
+ * unmarked suspension. `resumeIfLatest({ operationId, of, requestHash })` or `resumeIfLatest({ operationId, of, retainedHash })`
+ * (exactly one, see resumeHashOf), or `resumeIfLatest({ operationId, of, unsigned: true })`, the compare-and-set run under the
+ * boundary's fence, appends `{ seq, lane, operationId, state: 'resumed', of }` with that member only while the latest record is
+ * suspension `of` (for `unsigned`, one with the mark), else resolves null. Reads reject `eb_history_unavailable`
  * for an unreadable, gapped, oversized, foreign or out-of-chain lane; `suspend` rejects `eb_persist_failed` with the cause kept;
  * a malformed argument throws TypeError and writes nothing.
  */
@@ -72,24 +74,24 @@ export function createOperationSuspensions({ dataDirectory, now, io = DEFAULT_HI
   const latest = async (operationId) => (await lanes.read(laneOf(operationId))).at(-1) ?? null;
   return Object.freeze({
     latest,
-    async suspend({ operationId, cause, boundary }) {
+    async suspend({ operationId, cause, boundary, unsigned = false }) {
       const lane = laneOf(operationId);
       if (!SUSPENSION_CAUSES.includes(cause) || !SUSPENSION_BOUNDARIES.includes(boundary)) throw new TypeError('cause and boundary must be a stop code and an effect boundary check');
       try {
         // Reading the lane syncs its directories, so a suspension an earlier call left is durable when it is answered.
         const last = (await lanes.read(lane)).at(-1);
         if (last?.state === 'suspended') return { record: last, created: false };
-        return await lanes.append(lane, { operationId, state: 'suspended', cause, boundary, observedAt: now() });
+        return await lanes.append(lane, { operationId, state: 'suspended', cause, boundary, observedAt: now(), ...(unsigned ? { unsigned } : {}) });
       } catch (error) {
         throw error?.code === 'eb_persist_failed' ? error : new WireError('eb_persist_failed', 500, `the suspension of ${operationId} could not be made durable`, error);
       }
     },
     async resumeIfLatest(resume) {
-      const { operationId, of } = resume, lane = laneOf(operationId), hash = resumeHashOf(resume);
-      if (!Number.isSafeInteger(of) || hash === null) throw new TypeError('of must be a sequence number, with exactly one of requestHash and retainedHash in 64 lower-case hex');
+      const { operationId, of } = resume, lane = laneOf(operationId), clearedBy = resume.unsigned === true ? { unsigned: true } : resumeHashOf(resume);
+      if (!Number.isSafeInteger(of) || clearedBy === null) throw new TypeError('of must be a sequence number, with exactly one of requestHash and retainedHash in 64 lower-case hex, or unsigned: true');
       const last = await latest(operationId);
-      if (last?.state !== 'suspended' || last.seq !== of) return null;
-      return (await lanes.append(lane, { operationId, state: 'resumed', of, ...hash })).record;
+      if (last?.state !== 'suspended' || last.seq !== of || (clearedBy.unsigned === true && last.unsigned !== true)) return null;
+      return (await lanes.append(lane, { operationId, state: 'resumed', of, ...clearedBy })).record;
     },
   });
 }

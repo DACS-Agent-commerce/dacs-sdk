@@ -417,7 +417,7 @@ performable again: the next worker receives a reconciliation claim. An
 indeterminate reconciliation remains reconciliation-only; only an authoritative
 absence proof permits another perform attempt with the original effect and
 idempotency identities. The native DEM buyer payment accepts no absence proof:
-it stays held until the payment is found.
+once sending began, it stays held until the payment is found.
 
 `createSqliteRatingPublicationEffectStore(database)` narrows that generic
 generation-fenced effect API to the SDK's DACS-5 RatingRecord publisher. It

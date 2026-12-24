@@ -14,6 +14,7 @@ import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-del
 import { readDemDeliveryReady } from '../../src/dacs/dem-delivery-consumer.mjs';
 import { protocolView } from '../../src/dacs/protocol-purchases.mjs';
 import { evidenceStatus } from './showcase-safety-status.mjs';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const copy=(value)=>structuredClone(value);
@@ -121,7 +122,7 @@ export function fixture({path,directoryIdentity,expectedJournalId,mode='create',
         ? {number:0,status:'confirmed',hash:pins.chainIdentity,content:{ordered_transactions:[]}}
         : {number:1,status:'confirmed',hash:'d'.repeat(64),content:{ordered_transactions:chain.transaction?[chain.transaction.hash]:[]}};
       else if(call.message==='getTransactionStatus')response=chain.transaction?.hash===call.data.hash?{state:'included',blockNumber:1}:{state:'not-found'};
-      else if(call.message==='getTxByHash')response=chain.transaction?.hash===call.data.hash?{...copy(chain.transaction),status:'confirmed',blockNumber:1}:null;
+      else if(call.message==='getTxByHash')response=chain.transaction?.hash===call.data.hash?nodeTransactionAnswer(chain.transaction,{blockNumber:1}):null;
       // The transport reads the sender nonce before it retains a native intent; only the broadcast transfer consumes it.
       else if(call.message==='getAddressNonce')response=chain.transaction?.content.from===call.data.address?chain.transaction.content.nonce:0;
       else assert.fail(`unexpected read ${call.message}`);

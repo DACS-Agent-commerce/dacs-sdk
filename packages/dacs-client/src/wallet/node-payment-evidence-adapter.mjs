@@ -47,10 +47,11 @@
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
 // `pending` with its cause kept. It never answers `absent`.
-import { canonicalize, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
+import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { classifyStorageWriteSubmission, rpcEnvelope, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
@@ -60,6 +61,7 @@ import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/ht
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { nativeWalletLaneKey } from './devnet-native-transport.mjs';
 import { hasKeys } from './payload-helpers.mjs';
+import { storageFeeOs } from './signed-write-fees.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 
 const OPERATION = 'payment-evidence';
@@ -73,7 +75,6 @@ const NODE_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const MAX_BLOCK_TRANSACTIONS = 10_000;
 const OS_PER_DEM = 1_000_000_000n;
 const GAS_DEM = 1n;
-const STORAGE_FEE_CHUNK_BYTES = 10_240;
 const NODE_ADDRESS_PREFIX = 'did:demos:agent:';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const FINISHED_LANE_STAGES = ['observed', 'failed'];
@@ -112,7 +113,7 @@ function checkedInput(input, signer) {
 
 // The storage fee, gas, network and RPC fee of the CREATE in whole DEM, and its total debit in OS.
 function debitOf(operation, networkFeeDem, rpcFeeDem) {
-  const storageFeeDem = BigInt(Math.max(1, Math.ceil(Buffer.byteLength(JSON.stringify(operation.data), 'utf8') / STORAGE_FEE_CHUNK_BYTES)));
+  const storageFeeDem = storageFeeOs(operation.data) / OS_PER_DEM;
   return { storageFeeDem, totalDebitOs: String((storageFeeDem + GAS_DEM + networkFeeDem + rpcFeeDem) * OS_PER_DEM) };
 }
 
@@ -172,8 +173,9 @@ function planCreate(request, { signer, nonce, timestamp, referenceBlock, postFor
  * reservation is kept (see above). Given `{approval}`, a hold from `approveAhead`, it asks the ledger nothing and also rejects
  * `approval_required` (a hold not this adapter's or no longer current, or a changed reservation or authorization).
  * `approveAhead(input, {signal})` runs outside every effect pass and resolves `{answer}`, the bytes already stored for this input,
- * or `{approval}`, a hold whose `release()` never rejects: `{released: true}`, or `{released: false}` with the cause kept by
- * `recordCause`. Before it reserves and again before it asks it rejects `locked`, `profile_not_admitted`, `approval_required`
+ * or `{approval}`, a hold whose `release()` never rejects: `{released: true}` when an unused hold is retired, `{released: false}`
+ * with the cause kept by `recordCause` when retiring it fails, or `{released: false}` with no recorded cause if the hold was
+ * already taken. Before it reserves and again before it asks it rejects `locked`, `profile_not_admitted`, `approval_required`
  * (the ledger has no `revocationGeneration()`) and the stop codes of `stopped`, the composition's stop check, which it must
  * answer synchronously; then it rejects as `signCreate` does for the same steps. Every member's `signal` is optional.
  * `broadcast({signedTransaction, txHash}, {signal})` must also run in an effect pass. It resolves `{status: 'accepted', txHash}`
@@ -474,12 +476,22 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
 
   // The executed form of the original: successful, in the status's block, with the same signature and complete content. The node
-  // also reports an empty `ed25519_signature` and `attrs` beside the signed members; any other member refuses.
-  function executedMatches(executed, tx, blockNumber) {
+  // also reports an empty `ed25519_signature` and `attrs` beside the signed members; any other member refuses. A reference block
+  // it returns in `attrs` is compared as part of the content once the hash and the signer's signature prove it was signed.
+  async function executedMatches(executed, tx, blockNumber, signal) {
     const { ed25519_signature: dual = null, attrs, ...reported } = isObject(executed) ? executed : {};
-    return hasKeys(reported, ['hash', 'content', 'signature', 'status', 'blockNumber']) && (dual === null || dual === '') && (attrs === undefined || isObject(attrs))
+    const envelopeMatches = hasKeys(reported, ['hash', 'content', 'signature', 'status', 'blockNumber']) && (dual === null || dual === '') && (attrs === undefined || isObject(attrs))
       && reported.hash === tx.hash && reported.status === 'confirmed' && reported.blockNumber === blockNumber && sameJson(reported.signature, tx.signature)
-      && isObject(reported.content) && demosTransactionContentMatches(tx.content, comparedExecutedContent(tx.content, reported.content), tx.hash);
+      && isObject(reported.content);
+    if (!envelopeMatches) return false;
+    const content = await withSignedReferenceBlock({
+      hash: tx.hash, sender: signer, signedContent: tx.content, content: comparedExecutedContent(tx.content, reported.content), transaction: executed,
+      signedMessage: async () => {
+        const prefix = await readTransactionSignaturePrefix((message, data) => nodeRead(message, data, signal), blockNumber);
+        return prefix === null ? null : `${prefix}${tx.hash}`;
+      },
+    });
+    return content !== null && demosTransactionContentMatches(tx.content, content, tx.hash);
   }
   // The node's executed copy can omit the pinned network and chain identity the signed CREATE carries. Only when it omits both, and
   // the signed content names the pinned ones, are they taken from the signed content for the comparison, as the seller host's
@@ -515,7 +527,6 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
   // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
   function requireCommittedInclusion(status) {
-    if (hasKeys(status, ['state']) && status.state === 'unknown') throw refuse(NOT_EXECUTED);
     if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
     const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
     if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
@@ -529,10 +540,14 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
-    const status = await nodeRead('getTransactionStatus', { hash: tx.hash }, signal);
+    const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
+    signal.throwIfAborted();
+    if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
+    if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
+    const status = statusAnswer.response;
     requireCommittedInclusion(status);
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
-    if (!executedMatches(executed, tx, status.blockNumber)) throw refuse('readback_unverified');
+    if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse('readback_unverified');
     await verifyStorageProgram(tx, signal);
   }

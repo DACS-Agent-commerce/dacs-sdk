@@ -14,7 +14,6 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { createLoopbackTestCa } from '../../packages/dacs-client/test/helpers/loopback-test-ca.mjs';
 import { readListingPublication, validateListingStageRecord } from '../../packages/dacs-seller/src/cli/listing-publication-record.mjs';
 import { adoptedStageFields, writeConfig } from '../../packages/dacs-seller/test/helpers/listing-publish-world.mjs';
-import { serveStorageProgram } from '../../packages/dacs-seller/test/helpers/cli-start-world.mjs';
 import { attachIdentityPresentation, attachListingSignature, buildUnsignedIdentityBundle, listingSigningMessage } from '../../packages/dacs-seller/src/dacs/listing.mjs';
 import { railSteward } from '../../packages/dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { signedDeploymentRecord, testDeployerKey } from '../../packages/dacs-seller/test/helpers/qualification-inputs.mjs';
@@ -86,7 +85,7 @@ export async function assertSellerChainHandoff(world, expectedNode) {
   if (!programResponse?.ok) throw new Error('TEST the fixture node answered no storage program for the retained Listing');
   const program = await programResponse.json();
   if (canonicalize(program?.data) !== canonicalize(stage5.listing)) throw new Error('TEST the fixture node returned other Listing bytes');
-  if (program.createdByTx !== reference.transactionRef.value) throw new Error('TEST the storage program names another creating transaction');
+  if (program.storageAddress !== reference.nativeAddress || program.owner !== tx.content.from) throw new Error('TEST the fixture node returned another storage program');
   const receiptResponse = await node.fetch(origin, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: reference.transactionRef.value } }] }) });
   const receipt = await receiptResponse.json();
@@ -168,10 +167,8 @@ async function refreshFixtureWindow(world, stage5, now) {
   tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
   node.applied.delete(stage5.reference.transactionRef.value);
   node.applied.set(tx.hash, tx);
-  serveStorageProgram(node, { success: true, storageAddress: tx.content.to, owner: signer.address, programName: create.programName,
-    data: listing, metadata: create.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] });
   const published = validateListingStageRecord({ ...stage5, ...await adoptedStageFields(node, listing) });
-  writeFileSync(join(world.dataDirectory, 'listing', listing.listingId, '5-published.json'), canonicalize(published));
+  writeFileSync(join(world.dataDirectory, 'listing', listing.listingId, '5-published.json'), `${JSON.stringify(published)}\n`);
   world.listing = listing;
   world.stage5 = published;
 }

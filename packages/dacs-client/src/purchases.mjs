@@ -37,6 +37,7 @@ import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
+import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError, requestHashOf } from './client-errors.mjs';
 import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
@@ -48,6 +49,7 @@ import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from
 import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
+import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
@@ -296,7 +298,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot proves its payment can never land only where the bound network counts one
-  // nonce for every key of the account; set only once P40 has shown that there. Cancel and verify_deal's mismatch both rely on it.
+  // nonce for every key of the account; set it only when that holds there. Cancel, verify_deal's mismatch and alternate-key supersession, and verifyDealPassive's unused verdict all rely on it.
   const slotProofEnabled = config.nonceSlotProof === 'account';
   // Only pre-payment open states (ACTIONABLE) hold an unpaid slot; any other
   // status, including one added later, frees it. payment_mismatch frees the
@@ -545,6 +547,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
     return neverPaid ? HANDOFF_NOT_ISSUED_HELP : purchaseNext(operation, chainMode);
   };
+  const guidanceFor = (operation, coords) => {
+    const payment = !diagnostic() && unconfirmedPayment(operation, coords, now);
+    return payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords?.observation?.chainMode) };
+  };
   const protocolFor = operation => (diagnostic() ? diagnosticProtocolView : protocolView)(operation,
     { now, enabled: config.deliveryDeadlineWatch === 'on' });
 
@@ -583,7 +589,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       approval: approval ? { signer: approval.signer_address, approvedAt: approval.approved_at, termsHash: approval.terms_hash } : null,
       coordinates: diagnostic() ? diagnosticCoordinates(coords) : coords,
       approvalUrl: !diagnostic() && linkable(operation) ? portalUrl(operation, ops.handoffTokenFor(operation.id)) : null,
-      next: nextFor(operation, coords?.observation?.chainMode),
+      ...guidanceFor(operation, coords),
       ...(operation.terms.protocol ? { protocol: protocolStatus(operation, coords, history) } : {}),
       history: diagnostic() ? history.slice(-DIAGNOSTIC_LIMITS.collectionItems) : history,
     };
@@ -652,7 +658,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             commitmentOnChain: false,
           }
         : null,
-      next: nextFor(operation, observation?.chainMode),
+      ...guidanceFor(operation, coords),
       actionable: !diagnostic() && linkable(operation),
       ...(operation.terms.protocol ? { protocol: protocolFor(operation) } : {}),
     };
@@ -1284,16 +1290,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return operation;
   }
 
-  // True when the body's amount, and a native send's own amount argument when it carries one, are the observed OS amount. The node
-  // projects content.amount as OS text or an OS number; a native argument is OS text or a whole-DEM number.
+  // True when the body names the observed OS amount: a native send by its own amount with content.amount (readNativeSendAmount), and a
+  // body that carries no send arguments by content.amount alone, as OS text or an OS number.
   function slotBodyAmountAgrees(content, amountOs) {
     const projected = content?.amount;
-    if (projected !== amountOs && !(Number.isSafeInteger(projected) && String(projected) === amountOs)) return false;
-    const args = content.type === 'native' && Array.isArray(content.data) && content.data[0] === 'native' ? content.data[1]?.args : undefined;
-    if (args === undefined) return true;
+    const args = content?.type === 'native' && Array.isArray(content.data) && content.data[0] === 'native' ? content.data[1]?.args : undefined;
+    if (args === undefined) return projected === amountOs || (Number.isSafeInteger(projected) && String(projected) === amountOs);
     if (!Array.isArray(args) || args.length !== 2) return false;
-    const argument = args[1];
-    return argument === amountOs || (Number.isSafeInteger(argument) && argument > 0 && (BigInt(argument) * 1_000_000_000n).toString() === amountOs);
+    const amount = readNativeSendAmount(projected, args[1]);
+    return amount.status === 'readable' && amount.amountOs === amountOs;
   }
 
   // The included transfer `hash`, read passively, when its canonical body is the wallet's confirmed transaction at `nonce`, in
@@ -1328,9 +1333,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return taker && !pays(taker) ? { status: 'unused', evidence: { reservedNonce: nonce, consumingTxHash: slotHash, chainIdentity } } : null;
   }
 
+  // The anchor stage's `verified`, or null: the purchase's own claimed Agreement CREATE, executed and included on the bound chain. It is
+  // never `unused`, and a purchase without a claim reads no chain.
+  async function passiveAnchorRead(operation, { signal }) {
+    const found = await protocol?.readClaimedCreate?.(operation, { signal });
+    if (!found) return null;
+    const { chainIdentity } = await assertBoundDomain(operation, { signal });
+    return { status: 'verified', evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
+  }
+
   // One stage of one purchase from authenticated rows and pinned passive reads under one chainReadTimeoutMs deadline; it writes and sends
-  // nothing. The anchor stage, a held and a passive-only service answer unavailable after authentication with no chain read; so does any
-  // read failure, deadline, abort, hold landing or retained row change during the reads.
+  // nothing. A held and a passive-only service answer unavailable after authentication with no chain read; so does any read failure,
+  // deadline, abort, hold landing or retained row change during the reads.
   async function verifyDealPassive(request) {
     if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !PASSIVE_REQUEST_KEYS.has(key))) throw new TypeError('passive_request_invalid');
     const { accountId, operationId, stage, signal } = request;
@@ -1338,11 +1352,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!PASSIVE_STAGES.has(stage) || (signal !== undefined && !(signal instanceof AbortSignal))) throw new TypeError('passive_request_invalid');
     const operation = passiveOwner(accountId, operationId);
     const unavailable = Object.freeze({ status: 'unavailable', stage, operationId });
-    if (stage === 'anchor' || diagnostic()) return unavailable;
+    if (diagnostic()) return unavailable;
     const readRows = () => ({ snapshot: canonicalize({ operation: ops.get(accountId, operationId) ?? null, coords: coordinates.get(operationId) ?? null }) });
     try {
       const before = readRows();
-      const answer = await raceWithDeadline((options) => passivePaymentRead(operation, options), { timeoutMs: chainReadTimeoutMs, signal });
+      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead : passivePaymentRead)(operation, options), { timeoutMs: chainReadTimeoutMs, signal });
       if (!answer || diagnostic()) return unavailable;
       assertRetainedProofUnchanged(readRows, before);
       return Object.freeze({ status: answer.status, stage, operationId, evidence: Object.freeze(answer.evidence) });
@@ -1393,11 +1407,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const stored = coordinates.get(operation.id)?.observation;
       const reconciled = usesNativeAgreementPayment(operation) && stored?.nativeNonceResolved === true && stored.txHash === observation.txHash;
       const consumed = observation.slotConsumed !== true && stored?.slotConsumed === true && stored.txHash === observation.txHash && !stored.mismatches?.length;
+      // Remember the deadline in the same transaction as the pointer check and observation.
+      const prior = stored?.txHash === observation.txHash && stored.paymentDeadlinePassed === true;
+      const payment = unconfirmedPayment(operation, {
+        reportedTxHash: observation.txHash, observation: { ...observation, paymentDeadlinePassed: prior },
+      }, now);
       recordObservation(operation.id, {
         ...observation,
+        ...(prior || payment ? { paymentDeadlinePassed: true } : {}),
         ...(reconciled ? { nativeNonceResolved: true } : {}),
         ...(consumed ? { slotConsumed: true, slotBlockNumber: stored.slotBlockNumber, slotConsumedCarried: true, signedByAlternateKey: stored.signedByAlternateKey } : {}),
       }, false);
+      if (payment) observation.unconfirmedPayment = payment;
     };
     const coords = coordinates.get(operation.id);
     // A recorded settlement is kept: return the stored evidence; never re-observe it away.
@@ -1859,8 +1880,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // yet read back. Once its nonce is used, the source's readback of the write
   // that used it decides: one with this payment's settlement terms is
   // verified like a reported hash (it may settle it); any other ends it
-  // cancelled, as this transfer can never be sent; one not read back yet
-  // leaves it payment_handoff. A nonce used outside the source leaves it
+  // cancelled, as this transfer can never be sent; one not read back yet, or
+  // with terms that cannot be read, leaves it payment_handoff. A nonce used outside the source leaves it
   // readback-only. null when the source does not refuse this transfer.
   async function refusedHandoff(operation, coords, nonce) {
     const used = nonce !== coords.nonceFence;
@@ -1876,8 +1897,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return { operation: ended, cancelled: ended.status === 'cancelled' };
     }
     if (by === 'pending') {
-      ops.record(operation.id, 'cancel_deferred', { reason: 'another retained write by this wallet is not read back yet', nonce });
-      return { operation, cancelled: false, message: `Not cancelled yet: the operator's source refused this payment's transfer, so it was not sent, but another write by this wallet is not read back yet. ${operation.id} stays open; call cancel_wallet_handoff again shortly.` };
+      ops.record(operation.id, 'cancel_deferred', { reason: 'another retained write by this wallet is not read back yet, or its terms cannot be read', nonce });
+      return { operation, cancelled: false, message: `Not cancelled yet: the operator's source refused this payment's transfer, so it was not sent, but another write by this wallet is not read back yet, or its terms cannot be read. ${operation.id} stays open; call cancel_wallet_handoff again shortly.` };
     }
     return { operation: move(operation, 'payment_uncertain', { reason: 'cancel refused: the buyer nonce was used outside the operator source; readback only', nonce }), cancelled: false };
   }
@@ -1992,7 +2013,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // What took the slot is read as settlement reads it: observeTransfer decodes type, payer, payee, amount,
       // inclusion and failure; the canonical body's nonce is read with nodeProjectedNonce. Its status must read confirmed, as settlement
       // requires: inclusion can hold a failed execution, which proves nothing about the payload. The body must also be the slot's own
-      // transaction: its hash, payer and nonce must agree with the slot and the observation. Anything else leaves it open.
+      // transaction: its hash, block, payer (from_ed25519_address) and nonce must agree with the slot and the observation. Anything else leaves it open.
       let taken = null, unreadable = 'it is not an included transfer from this wallet at this nonce';
       try {
         const slotHash = canonicalHash(slot.hash);

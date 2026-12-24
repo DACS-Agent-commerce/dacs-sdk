@@ -102,6 +102,56 @@ test('begin refuses a generated time outside the allowed window', async (t) => {
   }
 });
 
+test('begin refuses an order time past the last one for new orders, also inside the allowed window', async (t) => {
+  let given, last;
+  const w = await beginWorld(t, { routeOptions: (options) => { given = options.newOrdersUntil; return { ...options, newOrdersUntil: last }; } });
+  last = w.clock.time + 1000;
+  await w.start();
+  assert.equal(given, Infinity, 'the host passes its own limit, none by default');
+  const late = w.body({ requestId: 'TEST-past-last', challengeScope: { generatedAt: last + 1 } });
+  assertSignedRefusal(w, late, await w.post(late), 'context_generated_at');
+  assert.equal((await w.post(w.body({ requestId: 'TEST-at-last', jobId: jobOf(2), challengeScope: { generatedAt: last } }))).status, 200, 'the last time itself');
+});
+
+test('past the last time for new orders a begin with a new request ID is refused unsigned with nothing stored, and a stored one goes on', async (t) => {
+  let last;
+  const w = await beginWorld(t, { routeOptions: (options) => ({ ...options, newOrdersUntil: last }) });
+  last = w.clock.time + 1000;
+  await w.start();
+  const [completed, refusedOnce, pending, reserved] = [{}, refusedTerms, {}, {}].map((change, n) => w.body({ requestId: `TEST-stored-${n}`, jobId: jobOf(n + 1), ...change }));
+  const [first, refusal] = [await w.post(completed), await w.post(refusedOnce)];
+  assertSignedRefusal(w, refusedOnce, refusal, 'context_scope_invalid');
+  w.faults.before.signer = once(fail('signer unavailable'));
+  assertUnsigned(await w.post(pending), 503, 'seller_session_answer_unavailable');
+  w.faults.after.reservePreCapability = once(fail('killed after the reservation'));
+  assertUnsigned(await w.post(reserved), 503, 'seller_session_unavailable');
+  w.clock.time = last;
+  assert.equal((await w.post(w.body({ requestId: 'TEST-at-last', jobId: jobOf(5) }))).status, 200, 'the last time itself');
+
+  w.clock.time = last + 1;
+  const rows = w.rows();
+  assert.deepEqual(rows.map((row) => row.state), ['completed', 'completed', 'completed', 'answer-pending', 'reserved']);
+  w.clear();
+  for (const [requestId, generatedAt] of [['TEST-new-1', last], ['TEST-new-2', last + 1]]) {
+    const body = w.body({ requestId, jobId: jobOf(6), challengeScope: { generatedAt } });
+    assertUnsigned(await w.post(body), 503, 'seller_not_ready');
+    assertNothingKept(w, requestId);
+  }
+  w.faults.before.readAnswerRow = once(fail('store failure'));
+  assertUnsigned(await w.post(w.body({ requestId: 'TEST-new-3', jobId: jobOf(6) })), 503, 'seller_session_unavailable');
+  for (const { requestId } of [completed, reserved]) {
+    assertUnsigned(await w.post(w.body({ requestId, jobId: jobOf(6) })), 409, 'seller_session_request_conflict');
+  }
+  assert.deepEqual([w.rows(), w.count('signer')], [rows, 0], 'nothing was stored or signed');
+  sameAnswer(first, await w.post(completed));
+  sameAnswer(refusal, await w.post(refusedOnce));
+  for (const body of [pending, reserved]) {
+    const answer = await w.post(body);
+    assert.equal(answer.status, 200, body.requestId);
+    assert.ok(w.signedFor(body, answer), body.requestId);
+  }
+});
+
 test('a refused begin replays the same signed refusal for the same request ID and bytes', async (t) => {
   const w = await started(t);
   const body = w.body(refusedTerms);

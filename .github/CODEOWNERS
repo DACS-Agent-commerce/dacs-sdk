@@ -54,6 +54,7 @@
 /scripts/qualification-suites/ @randomblocker
 /scripts/qualification-trust.json @randomblocker
 /deploy/qualification-child.mjs @randomblocker
+/deploy/qualification-observer.sudoers @randomblocker
 /scripts/run-qualification.mjs @randomblocker
 /scripts/qualification-two-process.mjs @randomblocker
 /scripts/qualification-approval-source.mjs @randomblocker

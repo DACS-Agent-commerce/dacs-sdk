@@ -318,7 +318,7 @@ test("plugin observation passes the filed interfaces exactly and returns the req
   assert.equal(observation.resolutionSha256, sha256Hex(resolutionBytes));
   assert.equal(resolutionBytes.toString(), '{"specifier":"local","parent":"test/local.test.mjs","resolved":"local.mjs"}\n');
   assert.equal(admit.mock.callCount(), 1);
-  assert.deepEqual(admit.mock.calls[0].arguments, [{ logBytes: resolutionBytes, tree: input.checkoutRealPath, ...input.plugin, suiteFiles: suite.files }]);
+  assert.deepEqual(admit.mock.calls[0].arguments, [{ logBytes: resolutionBytes, tree: input.checkoutRealPath, ...input.plugin, suiteFiles: suite.files, preload }]);
   assert.equal(environment.mock.callCount(), 1);
   const { arguments: [args], result: env } = environment.mock.calls[0];
   assert.ok(args.failurePath.endsWith("-recorder-failure"));
