@@ -385,7 +385,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   async function retainedHash(input,retained) {
     if(retained.hash) return retained.hash;
     const hashes=(await snapshot()).addressHashes.get(input.logicalAddress);
-    return hashes?.size===1?[...hashes][0]:null;
+    return hashes?.size===1?[...hashes][0]:hashes?null:undefined; // undefined: no signed bytes are kept; null: those of more than one CREATE
   }
   // watch (optional): the late-write wait of a CREATE publish sent (awaitInclusion). It gets the first readback and
   // reads again passively (never a resend) while that is pending; its answer replaces the readback.

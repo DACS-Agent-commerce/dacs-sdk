@@ -222,10 +222,10 @@ async function publishStoredStages(run, effects) {
   earlyPublicationRunning(dataDirectory);
   let published;
   try { published = await effects.publisher(draft); } catch (error) {
-    // The core reports a refused CREATE as an indeterminate publication. No room in the wallet journals is reported as itself, and
-    // once the command was asked to stop, the stop is the cause.
+    // The core reports a refused CREATE, as while an earlier write holds the wallet, as an indeterminate publication. No room in the
+    // wallet journals is reported as itself, and once the command was asked to stop, the stop is the cause.
     if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
-    throw stopOr(error, error);
+    throw stopOr(error, error?.name === 'SubstrateError' && error.code === undefined ? listingRefusal('listing_publication_unresolved', { cause: error }) : error);
   }
   return { listing: published.listing, logicalAddress: published.logicalAddress, readback: published.readback };
 }

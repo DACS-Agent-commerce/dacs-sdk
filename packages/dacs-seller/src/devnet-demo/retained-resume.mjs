@@ -123,6 +123,7 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   const retained = await resumableRow(anchor, logicalAddress, artifactKind);
   const operation = { operationId: operationOf(anchor.keyFor(logicalAddress), retained.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
   const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+  if (hash === undefined) refuse('not_resumable', 'the wallet kept no signed bytes of the retained CREATE; nothing was sent');
   if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) refuse('indeterminate', 'the retained CREATE has no unique authenticated signed projection; nothing was sent');
   if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
     || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
