@@ -380,10 +380,8 @@ export async function observePayDemTransferCore(
   }
   if (typeof transaction.status !== "string") return unreadable("transaction state");
   const bodyState = transaction.status.toLowerCase();
-  if (FAILED_STATES.has(bodyState)) {
-    return invalid("transaction body does not represent included finality");
-  }
-  if (!INCLUDED_TRANSACTION_BODY_STATES.has(bodyState)) return behindStatus("transaction body");
+  const bodyFailed = FAILED_STATES.has(bodyState);
+  if (!bodyFailed && !INCLUDED_TRANSACTION_BODY_STATES.has(bodyState)) return behindStatus("transaction body");
   const transactionBlockNumber = safeUint(transaction.blockNumber);
   if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
@@ -400,6 +398,10 @@ export async function observePayDemTransferCore(
     (value) => canonicalTxHash(value) === requestedHash,
   )) {
     return behindStatus("block transaction list");
+  }
+  // A failed record settles the payment only in the confirmed block that lists it.
+  if (bodyFailed) {
+    return invalid("transaction body does not represent included finality");
   }
 
   const content = transaction.content;

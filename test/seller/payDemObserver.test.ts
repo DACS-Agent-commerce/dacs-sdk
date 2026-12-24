@@ -467,6 +467,11 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     ["confirmed block status", ({ block }) => ({ block: { ...block, status: "derived" } })],
     ["an older block", ({ block }) => ({ block: { ...block, number: BLOCK_NUMBER - 1 } })],
     ["block transaction membership", ({ block }) => ({ block: { ...block, content: { ...block.content, ordered_transactions: [] } } })],
+    ...["failed", "rejected"].flatMap((status): Array<[string, (fixture: ReturnType<typeof includedFixture>) => Record<string, unknown>]> => [
+      [`a ${status} record in a block that is not confirmed`, ({ transaction, block }) => ({ transaction: { ...transaction, status }, block: { ...block, status: "derived" } })],
+      [`a ${status} record that its block does not list`, ({ transaction, block }) => ({ transaction: { ...transaction, status }, block: { ...block, content: { ...block.content, ordered_transactions: [] } } })],
+      [`a ${status} record beside an older block`, ({ transaction, block }) => ({ transaction: { ...transaction, status }, block: { ...block, number: BLOCK_NUMBER - 1 } })],
+    ]),
   ])("leaves the transfer unknown while the reads are behind the status, and includes it on a later read: %s", async (_name, behind) => {
     const fixture = includedFixture();
     const client = fixtureClient({ ...fixture, ...behind(fixture) } as typeof fixture);
@@ -481,6 +486,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     ["transaction hash", ({ transaction }) => ({ transaction: { ...transaction, hash: "cd".repeat(32) } })],
     ["another transaction that failed", ({ transaction }) => ({ transaction: { ...transaction, hash: "cd".repeat(32), status: "failed" } })],
     ["transaction block", ({ transaction }) => ({ transaction: { ...transaction, blockNumber: BLOCK_NUMBER + 1 } })],
+    ["a failed record of another block", ({ transaction }) => ({ transaction: { ...transaction, status: "failed", blockNumber: BLOCK_NUMBER + 1 } })],
     ["a later block", ({ block }) => ({ block: { ...block, number: BLOCK_NUMBER + 1 } })],
   ])("leaves the transfer unknown when an answer is about another transaction or block, and includes it on a later read: %s", async (_name, other) => {
     const fixture = includedFixture();
