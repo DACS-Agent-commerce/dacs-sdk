@@ -25,8 +25,9 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
-import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
+import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { MAX_STORAGE_ARTIFACT_BYTES, assertStorageJsonDepth } from './wallet-transactions.mjs';
 import { join } from 'node:path';
@@ -55,7 +56,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport, RAIL_REGISTRY_VERSION, verifyDelivery, verifyPaymentEvidence } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
-import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
@@ -70,6 +71,11 @@ export class SellerAgentError extends Error {
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
 const NATIVE_PROFILE_FIXTURE = Object.freeze({ read: fixtureDisabled, write: fixtureDisabled });
 const DELIVERY_SCHEMA_DEADLINE_MS = 10_000;
+// The operator's check of an open order's report: how long after the request it starts, so that a slow module does not delay the
+// answer, and how long one check of a job stands for its later requests.
+const OPEN_REPORT_CHECK_DELAY_MS = 2_000, OPEN_REPORT_CHECK_EVERY_MS = 5 * 60_000;
+const PLACEHOLDER_SETTLEMENT_ID = canonicalSellerSettlementId({ kind: 'demos', txHash: '0'.repeat(64) });
+const PLACEHOLDER_AGREEMENT_SIGNATURE = Buffer.alloc(64, 0).toString('base64url');
 // The seller agent's profile gates, each thrown only before any read, write,
 // signature or send of its operation. They are definite refusals that keep no
 // effect in the journal, so a request refused while the operator's
@@ -83,7 +89,13 @@ export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required',
 // (seller_native_evidence_conflict) is refused before anything of it runs, and
 // so is a payment whose transaction hash is not 64 hexadecimal digits (payment_tx_hash_invalid).
 // A first commitment at or after the Agreement deadline (agreement_deadline_passed) is refused before any write, signature or send.
-export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', ...SELLER_PRE_EFFECT_REFUSALS]);
+export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', 'deliverable_unavailable', ...SELLER_PRE_EFFECT_REFUSALS]);
+/** Synchronous signing-time guard requiring that the deliverable check passed for the exact target hash in this call. */
+export function assertDeliverableChecked(checkedHash, expectedHash) {
+  if (typeof expectedHash !== 'string' || expectedHash.length === 0 || checkedHash !== expectedHash) {
+    throw new SellerAgentError('deliverable_unavailable', 'the seller cannot produce a valid deliverable for this Agreement', 503);
+  }
+}
 const NO_EFFECT_CODES = new Set(NO_EFFECT_ERRORS);
 // The two bundle routes that run an attempt; the buyer-copy route is a read.
 const BUNDLE_PATHS = new Set(['/dacs/v1/bundles/request', '/dacs/v1/bundles/countersignature']);
@@ -302,13 +314,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // This native profile has no extended-pointer publisher. A signed exact
   // size is its pre-payment capacity bound, including for default Listings.
   // General DACS Listings may omit it; this inline-only profile cannot.
-  const inlineSize = listing?.offering?.deliverable?.expectedSizeBytes;
-  const minimumReportSize = Buffer.byteLength(canonicalize({ jobId: '0'.repeat(26), agreementHash: '0'.repeat(64), settlementId: `demos:${'0'.repeat(64)}` }));
-  // An extra JSON member costs at least five bytes (,"":0); the four
-  // lengths immediately above the binding-only object cannot be produced.
-  const inlineSizeProblem = nativeProfile && (!Number.isSafeInteger(inlineSize) || inlineSize < minimumReportSize || inlineSize > MAX_STORAGE_ARTIFACT_BYTES ||
-    (inlineSize > minimumReportSize && inlineSize < minimumReportSize + 5))
-    ? `unsupported Listing: inline storage delivery requires expectedSizeBytes equal to ${minimumReportSize} or between ${minimumReportSize + 5} and ${MAX_STORAGE_ARTIFACT_BYTES}` : null;
+  const inlineSizeProblem = nativeProfile ? inlineDeliverySizeProblem(listing) : null;
   const rail = railAuthorityConfig(railAuthority);
   if (rail && !nativeProfile) throw new TypeError('the simulated fixture profile takes no railAuthority; it uses only the simulated fixture rail');
   if (nativeProfile && !rail) throw new TypeError(`the native seller profile needs railAuthority: it selects ${DEM_RAIL.railId} only from its steward-signed definition`);
@@ -366,12 +372,30 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // A late, thrown or missing answer is indeterminate (held, permit unspent), and the abandoned call is aborted.
   const schemaDeadlineMs = deliverySchemaVerifier?.timeoutMs ?? DELIVERY_SCHEMA_DEADLINE_MS;
   if (!Number.isSafeInteger(schemaDeadlineMs) || schemaDeadlineMs < 1 || schemaDeadlineMs > DELIVERY_SCHEMA_DEADLINE_MS) throw new TypeError(`deliverySchemaVerifier.timeoutMs must be an integer from 1 to ${DELIVERY_SCHEMA_DEADLINE_MS}`);
-  const boundedSchemaVerdict = async (input) => {
+  const boundedSchemaVerdict = async (input, { unrefTimer = false } = {}) => {
     const controller = new AbortController(); let timer;
-    const late = new Promise((resolve) => { timer = setTimeout(() => { controller.abort(); resolve({ disposition: 'indeterminate', reason: `schema verifier gave no answer within ${schemaDeadlineMs} ms` }); }, schemaDeadlineMs); });
+    const late = new Promise((resolve) => {
+      timer = setTimeout(() => { controller.abort(); resolve({ disposition: 'indeterminate', reason: `schema verifier gave no answer within ${schemaDeadlineMs} ms` }); }, schemaDeadlineMs);
+      if (unrefTimer) timer.unref?.();
+    });
     try { return await Promise.race([Promise.resolve().then(() => verifySchema(input, { signal: controller.signal })), late]); }
-    catch (error) { return { disposition: 'indeterminate', reason: `schema verifier failed: ${String(error?.message ?? error).slice(0, 160)}` }; }
+    catch (error) {
+      const verdict = { disposition: 'indeterminate', reason: `schema verifier failed: ${String(error?.message ?? error).slice(0, 160)}` };
+      Object.defineProperty(verdict, 'cause', { value: error });
+      return verdict;
+    }
     finally { clearTimeout(timer); }
+  };
+  const isExplicitSchemaInvalid = (verdict) => verdict !== null && typeof verdict === 'object' && !Array.isArray(verdict)
+    && verdict.disposition === 'invalid'
+    && Object.keys(verdict).every((key) => key === 'disposition' || key === 'reason')
+    && (verdict.reason === undefined || typeof verdict.reason === 'string');
+  const verifyReportSchema = async (cleartextPayload, { unrefTimer = false } = {}) => {
+    const verdict = verifySchema ? await boundedSchemaVerdict({ schemaUrl, cleartextPayload: structuredClone(cleartextPayload) }, { unrefTimer }) : { disposition: 'invalid' };
+    if (verdict?.disposition === 'valid' && canonicalize(Object.keys(verdict).sort()) !== canonicalize(['disposition'])) {
+      return { disposition: 'indeterminate', reason: 'schema verifier returned a malformed disposition' };
+    }
+    return verdict;
   };
   const pin = listingPin(listing);
   const durable = durableDirectory ? await createSellerDurableState({ dir: durableDirectory, integritySigner, listingPin: pin, maxJobs, jobSlotReleased }) : null;
@@ -588,6 +612,82 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(report?.jobId!==session.jobId || report.agreementHash!==contentHash(session.agreement) || report.settlementId!==settlementId) throw new SellerAgentError('deliverable_producer_invalid','the application deliverable is not bound to this Agreement and settlement',503);
     return report;
   };
+  const committedDeliverableDiagnostics = new Map(); // jobId -> last reported failure state key
+  const deliverableCheckedAt = new Map(); // jobId -> when its report was last checked, or that check planned; oldest first
+  const noteDeliverableChecked = (jobId) => {
+    const at = now();
+    deliverableCheckedAt.delete(jobId);
+    for (const [job, checkedAt] of deliverableCheckedAt) { if (at - checkedAt < OPEN_REPORT_CHECK_EVERY_MS) break; deliverableCheckedAt.delete(job); }
+    deliverableCheckedAt.set(jobId, at);
+  };
+  const deliverableContext = (jobId, detail, measuredBytes) => ({
+    jobId, detail,
+    ...(listing.offering.deliverable.expectedSizeBytes === undefined ? {} : { declaredBytes: listing.offering.deliverable.expectedSizeBytes }),
+    ...(measuredBytes === undefined ? {} : { measuredBytes }),
+  });
+  // Tells the operator why an open order's report cannot be delivered now, once for each reason and size.
+  const tellOpenReportProblem = (jobId, detail, measuredBytes) => {
+    const stateKey = `${detail}:${measuredBytes ?? ''}`;
+    if (committedDeliverableDiagnostics.get(jobId) === stateKey) return;
+    committedDeliverableDiagnostics.set(jobId, stateKey);
+    const unavailable = detail === 'schema-unavailable';
+    const guidance = unavailable
+      ? 'open order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
+      : 'open order deliverable check failed; correct the service module so the open order can be delivered';
+    const context = { ...deliverableContext(jobId, detail, measuredBytes), ...(unavailable ? {} : { hint: 'restore-published-service' }) };
+    writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
+  };
+  const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
+    : ['deliverable_producer_invalid', 'deliverable_report_invalid'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
+  const reportProblemDetail = (problem) => (problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch');
+  const schemaProblem = (verdict) => (isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable');
+  // Runs the native deliverable producer once for the exact Agreement, reusing
+  // deliveryReport, reportProblem and verifyReportSchema, and discards the report.
+  // Before a first signature or commitment (`committed: false`), logs bounded owner
+  // diagnostics and throws deliverable_unavailable with no module text for the buyer.
+  // For an already-committed or possibly-committed order (`committed: true`), never
+  // throws or changes state; logs the operator diagnostic once per failure state.
+  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false }) {
+    noteDeliverableChecked(jobId);
+    const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
+    const fail = (detail, { measuredBytes, cause } = {}) => {
+      if (committed) { tellOpenReportProblem(jobId, detail, measuredBytes); return false; }
+      writeDiagnosticLine(`seller-deliverable: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', deliverableContext(jobId, detail, measuredBytes)))}`);
+      const error = new SellerAgentError('deliverable_unavailable', 'the seller cannot produce a valid deliverable for this Agreement', 503, cause === undefined ? {} : { cause });
+      error.detail = detail;
+      if (declaredBytes !== undefined || measuredBytes !== undefined) {
+        error.details = { ...(declaredBytes === undefined ? {} : { declaredBytes }), ...(measuredBytes === undefined ? {} : { measuredBytes }) };
+      }
+      throw error;
+    };
+    let report;
+    try { report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID); } catch (cause) { return fail(producerProblem(cause), { cause }); }
+    let measuredBytes, problem;
+    try {
+      measuredBytes = Buffer.byteLength(canonicalize(report), 'utf8');
+      problem = reportProblem(report);
+    } catch (cause) {
+      return fail('report-invalid', { cause });
+    }
+    if (problem !== null) return fail(reportProblemDetail(problem), { measuredBytes });
+    if (schemaUrl !== undefined) {
+      const verdict = await verifyReportSchema(report, { unrefTimer: committed });
+      if (verdict?.disposition !== 'valid') return fail(schemaProblem(verdict), { measuredBytes, cause: verdict?.cause });
+    }
+    if (committed) committedDeliverableDiagnostics.delete(jobId);
+    return true;
+  }
+  const scheduleCommittedDeliverableDiagnostic = (jobId, agreement) => {
+    if (!nativeProfile || !deliverableProducer || !agreement || now() - (deliverableCheckedAt.get(jobId) ?? -Infinity) < OPEN_REPORT_CHECK_EVERY_MS) return;
+    // A retained report is delivered as it is; what the module answers now no longer matters for this job.
+    const reportSent = () => Boolean(sessions.get(jobId)?.deliverySentReport);
+    if (reportSent()) return;
+    const snapshot = structuredClone(agreement);
+    noteDeliverableChecked(jobId);
+    setTimeout(() => {
+      if (!closed && !reportSent()) verifyDeliverableBeforeSigning({ jobId, agreement: snapshot, committed: true }).catch(() => {});
+    }, OPEN_REPORT_CHECK_DELAY_MS).unref();
+  };
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
     : 'source-native-one-node-delivery; fixture Vet/Listing/commitment remain';
@@ -634,6 +734,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const withheldKind = async (jobId, artifactKind) => {
     try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => candidate.artifactKind === artifactKind); } catch { return false; }
   };
+  // The deliverable check before an unused commitment resume. A CREATE proven never sent is refused while the report is wrong, before
+  // the resume is taken, so its proof stays unused. Otherwise (also after a failed read) it may have been sent: only the operator is told.
+  async function checkDeliverableBeforeResume(jobId, agreement) {
+    if (!nativeProfile || !deliverableProducer || !unusedResumeFor(COMMITMENT_PATHS)) return;
+    const neverSent = await withheldKind(jobId, 'FinalityCommitmentRecord');
+    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: !neverSent }); } catch (error) { if (neverSent) throw refuseResume(error); }
+  }
   // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
   // A job whose settlement credit is contested keeps its own failure: no resume can send for it.
   async function withheldAnswer(path, jobId, result, admission) {
@@ -853,6 +960,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     else if (railPin && !inFlight) existing.railPin = railPin;
     const session = sessions.get(jobId);
     verifiedSessions.set(jobId, sessionFingerprint(session));
+    let checkedAgreementBytesHash = null;
+    let deliverableRefusal = null;
     const signUnderPin = async (bytes) => {
       const bytesHash = sha256Hex(bytes);
       // Run before the pass and again directly before the signer, with nothing awaited in between.
@@ -860,6 +969,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         transport?.check();
         if (inlineSizeProblem) throw new SellerAgentError('unsupported_inline_delivery', inlineSizeProblem, 503);
         if (!inFlight) assertListingCurrent();
+        const alreadyComplete = durable?.signature(`signature:${bytesHash}`).disposition === 'present';
+        if (nativeProfile && deliverableProducer && !alreadyComplete) {
+          try { assertDeliverableChecked(checkedAgreementBytesHash, bytesHash); }
+          catch (error) { deliverableRefusal = error; throw error; }
+        }
         // The first completed signature is made now, not when the context was
         // resolved: the responder's own checkpoints can outlast the plain clock
         // window or the admitted route's absolute deadline. Recheck the retained
@@ -867,8 +981,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // replays a signature already made. A session retained by an earlier
         // build carries no generatedAt and keeps the context-time decision.
         const retainedDecision = session.proposalAdmission?.proposalHash === proposal.proposalHash ? session.proposalAdmission : null;
-        if (retainedDecision && Number.isSafeInteger(retainedDecision.generatedAt) &&
-            durable?.signature(`signature:${bytesHash}`).disposition !== 'present') {
+        if (retainedDecision && Number.isSafeInteger(retainedDecision.generatedAt) && !alreadyComplete) {
           const lateProblem = proposalTimeProblem({ generatedAt: retainedDecision.generatedAt, observedAt: now(),
             deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit, admitted: retainedDecision.admitted });
           if (lateProblem) throw new SellerAgentError('proposal_expired', lateProblem, 409);
@@ -984,6 +1097,37 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               catch (cause) { return unavailable(cause,`the ${role} Vet record read or authentication is unavailable`); }
               if (verdict !== 'valid') return verdict==='invalid'?{disposition:'rejected',reason:`VET_RECORD_UNVERIFIED: ${role}: invalid Vet receipt`}:unavailable(new Error('Vet receipt verification is indeterminate'),`the ${role} Vet receipt verification is indeterminate`);
             }
+            let derivedPlan = null;
+            try { derivedPlan = createFixedPriceAgreementSigningPlan(deriveFixedPriceAgreement(structuredClone(resolved.input))); } catch { /* handled below as agreement-mismatch */ }
+            const derivedBytesHash = derivedPlan !== null ? sha256Hex(fixedPriceAgreementSignedBytes(derivedPlan)) : null;
+            const exactBytesAlreadySigned = derivedBytesHash !== null && durable?.signature(`signature:${derivedBytesHash}`).disposition === 'present';
+            const alreadySigned = Boolean(session.sellerContribution && derivedPlan !== null && session.sellerContribution.planHash === derivedPlan.planHash) || exactBytesAlreadySigned;
+            if (nativeProfile && deliverableProducer && !alreadySigned) {
+              const rejectMismatch = (reason) => {
+                if (!priorAdmission) delete session.proposalAdmission;
+                writeDiagnosticLine(`seller-deliverable: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', { jobId, detail: 'agreement-mismatch' }))}`);
+                return { disposition: 'rejected', reason };
+              };
+              if (derivedPlan === null) return rejectMismatch('Agreement signing plan could not be derived from authenticated context');
+              if (derivedPlan.agreementHash !== query.agreementHash) return rejectMismatch('derived Agreement differs from the proposal');
+              const buyerSig = proposal?.buyerContribution?.signature;
+              const buyerSigValid = buyerSig && buyerSig.party === session.buyerBundle.presentedBy && typeof buyerSig.algorithm === 'string' && typeof buyerSig.value === 'string'
+                && contributionVerifier({ role: 'buyer', party: buyerSig.party, algorithm: buyerSig.algorithm, value: buyerSig.value, signedBytes: fixedPriceAgreementSignedBytes(derivedPlan) }) === 'valid';
+              if (!buyerSigValid) return rejectMismatch('buyer Agreement signature does not verify');
+              const candidateAgreement = JSON.parse(canonicalize({
+                ...derivedPlan.draft,
+                signatures: [
+                  { party: buyerSig.party, algorithm: buyerSig.algorithm, value: buyerSig.value },
+                  { party: claim, algorithm: 'ed25519', value: PLACEHOLDER_AGREEMENT_SIGNATURE },
+                ],
+              }));
+              try { await verifyDeliverableBeforeSigning({ jobId, agreement: candidateAgreement }); } catch (error) {
+                if (!priorAdmission) delete session.proposalAdmission;
+                deliverableRefusal = error;
+                return { disposition: 'rejected', reason: error.code };
+              }
+              checkedAgreementBytesHash = derivedBytesHash;
+            }
             // The clock is read again after every authenticated read: the
             // admitted route's deadline is absolute, so the first completed
             // signature must not be made once it has passed.
@@ -1028,6 +1172,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         },
       },
     );
+    if (deliverableRefusal) {
+      if (!existing && !session.agreementSignatureKey && !session.sellerContribution) sessions.delete(jobId);
+      throw deliverableRefusal;
+    }
     if (progress.disposition !== 'complete') {
       if(!existing&&!session.agreementSignatureKey&&!session.sellerContribution){sessions.delete(jobId);}
       const answer={disposition:progress.disposition,stage:progress.stage,reason:progress.reason};
@@ -1158,8 +1306,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // expired delegation: it signs nothing and saves nothing (no session save, no
   // anchor row update, no slot release), so it answers only for a commitment
   // that is already retained and holds (readback required) before adopting one.
-  // It implies `readbackOnly`.
-  async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false } = {}) {
+  // It implies `readbackOnly`. `checkReport: false` is a payment's own readback: its delivery checks the report itself and tells the buyer and the operator why.
+  async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false, checkReport = true } = {}) {
     const session = sessionFor(jobId);
     assertBuyer(session.buyerBundle.presentedBy,jobId);
     assertRailPin(session.railPin, 'in-flight');
@@ -1201,8 +1349,20 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
     // A payment is accepted only when included before the Agreement's deadline, so a first commitment at or after it could never be paid.
     // Work already retained (an attempt, a publication request or the commitment) is finished or read back as before.
-    if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
-        && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+    const assertBeforeDeadline = () => {
+      if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
+          && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+    };
+    assertBeforeDeadline();
+    const firstCommitmentAttempt = !readbackOnly && !session.commitment && session.commitCreatedAt === undefined
+      && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked && !session.signatureCommitmentHeld;
+    let checkedCommitAgreementHash = null;
+    if (nativeProfile && deliverableProducer && firstCommitmentAttempt) {
+      await verifyDeliverableBeforeSigning({ jobId, agreement });
+      // The schema verifier may take its whole time limit, so the clock is read again.
+      assertBeforeDeadline();
+      checkedCommitAgreementHash = session.agreementHash;
+    }
     // Retain public proof only after ordinary native authentication, before any
     // commitment effect. Restart can reauthenticate it without buyer authority.
     if (native && projection !== undefined) session.agreementSignedProjection = structuredClone(projection);
@@ -1232,13 +1392,20 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!noLocalWrites) persist(session);
     // An explicit resume this execution holds sends a withheld commitment CREATE, which the readback below reads; a refusal leaves here.
     if (!noLocalWrites && nativeArtifactAnchor && session.commitmentPublishAsked && !session.commitment && !session.signatureCommitmentHeld) {
-      await resumeWithheldCreate({ paths: COMMITMENT_PATHS, logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord',
-        currentAuthorization: commitmentCreatePass(jobId, session).currentAuthorization });
+      await checkDeliverableBeforeResume(jobId, agreement);
+      try {
+        await resumeWithheldCreate({ paths: COMMITMENT_PATHS, logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord',
+          currentAuthorization: commitmentCreatePass(jobId, session).currentAuthorization });
+      } catch (error) {
+        scheduleCommittedDeliverableDiagnostic(jobId, agreement);
+        throw error;
+      }
     }
     let finalized;
     let nativeCommitmentProjection;
     let readFailure;
     let commitmentMayPublishAgain = false;
+    let commitmentDeliverableRefusal = null;
     try {
       finalized = await commitFixedPriceAgreement(
         {
@@ -1246,17 +1413,46 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           verifiedListing: { disposition: 'verified', listing, pin },
           session: commitmentSession(agreement),
           createdAt: session.commitCreatedAt,
-          commitmentSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId, recheck: () => { if (readbackOnly) readbackRequired(); } }) },
+          commitmentSigner: {
+            algorithm: 'ed25519',
+            signer: claim,
+            sign: (bytes) => sign(bytes, {
+              jobId,
+              recheck: () => {
+                if (readbackOnly) readbackRequired();
+                if (nativeProfile && deliverableProducer) {
+                  try { assertDeliverableChecked(checkedCommitAgreementHash, session.agreementHash); }
+                  catch (error) { commitmentDeliverableRefusal = error; throw error; }
+                }
+              },
+            }),
+          },
         },
         nativeArtifactAnchor ? {
           resolve: async (logicalAddress) => {
-            const read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;throw cause;});
+            const read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;if(!firstCommitmentAttempt)scheduleCommittedDeliverableDiagnostic(jobId,agreement);throw cause;});
             if(read.status==='absent'||isDeadRefusedCreate(read)) {
               commitmentMayPublishAgain = mayPublishAgain(read);
-              if (session.commitmentPublishAsked && !commitmentMayPublishAgain) return { disposition: 'indeterminate', reason: 'a requested commitment CREATE has no authenticated readback or proof that nothing was signed' };
+              if (session.commitmentPublishAsked && !commitmentMayPublishAgain) {
+                scheduleCommittedDeliverableDiagnostic(jobId, agreement);
+                return { disposition: 'indeterminate', reason: 'a requested commitment CREATE has no authenticated readback or proof that nothing was signed' };
+              }
+              if (!readbackOnly && nativeProfile && deliverableProducer && checkedCommitAgreementHash !== session.agreementHash) {
+                try {
+                  await verifyDeliverableBeforeSigning({ jobId, agreement });
+                  checkedCommitAgreementHash = session.agreementHash;
+                } catch (error) {
+                  commitmentDeliverableRefusal = error;
+                  throw error;
+                }
+              }
               return {disposition:'absent'};
             }
-            if(read.status!=='present') return {disposition:read.status==='rejected'?'rejected':'indeterminate',reason:read.reason};
+            if(read.status!=='present') {
+              if (!firstCommitmentAttempt) scheduleCommittedDeliverableDiagnostic(jobId, agreement);
+              return {disposition:read.status==='rejected'?'rejected':'indeterminate',reason:read.reason};
+            }
+            if (checkReport) scheduleCommittedDeliverableDiagnostic(jobId, agreement);
             nativeCommitmentProjection=read.signedProjection;
             return {disposition:'present',anchored:{record:read.artifact,nativeAddress:read.receipt.nativeAddress,anchorTxRef:read.txRef,anchorReceipt:read.receipt}};
           },
@@ -1264,6 +1460,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           submit: async (logicalAddress, commitmentRecord) => {
             if(readbackOnly || retainedNativeCommitment) readbackRequired();
             if (session.commitmentPublishAsked && !commitmentMayPublishAgain) readbackRequired();
+            if (nativeProfile && deliverableProducer) {
+              try { assertDeliverableChecked(checkedCommitAgreementHash, session.agreementHash); }
+              catch (error) { commitmentDeliverableRefusal = error; throw error; }
+            }
             heldFor(jobId)?.();
             session.commitmentPublishAsked = true;
             persist(session);
@@ -1284,6 +1484,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         commitmentVerifier,
       );
     } catch (error) {
+      if (commitmentDeliverableRefusal) throw commitmentDeliverableRefusal;
       throw new SellerAgentError('commitment_failed', 'commitment_failed',503,{cause:readFailure ?? error});
     }
     if (early) {
@@ -1449,6 +1650,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         (retained && (retained.logicalAddress !== logicalAddress || retained.agreementHash !== session.agreementHash)) ||
         canonicalize(Object.hasOwn(stored, 'sellerReceipt') ? { sellerReceipt: stored.sellerReceipt } : {}) !== canonicalize(receipt)) throw sourceUnavailable('changed');
     await authenticateCommitmentSource(session, retained);
+    if (nativeProfile && deliverableProducer && session.agreement) scheduleCommittedDeliverableDiagnostic(jobId, session.agreement);
   }
   // Reads the job's commitment from its source and checks it against the retained one (`retained`, when the job has an ordinary commitment) and
   // the Agreement hash, then verifies its receipt. Throws SellerTransportError seller_source_unavailable.
@@ -1763,6 +1965,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return { status: 'not-ready', reason: 'authenticated DEM delivery context is unavailable' };
     }
     const terms = agreementTerms(session.agreement);
+    const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(session.jobId, ...found); };
+    // Every step of the delivery makes the report again until one is sent, so each tells the operator when the module gives none.
+    const currentReport = () => {
+      try { return deliveryReport(session, work.intake.settlementId); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; }
+    };
     const paymentRef = signedFixtureRef(work.address, work.intake.evidenceHash);
     recordPhase(session, terms.paymentPhaseIndex, work.intake.evidenceInput.observedAt, {
       ok: true,
@@ -1800,7 +2007,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     };
     const readDelivery = async (logicalAddress, fulfilmentId=session.deliveryAdapter?.fulfilmentId) => {
       if (!fulfilmentId) return null;
-      const report=deliveryReport(session,work.intake.settlementId);
+      const report=currentReport();
       const result=await readNativeDemDelivery(nativeDelivery,{jobId:session.jobId,logicalAddress,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:deliveryBinding(fulfilmentId)});
       if(result.status==='present')return{status:'present',artifact:result.artifact,receipt:result.receipt,signedProjection:result.signedProjection,demosEvidence:result.demosEvidence};
       if(result.status==='rejected')throw new SellerAgentError('delivery_readback_invalid',result.reason,503);
@@ -1821,15 +2028,23 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program' || logicalAddress !== deliverableAddress(session.jobId)) {
           return { status: 'rejected', reason: 'delivery preparation scope differs' };
         }
-        const report = deliveryReport(session, work.intake.settlementId);
+        const report = currentReport();
         preparedCanonical = canonicalize(report);
+        const measuredBytes = Buffer.byteLength(preparedCanonical, 'utf8');
         // A producer can be corrected after payment; a size disagreement must not become the core's permanent preparation-failed handoff.
         const problem = reportProblem(report);
-        if (problem) return { status: 'indeterminate', reason: problem };
+        if (problem) {
+          tellOperator(reportProblemDetail(problem), measuredBytes);
+          return { status: 'indeterminate', reason: problem };
+        }
         if (schemaUrl !== undefined) {
           const verdict = await deps.verifyDeliverySchema({ schemaUrl, cleartextPayload: report });
-          if (verdict?.disposition !== 'valid') return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
+          if (verdict?.disposition !== 'valid') {
+            tellOperator(schemaProblem(verdict), measuredBytes);
+            return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
+          }
         }
+        committedDeliverableDiagnostics.delete(jobId);
         return { status: 'prepared', delivery: { artifact: { kind: phase, cleartextPayload: report, anchoredValue: report, access: { model: 'public' } } } };
       },
       submitDelivery: async (input) => {
@@ -1872,7 +2087,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // A withheld Deliverable was never transmitted. With an explicit resume this read sends nothing and answers that absence, so
         // the runner goes on to its submission, whose fenced reconciliation (reconcileDeliverySubmission) alone sends it.
         if(unusedResumeFor(PAYMENT_PATHS)&&await withheldKind(session.jobId,'Deliverable'))return{status:'absent',reason:'the withheld Deliverable CREATE was never transmitted'};
-        const report=deliveryReport(session,work.intake.settlementId);
+        const report=currentReport();
         const binding=deliveryBinding(input.fulfilmentId);
         let answer;
         try{answer=await reconcileNativeDemDelivery(nativeDelivery,{...input,jobId:session.jobId,logicalAddress:deliverableAddress(session.jobId),report,
@@ -1905,7 +2120,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (record.status === 'indeterminate') return { status: 'indeterminate', reason: `canonical delivery readback is unavailable: ${record.reason}` };
         if (!reportMatches(record.artifact, session, work.intake.settlementId)) return { status: 'rejected', reason: 'canonical delivery bytes differ' };
         // The read is authenticated whole: its signed projection must prove the receipt it arrived with, not only the bytes.
-        const report = deliveryReport(session, work.intake.settlementId);
+        const report = currentReport();
         const verdict = await verifyNativeDemDeliveryReceipt(nativeDelivery, { jobId: session.jobId, logicalAddress, report, receipt: record.receipt,
           receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId),
           ...(record.signedProjection ? { signedProjection: record.signedProjection } : {}) });
@@ -1916,7 +2131,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if(purpose!=='delivery' || expectedWriter.primaryClaim!==claim)return{disposition:'invalid',reason:'only the seller Deliverable receipt is authenticated here'};
         const fulfilmentId=session.deliveryAdapter?.fulfilmentId;
         if(!fulfilmentId)return{disposition:'indeterminate',reason:'native delivery fulfilment binding is unavailable'};
-        const report=deliveryReport(session,work.intake.settlementId);
+        const report=currentReport();
         const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
         return{disposition:verdict==='valid'?'valid':verdict==='indeterminate'?'indeterminate':'invalid',...(verdict==='valid'?{}:{reason:'native delivery receipt authentication failed'})};
       },
@@ -1925,8 +2140,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           return { disposition: 'invalid', reason: 'report schema/bindings differ' };
         }
         if (verifiedSchemaPayload === canonicalize(cleartextPayload)) return { disposition: 'valid' };
-        const verdict = verifySchema ? await boundedSchemaVerdict({ schemaUrl, cleartextPayload: structuredClone(cleartextPayload) }) : { disposition: 'invalid' };
-        if (verdict?.disposition === 'valid' && canonicalize(Object.keys(verdict).sort()) !== canonicalize(['disposition'])) return { disposition: 'indeterminate', reason: 'schema verifier returned a malformed disposition' };
+        const verdict = await verifyReportSchema(cleartextPayload);
         if (verdict?.disposition === 'valid') verifiedSchemaPayload = canonicalize(cleartextPayload);
         // Preserve unavailable/malformed verifier answers for the core's
         // retryable classification; only an explicit invalid verdict fails.
@@ -1959,7 +2173,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (!(session.deliverySubmitted ?? []).includes(input.fulfilmentId)) return { status: 'absent', reason: 'this seller never submitted the Deliverable for this fulfilment' };
         const resumeRefused = await resumeWithheldDeliverable(input.fulfilmentId, input.fence);
         if (resumeRefused) return resumeRefused;
-        const report = deliveryReport(session, work.intake.settlementId);
+        const report = currentReport();
         let read;
         try { read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: input.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(input.fulfilmentId) }, deliverableResendFor(session.jobId)); }
         catch (error) {
@@ -2218,7 +2432,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // and the attempt's claim, whose check is asked again before each signature and send.
   async function finishOpenDelivery(request) {
     const { jobId } = request;
-    await commit({ jobId }, { readbackOnly: true });
+    await commit({ jobId }, { readbackOnly: true, checkReport: false });
     const session = sessions.get(jobId), work = session.nativeEvidenceWork;
     await assertPaymentStillVerifies(session, work);
     const open = await readOpenDelivery(session, work);
@@ -2319,7 +2533,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
     let step = 'commitment-readback', paymentVerified = false;
     try {
-      await commit({ jobId }, { readbackOnly: true });
+      await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
@@ -2384,7 +2598,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (work) {
       if (work.txHash !== hash || work.payerPayingKey !== payerPayingKey || work.agreementHash !== contentHash(session.agreement)
           || work.commitmentHash !== contentHash(session.commitment.record)) throw new SellerAgentError('seller_native_evidence_conflict', 'the retained exact payment/Agreement/commitment cannot change', 409);
-      try { await commit({ jobId }, { readbackOnly: true }); }
+      try { await commit({ jobId }, { readbackOnly: true, checkReport: false }); }
       catch (error) {
         if (error instanceof SellerAgentError && !RETAINED_READBACK_FAILURES.has(error.code)) throw error;
         return heldNativeEvidence(work, { disposition: 'indeterminate', reason: `seller-commitment-readback-unavailable: ${String(error?.message ?? error).slice(0, 200)}`,

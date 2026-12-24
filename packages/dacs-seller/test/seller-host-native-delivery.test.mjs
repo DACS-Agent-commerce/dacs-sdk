@@ -1394,8 +1394,10 @@ test('a Deliverable the producer does not bind to this job, Agreement and settle
   const changes = { 'another job': { jobId: '01J8N4YV7YVYQ4DB7M8T'+String(++jobSequence).padStart(6,'0') }, 'another Agreement': { agreementHash: core.sha256Hex('TEST another Agreement') },
     'another settlement': { settlementId: core.sha256Hex('TEST another settlement') } };
   for (const [label, change] of Object.entries(changes)) {
-    const w = await world(t, { deliverableProducer: report(change) });
+    let unbound = false;
+    const w = await world(t, { deliverableProducer: (input) => report(unbound ? change : {})(input) });
     const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
+    unbound = true;
     const answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', `${label}: ${shown(answer)}`);
     assert.equal(answer.delivery?.status, 'held', `${label}: ${shown(answer.delivery)}`);
@@ -2416,8 +2418,11 @@ test('complete payload digest includes a top-level signature and survives restar
 });
 
 test('a Promise producer gives a clear deterministic synchronous contract error', async (t) => {
-  const w = await world(t, { deliverableProducer: async input => report()(input) });
-  const p = await w.purchase(), answer = await p.claim(p.pay());
+  let asynchronous = false;
+  const w = await world(t, { deliverableProducer: (input) => (asynchronous ? Promise.resolve(report()(input)) : report()(input)) });
+  const p = await w.purchase();
+  asynchronous = true;
+  const answer = await p.claim(p.pay());
   assert.equal(answer.delivery?.status, 'held', shown(answer));
   assert.match(answer.delivery.reason, /must synchronously return deterministic JSON/);
   assert.deepEqual(w.effects.deliverySubmit, []);
@@ -2427,8 +2432,11 @@ test('declared delivery schema is enforced before publication; conforming payloa
   const schemaUrl = 'urn:TEST:report-with-mustHave';
   const deliverySchemaVerifier = { schemaUrl, verify: ({ cleartextPayload }) => ({ disposition: typeof cleartextPayload.mustHave === 'string' ? 'valid' : 'invalid' }) };
   for (const valid of [false, true]) {
-    const w = await world(t, { deliverableExtension: { schemaUrl }, deliverySchemaVerifier, deliverableProducer: report(valid ? { mustHave: 'present' } : {}) });
-    const p = await w.purchase(), answer = await p.claim(p.pay());
+    let conforming = true;
+    const w = await world(t, { deliverableExtension: { schemaUrl }, deliverySchemaVerifier, deliverableProducer: (input) => report(conforming ? { mustHave: 'present' } : {})(input) });
+    const p = await w.purchase();
+    conforming = valid;
+    const answer = await p.claim(p.pay());
     assert.equal(answer.delivery?.status, valid ? 'delivery-ready' : 'held', shown(answer));
     assert.equal(w.effects.deliverySubmit.length, valid ? 1 : 0);
   }
@@ -2449,12 +2457,13 @@ test('foreign same-name binary programs do not obstruct authentic seller evidenc
 
 test('an unavailable schema verifier preserves the permit and recovers on retry, including after restart', async (t) => {
   for (const restart of [false, true]) {
-    let available = false;
+    let available = true;
     const schemaUrl = 'urn:TEST:temporarily-unavailable-schema';
     const w = await world(t, { deliverableExtension: { schemaUrl }, deliverySchemaVerifier: {
       schemaUrl, verify: () => available ? { disposition: 'valid' } : { disposition: 'indeterminate', reason: 'TEST schema authority unavailable' },
     } });
     const p = await w.purchase(), tx = p.pay();
+    available = false;
     const held = await p.claim(tx);
     assert.equal(held.delivery?.status, 'held', shown(held));
     assert.match(held.delivery.reason, /TEST schema authority unavailable/);
@@ -2475,7 +2484,7 @@ test('an unavailable schema verifier preserves the permit and recovers on retry,
 // fixed verifier delivers the same order once.
 for (const kind of ['never-settles', 'late', 'throws', 'malformed', 'invalid']) test(`a schema verifier that ${kind} holds the paid order with its permit unspent, and the fixed verifier delivers it once`, async (t) => {
   const schemaUrl = `urn:TEST:verifier-${kind}`;
-  let fixed = false, aborted = 0;
+  let fixed = true, aborted = 0;
   const broken = { 'never-settles': (_input, { signal }) => { signal.addEventListener('abort', () => aborted++); return new Promise(() => {}); },
     late: () => new Promise((resolve) => setTimeout(() => resolve({ disposition: 'valid' }), 400)),
     throws: () => { throw new Error('TEST verifier crashed'); },
@@ -2483,7 +2492,9 @@ for (const kind of ['never-settles', 'late', 'throws', 'malformed', 'invalid']) 
     invalid: () => ({ disposition: 'invalid', reason: 'TEST not conforming' }) }[kind];
   const w = await world(t, { deliverableExtension: { schemaUrl }, deliverySchemaVerifier: { schemaUrl, timeoutMs: 200,
     verify: (input, options) => fixed ? { disposition: 'valid' } : broken(input, options) } });
-  const p = await w.purchase(), tx = p.pay(), started = Date.now();
+  const p = await w.purchase(), tx = p.pay();
+  fixed = false;
+  const started = Date.now();
   const held = await p.claim(tx);
   assert.equal(held.delivery?.status, 'held', shown(held));
   assert.ok(Date.now() - started < 10_000, 'the claim is answered at the verifier deadline');
@@ -2500,6 +2511,21 @@ for (const kind of ['never-settles', 'late', 'throws', 'malformed', 'invalid']) 
   assert.equal(w.createsAt(`dacs4:deliverable:${p.jobId}`), 1);
 });
 
+// The host refuses unusable inline sizes at the context step before any Vet signature or chain write.
+async function assertInlineSizeRefused(w) {
+  await assert.rejects(w.purchase({ expectSigned: false }), {
+    status: 409, code: 'unsupported_inline_delivery', message: /the context request was refused/,
+    detail: 'unsupported Listing: inline storage delivery requires expectedSizeBytes equal to 209 or between 214 and 16384',
+  });
+  // The seller signs its own saved state, its discovery document and its HTTP answers; it signs nothing else.
+  const own = ['dacs-chatgpt-plugin:offline-seller-state:v1:', DACS_SELLER_HTTP_DOMAINS.discovery, DACS_SELLER_HTTP_DOMAINS.response];
+  assert.deepEqual(w.effects.componentSigns.filter((bytes) => !own.some((domain) => bytes.startsWith(domain))), [], 'no Vet or Agreement signature is made');
+  assert.equal(w.effects.published.length, 0, 'no chain write is published');
+  assert.equal(w.effects.publishCalls.length, 0, 'no chain publish is attempted');
+  assert.equal(w.effects.signCreate.length, 0, 'no CREATE is signed');
+  assert.equal(w.effects.deliverySubmit.length, 0, 'no delivery is submitted');
+}
+
 test('an unspecified-size Listing with oversized actual output is refused before any Agreement', async (t) => {
   const producer = (input) => {
     const payload = report({ body: [''] })(input);
@@ -2507,12 +2533,7 @@ test('an unspecified-size Listing with oversized actual output is refused before
     return payload;
   };
   const w = await world(t, { deliverableProducer: producer, omitExpectedSize: true });
-  const answer = await w.purchase({ expectSigned: false });
-  assert.notEqual(answer.disposition, 'complete', shown(answer));
-  assert.match(answer.reason, /unsupported Listing: inline storage delivery requires expectedSizeBytes/);
-  assert.equal(w.effects.componentSigns.filter(bytes => [core.ARTIFACT_SEPARATORS.AgreementDocument, core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument].some(separator => bytes.startsWith(separator))).length, 0, 'no Agreement contribution is signed');
-  assert.equal(w.effects.published.length, 0, 'no commitment is published');
-  assert.equal(w.effects.signCreate.length, 0, 'no payment evidence is signed');
+  await assertInlineSizeRefused(w);
   await w.restart(); // The Listing can still reopen its retained state for recovery.
 });
 
@@ -2539,9 +2560,7 @@ test('inline size admission accepts feasible minimal reports and refuses impossi
   const size = Buffer.byteLength(core.canonicalize(w.writtenAt(`dacs4:deliverable:${p.jobId}`)));
   for (const expectedSizeBytes of [0, size - 1, size + 1, size + 4]) {
     const small = await world(t, { schemaUrl: false, deliverableProducer: producer, deliverableExtension: { expectedSizeBytes } });
-    const refused = await small.purchase({ expectSigned: false });
-    assert.notEqual(refused.disposition, 'complete', shown(refused));
-    assert.match(refused.reason, /inline storage delivery requires expectedSizeBytes/);
+    await assertInlineSizeRefused(small);
   }
   const extended = await world(t, { schemaUrl: false, deliverableProducer: input => ({ ...producer(input), '': 0 }) });
   const extra = await extended.purchase(), delivered = await extra.claim(extra.pay());
@@ -2551,14 +2570,16 @@ test('inline size admission accepts feasible minimal reports and refuses impossi
 
 test('producer size mismatches hold the paid permit and recover with corrected bytes, including restart', async (t) => {
   for (const [declared, actual] of [[16000, 4000], [4000, 131073]]) for (const restart of [false, true]) {
-    let size = actual;
+    let size = declared;
     const producer = (input) => {
       const payload = report({ body: [''] })(input);
       payload.body[0] = 'a'.repeat(size - Buffer.byteLength(core.canonicalize(payload)));
       return payload;
     };
     const w = await world(t, { deliverableExtension: { expectedSizeBytes: declared }, deliverableProducer: producer });
-    const p = await w.purchase(), tx = p.pay(), held = await p.claim(tx);
+    const p = await w.purchase(), tx = p.pay();
+    size = actual;
+    const held = await p.claim(tx);
     assert.equal(held.delivery?.status, 'held', shown(held));
     assert.equal(w.effects.deliverySubmit.length, 0);
     if (restart) await w.restart();
@@ -3526,18 +3547,17 @@ for(const field of ['artifact','missing-artifact','projection','receipt'])test(`
 for(const size of [16385,131072])test(`a ${size}-byte Listing above the CREATE cap is refused before an Agreement or payment`,async t=>{
  const producer=input=>{const value=report({body:['']})(input);value.body[0]='a'.repeat(size-Buffer.byteLength(core.canonicalize(value)));return value;};
  const w=await world(t,{deliverableProducer:producer,deliverableExtension:{expectedSizeBytes:size}});
- const refused=await w.purchase({expectSigned:false});assert.equal(refused.disposition,'rejected');assert.match(refused.reason,/16384/);
- assert.equal(w.effects.componentSigns.filter(bytes=>[core.ARTIFACT_SEPARATORS.AgreementDocument,core.ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument].some(separator=>bytes.startsWith(separator))).length,0);
- assert.equal(w.effects.deliverySubmit.length,0);assert.equal(w.effects.published.length,0);assert.equal(w.effects.signCreate.length,0);
- await w.restart();assert.equal((await w.purchase({expectSigned:false})).disposition,'rejected');
+ await assertInlineSizeRefused(w);
+ await w.restart();
+ await assertInlineSizeRefused(w);
 });
 
 for(const restart of [false,true])test(`a corrected schema-invalid producer report keeps the same paid order retryable${restart?' after restart':''}`,async t=>{
- let valid=false;
+ let valid=true;
  const schemaUrl='urn:TEST:correctable-schema',w=await world(t,{deliverableExtension:{schemaUrl},
   deliverableProducer:input=>report({mustHave:valid?'present':'missing'})(input),
   deliverySchemaVerifier:{schemaUrl,verify:({cleartextPayload})=>cleartextPayload.mustHave==='present'?{disposition:'valid'}:{disposition:'invalid',reason:'TEST schema rejects the current seller report'}}});
- const p=await w.purchase(),tx=p.pay();assert.equal((await p.claim(tx)).delivery?.status,'held');assert.equal(w.effects.deliverySubmit.length,0);
+ const p=await w.purchase(),tx=p.pay();valid=false;assert.equal((await p.claim(tx)).delivery?.status,'held');assert.equal(w.effects.deliverySubmit.length,0);
  if(restart)await w.restart();valid=true;
  const done=await p.claim(tx);assert.equal(done.delivery?.status,'delivery-ready',shown(done));
  assert.equal(w.effects.deliverySubmit.length,1);assert.equal(w.createsAt(paymentAddress(p)),1);
@@ -3552,18 +3572,30 @@ test('native integration claims use the filesystem-flow deadline and preserve it
 });
 
 for(const fault of ['malformed','malformed-valid','throw'])test(`a ${fault} schema answer leaves the paid report correctable`,async t=>{
- let available=false;const schemaUrl='urn:TEST:retryable-schema-answer';
+ let available=true;const schemaUrl='urn:TEST:retryable-schema-answer';
  const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:()=>{
   if(available)return{disposition:'valid'};if(fault==='throw')throw new Error('TEST schema reader stopped');return fault==='malformed-valid'?{disposition:'valid',extra:'TEST unexpected member'}:{disposition:'unknown'};
  }}}),p=await w.purchase(),tx=p.pay();
+ available=false;
  assert.equal((await p.claim(tx)).delivery?.status,'held');assert.equal(w.effects.deliverySubmit.length,0);
  available=true;assert.equal((await p.claim(tx)).delivery?.status,'delivery-ready');assert.equal(w.effects.deliverySubmit.length,1);
 });
 
 test('one exact prepared candidate uses one successful schema verdict within the delivery run',async t=>{
- let calls=0;const schemaUrl='urn:TEST:single-candidate-check';
- const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:()=>++calls===1?{disposition:'valid'}:{disposition:'invalid',reason:'TEST inconsistent second answer'}}});
- const p=await w.purchase(),done=await p.claim(p.pay());assert.equal(done.delivery?.status,'delivery-ready',shown(done));assert.equal(calls,1);
+ let calls=0,paying=false;const schemaUrl='urn:TEST:single-candidate-check';
+ const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:()=>!paying||++calls===1?{disposition:'valid'}:{disposition:'invalid',reason:'TEST inconsistent second answer'}}});
+ const p=await w.purchase();paying=true;
+ const done=await p.claim(p.pay());assert.equal(done.delivery?.status,'delivery-ready',shown(done));assert.equal(calls,1);
+});
+
+test('a held paid claim after a restart asks the schema verifier once: the payment\'s own commitment readback starts no other check',async t=>{
+ let calls=0,paying=false;const schemaUrl='urn:TEST:held-claim-one-check';
+ const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:()=>{if(!paying)return{disposition:'valid'};calls++;return{disposition:'indeterminate',reason:'TEST schema authority unavailable'};}}});
+ const p=await w.purchase(),tx=p.pay();await w.restart();paying=true;
+ assert.equal((await p.claim(tx)).delivery?.status,'held');
+ // Longer than the open order's check waits before it starts.
+ await new Promise(resolve=>setTimeout(resolve,2_500));
+ assert.equal(calls,1);
 });
 
 for(const failure of ['unavailable','changed'])test(`cached delivered claims reauthenticate ${failure} delivery evidence across restart`,async t=>{
@@ -3638,13 +3670,14 @@ test('a native delivery read whose signed projection conflicts with its receipt 
 // a transaction. A report that deep is refused at preparation, so the payment
 // permit is never spent and a corrected producer still delivers this order.
 test('a report nested past the storage CREATE depth is held before the permit is spent and recovers with corrected bytes',async t=>{
- let deep=true;
+ let deep=false;
  // Both answers are the same canonical size, as the Listing declares.
  const producer=input=>{const value=report({body:['a'.repeat(172)]})(input);
   if(deep){let node=['a'.repeat(32)];for(let level=0;level<70;level++)node=[node];value.body=node;}
   return value;};
  const w=await world(t,{schemaUrl:false,deliverableProducer:producer});
  const p=await w.purchase(),tx=p.pay(),deliverable=`dacs4:deliverable:${p.jobId}`;
+ deep=true;
  const held=await p.claim(tx);
  assert.equal(held.delivery?.status,'held',shown(held));
  assert.match(held.delivery.reason,/nests deeper than one storage CREATE can carry/);

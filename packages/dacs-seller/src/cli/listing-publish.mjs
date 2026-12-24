@@ -30,6 +30,7 @@ import { createListingHistoryScanner, scanListingHistory } from './listing-histo
 import { LISTING_COMMAND_STOPPED, earlyPublicationRunning, openListingPublication } from './listing-publish-effects.mjs';
 import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readListingPublication, syncListingStages } from './listing-publication-record.mjs';
 import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
+import { resolveServiceReportSize } from './service-producer.mjs';
 
 const PUBLISHED_STAGE = 5;
 // A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
@@ -59,12 +60,15 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
   return records.some((record) => operations.has(record.operationId));
 }
 
-// True when `listing` has the seller `claim` and the terms the config gives; a Listing the kit would not build differs.
-function sameTerms(listing, config, claim) {
-  try { return canonicalize(listingTermsFromListing(listing)) === canonicalize(listingTermsFromConfig(config, claim)); } catch (error) {
+// True when `listing` has the seller `claim` and the terms the config gives at that version; a Listing the kit would not build differs.
+async function sameTerms(listing, config, claim) {
+  let fromListing;
+  try { fromListing = listingTermsFromListing(listing); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
+  const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes });
+  return canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
 }
 
 /**
@@ -97,13 +101,15 @@ async function adoptOrPublishListing(run) {
   const { size, highest } = await scanListingHistory({ scanOwnedListings: run.scanOwnedListings, owner: addressForClaim(claim), claim, listingId });
   if (highest === null) {
     await assertPinCapacity(dataDirectory);
+    const version = size + 1;
+    const expectedSizeBytes = await resolveServiceReportSize(config, claim, version);
     // The evidence is loaded before the intent, so a refused load leaves no attempt behind.
     const evidence = await publicationEvidence(run);
-    await publishIntent(run, listingTermsFromConfig(config, claim), size + 1);
-    return resumePublication(run, size + 1, evidence);
+    await publishIntent(run, listingTermsFromConfig(config, claim, version, expectedSizeBytes), version);
+    return resumePublication(run, version, evidence);
   }
   const { listing, logicalAddress } = highest;
-  if (!sameTerms(listing, config, claim)) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(listing, config, claim))) throw listingRefusal('listing_already_published');
   const { reference, receipt, signedProjection } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
   const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
     listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
@@ -113,9 +119,12 @@ async function adoptOrPublishListing(run) {
 
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
 // another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
-function assertSameAttempt([intent], config, claim) {
+async function assertSameAttempt([intent], config, claim) {
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
-  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim))) throw listingRefusal('listing_terms_differ_from_attempt');
+  const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
+  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
+    throw listingRefusal('listing_terms_differ_from_attempt');
+  }
 }
 
 // The Listing draft of stage 1's `intent` with `identityBundle` as its seller's identity.
@@ -263,14 +272,14 @@ async function settlePublication(run) {
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) {
     if (stages.length > 0) {
-      assertSameAttempt(stages, config, claim);
+      await assertSameAttempt(stages, config, claim);
       await assertPinCapacity(dataDirectory);
       return resumePublication(run, stages[0].listingVersion, await publicationEvidence(run));
     }
     if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
     return adoptOrPublishListing(run);
   }
-  if (!sameTerms(published.listing, config, claim)) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(published.listing, config, claim))) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
     expectedReference: published.reference, signedProjection: published.signedProjection });
   await syncListingStages(dataDirectory, listingId);

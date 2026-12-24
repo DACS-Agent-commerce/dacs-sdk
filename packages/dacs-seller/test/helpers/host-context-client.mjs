@@ -119,7 +119,9 @@ export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: b
   };
   // The first admission a proposal needs: the challenge, then the context request over it. Returns the presentation the host accepted.
   // A refusal is thrown with the code and status the host answered.
-  const refusal = (step, answer) => Object.assign(new Error(`TEST the ${step} was refused: ${answer.text}`), { code: answer.body?.error, status: answer.status });
+  const refusal = (step, answer) => Object.assign(new Error(`TEST the ${step} was refused: ${answer.text}`), {
+    code: answer.body?.error, status: answer.status, detail: answer.body?.message,
+  });
   const admit = async (jobId = defaultJob) => {
     const issued = await challenge(jobId);
     if (issued.status !== 200) throw refusal('challenge', issued);

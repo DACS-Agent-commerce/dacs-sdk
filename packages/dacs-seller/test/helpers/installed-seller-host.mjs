@@ -223,8 +223,13 @@ const capabilities = (paymentEvidence) => ({
   buyerAccess: seller.createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: id => ownBundles.has(id) ? buyerKey.address : null }),
   agreementAnchor: { source: 'installed-package/agreement-readback', readAgreement: refuse('agreementAnchor.readAgreement') },
   artifactAnchor: { writer: sellerKey.claim, source: 'installed-package/artifacts', publish: refuse('artifactAnchor.publish'), readRetained: refuse('artifactAnchor.readRetained'), verifyReceipt: refuse('artifactAnchor.verifyReceipt') },
-  deliverySchemaVerifier: { schemaUrl: listing.offering.deliverable.schemaUrl, verify: refuse('verifyDeliverySchema') },
-  deliverableProducer: () => { reached.push('deliverableProducer'); throw new Error('deliverableProducer is not reached while negotiating'); },
+  deliverySchemaVerifier: { schemaUrl: listing.offering.deliverable.schemaUrl, verify: () => ({ disposition: 'valid' }) },
+  deliverableProducer: ({ agreement, settlementId }) => {
+    const value = { jobId: agreement.jobId, agreementHash: core.contentHash(agreement), settlementId, body: '' };
+    const pad = 1024 - Buffer.byteLength(core.canonicalize(value), 'utf8');
+    if (pad > 0) value.body = 'a'.repeat(pad);
+    return value;
+  },
   observeDemosTransfer: refuse('observeDemosTransfer'),
   railAuthority,
   sessionAdmission,

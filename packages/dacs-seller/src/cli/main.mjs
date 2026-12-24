@@ -76,12 +76,12 @@ const MAX_COMMAND_WORDS = 2;
 // The option only doctor takes.
 const RUNNING_OPTION = '--running', RUNNING_COMMAND = 'doctor';
 // The error fields a refusal report forwards to the diagnostic, which keeps only their allowlisted values.
-const FORWARDED_FIELDS = ['step', 'cause', 'reason'];
+const FORWARDED_FIELDS = ['step', 'cause', 'reason', 'hint'];
 const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>\n'
   + '       dacs-seller doctor --data-dir <absolute canonical path> [--running]\n'
   + '       dacs-seller --help\nCommands:\n'
   + '  init             create the private data directory, the seller key and seller.json\n'
-  + '  doctor           check the setup without signing or writing, print each check, and exit 1 if one fails;\n'
+  + '  doctor           check the setup (the kit signs and writes nothing), print each check, and exit 1 if one fails;\n'
   + '                   --running also checks the certificate and signed discovery the public origin serves\n'
   + '  listing publish  publish the Listing seller.json describes, or resume or confirm it, and report it\n'
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
@@ -183,6 +183,7 @@ function refusalReport(error) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }
   if (error.code === 'listing_too_large') return sellerDiagnostic(error.code, error.details); // Its details are the sizes.
+  if (error.code === 'service_report_size_mismatch') return sellerDiagnostic(error.code, { ...error.details, hint: ownString(error, 'hint') });
   const forwarded = Object.fromEntries(FORWARDED_FIELDS.map((name) => [name, ownString(error, name)]));
   return sellerDiagnostic(error.code, { detail: error.detail ?? error.details, capability: error.capability, approvalIds: error.approvalIds, ...forwarded });
 }

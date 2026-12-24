@@ -47,8 +47,17 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  // `stop.requested` is the boundary's stop check: set it to stop the seller.
  const stop={requested:false},{effectBoundary,dataDirectory:effectsDirectory}=testEffectBoundary({stopped:()=>stop.requested});
  const signingNow=()=>({effectSigner:config.signer,integritySigner:integrityRoleOf(config.signer),readOnlyAnswerSigner:readOnlyRoleOf(config.signer),effectBoundary});
+ const fixtureDeliverable=({agreement,settlementId})=>{
+  const value={jobId:agreement.jobId,agreementHash:core.contentHash(agreement),settlementId};
+  if(typeof expectedSizeBytes==='number'){
+   const extra=expectedSizeBytes-Buffer.byteLength(canonicalize(value),'utf8');
+   if(extra===5)value['']=0;
+   else if(extra>=6)value['']='a'.repeat(extra-6);
+  }
+  return value;
+ };
  const config={get challengeLedger(){return ledger===null?store.challenges:ledger();},maxJobs,...vetMode===undefined?{}:{vetMode},signer:sellerSigner,listing,durableDirectory:dir,now:()=>time,
-  agreementAnchor:{source:'TEST-native',readAgreement:unreachable},nativeArtifactAnchor:{writer:sellerWallet.claim,publish:unreachable,readRetained:unreachable,verifyReceipt:unreachable},deliverableProducer:unreachable,deliverySchemaVerifier:{schemaUrl:listing.offering.deliverable.schemaUrl,verify:unreachable},railAuthority:railSteward().railAuthority(),sessionAdmission:admission.sessionAdmission,
+  agreementAnchor:{source:'TEST-native',readAgreement:unreachable},nativeArtifactAnchor:{writer:sellerWallet.claim,publish:unreachable,readRetained:unreachable,verifyReceipt:unreachable},deliverableProducer:fixtureDeliverable,deliverySchemaVerifier:{schemaUrl:listing.offering.deliverable.schemaUrl,verify:()=>({disposition:'valid'})},railAuthority:railSteward().railAuthority(),sessionAdmission:admission.sessionAdmission,
   nativePaymentEvidence:createNativePaymentEvidenceConsumer({rpcUrl:'http://127.0.0.1:1',anchorEvidence:unreachable,fetchImpl:unreachable}),demDeliveryContext:capability(vetMode),receiptFeeCeilings:RECEIPT_FEE_CEILINGS};
  const sourceUrl=new URL('../../src/dacs/seller-agent.mjs',import.meta.url),api=await privateModule(sourceUrl,[],source=>{
   if(!assembled&&source.includes('await respondToFixedPriceAgreementProposalDurable(')){

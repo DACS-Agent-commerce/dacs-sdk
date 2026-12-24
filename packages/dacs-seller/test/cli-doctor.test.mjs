@@ -1024,6 +1024,54 @@ test('doctor treats an unpublished Listing as not yet applicable, a recorded but
   assert.deepEqual(disagreeing.listingNode.calls, []);
 });
 
+test('doctor fails a confirmed Listing with a missing or mismatched report size and checks text-module services the same way as publish', async (t) => {
+  // A Listing without a size takes no orders, so the advice is a new listingId; a size that differs says to restore the service first.
+  const missingSize = await runnerWorld(t, { listing: { alter(draft) { delete draft.offering.deliverable.expectedSizeBytes; } } });
+  const missingRun = await listingRun(missingSize);
+  assert.equal(shown(missingRun.check('listing')), 'FAIL listing_expected_size_mismatch{missing-size}');
+  assert.match(missingRun.output, /hint=publish-with-new-listing-id/);
+  assert.equal(doctorExitCode(missingRun.passed), 1);
+
+  const wrongSize = await runnerWorld(t, { listing: { alter(draft) { draft.offering.deliverable.expectedSizeBytes = 1024; } } });
+  const wrongRun = await listingRun(wrongSize);
+  assert.equal(shown(wrongRun.check('listing')), 'FAIL listing_expected_size_mismatch');
+  assert.match(wrongRun.output, /hint=restore-published-service/);
+  assert.equal(doctorExitCode(wrongRun.passed), 1);
+
+  const changedText = await runnerWorld(t, { origin: 'local-stages' });
+  changedText.config.service.text += '!';
+  writeConfig(changedText.dataDirectory, changedText.config);
+  assert.equal(await listingShown(changedText), 'FAIL listing_expected_size_mismatch');
+
+  // Text module: equal samples match without service.expectedSizeBytes; varying samples require and compare it; mismatch names both numbers.
+  const modWorld = await runnerWorld(t);
+  const equalMod = join(modWorld.parent, 'doctor-equal.mjs');
+  writeFileSync(equalMod, `export default () => ${JSON.stringify(modWorld.config.service.text)};\n`);
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: equalMod } });
+  assert.equal(await listingShown(modWorld), 'PASS');
+
+  const declaredWrong = modWorld.built.listing.offering.deliverable.expectedSizeBytes + 5;
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: equalMod, expectedSizeBytes: declaredWrong } });
+  const mismatchRun = await listingRun(modWorld);
+  assert.equal(shown(mismatchRun.check('listing')), 'FAIL service_report_size_mismatch{service.expectedSizeBytes}');
+  assert.match(mismatchRun.output, new RegExp(`declaredBytes=${declaredWrong}`));
+  assert.match(mismatchRun.output, /hint=restore-published-service/);
+  assert.match(mismatchRun.output, new RegExp(`measuredBytes=${modWorld.built.listing.offering.deliverable.expectedSizeBytes}`));
+
+  const varyingMod = join(modWorld.parent, 'doctor-varying.mjs');
+  writeFileSync(varyingMod, `let n = 0; export default () => 'v'.repeat(++n * 5);\n`);
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: varyingMod } });
+  assert.equal(await listingShown(modWorld), 'FAIL service_report_size_required{service.expectedSizeBytes}');
+
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: varyingMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
+  assert.equal(await listingShown(modWorld), 'PASS');
+
+  const largeMod = join(modWorld.parent, 'doctor-large.mjs');
+  writeFileSync(largeMod, "export default () => 'x'.repeat(17_000);\n");
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: largeMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
+  assert.equal(await listingShown(modWorld), 'FAIL service_report_invalid{service.modulePath}');
+});
+
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing fails doctor with listing_terms_differ naming it', async (t) => {
   const changes = [
     [{ publicOrigin: 'https://other.example.test' }, 'publicEndpoint'],
