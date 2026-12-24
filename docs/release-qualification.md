@@ -259,3 +259,58 @@ A command that dies can leave `.staging-<id>-<n>` files in `index/`, `manifests/
 link or remove a staging file that another run created, because it may belong to a producer that is still
 running. Remove leftover `.staging-*` files by hand, and only when no producer or qualification command is
 running.
+
+## The fixture run
+
+```sh
+RELEASE_NODE20_BINARY=<absolute path of a Node 20.19.0 binary> npm run release:qualification:test
+```
+
+Run it with Node 22.22.2 from a committed checkout without local changes, after `npm ci`, `npm run build`, `npm run host:build`
+and `npm run generator:build`. It takes no argument. It packs the five packages, installs them in two empty folders, and starts
+the installed seller and the installed buyer driver as two processes. Only that install uses the network. Both processes talk to
+an offline test node on loopback HTTPS with a certificate and wallets made for that run. No real key, wallet or live node is
+used. The workflow job `two-process-fixture` runs the same command.
+
+The run buys a report, refuses changed inputs, and stops and restarts each process at set points of a purchase. It stops
+after 20 minutes at the latest. The last line names the evidence folder and the outcome. That folder stays for reading, and
+the operator removes it. Everything else the run started or wrote is gone when it ends. The folder holds one result per case
+and the records `two-process-run` and `empty-directory-install`. Both records say `fixture`, so they never count as
+qualification. On another Node version only the install and its imports run, and the record says `imports-only`.
+
+## The buyer driver's inputs and restarts
+
+- Open the passphrase file in the shell and leave it open, for example with `3< <file>`. The client config names that
+  descriptor, a number from 3 to 1023, in `buyerPassphraseFd`. The driver reads it as its own descriptor 3 and closes that copy.
+- The client config has exactly ten members: `buyerKeystorePath`, `buyerAddress`, `buyerPassphraseFd`, `durableStoreDir`,
+  `chainRpcOrigin`, `directoryOrigin`, `publicOrigin`, `listingId`, `trustedNode` and `buyerMandateCapOs`. `publicOrigin` is the buyer's own
+  origin and appears in its approval page. It may differ from the seller's origin, which comes from the signed Listing.
+- Keep the folder in `durableStoreDir` whole. It holds the purchase, the wallet journal and the handoff secret. A restart
+  needs all three and goes on with the saved purchase. A payment that may have left is only read back, never sent again.
+- `SIGTERM` is a clean stop: the driver finishes the call it is in and starts no new one.
+- `--approval-source policy` is the default of the production run. It accepts one Agreement, one payment and at most ten
+  signatures of one wallet, each write within the fee ceiling. `manual` prints every request and accepts it only when the operator
+  types its `requestSha256`. Every decision is kept under `<evidence>/approvals/<run-id>/`.
+- When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
+  record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
+
+## Live runs
+
+A fixture run is no evidence for any row. A row stays UNRUN until its owner has done it with this setup and filed the evidence.
+
+| Live step | Owner | Setup | Evidence of a pass | What waits for it | State |
+| --- | --- | --- | --- | --- | --- |
+| One ordinary testnet purchase through the installed two-process command | QA | QA's own wallets, testnet, the frozen release set, an approved window, at most 40 purchases and 4,000 test DEM a day, 30 minutes per run | A passed production two-process record and its evidence digests | Promotion of the release set | UNRUN |
+| The stop and race matrix on the live node | QA | After the purchase hold is lifted and live admission exists, with the same wallets and limits | The observed matrix and its transaction hashes | The decision on the nonce proof switch | UNRUN |
+| The public node check, repeated, with its reviewed commit list change | SDK maintainers | An ordinary public testnet node, any host | A reviewed record of the repeated check | Production admission of the node check | UNRUN |
+| The authenticated proof that no revocation marker exists | Seller host maintainers | The seller host wiring is built | The proof, read back on the pinned node | Production admission | UNRUN |
+
+## What QA records when the purchase hold is lifted
+
+- For each accepted wallet algorithm, post-quantum ones included: whether its write uses the account nonce, and what the node
+  answers to a second write with the same nonce.
+- What the pinned testnet node answers while a write with an earlier nonce is still outstanding.
+- The outcome of a declined signature and of a declined payment.
+- Each result for both wallet paths, the native Node wallet and the portal wallet, with transaction hashes and without secrets.
+
+`DACS_NONCE_SLOT_PROOF` stays `off` until every accepted signer is shown to use the account nonce.

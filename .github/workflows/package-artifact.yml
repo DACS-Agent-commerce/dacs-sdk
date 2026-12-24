@@ -75,6 +75,58 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run release:dry-run
 
+  # One installed seller and one installed buyer driver trade as two processes against an offline test node with test keys. The
+  # records of this run say fixture and never qualify a release. The runner stops after 20 minutes and then writes failed records.
+  two-process-fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    name: two-process fixture purchase (node 22.22.2)
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22.22.2"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "20.19.0"
+      - name: Record the Node 20 binary
+        run: |
+          test "$(node --version)" = v20.19.0
+          echo "RELEASE_NODE20_BINARY=$(command -v node)" >> "$GITHUB_ENV"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: "22.22.2"
+      # No Node setup may follow this pin: it would put its own npm first.
+      - name: Pin release npm client
+        run: |
+          prefix="$RUNNER_TEMP/release-npm"
+          npm install --global --prefix "$prefix" --ignore-scripts npm@11.19.0
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "npm_config_prefix=$prefix" >> "$GITHUB_ENV"
+      - name: Require the pinned release npm client
+        run: |
+          test "$(npm --version)" = 11.19.0
+          test "$(npm root --global)" = "$RUNNER_TEMP/release-npm/lib/node_modules"
+      - name: Install build tools
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Require a clean build tree
+        run: |
+          test ! -e dist
+          test ! -e packages/dacs-node/dist
+          test ! -e packages/create-dacs-agent/dist
+      - name: Build workspace packages
+        run: |
+          npm run build
+          npm run host:build
+          npm run generator:build
+      - name: Test the installed buyer driver
+        run: node --test test/scripts/release-qualification-installed-driver.test.mjs
+      - name: Run the two-process fixture purchases
+        timeout-minutes: 21
+        run: npm run release:qualification:test
+
   # Manual dispatch with releaseCandidate only. A retry is a new dispatch: the artifact name carries no run attempt, and
   # the upload refuses a name already used in the same run.
   release-candidate:
