@@ -15,6 +15,7 @@ import { tool,tokenFrom } from './flows.mjs';
 import { post } from './public-sr2-projection-flow.mjs';
 import { createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
 import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
+import { presentReadBack } from './dem-delivery-readback-stub.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 
 let counter=0;
@@ -24,7 +25,7 @@ export async function sourceDemoFlow(t,{delegated=false,buyerChainReadback='off'
   let delegationOffsetMs=0;const delegationNow=()=>Date.now()+delegationOffsetMs;
   const authenticationRegistry=new Map(),jobContexts=new Map();
   const deliveryProviders=new Map(),jobDeliveryProviders=new Map();
-  const demDeliveryContext=createDemDeliveryContext({authority:'TEST-owned-loopback-party-vet-and-delivery',
+  const demDeliveryContext=createDemDeliveryContext({authority:'TEST-owned-loopback-party-vet-and-delivery',readBack:presentReadBack,
     resolveBuyer:async(input)=>{const provider=deliveryProviders.get(input.scope.seller);if(!provider)return{disposition:'indeterminate',reason:'TEST seller delivery provider is absent'};
       const answer=await provider.context.resolveBuyer(input);if(answer.disposition==='present')jobDeliveryProviders.set(input.scope.jobId,provider);return answer;},
     resolveSeller:async(input)=>{const provider=jobDeliveryProviders.get(input.jobId);return provider?provider.context.resolveSeller(input):{disposition:'indeterminate',reason:'TEST job delivery provider is absent'};}});

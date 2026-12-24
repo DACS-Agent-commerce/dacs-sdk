@@ -1669,7 +1669,7 @@ describe("DACS Node SQLite durability foundation", () => {
 
     const unsupportedPath = join(root, "historical-unsupported.sqlite");
     createHistoricalV2Database(unsupportedPath, {
-      sdkVersion: "0.1.0-alpha.0",
+      sdkVersion: VERSION,
       standardRevision: "standard-test-revision",
     });
     const before = readFileSync(unsupportedPath);

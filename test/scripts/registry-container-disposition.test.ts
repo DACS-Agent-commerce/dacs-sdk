@@ -528,7 +528,8 @@ describe("registry/container workflow wiring", () => {
       "scripts/bounded-npm-http.cjs", "scripts/bounded-transport.sh",
       "scripts/acceptance-seal.mjs", "scripts/registry-container-registry.sh",
       "scripts/publish-release-set.mjs", "scripts/verify-release-set.mjs", "scripts/check-npm-advisories.mjs",
-      "scripts/release-checks.mjs", "scripts/release-policy.json", "scripts/release-identity.mjs",
+      "scripts/release-checks.mjs", "scripts/release-consumer-commands.mjs", "scripts/release-policy.json", "scripts/release-policy-rules.mjs",
+      "scripts/release-identity.mjs",
       // The wrapper, installer and evidence assembly that acceptance executes,
       // and the closure their decisions are imported from.
       "scripts/acceptance-ci.sh", "scripts/acceptance-bootstrap.mjs", "scripts/acceptance-fixtures.mjs",
@@ -2034,6 +2035,21 @@ describe("assessed advisories", () => {
       .securityGate.passed).toBe(false);
     expect(writeSummary({ "audit-policy.json": JSON.stringify({ ...policy, observedAdvisories: [], assessedAdvisories: [] }),
       "npm-audit.exit-code": "1\n" }).securityGate.passed).toBe(false);
+  });
+
+  it("classifies the generated consumer's report whole, with directness from the lock root's own dependencies", async () => {
+    const { registryAuditPolicy } = await import(dispositionModulePath);
+    const via = (name: string, id: string) => ({ source: 1, name, dependency: name, title: "t",
+      url: `https://github.com/advisories/${id}`, severity: "high", cwe: [], cvss: {}, range: "<2" });
+    const vulnerabilities = {
+      direct: { name: "direct", severity: "high", isDirect: true, via: [via("direct", "GHSA-3333-4444-5555"), "transitive"] },
+      transitive: { name: "transitive", severity: "high", isDirect: false, via: [via("transitive", assessedId)] },
+    };
+    const report = auditReport(vulnerabilities);
+    expect(registryAuditPolicy(report, auditLock(vulnerabilities), assessed)).toEqual({
+      schema: "dacs-registry-audit-policy/v1", observed: report.metadata.vulnerabilities,
+      observedAdvisories: [assessedId, "GHSA-3333-4444-5555"], unlistedAdvisories: ["GHSA-3333-4444-5555"],
+      assessedAdvisories: [assessedId], directAdvisories: ["GHSA-3333-4444-5555"], passed: false });
   });
 });
 

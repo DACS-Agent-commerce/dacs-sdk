@@ -9,6 +9,7 @@ import { readStopPredicate } from '../kill-switch.mjs';
 import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from './agreement-context-consumer.mjs';
 import { DEM_RAIL, canonicalize, purchaseSupport, verifyComponent } from './listing.mjs';
+import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { deepFreeze } from './seller-challenge-ledger.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
@@ -20,11 +21,11 @@ import { resumeContext } from './seller-context-recovery.mjs';
 import { createPlannedAgreementReader } from './seller-planned-agreement.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired } from './explicit-resume.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextChallengeScope, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
+import { GENERATED_AT_SKEW_MS } from './seller-proposal-time.mjs';
 
 // The deadline of each buyer-access and known-job callback (DC18).
 const POLICY_READ_TIMEOUT_MS = 10_000;
 // The seller's clock window for the buyer's generatedAt (seller-agent.mjs).
-const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
 
 // The challenge scope is the context scope without the bundle hash, which only the presentation carries.
 const CHALLENGE_SCOPE_KEYS = SELLER_CONTEXT_SCOPE_KEYS.filter((key) => key !== 'buyerBundleHash');
@@ -33,7 +34,7 @@ const record = (value) => value !== null && typeof value === 'object' && !Array.
 const keys = (value, expected) => record(value) && Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 const failureText = (error) => { try { return String(error?.message ?? error); } catch { return 'unreadable error'; } };
-const refuse = (code) => { throw new SellerTransportError(code, 409); };
+const refuse = (code, message = code) => { throw Object.assign(new SellerTransportError(code, 409), { message }); };
 function requireJobId(jobId) {
   if (!isCanonicalJobId(jobId)) refuse('peer_job_invalid');
 }
@@ -88,7 +89,8 @@ async function admittedUnlessStopped(admission, stopped) {
   }
 }
 
-function bundleAuthentic(bundle) {
+/** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
+export function bundleAuthentic(bundle) {
   try {
     if (!isIdentityBundle(bundle) || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
@@ -101,16 +103,17 @@ const PARTY_VET_NON_PASS = 'party_vet_non_pass';
 const VET_FAILURE_CLASSES = ['counterparty', 'permanent'];
 
 /**
- * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support` and the `now` clock). With a `bundleHash`
+ * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support`, the `now` clock and `newOrdersUntil`, the
+ * last time an order may carry, from which its deadline counts). With a `bundleHash`
  * the scope must also carry it: the challenge scope has none. Returns the refusal code, or null when the scope is admissible.
  */
-function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
+export function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now, newOrdersUntil }) {
   let wallet = null;
   try { wallet = addressForClaim(scope.buyer); } catch { /* refused below */ }
   if (scope.source !== AGREEMENT_CONTEXT_SOURCE || scope.wallet !== wallet || scope.seller !== seller || !same(scope.listingPin, pin)
       || (bundleHash !== null && scope.buyerBundleHash !== bundleHash) || scope.payee !== support.payee || !same(scope.price, support.price)
       || !same(scope.rail, { railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion })) return 'context_scope_invalid';
-  if (!Number.isSafeInteger(scope.generatedAt) || Math.abs(scope.generatedAt - now()) > GENERATED_AT_SKEW_MS) return 'context_generated_at';
+  if (!Number.isSafeInteger(scope.generatedAt) || Math.abs(scope.generatedAt - now()) > GENERATED_AT_SKEW_MS || scope.generatedAt > newOrdersUntil) return 'context_generated_at';
   return null;
 }
 
@@ -144,14 +147,14 @@ function challengeAttemptInput(request, body) {
 // The seller's route for the context challenge on the wire. Its policy ports are operator capabilities: callback deadlines throw a
 // SellerTransportError with the original cause, and invalid options throw a TypeError. The context step itself is
 // `createWireSellerContextRoute`.
-export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob = null, now = () => Date.now() }) {
+export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob = null, now = () => Date.now(), newOrdersUntil = Infinity }) {
   const support = purchaseSupport(listing);
   if (!support.supported || typeof assertBuyerAccess !== 'function' || (knownJob !== null && typeof knownJob !== 'function')) {
     throw new TypeError('the seller context route needs a supported Listing and buyer access');
   }
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing);
   // The challenge scope has no bundle hash; the transport has already bound the job and the buyer, so this checks the rest against the seller's own values.
-  const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now });
+  const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now, newOrdersUntil });
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
   return Object.freeze({
     path: PATHS.context,
@@ -160,10 +163,11 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
      * The challenge route on the wire (K1 issue steps 1-17, K2 for `contextChallenge`). `wire` is a `createWireContext` context
      * with its stop check; `input` is the raw request: `header`, `method`, `path`, the exact `rawBody` and its parsed `body`, and
      * `onOpened(request)`, called once the envelope is verified so that later refusals can be signed. No Agreement is needed and
-     * the wire journal is never written: the ledger's insert is the only write. Returns `{ sessionNonce, expiresAt }`. Throws the
+     * the wire journal is never written: the ledger's insert is the only write. An optional `onIssueWithin(answer, db)` runs inside
+     * the ledger's issue transaction, as the ledger's `issue` describes. Returns `{ sessionNonce, expiresAt }`. Throws the
      * refusal, a SellerTransportError or the wire's WireError, with its code, status and cause.
      */
-    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened }) => {
+    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened, onIssueWithin }) => {
       const opened = await openWireRequest(wire, header, onOpened);
       const request = opened.payload;
       // K2 compares its route with the signed path as a fault of the host (`wire_input_invalid` 500): a request signed for another path is the peer's.
@@ -186,7 +190,7 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
         const current = await admittedUnlessStopped(admit(), wire.stopped);
-        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
+        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt), onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }
@@ -247,20 +251,21 @@ function providerOutcome(answer, scope) {
  * instance of each: the tuple is kept inside the acceptance, so the construction registers its hook before the first admission, and throws a
  * TypeError for a missing port, an unsupported Listing, a capacity of another store or a provider pinned to another seller presenter.
  */
-export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null }) {
+export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null, newOrdersUntil = Infinity }) {
   const support = purchaseSupport(listing);
   const ports = [assertBuyerAccess, ready, stopped, now, monotonicNow, trackContextWork, wire?.admitPresentation, wire?.bindPlannedAgreementReader, coordinator?.reserveCoordinated, admissionTransaction?.begin, ledger?.attempt,
     provider?.resolveBuyer, provider?.bindRetainedScope];
   if (!support.supported || !ports.every((port) => typeof port === 'function') || (knownJob !== null && typeof knownJob !== 'function') || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('the wire context route needs a supported Listing, the wire, its stores, ports and provider, buyer access and clocks');
   }
-  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), terms = { seller, pin, support, now };
+  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), terms = { seller, pin, support, now, newOrdersUntil };
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
   const running = new Set();
   // The refusals of a provider that failed by itself, not one that was stopped at the deadline or by `closeAttempts`.
   const failedProviders = new WeakSet();
   const { db, keepPurchaseProfileWithin } = sellerStoreInternals(store);
   admissionTransaction.addAcceptanceHook(({ jobId, purchaseProfile }) => keepPurchaseProfileWithin(jobId, purchaseProfile));
+  const sizeProblem = inlineDeliverySizeProblem(listing);
   const records = createSellerContextRecords({ listing, admission: admissionTransaction.admissionRecord, contextOutcome: completedContextOutcome(wire.journal, seller), acceptedPresentation: (nonce) => ledger.retained(nonce)?.accepted ?? null });
   const revalidateStored = createContextOutcomeRevalidation({ provider, retainedBody: records.retainedBody });
   const { sellerBundlePresentedBy } = provider.bindRetainedScope(records.completedScope);
@@ -301,7 +306,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   // The nonce attempt: this caller owns the challenge until it accepts or fails it, or the presentation was already accepted
   // and the answer carries its retained `accepted` record, to continue from.
   function attemptChallenge(request, body) {
-    const input = challengeAttemptInput(request, body), result = ledger.attempt(input);
+    const input = challengeAttemptInput(request, body);
+    if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery', sizeProblem);
+    const result = ledger.attempt(input);
     if (result.kind === 'refused') throw new SellerTransportError(result.code, result.status, { cause: result.cause });
     if (result.kind === 'continuation') return { accepted: result.accepted };
     return { owner: result.owner, nonce: input.nonce };
@@ -392,6 +399,12 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       const admitted = await openRequest(input, (payload) => { request = payload; });
       const { body } = admitted;
       const challenge = attemptChallenge(request, body);
+      if (challenge.accepted !== undefined) {
+        const settledOutcome = await continueAccepted(request, admitted, challenge);
+        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
+      }
+      // Completed answers may replay; new and unfinished accepted attempts refuse before any Vet write.
+      if (sizeProblem) refuse('unsupported_inline_delivery', sizeProblem);
       if (challenge.accepted === undefined) {
         try { await admitFirstContact(request, admitted, challenge); } catch (error) {
           const { code, status } = refusalOf(error);
@@ -399,9 +412,6 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
           try { ledger.recordFailed(challenge.owner, challenge.nonce, code, status); } catch { /* the owner's record is retried at startup */ }
           throw error;
         }
-      } else {
-        const settledOutcome = await continueAccepted(request, admitted, challenge);
-        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
       }
       let capability;
       try {

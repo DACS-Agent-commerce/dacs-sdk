@@ -4,13 +4,15 @@ import { rmSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { inspect } from 'node:util';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { OperationError } from '../src/client-errors.mjs';
-import { loadNodeDemos } from '../src/wallet/node-demos-loading.mjs';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
-import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
-import { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { OperationError } = await import('../src/client-errors.mjs');
+const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
+const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
+const { assertFenceFree, defaultContext, FEE_CEILING_OS, gateWorld, microtaskMarker, openPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 
 const PHASES = ['sign', 'confirmTx', 'broadcastTx'];
 const SENTINEL_CODE = 'TEST_SENTINEL';
@@ -413,7 +415,7 @@ test("serialized old pass cannot authorize a reopened composition", async t => {
   await old.run(async () => {});
 });
 
-test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery keeps its single resend consumed", async t => {
+test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery counts its resend and waits for the next gap", async t => {
   const w = await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); });
   await (await openPass(w)).run(() => w.send());
   const before = await w.lane();
@@ -425,9 +427,15 @@ test("a broadcast refused by the gate after the dispatch intent leaves that inte
   await retainAcceptedCreate(recovery, signer, create);
   recovery.node.intercept = scriptedRecoveryNode(recovery);
   const finalStop = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
-  await (await openPass(recovery, { pass: { finalStop } })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc: async message => signer.signBytes(Buffer.from(message)).toString('hex') }));
+  const recover = async pass => (await openPass(recovery, { pass })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc: async message => signer.signBytes(Buffer.from(message)).toString('hex') }));
+  // This refusal comes after the resend was started and does not say that nothing was sent, so the answer counts it as sent.
+  assert.equal((await recover({ finalStop })).reason, 'sent_again');
   assert.equal(recovery.node.broadcasts.length, 0);
-  assert.equal((await recovery.lane()).storageWriteResends, 1, "the recovery's reserved single resend stays consumed after the refusal, so no later pass resends");
+  const counted = await recovery.lane();
+  assert.deepEqual([counted.storageWriteResends, counted.storageWriteTries.count], [1, 1], 'the refused resend stays counted');
+  assert.equal((await recover({})).reason, 'resend_not_due', 'a later pass inside the gap resends nothing');
+  assert.equal(recovery.node.broadcasts.length, 0);
+  assert.deepEqual(await recovery.lane(), counted);
 });
 
 test("after a broadcast refusal, a restart transmits nothing by itself and a later pass keeps the retained signed bytes unsent", async t => {
@@ -576,15 +584,18 @@ test("the host's local admission refuses a request before it is marked dispatche
   const buyer = await gateWorld(t, { seller: false });
   assert.equal((await (await openPass(buyer)).run(() => buyer.send())).success, true, 'the buyer composition, which has no host admission, sends as before');
   const afterFirstRead = await run(node => node.calls.length === 1);
-  const afterTenReads = await run(node => node.calls.length === 10);
-  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the tenth node request', afterTenReads]]) {
+  // The number of preparation reads changes with the SDK. Observe the broadcast attempt's own nonce read.
+  const afterNonceRead = await run(node => node.confirms.length === 1 && node.calls.at(-1)?.body?.params[0].message === 'getAddressNonce');
+  for (const [name, refused] of [['after the first node request', afterFirstRead], ['after the broadcast nonce read', afterNonceRead]]) {
     assert.notEqual(refused.result.success, true, name);
     assert.ok(refused.seen !== null, `${name}: the host's admission refused`);
     assert.ok(causesOf(refused.w, refused.result).some(error => error.reason === 'host-closed'), `${name}: the refusal carries the host-closed reason`);
     assert.equal(refused.w.node.calls.length, refused.seen, `${name}: no node request after the refusal`);
   }
+  assert.deepEqual([afterFirstRead.w.node.confirms.length, afterFirstRead.w.node.broadcasts.length], [0, 0]);
+  assert.deepEqual([afterNonceRead.w.node.confirms.length, afterNonceRead.w.node.broadcasts.length], [1, 0]);
   assert.equal(afterFirstRead.stage, 'not_dispatched', 'a request refused before its attempt sent anything is not dispatched');
-  assert.equal(afterTenReads.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
+  assert.equal(afterNonceRead.stage, 'dispatched_no_ack', 'a request refused after the node was sent a request of its attempt is dispatched without an acknowledgement');
 });
 
 test("only the host's local admission finishes a refused broadcast withheld: a qualify or final stop refusal at the broadcast, in a seller or a buyer composition, leaves the lane at its dispatch intent, and the host's refusal at the same point finishes it withheld", async t => {

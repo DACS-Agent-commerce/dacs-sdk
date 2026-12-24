@@ -1,6 +1,6 @@
 // The seller's Listing publication record: up to five stage files under <dataDirectory>/listing/<listingId>/, each published
 // once and never replaced. Stages 1 to 4 keep a publication in progress (intent, presentation signature, draft, Listing
-// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address and its CREATE's reference.
+// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address, its signed CREATE and that CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
 import { initHistory } from '../dacs/effect-history.mjs';
@@ -49,7 +49,9 @@ export const isListingBody = (value) => isPlainRecord(value) && isListingDraft(w
 // Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
 function intentValid(record) {
   const bundle = record.unsignedIdentityBundle;
-  if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !hasKeys(record.terms, TERMS_KEYS) || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
+  const knownTerms = hasKeys(record.terms, TERMS_KEYS)
+    || (hasKeys(record.terms, [...TERMS_KEYS, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
+  if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !knownTerms || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
   const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
   return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
@@ -62,7 +64,7 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 // readback refuses before any chain answer counts.
 const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isListingBody(record.listing)
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
-  && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
+  && referenceValid(record.reference) && isPlainRecord(record.signedProjection)
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
 
 const STAGE_CHECKS = Object.freeze({

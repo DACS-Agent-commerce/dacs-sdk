@@ -1,22 +1,25 @@
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 
 // Evaluates the build-test job's `runs-on` expression from .github/workflows/ci.yml against event contexts, so the
 // routing rules are tested as written. The evaluator covers only the subset of GitHub's expression language that
-// expression uses (&&, ||, !, ==, parentheses, property paths with `.*.`, string literals, contains, format,
-// fromJSON), with GitHub's semantics: && and || return an operand, string comparison ignores case, a missing
+// expression and the jobs' `if` conditions use (&&, ||, !, ==, parentheses, property paths with `.*.`, string literals,
+// contains, format, fromJSON, cancelled), with GitHub's semantics: && and || return an operand, string comparison ignores case, a missing
 // property is null, and contains() on a string is a case-insensitive substring test.
 
 const repoRoot = resolve(import.meta.dirname, "../..");
-type Step = { name?: string; if?: string; run?: string; env?: Record<string, string> };
+type Step = { id?: string; name?: string; if?: string; run?: string; env?: Record<string, string> };
 type Job = {
   "runs-on"?: string;
   name?: string;
   if?: string;
   needs?: string | string[];
   permissions?: Record<string, string>;
+  outputs?: Record<string, string>;
   strategy?: { matrix?: string | { "node-version"?: (string | number)[] } };
   steps?: Step[];
 };
@@ -95,6 +98,7 @@ function evaluate(source: string, context: Record<string, Value>): Value {
       : String(haystack ?? "").toLowerCase().includes(String(needle ?? "").toLowerCase()),
     format: (template, ...args) => String(template).replace(/\{(\d+)\}/g, (_, n) => String(args[Number(n)] ?? "")),
     fromJSON: (text) => JSON.parse(String(text)),
+    cancelled: () => context.cancelled === true,
   };
   function primary(): Value {
     const t = take();
@@ -351,6 +355,27 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     }
   });
 
+  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Its shard prepares that
+  // consumer after the host build and before the harness, and both steps receive the same directory.
+  it("prepares the locked seller consumer for the kit-client harness after `npm run host:build` and before the harness, with `DACS_SELLER_SMOKE_DIR` set on both steps", () => {
+    const steps = SHARD.steps ?? [];
+    const prepare = steps.find((s) => s.name === "Prepare locked seller consumer for the kit-client harness");
+    const harness = steps.find((s) => s.name === "Test the kit-client contract harness");
+    expect(prepare).toBeDefined();
+    expect(harness).toBeDefined();
+    expect(prepare?.if).toBe("matrix.suite == 'kit-client'");
+    expect(harness?.if).toBe("matrix.suite == 'kit-client'");
+    expect(prepare?.run).toBe('npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"');
+    expect(prepare?.env?.DACS_SELLER_SMOKE_DIR).toBe("${{ runner.temp }}/dacs-seller-consumer");
+    expect(harness?.env?.DACS_SELLER_SMOKE_DIR).toBe(prepare?.env?.DACS_SELLER_SMOKE_DIR);
+    const names = steps.map((s) => s.name);
+    const hostBuild = steps.findIndex((s) => s.run === "npm run host:build");
+    expect(hostBuild).toBeGreaterThanOrEqual(0);
+    expect(hostBuild).toBeLessThan(names.indexOf("Prepare locked seller consumer for the kit-client harness"));
+    expect(names.indexOf("Prepare locked seller consumer for the kit-client harness"))
+      .toBeLessThan(names.indexOf("Test the kit-client contract harness"));
+  });
+
   it("routes build-test-main exactly like build-test", () => {
     expect(MAIN["runs-on"]).toBe(RUNS_ON);
   });
@@ -392,13 +417,16 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   });
 
   it("plans every shard of each suite wherever the suite runs, and only there", () => {
+    // The shard counts come from SHARDS, so changing one never leaves this plan out of date; the suites' order and the legs
+    // each runs on stay pinned here.
+    const parts = (suite: string) => Array.from({ length: shards.SHARDS[suite] }, (_, i) => `${suite}-${i + 1}`);
+    const expected = [
+      ...["seller", "client", "unit", "kit-client"].flatMap((suite) => parts(suite).map((part) => `22 ${part}`)),
+      ...["seller", "unit"].flatMap((suite) => parts(suite).map((part) => `24 ${part}`)),
+    ];
     expect(shards.checkPlan()).toEqual([]);
-    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual([
-      "22 seller-1", "22 seller-2", "22 seller-3", "22 seller-4", "22 client-1", "22 client-2", "22 client-3", "22 client-4",
-      "22 unit-1", "22 unit-2", "22 kit-client-1",
-      "24 seller-1", "24 seller-2", "24 seller-3", "24 seller-4", "24 unit-1", "24 unit-2",
-    ]);
-    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(17);
+    expect(shards.plan("pull_request").map((e: Entry) => `${e["node-version"]} ${e.part}`)).toEqual(expected);
+    for (const event of EVENTS) expect(shards.plan(event)).toHaveLength(expected.length);
   });
 
   it("keeps the required check names on build-test-result only, one job per leg that needs every build-test job", () => {
@@ -494,27 +522,127 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     });
 
     it("refuses a shard count that differs from the suite's", () => {
-      expect(shards.parseShard("4/4", "seller")).toEqual({ index: 4, count: 4 });
-      for (const text of ["1/2", "1/5", "5/4", "0/4", "4", "", undefined, " 1/4x"]) expect(() => shards.parseShard(text, "seller")).toThrow();
+      const count: number = shards.SHARDS.seller;
+      expect(shards.parseShard(`${count}/${count}`, "seller")).toEqual({ index: count, count });
+      for (const text of [`1/${count - 1}`, `1/${count + 1}`, `${count + 1}/${count}`, `0/${count}`, `${count}`, "", undefined, ` 1/${count}x`]) {
+        expect(() => shards.parseShard(text, "seller"), String(text)).toThrow();
+      }
     });
   });
 });
 
 describe("run concurrency (.github/workflows/ci.yml)", () => {
-  const group = (event: string, ref: string, runId = 7) => {
-    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(workflow.concurrency?.group ?? "").trim());
-    if (!match) throw new Error("concurrency group is not a single expression");
-    return evaluate(match[1] ?? "", { github: { event_name: event, ref, run_id: runId } });
+  const expression = (value: unknown) => {
+    const match = /^\$\{\{([\s\S]*)\}\}$/.exec(String(value ?? "").trim());
+    if (!match) throw new Error(`${String(value)} is not a single expression`);
+    return match[1] ?? "";
   };
+  const context = (event: string, ref: string, runId = 7, pr?: number) =>
+    ({ github: { event_name: event, ref, run_id: runId, event: pr === undefined ? {} : { pull_request: { number: pr } } } });
+  const group = (event: string, ref: string, runId = 7, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.group), context(event, ref, runId, pr));
+  const cancels = (event: string, ref: string, pr?: number) =>
+    evaluate(expression(workflow.concurrency?.["cancel-in-progress"]), context(event, ref, 7, pr));
 
-  it("never cancels a running run, so a phase0-completion push run always finishes", () => {
-    expect(workflow.concurrency?.["cancel-in-progress"]).toBe(false);
+  // A phase0-completion push run must finish, so the base always has a finished run to compare a red PR check with.
+  it("never cancels a running push, merge queue or manual run, so a phase0-completion push run always finishes", () => {
+    expect(cancels("push", "refs/heads/phase0-completion")).toBe(false);
+    expect(cancels("push", "refs/heads/main")).toBe(false);
+    expect(cancels("merge_group", "refs/heads/gh-readonly-queue/phase0-completion/x")).toBe(false);
+    expect(cancels("workflow_dispatch", "refs/heads/some-branch")).toBe(false);
   });
 
-  it("puts phase0-completion push runs in one shared group and every other run in its own", () => {
+  // Only a pull request's newest head can merge; an older run of it only holds runners.
+  it("lets a newer run of a pull request cancel its older one", () => {
+    expect(cancels("pull_request", "refs/pull/9/merge", 9)).toBe(true);
+  });
+
+  it("puts phase0-completion push runs in one shared group, each pull request's runs in one group, and every other run in its own", () => {
     expect(group("push", "refs/heads/phase0-completion", 1)).toBe(group("push", "refs/heads/phase0-completion", 2));
     expect(group("push", "refs/heads/main", 3)).toBe("ci-3");
-    expect(group("pull_request", "refs/pull/9/merge", 4)).toBe("ci-4");
+    expect(group("pull_request", "refs/pull/9/merge", 4, 9)).toBe("ci-pr-9");
+    expect(group("pull_request", "refs/pull/9/merge", 5, 9)).toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
+    expect(group("pull_request", "refs/pull/10/merge", 4, 10)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
     expect(group("merge_group", "refs/heads/gh-readonly-queue/main/x", 5)).toBe("ci-5");
+    expect(group("workflow_dispatch", "refs/heads/some-branch", 6)).toBe("ci-6");
+    // Run ids and pull request numbers never share a group name.
+    expect(group("push", "refs/heads/main", 9)).not.toBe(group("pull_request", "refs/pull/9/merge", 4, 9));
+  });
+});
+
+// On a phase0-completion push, build-test-plan names the merge queue run that already passed the commit, if there is one
+// (scripts/ci-queue-pass.mjs, tested in ci-queue-pass.test.mjs). The test jobs are then skipped.
+describe("reusing the merge queue's result (.github/workflows/ci.yml)", () => {
+  const PLAN = workflow.jobs["build-test-plan"] ?? {};
+  const testJobs = Object.entries(workflow.jobs).filter(([id]) => id !== "build-test-plan" && id !== "build-test-result");
+  const starts = (job: Job, passedRunId: string | undefined, cancelled = false) =>
+    holds(job.if, { cancelled, needs: { "build-test-plan": { outputs: { "passed-run-id": passedRunId } } } });
+
+  it("asks for the merge queue's run in build-test-plan, with read-only permissions", () => {
+    const step = (PLAN.steps ?? []).find((s) => s.run?.includes("ci-queue-pass.mjs"));
+    expect(step?.run).toBe('passed=$(node scripts/ci-queue-pass.mjs)\necho "passed-run-id=$passed" >> "$GITHUB_OUTPUT"\n');
+    expect(step?.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+    expect(PLAN.outputs?.["passed-run-id"]).toBe(`\${{ steps.${step?.id}.outputs.passed-run-id }}`);
+    expect(PLAN.permissions).toEqual({ contents: "read", actions: "read" });
+  });
+
+  it("runs every test job unless build-test-plan names a passing run", () => {
+    expect(testJobs.length).toBeGreaterThan(1);
+    for (const [id, job] of testJobs) {
+      expect(job.needs, id).toBe("build-test-plan");
+      expect(starts(job, ""), id).toBe(true);
+      expect(starts(job, "101"), id).toBe(false);
+    }
+  });
+
+  // GitHub adds success() to a condition that calls no status function. Only the shards need the plan's matrix.
+  it("runs every test job but the shards when build-test-plan failed, and none of them once the run is cancelled", () => {
+    const needPlan = testJobs.filter(([, job]) => !/\b(?:always|cancelled|failure|success)\(\)/.test(job.if ?? ""));
+    expect(needPlan.map(([id]) => id)).toEqual(["build-test"]);
+    for (const [id, job] of testJobs.filter(([key]) => key !== "build-test")) {
+      expect(starts(job, undefined), id).toBe(true);
+      expect(starts(job, undefined, true), id).toBe(false);
+    }
+  });
+
+  const RESULT_STEP = (RESULT.steps ?? []).find((s) => s.run?.includes("ci-shards.mjs verify"));
+  const SKIPPED = { PLAN_RESULT: "success", PASSED_RUN_ID: "101", MAIN_RESULT: "skipped", SHARDS_RESULT: "skipped" };
+  const LISTS_JOBS = 7;
+
+  /** Runs the result job's script. Only its check of this run's own jobs calls gh, here a stub that exits LISTS_JOBS. */
+  function runResult(env: Record<string, string>) {
+    const dir = mkdtempSync(join(tmpdir(), "ci-result-test-"));
+    try {
+      writeFileSync(join(dir, "gh"), `#!/bin/sh\nexit ${LISTS_JOBS}\n`, { mode: 0o755 });
+      return spawnSync("bash", ["-e", "-c", RESULT_STEP?.run ?? ""], {
+        encoding: "utf8", env: { PATH: `${dir}:${process.env.PATH}`, RUNNER_TEMP: dir, GITHUB_SHA: "abc123", ...env },
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("passes the result jobs of a skipped run and names the run that passed", () => {
+    expect(RESULT_STEP?.env?.PASSED_RUN_ID).toBe("${{ needs.build-test-plan.outputs.passed-run-id }}");
+    expect(RESULT_STEP?.env?.MAIN_RESULT).toBe("${{ needs.build-test-main.result }}");
+    expect(RESULT_STEP?.env?.SHARDS_RESULT).toBe("${{ needs.build-test.result }}");
+    const { status, stdout } = runResult(SKIPPED);
+    expect(status).toBe(0);
+    expect(stdout).toBe("::notice::Tests skipped because merge queue run 101 already passed this commit (abc123).\n");
+  });
+
+  it("does not pass the result jobs when the plan or a test job failed or was cancelled, or no run is named", () => {
+    for (const result of ["failure", "cancelled", "skipped"]) {
+      const { status, stdout } = runResult({ ...SKIPPED, PLAN_RESULT: result });
+      expect(status, result).toBe(1);
+      expect(stdout).toBe(`build-test plan: ${result}\n`);
+    }
+    const checksJobs = [{ PASSED_RUN_ID: "" }, ...["failure", "cancelled", "success"].flatMap((result) =>
+      [{ MAIN_RESULT: result }, { SHARDS_RESULT: result }])];
+    for (const over of checksJobs) {
+      const { status, stdout } = runResult({ ...SKIPPED, ...over });
+      expect(status, JSON.stringify(over)).toBe(LISTS_JOBS);
+      expect(stdout).toBe("");
+    }
   });
 });

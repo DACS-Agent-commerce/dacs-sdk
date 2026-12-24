@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, contentHash, privateKeyFromSeed } from '@kynesyslabs/dacs';
 import { signAnchorWrite } from '../src/dacs/fixture-anchors.mjs';
-import { SELLER_ANCHOR_ARTIFACT_BYTES } from '../src/dacs/seller-durable-state.mjs';
+import { SELLER_ANCHOR_ARTIFACT_BYTES, SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 import { durableFixture } from './helpers/durable-state-fixture.mjs';
 import { fixtureRecord, seller, buyer, JOB, NOW } from './helpers/protocol-fixture.mjs';
 import { localAnchor } from './helpers/local-anchor-fixture.mjs';
@@ -64,17 +64,42 @@ for (const [label, id, jobId, claim] of [
   await assert.rejects(f.store.withJob(JOB, () => f.store.bindSettlement(id, jobId, claim)), e => e.code === 'seller_state_binding_invalid');
   assert.equal(f.store.settlementJob('TEST-payment'), null); f.store.close();
 });
-test('a thousand competing settlement claims keep a constant-size row and credit nobody', async t => {
+const settlementRow = (f) => retainedBody(f, 'SELECT value FROM seller_settlements WHERE id=?', 'TEST-payment');
+test('a thousand competing settlement claims of another job leave the first job its row and its credit', async t => {
   const f = await durableFixture(t);
   assert.equal(await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-payment', JOB, { phaseIndex: 0 })), true);
-  assert.equal(await f.store.withJob(otherJob, () => f.store.bindSettlement('TEST-payment', otherJob, { phaseIndex: 0 })), false);
-  const contested = settlementRowBytes(f, 'TEST-payment');
-  await f.store.withJob(otherJob, () => { for (let phase = 1; phase < 1000; phase++) assert.equal(f.store.bindSettlement('TEST-payment', otherJob, { phaseIndex: phase }), false); });
-  assert.equal(settlementRowBytes(f, 'TEST-payment'), contested);
-  assert.equal(retainedBody(f, 'SELECT value FROM seller_settlements WHERE id=?', 'TEST-payment').claims.length, 2);
-  assert.equal(f.store.settlementJob('TEST-payment'), null);
-  for (const jobId of [JOB, otherJob]) assert.equal(await f.store.withJob(jobId, () => f.store.bindSettlement('TEST-payment', jobId)), false);
+  const kept = settlementRow(f);
+  await f.store.withJob(otherJob, () => { for (let phase = 0; phase < 1000; phase++) assert.equal(f.store.bindSettlement('TEST-payment', otherJob, { phaseIndex: phase }), false); });
+  assert.deepEqual(settlementRow(f), kept);
+  assert.deepEqual(kept, { job: JOB, claims: [{ jobId: JOB, phaseIndex: 0, claim: { phaseIndex: 0 } }] });
+  assert.equal(f.store.settlementJob('TEST-payment'), JOB);
+  for (const jobId of [JOB, otherJob]) assert.equal(await f.store.withJob(jobId, () => f.store.bindSettlement('TEST-payment', jobId)), jobId === JOB);
   f.store.close();
+});
+test('a thousand competing phases of one job keep a constant-size settlement row and credit nobody', async t => {
+  const f = await durableFixture(t);
+  assert.equal(await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-payment', JOB, { phaseIndex: 0 })), true);
+  assert.equal(await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-payment', JOB, { phaseIndex: 1 })), false);
+  const contested = settlementRowBytes(f, 'TEST-payment');
+  await f.store.withJob(JOB, () => { for (let phase = 2; phase < 1000; phase++) assert.equal(f.store.bindSettlement('TEST-payment', JOB, { phaseIndex: phase }), false); });
+  assert.equal(settlementRowBytes(f, 'TEST-payment'), contested);
+  assert.equal(settlementRow(f).claims.length, 2);
+  assert.equal(f.store.settlementJob('TEST-payment'), null);
+  assert.equal(await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-payment', JOB)), false);
+  f.store.close();
+});
+test('a settlement row contested by two jobs credits neither and stays as it is', async t => {
+  const f = await durableFixture(t), claims = [JOB, otherJob].map(jobId => ({ jobId, phaseIndex: 0, claim: { jobId, phaseIndex: 0 } }));
+  await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-payment', JOB, claims[0].claim)); f.store.close();
+  const db = new DatabaseSync(f.path), { value } = db.prepare('SELECT value FROM seller_settlements WHERE id=?').get('TEST-payment');
+  const payload = { ...JSON.parse(value).payload, body: { job: JOB, claims, contested: true } };
+  const signature = Buffer.from(seller.signBytes(Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`))).toString('base64url');
+  db.prepare('UPDATE seller_settlements SET value=? WHERE id=?').run(JSON.stringify({ payload, signature }), 'TEST-payment'); db.close();
+  const again = await f.reopen(), row = settlementRow(f);
+  assert.equal(again.settlementJob('TEST-payment'), null);
+  for (const claim of [null, claims[0].claim, claims[1].claim]) for (const jobId of [JOB, otherJob]) assert.equal(await again.withJob(jobId, () => again.bindSettlement('TEST-payment', jobId, claim && { ...claim, jobId })), false);
+  assert.deepEqual(again.keptSettlementClaim('TEST-payment'), claims[0].claim);
+  assert.deepEqual(settlementRow(f), row); again.close();
 });
 
 

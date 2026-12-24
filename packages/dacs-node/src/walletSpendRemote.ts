@@ -1,8 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import {
+  DacsError,
   canonicalWalletSpendWalletV1,
   captureWalletSpendPolicyV1,
+  payDemUnbegunHoldEnd,
   resumeWalletSpendAuthorityOperationV1,
   validateWalletSpendAuthorityOperationV1,
   type WalletSpendAuthorityReplayV1,
@@ -44,7 +46,7 @@ const DENIAL_REASONS = new Set([
   "authorization-window-unsupported",
 ]);
 
-type RemoteOperation = "reserve" | "current" | "begin" | "settle" |
+type RemoteOperation = "reserve" | WalletSpendAuthorityReplayV1["operation"] |
   "reconcile" | "inspect";
 
 interface RemoteRequestV1 {
@@ -114,6 +116,17 @@ export interface DacsWalletSpendRemoteOperationStoreV1 {
     operationId: string;
     requestHash: string;
     response: Readonly<RemoteResponse>;
+  }>): Promise<void>;
+  /**
+   * Reports a run that ended without a response. `refused` means the wallet
+   * authority refused the operation and changed nothing; otherwise the outcome
+   * is unknown. A store without this method keeps both as unresolved.
+   */
+  failed?(input: Readonly<{
+    roleId: string;
+    operationId: string;
+    requestHash: string;
+    refused: boolean;
   }>): Promise<void>;
 }
 
@@ -287,6 +300,17 @@ interface RemotePermitDataV1 {
   reservation: Readonly<WalletSpendReservationV1>;
 }
 
+/** Only a claim that ends a DEM payment that had taken a hold can report that none is stored. */
+function isReconcileAnswer(
+  value: unknown, reservation: unknown, observation: unknown,
+): value is Awaited<ReturnType<WalletSpendAuthorityV1["reconcile"]>> {
+  if (value !== "not-held") return value === "settled" || value === "released" || value === "existing";
+  return plainObject(reservation) && reservation.phase === "pay-dem" && typeof reservation.reservationId === "string" &&
+    plainObject(observation) && observation.disposition === "not-invoked" && typeof observation.evidenceHash === "string" &&
+    observation.requiresHold === true &&
+    payDemUnbegunHoldEnd(reservation.reservationId, observation.evidenceHash) === "unpaid";
+}
+
 function permitData(value: unknown): RemotePermitDataV1 {
   const optional = plainObject(value)
     ? ["authorizationValidBefore", "plannedTransferNonce"].filter((key) => Object.hasOwn(value, key))
@@ -407,6 +431,38 @@ function remoteStatus(value: unknown): Readonly<WalletSpendStatusV1> {
     }
   }
   return value as unknown as Readonly<WalletSpendStatusV1>;
+}
+
+/** The wallet service is too old for a DEM purchase: it cannot record how far the signing got. */
+export const DACS_WALLET_SPEND_UPDATE_REQUIRED = "wallet-spend-authority-update-required";
+
+/** The answer of a service that has the DEM preparation step to a request for it without a permit. */
+const PREPARATION_PERMIT_REQUIRED = "wallet-spend-authority-preparation-permit-required";
+
+/** Refuses a request for the DEM preparation step without a permit, before anything is loaded or stored. */
+function requirePreparationPermit(request: Readonly<{ operation: RemoteOperation; payload: unknown }>): void {
+  if (request.operation === "dem-signing" && exact(request.payload as Record<string, unknown>, [])) {
+    throw new DacsWalletSpendRemoteError(PREPARATION_PERMIT_REQUIRED);
+  }
+}
+
+/**
+ * Asks the service for the DEM preparation step without a permit. Only a service that has the step answers
+ * that the permit is missing; one that lacks the step refuses the name of the operation. Any other outcome
+ * says nothing about the service's age and is thrown as it is.
+ */
+async function requireDemPreparationStep(
+  send: (operation: RemoteOperation, payload: unknown) => Promise<unknown>,
+): Promise<void> {
+  try {
+    await send("dem-signing", {});
+  } catch (error) {
+    const reasonCode = error instanceof DacsWalletSpendRemoteError ? error.reasonCode : undefined;
+    if (reasonCode === PREPARATION_PERMIT_REQUIRED) return;
+    throw reasonCode === "wallet-spend-authority-request-invalid"
+      ? new DacsWalletSpendRemoteError(DACS_WALLET_SPEND_UPDATE_REQUIRED) : error;
+  }
+  throw new DacsWalletSpendRemoteError("wallet-spend-authority-response-invalid");
 }
 
 /** Funded-agent client. It exposes only the existing narrow authority surface. */
@@ -535,7 +591,7 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
   const remotePermit = (raw: unknown) => {
     const retained = permitData(raw);
     const invoke = async (
-      operation: "current" | "begin" | "settle",
+      operation: WalletSpendAuthorityReplayV1["operation"],
       observation?: unknown,
     ): Promise<void> => {
       const result = await send(operation, {
@@ -549,6 +605,8 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
     return Object.freeze({
       ...retained,
       assertCurrent: async () => { await invoke("current"); },
+      recordDemPreparation: (step: "signing" | "checkpoint") =>
+        invoke(step === "signing" ? "dem-signing" : "dem-checkpoint"),
       beginEffect: async () => { await invoke("begin"); },
       settle: async (observation: Readonly<WalletSpendSettlementObservationV1>) => {
         await invoke("settle", observation);
@@ -559,6 +617,7 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
   const authority: WalletSpendAuthorityV1 = {
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);
@@ -570,7 +629,7 @@ export async function createDacsRemoteWalletSpendAuthorityV1(input: Readonly<{
     },
     async reconcile(reservation, observation) {
       const result = await send("reconcile", { reservation, observation });
-      if (result !== "settled" && result !== "released" && result !== "existing") {
+      if (!isReconcileAnswer(result, reservation, observation)) {
         throw new DacsWalletSpendRemoteError("wallet-spend-authority-reconcile-invalid");
       }
       return result;
@@ -754,7 +813,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
   const remotePermit = (raw: unknown) => {
     const retained = permitData(raw);
     const invoke = async (
-      operation: "current" | "begin" | "settle",
+      operation: WalletSpendAuthorityReplayV1["operation"],
       observation?: unknown,
     ): Promise<void> => {
       const result = await send(operation, {
@@ -768,6 +827,8 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
     return Object.freeze({
       ...retained,
       assertCurrent: async () => { await invoke("current"); },
+      recordDemPreparation: (step: "signing" | "checkpoint") =>
+        invoke(step === "signing" ? "dem-signing" : "dem-checkpoint"),
       beginEffect: async () => { await invoke("begin"); },
       settle: async (observation: Readonly<WalletSpendSettlementObservationV1>) => {
         await invoke("settle", observation);
@@ -777,6 +838,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
   return Object.freeze({
     policy,
     policyHash,
+    requireDemPreparation: () => requireDemPreparationStep(send),
     async reserve(reservation, options = {}) {
       const result = await send("reserve", { reservation, options });
       const claim = remoteClaim(result, reservation);
@@ -788,7 +850,7 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
     },
     async reconcile(reservation, observation) {
       const result = await send("reconcile", { reservation, observation });
-      if (result !== "settled" && result !== "released" && result !== "existing") {
+      if (!isReconcileAnswer(result, reservation, observation)) {
         throw new DacsWalletSpendRemoteError("wallet-spend-authority-reconcile-invalid");
       }
       return result;
@@ -833,7 +895,7 @@ function captureRequest(value: unknown): RemoteRequestV1 {
       canonicalWalletSpendWalletV1(value.wallet) === null ||
       typeof value.chainId !== "string" ||
       value.chainId.length === 0 || ![
-        "reserve", "current", "begin", "settle", "reconcile", "inspect",
+        "reserve", "current", "dem-signing", "dem-checkpoint", "begin", "settle", "reconcile", "inspect",
       ].includes(value.operation as string) || !plainObject(value.payload)) {
     throw new DacsWalletSpendRemoteError("wallet-spend-authority-request-invalid");
   }
@@ -858,7 +920,7 @@ function captureRequestV2(value: unknown): RemoteRequestV2 {
       typeof value.wallet !== "string" ||
       canonicalWalletSpendWalletV1(value.wallet) === null ||
       typeof value.chainId !== "string" || value.chainId.length === 0 ||
-      !["reserve", "current", "begin", "settle", "reconcile", "inspect"]
+      !["reserve", "current", "dem-signing", "dem-checkpoint", "begin", "settle", "reconcile", "inspect"]
         .includes(value.operation as string) || !plainObject(value.payload) ||
       value.lineageKey !== dacsWalletSpendLineageKeyV1(value.wallet, value.chainId)) {
     throw new DacsWalletSpendRemoteError("wallet-spend-authority-request-invalid");
@@ -1023,6 +1085,7 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
         });
       }
     } else if (body.operation === "current" || body.operation === "begin" ||
+        body.operation === "dem-signing" || body.operation === "dem-checkpoint" ||
         body.operation === "settle") {
       const expected = body.operation === "settle" ? ["permit", "observation"] : ["permit"];
       if (!exact(payload, expected) || response.result !== null) {
@@ -1037,8 +1100,7 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
       });
     } else if (body.operation === "reconcile") {
       if (!exact(payload, ["reservation", "observation"]) ||
-          (response.result !== "settled" && response.result !== "released" &&
-            response.result !== "existing")) {
+          !isReconcileAnswer(response.result, payload.reservation, payload.observation)) {
         throw new Error("stored-response-invalid");
       }
     }
@@ -1142,6 +1204,7 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
         return jsonResponse({ reasonCode: "wallet-spend-authority-route-not-found" }, 404);
       }
       const body = captureRequest(await requestJson(request));
+      requirePreparationPermit(body);
       const requestHash = sha256Hex(canonicalize(body));
       const prior = await input.operations.load({ roleId, operationId: body.operationId });
       if (prior !== undefined && (prior.requestHash !== requestHash ||
@@ -1180,6 +1243,19 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
       );
     }
   };
+}
+
+/** The wallet authority refused an operation, so nothing changed. */
+class RefusedOperationError extends Error {}
+
+/** The authority raises `DacsError` only before it commits; any other failure may follow a commit. */
+async function namingRefusals<T>(operation: Promise<T>): Promise<T> {
+  try {
+    return await operation;
+  } catch (error) {
+    if (error instanceof DacsError) throw new RefusedOperationError(error.message, { cause: error });
+    throw error;
+  }
 }
 
 /** V2-only funded service boundary with required current-head attestation. */
@@ -1283,27 +1359,27 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
       status = result as Readonly<WalletSpendStatusV1>;
     } else if (body.operation === "reserve") {
       if (!exact(payload, ["reservation", "options"])) throw new Error("request-shape");
-      result = serializeClaim(await authority.reserve(
+      result = serializeClaim(await namingRefusals(authority.reserve(
         payload.reservation as Readonly<WalletSpendReservationV1>,
         payload.options as Readonly<{ operatorApproval?: string }>,
-      ));
+      )));
     } else if (body.operation === "reconcile") {
       if (!exact(payload, ["reservation", "observation"])) throw new Error("request-shape");
-      result = await authority.reconcile(
+      result = await namingRefusals(authority.reconcile(
         payload.reservation as Readonly<WalletSpendReservationV1>,
         payload.observation as Readonly<WalletSpendRecoveryObservationV1>,
-      );
+      ));
     } else {
       const expected = body.operation === "settle" ? ["permit", "observation"] : ["permit"];
       if (!exact(payload, expected)) throw new Error("request-shape");
       const retained = permitData(payload.permit);
-      await resumeWalletSpendAuthorityOperationV1(authority, {
+      await namingRefusals(resumeWalletSpendAuthorityOperationV1(authority, {
         operation: body.operation,
         permit: retained,
         ...(body.operation === "settle"
           ? { observation: payload.observation as WalletSpendAuthorityReplayV1["observation"] }
           : {}),
-      });
+      }));
       result = null;
     }
     return currentResponse(resolved, body, requestHash, result, status);
@@ -1343,6 +1419,7 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
         });
       }
     } else if (body.operation === "current" || body.operation === "begin" ||
+        body.operation === "dem-signing" || body.operation === "dem-checkpoint" ||
         body.operation === "settle") {
       const expected = body.operation === "settle" ? ["permit", "observation"] : ["permit"];
       if (!exact(payload, expected) || response.result !== null) {
@@ -1397,6 +1474,10 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
     } catch (error) {
       const recovered = await reloadCompletedResponse(roleId, body, requestHash);
       if (recovered !== undefined) return recovered;
+      await input.operations.failed?.({
+        roleId, operationId: body.operationId, requestHash,
+        refused: error instanceof RefusedOperationError,
+      });
       throw error;
     }
     const completed = await reloadCompletedResponse(roleId, body, requestHash);
@@ -1454,6 +1535,7 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
         return jsonResponse({ reasonCode: "wallet-spend-authority-route-not-found" }, 404);
       }
       const body = captureRequestV2(await requestJson(request));
+      requirePreparationPermit(body);
       const requestHash = sha256Hex(canonicalize(body));
       const prior = await input.operations.load({ roleId, operationId: body.operationId });
       if (prior !== undefined && (prior.requestHash !== requestHash ||

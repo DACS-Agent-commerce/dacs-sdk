@@ -1,0 +1,8 @@
+# The shim checks the payload, account and child directories. It takes the test run's environment from the payload only.
+# One exact command makes the child directories. The other runs the program and test files that the observer chooses.
+# Both run as the test account only. In a run, no part of a path may start with a dot.
+Defaults:dacs-qualification env_reset
+Defaults:dacs-qualification !secure_path
+Cmnd_Alias DACS_QUAL_PREPARE = /usr/bin/node ^/usr/local/libexec/dacs-qualification-child[.]mjs prepare /var/lib/dacs-qualification/child/[0-9a-f]{32}-home /var/lib/dacs-qualification/child/[0-9a-f]{32}-tmp$
+Cmnd_Alias DACS_QUAL_RUN = /usr/bin/node ^/usr/local/libexec/dacs-qualification-child[.]mjs run [A-Za-z0-9_-]+ (/[^ /.][^ /]*)+ --test --test-concurrency=1 --test-reporter=(/[^ /.][^ /]*)*/scripts/qualification-test-reporter[.]mjs --test-reporter-destination=stdout( (/[^ /.][^ /]*)+)+$
+dacs-qualification ALL=(dacs-test) NOPASSWD: DACS_QUAL_PREPARE, DACS_QUAL_RUN

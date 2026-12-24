@@ -18,6 +18,7 @@ import { SELLER_PROFILE, SESSION_CHALLENGE_LIFETIME_MS } from '../src/dacs/sessi
 import { createSellerContextAdmission, parsePolicyLedger, releaseSellerContextHolds } from '../src/devnet-demo/operator-approval.mjs';
 import { createContextAttempt } from '../src/dacs/seller-context-attempt.mjs';
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const T0 = Date.UTC(2026, 9, 27, 12), HOUR = 3600000, POLICY_MS = 10000;
 const hash = text => createHash('sha256').update(String(text)).digest('hex');
@@ -43,9 +44,9 @@ const deferred = () => {
   return { promise, resolve };
 };
 const flush = () => new Promise(resolve => setImmediate(resolve));
-let createContextAdmissionTransaction, createPurchaseCapacity, admissionTransactionInternals, sellerStoreInternals, createSellerTransportStore, importFailure;
+let createContextAdmissionTransaction, createPurchaseCapacity, admissionTransactionInternals, admissionRecordReader, sellerStoreInternals, createSellerTransportStore, importFailure;
 try {
-  ({ createContextAdmissionTransaction, admissionTransactionInternals } = await import('../src/dacs/seller-admission-transaction.mjs'));
+  ({ createContextAdmissionTransaction, admissionTransactionInternals, admissionRecordReader } = await import('../src/dacs/seller-admission-transaction.mjs'));
   ({ createPurchaseCapacity } = await import('../src/dacs/seller-purchase-capacity.mjs'));
   ({ createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs'));
   if (typeof sellerStoreInternals !== 'function') throw new Error('sellerStoreInternals is not exported');
@@ -1087,10 +1088,9 @@ test('P09b-T24 a definite failed bootstrap closes the job; a fresh Start on anot
   assert.equal(w.row(fresh.input.jobId).state, 'running'); assert.equal(w.row(old.input.jobId).state, 'aborted'); assert.equal(w.calls.wire, 1);
 });
 
-test('P09b-T30 with the shipped guard off, `begin` and `compensate` refuse before any write', async () => {
+test('P09b-T30 with the guard re-held, `begin` and `compensate` refuse before any write', async () => {
   const probe = fileURLToPath(new URL('./helpers/admission-guard-off-probe.mjs', import.meta.url));
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter(option => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept } });
+  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), { begin: 'kit_operation_guard_off', compensate: 'kit_operation_guard_off', written: 0, portCalls: 0 });
 });
@@ -1161,6 +1161,22 @@ test('P09b-T34 `admissionRecord` reads back the row\'s `contextScopeHash` (never
       x.reopen(); assert.equal(x.admission.admissionRecord(jobId).contextOutcome, expected, `${expected} by ${source} after restart`);
     }
   }
+});
+
+test('the admission record reader returns the same frozen projection as the admission transaction, and null for an unknown or malformed job id', async t => {
+  const w = world(t), p = w.prepare(0x11), q = w.prepare(0x22); await w.admission.begin(p.input);
+  await (await running(w, q)).complete(presented(q.input.jobId));
+  w.reopen();
+  const readRecord = admissionRecordReader(w.store), written = w.changes();
+  for (const jobId of [p.input.jobId, q.input.jobId]) {
+    const record = readRecord(jobId);
+    assert.deepEqual(record, w.admission.admissionRecord(jobId));
+    assert.ok(Object.isFrozen(record) && Object.isFrozen(record.listingPin), 'the projection and its pin are frozen');
+  }
+  assert.deepEqual([readRecord(p.input.jobId).state, readRecord(q.input.jobId).state, readRecord(q.input.jobId).contextOutcome], ['admitted', 'settled', 'success']);
+  assert.equal(readRecord(job(0x77)), null);
+  assert.equal(readRecord('not a job'), null);
+  assert.equal(w.changes() - written, 0, 'reading the record writes nothing');
 });
 
 test('P09b-T36 compensation reads the context outcome first: a successful completed outcome settles with `contextOutcome` `success` and is never aborted; a Vet non-pass outcome settles `vet-non-pass`; D8a records the same classes on an ordinary completion; an inspection that throws or reports another binding keeps the row `compensating` with its cause and `ready:false`, also after two sweeps and a restart. Round 4: through both D8a and compensation, `success` is recorded only for a `present` answer whose scope hashes to the row\'s `contextScopeHash`, for the row\'s job, naming both Vet record references. A `present` answer for another scope or job, or missing either reference, a completed `indeterminate`, `absent` or non-Vet `rejected` answer, and outcome text that is not a JSON object each record `other`. T37 covers the D7→D8a crash for all three completed classes, asserting one settlement and one effective hold release by `holdId`; P11b2-T17 checks the slot side. The `none` class needs C3\'s `executed` proof, so P11d3 adds that case (H-19)', async t => {

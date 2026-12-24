@@ -16,6 +16,7 @@ const { TP1_REVIEWED_BLOCK_TWO_HASH } = await import('../../dacs-client/src/wall
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const OTHER_CHAIN = 'c'.repeat(64);
 const read = (f, adapter, options = {}) => adapter.read(f.logicalAddress, { expectedWriter: f.expectedWriter, ...options });
+const readSigned = (f, adapter) => read(f, adapter, { signedProjection: f.signed });
 const codeOf = (error) => error?.code;
 const refusalOf = (work) => work.then(() => null, (error) => error);
 const effectReads = (f) => f.state.calls.length;
@@ -77,7 +78,7 @@ test('through the kit composition and the shared reader, a numeric block 0 is re
   const heights = recordedNode(world);
   assert.equal(await shared(), CHAIN, 'the recorded replies give the approved chain identity');
   assert.deepEqual(heights, [0, '0', 1, 2], 'the node refuses numeric 0, which is asked apart from string "0"; block one and block two follow');
-  assert.equal((await read(f, adapter)).status, 'present', 'the recorded replies bind and the CREATE reads');
+  assert.equal((await readSigned(f, adapter)).status, 'present', 'the recorded replies bind and the CREATE reads');
   assert.equal(asked.length, 1, "the shared reader's observation is asked once for the whole read");
   const refused = {
     'another block-zero error': [(answer, height) => { if (height === 0) answer.extra = 'Unknown block'; }, 'indeterminate'],
@@ -95,17 +96,25 @@ test('through the kit composition and the shared reader, a numeric block 0 is re
   for (const [label, [mutate, code]] of Object.entries(refused)) {
     const reads = effectReads(f);
     recordedNode(world, mutate);
-    const error = await refusalOf(read(f, adapter));
+    const error = await refusalOf(readSigned(f, adapter));
     assert.equal(codeOf(error), code, `${label}: ${error?.message}`);
     assert.equal(effectReads(f), reads, `${label}: no transaction or storage read followed`);
   }
   assert.equal(TP1_REVIEWED_BLOCK_TWO_HASH, RECORDED_BLOCKS[2].response.hash, 'the block-two control is the reviewed one');
 });
 
+test('a live read without a signed CREATE is refused when the program answer names no creating transaction, and does not search the storage history', async (t) => {
+  const world = await sellerWalletWorld(t), f = liveReadbackFixture(world), adapter = liveAdapter(world, registeredSource(world, { fixture: f }));
+  assert.equal((await readSigned(f, adapter)).status, 'present');
+  const error = await refusalOf(read(f, adapter));
+  assert.equal(codeOf(error), 'invalid', error?.message);
+  assert.ok(!JSON.stringify(f.state.calls).includes('getTransactionHistory'));
+});
+
 test("a fresh observation from the seller's RPC is compared with the record and never authorizes", async (t) => {
   const world = await sellerWalletWorld(t);
   const f = liveReadbackFixture(world), source = registeredSource(world, { fixture: f });
-  const reading = (observeIdentity) => refusalOf(read(f, liveAdapter(world, source, { observeIdentity })));
+  const reading = (observeIdentity) => refusalOf(readSigned(f, liveAdapter(world, source, { observeIdentity })));
   const refusedIdentity = await reading(async () => OTHER_CHAIN);
   assert.equal(codeOf(refusedIdentity), 'invalid-chain', 'an observation of another chain than the binding');
   assert.equal(codeOf(await reading(async () => undefined)), 'invalid-chain', 'a connection the reader cannot authenticate');
@@ -115,7 +124,7 @@ test("a fresh observation from the seller's RPC is compared with the record and 
   assert.equal(effectReads(f), 0, 'no refused observation was followed by a read');
   const otherChainRecord = liveReadbackFixture(world);
   resign(otherChainRecord, (content) => { content.chainIdentity = OTHER_CHAIN; });
-  const record = await refusalOf(read(otherChainRecord, liveAdapter(world, registeredSource(world, { fixture: otherChainRecord }), { observeIdentity: async () => CHAIN })));
+  const record = await refusalOf(readSigned(otherChainRecord, liveAdapter(world, registeredSource(world, { fixture: otherChainRecord }), { observeIdentity: async () => CHAIN })));
   assert.equal(codeOf(record), 'invalid', 'a matching observation does not make a record of another chain verify');
   const empty = liveReadbackFixture(world);
   empty.state.rows = [];
@@ -127,7 +136,7 @@ test('a counterparty record written through another endpoint on the same chain v
   const world = await sellerWalletWorld(t);
   const source = world.wallet.sourceCapability, otherEndpoint = { ...source.transportBinding, endpoint: 'https://another.example.invalid/', bindingId: 'e'.repeat(64) };
   const counterparty = liveReadbackFixture(world, { networkBinding: otherEndpoint }), own = liveReadbackFixture(world);
-  const verifiesFor = (f, ownWriter, sourceCapability = registeredSource(world, { fixture: f })) => refusalOf(read(f, liveAdapter(world, sourceCapability, { ownWriter })));
+  const verifiesFor = (f, ownWriter, sourceCapability = registeredSource(world, { fixture: f })) => refusalOf(readSigned(f, liveAdapter(world, sourceCapability, { ownWriter })));
   assert.equal(await verifiesFor(own, seller.claim), null, "the seller's own record verifies through its own binding");
   assert.equal(await verifiesFor(counterparty, buyer.claim), null, "a counterparty's record written through another endpoint verifies");
   assert.equal(codeOf(await verifiesFor(counterparty, seller.claim)), 'invalid', "the seller's own record is held to its own binding exactly");
@@ -152,13 +161,13 @@ const INACTIVE_FORK = { forks: { osDenomination: { activated: true } } };
 const LANES = {
   async creation(world, { networkInfo, messageOf }) {
     const f = liveReadbackFixture(world, { networkInfo: messageOf ? activeFork(messageOf.chainId) : INACTIVE_FORK, messageOf });
-    const adapter = liveAdapter(world, registeredSource(world, { fixture: f })), { receipt } = await read(f, adapter);
+    const adapter = liveAdapter(world, registeredSource(world, { fixture: f })), { receipt } = await readSigned(f, adapter);
     f.state.networkInfo = networkInfo;
-    return adapter.verifyReceipt({ receipt, logicalAddress: f.logicalAddress, artifact: f.artifact, expectedWriter: f.expectedWriter });
+    return adapter.verifyReceipt({ receipt, logicalAddress: f.logicalAddress, artifact: f.artifact, expectedWriter: f.expectedWriter, signedProjection: f.signed });
   },
   async readback(world, { networkInfo, messageOf }) {
     const f = liveReadbackFixture(world, { networkInfo, messageOf });
-    return refusalOf(read(f, liveAdapter(world, registeredSource(world, { fixture: f })))).then((error) => error ?? 'present');
+    return refusalOf(readSigned(f, liveAdapter(world, registeredSource(world, { fixture: f })))).then((error) => error ?? 'present');
   },
   async adoption(world, { networkInfo, messageOf }) {
     const f = liveReadbackFixture(world, { networkInfo, messageOf }), journal = createInMemoryDemosSr2Journal(), source = registeredSource(world, { fixture: f });

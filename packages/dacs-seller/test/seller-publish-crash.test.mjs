@@ -1,6 +1,6 @@
 // A seller process killed inside a publish through the production port's own anchor, then restarted over the same data
 // directory and chain: the stored intent before the wallet is asked, the wallet's answer before the anchor saves it, and the
-// CREATE's one resend before and after the transport reserves it. A forked child publishes and kills itself at the cut,
+// CREATE's resend before its confirmation and after its send. A forked child publishes and kills itself at the cut,
 // writing its trace to a log first; the parent reads that log, restarts the world and counts effects across both processes.
 // The first test shows, in this process, that each kill trigger runs at its own event and before what it precedes.
 import test from 'node:test';
@@ -14,7 +14,7 @@ import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval } 
 import { mnemonicSigner } from './helpers/seller-wallet-session-world.mjs';
 import { assertOwnRefusal } from './helpers/seller-publish-trace.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
-import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
+import { makeResendDue, seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
 const { effectBoundaryBinding, jobPassContext } = await import('../src/dacs/effect-boundary.mjs');
 
@@ -150,8 +150,8 @@ test('each kill-point trigger runs at its own event, before the read, signature,
   await publishListing(resend.world, resend.listing, () => true);
   assert.equal(otherFired, false, 'a trigger for another operation id never ran');
   assert.equal(atSign?.index, atSign.events.length - 1, 'the callback ran with its signature the last logged event');
-  assert.deepEqual({ row: (await atSign.row)?.stage, resends: (await atSign.intent)?.storageWriteResends ?? 0, confirms: countOf(sinceMark(atSign.events, 'seeded'), 'node:confirmTx') },
-    { row: 'intent', resends: 0, confirms: 0 }, 'inside the recovery pass, before the reservation and the confirmation');
+  assert.deepEqual({ row: (await atSign.row)?.stage, tries: (await atSign.intent)?.storageWriteTries?.count, resends: (await atSign.intent)?.storageWriteResends ?? 0, confirms: countOf(sinceMark(atSign.events, 'seeded'), 'node:confirmTx') },
+    { row: 'intent', tries: 1, resends: 0, confirms: 0 }, 'inside the recovery pass, after the try is counted and before the confirmation and the send');
   assert.equal(atSign.realSignsAfter, atSign.realSigns + 1, 'the signer ran only after the callback, in the same call');
   assert.deepEqual(atBroadcast, { broadcasts: 2, saved: 2, applied: false, last: 'node:broadcastTx' }, 'the node recorded and saved the resend, the trace logged it, and nothing was applied');
 });
@@ -191,17 +191,13 @@ test('a process killed between the wallet\'s answer and the anchor\'s save recon
 // The child's log after its seeding, for each kill point of the resend: the effects before the kill, the last two
 // events, and the resend broadcasts the chain file holds besides the seed's.
 const RESEND_CUTS = Object.freeze([
-  { cut: 'crash-3-i', effects: { 'rpc-sign': 1, 'node:confirmTx': 0, 'node:broadcastTx': 0 }, tail: ['rpc-sign', 'mark:cut:crash-3-i'], resent: 0,
-    // With the row put back as never dispatched, the resend runs: its reservation was never taken.
-    control: { 'rpc-sign': 2, 'node:confirmTx': 1, 'node:broadcastTx': 1 } },
-  { cut: 'crash-3-ii', effects: { 'rpc-sign': 2, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, tail: ['node:broadcastTx', 'mark:cut:crash-3-ii'], resent: 1,
-    // The transport's reservation of the one resend stops it before any RPC authentication.
-    control: { 'rpc-sign': 0, 'node:confirmTx': 0, 'node:broadcastTx': 0 } },
+  { cut: 'crash-3-i', effects: { 'rpc-sign': 1, 'node:confirmTx': 0, 'node:broadcastTx': 0 }, tail: ['rpc-sign', 'mark:cut:crash-3-i'], resent: 0 },
+  { cut: 'crash-3-ii', effects: { 'rpc-sign': 2, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, tail: ['node:broadcastTx', 'mark:cut:crash-3-ii'], resent: 1 },
 ]);
 const resendEffects = (events) => Object.fromEntries(['rpc-sign', 'node:confirmTx', 'node:broadcastTx'].map((name) => [name, countOf(events, name)]));
 
-test('a restart between the recovery intent and its completion spends the recovery reservation once; the nested RPC authentication shares the fence and the fresh checks', async (t) => {
-  for (const { cut, effects, tail, resent, control } of RESEND_CUTS) {
+test('a restart between the recovery intent and its completion sends nothing until the next try is due, then the same bytes once; the nested RPC authentication shares the fence and the fresh checks', async (t) => {
+  for (const { cut, effects, tail, resent } of RESEND_CUTS) {
     const run = await runCrashChild(t, cut);
     const { hash } = run.seeded, recovery = `demo/recovery/${hash}`;
     assert.deepEqual(resendEffects(beforeMark(run.events, 'seeded')), { 'rpc-sign': 0, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, `${cut}: the seed sent once`);
@@ -220,12 +216,14 @@ test('a restart between the recovery intent and its completion spends the recove
     assert.equal(chainOf(run.stateFile).broadcasts.length, broadcasts, `${cut}: the restart sent nothing`);
     assert.equal((await session.artifactJournal.get(recovery))?.stage, 'intent', `${cut}: the recovery row is unchanged`);
 
-    // The positive control: the row the anchor keeps for a resend the transport never dispatched.
-    const row = await session.artifactJournal.get(recovery);
-    await session.artifactJournal.put(recovery, { ...row, stage: 'unsent' });
-    const controlSince = world.trace.baseline();
-    await publishListing(world, listing, () => true);
-    assert.deepEqual(resendEffects(world.trace.events().slice(controlSince)), control, `${cut}: the control with the row never dispatched`);
+    // The killed try was counted before its first RPC authentication, so only the gap held the resend back.
+    await makeResendDue(session, hash);
+    const dueSince = world.trace.baseline();
+    for (const publish of [1, 2]) assert.ok(await publishListing(world, listing, () => true), `${cut}: publish ${publish}`);
+    const due = world.trace.events().slice(dueSince);
+    assert.deepEqual({ ...resendEffects(due), sign: countOf(due, 'sign') }, { 'rpc-sign': 2, 'node:confirmTx': 1, 'node:broadcastTx': 1, sign: 0 }, `${cut}: one resend once it is due, with no new transaction signature`);
+    const sent = chainOf(run.stateFile).broadcasts;
+    assert.deepEqual([sent.length, sent.at(-1)], [broadcasts + 1, sent[0]], `${cut}: the same signed bytes`);
   }
 
   await stopBeforeTheResendSignature(t);
@@ -233,7 +231,7 @@ test('a restart between the recovery intent and its completion spends the recove
 });
 
 // In one process: the world stop raised when the node receives the resend's transaction read refuses the resend before its
-// first RPC-authentication signature; the transport answers pending and the recovery row ends issued.
+// first RPC-authentication signature; the transport answers pending and the recovery row ends issued, as it cannot tell what was sent.
 async function stopBeforeTheResendSignature(t) {
   let stopping = false;
   const { world, session, listing } = await tracedWorld(t, { stopped: () => stopping });
@@ -258,14 +256,16 @@ async function resendHoldsTheFence(t) {
   const { world, session, effectBoundary, listing } = await tracedWorld(t);
   const { hash } = await seedPendingCreate(world, listing);
   const { trace, node } = world, previous = node.reply;
-  // The resend's broadcast is answered without its hash, which the recovery classifies as unknown.
-  node.reply = (row) => (broadcastHashOf(callOf(row)) === hash ? jsonResponse(ok({ message: 'TEST-resent' })) : previous?.(row));
+  // The first send got no clear answer; the resend's broadcast is accepted, and only that answer changes the kept row.
+  const key = `devnet/native-transfer/${hash}`;
+  await session.transport.journal.put(key, { ...await session.transport.journal.get(key), stage: 'broadcast-answered', storageWriteSubmission: 'unknown' });
+  node.reply = (row) => (broadcastHashOf(callOf(row)) === hash ? jsonResponse(ok({ hash })) : previous?.(row));
   const other = { operationId: 'TEST-waiter', lane: 'TEST-other-lane', kind: 'seller-create', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
     pinVersion: effectBoundaryBinding(effectBoundary).profile.pinVersion };
   let waiter = null, submission = null;
   const work = async () => {
     trace.mark('waiter');
-    submission = (await session.transport.journal.get(`devnet/native-transfer/${hash}`))?.storageWriteSubmission;
+    submission = (await session.transport.journal.get(key))?.storageWriteSubmission;
   };
   // The waiter starts outside the recovery's async context, as another operation would.
   const outside = AsyncLocalStorage.snapshot();
@@ -277,7 +277,7 @@ async function resendHoldsTheFence(t) {
   await waiter;
   const events = trace.events().slice(since), marker = events.indexOf('mark:waiter');
   assert.ok(marker > events.lastIndexOf('node:broadcastTx'), `the waiter got the fence after the resend's broadcast: ${events.join(' ')}`);
-  assert.equal(submission, 'unknown', 'the transport had saved the resend\'s answer');
+  assert.equal(submission, 'accepted', 'the transport had saved the resend\'s answer');
   assert.deepEqual(events.slice(marker + 1).filter((event) => PASS_EVENTS.has(event)), [], 'no pass event follows the waiter');
   const windows = trace.recoveryWindows(`demo/recovery/${hash}`, { since });
   assert.deepEqual(['S', 'confirm', 'resend'].map((window) => countOf(windows[window], 'kit-read')), [1, 1, 1], 'S = 1, F(confirm) = 1, F(resend) = 1');

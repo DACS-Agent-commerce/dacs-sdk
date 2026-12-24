@@ -9,7 +9,7 @@ import { CONSUME_RECEIPT_LOCK_MAX_BYTES, admittedArchivesOf, dependencyGraphIden
 import { REGISTRY_ORIGIN } from "../../scripts/registry-release-reader.mjs";
 import {
   CLIENT, CLOCK_START_MS, CORE, EXTERNAL, FIVE, GENERATOR, HOST, NATIVE, PLANNED, SELLER, admitNodeInProcess, packedArchive, publish, publisherFixture, updateRegistry,
-  withNativeLock,
+  withoutNativeLock,
 } from "./fixtures/publisher-harness.mjs";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -60,7 +60,7 @@ test("a lost publish acknowledgement is reconciled by readback and not published
   const result = publish(publisherFixture({ modes: { [HOST]: "ack-lost" } }));
   assert.equal(result.status, 0, result.output);
   assert.deepEqual(result.publishedNames, FIVE);
-  assert.match(result.output, /@kynesyslabs\/dacs-node@0\.1\.0-alpha\.1 published and verified after npm publish failed/);
+  assert.match(result.output, new RegExp(`@kynesyslabs/dacs-node@${PLANNED.replaceAll('.', '\\.')} published and verified after npm publish failed`));
 });
 
 test("a hung publish subprocess is killed at its deadline, and the run stops with publish_outcome_unknown while readback stays absent", () => {
@@ -315,13 +315,13 @@ test("a nonpositive publication-time node budget refuses without publishing", ()
   assert.equal(result.events.filter((line) => line.startsWith("node ")).length, 0, "no node request");
 });
 
-test("after publication, a final install that differs from the manifest's consume:without-native only in one external resolution, with the five SDK identities fixed, exits nonzero with qualification_dependency_graph_changed, prints no success line, and runs no tag command; a resumed run repeats the comparison and refuses again", () => {
+test("after publication, a final install that differs from the manifest's consume:with-native only in one external resolution, with the five SDK identities fixed, exits nonzero with qualification_dependency_graph_changed, prints no success line, and runs no tag command; a resumed run repeats the comparison and refuses again", () => {
   const fixture = publisherFixture({ finalLock: (lock) => {
     lock.packages[EXTERNAL].resolved = `${REGISTRY_ORIGIN}/test-external/-/test-external-1.0.1.tgz`;
     return lock;
   } });
   const manifest = manifestOf(fixture);
-  const expected = manifest.dependencyGraphs["consume:without-native"];
+  const expected = manifest.dependencyGraphs["consume:with-native"];
   const observed = dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest));
   assert.notEqual(observed, expected);
   const first = publish(fixture);
@@ -346,19 +346,22 @@ test("a matching final registry install lock reaches publisher success after a p
   assert.deepEqual(result.publishedNames, FIVE);
 });
 
-test("a final install with optional dependencies omitted is held to consume:without-native: it reaches success although the native step of strict consume gave consume:with-native another graph", () => {
+test("a final install with optional dependencies omitted is held to consume:with-native, the five-package install whose seller brings the native dependency, and a lock with the three-package graph is refused", () => {
   const fixture = publisherFixture();
   const manifest = manifestOf(fixture);
   const archives = admittedArchivesOf(manifest);
   const finalLock = finalLockOf(fixture);
-  assert.equal(finalLock.packages[NATIVE].optional, true);
-  assert.equal(dependencyGraphIdentity(finalLock, archives), manifest.dependencyGraphs["consume:without-native"]);
-  assert.equal(dependencyGraphIdentity(withNativeLock(finalLock), archives), manifest.dependencyGraphs["consume:with-native"]);
+  assert.equal(finalLock.packages[NATIVE].optional, undefined, "the seller requires the native dependency");
+  assert.equal(finalLock.packages[""].dependencies["test-native"], undefined, "no root dependency adds it");
+  assert.equal(dependencyGraphIdentity(finalLock, archives), manifest.dependencyGraphs["consume:with-native"]);
+  assert.equal(dependencyGraphIdentity(withoutNativeLock(finalLock), archives), manifest.dependencyGraphs["consume:without-native"]);
   assert.notEqual(manifest.dependencyGraphs["consume:with-native"], manifest.dependencyGraphs["consume:without-native"]);
   const result = publish(fixture);
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, new RegExp(`${SUCCESS_LINE}\n$`));
   assert.doesNotMatch(result.output, /qualification_dependency_graph_changed/);
+  const threePackage = publish(publisherFixture({ existing: ALL_EXISTING, finalLock: withoutNativeLock }));
+  assertRefusedFinalSuccess(threePackage, "qualification_dependency_graph_changed");
 });
 
 test("the final install lock must be bounded and regular", () => {
@@ -380,13 +383,13 @@ test("the final install lock must be bounded and regular", () => {
 
 test("the publisher refuses a final install lock whose graph matches the manifest but whose SDK entry is not an exact registry entry", () => {
   const edits = {
-    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.1.tgz"; return lock; },
-    "other version": (lock) => { lock.packages[`node_modules/${CORE}`].version = "0.1.0-alpha.2"; return lock; },
+    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.2.tgz"; return lock; },
+    "other version": (lock) => { lock.packages[`node_modules/${CORE}`].version = "0.1.0-alpha.3"; return lock; },
   };
   for (const [label, edit] of Object.entries(edits)) {
     const fixture = publisherFixture({ existing: ALL_EXISTING, finalLock: edit, qualifiedLock: edit });
     const manifest = manifestOf(fixture);
-    assert.equal(dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest)), manifest.dependencyGraphs["consume:without-native"], label);
+    assert.equal(dependencyGraphIdentity(finalLockOf(fixture), admittedArchivesOf(manifest)), manifest.dependencyGraphs["consume:with-native"], label);
     const result = publish(fixture);
     assertRefusedFinalSuccess(result, "final_install_lock_invalid", label);
     assert.doesNotMatch(result.output, /qualification_dependency_graph_changed/, label);
@@ -431,7 +434,7 @@ test("an archive with a correct SHA-256 receipt and wrong SHA-512 integrity refu
 });
 
 test("an archive that packs another name or version than its receipt refuses before npm", () => {
-  for (const packedManifest of [{ name: "TEST-other-package", version: PLANNED }, { name: HOST, version: "0.1.0-alpha.2" }]) {
+  for (const packedManifest of [{ name: "TEST-other-package", version: PLANNED }, { name: HOST, version: "0.1.0-alpha.3" }]) {
     const fixture = publisherFixture();
     const packed = packedArchive(packedManifest);
     writeFileSync(join(fixture.artifactDirectory, `${basename(HOST)}-${PLANNED}.tgz`), packed);

@@ -5,9 +5,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { evidenceInput, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { evidenceInput, jsonResponse, ok, privateDataDirectory, replyTo, runWalletChild, sellerWalletWorld, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
-import { causeCodes, holdableStop, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
+import { causeCodes, holdableStop, journalOverPass, manualSellerApproval } from './helpers/payment-evidence-test-journals.mjs';
 
 const { createSignedCreateJournal } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
 const { OperationError } = await import('../src/operations.mjs');
@@ -27,6 +27,47 @@ async function keepUnsent(node, call) {
   replyTo(node, 'broadcastTx', REFUSED_BROADCAST);
   await settled(call());
   node.reply = null;
+}
+
+for (const [advance, refusal] of [[null, null], ['at approval', 'approval_mismatch'], ['after the recheck', 'payload_mismatch']]) {
+  test(`a payment-evidence CREATE ${advance ? `requires fresh approval when the head moves ${advance}` : 'signs once at the approved block'}`, async t => {
+    const counted = await innerTransactionSignatures(t), directory = privateDataDirectory(t), requests = [];
+    let height = 41;
+    const operator = request => {
+      requests.push(structuredClone(request));
+      if (advance === 'at approval') height = 42;
+      return true;
+    };
+    const approve = manualSellerApproval({ directory, operator, t });
+    const world = await sellerWalletWorld(t, { directory, options: { approvalMode: 'manual', approve } });
+    const { journal } = journalOverPass(world), input = evidenceInput(world);
+    replyTo(world.node, 'getLastBlockNumber', () => {
+      const answer = jsonResponse(ok(height));
+      if (advance === 'after the recheck' && requests.length) height = 42;
+      return answer;
+    });
+    const effects = () => [counted.signatures, world.node.confirms.length, world.node.broadcasts.length];
+    if (advance) {
+      await assert.rejects(ensure(journal, input), error => causeCodes(error).includes(refusal));
+      assert.deepEqual(requests.map(r => r.content.referenceBlock), [41]);
+      assert.deepEqual(effects(), [0, 0, 0]);
+      assert.equal(await journal.readSignedProjection(input), null);
+    }
+    const result = await ensure(journal, input);
+    assert.equal(result.status, 'submitted');
+    assert.deepEqual(requests.map(r => r.content.referenceBlock), advance ? [41, 42] : [41]);
+    const approved = requests.at(-1).content, signed = await journal.readSignedProjection(input);
+    assert.equal(approved.kind, 'payment-evidence-storage-create');
+    assert.equal(approved.nonce, requests[0].content.nonce);
+    assert.equal(signed.content.reference_block, approved.referenceBlock);
+    assert.equal(JSON.stringify(signed.content.data[1]), approved.exactCreate);
+    assert.deepEqual(world.node.confirms, [signed]);
+    assert.deepEqual(world.node.broadcasts, [signed]);
+    height++;
+    assert.deepEqual(await ensure(journal, input), { status: 'applied', txHash: result.txHash });
+    assert.equal(requests.length, advance ? 2 : 1);
+    assert.deepEqual(effects(), [1, 1, 1]);
+  });
 }
 
 test('the payment-evidence pass refuses a collision during a held send before transmission, and a pass call without the private check is withheld before any approval, signature or send', async (t) => {
@@ -128,11 +169,11 @@ const STOPPED_AT = Object.freeze({
   broadcast: { code: 'outcome_unknown', counts: { transactionSignatures: 1, rpcUncarried: 1, confirms: 1, broadcasts: 0, evidenceRows: 1 } },
 });
 
-test('the payment-evidence signature refuses a collision admitted through real HTTP before its final authority read, signs and sends once without it, and a stop at the signature, confirmation and broadcast checks ends each in its own state', { timeout: 600_000 }, async (t) => {
+test('the payment-evidence signature refuses a settlement contested before its final authority read, signs and sends once without it, also when another job claims the payment over real HTTP, and a stop at the signature, confirmation and broadcast checks ends each in its own state', { timeout: 600_000 }, async (t) => {
   const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
   const bounded = (promise, what) => within(promise, ANSWER_BOUND_MS, what);
 
-  await t.test('a second job claims the same payment before the signature', async (t) => {
+  await t.test('another job claims the same payment before the signature: it is refused and the first job\'s evidence is sent', async (t) => {
     const world = await paymentEvidenceHostWorld(t, { purchases: 2, observationHolds: true, live: null });
     const [one, two] = world.jobs, txHash = await one.pay();
     // The second job's claim waits after its payment observation, its connection fence released and nothing claimed, so the first
@@ -145,18 +186,32 @@ test('the payment-evidence signature refuses a collision admitted through real H
       const claimOne = one.claimOnWire(txHash, { lapse: false });
       await hold.reached;
       barrier.release();
-      // The second job's answer is signed in a pass of its own, which waits behind the held read; its claim shows on the settlement.
-      await world.untilClaimedBy(`demos:${txHash}`, two.jobId);
+      // The second job's answer is signed in a pass of its own, which waits behind the held read; the settlement stays the first job's.
+      await world.keptAloneBy(one.jobId);
       assert.ok(hold.held(), 'the first job\'s read is still held');
       assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
       hold.release();
-      const [, answerTwo] = await Promise.all([bounded(claimOne, 'the first job\'s answer'), bounded(claimTwo, 'the second job\'s answer')]);
-      assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
-      assert.deepEqual([answerTwo.status, answerTwo.code, answerTwo.body.status], [200, null, 'indeterminate']);
+      const [answerOne, answerTwo] = await Promise.all([bounded(claimOne, 'the first job\'s answer'), bounded(claimTwo, 'the second job\'s answer')]);
+      assert.equal(answerOne.body.status, 'payment-evidenced');
+      const { transactionSignatures, confirms, broadcasts } = world.counts(one.jobId);
+      assert.deepEqual({ transactionSignatures, confirms, broadcasts }, { transactionSignatures: 1, confirms: 1, broadcasts: 1 });
+      assert.deepEqual([answerTwo.status, answerTwo.code, answerTwo.body.status, answerTwo.body.reason], [200, null, 'rejected', 'payment_belongs_to_another_order']);
       assert.deepEqual(world.ledgerLines(two.jobId), [], 'nothing was asked for the second job\'s evidence');
       assert.deepEqual([world.counts(two.jobId).transactionSignatures, world.counts(two.jobId).rpcSignatures, world.counts(two.jobId).evidenceRows], [0, 0, 0]);
-      assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
     } finally { barrier.release(); }
+  });
+
+  await t.test('a settlement contested before the signature', async (t) => {
+    const world = await paymentEvidenceHostWorld(t, { live: null });
+    const [one] = world.jobs, txHash = await one.pay(), hold = world.holdNext(evidenceCut('signature', txHash));
+    const claimOne = one.claimOnWire(txHash, { lapse: false });
+    await hold.reached;
+    world.contestSettlement(one.jobId);
+    assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
+    hold.release();
+    assert.notEqual((await bounded(claimOne, 'the job\'s answer')).body.status, 'payment-evidenced');
+    assert.deepEqual([world.counts(one.jobId).transactionSignatures, world.counts(one.jobId).confirms], [0, 0]);
+    assert.equal((await world.work(one)).anchorError.code, 'settlement_collision');
   });
 
   await t.test('the same claim with no second job signs and sends once', async (t) => {

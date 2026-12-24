@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -63,6 +63,19 @@ test('seller.json refuses relative paths and a keyPath other than <dataDirectory
   assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: './TEST.mjs' }))), fieldError('service.modulePath'));
 });
 
+test('seller.json takes an optional delegatedSessions member naming the session key file in its data directory and refuses any other form', async () => {
+  const { parseSellerConfig } = await load();
+  const path = '/TEST-seller/seller-session-key.json';
+  assert.equal(parseSellerConfig(bytes(config())).delegatedSessions, undefined);
+  assert.deepEqual(parseSellerConfig(bytes(set(config(), 'delegatedSessions', { encryptionKeyPath: path }))).delegatedSessions, { encryptionKeyPath: path });
+  for (const [field, value] of [['delegatedSessions', null], ['delegatedSessions', true], ['delegatedSessions', []], ['delegatedSessions.encryptionKeyPath', {}],
+    ['delegatedSessions.extra', { encryptionKeyPath: path, extra: true }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: 'seller-session-key.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: `${path}/` }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-seller/other.json' }],
+    ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-other/seller-session-key.json' }]]) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'delegatedSessions', value))), fieldError(field), JSON.stringify(value));
+  }
+});
+
 test('publicOrigin must be the canonical https origin the wire accepts', async () => {
   const { parseSellerConfig } = await load();
   const origin = config().publicOrigin;
@@ -103,7 +116,7 @@ test("Listing terms outside the TP-1 limits are refused: price, tags, text sizes
   for (const replacement of [1, 0.000000001, '0.000000001']) assert.doesNotThrow(() => parseSellerConfig(bytes(set(config(), 'listing.priceDem', replacement))));
   const boundary = config(); Object.assign(boundary.listing, { displayName: 'a'.repeat(200), title: 'a'.repeat(200), description: 'a'.repeat(2000), tags: Array(16).fill('a'.repeat(32)) });
   boundary.service.text = 'é'.repeat(8192);
-  assert.doesNotThrow(() => parseSellerConfig(bytes(boundary)));
+  assert.throws(() => parseSellerConfig(bytes(boundary)), fieldError('service.text'));
 });
 
 test('sellerApproval.maxWriteTotalOs above the kit default is refused; equal and lower values are accepted', async () => {
@@ -144,8 +157,8 @@ test('the terms projection is equal for a draft built from the config, differs w
   const { listingTermsFromConfig, listingTermsFromListing } = await load();
   const value = config(), seller = 'did:demos:agent:' + '12'.repeat(32);
   const identityBundle = { bundleVersion: '1', presentedBy: seller, presentedAt: 1000, claims: [{ ref: seller }], presentation: { kind: 'per-claim', signatures: [{ ref: seller, signature: 'TEST-signature' }] } };
-  const draft = buildListingDraft({ ...value.listing, identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, notAfter: 2000 });
   const expected = listingTermsFromConfig(value, seller);
+  const draft = buildListingDraft({ ...expected, identityBundle, listingVersion: 1, notBefore: 1000, notAfter: 2000 });
   assert.equal(canonicalize(listingTermsFromListing(draft)), canonicalize(expected));
   const changes = { 'seller.identity.presentedBy': 'did:demos:agent:' + '34'.repeat(32), listingId: 'TEST-another',
     'seller.publicEndpoint': 'https://other.example.invalid', 'seller.displayName': 'Another', 'offering.title': 'Another',
@@ -164,7 +177,7 @@ test('the terms projection is equal for a draft built from the config, differs w
     assert.throws(() => listingTermsFromListing(set(structuredClone(draft), field, replacement)), error => error.code === 'listing_terms_unrecognized', field);
   }
   const sized = buildListingDraft({ ...value.listing, identityBundle, publicEndpoint: value.publicOrigin, listingVersion: 1, notBefore: 1000, expectedSizeBytes: 12 });
-  assert.deepEqual(listingTermsFromListing(sized), expected);
+  assert.deepEqual(listingTermsFromListing(sized), { ...expected, expectedSizeBytes: 12 });
 });
 
 test('seller.json validates RPC URLs, listeners and capacity defaults', async () => {
@@ -172,11 +185,16 @@ test('seller.json validates RPC URLs, listeners and capacity defaults', async ()
   const parsed = parseSellerConfig(bytes(config()));
   assert.equal(parsed.maxRecords, 10000); assert.equal(parsed.maxJobs, 10000);
   // seller.json pins no chain identity, so a plain-http RPC URL is refused even on a root; and the URL is a node root, with no path.
-  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid',
-    'https://rpc.invalid/rpc', 'https://rpc.invalid']) {
+  for (const url of ['http://rpc.invalid', 'http://rpc.invalid/', 'http://203.0.113.7:53550/', 'ftp://rpc.invalid/', 7, ['https://rpc.invalid']]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl'));
   }
+  for (const url of ['https://user@rpc.invalid', 'https://rpc.invalid/?x', 'https://rpc.invalid/#', 'https:rpc.invalid', 'https://rpc.invalid/rpc', 'https://rpc.invalid//']) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'rpcUrl', url))), fieldError('rpcUrl', 'rpc_url_not_canonical_root'));
+  }
   assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550/'))).rpcUrl, 'https://203.0.113.7:53550/');
+  // A root without its closing slash is the same root.
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://203.0.113.7:53550'))).rpcUrl, 'https://203.0.113.7:53550/');
+  assert.equal(parseSellerConfig(bytes(set(config(), 'rpcUrl', 'https://rpc.invalid'))).rpcUrl, 'https://rpc.invalid/');
   for (const [field, replacement] of [['listener.host', '0.0.0.0'], ['listener.port', 0], ['listener.port', 65536],
     ['listener.port', 1.5], ['listener.mode', 'http'], ['maxRecords', 0], ['maxJobs', 1.5], ['maxRecords', Number.MAX_SAFE_INTEGER + 1]]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
@@ -257,10 +275,82 @@ test('init\'s output parses, and every use refuses it with seller_config_incompl
   const dataDirectory = join(root, 'seller');
   await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
   const initial = parseSellerConfig(readFileSync(join(dataDirectory, 'seller.json')));
-  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service', 'sellerApproval'];
+  // init's null sellerApproval is the seller policy default, a complete choice like a null directoryOrigin.
+  const unset = ['rpcUrl', 'publicOrigin', 'listener', 'listing', 'service'];
+  assert.equal(initial.sellerApproval, null);
   assert.throws(() => assertSellerConfigComplete(initial), fieldError(unset.join(','), 'seller_config_incomplete'));
   const complete = parseSellerConfig(bytes(config()));
   assert.equal(complete.directoryOrigin, null);
   assert.doesNotThrow(() => assertSellerConfigComplete(complete));
+  assert.doesNotThrow(() => assertSellerConfigComplete(parseSellerConfig(bytes({ ...config(), sellerApproval: null }))));
   assert.throws(() => assertSellerConfigComplete(parseSellerConfig(bytes(set(config(), 'listing.title', null)))), fieldError('listing.title', 'seller_config_incomplete'));
+});
+
+/** A fresh private directory, removed after the test; its `seller` member does not exist yet. */
+function freshRoot(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-config-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+
+test('readBoundSellerConfig returns seller.json with its operator fields unset once it names its directory', async t => {
+  const { parseSellerConfig, readBoundSellerConfig } = await load();
+  const { runInit } = await import('../src/cli/init.mjs');
+  const { identityDouble } = await import('./helpers/init-identity-fixture.mjs');
+  const dataDirectory = join(freshRoot(t), 'seller'), configPath = join(dataDirectory, 'seller.json');
+  await runInit({ dataDirectory, identity: identityDouble(), stdout: { write() {} } });
+  const initial = await readBoundSellerConfig(dataDirectory);
+  assert.deepEqual(initial, parseSellerConfig(readFileSync(configPath)));
+  assert.equal(initial.rpcUrl, null, 'operator fields stay unset: no completeness check');
+  writeFileSync(configPath, bytes({ ...config(), dataDirectory, keyPath: join(dataDirectory, 'seller-key.json') }));
+  assert.deepEqual(await readBoundSellerConfig(dataDirectory), parseSellerConfig(readFileSync(configPath)));
+});
+
+test('readBoundSellerConfig refuses a seller.json naming another directory by its field, and a missing one with its ENOENT cause, and creates nothing', async t => {
+  const { readBoundSellerConfig } = await load();
+  const named = join(freshRoot(t), 'seller');
+  mkdirSync(named, { mode: 0o700 });
+  writeFileSync(join(named, 'seller.json'), bytes(config()));
+  await assert.rejects(readBoundSellerConfig(named), fieldError('dataDirectory', 'seller_config_directory_mismatch'));
+  const missing = join(freshRoot(t), 'seller');
+  await assert.rejects(readBoundSellerConfig(missing), error => error.code === 'seller_data_directory_unavailable' && error.cause?.code === 'ENOENT');
+  assert.equal(existsSync(missing), false, 'the missing data directory was not created');
+});
+
+test('purchasedReportSize matches delivered reports byte for byte across quotes, line breaks, non-ASCII text, and version 9 vs 10', async () => {
+  const { canonicalize, contentHash } = await import('@kynesyslabs/dacs');
+  const { createDevnetPurchasedReportProducer, purchasedReportSize } = await import('../src/devnet-demo/deliverable.mjs');
+  const { parseSellerConfig, listingTermsFromConfig } = await load();
+  const producerClaim = `did:demos:agent:${'ab'.repeat(32)}`;
+  const cases = [
+    ['quotes and backslash', 'say "hello" \\ world', 'Title "quoted"', 1],
+    ['line breaks', 'first line\nsecond line\r\nthird', 'Line title', 1],
+    ['non-ASCII UTF-8', 'café € — 日本語 🎉', 'Résumé €', 1],
+    ['version 9', 'exact payload', 'Versioned report', 9],
+    ['version 10', 'exact payload', 'Versioned report', 10],
+  ];
+  const sizesByVersion = new Map();
+  for (const [label, text, title, version] of cases) {
+    const listing = { listingId: 'TEST-size-check', listingVersion: version, offering: { title } };
+    const listingRef = { listingId: listing.listingId, version, contentHash: contentHash(listing) };
+    const agreement = { jobId: '01J8N4YV7YVYQ4DB7M8T000001', listingRef };
+    const produce = createDevnetPurchasedReportProducer({ producer: producerClaim, produce: () => text });
+    const delivered = produce({ agreement, listing, settlementId: `demos:${'cd'.repeat(32)}` });
+    const deliveredBytes = Buffer.byteLength(canonicalize(delivered), 'utf8');
+    const computedBytes = purchasedReportSize({ listingId: listing.listingId, title }, version, text);
+    assert.equal(computedBytes, deliveredBytes, label);
+    if (label.startsWith('version ')) sizesByVersion.set(version, computedBytes);
+  }
+  assert.equal(sizesByVersion.get(10) - sizesByVersion.get(9), 1, 'version 10 adds one decimal digit');
+
+  // Optional service.expectedSizeBytes: old seller.json without it stays valid; set value is bounded.
+  const withoutSize = parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs' })));
+  assert.equal(withoutSize.service.expectedSizeBytes, undefined);
+  const withSize = parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs', expectedSizeBytes: 600 })));
+  assert.equal(withSize.service.expectedSizeBytes, 600);
+  assert.equal(listingTermsFromConfig(withSize, producerClaim, 1).expectedSizeBytes, 600);
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs', expectedSizeBytes: 10 }))), fieldError('service.expectedSizeBytes'));
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs', expectedSizeBytes: 16385 }))), fieldError('service.expectedSizeBytes'));
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'text-module', modulePath: '/TEST-service.mjs', expectedSizeBytes: null }))), fieldError('service.expectedSizeBytes'));
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'service', { kind: 'fixed-text', text: 'x'.repeat(16384) }))), fieldError('service.text'));
 });

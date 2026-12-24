@@ -54,17 +54,42 @@ confirmation before the broadcast. The settlement store records both with the
 outcome. The evidence's payment amount continues to describe the agreed
 transfer amount.
 
+The rail saves a payment before the node gets it. The confirmation already posts
+the whole signed transfer, so after signing the rail checks the hash, nonce, fork
+state, send body and signed debit, calls `journalPreparedTransfer` once with the
+hash, nonce, payer, payee, amount and maximum, and only then asks for the
+confirmation. A rejected hook gives the node nothing. From the save on, the
+transfer may have been sent: when the confirmation is refused, fails or times
+out, `rail.settle` throws an error that names the hash and nonce, nothing is
+broadcast or sent again, and the payment stays unresolved until that hash is
+found. `assertCurrentBeforeBroadcast` runs after the confirmation; a rejection
+there stops the broadcast but does not prove that the transfer will not execute.
+With a maximum set, a signed transfer whose debit cannot be read is refused before
+the save.
+
+Until the node's record shows that transfer as executed or failed, no rail of the
+process signs another transfer for the same payer and node URL. The rail reads the
+record once the node gives the transfer's status as included or failed, with its
+block. A failed status frees the payer only when the record binds this transfer
+and says failed too. The next `settle`
+looks the transfer up first and, without a clear result, throws a transient error
+that names the hash; nothing is signed. The rail keeps this in memory only. After
+a restart it is not known, so a direct caller must check its own journal before it
+pays from that wallet again. `payDemSettle` with a durable store does this per
+settlement key.
+
 The rail also reads the payer's debit from the confirmation before the
-broadcast, when it can, and journals it with the prepared transfer. If the node
-record later shows a different debit, the node record is what happened. At or
+broadcast, when it can. If the node record later shows a different debit, the
+node record is what happened. At or
 below the authorised maximum (`maxTotalDebitOs`), or with no maximum set, the
 payment settles with the node record's figure, and the `message` of the
 `rail.settle` result names both figures. Above the maximum the payment is not
 settled: `rail.settle` returns a not-ok result whose `message` names the
 executed, maximum and confirmed figures. The intent stays held and nothing is
-sent again; every later call for that key reports the same. The bridge's result
-carries no message. After a restart the bridge applies the same rule with the
-journalled maximum, and above it throws an error that names the figures.
+sent again; while it is held, a later call for that key throws the settlement
+store's held-intent error. The bridge's result carries no message. After a
+restart the bridge applies the same rule with the journalled maximum, and above
+it throws an error that names the figures.
 
 After a restart, a recorded outcome is not trusted on its own. When the
 settlement store returns an outcome that this bridge has not itself produced or
@@ -80,10 +105,11 @@ observations withhold success and never authorize a replacement debit.
 After a restart the bridge returns a reconciled success only after the journal
 read and its own node read described below. Its `networkFeeOs` is set from the
 node record's debit minus the amount; a `reconcile` result with a different
-value is refused. Its `recordFeeOs` comes only from the fee journalled with the
-prepared transfer before the broadcast; a different value is refused, and with
-none journalled a supplied one is dropped. You do not need to copy fees into
-your own checkpoints for the bridge to report them.
+value is refused. Its `recordFeeOs` comes only from a fee that the journal entry
+names; a different value is refused, and with none named a supplied one is
+dropped. The SDK's rail saves its entry before the confirmation that shows this
+fee, so a success returned after a restart has no `recordFeeOs`. You do not need
+to copy fees into your own checkpoints for the bridge to report `networkFeeOs`.
 
 The bridge keeps no durable mark of that authentication, so every new process
 repeats it.
@@ -156,7 +182,8 @@ during audit.
 This recipe requires a prepared-transfer journal. Build the rail with
 `journalPreparedTransfer`. The SDK ships `createFsDemosWriteJournal` but no
 ready-made hook, so write the few lines that put each prepared transfer into
-your journal before it is broadcast. `payDemSettle` and `settleFromRail` refuse
+your journal; the rail calls the hook before the node gets the transfer and
+waits for it. `payDemSettle` and `settleFromRail` refuse
 a rail built without the hook unless the caller passes `allowUnjournaled: true`
 (under `payDem` for `settleFromRail`). They cannot check what the hook records:
 a hook that records nothing leaves the recipe no hash to read.
@@ -192,11 +219,12 @@ In order:
    the purchase completes and the account has moved once.
 2. A missing journal record means nothing was sent only when the rail that ran
    the first attempt was built with a durable `journalPreparedTransfer` that runs
-   before every broadcast. Then abandon the purchase and use a new job id. A rail
-   rebuilt with the hook for the recovery proves nothing about the first attempt.
+   before the node gets any transfer. Then abandon the purchase and use a new job
+   id. A rail rebuilt with the hook for the recovery proves nothing about the
+   first attempt.
 3. A purchase that has a prepared-transfer record is never abandoned because the
-   reconciler finds nothing: the transfer may still be pending, and a crash
-   between the journal record and the broadcast looks the same. Keep it
+   reconciler finds nothing: the transfer may still be pending, and a crash or a
+   failed confirmation after the journal record looks the same. Keep it
    unfinished and neither sign nor resend. Once the account's confirmed nonce
    passes the record's nonce, run the recipe again. If the transfer was included
    it completes with one transfer. If another transaction used that nonce,
@@ -280,12 +308,16 @@ The dacs-node fixed-price buyer reconciler also requires an included
 observer sets it only after the transaction record is `confirmed` and its hash,
 nonce, block, payer, payee and amount have been checked against the confirmed
 block and native send payload. Unlike the rail, which settles only when the
-confirmed record's balance edits show the payer's debit, it does not parse the
-record's `gcr_edits`. It carries the validated record nonce as a safe non-negative
+confirmed record's balance edits show the payer's debit, it accepts a record
+whose `gcr_edits` do not show it, and reports the debit as `totalDebitOs` when they
+do. It carries the validated record nonce as a safe non-negative
 integer `nonce`. The buyer reconciler requires that value to equal the retained
 prepared transfer's signed nonce before returning `completed`; missing or
-conflicting nonces require operator recovery. Custom observers must supply the
-same checked nonce, and must check the record's `gcr_edits` as described for
+conflicting nonces require operator recovery. The SDK's rail saves a transfer
+before its fee is confirmed, so the reconciler takes the fee from `totalDebitOs`;
+without one, or with one outside the amount and the authorised maximum, an
+executed transfer requires operator recovery. Custom observers must supply the
+same checked nonce and debit, and must check the record's `gcr_edits` as described for
 custom clients. An included observation that matches the retained payment but
 whose `execution` is missing or is not `"executed"` returns `indeterminate` with
 `pay-dem-chain-execution-unconfirmed`, keeping the payment held. The reconciler
@@ -294,7 +326,35 @@ checks it and removes it before settlement storage and notice publication.
 Seller intake and wallet recovery authentication also require literal
 `execution: "executed"` before delivery or settlement accounting.
 
-The default observer does not check `gcr_edits`. On seller intake, the seller
+With the SDK's own rail, the dacs-node buyer takes its wallet hold before it
+stores or signs the payment, and it saves the signed hash and nonce before the
+node gets the transfer. After claiming execution,
+the buyer never signs again. Once the signed deadline has passed, an order
+can end unpaid only if the wallet confirms that sending never began, also
+when the signed hash was saved. Once sending began the hold stays. See
+[The hold of a DEM payment](wallet-spend-authority.md#the-hold-of-a-dem-payment).
+
+When sending began, or the wallet cannot confirm that it never began, and a
+check still cannot confirm the saved transfer after the signed deadline, the
+buyer track stays `indeterminate`. Its reason is
+`pay-dem-unconfirmed-after-deadline`. The service shows the saved hash,
+and the buyer can check the same transfer again. An executed transfer
+can settle on a later check. No second signature or broadcast is needed.
+
+The default observer reads the amount from the native send itself
+(`content.data[1].args[1]`). Canonical decimal text there is that many OS, and
+`content.amount` must name the same amount, as OS text, as an OS number or as a
+whole number of DEM. Two readable amounts that do not agree make the observation
+`invalid`. A number in the send does not say whether it counts OS or DEM, so it
+proves no payment: the observation is `unavailable` with code
+`amount-unreadable`, the `payer` and the `payee`, as it is when either amount is
+missing or malformed. Seller intake then answers `indeterminate` with reason
+`demos-amount-unreadable`, or rejects the transfer when either account is not the
+order's, and a later read of the same transfer is judged on its own. The seller
+package keeps such a payment for its operator; see "Payments to check" in its
+README.
+
+The default observer does not require `gcr_edits`. On seller intake, the seller
 did not sign the buyer's transaction, so the attestation relies on the node's
 mempool admission re-deriving the edits from the body and refusing a mismatch
 (see the table below). This is a dependency on node admission, rather than an
@@ -316,14 +376,14 @@ which the seller's deployment check accepts next to 61b8e75:
 
 | Behaviour | Source |
 |---|---|
-| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
+| `getTransactionStatus` returns `pending`, `included` or `unknown`. It checks the mempool first (`pending`), then returns `included` for a stored transaction row not found there, failed rows included. `failed` is reserved and never produced there; later nodes answer it, with the block, for a failed row. | `src/libs/blockchain/chainTypes.ts` (`TxStatus`), `src/libs/blockchain/chainTransactions.ts` (`getTransactionStatus`) |
 | A failure of the node's own status lookup is answered `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk hands back only `response`. The Demos adapter's write wait reads exactly that answer as no information for that poll, like a transport failure, so it still reads the row in the same poll and keeps polling to its deadline. Other `error` answers, such as `Missing or invalid 'hash' field` or `Unknown message`, still stop the write as `demos-write-unresolved`. | `src/libs/network/routines/nodecalls/getTransactionStatus.ts` at e6af8f4 |
 | A transaction record's `status` is `confirmed`, `failed` or `pending`. | `src/utilities/constants.ts` (`TRANSACTION_STATUS`) |
-| `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail accepts both. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
+| `content.nonce` is a pg `bigint` column and is served as a decimal string. `content.amount` is served as a number up to `Number.MAX_SAFE_INTEGER` and as a decimal string above it; the rail and the default observer accept both, beside the send's own amount as decimal text. | `src/model/entities/Transactions.ts`, `src/libs/blockchain/transaction.ts` (`fromEntityToWireNumber`) |
 | `getTxByHash` for an unknown hash returns `{result: 400, response: "error"}` at 61b8e75 and `{result: 404, response: null}` at 52e2e569. The bounded record reader refuses either non-200 result as a failed read; the rail polls again. demosdk's `getTxByHash` hands back only `response`, so the Demos adapter's write wait sees `"error"` or `null`. It accepts only `null` as "no row yet": the 52e2e569 answer, and the one node2 gives in `test/substrate/fixtures/demos-node-replies/write-lifecycle/`. Against a build that answers `"error"`, as 61b8e75 did, it stops the write as `demos-write-unresolved` at its first poll, including a write that is still pending; it keeps the journal entry and resends nothing. | node2 read; `src/libs/network/handlers/transactionHandlers.ts` at 52e2e569 |
 | A transaction whose `content.gcr_edits` are absent or empty is applied as a successful no-op, and a successfully applied transaction is recorded `confirmed`. Mempool admission of a received native transaction re-derives its edits from the body and refuses a mismatch; apply repeats that check only for a non-empty edit list. | `src/libs/blockchain/gcr/handleGCR.ts` (`applyTransaction`), `src/libs/consensus/v2/PoRBFT.ts`, `src/libs/blockchain/mempool.ts` (`receive`) at 61b8e75 |
-| In production mode, a node that is not a staked validator answers `broadcastTx` with `{result: 400, response: {message}, extra: {error: "NOT_A_VALIDATOR"}}`. It answers before the transaction reaches its mempool or the transaction topic; there is no relay path. At 61b8e75 such a node relayed the transaction to validators. The storage-write classifier records this answer as `refused-not-validator`: nothing was submitted, nothing is resent, and the seller needs a staked node's RPC. | `src/libs/network/endpointExecution.ts` (`handleExecuteTransaction`), `src/libs/consensus/stakedSet.ts` (`isSelfStaked`) at e6af8f40 |
-| A storage write `broadcastTx` taken into the node's mempool answers `{result: 200, response: null, extra: {confirmationBlock, lastBlockNumber, published, hash, disposition: "mempool"}}`; the 61b8e75 reply `Transaction relayed to validators` no longer exists. The classifier counts it as accepted only with exactly those five members, `disposition` `"mempool"`, `hash` equal to the hash the SDK sent, both block numbers non-negative safe integers and `published` a boolean. Any other answer stays unknown, which storage-write recovery never resends. | `src/libs/network/endpointExecution.ts` (`withDisposition`), `src/libs/network/txSubmission.ts` at e6af8f40 |
+| In production mode, a node that is not a staked validator answers `broadcastTx` with `{result: 400, response: {message}, extra: {error: "NOT_A_VALIDATOR"}}`. It answers before the transaction reaches its mempool or the transaction topic; there is no relay path. At 61b8e75 such a node relayed the transaction to validators. The storage-write classifier records this answer as `refused-not-validator`: nothing was submitted, and the seller needs a staked node's RPC. Payment evidence is not sent again after this answer; the seller's other storage writes are, as the same bytes, when they are due. | `src/libs/network/endpointExecution.ts` (`handleExecuteTransaction`), `src/libs/consensus/stakedSet.ts` (`isSelfStaked`) at e6af8f40 |
+| A storage write `broadcastTx` taken into the node's mempool answers `{result: 200, response: null, extra: {confirmationBlock, lastBlockNumber, published, hash, disposition: "mempool"}}`; the 61b8e75 reply `Transaction relayed to validators` no longer exists. The classifier counts it as accepted only with exactly those five members, `disposition` `"mempool"`, `hash` equal to the hash the SDK sent, both block numbers non-negative safe integers and `published` a boolean. Any other answer stays unknown. Storage-write recovery then never sends payment evidence again; it sends the seller's other storage writes again, as the same bytes, only when they are due and the node clearly does not know them. | `src/libs/network/endpointExecution.ts` (`withDisposition`), `src/libs/network/txSubmission.ts` at e6af8f40 |
 | `getTxByHash` for an unknown hash answers `{result: 404, response: null, extra: {reason: "not_found", checkedThroughBlock}}`, the head read before the search; a failed lookup answers `{result: 500, response: null, extra: {reason: "lookup_failed", error}}`. The node executes a storage write only in block R+1 or R+2 of its confirmation's reference block R; after that it can only record it as failed. Storage-write recovery reads the 404 as absence only with exactly those two members and `checkedThroughBlock` at or past R+2 of the write's kept confirmation, and never without a kept R. `lookup_failed` is never absence. The 61b8e75 answer `{result: 400, response: "error"}` is still read as before. | `src/libs/network/handlers/transactionHandlers.ts` (`getTxByHash`), `src/libs/consensus/v2/routines/mempoolFilters.ts` (`filterMempoolByRefBlock`) at e6af8f40 |
 
 The `testnet` snapshot at `ac8f45f02fc9c25082ce9b83595c2e3916b49c5a` has no
@@ -362,7 +422,7 @@ shapes before treating another deployment as compatible.
 
 A bound terminal failed record maps to `permanent`, as §9.5.9's failure modes
 require for a transaction that reaches terminal `failed` on-chain. The SDK takes
-`failed` from the transaction record, because the status index never reports it,
+`failed` from the transaction record, also when the status index reports it,
 and preserves `permanent` through the rail result and the durable outcome. The
 proof is an authenticated node observation under the rail's existing trust
 model; the bridge refuses a malformed or mismatched proof. Failure

@@ -322,8 +322,11 @@ type DemosHistoryClient
 type DemosNativeClient
 type DemosNativeTransferJournalBinding
 type DemosPortableAnchorReceiptInput
+type DemosReferenceBlockInput
+type DemosSignedTransactionInput
 type DemosTransferObservation
 type DemosTransferResult
+type DemosUnknownTransactionStatus
 type DemosWriteEvidence
 type DemosWriteJournal
 type DemosWriteJournalKey
@@ -1368,6 +1371,7 @@ value NotImplementedError
 value PARTY_VET_NATIVE_CCI_TLSN_SIGNAL_TYPE
 value PAYMENT_EVIDENCE_HANDSHAKE_STORE_VERSION
 value PAY_D402_AVAILABILITY
+value PAY_DEM_UNCONFIRMED_AFTER_DEADLINE
 value PRIOR_PAYMENT_DISPOSITION_SEPARATOR
 value PROCUREMENT_SEALED_ENVELOPE_PHASE
 value PayDemIncludedNonceVisibilityError
@@ -1556,6 +1560,7 @@ value dacs5BundleOutcomeForTerminalState
 value dacsXSeparator
 value decodeAddressSegment
 value decodeDemosAnchorReceiptProof
+value decodeDemosUnknownTransactionStatus
 value defaultParserEngine
 value defaultParserEngineCapabilities
 value demosAgentClaimRef
@@ -1750,6 +1755,8 @@ value payDemConfirmedNonceSlot
 value payDemConfirmedTotalDebitOs
 value payDemSettle
 value payDemSettleCore
+value payDemUnbegunHoldEnd
+value payDemUnbegunHoldEvidenceHash
 value paymentEvidenceAddress
 value paymentEvidenceAnchorCompletionHash
 value paymentEvidenceAnchorRequestHash
@@ -1790,6 +1797,7 @@ value readCompositeVerificationRecord
 value readListingArtifact
 value readPartyVetNativeCciTlsnEvidence
 value readPrivateFile
+value rebuildDemosSignedTransaction
 value recoverRatingPhaseHandoff
 value recoverSessionRecipePin
 value recoverSessionRecipeRegistrySnapshot
@@ -1911,6 +1919,7 @@ value verifyX402ReceiptClaim
 value vetCore
 value vetPhaseFailureClass
 value withRecoveredAttempts
+value withSignedReferenceBlock
 value x402BuyerSettlementAuthenticationHash
 value x402BuyerSettlementKey
 value x402BuyerUnsignedIntentHash

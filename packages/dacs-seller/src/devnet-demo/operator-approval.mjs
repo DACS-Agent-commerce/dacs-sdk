@@ -3,8 +3,8 @@ import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { truncateSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { createInterface } from 'node:readline/promises';
 import { stopRequested, stopSignal } from './stop-request.mjs';
+import { askTerminalApproval, terminalApprovalAvailable } from './terminal-approval-prompt.mjs';
 import { admitRawJson, canonicalDemosAgentPublicKey, canonicalize, compositeVerificationAddress, contentHash, finalityCommitmentAddress, isCanonicalJobId, isCompositeVerificationRecord, isFinalityCommitmentRecord, isSettlementEvidence, paymentEvidenceAddress, sameCanonicalClaimIdentity, validateSettlementEvidenceStructure } from '@kynesyslabs/dacs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
 import { isPaymentTxRef } from './seller-purchase-source.mjs';
@@ -12,6 +12,7 @@ import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { buildStorageProgramCreatePayload } from '../dacs/wallet-transactions.mjs';
 import { DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY } from '../dacs/devnet-source.mjs';
 import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { currentCreateOperation } from './create-operation.mjs';
 
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const OS=/^(0|[1-9][0-9]*)$/,POSITIVE_OS=/^[1-9][0-9]*$/,HASH=/^[0-9a-f]{64}$/;
@@ -49,11 +50,12 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
-// Validates the optional operator config field. Manual stays exactly
-// {mode:'manual'}; policy may set its limits, each defaulting as above.
-// purchaseSource is validated on its own and is not part of the settings.
+// Validates the optional operator config field. Absent, it is seller policy
+// with the limits above. Manual stays exactly {mode:'manual'}; policy may set
+// its limits, each defaulting as above. purchaseSource is validated on its own
+// and is not part of the settings.
 export function sellerApprovalSettings(value){
-  if(value===undefined)return Object.freeze({mode:'manual'});
+  if(value===undefined)return Object.freeze({mode:'policy',...SELLER_POLICY_DEFAULTS});
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
   if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
   if(value.mode==='manual')return Object.freeze({mode:'manual'});
@@ -75,7 +77,7 @@ export function sellerApprovalSettings(value){
 // released attempts; it still reads. 'unsent-at-restart' is also written by
 // releaseUnsent, for a write its caller proved was never sent.
 const ATTEMPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released']);
+const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released','manual-undecided']);
 
 // Seller records: the ledger names the three issuance journals it is bound to
 // in one header line, written by operator.mjs before any approval and never
@@ -395,7 +397,9 @@ export function composeSellerApproval({mode,policy,manual}){
       let accepted;
       try{accepted=(await manual(held,undefined,{attemptId:decision.attemptId}))===true;answer=await policy.authorizeHeld(request,accepted);}
       catch(error){
-        await policy.releaseHeld(request,[OPERATOR_CLOSING,'seller_approval_stopped'].includes(error?.code)?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed').catch(()=>{});
+        // An operator answer that ended undecided (expired, stopped, or its operation closed) is neither a release nor a decline.
+        const reason=error?.code===OPERATOR_CLOSING?'manual-undecided':error?.code==='seller_approval_stopped'?'operator-released':accepted===false?'manual-declined':'sign-authorization-failed';
+        await policy.releaseHeld(request,reason).catch(()=>{});
         throw error;
       }
     }
@@ -403,7 +407,10 @@ export function composeSellerApproval({mode,policy,manual}){
     // decided again after a pause (before payment a refusal would be final for its artifact).
     if(answer==='unsigned'){
       process.stderr.write(`seller-policy-sign-authorization failed: ${JSON.stringify(sellerDiagnostic('seller_policy_sign_authorization_failed',{jobId:held.content.jobId}))}\n`);
-      await policy.pause();return approve(request);
+      await policy.pause();
+      // A write whose operation closed during the pause (cancelled, compensated, or its revision moved) is not asked again.
+      if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
+      return approve(request);
     }
     if(answer==='signed')prepared=request;
     return answer==='signed';
@@ -522,10 +529,22 @@ const stoppedError=(message)=>Object.assign(new Error(message),{code:'seller_app
 // throws this code, records no evidence line, and the wallet signs nothing.
 export const OPERATOR_CLOSING='operator_closing';
 const closingError=()=>Object.assign(new Error('the operator is closing: this seller approval was not decided, nothing was signed, and the next start asks again'),{code:OPERATOR_CLOSING});
+/** Returns the OPERATOR_CLOSING error of an approval that ends undecided, with `detail` (why it ended) and `cause` when given. */
+export const operatorClosingError=(detail,cause)=>Object.assign(closingError(),detail===undefined?{}:{detail},cause===undefined?{}:{cause});
+// A manual approval ended by its close signal (the seller's stop signal, or this approver's stop()) ends undecided as a stop,
+// whichever of the approver and the channel sees that stop first.
+const stoppedClosingError=()=>operatorClosingError('stopped');
 
 /** Create exact manual approval, or bounded seller policy approval with durable attempts and sign reservations.
- * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or the TTY) and records the answer.
- * Policy mode: decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
+ * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
+ * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
+ * askTerminalApproval) and records the answer; an ask that `signal` (the seller's stop signal, or a function returning it)
+ * or stop() ends rejects operator_closing with detail `stopped`.
+ * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
+ * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
+ * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
+ * 'confirmation' before the confirmation line; its error keeps the hold before signing and rejects the confirmation.
+ * decide(request) resolves {outcome:'approved'|'held'|'refused', reason, attemptId} (a hold also carries
  * requestBytes, the exact bytes its attempt and any sign line keep), and rejects with
  * code seller_approval_pending while the same request's held attempt waits for its manual answer, or while a sign
  * line it could not retain is not yet released; prepare(request) resolves its approval as a boolean and opens no
@@ -621,6 +640,20 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(openHolder(snapshot.rows,c))return 'sign-authorization-open';
     return (waiver!=='write-fee-cap'&&total>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetRefusal({jobId:c.jobId,totalOs:total,at:clock(),limits:settings,writes:1,snapshot,converting:c,waived:waiver}))??reason;
   };
+  // The pinned testnet's exception to the two pre-payment holds: with policy.testnetListingAdmission set, a Vet record or
+  // finality commitment the policy holds only for 'seller-record-missing' or 'cancellation-unknown' is not held when the
+  // admission for exactly these bytes, this job and the policy's Listing pin answers 'admitted'. Any other answer keeps the
+  // reason. An admission error keeps it at the sign phases and rejects at 'confirmation', so nothing is broadcast.
+  const testnetWaiver=async(copy,bytes,reason,phase)=>{
+    const admission=policyMode?policy.testnetListingAdmission:undefined;
+    if(!HOLD_REASONS.has(reason)||typeof admission!=='function'||!BEFORE_PAYMENT.has(copy?.content?.artifactKind))return reason;
+    const jobId=copy.content.jobId,listingPin=policy.listingPin(),approvalHash=sha(bytes);
+    let answer;
+    try{answer=await admission({jobId,listingPin,requestBytes:bytes,approvalHash,phase,signal:halt.signal});}
+    catch(error){if(phase==='confirmation')throw error;return reason;}
+    live();
+    return answer?.disposition==='admitted'&&answer.jobId===jobId&&answer.approvalHash===approvalHash&&same(answer.listingPin,listingPin)?null:reason;
+  };
   // Ledger lines need a nonnegative integer time; a clock without one decides nothing.
   const clock=()=>{const at=now();if(!Number.isSafeInteger(at)||at<0)throw new RangeError('seller approval time must be a nonnegative safe integer');return at;};
   // The end of the sign gate: purchase authority reread after the last ledger await, and the request still the
@@ -671,7 +704,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(previous&&!previous.reservation&&(previous.attemptId||previous.signIds))throw pendingError();
     const bytes=JSON.stringify(request),copy=JSON.parse(bytes),snapshot=await readableLedger(copy);
     const record={bytes,attemptId:null,reason:null,reservation:null};
-    const reason=await signRefusal(copy,snapshot)??await reread(request,record);
+    const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
+      ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
     if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
     const attemptId=attempt&&manualReason(copy?.content?.artifactKind,reason)?randomUUID():null;
     appendRefusal(bytes,copy,reason,attemptId);
@@ -700,6 +734,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(!ids)return false;
     const copy=JSON.parse(record.bytes),row=await openSignLine(record);
     const checks=await confirmationChecks(copy,validity,HOLD_REASONS.has(record.reason));
+    checks.reason=await testnetWaiver(copy,record.bytes,checks.reason,'confirmation');
     // A line already appended for this request: its file sync may have failed, so a repeat syncs it again and
     // appends nothing. A repeat the checks refuse, or one whose executed transaction is not the recorded one, is
     // false and leaves the line and the reservation as they are. A node answer without a hash is recorded and
@@ -758,32 +793,31 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(request?.method!=='sendTransaction'||declared===null||declared>BigInt(maxTotalOs))return false;
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     let accepted;
     if(authorize){
+      // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
+      const operation=currentCreateOperation();
       const answer=await new Promise((done,fail)=>{
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
-        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
+        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
-      if(answer===STOPPED||closeSignal.aborted)throw closingError();
+      if(answer===STOPPED||closeSignal.aborted)throw stoppedClosingError();
       accepted=answer===true;
     }else{
-      if(!process.stdin.isTTY||!process.stderr.isTTY)throw new Error('exact seller approval requires an interactive TTY');
+      const terminal={input:process.stdin,output:process.stderr};
+      if(!terminalApprovalAvailable(terminal))throw new Error('exact seller approval requires an interactive TTY');
       const listing=copy.content?.artifactKind==='Listing';
       if(listing&&stopRequested())return false;
-      if(notice)process.stderr.write(`${notice}\n`);
-      process.stderr.write(`${JSON.stringify({approvalHash,request:copy})}\n`);
-      const ui=createInterface({input:process.stdin,output:process.stderr});
-      try{accepted=(await ui.question(`Type APPROVE ${approvalHash} to authorize this exact seller transaction: `,{signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal}))===`APPROVE ${approvalHash}`;}
-      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw closingError();}
-      finally{ui.close();}
+      try{accepted=await askTerminalApproval({approvalHash,request:copy,notice,signal:listing?AbortSignal.any([stopSignal,closeSignal]):closeSignal,...terminal});}
+      catch(error){if(listing&&stopRequested())return false;if(!closeSignal.aborted)throw error;throw stoppedClosingError();}
     }
     live();
-    if(closeSignal.aborted)throw closingError();
+    if(closeSignal.aborted)throw stoppedClosingError();
     accepted&&=JSON.stringify(request)===requestBytes;
     const record=()=>{
       const recordedAt=clock();
-      if(closeSignal.aborted)throw closingError();
+      if(closeSignal.aborted)throw stoppedClosingError();
       if(accepted)freezeRequest(request);
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs:declared.toString(),decision:accepted?'approved':'rejected',...(attemptId?{attemptId}:{}),...(waiverId?{waiverId}:{}),recordedAt});
       return accepted;
@@ -1236,7 +1270,7 @@ function requestShapeValid(request,policy,{listing=false}={}){
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
     &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
     &&c.network===policy.sourceBinding.network&&c.chainIdentity===policy.sourceBinding.chainIdentity
-    &&(adapter?c.artifactKind==='SettlementEvidence'
+    &&(adapter?c.artifactKind==='SettlementEvidence'&&Number.isSafeInteger(c.referenceBlock)&&c.referenceBlock>=0
       :c.contentHashProfile===CONTENT_HASH_PROFILE&&typeof c.evidence==='string'&&typeof c.sending==='string'&&same(c.networkBinding,policy.sourceBinding));
 }
 
@@ -1324,14 +1358,19 @@ const rowAdmits=(row,kind)=>row?.kind===kind||(row?.kind===SETTLEMENT_EVIDENCE_K
 // parties are the Agreement's primary claims, checked as the SDK compares
 // them: a canonical Demos agent buyer, this seller by CF-3 identity, and two
 // distinct identities. The Agreement's transport binding is the buyer's own and shares only the policy's network, chain
-// identity, pin version and binding version (sharesBindingTuple). Payment names the transaction the observer verified, and only then.
-function purchaseState(p,policy,jobId){
+// identity, pin version and binding version (sharesBindingTuple); as a whole, with its endpoint, transport authority and
+// publication declarations, it is exactly the binding the buyer's verified Agreement CREATE signed. The admitted write `c` shares the same tuple: its own
+// networkBinding, or for the payment-evidence adapter (which carries none) the policy's binding its request was checked
+// against. Payment names the transaction the observer verified, and only then.
+function purchaseState(p,policy,jobId,c){
+  if(!sharesBindingTuple(c.kind===PAYMENT_EVIDENCE_CREATE_KIND?policy.sourceBinding:c.networkBinding,policy.sourceBinding))return 'indeterminate';
   if(p===null)return 'none';
   if(p===false)return 'closed';
   if(!exact(p,PURCHASE_KEYS)||p.jobId!==jobId||canonicalDemosAgentPublicKey(p.buyer)===null||!sameCanonicalClaimIdentity(p.seller,policy.seller)||sameCanonicalClaimIdentity(p.buyer,p.seller)
     ||!same(p.listingPin,policy.listingPin())||typeof p.amountOs!=='string'||!POSITIVE_OS.test(p.amountOs)||![true,false,null].includes(p.prePaymentOpen))return 'indeterminate';
-  if(p.agreementHash===null)return p.sourceBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
-  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!sharesBindingTuple(p.sourceBinding,policy.sourceBinding)||typeof p.paymentObserved!=='boolean'
+  if(p.agreementHash===null)return p.sourceBinding===null&&p.verifiedAgreementBinding===null&&p.paymentObserved===null&&p.paymentTxRef===null?'draft':'indeterminate';
+  if(typeof p.agreementHash!=='string'||!HASH.test(p.agreementHash)||!sharesBindingTuple(p.sourceBinding,policy.sourceBinding)
+    ||!same(p.sourceBinding,p.verifiedAgreementBinding)||typeof p.paymentObserved!=='boolean'
     ||(p.paymentObserved?!isPaymentTxRef(p.paymentTxRef):p.paymentTxRef!==null))return 'indeterminate';
   return p.paymentObserved?'paid':p.prePaymentOpen===false?'closed':'agreed-unpaid';
 }
@@ -1353,16 +1392,18 @@ function stateRefusal(state,p,c,held){
 // record, the bindings its artifact names (row.bound). A hold is returned only
 // when every other check passes.
 async function purchaseRefusal(row,c,artifact,policy,held){
-  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId),reason=stateRefusal(state,p,c,held);
+  const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId,c),reason=stateRefusal(state,p,c,held);
   if(reason&&!HOLD_REASONS.has(reason))return reason;
   return (state==='none'?null:row.bound(artifact,p,c,policy))??reason;
 }
 
 /** Validate one exact seller write request; return null when policy may approve it, else a reason.
  * Checks, in order: the request's shape ('request-shape'), its exact debit ('debit') under limits.maxWriteTotalOs
- * ('write-fee-cap'), its write kind (WRITE_KINDS, 'request-shape'), its exact CREATE and stored bytes against the
- * one expected CREATE ('create-bytes'; a payment-evidence-storage-create request has no stored text, so its artifact
- * is its CREATE's data and its debit is in OS), the artifact's members ('artifact') and logical address ('logical-address'),
+ * ('write-fee-cap'), that its CREATE and stored text can be read (storedArtifact, 'create-bytes'; a
+ * payment-evidence-storage-create request has no stored text, so its artifact is its CREATE's data and its debit is
+ * in OS), its write kind (WRITE_KINDS, 'request-shape'), its exact CREATE and stored bytes against the one expected
+ * CREATE and its storage fee against the stored byte count ('create-bytes'), the artifact's job id ('artifact'),
+ * structure ('artifact-structure'), members ('artifact') and logical address ('logical-address'),
  * then fresh purchase authority (purchaseRefusal). 'seller-record-missing' and 'cancellation-unknown' are holds for
  * exact manual approval, returned only once everything else passes; held (these exact bytes were manually approved)
  * waives them and nothing else. Payment evidence must name the purchase's verified paymentTxRef ('payment-tx');
@@ -1418,7 +1459,10 @@ export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
-  if(!exact(c,CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
+  const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
+  if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
+  if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
+  if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity
     ||!Array.isArray(c.data)||c.data.length!==2||c.data[0]!=='storageProgram'||JSON.stringify(c.data[1])!==r.exactCreate
     ||!feesMatch(c.transaction_fee,['network_fee','rpc_fee','additional_fee','rpc_address'])||c.transaction_fee.rpc_address!==null)return null;
@@ -1490,7 +1534,7 @@ const REQUEST_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wall
 
 // The members of the payment-evidence adapter's request content and of its debit (OS strings).
 const PAYMENT_EVIDENCE_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wallet','logicalAddress','storageAddress','programName','contentHash','envelopeHash',
-  'exactCreate','nonce','timestamp','network','chainIdentity','debit'];
+  'exactCreate','nonce','timestamp','referenceBlock','network','chainIdentity','debit'];
 const PAYMENT_EVIDENCE_DEBIT_KEYS=['storageFeeOs','gasOs','networkFeeOs','rpcFeeOs','additionalFeeOs','totalOs'];
 
 // Exact pay-dem and delivery SettlementEvidence members, as the packaged wallet admits them.
@@ -1498,7 +1542,7 @@ const PAYMENT_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','paymen
 const DELIVERY_EVIDENCE_KEYS=['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'];
 
 // The purchase resolver's projection members (seller-purchase-source.mjs).
-const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
+const PURCHASE_KEYS=['jobId','seller','buyer','listingPin','sourceBinding','verifiedAgreementBinding','agreementHash','amountOs','paymentObserved','paymentTxRef','prePaymentOpen'];
 
 // The executed CREATE content keys (Node 61b8e75, as the client checks them), the payment-evidence adapter's included.
 const CONFIRMED_CONTENT_KEYS=['type','from','from_ed25519_address','to','amount','data','nonce','timestamp','transaction_fee','network','chainIdentity','gcr_edits'];
@@ -1508,7 +1552,6 @@ const CONFIRMED_CONTENT_KEYS=['type','from','from_ed25519_address','to','amount'
 // publications are its own.
 const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
 const sharesBindingTuple=(buyer,seller)=>SHARED_BINDING_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key].length>0&&buyer[key]===seller?.[key]);
-
 // Canonical equality; anything that is not JSON is unequal.
 const same=(a,b)=>{try{return canonicalize(a)===canonicalize(b);}catch{return false;}};
 

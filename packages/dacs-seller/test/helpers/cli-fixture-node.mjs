@@ -41,7 +41,8 @@ function servedAnswer(records, url, init) {
 /**
  * Starts the CLI fixture node: the scripted node at `endpoint`. `node.serve(world, change)` adds a native CREATE, written as the
  * readback fixture writes it over `world.session.transport` and changed by `change(content)` before it is signed, and returns that
- * fixture; `node.servedReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
+ * fixture; `node.serveRecord(record)` adds a CREATE another writer signed, `{ tx, native, block, state: { rows } }` in the same
+ * shape; `node.servedReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
  * `options` are replayNode's: `{ stateFile }`.
  */
 export function startCliFixtureNode(t, { stateFile } = {}) {
@@ -63,6 +64,7 @@ export function startCliFixtureNode(t, { stateFile } = {}) {
     records.push(f);
     return f;
   };
+  node.serveRecord = (record) => { records.push(record); };
   const close = () => { closed = true; };
   t.after(close);
   return { endpoint: ENDPOINT, node, close };

@@ -8,7 +8,8 @@ import { canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 
-const SLOT_UNITS = 17;
+/** The reservation units one route's slot of an allocation holds. */
+export const SLOT_UNITS = 17;
 const DEFAULT_MAX_RECORDS = 10000;
 const STORE_CAPACITY_CODE = 'peer_store_capacity';
 const BASE_ROUTES = Object.freeze([PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.payments]);
@@ -27,7 +28,8 @@ const isUint = (value) => Number.isSafeInteger(value) && value >= 0;
 const fail = (code, status) => { throw new SellerTransportError(code, status); };
 const sameParties = (allocation, purchase) => allocation.buyer === purchase.buyer && allocation.seller === purchase.seller
   && canonicalize(allocation.listingPin) === canonicalize(purchase.listingPin);
-const unspent = (slot) => (slot.state === 'open' ? Math.max(0, SLOT_UNITS - slot.spent) : 0);
+/** The units `slot` (`{ state, spent }`) still holds back: what is left of SLOT_UNITS while it is open, 0 once it is closed. */
+export const unspent = (slot) => (slot.state === 'open' ? Math.max(0, SLOT_UNITS - slot.spent) : 0);
 function requirePurchase(purchase) {
   if (!isCanonicalJobId(purchase?.jobId) || typeof purchase.buyer !== 'string' || typeof purchase.seller !== 'string' || !pinValid(purchase.listingPin)) {
     throw new TypeError('a purchase is a canonical job, exact buyer and seller strings and a valid Listing pin');
@@ -42,14 +44,15 @@ export function ownsPurchaseCapacity(store, capacity) {
 
 /**
  * Creates the purchase capacity on `store`'s SQLite owner (one per store and `maxRecords`); `sessionState` must be that store's own
- * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. It binds the store's terminal cleanup, so a
+ * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. With `journalRoom` (createWalletJournalRoom) it
+ * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. It binds the store's terminal cleanup, so a
  * terminal job's closure and the release of its allocation commit together. `terminalSession(jobId)` and `flushTerminalObservations()`
  * forward to the store's check and pending-observation barrier. Throws TypeError for an option it cannot use, or a store that already has
  * a capacity. The `Within` methods run in the
  * store's open transaction and throw TypeError outside it; every snapshot is detached and frozen. A return is a compare-and-swap on the
  * allocation's one revision: it answers the units it freed, and 0 for a stale, repeated or unknown one. Refusals are SellerTransportErrors.
  */
-export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState }) {
+export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState, journalRoom = null }) {
   const internals = sellerStoreInternals(store), { db, transaction } = internals;
   if (!isUint(maxRecords) || maxRecords === 0 || typeof commitOnSignature !== 'boolean' || typeof now !== 'function' || sessionState !== internals.sessionState) {
     throw new TypeError("purchase capacity needs a positive maxRecords, a boolean commitOnSignature, a clock and the store's own session-state adapter");
@@ -73,7 +76,8 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     return { used, allotted, free: maxRecords - used - allotted };
   }
   const allotment = () => SLOT_UNITS * routes.length;
-  const fitsNewPurchase = () => totals().free >= allotment();
+  journalRoom?.bindOpenOrders(() => liveAllocations().map(({ jobId, slots }) => ({ jobId, openRoutes: Object.keys(slots).filter((route) => slots[route].state === 'open') })));
+  const fitsNewPurchase = () => totals().free >= allotment() && (journalRoom === null || journalRoom.fitsNewOrder());
   function requireWithin() {
     if (!db.inTransaction) throw new TypeError('purchase capacity changes run in the store transaction');
   }
@@ -183,7 +187,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     const { used, allotted, free } = totals();
     const exhausted = db.prepare(`SELECT e.operationId, e.jobId, e.route, e.cause FROM kit_capacity_exhaustion e
       JOIN kit_allocations a ON a.allocationId = e.allocationId WHERE a.state = 'live' ORDER BY a.rowid, e.route`).all().map((row) => Object.freeze({ ...row }));
-    return Object.freeze({ maxRecords, used, allotted, free, allotment: allotment(), ready: free >= allotment(),
+    return Object.freeze({ maxRecords, used, allotted, free, allotment: allotment(), ready: fitsNewPurchase(),
       allocations: Object.freeze(db.prepare('SELECT * FROM kit_allocations ORDER BY rowid').all().map(snapshot)), exhausted: Object.freeze(exhausted) });
   }
 
