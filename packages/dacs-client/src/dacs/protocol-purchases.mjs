@@ -2344,6 +2344,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function submitAgreementCore(operation, { agreementSignature, anchorSignature } = {}) {
     if (!available) throw unavailable();
     if (operation.status !== 'agreement_pending') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    const readBack = await readBackOnly(operation);
+    if (readBack) return readBack;
     // Until a CREATE intent is retained this submission can issue the buyer's Agreement CREATE, a paid write whose network
     // fee must fit the host's ceiling. A retained intent is only read back through the bridge's resume.
     let createFeeCeilingOs;
@@ -2373,6 +2375,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
     // The running submission holds its own purchase's Agreement lock already.
     retire: ({ accountId, id }, currentId) => (id === currentId ? retireUnsentPlanOf(accountId, id) : withAgreementLock(id, () => retireUnsentPlanOf(accountId, id))) });
+  // Once the purchase closed or its approval is withdrawn, a claimed CREATE is only read back: a withdrawn purchase asks its seller nothing
+  // more and goes no further. Any saved withdrawn_at but NULL counts, as for the approval reader. Null when `operation` may go on.
+  async function readBackOnly(operation) {
+    const withdrawn = operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchorClaimed === true
+      && db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(operation.id).withdrawn_at !== null;
+    if (createReadbackDue(operation, withdrawn)) return createClaim.readBackClosed(operation, withdrawn);
+    return withdrawn ? operation : null;
+  }
 
   // The Agreement exchange's exact six-member proposal identity, saved by revision compare-and-set before the exchange publishes or
   // reads anything under it; a withheld CREATE's explicit resume reads the seller's Agreement state with this stored copy. The same
@@ -2981,12 +2991,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       throw error;
     }
-    // Once the approval is withdrawn, a claimed CREATE is only read back: the open purchase asks its seller nothing more and goes no
-    // further. Any saved withdrawn_at but NULL counts, as for the approval reader.
-    const withdrawn = operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchorClaimed === true
-      && db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(operation.id).withdrawn_at !== null;
-    if (createReadbackDue(operation, withdrawn)) return createClaim.readBackClosed(operation, withdrawn);
-    if (withdrawn) return operation;
+    const readBack = await readBackOnly(operation);
+    if (readBack) return readBack;
     // A sent resume of a withheld delegated payment is read back before a recheck that names no suspension, and the suspension it
     // stands for is written back before anything else runs.
     const holder = { get: () => operation, set: (row) => { operation = row; } };

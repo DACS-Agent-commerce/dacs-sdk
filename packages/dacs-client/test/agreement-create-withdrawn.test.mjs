@@ -88,6 +88,39 @@ test('withdrawn after its Agreement was anchored: a re-check asks the seller for
   assert.deepEqual([await w.recheck(id), w.row(id), w.spent()], [row, row, before]);
 });
 
+// The page's submit of a purchase, as the service serves it.
+const pageSubmit = async (w, id) => (await w.service.agreementSubmit({ operationId: id, token: w.ops.handoffTokenFor(id) })).operation;
+const anchoredAgreement = async (w) => { const id = w.purchase(); await w.submit(id); return id; };
+
+for (const [name, prepare, stage] of [
+  ['its CREATE not found', (w) => w.leaveBehind(sentAndLost), 'agreement-signing'],
+  ['its CREATE on the chain', async (w) => { const id = await w.leaveBehind(sentAndLost); w.node.hidden = false; return id; }, 'agreement-signing'],
+  ['its Agreement anchored', anchoredAgreement, 'agreement-anchored'],
+]) {
+  test(`withdrawn, ${name}: the page's submit asks neither the seller nor the wallet and sends nothing`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await prepare(w), found = stage === 'agreement-signing' && !w.node.hidden;
+    w.withdraw(id);
+    const before = w.spent(), row = w.row(id);
+    assert.equal(row.state.protocol.stage, stage);
+    for (let time = 0; time < 2; time += 1) {
+      const answered = await pageSubmit(w, id);
+      assert.deepEqual([answered, w.spent()], [w.row(id), before]);
+      if (found) await foundOnce(w, id, before);
+      else assert.deepEqual(w.row(id), row);
+    }
+    if (w.node.hidden) await nextPurchaseIsFenced(w);
+    else await nextPurchaseReachesItsGuard(w);
+  });
+
+  test(`not withdrawn, ${name}: the page's submit asks the seller`, async (t) => {
+    const w = scriptedSellerWorld(t), id = await prepare(w), before = w.spent();
+    await pageSubmit(w, id);
+    const { asked, withheld, questions, requests, broadcasts } = w.spent();
+    assert.ok(asked > before.asked, 'the seller was asked');
+    assert.deepEqual([withheld, questions, requests, broadcasts], [before.withheld, before.questions, before.requests, before.broadcasts]);
+  });
+}
+
 test('withdrawn before its CREATE was handed out: the re-check is the ordinary one, whose seller request is refused unsent', async (t) => {
   const w = scriptedSellerWorld(t), id = w.purchase();
   w.withdraw(id);
