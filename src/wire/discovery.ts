@@ -7,6 +7,7 @@
 // byte for byte. This stops a Listing from aiming buyer traffic at a server its
 // seller does not control. The document carries the TP-1 profile and states
 // the TP-1 restrictions as its capabilities.
+import { activeRig } from "../internal/rig-context.js";
 import { types } from "node:util";
 import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
@@ -60,6 +61,8 @@ const ISSUED_SKEW_MS = 60_000;
  */
 export function isPublicEndpoint(value: unknown): value is string {
   if (typeof value !== "string" || value.length === 0 || value.length > 2048) return false;
+  const rig = activeRig();
+  if (rig) return rig.sellerOrigins.includes(value);
   if (!/^https:\/\/[^/\\]/.test(value) || /[\\\t\n\r]/.test(value) || value.charCodeAt(value.length - 1) <= 0x20) return false;
   if (!/^https:\/\/[^/]+\/?$/.test(value)) return false;
   try {

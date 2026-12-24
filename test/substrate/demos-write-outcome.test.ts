@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { StorageProgram } from "@kynesyslabs/demosdk/storage";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -800,6 +801,362 @@ describe("Demos write outcome from recorded testnet answers", () => {
     expect(reads.filter((read) => read === "getAddressNonce")).toHaveLength(1);
     expect(reads.filter((read) => read === "getTxByHash")).toHaveLength(3);
     expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  const currentUnknownStatus = (checkedThroughBlock: unknown) => ({
+    result: 404,
+    response: { state: "unknown", checkedThroughBlock },
+    extra: { reason: "not_found" },
+    require_reply: false,
+  });
+
+  const unknownStatus = (checkedThroughBlock: unknown) => ({
+    state: "unknown",
+    checkedThroughBlock,
+  });
+
+  async function scriptedStorageWrite(options: {
+    txRef: string;
+    blockNumber: number;
+    statusReads: unknown[];
+    value: Record<string, unknown>;
+    name: string;
+    metadata?: Record<string, unknown>;
+    /** The node knows the write only once its account nonce was read; until then the unknown answers repeat. */
+    knownAfterNonceRead?: true;
+  }) {
+    const writeJournal = createInMemoryDemosWriteJournal();
+    const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: CHAIN, writeJournal });
+    vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
+      chainId: null, genesisHash: CHAIN, genesisDataHash: null, source: "genesis-read",
+    });
+    await adapter.initialize();
+    Object.assign(adapter, { connected: true });
+
+    let statusIndex = 0;
+    let rowIndex = 0;
+    let statusReadsBeforeNonceRead: number | undefined;
+    const statusCalls: unknown[] = [];
+    const known = (index: number) => options.knownAfterNonceRead
+      ? statusReadsBeforeNonceRead !== undefined
+      : index >= options.statusReads.length - 1;
+
+    vi.spyOn(adapter.raw, "getAddress").mockReturnValue(SENDER);
+    vi.spyOn(
+      adapter as unknown as { nextAnchorNonce(): Promise<number> },
+      "nextAnchorNonce",
+    ).mockResolvedValue(1);
+    vi.spyOn(adapter, "resolveAnchorByName").mockResolvedValue({ status: "absent" });
+    vi.spyOn(adapter.raw, "getAddressNonce").mockResolvedValue(1);
+    vi.spyOn(adapter.raw, "nodeCall").mockImplementation(async (message: unknown) => {
+      if (message === "getTransactionStatus") {
+        const index = statusIndex++;
+        const answer = known(index)
+          ? options.statusReads.at(-1)
+          : answerAt(options.statusReads.slice(0, -1), index);
+        statusCalls.push(answer);
+        return answer;
+      }
+      if (message === "getAddressNonce") {
+        statusReadsBeforeNonceRead ??= statusCalls.length;
+        return 1;
+      }
+      if (message === "getLastBlockNumber") return options.blockNumber;
+      throw new Error(`no recorded answer for nodeCall ${String(message)}`);
+    });
+    vi.spyOn(adapter.raw, "getTxByHash").mockImplementation(async () => {
+      if (!known(rowIndex++)) return null;
+      return {
+        status: "confirmed",
+        hash: options.txRef,
+        blockNumber: options.blockNumber,
+      };
+    });
+    vi.spyOn(adapter.raw, "getBlockByNumber").mockResolvedValue(
+      blockListing(options.blockNumber, options.txRef),
+    );
+    const readStorage = vi.spyOn(adapter.raw.storagePrograms, "read").mockImplementation(
+      async (address: string) => ({
+        success: true,
+        storageAddress: address,
+        owner: SENDER,
+        programName: options.name,
+        data: options.value,
+        createdByTx: options.txRef,
+        ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
+      }) as never,
+    );
+    const sign = vi.spyOn(adapter.raw.storagePrograms, "sign").mockImplementation(
+      async (payload: unknown) => {
+        const write = payload as Record<string, unknown>;
+        return {
+          hash: options.txRef,
+          content: {
+            type: "storageProgram",
+            from: SENDER,
+            to: write.storageAddress,
+            nonce: 1,
+            data: ["storageProgram", write],
+          },
+        } as never;
+      },
+    );
+    vi.spyOn(adapter.raw.tx, "confirm").mockImplementation(
+      async (payload: unknown) => payload as never,
+    );
+    const broadcast = vi.spyOn(adapter.raw.tx, "broadcast").mockResolvedValue({
+      result: 200,
+      response: { hash: options.txRef },
+    } as never);
+
+    return {
+      adapter,
+      writeJournal,
+      broadcast,
+      sign,
+      readStorage,
+      statusCalls,
+      statusReadsBeforeNonceRead: () => statusReadsBeforeNonceRead,
+    };
+  }
+
+  it.each([
+    ["older envelope", { result: 200, response: { state: "unknown" }, extra: "", require_reply: false }],
+    ["current 404 envelope", currentUnknownStatus(74_919)],
+    ["inner unknown status with checkedThroughBlock", unknownStatus(74_919)],
+    ["inner unknown status with checkedThroughBlock 0", unknownStatus(0)],
+  ])("stops an unknown journalled write on %s without freeing or resending it", async (_label, status) => {
+    const { writes, rounds } = late;
+    const { adapter, broadcast } = await scriptedAdapter({
+      reads: [{ getTransactionStatus: status, getTxByHash: null }],
+      nonces: [rounds.B1.getAddressNonce],
+      lastBlock: rounds.B1.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(writes.L);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), writes.L);
+    expect(error.message).toContain(`account nonce ${rounds.B1.getAddressNonce}`);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("rejects a result 200 unknown envelope with checkedThroughBlock as unrecognised", async () => {
+    const { write, rounds } = pending;
+    const { adapter } = await scriptedAdapter({
+      reads: [{
+        getTransactionStatus: { result: 200, response: { state: "unknown", checkedThroughBlock: 74_919 }, extra: "", require_reply: false },
+        getTxByHash: null,
+      }],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain("status answer");
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    await lease.release();
+  });
+
+  it.each([
+    ["extra member", { ...currentUnknownStatus(74_919), extraMember: true }],
+    ["checkedThroughBlock as text", currentUnknownStatus("74919")],
+    ["negative checkedThroughBlock", currentUnknownStatus(-1)],
+    ["another reason", { ...currentUnknownStatus(74_919), extra: { reason: "other" } }],
+    ["result 404 with null", { result: 404, response: null, extra: { reason: "not_found" }, require_reply: false }],
+  ])("treats malformed 404 status (%s) as a transport failure rather than unknown", async (_label, status) => {
+    const { write, rounds } = pending;
+    const { adapter, broadcast } = await scriptedAdapter({
+      reads: [{ getTransactionStatus: status, getTxByHash: null }],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain("only transport failures:");
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it.each([
+    ["extra member", { ...unknownStatus(74_919), extraMember: true }],
+    ["checkedThroughBlock as text", unknownStatus("74919")],
+    ["fractional checkedThroughBlock", unknownStatus(74_919.5)],
+    ["negative checkedThroughBlock", unknownStatus(-1)],
+    ["negative zero checkedThroughBlock", unknownStatus(-0)],
+    ["unsafe integer checkedThroughBlock", unknownStatus(Number.MAX_SAFE_INTEGER + 1)],
+    ["null checkedThroughBlock", unknownStatus(null)],
+  ])("rejects malformed inner unknown status (%s) as unrecognised", async (_label, status) => {
+    const { write, rounds } = pending;
+    const { adapter, broadcast } = await scriptedAdapter({
+      reads: [{ getTransactionStatus: status, getTxByHash: null }],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+    });
+    const lease = await journalledTransfer(write);
+
+    const error = expectUnresolved(await reconcile(adapter, lease), write);
+    expect(error.message).toContain("status answer");
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("confirms a write once after two unknown misses with checkedThroughBlock", async () => {
+    const { write, rounds } = pending;
+    const { adapter, reads, broadcast } = await scriptedAdapter({
+      reads: [
+        { getTransactionStatus: unknownStatus(74_918), getTxByHash: null },
+        { getTransactionStatus: unknownStatus(74_919), getTxByHash: null },
+        rounds.C,
+      ],
+      nonces: [rounds.B36.getAddressNonce],
+      lastBlock: rounds.B36.getLastBlockNumber,
+      block: blockListing(74_920, write.hash),
+      accountNonce: rounds.C.getAddressNonce,
+    });
+    const lease = await journalledTransfer(write);
+
+    expectUnresolved(await reconcile(adapter, lease), write);
+    expect(stages(lease)).toEqual(["broadcast-intent"]);
+    expect(reads.filter((read) => read === "getTransactionStatus")).toHaveLength(2);
+
+    expect(await reconcile(adapter, lease)).toBeUndefined();
+    expect(stages(lease)).toEqual(["canonical-confirmed"]);
+    expect(reads.filter((read) => read === "getTransactionStatus")).toHaveLength(3);
+    expect(broadcast).not.toHaveBeenCalled();
+    await lease.release();
+  });
+
+  it("confirms a healthy storage write once after two unknown polls with checkedThroughBlock", async () => {
+    const txRef = "tx-healthy-unknown-checked-through";
+    const name = "listing-v1";
+    const value = { serviceId: "svc", version: 1 };
+    const address = StorageProgram.deriveStorageAddress(SENDER, name, 1, "");
+    const {
+      adapter,
+      writeJournal,
+      broadcast,
+      sign,
+      statusCalls,
+    } = await scriptedStorageWrite({
+      txRef,
+      blockNumber: 74_920,
+      statusReads: [
+        unknownStatus(74_918),
+        unknownStatus(74_919),
+        { state: "included", blockNumber: 74_920 },
+      ],
+      value,
+      name,
+    });
+
+    await expect(
+      adapter.anchorAndWait(name, value, {
+        completion: "read-visible",
+        timeoutMs: RECONCILE_MS,
+        pollMs: 1,
+      }),
+    ).resolves.toMatchObject({
+      state: "read-visible",
+      txRef,
+      blockNumber: 74_920,
+      address,
+    });
+    expect(statusCalls.slice(0, 3)).toEqual([
+      unknownStatus(74_918),
+      unknownStatus(74_919),
+      { state: "included", blockNumber: 74_920 },
+    ]);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(broadcast).toHaveBeenCalledTimes(1);
+
+    const lease = await writeJournal.acquire({ chainIdentity: CHAIN, wallet: SENDER });
+    expect(lease.snapshot.records).toHaveLength(1);
+    expect(lease.snapshot.records[0]).toMatchObject({
+      txRef,
+      blockNumber: 74_920,
+      nativeAddress: address,
+      stage: "native-visible",
+    });
+    await lease.release();
+  });
+
+  it("confirms anchorWriteOnce by reading the nonce and the hash again after two unknown polls, and returns evidence", async () => {
+    const txRef = "tx-write-once-unknown-checked-through";
+    const name = "listing-v1";
+    const value = { serviceId: "svc", version: 1 };
+    const metadata = { logicalAddress: "dacs1:seller:svc:v1" };
+    const address = StorageProgram.deriveStorageAddress(SENDER, name, 1, "");
+    const {
+      adapter,
+      writeJournal,
+      broadcast,
+      sign,
+      readStorage,
+      statusCalls,
+      statusReadsBeforeNonceRead,
+    } = await scriptedStorageWrite({
+      txRef,
+      blockNumber: 74_920,
+      statusReads: [
+        unknownStatus(74_918),
+        unknownStatus(74_919),
+        { state: "included", blockNumber: 74_920 },
+      ],
+      value,
+      name,
+      metadata,
+      knownAfterNonceRead: true,
+    });
+
+    await expect(
+      adapter.anchorWriteOnce(name, value, {
+        timeoutMs: 200,
+        pollMs: 1,
+        metadata,
+      }),
+    ).resolves.toMatchObject({
+      address,
+      txRef,
+      demosEvidence: {
+        evidenceVersion: "1",
+        chainIdentity: CHAIN,
+        writer: SENDER,
+        logicalName: name,
+        nativeAddress: address,
+        operation: "create",
+        nonce: 1,
+        transactionRef: txRef,
+        blockNumber: 74_920,
+        blockHash: "block-listing",
+        blockTimestamp: 1_794_331_326_000,
+      },
+    });
+    // The write's own wait and its background wait poll side by side: each sees "unknown" once,
+    // and the second "unknown" of the write's own wait leads to the nonce read.
+    expect(statusReadsBeforeNonceRead()).toBeGreaterThanOrEqual(3);
+    expect(statusCalls.slice(0, 3)).toEqual([
+      unknownStatus(74_918),
+      unknownStatus(74_919),
+      unknownStatus(74_919),
+    ]);
+    expect(statusCalls.at(-1)).toEqual({ state: "included", blockNumber: 74_920 });
+    expect(readStorage).toHaveBeenCalledWith(address);
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(broadcast).toHaveBeenCalledTimes(1);
+
+    const lease = await writeJournal.acquire({ chainIdentity: CHAIN, wallet: SENDER });
+    expect(lease.snapshot.records).toHaveLength(1);
+    expect(lease.snapshot.records[0]).toMatchObject({
+      txRef,
+      blockNumber: 74_920,
+      nativeAddress: address,
+      stage: "native-visible",
+    });
     await lease.release();
   });
 });

@@ -69,7 +69,7 @@ test('the seller session host world starts with explicit receipt fee ceilings an
   assert.deepEqual(trace.events(), [], 'the world\'s cleanup ran to its end and released the node');
 });
 
-test('over the real session a qualified publish passes the node gate and the one resend reaches its own check', async (t) => {
+test('over the real session a qualified publish passes the node gate and a resend that is due reaches its own check', async (t) => {
   const { world, listing } = await entryWorld(t);
   const evidence = await world.options.readDeploymentEvidence({});
   assert.deepEqual(Object.keys(evidence).sort(), EVIDENCE_KEYS, 'the shipped build evidence has the eight keys');

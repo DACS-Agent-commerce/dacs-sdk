@@ -4,7 +4,7 @@ import { readOnlyBoundary } from './read-only-boundary.mjs';
 export const NOW = 1_900_000_000_000, HASH = 'a'.repeat(64), IDENTITY = 'f'.repeat(64);
 export const PAYER = '0x' + 'b'.repeat(64), PAYEE = '0x' + 'c'.repeat(64);
 export const INTENT = `devnet/native-transfer/${HASH}`;
-const json = (response) => new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } });
+const json = (response) => new Response(JSON.stringify({ result: 200, response, require_reply: false, extra: null }), { headers: { 'content-type': 'application/json' } });
 
 // The passive contract's fetch: a request held by onFetch rejects with its
 // signal's reason once that signal aborts.
@@ -35,7 +35,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
   const content = { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount, nonce: 7,
     timestamp: NOW, data: ['native', { nativeOperation: 'send', args: [payee, amount] }] };
   const world = { journal, records, writes, calls, lockKeys, fences, held: () => held,
-    statusAnswer: { state, blockNumber: 7 },
+    statusAnswer: state === 'included' ? { state, blockNumber: 7 } : { state },
     // The node answers the signed amount as a number and the nonce and timestamp as text.
     transaction: { hash: HASH, content: { ...content, amount: Number(amount), nonce: String(content.nonce), timestamp: String(content.timestamp) }, status, blockNumber: 7 },
     block: { number: 7, status: 'confirmed', hash: 'd'.repeat(64), content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } },

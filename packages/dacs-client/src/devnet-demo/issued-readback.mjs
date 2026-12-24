@@ -1,4 +1,4 @@
-import { canonicalize, observePayDemTransferCore } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosUnknownTransactionStatus, observePayDemTransferCore } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
@@ -58,7 +58,12 @@ const sourceNode=(sourceCapability)=>async(message,data)=>{
 export async function observeTransferReadOnly({sourceCapability,hash}) {
   const node=sourceNode(sourceCapability);
   return observePayDemTransferCore(hash,{
-    getTransactionStatus:(value)=>node('getTransactionStatus',{hash:value}),
+    getTransactionStatus:async(value)=>{
+      const answer=await sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash:value}}]});
+      if(decodeDemosUnknownTransactionStatus(answer)!==null)return {state:'unknown'};
+      if(answer?.result!==200 || answer.response?.state==='unknown')throw new Error('issued payment observation is unavailable');
+      return answer.response;
+    },
     getTxByHash:(value)=>node('getTxByHash',{hash:value}),
     getBlockByNumber:(blockNumber)=>node('getBlockByNumber',{blockNumber})});
 }

@@ -1,13 +1,14 @@
 // A paid order's Deliverable CREATE the wallet signed and kept just before a
 // crash stays pending after the restart unless the restart path may send those
-// kept bytes again. A plain read stays passive; the restart read sends them once,
-// and only while its caller's own authorization check answers true.
+// kept bytes again. A plain read stays passive; the restart read sends them once
+// per try that is due, and only while its caller's own authorization check answers true.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries} from './helpers/transport-tries.mjs';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
 import {createDevnetDemoDeliveryCapability} from '../src/devnet-demo/native-delivery.mjs';
 import {readNativeDemDelivery,submitNativeDemDelivery} from '../src/dacs/native-dem-delivery-consumer.mjs';
@@ -30,6 +31,7 @@ async function crashedBeforeReadback({resendLands=true}={}){
  w.source.observeBinding=async()=>{};
  w.source.binding=async({hash})=>{if(crashed)throw new Error('TEST process died before the readback');return {disposition:included.has(hash)?'included':'pending'};};
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);if(resendLands)included.add(signedTransaction.hash);};
+ const tries=countTries(w.source);
  w.controls.reader.read=async()=>({status:'present',artifact:report,receipt:{contentHash:receiptContentHash,transactionRef:{value:'a'.repeat(64)},writer:w.seller},demosEvidence:{}});
  w.controls.reader.verifyReceipt=async()=> 'valid';
  w.controls.request=async request=>{
@@ -42,7 +44,7 @@ async function crashedBeforeReadback({resendLands=true}={}){
  await assert.rejects(submitNativeDemDelivery(capability(),input,()=>true),/died before the readback/);
  crashed=false;
  assert.equal(w.captured.length,1,'signed once');
- return {w,input,capability,resends,included};
+ return {w,input,capability,resends,included,tries};
 }
 
 test('a plain read of a Deliverable CREATE kept before a crash stays pending and sends nothing',async()=>{
@@ -57,14 +59,18 @@ test('after a restart the read that is authorized to resend sends the kept bytes
  assert.equal((await readNativeDemDelivery(capability(),input,resendWith(check))).status,'present');
  assert.equal(resends.length,1);assert.equal(w.captured.length,1,'never signed again');
 });
-test('two restarts send the kept bytes once when the resend does not land',async()=>{
- const {w,input,capability,resends}=await crashedBeforeReadback({resendLands:false});
+test('restarts send the kept bytes once per due try when the resend does not land',async()=>{
+ const {w,input,capability,resends,tries}=await crashedBeforeReadback({resendLands:false});
  for(let restart=0;restart<3;restart++)assert.equal((await readNativeDemDelivery(capability(),input,resendWith(countedCheck(true)))).status,'indeterminate');
- assert.equal(resends.length,1);assert.equal(w.captured.length,1);
+ assert.equal(resends.length,1);
+ tries.due();
+ for(let restart=0;restart<2;restart++)assert.equal((await readNativeDemDelivery(capability(),input,resendWith(countedCheck(true)))).status,'indeterminate');
+ assert.deepEqual(resends,[resends[0],resends[0]]);assert.equal(w.captured.length,1,'never signed again');
 });
-test('a resend whose outcome is uncertain spends the one resend',async()=>{
+test('a resend whose outcome is uncertain counts as sent',async()=>{
  const {w,input,capability,resends}=await crashedBeforeReadback();
  w.source.recoverStorageWrite=async()=>{resends.push('thrown');throw new Error('TEST transport died');};
+ countTries(w.source);
  await assert.rejects(readNativeDemDelivery(capability(),input,resendWith(countedCheck(true))),/transport died/);
  await readNativeDemDelivery(capability(),input,resendWith(countedCheck(true)));
  assert.equal(resends.length,1);

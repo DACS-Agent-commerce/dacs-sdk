@@ -63,7 +63,7 @@ const CONTEXT_VALUES = Object.freeze({
   detail: ['owner-permissions', 'not-private', 'not-canonical',
     'listing-invalid', 'read-failed', 'absent', 'not-final', 'mismatch', 'reference-differs', 'reference-block-unproven', 'history-unavailable',
     // Why a Listing publication is held, unresolved or stopped, and which node build check refused the deployment evidence.
-    'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
+    'confirmation-unknown', 'confirmation-not-usable', 'broadcast-not-accepted', 'not-sent', 'listing-command-stopped', 'not-authorized', 'outcome_unknown',
     'native_confirmation_required', 'seller_stopped', 'write-fee-cap', 'confirm_not_acknowledged', 'node_build_unverified', 'node_build_drift',
     'node_build_unavailable', 'node_build_timeout', 'node_build_fixture',
     // A Listing rerun held before any send because the kit kept a signature back that it may not reuse, and report size diagnostics.

@@ -65,6 +65,10 @@ export {
   type DemosSignedTransactionInput,
 } from "./demosSignedContent.js";
 export {
+  decodeDemosUnknownTransactionStatus,
+  type DemosUnknownTransactionStatus,
+} from "./demosTransactionStatus.js";
+export {
   createDemosHistoryPageFetcher,
   DEMOS_HISTORY_MAX_PAGE_SIZE,
   type DemosHistoryClient,

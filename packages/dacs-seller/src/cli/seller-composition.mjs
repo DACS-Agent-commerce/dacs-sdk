@@ -16,6 +16,8 @@ import { attachIdentityPresentation, attachListingSignature, listingSigningMessa
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
+import { replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { isReleasedRow } from '../devnet-demo/wallet-lane-hold.mjs';
 import { createOperatorBuyerAccess } from '../devnet-demo/buyer-access.mjs';
 import { SELLER_TRANSPORT_AUTHORITY } from '../devnet-demo/connection-authority.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
@@ -268,8 +270,9 @@ function submissionOf(rows, lane, tx) {
 
 /**
  * Resolves the Listing CREATE history of `address` at `logicalAddress` from one `transport.journal.entries()` read:
- * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained, otherwise
- * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }`, where `records` are every dispatch record of that
+ * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones, otherwise
+ * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }` (with `suspensionOf: [publication]` for the
+ * replacement of a released CREATE), where `records` are every dispatch record of that
  * artifact in commit order, checked by the client's history reader, and `submission` is 'not-accepted', 'accepted' or null
  * from the transaction's lane and intent rows. Reads nothing else and writes nothing. Rejects
  * listing_publication_unresolved{history-unavailable} (cause kept) for an unreadable journal, a record the client's reader
@@ -278,11 +281,15 @@ function submissionOf(rows, lane, tx) {
 export async function readListingCreateHistory({ transport, address, logicalAddress }) {
   let rows;
   try { rows = await transport.journal.entries(); } catch (cause) { throw historyUnavailable(cause); }
-  const signed = new Map();
+  const signed = new Map(), kept = new Map(rows), publications = new Map();
+  // A CREATE whose account number another transaction used can never land: it is left out, and its replacement has its own history.
+  const released = ({ hash }) => isReleasedRow(kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`));
   for (const [key, record] of rows) {
     if (!key.startsWith('eb/') || record?.state !== 'signed') continue;
     const tx = signedTransactionOf(record);
-    if (isListingCreateOf(tx, address, logicalAddress)) signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
+    if (!isListingCreateOf(tx, address, logicalAddress)) continue;
+    if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);
+    else signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
   }
   if (signed.size === 0) return Object.freeze({ signed: null, records: [], submission: null });
   if (signed.size > 1) throw historyUnavailable(new TypeError('the journal holds more than one Listing CREATE for this address'));
@@ -291,8 +298,8 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   try { records = await createEffectHistoryReader({ entries: async () => rows }).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
   const operations = new Set(records.map((record) => record.operationId));
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
-  const submission = submissionOf(new Map(rows), lane, tx);
-  return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId: records[0].operationId }), records, submission });
+  const { operationId } = records[0], publication = publications.get(operationId), submission = submissionOf(kept, lane, tx);
+  return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId, ...(publication ? { suspensionOf: [publication] } : {}) }), records, submission });
 }
 
 // The records of the kit effect-history `lane`; an unreadable lane refuses retained-signature with its read error as the cause.
@@ -389,11 +396,11 @@ export async function dispatchRetainedListingCreate({ session, runCreate, histor
   const withheldReopen = sellerWithheldReopen(session);
   if (withheldReopen === null) throw new TypeError('the retained dispatch needs a session a seller wallet-session port finalized');
   if (history?.signed == null) throw historyUnavailable(new TypeError('no retained Listing CREATE was found'));
-  const { tx, lane, operationId } = history.signed, totalOs = signedDebitOs(tx);
+  const { tx, lane, operationId, suspensionOf } = history.signed, totalOs = signedDebitOs(tx);
   if ((await approve(retainedListingApproval(tx, totalOs))) !== true) throw new OperationError('not-authorized', 'the operator did not approve the retained Listing CREATE; nothing was sent');
   const { network, chainIdentity } = session.transport.pins;
   return session.transport.withWalletNonceLock({ owner: tx.content.from, network, chainIdentity }, () => runCreate(
-    { operationId, lane: SELLER_WALLET_LANE, operationClass: 'job-create', currentAuthorization, debitOs: totalOs },
+    { operationId, ...(suspensionOf ? { suspensionOf } : {}), lane: SELLER_WALLET_LANE, operationClass: 'job-create', currentAuthorization, debitOs: totalOs },
     ({ guardedSigner }) => {
       const scope = { operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization };
       const capability = signedHeldListingCreate ? withheldReopen.registerListingSignedHeld(scope) : withheldReopen.register(scope);
