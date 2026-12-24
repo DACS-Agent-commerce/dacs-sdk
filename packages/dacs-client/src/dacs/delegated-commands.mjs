@@ -103,7 +103,7 @@ export function selectedEffectEntry(p, route, payload) {
 
 // The seller's refusal of a request whose short life ended before it had a result.
 const requestExpired = (refusal) => refusal?.status === 408 && refusal.error === 'peer_expired';
-// The seller's refusal when its read of the buyer's anchored Agreement finds nothing yet, before any commitment effect.
+// The seller's refusal when its read of the buyer's anchored Agreement finds nothing yet. That request wrote no commitment.
 const agreementNotAnchored = (route, refusal) => route === DACS_SELLER_HTTP_PATHS.commitments && refusal?.status === 422 && refusal.error === 'agreement_not_anchored';
 
 /** The routes whose command is asked again after an answer without a result: the commitment and the payment. */
@@ -151,7 +151,7 @@ export const requestOutlived = (error) => error instanceof WireError || error?.d
 // An answer that does not authenticate: unsigned, or signed for a request or an answer whose life has ended.
 const unusableAnswer = (error) => error instanceof WireError || error?.code === 'seller_command_answer_invalid';
 /**
- * Answers a bundle request or countersignature from its command saved under `requestId`. When the seller refused that command only
+ * Answers a commitment, bundle request or countersignature from its command saved under `requestId`. When the seller refused that command only
  * because its request had expired, now or earlier, or a command that may already have reached the seller is answered with nothing the
  * buyer can authenticate (the seller repeats a stored answer with its old signature), the same job and content are asked once more
  * under a new request ID; the seller answers it from the one operation it keeps for that job and route. `run(requestId)` sends or

@@ -1058,7 +1058,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
   // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID, after a refusal without a
-  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. Once the session
+  // result only once the gap has passed; a ready delivery, a signed rejection or any other saved refusal is reused. An unanswered
+  // commitment that may have reached the seller is asked once more when its resend gets no usable answer. Once the session
   // has ended the seller takes no new command, so an open payment is only looked up.
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
@@ -1163,7 +1164,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Whether the commitment or payment saved under `requestId` still waits for its final answer, so a recheck asks the seller again: one
   // refused without a result, a payment the seller did not reject whose delivery is not ready, a re-ask left unanswered, or an
   // unanswered payment that may have reached the seller. Any other saved refusal, a signed rejection, a commitment's answer and a ready
-  // delivery are final, and any other unanswered command is sent again as it is. A buyer's unanswered resume of a withheld payment is
+  // delivery are final, and any other unanswered command is first sent again as it is. A buyer's unanswered resume of a withheld payment is
   // open only once the chain showed its Deliverable: until then only another explicit act sends it.
   function answerOpen(p, requestId) {
     const entry = p.delegatedCommandHandoffs[requestId];
