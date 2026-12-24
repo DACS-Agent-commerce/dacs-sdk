@@ -27,15 +27,17 @@ export function validInclusionHeight(height) {
 /**
  * Run an async write or send under `guard` and the captured `selection`, refusing if the network changed,
  * the scope closed, or recovery mode is active, and tracking the promise so it cannot outlive its rig scope.
+ * The tracking is registered first, so a refusal means `write` was never called. `write` then starts in the
+ * caller's own synchronous run, so nothing comes between the caller's last check and its first step.
  */
 export function trackNetworkWrite(guard, selection, write) {
   guard.assertWrite();
   if (!selection) return write();
-  selection.assertWrite();
-  const pending = Promise.resolve(write());
-  selection.trackWrite(() => pending).catch(() => {});
-  // A promise of its own: tracking handles only `pending`, so an error nobody awaits is still reported.
-  return pending.then((value) => value);
+  let start;
+  const started = new Promise((resolve) => { start = resolve; });
+  const tracked = selection.trackWrite(() => started);
+  start((async () => write())());
+  return tracked;
 }
 
 /** Validate a Demos node RPC endpoint under the active rig profile, or TP-1 when unselected. */

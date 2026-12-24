@@ -507,6 +507,41 @@ test('an error of an unawaited inner scope or tracked write is reported, and an 
   }
 });
 
+test('a client write starts at once and is waited for, and one refused because the profile\'s 30 days end meanwhile never starts', async t => {
+  const { rememberNetwork, trackNetworkWrite } = await import('../../packages/dacs-client/src/util/network-selection.mjs');
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53569', seller: 'http://127.0.0.1:8793' });
+  const inScope = run => withOperator(rig.operatorKey, () => withRigProfile(rig.path, run, quiet));
+  let finished = false;
+  await inScope(() => {
+    let started = false;
+    void trackNetworkWrite(rememberNetwork(), wire.selectedRig(), async () => {
+      started = true;
+      await new Promise(resolve => { setTimeout(resolve, 20); });
+      finished = true;
+    });
+    assert.equal(started, true, 'nothing comes between the last check and the start');
+  });
+  assert.equal(finished, true);
+
+  // The profile is current for the first `fresh` looks at the clock and too old after them.
+  const now = Date.now, stale = now() + 31 * 24 * 60 * 60 * 1000;
+  let refusals = 0;
+  for (let fresh = 0; ; fresh++) {
+    let looks = 0, starts = 0, refused = null;
+    await inScope(async () => {
+      const guard = rememberNetwork(), selection = wire.selectedRig();
+      const clock = t.mock.method(Date, 'now', () => (looks++ < fresh ? now() : stale));
+      try { await trackNetworkWrite(guard, selection, async () => { starts++; }); } catch (error) { refused = error; }
+      clock.mock.restore();
+    });
+    assert.equal(starts, refused ? 0 : 1, `after ${fresh} current looks`);
+    if (!refused) break;
+    assert.equal(refused.reason, 'deployment_stale');
+    refusals++;
+  }
+  assert.ok(refusals >= 2, 'the age is looked at before the tracking and by it');
+});
+
 test('the core payment observer sends nothing to a node the selected profile does not list', async t => {
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53568', seller: 'http://127.0.0.1:8793' });
   const sent = [];
