@@ -1,5 +1,3 @@
-import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
-import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // Read-only Demos chain access. No keys, no writes, no broadcasts.
 //
 // Provenance: the RPC surface follows Community dacs-directory@074f040
@@ -8,8 +6,10 @@ import { emptyOrNull } from '../util/node-read-envelope.mjs';
 // params:[{message,data}]} -> {result:200,response}). Transfer observation is
 // delegated to the SDK's observePayDemTransferCore.
 import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
@@ -142,7 +142,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   let simulated = false;
 
   const assertRigRpcOrigin = () => {
-    const rig = selectedDirectoryPolicy?.();
+    const rig = selectedDirectoryPolicy();
     if (rig && !rig.rpcOrigins.includes(base)) {
       throw new OutboundError('invalid', 'chain RPC origin not in rig profile');
     }

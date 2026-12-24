@@ -136,7 +136,7 @@ export function createReadOnlyListingVerifier(options = {}) {
   async function lookup(coordinates, call) {
     const { listingId, version, seller } = coordinates;
     const checkedAt = now();
-    const rig = selectedDirectoryPolicy?.();
+    const rig = selectedDirectoryPolicy();
     if (rig) {
       if (!rig.directoryOrigins.includes(directoryOrigin)) refuse('listing_directory_unavailable');
       if (pinnedIdentity !== rig.chainIdentity || !rig.rpcOrigins.some((origin) => rpcUrl === origin || rpcUrl === `${origin}/`)) {

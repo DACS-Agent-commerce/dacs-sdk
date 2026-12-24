@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -168,10 +168,11 @@ test('journal and receipt store stamp under rig, refuse mismatched networks, and
   }, quiet));
 
   // Unselected scope and rigB refuse rigA's journal records.
-  assert.throws(() => inspectWireOperation(journal, { seller, jobId, path }), { message: 'network_profile_mismatch' });
-  assert.throws(() => listWireNonceKeys(journal), { message: 'network_profile_mismatch' });
+  const otherNetwork = { code: 'seller_replay_guard_invalid', detail: 'NETWORK-PROFILE-MISMATCH' };
+  assert.throws(() => inspectWireOperation(journal, { seller, jobId, path }), otherNetwork);
+  assert.throws(() => listWireNonceKeys(journal), otherNetwork);
   await withOperator(rigB.operatorKey, () => withRigProfile(rigB.path, () => {
-    assert.throws(() => inspectWireOperation(journal, { seller, jobId, path }), { message: 'network_profile_mismatch' });
+    assert.throws(() => inspectWireOperation(journal, { seller, jobId, path }), otherNetwork);
   }, quiet));
 
   // withRigRecovery reads and compares rigA journal records, but refuses writes.
@@ -239,5 +240,34 @@ test('unawaited journal save started by run either finishes before withRigProfil
   }, quiet));
 
   await assert.rejects(unawaited, err => err instanceof RigProfileError && err.reason === 'profile_mismatch');
+  assert.deepEqual(await readdir(jdir), []);
+});
+
+test('a read-only scope opens an existing receipt store and inspects it without touching the folder, and creates none', async t => {
+  const rig = await makeRigFixture(t, 3);
+  const dir = join(rig.dir, 'receipts'), missing = join(rig.dir, 'missing');
+  let permitId;
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    const store = await createFsSellerReceiptStore({ dir });
+    ({ permitId } = await store.claim(makeClaim('01JABCDEFGHJKMNPQRSTVWXYZ0')));
+  }, quiet));
+  const before = { entries: await readdir(dir), mtimeNs: (await stat(dir, { bigint: true })).mtimeNs };
+  await withOperator(rig.operatorKey, () => withRigRecovery(rig.path, async () => {
+    const store = await createFsSellerReceiptStore({ dir });
+    assert.equal((await store.inspectPermit(permitId)).status, 'available');
+    await assert.rejects(createFsSellerReceiptStore({ dir: missing }), { code: 'ENOENT' });
+  }, quiet));
+  assert.deepEqual({ entries: await readdir(dir), mtimeNs: (await stat(dir, { bigint: true })).mtimeNs }, before);
+  await assert.rejects(stat(missing), { code: 'ENOENT' });
+});
+
+test('a journal opens outside a read-only scope and is read inside it; opening it inside is refused', async t => {
+  const rig = await makeRigFixture(t, 4);
+  const jdir = await mkdtemp(join(rig.dir, 'journal-'));
+  const journal = openWireRequestJournal(jdir);
+  await withOperator(rig.operatorKey, () => withRigRecovery(rig.path, () => {
+    assert.deepEqual(listWireNonceKeys(journal), []);
+    assert.throws(() => openWireRequestJournal(jdir), error => error instanceof RigProfileError && error.reason === 'read_only');
+  }, quiet));
   assert.deepEqual(await readdir(jdir), []);
 });

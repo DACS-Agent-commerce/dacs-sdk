@@ -322,6 +322,8 @@ export async function createFsSellerReceiptStore(
     DEFAULT_LOCK_POLL_MS,
     "seller receipt lockPollMs",
   );
+  // Preparing the store creates a missing directory, which a read-only network scope must not do.
+  if (activeRig()?.readOnly) await stat(capturedOptions.dir);
   const root = await preparePrivateStoreDirectory(
     capturedOptions.dir,
     "filesystem seller receipt store",
@@ -916,7 +918,7 @@ export async function createFsSellerReceiptStore(
 
     async inspectPermit(candidatePermitId: string): Promise<SellerReceiptInspectionResult> {
       if (typeof candidatePermitId !== "string") return { status: "invalid" };
-      return withLock(async () => {
+      const inspect = async (): Promise<SellerReceiptInspectionResult> => {
         const state = await readState();
         const stored = locatePermit(state, candidatePermitId);
         if (!stored) return { status: "invalid" };
@@ -931,7 +933,9 @@ export async function createFsSellerReceiptStore(
           return { status: "invalid" };
         }
         return { status: "available", claim: cloneClaim(stored.selected) };
-      });
+      };
+      // The state file is replaced in one rename, so a read-only network scope reads it without the lock, which is a write.
+      return activeRig()?.readOnly ? inspect() : withLock(inspect);
     },
 
     async consumePermit(

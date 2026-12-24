@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   DemosChainIdentityError,
   canonicalWalletSpendWalletV1,
+  decodeDemosUnknownTransactionStatus,
   observePayDemTransferCore,
   type DemosTransferObservation,
   type WalletSpendAuthorityDependenciesV1,
@@ -53,8 +54,9 @@ function nodeNonce(value: unknown): number | null {
   return typeof nonce === "number" && Number.isSafeInteger(nonce) && nonce >= 0 ? nonce : null;
 }
 
-/** The live node's two not-found replies to `getTransactionStatus`, with exactly these two members. */
+/** The node's not-found replies to `getTransactionStatus`: the standard unknown envelopes and the older two-member error/null envelopes. */
 function isNotFoundEnvelope(envelope: Record<string, unknown>): boolean {
+  if (decodeDemosUnknownTransactionStatus(envelope) !== null) return true;
   return Object.keys(envelope).length === 2 && Object.hasOwn(envelope, "response") &&
     ((envelope.result === 400 && envelope.response === "error") ||
       (envelope.result === 404 && envelope.response === null));
@@ -115,7 +117,7 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
   }
 
   /** One `nodeCall`, bounded in size and time. Only `{result: 200, response}` is an answer, except the
-   * two not-found replies to `getTransactionStatus`, which become `{state: "not-found"}`. */
+   * not-found replies to `getTransactionStatus`, which become `{state: "not-found"}`. */
   async function nodeCall(message: string, data: Readonly<Record<string, unknown>>, maximumBytes: number) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -141,7 +143,10 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
       } catch {
         return invalid();
       }
-      if (message === "getTransactionStatus" && isNotFoundEnvelope(envelope)) return { state: "not-found" };
+      if (message === "getTransactionStatus") {
+        if (isNotFoundEnvelope(envelope)) return { state: "not-found" };
+        if (envelope.result === 200 && isObject(envelope.response) && envelope.response.state === "unknown") invalid();
+      }
       if (envelope.result !== 200 || !Object.hasOwn(envelope, "response")) invalid();
       return envelope.response;
     } catch (error) {

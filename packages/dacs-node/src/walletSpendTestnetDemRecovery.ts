@@ -88,8 +88,9 @@ function neverBegun(stored: Readonly<WalletSpendStoredReservationV1>): boolean {
  * one hold per transfer, claimed durably in the evidence store. Supply the same evidence store across
  * all instances and policies for a wallet. `not-invoked` is accepted only with the fixed evidence of an
  * unbegun hold and while the stored record shows that no payment has begun and says how far its signing got:
- * for another try no signature may be claimed, for the unpaid end one may. Every other claim is refused without a chain
- * read, whatever the chain shows: the hold stays until its payment is found.
+ * for another try no signature may be claimed, for the unpaid end one may. The unpaid end is also accepted when no hold
+ * is stored; the authority then stores that end only while there is still none. Every other claim is refused without a
+ * chain read, whatever the chain shows: the hold stays until its payment is found.
  * @returns `authenticateRecovery` for the core, and `check`, the same decision with its reason code.
  */
 export function createDacsWalletSpendTestnetDemRecoveryV1(input: Readonly<{
@@ -167,10 +168,15 @@ export function createDacsWalletSpendTestnetDemRecoveryV1(input: Readonly<{
     try {
       const hold = bindHold(reservation);
       const state = await input.readState();
-      const stored = state.reservations.find((row) => row.reservationId === hold.reservationId) ??
-        stop("wallet-spend-dem-hold-missing");
-      const end = payDemUnbegunHoldEnd(hold.reservationId, observation.evidenceHash);
-      if (observation.disposition === "not-invoked" && neverBegun(stored) && end !== null &&
+      const stored = state.reservations.find((row) => row.reservationId === hold.reservationId);
+      const end = observation.disposition === "not-invoked"
+        ? payDemUnbegunHoldEnd(hold.reservationId, observation.evidenceHash) : null;
+      if (stored === undefined) {
+        return end === "unpaid"
+          ? { accepted: true, reasonCode: "wallet-spend-dem-never-held" }
+          : stop("wallet-spend-dem-hold-missing");
+      }
+      if (neverBegun(stored) && end !== null &&
           stored.demPreparation !== undefined && (stored.demPreparation === "unsigned" || end === "unpaid")) {
         return { accepted: true, reasonCode: "wallet-spend-dem-never-begun" };
       }

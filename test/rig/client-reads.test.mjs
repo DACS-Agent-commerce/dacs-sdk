@@ -25,6 +25,7 @@ import { readNodeAddressBalance } from '../../packages/dacs-client/src/wallet/no
 import { createNodeObserver } from '../../packages/dacs-client/src/wallet/node-observer.mjs';
 
 const quiet = { write() {} };
+const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
 function keyPair() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -497,7 +498,6 @@ test('chain reader and node-address-balance accept null and empty string extra o
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53574' });
   const addr = '0x' + 'ab'.repeat(32);
 
-  const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
   // Outside rig: getAddressNonce accepts both extra: null and extra: '' (and preserves public behavior).
   for (const extra of [null, '']) {
@@ -631,4 +631,33 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
     assert.equal(verdict.evidence.chainMode, 'rig-chain-read');
     assert.deepEqual(verdict.evidence.networkProfile, profile.stamp);
   }, quiet));
+});
+
+test('the balance read and readNodeInfo send nothing to a node the selected profile does not list', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53576' });
+  const sent = [];
+  const ownerOf = endpoint => {
+    const local = { endpoint, transportAuthority: 'rig', connectionId: 'c1' };
+    return { currentLocal: () => local, getContext: async () => ({ ...local, close: async () => {} }),
+      fetchImpl: async url => { sent.push(String(url)); return jsonReply({ result: 200, response: { balance: '123' }, require_reply: false, extra: null }); } };
+  };
+  const address = '0x' + '12'.repeat(32), refused = { code: 'transport_mismatch' };
+  const unlisted = ['https://public-node.example/', 'http://127.0.0.1:53577/', `${rig.rpc}/path`];
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    for (const endpoint of unlisted) {
+      const owner = ownerOf(endpoint);
+      await assert.rejects(readNodeAddressBalance({ owner, address }), refused);
+      await assert.rejects(createNodeObserver({ owner }).readNodeInfo('getNetworkInfo'), refused);
+    }
+    assert.deepEqual(sent, []);
+    const owner = ownerOf(`${rig.rpc}/`);
+    assert.equal((await readNodeAddressBalance({ owner, address })).balanceOs, '123');
+    assert.deepEqual(await createNodeObserver({ owner }).readNodeInfo('getNetworkInfo'), { balance: '123' });
+    assert.equal(sent.length, 2);
+  }, quiet));
+  // Without a profile the public node is read as before.
+  sent.length = 0;
+  assert.equal((await readNodeAddressBalance({ owner: ownerOf(unlisted[0]), address })).balanceOs, '123');
+  assert.deepEqual(await createNodeObserver({ owner: ownerOf(unlisted[0]) }).readNodeInfo('getNetworkInfo'), { balance: '123' });
+  assert.equal(sent.length, 2);
 });

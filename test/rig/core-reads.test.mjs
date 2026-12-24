@@ -154,7 +154,7 @@ test('unselected endpoint, listing, and read-only checks keep baseline public an
   assert.equal(isListingPublicEndpoint('http://127.0.0.1:8787'), false);
   assert.equal(readOnlyListing.selectedDirectoryPolicy(), undefined);
 
-  // One shared chainId predicate: accepts null, non-empty text, and non-negative safe integers (not -0).
+  // One shared chainId predicate: accepts null, text, and non-negative safe integers (not -0).
   assert.equal(isDemosChainId(null), true);
   assert.equal(isDemosChainId('demos-testnet'), true);
   assert.equal(isDemosChainId(0), true);
@@ -456,4 +456,21 @@ test('a remembered network refuses another profile, a lost or later one, and wri
     assert.throws(guardA.assertWrite, error => error instanceof RigProfileError && error.reason === 'read_only');
   }, quiet));
   publicGuard.assertWrite();
+});
+
+test('an outer scope waits for an inner one that nobody awaited, and refuses one that starts too late', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53563', seller: 'http://127.0.0.1:8793' });
+  let innerDone = false, late;
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () => {
+    void withRigProfile(rig.path, async () => {
+      await new Promise(resolve => { setTimeout(resolve, 20); });
+      assertRigWrite();
+      innerDone = true;
+    }, quiet);
+    late = new Promise(resolve => { setTimeout(resolve, 60); }).then(() => withRigProfile(rig.path, () => 'ran', quiet));
+    late.catch(() => {});
+  }, quiet).then(async () => {
+    assert.equal(innerDone, true);
+    await assert.rejects(late, error => error instanceof RigProfileError && error.reason === 'profile_mismatch');
+  }));
 });
