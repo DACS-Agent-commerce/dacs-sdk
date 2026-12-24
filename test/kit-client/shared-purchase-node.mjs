@@ -17,6 +17,8 @@ import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-b
 import { fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet-demo/buyer-access.mjs';
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-seller/src/dacs/commit-on-signature.mjs';
+import { signatureDomainFromNetworkInfo } from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
+import { verifyTransactionSignature } from '../../packages/dacs-seller/src/dacs/transaction-signature.mjs';
 import { createDevnetDemoDeliveryCapability } from '../../packages/dacs-seller/src/devnet-demo/native-delivery.mjs';
 import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '../../packages/dacs-seller/src/devnet-demo/deliverable.mjs';
 import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-endpoint-proof.mjs';
@@ -64,16 +66,26 @@ function appliedOf(state) {
 /** The seller's Agreement reader over the buyer CREATEs applied on `node`: present only for the writer's own verified CREATE. */
 export function agreementAnchorOver(node) {
   const rejected = { disposition: 'rejected' };
+  const readNetworkInfo = async () => {
+    const response = await node.fetch(node.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }) });
+    const parsed = await response.json();
+    if (parsed?.result !== 200) throw new Error('getNetworkInfo unavailable');
+    return parsed.response;
+  };
   const readAgreement = async ({ logicalAddress, writer, agreementHash, signedProjection }) => {
     const tx = [...node.applied.values()].find((entry) => entry.content?.data?.[1]?.metadata?.logicalAddress === logicalAddress);
     if (!tx) return { disposition: 'absent' };
     const op = tx.content.data[1];
-    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer); } catch { return rejected; }
+    let domain;
+    try { domain = signatureDomainFromNetworkInfo(await readNetworkInfo()); } catch { return { disposition: 'indeterminate' }; }
+    const blockNumber = typeof node.blockOf === 'function' ? node.blockOf(tx) : APPLIED_BLOCK;
+    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer, { domain, blockNumber }); } catch { return rejected; }
     if (contentHash(op.data) !== agreementHash || (signedProjection != null && signedProjection.hash !== tx.hash)) return rejected;
     return { disposition: 'present', artifact: structuredClone(op.data), ref: fixtureRef(logicalAddress, contentHash(op.data)),
-      native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-node-readback', nativeAddress: op.storageAddress, txRef: { kind: 'demos', txHash: tx.hash, blockNumber: APPLIED_BLOCK } } };
+      native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-node-readback', nativeAddress: op.storageAddress, txRef: { kind: 'demos', txHash: tx.hash, blockNumber } } };
   };
-  return { source: AGREEMENT_SOURCE, readAgreement };
+  return { source: AGREEMENT_SOURCE, readAgreement, readNetworkInfo };
 }
 
 // The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes. Its window
@@ -111,24 +123,41 @@ function publicationsOf(authority) {
  * first.
  * Throws a TypeError for any other `sellerAuthority`, or an `initialState` whose hashes or nonces are not its transactions'.
  */
-export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY, initialState } = {}) {
+export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY, initialState, signatureDomain, chainId = 1, enforceSignatureDomain = false } = {}) {
   if (!(typeof sellerAuthority === 'string' && TEST_RUN_LABEL.test(sellerAuthority)) && sellerAuthority !== APPROVED_TP1_SELLER_LABEL) {
     throw new TypeError('sellerAuthority must be a TEST-RUN- label or the approved TP-1 label');
   }
   const loaded = initialState === undefined ? [] : appliedOf(initialState);
   const node = replayNode();
-  for (const tx of loaded) node.applied.set(tx.hash, structuredClone(tx));
+  const appliedBlocks = new Map();
+  let currentFork = signatureDomain === undefined ? null : structuredClone(signatureDomain);
+  let currentChainId = chainId;
+  let currentBlock = APPLIED_BLOCK;
+  for (const tx of loaded) { node.applied.set(tx.hash, structuredClone(tx)); appliedBlocks.set(tx.hash, APPLIED_BLOCK); }
+  node.blockOf = (tx) => appliedBlocks.get(tx?.hash) ?? APPLIED_BLOCK;
   const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [], heldInclusions = new Set();
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
+  const currentDomain = () => signatureDomainFromNetworkInfo({ forks: { osDenomination: { activated: true }, signatureDomain: currentFork ?? { activated: false } }, chainId: currentChainId });
+  const signatureValidForCurrentDomain = (tx) => {
+    const signerAddress = tx?.content?.from_ed25519_address ?? tx?.content?.from;
+    return typeof tx?.hash === 'string' && typeof signerAddress === 'string' && tx?.signature?.type === 'ed25519'
+      && verifyTransactionSignature({ address: signerAddress, hash: tx.hash, signature: tx.signature.data, domain: currentDomain() });
+  };
 
   // The nonce `address`'s next transaction must carry. A write that does not carry it is refused; only an accepted one advances the lane.
   const nextNonce = (address) => nonceOf(address) + 1;
   const laneRefusal = (row) => {
     const call = row.body?.params[0];
+    if (enforceSignatureDomain && call?.extra === 'confirmTx' && !signatureValidForCurrentDomain(call.data)) {
+      return reply(ok({ data: { valid: false, message: 'TEST-signature-domain-mismatch', gas_operation: null, transaction: call.data } }));
+    }
     if (call?.extra !== 'broadcastTx') return undefined;
     const tx = call.data.response.data.transaction;
-    return tx.content.nonce === nextNonce(tx.content.from) ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
+    if (enforceSignatureDomain && !signatureValidForCurrentDomain(tx)) return reply({ result: 400, response: 'TEST-signature-domain-mismatch' });
+    if (tx.content.nonce !== nextNonce(tx.content.from)) return reply({ result: 400, response: 'TEST-nonce-not-next' });
+    appliedBlocks.set(tx.hash, currentBlock);
+    return undefined;
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
@@ -140,7 +169,8 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     const timestamp = blockStamps.get(number) ?? Math.floor(clock.now() / 1000);
     blockStamps.set(number, timestamp);
     Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    const ordered = [...node.applied.values()].filter((tx) => node.blockOf(tx) === number).map((tx) => tx.hash);
+    Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: ordered });
     return answer;
   };
   // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce and a balance.
@@ -150,10 +180,20 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     // A held hash reads as the scripted node reads a transaction it never applied, while it stays applied.
     if (message === 'getTransactionStatus' && heldInclusions.has(data?.hash)) return reply(ok({ state: 'unknown' }));
     if (message === 'getTxByHash' && heldInclusions.has(data?.hash)) return reply({ result: 400, response: 'error' });
+    if (message === 'getNetworkInfo' && currentFork !== null) {
+      return reply(ok({ forks: { osDenomination: { activated: true }, signatureDomain: structuredClone(currentFork) }, chainId: currentChainId }));
+    }
+    if (message === 'getLastBlockNumber' && currentBlock > APPLIED_BLOCK) return reply(ok(currentBlock));
     if (message === 'getBlockByNumber' && data.blockNumber > 0) return reply(blockAt(data.blockNumber));
     if (message === 'getAddressNonce') return reply(ok(nonceOf(data.address)));
     if (message === 'getAddressInfo') return reply(ok({ balance: BALANCE_OS }));
     return undefined;
+  };
+  const setSignatureDomain = (fork, nextChainId = currentChainId, { nextBlock } = {}) => {
+    currentFork = structuredClone(fork);
+    currentChainId = nextChainId;
+    if (nextBlock !== undefined) currentBlock = nextBlock;
+    else if (fork?.activated === true && Number.isSafeInteger(fork.activationHeight) && fork.activationHeight > currentBlock) currentBlock = fork.activationHeight;
   };
   const replayed = node.intercept;
   Object.defineProperty(node, 'intercept', { value: async (row) => (await replayed(row)) ?? own(row), writable: false });
@@ -269,5 +309,5 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   const holdInclusion = (hash) => { heldInclusions.add(hash); };
   const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
   return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, nextNonce, holdInclusion, releaseInclusion,
-    close });
+    setSignatureDomain, close });
 }
