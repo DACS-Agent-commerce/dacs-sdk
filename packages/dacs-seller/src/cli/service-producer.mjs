@@ -30,7 +30,9 @@ const SAMPLE_PURCHASES = Object.freeze([
 /**
  * Resolves the deliverable producer for `service`, with `producerClaim` as the report's producer. `{ kind: 'fixed-text', text }`
  * answers `text` for every purchase. `{ kind: 'text-module', modulePath }` imports the module once and calls its default export
- * with a copy of `{ agreement, listing, settlementId }` for each purchase. Loading checks that `modulePath` is absolute, that the
+ * with a copy of `{ agreement, listing, settlementId }` for each purchase, and possibly more than once for one purchase. To work
+ * out the report size, `listing publish`, `doctor` and every `start` also call it with two sample purchases nobody made, so the
+ * export must have no side effects: save no order, use up no licence and make no network call. Loading checks that `modulePath` is absolute, that the
  * module imports and that its default export is a function. The producer refuses, at each call, a result that is a promise or
  * not bounded text (createDevnetPurchasedReportProducer). Rejects TypeError for another kind, a relative path or a default
  * export that is not a function, and the import's own error for a module that does not load.

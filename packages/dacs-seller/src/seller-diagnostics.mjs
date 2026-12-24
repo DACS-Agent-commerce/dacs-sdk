@@ -83,6 +83,8 @@ const CONTEXT_VALUES = Object.freeze({
     'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
   reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent',
     'address-in-use', 'not-permitted', 'address-not-available', 'other'],
+  // What to do when the published Listing's report size is not the configured service's.
+  hint: ['restore-published-service', 'publish-with-new-listing-id'],
 });
 // Context reported as a positive integer: a ledger line, and sizes reported on listing_too_large and service_report_size_mismatch.
 const POSITIVE_INTEGERS = ['ledgerLine', 'unsignedBytes', 'signedBytes', 'limitBytes', 'declaredBytes', 'measuredBytes'];

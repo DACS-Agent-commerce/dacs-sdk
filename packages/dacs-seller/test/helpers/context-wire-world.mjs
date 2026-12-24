@@ -35,7 +35,8 @@ export function presentationFor(presenter, nonce, at) {
 
 // `admissionStopped` is the stop check of the world's admission transaction (never stopped by default); the route's own is `state.stop`.
 export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
-  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles, expectedSizeBytes });
+  // `expectedSizeBytes: null` makes a Listing without a size.
+  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles, expectedSizeBytes: expectedSizeBytes ?? undefined });
   const { state, calls, agent, buyer, seller, other } = w;
   const now = () => state.time;
   state.mono = 0;

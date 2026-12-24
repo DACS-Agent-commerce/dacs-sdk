@@ -1025,7 +1025,7 @@ test('doctor treats an unpublished Listing as not yet applicable, a recorded but
 });
 
 test('doctor fails a confirmed Listing with a missing or mismatched report size and checks text-module services the same way as publish', async (t) => {
-  // An old Listing published without expectedSizeBytes gives a clear named reason saying to publish a new version.
+  // A Listing without a size takes no orders, so the advice is a new listingId; a size that differs says to restore the service first.
   const missingSize = await runnerWorld(t, { listing: { alter(draft) { delete draft.offering.deliverable.expectedSizeBytes; } } });
   const missingRun = await listingRun(missingSize);
   assert.equal(shown(missingRun.check('listing')), 'FAIL listing_expected_size_mismatch{missing-size}');
@@ -1035,7 +1035,7 @@ test('doctor fails a confirmed Listing with a missing or mismatched report size 
   const wrongSize = await runnerWorld(t, { listing: { alter(draft) { draft.offering.deliverable.expectedSizeBytes = 1024; } } });
   const wrongRun = await listingRun(wrongSize);
   assert.equal(shown(wrongRun.check('listing')), 'FAIL listing_expected_size_mismatch');
-  assert.match(wrongRun.output, /hint=publish-with-new-listing-id/);
+  assert.match(wrongRun.output, /hint=restore-published-service/);
   assert.equal(doctorExitCode(wrongRun.passed), 1);
 
   const changedText = await runnerWorld(t, { origin: 'local-stages' });
@@ -1055,6 +1055,7 @@ test('doctor fails a confirmed Listing with a missing or mismatched report size 
   const mismatchRun = await listingRun(modWorld);
   assert.equal(shown(mismatchRun.check('listing')), 'FAIL service_report_size_mismatch{service.expectedSizeBytes}');
   assert.match(mismatchRun.output, new RegExp(`declaredBytes=${declaredWrong}`));
+  assert.match(mismatchRun.output, /hint=restore-published-service/);
   assert.match(mismatchRun.output, new RegExp(`measuredBytes=${modWorld.built.listing.offering.deliverable.expectedSizeBytes}`));
 
   const varyingMod = join(modWorld.parent, 'doctor-varying.mjs');

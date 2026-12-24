@@ -416,8 +416,8 @@ test('start refuses a Listing missing or differing in expectedSizeBytes and chec
   const missingRefusal = await refusalOf(startHost(missingWorld));
   assert.equal(missingRefusal.code, 'listing_expected_size_mismatch');
   assert.equal(missingRefusal.detail, 'missing-size');
-  assert.match(missingRefusal.message, /publish a new/i);
-  assert.deepEqual(sellerDiagnostic(missingRefusal.code, missingRefusal), { code: 'listing_expected_size_mismatch', detail: 'missing-size' });
+  assert.match(missingRefusal.message, /publish with a new listingId/);
+  assert.deepEqual(sellerDiagnostic(missingRefusal.code, missingRefusal), { code: 'listing_expected_size_mismatch', detail: 'missing-size', hint: 'publish-with-new-listing-id' });
   assert.deepEqual(journalsIn(missingWorld.dataDirectory), []);
 
   const wrongWorld = await startWorld(t, { listing(listing) {
@@ -427,6 +427,8 @@ test('start refuses a Listing missing or differing in expectedSizeBytes and chec
   } });
   const wrongRefusal = await refusalOf(startHost(wrongWorld));
   assert.equal(wrongRefusal.code, 'listing_expected_size_mismatch');
+  assert.equal(wrongRefusal.hint, 'restore-published-service');
+  assert.match(wrongRefusal.message, /restore the text or module this Listing was published with/);
   assert.deepEqual(journalsIn(wrongWorld.dataDirectory), []);
 
   // Text module checks in start: varying module without service.expectedSizeBytes is refused naming it; mismatched member names both numbers.
@@ -436,6 +438,7 @@ test('start refuses a Listing missing or differing in expectedSizeBytes and chec
   writeFileSync(varyingMod, `let n = 0; export default () => 's'.repeat(++n * 5);\n`);
   const missingMember = await refusalOf(startHost(modWorld, {}, { ...modConfig, service: { kind: 'text-module', modulePath: varyingMod } }));
   assert.equal(missingMember.code, 'service_report_size_required');
+  assert.equal(missingMember.hint, 'restore-published-service');
   assert.match(missingMember.message, /service\.expectedSizeBytes/);
   assert.deepEqual(journalsIn(modWorld.dataDirectory), []);
 
@@ -445,6 +448,7 @@ test('start refuses a Listing missing or differing in expectedSizeBytes and chec
   const declared = measured + 9;
   const mismatchMember = await refusalOf(startHost(modWorld, {}, { ...modConfig, service: { kind: 'text-module', modulePath: equalMod, expectedSizeBytes: declared } }));
   assert.equal(mismatchMember.code, 'service_report_size_mismatch');
+  assert.equal(mismatchMember.hint, 'restore-published-service');
   assert.match(mismatchMember.message, new RegExp(String(declared)));
   assert.match(mismatchMember.message, new RegExp(String(measured)));
   assert.deepEqual(journalsIn(modWorld.dataDirectory), []);

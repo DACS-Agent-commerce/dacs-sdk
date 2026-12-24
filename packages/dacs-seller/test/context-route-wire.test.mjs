@@ -383,7 +383,7 @@ async function seedAcceptedContext(w, request, { complete = false } = {}) {
   const challengeScopeHash = sellerContextScopeHash(sellerContextChallengeScope(request.scope));
   const presentationHash = sha256Hex(canonicalize(request.bundle));
   const attempt = w.challenges().attempt({ path: 'context', nonce: request.nonce, jobId: request.scope.jobId, buyer: request.scope.buyer, challengeScopeHash, presentationHash });
-  assert.equal(attempt.kind, 'owner');
+  assert.equal(attempt.kind, 'validate');
   const admittedSession = await w.agent.admitSessionPresentation({ jobId: request.scope.jobId, bundle: request.bundle, nonce: request.nonce });
   await w.admission.begin({ jobId: request.scope.jobId, buyer: request.scope.buyer, seller: w.seller.claim, listingPin: w.pin,
     contextScopeHash: sellerContextScopeHash(request.scope), nonce: request.nonce, presentationHash, owner: attempt.owner,
@@ -407,7 +407,7 @@ async function seedAcceptedContext(w, request, { complete = false } = {}) {
 }
 
 test('unusable inline delivery sizes refuse at context before consuming the challenge or starting any Vet write, while completed answers still replay and unfinished accepted attempts start no new Vet', async (t) => {
-  for (const [label, expectedSizeBytes] of [['no size', undefined], ['too small', 208], ['impossible size', 210], ['too large', 16385]]) {
+  for (const [label, expectedSizeBytes] of [['no size', null], ['too small', 208], ['impossible size', 210], ['too large', 16385]]) {
     const w = await contextWireWorld(t, { expectedSizeBytes });
     const { request, answer } = await refusedWith(w, {}, [409, 'unsupported_inline_delivery']);
     assert.equal(answer.body.message, EXPECTED_SIZE_REASON, label);
@@ -415,7 +415,7 @@ test('unusable inline delivery sizes refuse at context before consuming the chal
     assert.deepEqual([w.counts.vetWrites, w.counts.resolves, w.counts.agreementSignatures], [0, 0, 0], label);
   }
   // A context answer already completed before the check still replays unchanged via passive readback.
-  const completedWorld = await contextWireWorld(t, { expectedSizeBytes: undefined });
+  const completedWorld = await contextWireWorld(t, { expectedSizeBytes: null });
   const completedRequest = await completedWorld.startContext();
   const storedOutcome = await seedAcceptedContext(completedWorld, completedRequest, { complete: true });
   const replay = await completedWorld.post(completedRequest);
@@ -424,7 +424,7 @@ test('unusable inline delivery sizes refuse at context before consuming the chal
   assert.equal(completedWorld.counts.readbacks, 1);
   assert.deepEqual([completedWorld.counts.vetWrites, completedWorld.counts.resolves], [0, 0]);
   // An accepted attempt that did not finish starts no new Vet write and leaves its row for the sweep.
-  const unfinishedWorld = await contextWireWorld(t, { expectedSizeBytes: undefined });
+  const unfinishedWorld = await contextWireWorld(t, { expectedSizeBytes: null });
   const unfinishedRequest = await unfinishedWorld.startContext();
   await seedAcceptedContext(unfinishedWorld, unfinishedRequest, { complete: false });
   assert.equal(unfinishedWorld.rowOf().state, 'admitted');

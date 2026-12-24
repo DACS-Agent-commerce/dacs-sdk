@@ -171,10 +171,22 @@ stops before signing and asks for the optional `service.expectedSizeBytes` membe
 `seller.json`. If `service.expectedSizeBytes` is set and the worked-out size differs,
 `listing publish` refuses and names both numbers (`service_report_size_mismatch`).
 
-A published Listing with a missing or mismatched size fails `doctor` and `start` with
-`listing_expected_size_mismatch` and is never changed or republished automatically.
-`listing publish` does not replace a published Listing: publish with a new
-`listingId`, check it with `doctor`, and use its pin for purchases.
+`listing publish`, `doctor` and every `start` call the module's default export with two
+sample purchases that nobody made, and a real purchase may call it more than once. The
+module must therefore have no side effects: it saves no order, uses up no licence and
+makes no network call. It returns its text synchronously, and the same text each time it
+is called for the same purchase.
+
+When the configured text or module no longer gives the size the published Listing
+declares, `doctor` and `start` refuse with `listing_expected_size_mismatch` (or, for a
+`text-module`, one of the two `service_report_size_` codes) and
+`hint: restore-published-service`. First restore the text or module this Listing was
+published with and start again, so that open orders can be delivered. Use a new
+`listingId` only for new sales: `listing publish` never replaces a published Listing.
+
+A published Listing without a size takes no orders. It is refused with detail
+`missing-size` and `hint: publish-with-new-listing-id`: publish with a new `listingId`,
+check it with `doctor`, and use its pin for purchases.
 
 8. Publish the Listing. For the key of step 5, `listing publish` finds its
 Listing on testnet, checks that its terms are those of `seller.json`, reads it
@@ -2101,7 +2113,10 @@ signature held back right after it was made is reused, with no new signature,
 only while no CREATE is stored for the Listing.
 
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
-during an unfinished attempt), `service_report_size_required` (a `text-module`
+during an unfinished attempt, or the attempt was started by an earlier kit version that
+saved no report size, even though seller.json is unchanged; the attempt is kept and
+nothing is sent for it, so read its CREATE back or establish that the node never took
+it, then publish with a new `listingId`), `service_report_size_required` (a `text-module`
 service whose report size could not be worked out from samples needs
 `service.expectedSizeBytes` in `seller.json`), `service_report_size_mismatch`
 (declared `service.expectedSizeBytes` differs from the worked-out report size,
