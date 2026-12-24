@@ -85,6 +85,16 @@ test("after SDK preparation one gate pass runs optional qualify, then its fresh 
   assert.deepEqual(effects, PHASES.map(phase => [phase, true, false]), 'each effect ran in the same synchronous run as its last check');
 });
 
+test("a synchronous check is told the account number and the reference block of the transaction at its signature, and only the phase at each transmission", async t => {
+  const w = await gateWorld(t), told = [];
+  const pass = await openPass(w, { pass: { synchronousChecks: [step => { told.push(step); }] } });
+  const result = await pass.run(() => w.send());
+  assert.equal(result.success, true, JSON.stringify(result));
+  const { nonce, reference_block: referenceBlock } = w.node.confirms[0].content;
+  assert.ok(Number.isSafeInteger(nonce) && Number.isSafeInteger(referenceBlock), 'the signed content names both');
+  assert.deepEqual(told, [{ phase: 'sign', nonce, referenceBlock }, { phase: 'confirmTx' }, { phase: 'broadcastTx' }]);
+});
+
 test("a barrier inside qualify flips the hold or replaces currentLocal: a refusal at the signature leaves signer 0; a refusal at transmission transmits 0, keeps the signed bytes and reports not_dispatched", async t => {
   const flips = {
     hold: { code: 'profile_not_admitted', flip: () => setPurchaseAdmission('held') },
