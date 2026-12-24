@@ -154,6 +154,25 @@ test('when nothing proves the earlier program ended, the buyer approves the same
   await complete(world, purchase, node, HALFWAY);
 });
 
+test('a program that needs a fresh approval at agreement-signing receives approval_renewal_required from agreementSubmit and protocolRecheck', async (t) => {
+  const setup = await firstProgram(t), { node } = setup, purchase = await prepareCompletedPurchase(setup.world);
+  await run(setup.world, purchase);
+  const agreementSignature = signAsBuyer(setup.world, purchase.planned.request.agreementMessage);
+  await setup.world.close();
+  await heldBeforeReboot(t, setup, purchase);
+  const world = await openProgram(t, setup), sent = node.broadcasts.length;
+  await assert.rejects(world.service.agreementSubmit({ ...requestOf(purchase), agreementSignature }), { code: RENEWAL });
+  await assert.rejects(world.service.protocolRecheck(requestOf(purchase)), { code: RENEWAL });
+  assert.deepEqual(sellerRequestsOf(world), [], 'the seller was asked for nothing');
+  assert.deepEqual([world.approver.seen.length, node.broadcasts.length], [0, sent], 'nothing was signed or sent on the chain');
+  const { status, state: { protocol } } = savedOperation(world, purchase.operationId);
+  assert.deepEqual([status, protocol.stage], ['agreement_pending', 'agreement-signing']);
+  const { challengeId, message } = await world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });
+  await world.service.approve({ ...requestOf(purchase), challengeId, signature: signAsBuyer(world, message) });
+  await submitCompletedAgreement(world, purchase);
+  await payAndFinish(world, purchase, node);
+});
+
 test('a program that needs a fresh approval keeps an Agreement the seller committed to payable', async (t) => {
   const setup = await firstProgram(t), { node, fixture } = setup, purchase = await prepareCompletedPurchase(setup.world);
   await setup.world.close();
@@ -166,9 +185,11 @@ test('a program that needs a fresh approval keeps an Agreement the seller commit
   await submitCompletedAgreement(first, purchase);
   await first.close();
   await heldBeforeReboot(t, setup, purchase);
-  const world = await openProgram(t, setup);
-  await world.service.agreementSubmit(requestOf(purchase));
-  await world.service.protocolRecheck(requestOf(purchase));
+  const world = await openProgram(t, setup), sent = node.broadcasts.length;
+  await assert.rejects(world.service.agreementSubmit(requestOf(purchase)), { code: RENEWAL });
+  await assert.rejects(world.service.protocolRecheck(requestOf(purchase)), { code: RENEWAL });
+  assert.deepEqual(sellerRequestsOf(world), [], 'the seller was asked for nothing');
+  assert.deepEqual([world.approver.seen.length, node.broadcasts.length], [0, sent], 'nothing was signed or sent on the chain');
   const { status, state: { protocol } } = savedOperation(world, purchase.operationId);
   assert.deepEqual([status, protocol.stage, protocol.sellerReceipt], ['agreement_pending', 'agreement-anchored', undefined], 'the commitment is not saved without its receipt');
   const { challengeId, message } = await world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });

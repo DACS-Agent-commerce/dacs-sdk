@@ -2127,7 +2127,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const prior = unknownContextId(operation.state.protocol);
     if (prior === null) throw new OperationError('invalid_state', 'accept the seller context first; no Agreement was planned or signed');
     try { await sessionContextAcceptOnce(operation, { reaskOf: prior }); }
-    catch (error) { if (unknownContextId(stored()) === null || unknownContextId(stored()) === prior) throw error; }
+    catch (error) { if (error?.code === 'approval_renewal_required' || unknownContextId(stored()) === null || unknownContextId(stored()) === prior) throw error; }
     const asked = stored().contextAcceptance?.resolved;
     if (!asked) throw new OperationError('invalid_state', 'the seller context is still not established; no Agreement was planned or signed');
     return asked;
@@ -2382,7 +2382,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const refusal = verified.refusal ?? (await proposalResultGate.save({ result: verified.result })).refusal;
       return refusal ? { pending: refusal } : {};
     } catch (error) {
-      if (error instanceof StaleProtocolCheck) throw error;
+      if (error instanceof StaleProtocolCheck || error?.code === 'approval_renewal_required') throw error;
       if (error instanceof SellerRefusedError) return {};
       return { pending: [error?.code, error?.answerCode ?? error?.cause?.code, String(error?.message ?? error)].filter(Boolean).join(': ') };
     }
@@ -2534,7 +2534,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       commitAnswer = await sellerFor({ get: () => current, set: (next) => { current = next; } }).commit(current.terms.protocol.jobId, signedProjection === undefined ? {} : { signedProjection });
     } catch (error) {
-      if (error instanceof StaleProtocolCheck) throw error;
+      if (error instanceof StaleProtocolCheck || error?.code === 'approval_renewal_required') throw error;
       current = note(current, 'commit-request', error instanceof SellerRefusedError ? 'refused' : 'unavailable', error.message, {}, sellerFailureAttempt(error));
       // A held commit request is settled only by a recheck's replay, whose committed answer carries the seller receipt Pay needs.
       // Reading the chain here could save the commitment without that receipt, and no later step would ask for it again.
@@ -2563,6 +2563,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (projected && !p.agreement?.signedProjection) return { reason: 'no kept Agreement signed CREATE to repeat the seller commit request unchanged' };
     try { return { answer: await sellerFor({ get: () => operation, set: (next) => { operation = next; } }).commit(operation.terms.protocol.jobId, projected ? { signedProjection: p.agreement.signedProjection } : {}) }; }
     catch (error) {
+      if (error?.code === 'approval_renewal_required') throw error;
       return { reason: `the seller's commit answer could not be replayed (${error instanceof SellerRefusedError ? 'refused' : 'unavailable'}: ${String(error?.message ?? error).slice(0, 160)})` };
     }
   }
