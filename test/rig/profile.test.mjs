@@ -131,7 +131,7 @@ function refusal(reason) {
     assert.equal(error.reason, reason);
     assert.equal('cause' in error, false);
     assert.deepEqual(Object.keys(error).sort(), ['code', 'reason']);
-    assert.match(error.message, /^rig_profile_invalid \([a-z0-9_]+\)(?: (?:Keep|Regenerate) .*)?$/);
+    assert.equal(error.message, `rig_profile_invalid (${reason})`);
     return true;
   };
 }
@@ -472,8 +472,8 @@ test('assertPrivateChain and profile validation refuse public, mainnet, fixture,
   }
 });
 
-test('v3 and other unsupported versions are refused with migration hint in both modes', async t => {
-  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-v3-'));
+test('versions other than 4 are refused with profile_version_unsupported in both modes', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-ver-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const sample = buildProfile({ observedAt: Date.now() - 1000 });
   setOperatorEnv(t, sample.operator.b64);
@@ -487,11 +487,7 @@ test('v3 and other unsupported versions are refused with migration hint in both 
     await writeFile(file, sample.signDoc(doc, badVersion ?? 4), { mode: 0o600 });
     let calls = 0;
     for (const select of [withRigProfile, withRigRecovery]) {
-      assert.throws(() => select(file, () => { calls++; }, { write: () => { calls++; } }), error => {
-        refusal('profile_version_unsupported')(error);
-        assert.match(error.message, /Keep .*original SDK.*signed profile.*trusted pin.*state.*Regenerate .*rig profile as v4/);
-        return true;
-      });
+      assert.throws(() => select(file, () => { calls++; }, { write: () => { calls++; } }), refusal('profile_version_unsupported'));
     }
     assert.equal(calls, 0);
   }
@@ -637,7 +633,7 @@ test('every RigProfileFailure reason is exercised without leaking paths, keys, o
     ['signature_chain_invalid', () => parse({ ...file, signatureChainId: -1 })],
     ['signature_chain_mismatch', () => parse({ ...file, signatureChainId: file.signatureChainId + 1 })],
     ['block_two_hash_invalid', () => parse({ ...file, blockTwoHash: marker })],
-    ['activation_height_missing', () => { const d = structuredClone(file); delete d.signatureDomainActivationHeight; return parse(d); }],
+    ['profile_shape_invalid', () => { const d = structuredClone(file); delete d.signatureDomainActivationHeight; return parse(d); }],
     ['activation_height_invalid', () => parse({ ...file, signatureDomainActivationHeight: -1 })],
     ['activation_height_mismatch', () => loadRigProfile(filePath, { hash: sample.hash, networkInfo: { chainId: 7, forks: { signatureDomain: { activated: true, activationHeight: 6 } } } })],
     ['network_chain_invalid', () => rigSignatureDomain({ chainId: 'bad', forks: {} })],

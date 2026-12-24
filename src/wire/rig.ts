@@ -31,7 +31,7 @@ export type RigProfileFailure =
   | "utf8_invalid" | "json_invalid" | "noncanonical" | "profile_shape_invalid" | "profile_version_unsupported"
   | "operator_key_missing" | "operator_key_invalid" | "operator_signature_invalid"
   | "digest_invalid" | "digest_mismatch" | "chain_invalid" | "signature_chain_invalid" | "signature_chain_mismatch" | "block_two_hash_invalid"
-  | "activation_height_missing" | "activation_height_invalid" | "activation_height_mismatch"
+  | "activation_height_invalid" | "activation_height_mismatch"
   | "network_chain_invalid" | "network_chain_mismatch" | "network_fork_invalid" | "network_fork_inactive" | "network_height_invalid"
   | "rpc_origins_invalid" | "seller_origins_invalid" | "directory_origins_invalid" | "policy_origins_invalid"
   | "enrollment_key_invalid" | "deployer_key_invalid" | "deployment_invalid" | "deployment_chain_mismatch"
@@ -44,9 +44,7 @@ export type RigProfileFailure =
 export class RigProfileError extends Error {
   readonly code = "rig_profile_invalid";
   constructor(readonly reason: RigProfileFailure) {
-    const hint = reason === "profile_version_unsupported" || reason === "activation_height_missing"
-      ? " Keep the original SDK, signed profile, trusted pin and state. Resolve outstanding work there before migrating. Regenerate the signed rig profile as v4, then create fresh enrollment and state." : "";
-    super(`rig_profile_invalid (${reason})${hint}`);
+    super(`rig_profile_invalid (${reason})`);
   }
 }
 
@@ -188,12 +186,11 @@ function validate(file: unknown, now: number, operator: string | undefined, read
   check(publicKey(operator), "operator_key_invalid");
   const { signature, ...body } = file;
   check(verifies(signature, "dacs-rig-profile:v4\n" + canonicalize(body), Buffer.from(operator, "base64url")), "operator_signature_invalid");
-  check(Object.hasOwn(body, "signatureDomainActivationHeight"), "activation_height_missing");
-  const { chain, signatureChainId, signatureDomainActivationHeight, blockTwoHash, enrollmentAttestationKey } = body;
-  check(isUint(signatureDomainActivationHeight), "activation_height_invalid");
   check(hasKeys(body, ["kind", "version", "chain", "signatureChainId", "signatureDomainActivationHeight", "blockTwoHash",
     "rpcOrigins", "sellerOrigins", "directoryOrigins", "policyOrigins", "enrollmentAttestationKey", "deployerPublicKey",
     "deployment", "railRecord"]), "profile_shape_invalid");
+  const { chain, signatureChainId, signatureDomainActivationHeight, blockTwoHash, enrollmentAttestationKey } = body;
+  check(isUint(signatureDomainActivationHeight), "activation_height_invalid");
   check(hasKeys(chain, ["chainId", "genesisHash", "genesisDataHash"]) &&
     isHash(chain.genesisHash) && isHash(chain.genesisDataHash), "chain_invalid");
   const { chainId, genesisHash } = chain;

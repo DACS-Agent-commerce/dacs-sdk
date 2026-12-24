@@ -94,13 +94,6 @@ The ordinary wire entry point `@kynesyslabs/dacs/wire` exports only the read-onl
 
 All profile verification failures throw `RigProfileError` with `code === "rig_profile_invalid"` and a stable `reason`, without attaching filesystem, key, or parser error details.
 
-## Upgrading from profile versions 1 through 3
-
-Profile versions 1 through 3 are refused with `rig_profile_invalid (profile_version_unsupported)` in both `withRigProfile` and `withRigRecovery`.
-Earlier operator signatures do not cover `signatureDomainActivationHeight`, so editing a file by hand invalidates its signature.
-Finish outstanding work with the original SDK, signed profile, operator pin, and state before migrating.
-Then regenerate a version 4 profile with `scripts/rig/make-profile.mjs` to a new path, create fresh enrollment with `scripts/rig/make-enrollment.mjs`, and start with fresh state directories.
-
 ## Running the rig tests
 
 After building the SDK, run:
