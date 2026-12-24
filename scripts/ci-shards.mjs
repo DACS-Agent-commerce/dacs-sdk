@@ -125,6 +125,7 @@ export const WEIGHTS = {
     "cli-unit-restart.test.mjs": 9.5,
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
+    "commit-deliverable-check.test.mjs": 66,
     "commitment-receipt-budget.test.mjs": 3.8,
     "commitment-recovery.test.mjs": 50.7,
     "commitment-through-seller-restart.test.mjs": 2,
