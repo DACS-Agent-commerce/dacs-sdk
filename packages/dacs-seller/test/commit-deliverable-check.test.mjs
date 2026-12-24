@@ -567,6 +567,104 @@ test('a commitment retry with proof that nothing was signed is refused while mod
   }
 });
 
+// A job whose commitment CREATE was signed and withheld before any broadcast, over an anchor that keeps it. `anchor.failedReads` is how
+// many of the next reads of the withheld CREATEs fail, and `anchor.withheld` whether a good read lists the kept one; `resumeRetained`
+// makes that read too, and sends the kept CREATE only when it lists it. `resume(wrongReport)` sends a commitment request that carries the
+// one explicit resume of this world (`anchor.taken`: how often it was used), with a report of another size when `wrongReport`.
+async function withheldCommitment(t) {
+  const f = await commitmentFixture(t), anchor = { kept: null, withheld: true, failedReads: 0, sent: 0, taken: 0 };
+  const { deliverableProducer } = f.config, { publish } = f.native;
+  let wrong = false, agent = (await f.prepare()).agent;
+  f.config.deliverableProducer = (input) => ({ ...deliverableProducer(input), ...(wrong ? { extra: 'extra-resume-size' } : {}) });
+  f.native.withheldCreates = async () => {
+    if (anchor.failedReads > 0) { anchor.failedReads -= 1; throw new Error('TEST the withheld CREATEs cannot be read'); }
+    return anchor.withheld ? [{ logicalAddress: anchor.kept.logicalAddress, artifactKind: anchor.kept.artifactKind }] : [];
+  };
+  f.native.publish = async (input) => {
+    assert.equal(anchor.kept, null, 'one commitment CREATE is signed');
+    anchor.kept = input;
+    throw new Error('TEST withheld before the broadcast');
+  };
+  f.native.resumeRetained = async ({ logicalAddress, currentAuthorization }) => {
+    assert.equal(currentAuthorization(), true);
+    const listed = (await f.native.withheldCreates()).some((candidate) => candidate.logicalAddress === logicalAddress);
+    if (!listed) throw Object.assign(new Error('TEST the kept CREATE is not proven withheld'), { code: 'resume_not_eligible' });
+    anchor.sent += 1;
+    anchor.withheld = false;
+    return publish(anchor.kept);
+  };
+  const admitResume = async () => { anchor.taken += 1; return Object.freeze({ jobId: JOB }); };
+  const request = (options) => agent.commit({ jobId: JOB }, { transport: { path: PATHS.commitments, check() {} }, ...options });
+  const reopen = async () => { agent.close(); agent = await f.open(); };
+  await reopen();
+  await assert.rejects(request(), (error) => error.code === 'seller_stopped' && error.cause === 'explicit_resume_required');
+  const signatures = protocolSignatures(f);
+  return { anchor, reopen, resume: (wrongReport) => { wrong = wrongReport; return request({ admitResume }); },
+    assertUnsent: (taken) => assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [0, taken, signatures], `nothing was signed or sent, and the resume was used ${taken} times`),
+    assertSentOnce: () => assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [1, 1, signatures], 'the resume was used once, and the kept CREATE was sent once and not signed again') };
+}
+const resumeRefusedForReport = (error) => error.code === 'seller_stopped' && error.status === 503 && error.cause === 'deliverable_unavailable'
+  && error.message.startsWith('explicit_resume_refused: deliverable_unavailable: ');
+// The operator lines of refused requests, and those of an open order's report, which the seller's own later check of it writes too.
+const linesStarting = (lines, start) => lines.filter((line) => line.startsWith(start) && line.includes(`"jobId":"${JOB}"`));
+const refusalLines = (lines) => linesStarting(lines, 'seller-deliverable: {'), openOrderLines = (lines) => linesStarting(lines, 'seller-deliverable: open order ');
+
+test('a commitment resume is refused while the report is wrong and the withheld CREATEs cannot be read: nothing is signed or sent and the resume stays unused; once the report is right the same resume sends the kept CREATE once', async (t) => {
+  const lines = captureDiagnosticLines(t), w = await withheldCommitment(t);
+  w.anchor.failedReads = 1;
+  await assert.rejects(w.resume(true), resumeRefusedForReport);
+  assert.equal(w.anchor.failedReads, 0, 'the read failed once; the next one is good');
+  w.assertUnsent(0);
+  await waitForDiagnostic(lines, () => refusalLines(lines).length > 0);
+  assert.equal(refusalLines(lines).length, 1, 'the operator is told of the refusal once');
+  assert.match(refusalLines(lines)[0], /"detail":"size-mismatch"/);
+
+  assert.equal((await w.resume(false)).status, 'committed');
+  w.assertSentOnce();
+  assert.equal((await w.resume(false)).status, 'committed');
+  w.assertSentOnce();
+});
+
+test('a failed read of the withheld CREATEs refuses a commitment resume only together with a wrong report: with the right report the resume sends the kept CREATE once', async (t) => {
+  const w = await withheldCommitment(t);
+  w.anchor.failedReads = 1;
+  await assert.rejects(w.resume(true), resumeRefusedForReport);
+  w.assertUnsent(0);
+  w.anchor.failedReads = 1;
+  assert.equal((await w.resume(false)).status, 'committed');
+  assert.equal(w.anchor.failedReads, 0, 'the read failed before the resume went on');
+  w.assertSentOnce();
+});
+
+test('for a commitment CREATE that may have been sent, a wrong report refuses the resume while the read fails; a read that lists nothing withheld only tells the operator, and the resume goes on to the anchor, which sends nothing', async (t) => {
+  const lines = captureDiagnosticLines(t), w = await withheldCommitment(t);
+  w.anchor.withheld = false;
+  w.anchor.failedReads = 1;
+  await assert.rejects(w.resume(true), resumeRefusedForReport);
+  w.assertUnsent(0);
+  await assert.rejects(w.resume(true), (error) => error.code === 'resume_not_eligible');
+  w.assertUnsent(1);
+  await waitForDiagnostic(lines, () => openOrderLines(lines).length > 0);
+  assert.equal(refusalLines(lines).length, 1, 'only the request whose read failed was refused for the report');
+  assert.equal(openOrderLines(lines).length, 1, 'the operator is told of the open order\'s report once');
+  assert.match(openOrderLines(lines)[0], /deliverable check failed; correct the service module.*"detail":"size-mismatch"/);
+});
+
+test('across restarts, a commitment resume stays refused and unused while the report is wrong and the withheld CREATEs cannot be read, and goes through once after the report is right', async (t) => {
+  const w = await withheldCommitment(t);
+  for (let start = 0; start < 2; start += 1) {
+    w.anchor.failedReads = 1;
+    await assert.rejects(w.resume(true), resumeRefusedForReport);
+    w.assertUnsent(0);
+    await w.reopen();
+  }
+  assert.equal((await w.resume(false)).status, 'committed');
+  w.assertSentOnce();
+  await w.reopen();
+  assert.equal((await w.resume(false)).status, 'committed');
+  w.assertSentOnce();
+});
+
 test('agreement hash or buyer signature mismatch refuses before signing and emits agreement-mismatch diagnostic', async (t) => {
   for (const kind of ['hash-mismatch', 'bad-buyer-signature']) {
     const lines = captureDiagnosticLines(t);

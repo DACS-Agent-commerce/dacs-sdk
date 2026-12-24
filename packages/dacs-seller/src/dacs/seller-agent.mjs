@@ -745,16 +745,20 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return runExplicitResume({ currentAuthorization: authorized, admit: admission.admit,
       resume: (action) => nativeArtifactAnchor.resumeRetained({ logicalAddress, artifactKind, explicit: action, currentAuthorization: authorized, expectedAgreementHash, expectedDeliveryBinding }) });
   }
-  // Whether the job holds a withheld CREATE of `artifactKind`; a failed read is false.
-  const withheldKind = async (jobId, artifactKind) => {
-    try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => candidate.artifactKind === artifactKind); } catch { return false; }
+  // Whether the job holds a withheld CREATE of `artifactKind`: true, false, or null when the read failed.
+  const readWithheldKind = async (jobId, artifactKind) => {
+    try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => candidate.artifactKind === artifactKind); } catch { return null; }
   };
-  // The deliverable check before an unused commitment resume. A CREATE proven never sent is refused while the report is wrong, before
-  // the resume is taken, so its proof stays unused. Otherwise (also after a failed read) it may have been sent: only the operator is told.
+  // As readWithheldKind, for the callers that use a resume only on a withheld CREATE they read: a failed read is false.
+  const withheldKind = async (jobId, artifactKind) => (await readWithheldKind(jobId, artifactKind)) === true;
+  // The deliverable check before an unused commitment resume. While the report is wrong, the resume of a CREATE read as withheld, or of
+  // one whose read failed, is refused before it is taken, so its proof stays unused. After a read that lists nothing withheld the CREATE
+  // may have been sent: only the operator is told. While the report is right a failed read refuses nothing here: the anchor's resume
+  // reads the CREATE itself and sends nothing it cannot prove withheld.
   async function checkDeliverableBeforeResume(jobId, agreement) {
     if (!nativeProfile || !deliverableProducer || !unusedResumeFor(COMMITMENT_PATHS)) return;
-    const neverSent = await withheldKind(jobId, 'FinalityCommitmentRecord');
-    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: !neverSent }); } catch (error) { if (neverSent) throw refuseResume(error); }
+    const notWithheld = (await readWithheldKind(jobId, 'FinalityCommitmentRecord')) === false;
+    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: notWithheld }); } catch (error) { if (!notWithheld) throw refuseResume(error); }
   }
   // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
   // A job whose settlement credit is contested keeps its own failure: no resume can send for it.

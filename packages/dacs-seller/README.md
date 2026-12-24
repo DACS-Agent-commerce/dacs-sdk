@@ -186,7 +186,8 @@ logs an operator diagnostic once per failure state so the module can be correcte
 open order delivered. A commitment that was signed but provably never sent is checked
 again before a buyer's explicit resume sends it: while the report is wrong the resume is
 refused (`seller_stopped`, cause `deliverable_unavailable`) and not used up, so the buyer
-can ask again once the module is corrected.
+can ask again once the module is corrected. The same holds while the seller cannot read
+whether that commitment was withheld.
 The module must therefore have no side effects: it saves no order, uses up no licence
 and makes no network call. It returns its text synchronously, and the same text each
 time it is called for the same purchase. A module whose size changes between commitment
