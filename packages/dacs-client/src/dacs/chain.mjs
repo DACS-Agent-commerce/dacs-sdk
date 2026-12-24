@@ -249,8 +249,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
 
   // Exact account nonce. Errors propagate (never coerced to 0) so an
   // unavailable node cannot masquerade as "nothing was broadcast".
-  async function getAddressNonce(address) {
-    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) });
+  async function getAddressNonce(address, { signal } = {}) {
+    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) }, { signal });
     return nonceFromNode(response);
   }
 
