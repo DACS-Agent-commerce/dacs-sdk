@@ -301,10 +301,17 @@ export function assertRigWrite(): void {
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
   check(!activeRig() || activeRig()?.hash === rig.hash, "profile_mismatch");
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
-  const selection = Object.freeze({ profile: rig, assertNetwork: (info: unknown) => assertRigNetwork(rig, info),
-    committedInclusion: (status: unknown, blockNumber: number) => committedInclusion(rig, status, blockNumber),
-    validStatusReply,
-    assertWrite: assertRigWrite, assertPrivateChain, readEvidence, stampEvidence });
+  const own = () => check(activeRig() === rig, "profile_mismatch");
+  const selection = Object.freeze({
+    profile: rig,
+    assertNetwork: (info: unknown) => { own(); assertRigNetwork(rig, info); },
+    committedInclusion: (status: unknown, blockNumber: number) => { own(); return committedInclusion(rig, status, blockNumber); },
+    validStatusReply: (reply: unknown) => { own(); return validStatusReply(reply); },
+    assertWrite: () => { own(); assertRigWrite(); },
+    assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },
+    readEvidence: <R>(record: R) => { own(); return readEvidence(record); },
+    stampEvidence: <R extends object>(record: R) => { own(); check(!rig.readOnly, "read_only"); return stampEvidence(record); },
+  });
   return Promise.resolve().then(() => rigScope.run(selection, run, rig));
 }
 

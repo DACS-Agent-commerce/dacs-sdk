@@ -642,3 +642,64 @@ test('evidence stamping and reading keep TP-1 and distinct rig profiles strictly
     assert.throws(() => readEvidence(stampedA), /network_profile_mismatch/);
   }, quiet);
 });
+
+test('a retained selection refuses every method after its scope ends or inside another scope', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-selection-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sharedOperator = keyPair();
+  const a = buildProfile({ operator: sharedOperator, observedAt: Date.now() - 1000 });
+  const b = buildProfile({ operator: sharedOperator, observedAt: Date.now() - 1000 });
+  const fileA = join(dir, 'a.json');
+  const fileB = join(dir, 'b.json');
+  await writeFile(fileA, a.bytes, { mode: 0o600 });
+  await writeFile(fileB, b.bytes, { mode: 0o600 });
+  setOperatorEnv(t, sharedOperator.b64);
+
+  const plain = { jobId: 'job-1' };
+  const status = { state: 'included', blockNumber: 1, resultCommittedInBlock: 2 };
+  const reply = { result: 200, response: {}, extra: '', require_reply: false };
+  const stampedA = await withRigProfile(fileA, () => stampEvidence(plain), quiet);
+  const stampedB = await withRigProfile(fileB, () => stampEvidence(plain), quiet);
+
+  let readOnlySel;
+  await withRigRecovery(fileA, () => {
+    readOnlySel = wire.selectedRig();
+    assert.equal(readOnlySel.profile.readOnly, true);
+    assert.throws(() => readOnlySel.assertWrite(), refusal('read_only'));
+    assert.throws(() => readOnlySel.stampEvidence(plain), refusal('read_only'));
+    assert.deepEqual(readOnlySel.readEvidence(stampedA), plain);
+    assert.doesNotThrow(() => readOnlySel.assertNetwork(a.networkInfo));
+    assert.equal(readOnlySel.committedInclusion(status, 1), true);
+    assert.equal(readOnlySel.validStatusReply(reply), true);
+    assert.doesNotThrow(() => readOnlySel.assertPrivateChain(a.body.chain.genesisHash, 7));
+  }, quiet);
+
+  const assertAllRefused = evidence => {
+    assert.throws(() => readOnlySel.assertWrite(), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.stampEvidence(plain), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.readEvidence(evidence), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.readEvidence(stampedA), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.assertNetwork(a.networkInfo), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.committedInclusion(status, 1), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.validStatusReply(reply), refusal('profile_mismatch'));
+    assert.throws(() => readOnlySel.assertPrivateChain(a.body.chain.genesisHash, 7), refusal('profile_mismatch'));
+  };
+
+  // After its scope ends (TP-1 context)
+  assertAllRefused(plain);
+
+  // Inside another profile's write scope
+  await withRigProfile(fileB, () => {
+    assertAllRefused(stampedB);
+  }, quiet);
+
+  // Inside the same profile's write scope (different access mode)
+  let writeSel;
+  await withRigProfile(fileA, () => {
+    writeSel = wire.selectedRig();
+    assert.deepEqual(writeSel.stampEvidence(plain), stampedA);
+    assertAllRefused(stampedA);
+  }, quiet);
+  assert.throws(() => writeSel.stampEvidence(plain), refusal('profile_mismatch'));
+  assert.throws(() => writeSel.assertWrite(), refusal('profile_mismatch'));
+});
