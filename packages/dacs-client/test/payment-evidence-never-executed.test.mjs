@@ -426,6 +426,105 @@ test('height failures keep the write held: stop between mark and height, lower h
   assert.deepEqual(await r.state(), PENDING, 'reorged chain with different closing block hash stays held');
 });
 
+/**
+ * A second node of the same chain, `blocks` behind it, that has seen nothing of the wallet. `answers(message, count)` tells which reads it
+ * answers, where `count` numbers the reads of that message from 1; the chain itself answers all others.
+ */
+function nodeBehind(chain, blocks, answers = () => true) {
+  const late = evidenceChain({ head: chain.head - blocks }), counts = {};
+  chain.reply = async (message, data) => {
+    counts[message] = (counts[message] ?? 0) + 1;
+    return answers(message, counts[message]) ? late.handle({ method: 'nodeCall', params: [{ message, data }] }) : undefined;
+  };
+  return late;
+}
+const closedMark = async wallet => (await wallet.reservation()).active?.signed.closed;
+
+for (const blocks of [17, 40]) {
+  test(`a closing block read from a node ${blocks} blocks behind is not saved, and a write executed in the last block it could be is never called over by that node`, async () => {
+    const r = await signedOnce({ before: dropped });
+    r.chain.head = REFERENCE + 10;
+    r.chain.land(r.kept.txHash);
+    assert.equal(r.chain.head, CLOSE_AT);
+    // Only the head that allows the closing is read from the chain; everything after it comes from the node that is behind.
+    const late = nodeBehind(r.chain, blocks, (message, count) => message !== 'getLastBlockNumber' || count > 1);
+    assert.deepEqual(await r.state(), PENDING);
+    assert.match(causeText(r.wallet.causes.at(-1)), new RegExp(`the node is at block ${CLOSE_AT - blocks}, behind block ${CLOSE_AT}`));
+    assert.deepEqual(await closedMark(r.wallet), { block: null }, 'the mark is saved, the block is not');
+    late.head = CLOSE_AT - blocks + 16;
+    assert.deepEqual([await r.state(), await outcome(r.sign('b')), await closedMark(r.wallet)], [PENDING, 'signer_lane_busy', { block: null }], '16 blocks later on that node');
+    r.chain.reply = () => {};
+    assert.deepEqual([await r.state(), (await r.wallet.reservation()).active, r.counts()], [{ state: 'applied' }, null, { signatures: 1, sends: 1 }], 'once the node caught up');
+  });
+
+  test(`a stop between the closing mark and its block leaves the saved reference block to decide: a node ${blocks} blocks behind closes nothing, and one that catches up does`, async () => {
+    const journal = memoryJournal(), r = await signedOnce({ before: dropped, journal });
+    // Sent under a later reference block than it was signed with, marked closed, and stopped there.
+    const noted = await r.wallet.reservations.noteReferenceBlock(await r.wallet.reservation(), REFERENCE + 3), closeAt = CLOSE_AT + 3;
+    await r.wallet.reservations.closeSigned(noted);
+    const restarted = evidenceAdapter({ chain: r.chain, journal, approval: r.wallet.approval }), state = () => restarted.adapter.readTransactionState(r.kept);
+    r.chain.head = closeAt;
+    const late = nodeBehind(r.chain, blocks);
+    for (const head of [closeAt - blocks, closeAt - blocks + 16, closeAt - 1]) {
+      late.head = head;
+      assert.deepEqual([await state(), await closedMark(restarted)], [PENDING, { block: null }], `at block ${head}`);
+      assert.match(causeText(restarted.causes.at(-1)), new RegExp(`closing block ${head} is below block ${closeAt}`));
+    }
+    late.head = closeAt;
+    assert.deepEqual([await state(), (await closedMark(restarted)).block.number], [PENDING, closeAt]);
+    late.head = closeAt + 15;
+    assert.deepEqual(await state(), PENDING);
+    late.head = closeAt + 16;
+    assert.deepEqual([await state(), restarted.signatures, r.chain.broadcasts.length], [NEVER, 0, 1]);
+  });
+}
+
+test('a head below one the node answered before closes nothing and saves nothing, also when it is past the execution window', async () => {
+  const r = await signedOnce({ before: dropped });
+  r.chain.head = 150;
+  nodeBehind(r.chain, 17, (message, count) => message === 'getLastBlockNumber' && count > 1);
+  assert.deepEqual([await r.state(), await closedMark(r.wallet)], [PENDING, { block: null }], 'the second head is 133');
+  r.chain.reply = () => {};
+  r.chain.head = 149;
+  assert.deepEqual([await r.state(), await closedMark(r.wallet)], [PENDING, { block: null }]);
+  r.chain.head = 150;
+  assert.deepEqual([await r.state(), (await closedMark(r.wallet)).block.number], [PENDING, 150]);
+  r.chain.head = 166;
+  assert.deepEqual([await r.state(), r.counts()], [NEVER, { signatures: 1, sends: 1 }]);
+});
+
+test('the last reads of the proof do not count when they come from a node that is behind: the write stays held, and is applied once the node caught up', async () => {
+  const r = await signedOnce({ before: dropped });
+  r.chain.head = REFERENCE + 4;
+  // The write is executed in block 105. The node that is behind stays at block 104 and answers for the write and the account number.
+  const late = nodeBehind(r.chain, 0, message => ['getTransactionStatus', 'getTxByHash', 'getAddressNonce'].includes(message));
+  r.chain.land(r.kept.txHash);
+  r.chain.head = CLOSE_AT;
+  assert.deepEqual([await r.state(), (await closedMark(r.wallet)).block.number], [PENDING, CLOSE_AT]);
+  r.chain.head = OVER;
+  nodeBehind(r.chain, OVER - late.head, (message, count) => ['getTransactionStatus', 'getTxByHash', 'getAddressNonce'].includes(message) || (message === 'getLastBlockNumber' && count > 1));
+  assert.deepEqual([await r.state(), await outcome(r.sign('b')), settlements(r.wallet, 'released')], [PENDING, 'signer_lane_busy', 0]);
+  assert.match(causeText(r.wallet.causes.at(-1)), /the node is at block 104, behind block 127/);
+  r.chain.reply = () => {};
+  assert.deepEqual([await r.state(), r.counts()], [{ state: 'applied' }, { signatures: 1, sends: 1 }]);
+});
+
+test('a reservation ends on an unused number only with a closing block that ends the execution window of its saved reference blocks', async () => {
+  const r = await signedOnce({ before: dropped }), { journal, reservations } = r.wallet;
+  const marked = await reservations.closeSigned(await r.wallet.reservation()), { txHash, projectionText } = marked.active.signed;
+  const block = number => ({ number, hash: r.chain.blockHash(number) }), proof = { status: 'never-executed', txHash, projectionText, numberUsedBy: null };
+  await assert.rejects(reservations.recordClosingBlock(marked, block(CLOSE_AT - 1)), { code: 'signer_reservation_invalid' });
+  assert.deepEqual(await r.wallet.reservation(), marked, 'nothing is saved');
+  // A saved block below the window does not count either.
+  const [key] = [...journal.rows].find(([, row]) => row.active?.signed?.txHash === txHash), low = structuredClone(marked);
+  low.active.signed.closed = { block: block(CLOSE_AT - 1) };
+  await journal.put(key, low);
+  assert.equal(await outcome(reservations.retireNeverExecuted(low, proof)), 'signer_execution_unproven');
+  await journal.put(key, marked);
+  const closed = await reservations.recordClosingBlock(marked, block(CLOSE_AT));
+  assert.equal((await reservations.retireNeverExecuted(closed, proof)).active, null);
+});
+
 test('an expired write listed as failed after the proof within 5x room is never read as success, frees nothing twice, and leaves the replacement untouched', async () => {
   const r = await signedOnce({ before: dropped });
   r.chain.head = CLOSE_AT;

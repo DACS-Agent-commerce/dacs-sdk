@@ -1,15 +1,16 @@
 // Reads the chain back for one signed payment-evidence CREATE of the seller: that the chain executed exactly its bytes, or that it never
-// can. Every read goes through the adapter's bounded requests to the pinned node; nothing here signs, sends or stores.
+// can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
+// write is stored, in its reservation.
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { createDemosChainReader } from '../dacs/chain.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, readTransactionSignaturePrefix, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
-import { rpcEnvelope, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
+import { rpcEnvelope, storageWriteAccountNonce, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { hasKeys } from './payload-helpers.mjs';
-import { FATE_UNPROVEN, includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
+import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
 import { provenUsedNumberContent } from './used-number-proof.mjs';
 
 /** The chain answers that it has not seen the hash. */
@@ -35,9 +36,11 @@ export const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify
  *   NOT_EXECUTED for a hash the chain has not seen, READBACK_UNVERIFIED or another cause otherwise. With `verifyBlockSignature` the
  *   signature of `tx` must also verify in the form of the block that includes it;
  * - `verifyNeverExecuted(tx, closingBlock, signal)`: `proveNeverExecuted` for `tx`, counted from the saved closing block `{number, hash}`;
- * - `readConfirmedClosingBlock(signal)`: the last confirmed block as `{number, hash}`, read after a closing mark is saved.
+ * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closingBlock}` for the reservation `held` of `tx`, or null for an ended one.
+ *   Once the write had its fair chance and `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
+ *   last confirmed block and saves it with the mark. A head below one already answered is refused, and nothing is saved for it.
  */
-export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch }) {
+export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations, isBeingSent }) {
   // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
   // `ed25519_signature` and `attrs` beside the signed members; any other member refuses.
   function recordedAs(record, tx, blockNumber, status) {
@@ -122,8 +125,19 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   // The bounded reads of the pinned node the proof below makes.
   const chainReader = createDemosChainReader({ rpcUrl: pins.endpoint, network: pins.network, pinnedIdentity: pins.chainIdentity, timeoutMs: AUTHORITY_READ_DEADLINE_MS,
     fetchImpl: async (_url, { body, signal }) => Response.json(await post(JSON.parse(body), {}, signal)) });
+  // The highest head the node answered in this process. A lower answer is from a node that is behind: it may not have the block that
+  // executed a write yet, so its answers do not count.
+  let highestHead = 0;
+  function assertNotBehind(head) {
+    if (head < highestHead) throw refuse(FATE_UNPROVEN, new Error(`the node is at block ${head}, behind block ${highestHead}, which it reported before`));
+    highestHead = head;
+  }
   const fateReads = tx => ({
-    call: (message, data, signal) => post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal),
+    call: async (message, data, signal) => {
+      const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
+      if (message === 'getLastBlockNumber' && Number.isSafeInteger(answer?.response)) assertNotBehind(answer.response);
+      return answer;
+    },
     connection: async () => (await owner.getContext()).connectionId,
     transactionAt: (nonce, signal) => chainReader.findTransferAtNonce(signer, nonce, { ...NUMBER_SEARCH, signal }),
     failedMatches: record => failedMatches(record, tx),
@@ -150,14 +164,39 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   }
   const verifyNeverExecuted = (tx, closingBlock, signal) => proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, create: tx.content.data[1], closingBlock,
     address: signer, pins, reads: fateReads(tx), signal });
-  async function readConfirmedClosingBlock(signal) {
+  async function readHead(signal) {
     const head = await nodeRead('getLastBlockNumber', {}, signal);
     if (!Number.isSafeInteger(head) || head < 0) throw refuse(FATE_UNPROVEN, new Error('the last confirmed block number cannot be read'));
-    const block = await nodeRead('getBlockByNumber', { blockNumber: head }, signal);
+    assertNotBehind(head);
+    return head;
+  }
+  async function readConfirmedClosingBlock(signal) {
+    const head = await readHead(signal), block = await nodeRead('getBlockByNumber', { blockNumber: head }, signal);
     if (!isObject(block) || block.number !== head || block.status !== 'confirmed' || !SHA256_HEX.test(block.hash)) {
       throw refuse(FATE_UNPROVEN, new Error(`the closing block ${head} cannot be read as confirmed`));
     }
     return { number: head, hash: block.hash };
   }
-  return Object.freeze({ verifyExecution, verifyNeverExecuted, isRecordedFailed, readConfirmedClosingBlock });
+  // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
+  async function withClosingBlock(marked, signal) {
+    const recorded = await reservations.recordClosingBlock(marked, await readConfirmedClosingBlock(signal));
+    return { held: recorded, closingBlock: recorded.active.signed.closed.block };
+  }
+  async function closingStateFor(held, tx, readbackCode, signal) {
+    if (held === null) {
+      const saved = (await reservations.current(signer))?.closedBlocks?.[tx.hash];
+      return { held: null, closingBlock: saved ? { number: saved.number, hash: saved.hash } : null };
+    }
+    const { closed, referenceBlock = 0 } = held.active.signed;
+    if (closed !== undefined) return closed.block === null ? withClosingBlock(held, signal) : { held, closingBlock: closed.block };
+    const accountNonce = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
+    if (accountNonce === null) throw refuse(FATE_UNPROVEN, new Error('the account number cannot be read'));
+    if (accountNonce >= tx.content.nonce) return { held, closingBlock: null };
+    const notExecuted = readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
+    if (held.active.operation === 'native' || !notExecuted || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
+    const closableAt = Math.max(tx.content.reference_block, referenceBlock) + EXECUTION_WINDOW_BLOCKS, head = await readHead(signal);
+    if (head < closableAt) throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${closableAt} is confirmed; the chain is at ${head}`));
+    return withClosingBlock(await reservations.closeSigned(held), signal);
+  }
+  return Object.freeze({ verifyExecution, verifyNeverExecuted, closingStateFor });
 }

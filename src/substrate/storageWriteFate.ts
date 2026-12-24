@@ -20,7 +20,8 @@
 //             and must still be confirmed with the same number and hash). Every
 //             block of that range is read, the node must know nothing of the
 //             CREATE or show its record of a failed execution, the number read
-//             again last must still be unused, and the node build must be a
+//             again last must still be unused, the node's head read right after
+//             it must not be lower than before, and the node build must be a
 //             known rule at both the start and the end of the proof.
 // All of it is read over one connection.
 import { DacsError } from "../errors.js";
@@ -483,6 +484,11 @@ export async function proveNeverExecuted({
     }
     if ((await accountNumber()) !== before) {
       throw unproven("the account number changed during the proof");
+    }
+    // An unknown write and an unused number do not say how far the node has read, so its head is read again right after them.
+    const headAfter = await answered("getLastBlockNumber", {});
+    if (!isNonNegativeBlockNumber(headAfter) || headAfter < head) {
+      throw unproven(`the node is behind block ${head}, which it reported before; its last answer is ${String(headAfter)}`);
     }
     const buildAtEnd = await readKnownBuild(connection);
     if (buildAtEnd !== buildAtStart) {

@@ -38,6 +38,7 @@ import { isAbsolute, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertNoCallerSignatureDomain, savedSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
+import { EXECUTION_WINDOW_BLOCKS } from './storage-write-fate.mjs';
 
 const FORMAT = 'dacs-signer-reservation/v3';
 const KEY_ROOT = 'devnet/signer-reservation';
@@ -316,9 +317,16 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     });
   }
 
+  // The first block that can close these signed bytes, from the saved record alone: the last block in which the network can execute
+  // them, counted from the latest reference block they were signed or sent under.
+  function firstClosingBlock({ projectionText, referenceBlock = 0 }) {
+    const { reference_block: signedUnder = 0 } = JSON.parse(projectionText).content;
+    return Math.max(signedUnder, referenceBlock) + EXECUTION_WINDOW_BLOCKS;
+  }
   /**
    * Records the last confirmed block `{number, hash}` read after the closing mark was saved, once. Refuses an unmarked
-   * reservation, a native payment, a malformed block, or any attempt to replace or lower an already-saved closing block.
+   * reservation, a native payment, a malformed block, a block below the last one that can execute the bytes, or any attempt to
+   * replace or lower an already-saved closing block.
    */
   async function recordClosingBlock(reservation, block) {
     check(isClosingBlock(block), 'invalid closing block');
@@ -331,6 +339,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         if (existing.number === block.number && existing.hash === block.hash) return UNCHANGED;
         fail('signer_reservation_invalid', 'closing block already saved and cannot be replaced or lowered');
       }
+      const first = firstClosingBlock(active.signed);
+      check(block.number >= first, `closing block ${block.number} is below block ${first}, the last one that can execute the signed bytes`);
       return { ...active, signed: { ...active.signed, closed: { block: { number: block.number, hash: block.hash } } } };
     });
   }
@@ -399,7 +409,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const { txHash, projectionText, closed } = active.signed, usedBy = proof?.numberUsedBy;
       const proven = proof?.status === 'never-executed' && proof.txHash === txHash && proof.projectionText === projectionText && (usedBy === null || (isHex64(usedBy) && usedBy !== txHash));
       if (!proven) fail('signer_execution_unproven');
-      if (usedBy === null && !isClosingBlock(closed?.block)) fail('signer_execution_unproven', 'closing block required before retiring an unused account number');
+      const closingProven = isClosingBlock(closed?.block) && closed.block.number >= firstClosingBlock(active.signed);
+      if (usedBy === null && !closingProven) fail('signer_execution_unproven', 'a closing block that ends the execution window is required before retiring an unused account number');
       await settle(active.approvalId, active.approvalIntent, 'released', 'never-executed');
       return usedBy === null ? { [RETIRED_CLOSED]: { [txHash]: { ...closed.block, nonce: active.nonce } } } : SPENT;
     });

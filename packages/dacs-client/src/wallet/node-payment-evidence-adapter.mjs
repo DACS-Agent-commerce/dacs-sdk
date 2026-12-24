@@ -65,7 +65,6 @@ import { hasKeys } from './payload-helpers.mjs';
 import { storageFeeOs } from './signed-write-fees.mjs';
 import { createEvidenceReadback, isObject, NOT_EXECUTED, READBACK_UNVERIFIED, refuse, sameJson, SHA256_HEX } from './payment-evidence-readback.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
-import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN } from './storage-write-fate.mjs';
 
 const OPERATION = 'payment-evidence';
 const UNCERTAIN = 'signer_reservation_uncertain';
@@ -512,7 +511,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     });
   }
 
-  const { verifyExecution, verifyNeverExecuted, isRecordedFailed, readConfirmedClosingBlock } = createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch });
+  const { verifyExecution, verifyNeverExecuted, closingStateFor } = createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations,
+    isBeingSent: txHash => (activeSends.get(txHash) ?? 0) > 0 });
   // A caller that names only the hash gets the bytes and nonce of the reservation holding it; no reservation holds them otherwise.
   async function retainedFor({ txHash, signedTransaction, nonce }) {
     if (signedTransaction !== undefined) return { txHash, signedTransaction, nonce };
@@ -539,33 +539,6 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     await verifyExecution(tx, signal, { verifyBlockSignature: held === null });
     signal.throwIfAborted();
     if (held !== null) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
-  }
-  // Ensures an active reservation has its closing mark and closing block once the write had its fair chance; returns `{held, closingBlock}`.
-  async function closingStateFor(held, tx, readbackCode, signal) {
-    if (held === null) {
-      const saved = (await reservations.current(signer))?.closedBlocks?.[tx.hash];
-      return { held: null, closingBlock: saved ? { number: saved.number, hash: saved.hash } : null };
-    }
-    if (held.active.signed.closed !== undefined) {
-      if (held.active.signed.closed.block !== null) return { held, closingBlock: held.active.signed.closed.block };
-      const recorded = await reservations.recordClosingBlock(held, await readConfirmedClosingBlock(signal));
-      return { held: recorded, closingBlock: recorded.active.signed.closed.block };
-    }
-    const accountNonce = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
-    if (accountNonce === null) throw refuse(FATE_UNPROVEN, new Error('the account number cannot be read'));
-    if (accountNonce >= tx.content.nonce) return { held, closingBlock: null };
-    const notExecuted = readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
-    if (held.active.operation === 'native' || !notExecuted || (activeSends.get(tx.hash) ?? 0) > 0) {
-      throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
-    }
-    const latestRef = Math.max(tx.content.reference_block, held.active.signed.referenceBlock ?? 0);
-    const head = await nodeRead('getLastBlockNumber', {}, signal);
-    if (!Number.isSafeInteger(head) || head < latestRef + EXECUTION_WINDOW_BLOCKS) {
-      throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${latestRef + EXECUTION_WINDOW_BLOCKS} is confirmed; the chain is at ${String(head)}`));
-    }
-    const marked = await reservations.closeSigned(held);
-    const recorded = await reservations.recordClosingBlock(marked, await readConfirmedClosingBlock(signal));
-    return { held: recorded, closingBlock: recorded.active.signed.closed.block };
   }
   // Returns the proof that the retained bytes can never be executed, after the reservation holding them, if any, ended; throws the
   // missing part otherwise. The reservation is read before the chain, so one changed meanwhile, by a send for example, is kept.

@@ -208,6 +208,38 @@ describe("shared storage-write fate proof module", () => {
     }
   });
 
+  it("keeps the write held when the node's head after the last reads is lower than the one it reported before, or cannot be read", async () => {
+    for (const [after, proven] of [[END, true], [END + 1, true], [END - 1, false], [CLOSING, false], [null, false], ["127", false]] as const) {
+      let reads = 0;
+      const node = scriptedNode({ replies: { getLastBlockNumber: () => envelope(200, ++reads === 1 ? END : after) } });
+      const proof = substrate.proveNeverExecuted({
+        hash: HASH,
+        nonce: NONCE,
+        create: CREATE,
+        closingBlock: CLOSING_BLOCK,
+        address: ADDRESS,
+        pins: PINS,
+        reads: node.reads,
+        signal: new AbortController().signal,
+      });
+      if (proven) await expect(proof).resolves.toEqual({ numberUsedBy: null, sameLogicalAddress: false });
+      else {
+        await expect(proof).rejects.toMatchObject({
+          code: substrate.FATE_UNPROVEN,
+          cause: { message: `the node is behind block ${END}, which it reported before; its last answer is ${String(after)}` },
+        });
+      }
+      // The write, then its number, then the head: a node that is behind at either is still behind at the head.
+      expect(node.asked.slice(-(proven ? 5 : 4))).toEqual([
+        "getTransactionStatus",
+        "getTxByHash",
+        "getAddressNonce",
+        "getLastBlockNumber",
+        ...(proven ? ["getNetworkInfo"] : []),
+      ]);
+    }
+  });
+
   it("proves a used account number without reading getNetworkInfo or requiring a closing block", async () => {
     const node = scriptedNode({
       head: 1,
