@@ -3,7 +3,7 @@
 import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
-import { isProvenUnsignedAbsence, provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
+import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
@@ -45,7 +45,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash,
  * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`,
  * `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `retainedValidInVetMode`,
- * `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
+ * `signedNothing`, `snapshot`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
  * `runCreate`, `observe`, `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded`, `releaseRecordedUnsent`, `resumeGateKey`
  * and `approvalQueue`.
  * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted.
@@ -288,31 +288,37 @@ export async function withheldCreatesOf(anchor, { jobId }) {
   return found;
 }
 
-// Whether the key may have been asked for `logicalAddress`: the approval ledger names an approval of a write to it, or this anchor has no ledger to ask.
-const mayHaveBeenApproved = async (anchor, logicalAddress) => typeof anchor.approvedCreateRequests !== 'function'
-  || (await anchor.approvedCreateRequests()).some(({ request }) => request.content.logicalAddress === logicalAddress);
+// Whether the key may have been asked for a write to `logicalAddress`, kept in the row `retained` (null without one). An approval in the ledger
+// that names the address, or names none that can be read, may be of that write. Without a row, any decision or dispatch record that names the
+// address shows that its row is gone. A ledger that cannot say (it is missing or holds no decision, it names nothing of a row still at its
+// intent, or this anchor has none) was never written only while neither journal holds a row: publish saves its intent before the write is put
+// to a decision, so beside any row the ledger may be lost.
+async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
+  const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: retained?.stage === 'intent' }) ?? null;
+  const { sourceRows, walletRows } = await anchor.snapshot(), operationId = anchor.keyFor(logicalAddress);
+  if (decisions === null) return sourceRows.length + walletRows.length > 0;
+  if (!retained && sourceRows.some(([, record]) => record?.operationId === operationId)) return true;
+  return decisions.some(({ request, approved = true }) => {
+    const named = request?.content?.logicalAddress;
+    return named === logicalAddress ? approved || !retained : approved && typeof named !== 'string';
+  });
+}
 
 /**
- * The anchor's `unsignedProof({ logicalAddress, artifactKind })`, over resumeRetainedCreate's parts and `noIntentAbsence`: the seller's own
- * reading of its journals, for ending an order whose admission names no buyer. Resolves with the proven absence (`isProvenUnsignedAbsence`) when
- * nothing was signed or saved for the address, and with null for every other address, telling nothing of what is kept there. Proven is
- * an address no journal names, or one whose only record is an intent that ended unsigned. An intent that has not ended is proven only
- * when the approval ledger names no approval of the address, since the key may have been asked for an approved write. It takes the address's lock,
- * reads no node, writes and sends nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal
- * or the ledger cannot be read.
+ * The anchor's `unsignedProof({ logicalAddress, artifactKind })`, over resumeRetainedCreate's parts and the journals' `snapshot`: the seller's
+ * own reading of its journals and its approval ledger, for ending an order whose admission names no buyer. Resolves with the proven absence
+ * (`isProvenUnsignedAbsence`) when nothing was signed or saved for the address, and with null for every other address, telling nothing of what
+ * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent, and
+ * that the key was not asked for (`mayHaveBeenAsked`), whatever the row says. It takes the address's lock, reads no node, writes and sends
+ * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
  */
 export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }) {
   const key = anchor.keyFor(logicalAddress);
   return anchor.journal.withWalletLock(key, async () => {
     const retained = await anchor.journal.get(key);
-    if (!retained) {
-      const absence = await anchor.noIntentAbsence(logicalAddress);
-      return isProvenUnsignedAbsence(absence) ? absence : null;
-    }
-    const ownFirstIntent = retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim && retained.input.logicalAddress === logicalAddress
-      && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained);
-    if (!ownFirstIntent || !await anchor.signedNothing(logicalAddress, retained)) return null;
-    if (!['unsigned', 'closing'].includes(retained.stage) && await mayHaveBeenApproved(anchor, logicalAddress)) return null;
+    const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
+      && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
+    if (!firstIntentAtMost || !await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;
     return provenUnsignedAbsence('nothing was signed for this address');
   });
 }

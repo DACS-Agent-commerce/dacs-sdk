@@ -415,6 +415,8 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
 // The policy's hold of a seller Vet record asked before the seller holds an Agreement, and how its attempt ended.
 const VET_HOLD = 'refused:seller-record-missing';
 const ABORTED = Object.freeze({ code: 'aborted' });
+// The answer for a job whose Vet write the ledger names as approved: the approval keeps the row open, although nothing was signed.
+const COMPENSATING = Object.freeze({ code: 'compensating' });
 
 // A started policy host whose first job's pre-payment Vet write is asked of the operator. Resolves `{ world, started, operator,
 // jobId, ask, admitted }`: `admitted` resolves null, or the error refusing the job's admission.
@@ -459,7 +461,7 @@ test('on the live host, the operator abort of a job after the channel accepted t
   onceLedgerAppend(t, 0, () => { aborted = started.abortJob(jobId); });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort after the acceptance');
-  assert.deepEqual(await aborted, ABORTED);
+  assert.deepEqual(await aborted, COMPENSATING);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
     'the pass refused the compensated write before it signed, and released the attempt');
 });
@@ -473,7 +475,7 @@ test('on the live host, the operator abort of a job after its sign authorization
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort just before the last check');
   assert.notEqual(aborted, null, 'the abort was requested at the sign authorization');
-  assert.deepEqual(await aborted, ABORTED);
+  assert.deepEqual(await aborted, COMPENSATING);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:wallet-released'],
     'the pass refused the compensated write at its last check, before it signed, and released the attempt');
 });
@@ -485,7 +487,7 @@ test('on the live host, the operator abort of a job during the pause after a fai
   onceLedgerAppend(t, 1, () => { aborted = started.abortJob(jobId); }, { fail: true });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an abort during the pause');
-  assert.deepEqual(await aborted, ABORTED);
+  assert.deepEqual(await aborted, COMPENSATING);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'released:sign-authorization-failed'], 'the retry asked nothing and held nothing');
   assert.deepEqual(operator.ids(), [], 'no pending file');
 });

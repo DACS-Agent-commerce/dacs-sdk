@@ -83,12 +83,12 @@ export function createNodeAuthorityReader(inputs) {
 // Its wallet CREATEs and resends run through runCreate, the port's one pass over the host's effect boundary and this session;
 // `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step;
 // `withheldReopen` is the wallet's reopen of a withheld CREATE, which only the anchor's explicit resume reaches. A job's explicit
-// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding. Approval
-// reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
+// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding; the anchor's
+// own unsigned proof asks the same reader about every write to one address. Approval reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
 // run; its chain part reads through `passiveSource` and, for a node build that does not report its block window, `readQualifiedBuild`.
 function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
-    ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
+    ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
   const neverSigned = createNeverSignedProof({ journal: session.transport.journal, pins: session.transport.pins, address: session.address, stateLock, chain: { source: passiveSource, readQualifiedBuild } });
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included) => approve.reconcile(included, neverSigned) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
