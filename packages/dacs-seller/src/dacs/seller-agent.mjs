@@ -2144,7 +2144,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if(!fulfilmentId)return{disposition:'indeterminate',reason:'native delivery fulfilment binding is unavailable'};
         const report=deliveryReport(session,work.intake.settlementId);
         const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
-        return{disposition:verdict==='valid'?'valid':verdict==='indeterminate'?'indeterminate':'invalid',...(verdict==='valid'?{}:{reason:'native delivery receipt authentication failed'})};
+        // Any other verdict can also mean a block that is not readable yet, which says nothing about the delivery.
+        return verdict==='valid'?{disposition:'valid'}:{disposition:'indeterminate',reason:`native delivery receipt is ${verdict} at its last check`};
       },
       verifyDeliverySchema: async ({ schemaUrl, cleartextPayload }) => {
         if (schemaUrl !== listing.offering.deliverable.schemaUrl || !candidateMatches(cleartextPayload, session, work.intake.settlementId, preparedCanonical)) {
@@ -2316,7 +2317,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (contentHash(read.artifact) !== intake.evidenceHash || canonicalize(read.artifact) !== canonicalize(work.evidence)) return held('seller_native_evidence_artifact_readback_mismatch', 'rejected');
     if (work.nativeReceipt && !sameNativeDeliveryReceipt(work.nativeReceipt, read.receipt)) return held('seller_native_evidence_receipt_readback_mismatch', 'rejected');
     if (work.publicSignedProjection && !sameNativeEvidenceProjection(work.publicSignedProjection,read.signedProjection)) return held('seller_native_evidence_projection_readback_mismatch', 'rejected');
-    if (work.publicSignedProjectionJson && (!retainedProjection || !sameNativeEvidenceProjection(retainedProjection,read.signedProjection))) return held('seller_native_evidence_projection_bytes_mismatch', 'rejected');
+    if (work.publicSignedProjectionJson && !retainedProjection) return held('seller_native_evidence_projection_unreadable');
+    if (work.publicSignedProjectionJson && !sameNativeEvidenceProjection(retainedProjection,read.signedProjection)) return held('seller_native_evidence_projection_bytes_mismatch', 'rejected');
     return { ...read, retainedProjection };
   }
 
@@ -2521,12 +2523,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // Everything before the durable work checkpoint is free of external effects:
   // the commitment is only read back, and the SDK permit claim, settlement
   // binding and evidence signature are local and replay-idempotent for this
-  // exact job/payment. A failure here is a no-effect transport answer; after
-  // verified intake it remains indeterminate so the buyer retries the paid order.
-  // Thrown,
-  // it would leave the authenticated transport fenced as uncertain with no
-  // retained work for its read-only reconciliation to reduce, so the paid
-  // order could never be delivered. A durable checkpoint keeps throwing.
+  // exact job/payment. The intake's own refusal is returned as it is. A failure
+  // caught here judges nothing about the payment: it is a no-effect transport
+  // answer, always indeterminate, so the buyer retries the paid order. Thrown, it
+  // would leave the transport fenced as uncertain with no retained work for its
+  // reconciliation, and the order undeliverable. A durable checkpoint keeps throwing.
   // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
   // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
   const observeForClaim = (jobId) => (afterPaymentObservation === null ? nativeEvidence.observeDemosTransfer : async (txHash) => {
@@ -2542,7 +2543,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
   }
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
-    let step = 'commitment-readback', paymentVerified = false;
+    let step = 'commitment-readback';
     try {
       await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
@@ -2550,8 +2551,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
       if (intake.reason === AMOUNT_UNREADABLE) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
-      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'indeterminate' ? { status: 'indeterminate', reason: intake.reason } : refusedPayment(intake, hash, jobId) };
-      paymentVerified = true;
+      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'rejected' ? refusedPayment(intake, hash, jobId) : { status: 'indeterminate', reason: intake.reason } };
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       step = 'evidence-signing';
@@ -2571,7 +2571,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (durable.loadSession(jobId)?.nativeEvidenceWork) throw error;
       delete session.nativeEvidenceWork;
       const cause = typeof error?.code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(error.code) ? error.code : step==='evidence-signing'?'evidence-signing-failed':'unclassified';
-      return { answer: { status: paymentVerified || step === 'commitment-readback' || error?.status === 503 ? 'indeterminate' : 'rejected', reason: 'seller_native_evidence_not_started', step, cause } };
+      return { answer: { status: 'indeterminate', reason: 'seller_native_evidence_not_started', step, cause } };
     }
   }
 

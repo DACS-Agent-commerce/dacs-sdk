@@ -82,7 +82,8 @@ function demosNode(now = () => NOW) {
   const txs = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), creates = [];
   // The name index for a program: `indexDown` does not answer, `indexEmpty`
   // answers no rows, `beforeSearch` runs before it answers. `searches` lists them.
-  const faults = { indexDown: () => false, indexEmpty: () => false, beforeSearch: async () => {} }, searches = [];
+  // `block` changes the node's answer to a block read.
+  const faults = { indexDown: () => false, indexEmpty: () => false, beforeSearch: async () => {}, block: (block) => block }, searches = [];
   // Block time (s): 2 s after the previous block and never before the fixture
   // clock when the transaction lands. A block stamped behind it
   // would predate what the host observed before sending the transaction (the
@@ -102,7 +103,7 @@ function demosNode(now = () => NOW) {
   };
   const nodeCall = (message, data) => {
     switch (message) {
-      case 'getBlockByNumber': return clone(blocks[data.blockNumber] ?? null);
+      case 'getBlockByNumber': return faults.block(clone(blocks[data.blockNumber] ?? null));
       case 'getNetworkInfo': return clone(INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': { const tx = txs.get(String(data.hash).toLowerCase()); return tx ? { state: 'included', blockNumber: tx.blockNumber } : { state: 'not-found' }; }
       case 'getTxByHash': return clone(txs.get(String(data.hash).toLowerCase()) ?? null);
@@ -603,8 +604,12 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
       if(read.status==='present'&&typeof faults.deliveryRead==='function')return faults.deliveryRead(clone(read));
       return read.status === 'absent' && !signedCreates.has(input.logicalAddress) && !journalInUse ? provenUnsignedAbsence(faults.deliveryProofReason ? faults.deliveryProofReason(read.reason) : read.reason) : read;
     },
-    verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) => node.reader.verifyReceipt({ receipt, logicalAddress, artifact: report,
-      expectedWriter: sellerKey.claim, artifactKind: 'Deliverable', deliveryBinding, receiptContentHash, signedProjection: signedProjection ?? clone(signedCreates.get(logicalAddress)) }),
+    // `faults.beforeDeliveryVerify` runs before each check of a Deliverable receipt, with the check's own input.
+    verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) => {
+      faults.beforeDeliveryVerify?.({ logicalAddress, signedProjection });
+      return node.reader.verifyReceipt({ receipt, logicalAddress, artifact: report,
+        expectedWriter: sellerKey.claim, artifactKind: 'Deliverable', deliveryBinding, receiptContentHash, signedProjection: signedProjection ?? clone(signedCreates.get(logicalAddress)) });
+    },
   });
   const producer = deliverableProducer ?? report();
 
@@ -2238,6 +2243,161 @@ test('an unreadable settlement table makes the view throw and the payment observ
     assert.deepEqual([refusal.code, refusal.cause], ['payment_unverified', failure], shown(refusal));
     assert.deepEqual([reads.identity, reads.transfer], [0, 0]);
   } finally { DatabaseSync.prototype.prepare = prepare; }
+});
+
+// The answers of a node that cannot show a block yet: none, one it has not confirmed, or one without the transaction.
+const UNREAD_BLOCKS = [['is missing', () => null], ['is not confirmed yet', (block) => ({ ...block, status: 'derived' })],
+  ['does not list the transaction yet', (block) => ({ ...block, content: { ...block.content, ordered_transactions: [] } })]];
+const deliverableOf = (p) => `dacs4:deliverable:${p.jobId}`;
+// Makes the node answer `unread` for the block of the signed CREATE at `address`; `readBlocks` ends it.
+const unreadBlockOf = (w, address, unread) => {
+  const { blockNumber } = w.node.inclusion(w.signedCreate(address).hash);
+  w.node.faults.block = (block) => (block?.number === blockNumber ? unread(block) : block);
+};
+const readBlocks = (w) => { w.node.faults.block = (block) => block; };
+// The hashes of the evidence records the seller signed, in order.
+const signedEvidence = (w) => w.effects.componentSigns.filter((bytes) => bytes.startsWith(core.ARTIFACT_SEPARATORS.SettlementEvidence))
+  .map((bytes) => bytes.slice(core.ARTIFACT_SEPARATORS.SettlementEvidence.length));
+// One payment by the buyer, one payment evidence record on chain and one Deliverable. The seller signs that record once and its
+// delivery evidence once, which it publishes only with delivery evidence enabled.
+const assertFinishedOnce = (w, p, answer, { deliveryEvidence = false } = {}) => {
+  assert.equal(answer.status, 'payment-evidenced', shown(answer));
+  assert.equal(answer.delivery?.status, deliveryEvidence ? 'delivered' : 'delivery-ready', shown(answer.delivery));
+  assert.equal(w.createsAt(paymentAddress(p)), 1, 'one payment evidence record');
+  assert.equal(w.createsAt(deliverableOf(p)), 1, 'one Deliverable');
+  assert.equal(w.effects.signCreate.length, 1, 'the payment evidence CREATE is signed once');
+  assert.deepEqual(signedEvidence(w), [answer.evidenceHash, w.liveDurableSession(p.jobId).deliveryReady.evidenceHash], 'each evidence record is signed once');
+  assert.equal(w.node.accountNonce(w.buyerKey.address), 1, 'the buyer paid once');
+};
+
+for (const [label, unread] of UNREAD_BLOCKS) test(`a Deliverable receipt whose block ${label} at its last check signs no delivery evidence, and the next claim finishes the order once`, async (t) => {
+  const w = await world(t, { deliveryEvidenceEnabled: true }), p = await w.purchase(), tx = p.pay();
+  // The Deliverable reads back whole; only the check of its receipt after that read, which names no projection, meets the unread block.
+  w.faults.beforeDeliveryVerify = ({ logicalAddress, signedProjection }) => { if (signedProjection === undefined) unreadBlockOf(w, logicalAddress, unread); };
+  const held = await p.claim(tx);
+  assert.deepEqual([held.status, held.delivery?.status], ['payment-evidenced', 'held'], shown(held));
+  assert.deepEqual(signedEvidence(w), [held.evidenceHash], 'only the payment evidence is signed');
+  assert.deepEqual(w.effects.published.filter((kind) => kind === 'SettlementEvidence'), [], 'no delivery evidence is sent');
+  w.faults.beforeDeliveryVerify = null; readBlocks(w);
+  assertFinishedOnce(w, p, await p.claim(tx), { deliveryEvidence: true });
+  assert.equal(w.effects.published.filter((kind) => kind === 'SettlementEvidence').length, 1, 'one delivery evidence record');
+});
+
+// A claim that ends after the payment evidence is on chain and retained, and before the Deliverable is signed.
+const claimWithoutDelivery = async (w, p, tx) => {
+  w.faults.deliverySubmit.push('refuse');
+  const first = await p.claim(tx);
+  assert.notEqual(first.delivery?.status, 'delivery-ready', shown(first));
+  assert.deepEqual([w.createsAt(paymentAddress(p)), w.createsAt(deliverableOf(p))], [1, 0]);
+};
+
+test('a retained payment evidence receipt whose block is unread at its own check keeps the paid order held, and the next claim finishes it once', async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay();
+  await claimWithoutDelivery(w, p, tx);
+  // The evidence is read and its fresh receipt checked first; the third read of its block is the retained receipt's own.
+  const { blockNumber } = w.node.inclusion(w.signedCreate(paymentAddress(p)).hash);
+  let reads = 0;
+  w.node.faults.block = (block) => (block?.number === blockNumber && ++reads === 3 ? null : block);
+  const held = await p.claim(tx);
+  assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], shown(held));
+  readBlocks(w);
+  assertFinishedOnce(w, p, await p.claim(tx));
+});
+
+test('a retained signed projection that does not parse keeps the paid order held, and the order is finished once with the projection readable again', async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay();
+  await claimWithoutDelivery(w, p, tx);
+  let retained;
+  await w.editRetainedSession(p.jobId, ({ nativeEvidenceWork: work }) => { retained = work.publicSignedProjectionJson; work.publicSignedProjectionJson = retained.slice(0, -1); });
+  const held = await p.claim(tx);
+  assert.deepEqual([held.status, held.readback, held.reason], ['held', 'indeterminate', 'seller_native_evidence_projection_unreadable'], shown(held));
+  await w.editRetainedSession(p.jobId, ({ nativeEvidenceWork: work }) => { work.publicSignedProjectionJson = retained; });
+  assertFinishedOnce(w, p, await p.claim(tx));
+});
+
+test('a retained signed projection that parses and differs from the one on chain stays refused', async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay();
+  await claimWithoutDelivery(w, p, tx);
+  await w.editRetainedSession(p.jobId, ({ nativeEvidenceWork: work }) => {
+    const projection = JSON.parse(work.publicSignedProjectionJson);
+    projection.content.nonce += 1;
+    work.publicSignedProjectionJson = JSON.stringify(projection);
+  });
+  const refused = await p.claim(tx);
+  assert.deepEqual([refused.status, refused.reason], ['rejected', 'seller_native_evidence_projection_bytes_mismatch'], shown(refused));
+  assert.equal(w.createsAt(deliverableOf(p)), 0, 'nothing is delivered');
+});
+
+// Fails the next `settlementJob` read of the durable state, the credit check right after a payment verified, as a busy or broken store does.
+const failNextCreditRead = (t) => {
+  const prepare = DatabaseSync.prototype.prepare;
+  const restore = () => { DatabaseSync.prototype.prepare = prepare; };
+  t.after(restore);
+  DatabaseSync.prototype.prepare = function (sql, ...args) {
+    if (sql === 'SELECT * FROM seller_settlements WHERE id=?' && new Error().stack.includes('settlementJob')) {
+      restore();
+      throw Object.assign(new Error('TEST database is locked'), { code: 'SQLITE_BUSY' });
+    }
+    return prepare.call(this, sql, ...args);
+  };
+};
+
+for (const restart of [false, true]) test(`a settlement row that cannot be read after the payment verified leaves the claim open, and the buyer's next claim finishes the order once${restart ? ', also across a restart' : ''}`, async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay();
+  failNextCreditRead(t);
+  const open = await p.claim(tx);
+  assert.deepEqual([open.status, open.reason, open.step], ['indeterminate', 'seller_native_evidence_not_started', 'payment-intake'], shown(open));
+  assert.deepEqual(signedEvidence(w), [], 'nothing is signed');
+  assert.equal(w.effects.signCreate.length, 0);
+  if (restart) await w.restart();
+  assertFinishedOnce(w, p, await p.claim(tx));
+});
+
+test('an observation the payment intake cannot classify leaves the claim open, and the buyer\'s next claim finishes the order once', async (t) => {
+  let unclassified = true;
+  const w = await world(t, { hostOptions: { afterPaymentObservation: async ({ observation }) => { if (unclassified) observation.status = 'TEST-unclassified'; } } });
+  const p = await w.purchase(), tx = p.pay();
+  const open = await p.claim(tx);
+  assert.deepEqual([open.status, open.reason], ['indeterminate', 'demos-observation-invalid-result'], shown(open));
+  assert.deepEqual(signedEvidence(w), [], 'nothing is signed');
+  unclassified = false;
+  await w.restart();
+  assertFinishedOnce(w, p, await p.claim(tx));
+});
+
+test('a transfer that was read and does not pay the Agreement stays refused', async (t) => {
+  const w = await world(t, { hostOptions: { afterPaymentObservation: async ({ observation }) => { observation.amountOs = String(BigInt(observation.amountOs) - 1n); } } });
+  const p = await w.purchase(), tx = p.pay();
+  for (const claim of [1, 2]) {
+    const refused = await p.claim(tx);
+    assert.deepEqual([refused.status, refused.reason], ['rejected', 'payment-amount-mismatch'], `claim ${claim}: ${shown(refused)}`);
+  }
+  assert.deepEqual(signedEvidence(w), [], 'nothing is signed');
+});
+
+// Every signature and send goes through the seller's own durable stores and both wallet journals.
+test('a paid order whose reads come late, across restarts, is delivered exactly once and never asks the buyer to pay again', async (t) => {
+  const w = await world(t, { deliveryJournal: true, deliveryEvidenceEnabled: true }), p = await w.purchase(), tx = p.pay();
+  const transfer = w.node.inclusion(tx).blockNumber;
+  for (const [label, unread] of UNREAD_BLOCKS) {
+    w.node.faults.block = (block) => (block?.number === transfer ? unread(block) : block);
+    const open = await p.claim(tx);
+    assert.equal(open.status, 'indeterminate', `the transfer's block ${label}: ${shown(open)}`);
+  }
+  assert.deepEqual(signedEvidence(w), [], 'nothing is signed about a payment not read yet');
+  await w.restart(); readBlocks(w);
+  failNextCreditRead(t);
+  assert.equal((await p.claim(tx)).status, 'indeterminate');
+  w.faults.beforeDeliveryVerify = ({ logicalAddress, signedProjection }) => { if (signedProjection === undefined) unreadBlockOf(w, logicalAddress, () => null); };
+  const held = await p.claim(tx);
+  assert.deepEqual([held.status, held.delivery?.status], ['payment-evidenced', 'held'], shown(held));
+  w.restartWallet(); await w.restart();
+  w.faults.beforeDeliveryVerify = null; readBlocks(w);
+  const done = await p.claim(tx);
+  assertFinishedOnce(w, p, done, { deliveryEvidence: true });
+  assert.deepEqual([w.effects.signed.length, w.effects.broadcast.length], [1, 1], 'the payment evidence CREATE is signed and sent once');
+  assert.deepEqual([w.effects.deliverySigned.length, w.effects.deliveryBroadcast.length], [1, 1], 'the Deliverable CREATE is signed and sent once');
+  assert.deepEqual(await p.claim(tx), done, 'a repeated claim answers the same');
 });
 
 // The transport admits a 0x-prefixed transaction hash; the agent reads it as

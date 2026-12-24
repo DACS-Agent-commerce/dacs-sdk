@@ -230,6 +230,11 @@ function unreadable(fact: string): DemosTransferObservation {
   return { status: "unavailable", reason: `the node gives no readable ${fact} for the transfer` };
 }
 
+/** A body or block that does not show the inclusion the status reports yet says nothing against the transfer. */
+function behindStatus(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the ${fact} does not show the reported inclusion yet` };
+}
+
 /**
  * Resolve a native DEM transfer into the exact operational facts consumed by
  * the DACS-4 §9.5.9 seller intake gate.
@@ -369,9 +374,11 @@ export async function observePayDemTransferCore(
     return invalid("transaction hash does not match the requested hash");
   }
   if (typeof transaction.status !== "string") return unreadable("transaction state");
-  if (!INCLUDED_TRANSACTION_BODY_STATES.has(transaction.status.toLowerCase())) {
+  const bodyState = transaction.status.toLowerCase();
+  if (FAILED_STATES.has(bodyState)) {
     return invalid("transaction body does not represent included finality");
   }
+  if (!INCLUDED_TRANSACTION_BODY_STATES.has(bodyState)) return behindStatus("transaction body");
   const transactionBlockNumber = safeUint(transaction.blockNumber);
   if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
@@ -379,14 +386,15 @@ export async function observePayDemTransferCore(
   }
   const blockNumber = safeUint(block.number);
   if (blockNumber === null || typeof block.status !== "string") return unreadable("inclusion block");
-  if (blockNumber !== statusBlockNumber || block.status !== "confirmed") {
+  if (blockNumber > statusBlockNumber) {
     return invalid("transaction is not present in the expected confirmed block");
   }
+  if (blockNumber < statusBlockNumber || block.status !== "confirmed") return behindStatus("inclusion block");
   if (!Array.isArray(block.content.ordered_transactions)) return unreadable("block transaction list");
   if (!block.content.ordered_transactions.some(
     (value) => canonicalTxHash(value) === requestedHash,
   )) {
-    return invalid("confirmed block does not contain the transaction hash");
+    return behindStatus("block transaction list");
   }
 
   const content = transaction.content;

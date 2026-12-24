@@ -64,6 +64,27 @@ test('a contradiction in a second native read cannot turn fresh receipt failure 
   assert.equal(result.nativeReadStatus, 'receipt-invalid'); assert.notEqual(result.authenticated, true);
 });
 
+// The retained receipt is checked after the record is read and its fresh receipt checked, so its own block read is the third.
+for (const [label, unread] of [['is missing', () => null], ['is not confirmed yet', block => ({ ...block, status: 'derived' })],
+  ['does not list the transaction yet', block => ({ ...block, content: { ...block.content, ordered_transactions: [] } })]]) {
+  test(`a retained receipt whose block ${label} at its own check stays indeterminate, and the next read is present with the same receipt`, async () => {
+    let late = false, reads = 0;
+    const f = await consumerFixture({ respond: (url, init, state) => {
+      if (!late || new URL(url).pathname !== '/') return;
+      const { message, data } = JSON.parse(init.body).params[0];
+      if (message === 'getBlockByNumber' && data.blockNumber === state.block.number && ++reads === 3) return json({ result: 200, response: unread(state.block) });
+    } });
+    const first = await f.consumer.readEvidence(f.input);
+    assert.equal(first.disposition, 'present', first.reason);
+    late = true;
+    const input = { ...f.input, retainedReceipt: first.receipt }, open = await f.consumer.readEvidence(input);
+    assert.equal(reads, 3); assert.equal(open.disposition, 'indeterminate', open.reason); assert.notEqual(open.authenticated, true);
+    late = false;
+    const next = await f.consumer.readEvidence(input);
+    assert.equal(next.disposition, 'present', next.reason); assert.deepEqual(next.receipt, first.receipt);
+  });
+}
+
 for (const [label, transfer] of [['payer', { from: seller.address, from_ed25519_address: seller.address }], ['payee', { to: buyer.address, data: ['native', { nativeOperation: 'send', args: [buyer.address, '2500000000'] }] }],
   ['amount', { amount: '1', data: ['native', { nativeOperation: 'send', args: [seller.address, '1'] }] }]]) {
   test(`an unauthenticated payment ${label} mismatch stays indeterminate`, async () => {
