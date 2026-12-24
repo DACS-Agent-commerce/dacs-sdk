@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { openVerifiedEnrollmentReader as fromMainEntry } from '@kynesyslabs/dacs-seller';
 import { createSellerAuthorityReader } from '../src/dacs/authority-reader.mjs';
@@ -84,6 +85,74 @@ async function assertRefused(promise, code, label, check = () => {}) {
 }
 
 const blockAnswer = (hash) => jsonResponse(JSON.stringify({ result: 200, response: { number: HEIGHT, status: 'confirmed', hash, content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity } }, require_reply: false, extra: null }));
+
+// The approved node's recorded identity replies: block zero is its four-field error; the string "0" genesis, block one and block two follow.
+const recordedBody = (file) => JSON.parse(JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url))).body);
+const RECORDED_GENESIS = recordedBody('tp1-node-observations/genesis-string-zero-2026-10-20.json');
+const RECORDED_BLOCKS = ['tp1-node-observations/block0-2026-10-20.json', 'tp1-node-observations/block1-2026-10-20.json', 'tp1-node-observations-2026-11-08/block2-2026-11-08.json'].map(recordedBody);
+
+/** Makes `node` answer the identity reads with the recorded replies, each changed by `change(body, height)`; returns the heights asked, with their types. */
+function recordIdentityReads(node, change = () => {}) {
+  const heights = [], others = node.intercept;
+  node.intercept = (read) => {
+    const height = read.call.data.blockNumber;
+    if (read.call.message !== 'getBlockByNumber' || height === HEIGHT) return others(read);
+    heights.push(height);
+    const body = structuredClone(height === '0' ? RECORDED_GENESIS : RECORDED_BLOCKS[height]);
+    change(body, height);
+    return jsonResponse(JSON.stringify(body));
+  };
+  return heights;
+}
+
+test('the approved node\'s recorded replies (the four-field block-zero error, the string "0" genesis, blocks one and two) authenticate the chain and the signed enrollment is read', async (t) => {
+  const { node, open } = world(t), reader = open(), heights = recordIdentityReads(node);
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  assert.deepEqual(heights, [0, '0', 1, 2, 0, '0', 1, 2], 'the chain is read before and after the enrollment');
+  assert.equal(enrollmentReads(node), 1);
+});
+
+test('a block one with another next proposer, sent during one call only, refuses no later call of the same reader; a change inside one call is refused', async (t) => {
+  const { node, open } = world(t), reader = open(), odd = 'TEST another next proposer';
+  let changed = true;
+  const heights = recordIdentityReads(node, (body, height) => { if (height === 1 && changed) body.response.next_proposer = odd; });
+  assert.notEqual(RECORDED_BLOCKS[1].response.next_proposer, undefined, 'the recorded block one has the field');
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  changed = false;
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  assert.deepEqual(await reader.entriesFor(BUYER), [entryFor(BUYER)]);
+  assert.equal(enrollmentReads(node), 3);
+  node.reply = (data) => { changed = true; return jsonResponse(JSON.stringify(signedAnswer(data))); };
+  await assertRefused(reader.entriesFor(BUYER), 'enrollment_unavailable', 'block one changes between the two chain reads of one call');
+  assert.equal(heights.filter((height) => height === 1).length, 8, 'each call reads block one before and after the enrollment');
+});
+
+test('a recorded identity reply changed in one reviewed field refuses `enrollment_unavailable` before any enrollment read', async (t) => {
+  const other = 'd'.repeat(64);
+  const changes = [
+    ['block zero with another result', 0, (body) => { body.result = 500; }],
+    ['block zero with another response', 0, (body) => { body.response = 'TEST another error'; }],
+    ['block zero with another extra', 0, (body) => { body.extra = 'TEST another reason'; }],
+    ['block zero without extra', 0, (body) => { delete body.extra; }],
+    ['block zero with require_reply', 0, (body) => { body.require_reply = true; }],
+    ['a genesis of another chain', '0', (body) => { body.response.hash = other; }],
+    ['a genesis with another number', '0', (body) => { body.response.number = 7; }],
+    ['block one with another id', 1, (body) => { body.response.id = 1; }],
+    ['block one unconfirmed', 1, (body) => { body.response.status = 'pending'; }],
+    ['block one with another hash', 1, (body) => { body.response.hash = other; }],
+    ['block one with another predecessor', 1, (body) => { body.response.content.previousHash = other; }],
+    ['block two with another id', 2, (body) => { body.response.id = 2; }],
+    ['block two with another hash', 2, (body) => { body.response.hash = other; }],
+    ['block two with another predecessor', 2, (body) => { body.response.content.previousHash = other; }],
+    ['block two without its proposer', 2, (body) => { delete body.response.proposer; }],
+  ];
+  for (const [label, changed, change] of changes) {
+    const { node, open } = world(t), reader = open();
+    recordIdentityReads(node, (body, height) => { if (height === changed) change(body); });
+    await assertRefused(reader.entriesFor(BUYER), 'enrollment_unavailable', label, (error) => assert.ok(error.cause, `${label}: cause kept`));
+    assert.equal(enrollmentReads(node), 0, `${label}: no enrollment read`);
+  }
+});
 
 test('a stalled enrollment read times out inside one aggregate deadline and a late reply cannot authorize', async (t) => {
   await t.test('the enrollment reply stalls', async (t) => {

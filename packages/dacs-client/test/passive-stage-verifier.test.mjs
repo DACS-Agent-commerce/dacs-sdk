@@ -14,6 +14,7 @@ const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
 const { passiveNativeWorld, HASH, IDENTITY } = await import('./helpers/passive-native-world.mjs');
 const { verifyDealPassive, OperationError } = await import('../src/index.mjs');
+const { createDemosPublicChainReader } = await import('../src/substrate/demos.mjs');
 
 const admitted = (t) => { setPurchaseAdmission('testnet-tp1'); t.after(() => setPurchaseAdmission('held')); };
 const NATIVE_TERMS = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
@@ -299,10 +300,11 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     world.chain[name] = (...args) => { reached(args.at(-1)?.signal); return new Promise(() => {}); };
     return called;
   };
-  for (const name of ['observePassiveTransfer', 'getTransaction', 'findTransferAtNonce']) {
+  for (const name of ['observePassiveTransfer', 'getTransaction', 'getAddressNonce', 'findTransferAtNonce']) {
     for (const ending of ['abort', 'deadline']) {
-      const { world, operation, ask } = await paidWorld(t, name === 'findTransferAtNonce' ? { nonceSlotProof: 'account', reported: null } : {});
-      if (name === 'findTransferAtNonce') takerReads(world, operation); else decisiveReads(world, [transfer(world, operation)]);
+      const nonceRead = name === 'getAddressNonce' || name === 'findTransferAtNonce';
+      const { world, operation, ask } = await paidWorld(t, nonceRead ? { nonceSlotProof: 'account', reported: null } : {});
+      if (nonceRead) takerReads(world, operation); else decisiveReads(world, [transfer(world, operation)]);
       const signalOf = hanging(world, name);
       if (ending === 'deadline') t.mock.timers.enable({ apis: ['setTimeout'] });
       const controller = new AbortController();
@@ -316,20 +318,59 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     }
   }
 
-  // The account nonce read takes no signal: one that settles after the deadline starts no further read.
+  // Waits for the read under test and ends at once when the look-up settles before it.
+  const untilRead = async (reached, answer) => {
+    let settled = false;
+    const mark = () => { settled = true; };
+    answer.then(mark, mark);
+    while (!reached()) {
+      assert.equal(settled, false, 'the look-up settled before the read under test');
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  // Late answers from chain doubles that ignore the signal start no further read.
   const late = await paidWorld(t, { nonceSlotProof: 'account' });
   const lateReads = takerReads(late.world, late.operation);
   let settle;
   late.world.chain.getAddressNonce = () => new Promise((resolve) => { settle = resolve; });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const lateAnswer = late.ask();
-  while (!settle) await new Promise((resolve) => setImmediate(resolve));
+  await untilRead(() => settle, lateAnswer);
   t.mock.timers.tick(8000);
   assert.deepEqual(await lateAnswer, unavailable(late.operation), 'the deadline');
   t.mock.timers.reset();
   settle(NONCE + 1);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(lateReads.counts.findTransferAtNonce, 0, 'a late nonce answer starts no slot read');
+
+  const lateSlot = await paidWorld(t, { reported: null, nonceSlotProof: 'account' });
+  const lateSlotReads = takerReads(lateSlot.world, lateSlot.operation);
+  let settleSlot;
+  lateSlot.world.chain.findTransferAtNonce = () => new Promise((resolve) => { settleSlot = resolve; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lateSlotAnswer = lateSlot.ask();
+  await untilRead(() => settleSlot, lateSlotAnswer);
+  t.mock.timers.tick(8000);
+  assert.deepEqual(await lateSlotAnswer, unavailable(lateSlot.operation), 'late slot deadline');
+  t.mock.timers.reset();
+  settleSlot({ status: 'found', hash: TAKER });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(lateSlotReads.counts.observePassiveTransfer, 0, 'a late slot answer starts no passive transfer read');
+
+  const lateTx = await paidWorld(t, { nonceSlotProof: 'account' });
+  const lateTxReads = decisiveReads(lateTx.world, [transfer(lateTx.world, lateTx.operation), transfer(lateTx.world, lateTx.operation, { hash: TAKER, payee: OTHER_ADDRESS, amountOs: '1000000000' })],
+    { accountNonce: NONCE + 1, slot: { status: 'found', hash: TAKER } });
+  let settleTx;
+  lateTx.world.chain.getTransaction = () => new Promise((resolve) => { settleTx = resolve; });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const lateTxAnswer = lateTx.ask();
+  await untilRead(() => settleTx, lateTxAnswer);
+  t.mock.timers.tick(8000);
+  assert.deepEqual(await lateTxAnswer, unavailable(lateTx.operation), 'late transaction deadline');
+  t.mock.timers.reset();
+  settleTx(null);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(lateTxReads.counts.getAddressNonce, 0, 'a late non-matching transaction answer starts no nonce read');
 
   // A row moved, a coordinate changed or the hold landing while a read is in flight.
   const changes = [
@@ -348,6 +389,292 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
     assert.equal(world.rows() !== before, rowChanged, `${label} ${rowChanged ? 'changed' : 'left'} the retained rows`);
     setPurchaseAdmission('testnet-tp1');
   }
+});
+
+test('a per-call timeoutMs bounds only its own payment read, refuses malformed values with zero reads and yields to signal', async (t) => {
+  admitted(t);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const track = (promise) => { let done = false; promise.finally(() => { done = true; }); return async () => { await flush(); return done; }; };
+
+  // Scripted observePassiveTransfer: each call records its signal and waits on its own resolver.
+  const scriptedWorld = async () => {
+    const w = await paidWorld(t);
+    const tx = transfer(w.world, w.operation);
+    const reads = decisiveReads(w.world, [tx]);
+    const calls = [], waiters = [];
+    const notify = () => { while (waiters.length && calls.length >= waiters[0].count) waiters.shift().resolve(); };
+    w.world.chain.observePassiveTransfer = (_hash, options) => {
+      let resolve;
+      const promise = new Promise((res) => { resolve = res; });
+      calls.push({ signal: options?.signal, resolve: () => resolve(tx.observation) });
+      notify();
+      return promise;
+    };
+    const awaitCalls = (count, pending) => {
+      if (calls.length >= count) return Promise.resolve();
+      const reached = new Promise((resolve) => { waiters.push({ count, resolve }); });
+      return Promise.race([reached, ...pending.map((p) => p.then((value) => { throw new Error(`call settled before reaching chain read: ${JSON.stringify(value)}`); }))]);
+    };
+    return { ...w, reads, calls, awaitCalls };
+  };
+
+  await t.test('malformed timeoutMs values and accessors are refused with zero chain reads', async () => {
+    const { world, operation, request } = await paidWorld(t);
+    const { counts } = decisiveReads(world, [transfer(world, operation)]);
+    const { service } = world;
+    const badValues = [0, -0, -1, -100, 0.5, 1.5, 59999.9, '1000', '60000', '', 60001, 120000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, true, false, {}, [1000], 1000n];
+    for (const timeoutMs of badValues) {
+      await assert.rejects(service.verifyDealPassive({ ...request, timeoutMs }), typeError('passive_request_invalid'), `service ${String(timeoutMs)}`);
+      await assert.rejects(verifyDealPassive({ service, ...request, timeoutMs }), typeError('passive_request_invalid'), `root ${String(timeoutMs)}`);
+    }
+    let getterCalls = 0;
+    const accessors = [
+      ['own getter', (base) => ({ ...base, get timeoutMs() { getterCalls++; return 5000; } })],
+      ['own non-enumerable getter', (base) => Object.defineProperty({ ...base }, 'timeoutMs', { get() { getterCalls++; return 5000; }, enumerable: false })],
+      ['own non-enumerable data', (base) => Object.defineProperty({ ...base }, 'timeoutMs', { value: 5000, enumerable: false })],
+      ['own setter', (base) => ({ ...base, set timeoutMs(_) {} })],
+      ['inherited getter', (base) => Object.assign(Object.create({ get timeoutMs() { getterCalls++; return 5000; } }), base)],
+      ['inherited data', (base) => Object.assign(Object.create({ timeoutMs: 5000 }), base)],
+    ];
+    for (const [label, build] of accessors) {
+      await assert.rejects(service.verifyDealPassive(build(request)), typeError('passive_request_invalid'), `service ${label}`);
+      await assert.rejects(verifyDealPassive(build({ service, ...request })), typeError('passive_request_invalid'), `root ${label}`);
+    }
+    assert.equal(getterCalls, 0, 'refused timeoutMs accessors are never invoked');
+    assert.deepEqual(counts, NO_READS, 'refused timeoutMs makes zero chain reads');
+    for (const timeoutMs of [1, 60000, undefined]) {
+      assert.deepEqual(await verifyDealPassive({ service, ...request, timeoutMs }), verified(operation), `valid ${String(timeoutMs)}`);
+    }
+  });
+
+  await t.test('a shorter timeoutMs ends at its own limit and starts no further node call', async (st) => {
+    const w = await scriptedWorld();
+    const beforeRows = w.world.rows();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const answer = w.ask({ timeoutMs: 500 });
+    const done = track(answer);
+    await w.awaitCalls(1, [answer]);
+    st.mock.timers.tick(499);
+    assert.equal(await done(), false, 'still waiting before shorter timeoutMs');
+    assert.equal(w.calls[0].signal.aborted, false);
+    st.mock.timers.tick(1);
+    assert.equal(await done(), true, 'ends at shorter timeoutMs');
+    assert.deepEqual(await answer, unavailable(w.operation), 'ends at shorter timeoutMs');
+    assert.equal(w.calls[0].signal.aborted, true);
+    assert.equal(w.world.rows(), beforeRows);
+    w.calls[0].resolve();
+    await flush();
+    assert.equal(w.reads.counts.getTransaction, 0, 'no further node call starts after shorter deadline');
+  });
+
+  await t.test('a longer timeoutMs waits past the service limit and the next call without it ends at the service limit', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const longer = verifyDealPassive({ service: w.world.service, ...w.request, timeoutMs: 60000 });
+    const longerDone = track(longer);
+    await w.awaitCalls(1, [longer]);
+    st.mock.timers.tick(8000);
+    assert.equal(await longerDone(), false, 'longer timeoutMs still waits past service chainReadTimeoutMs');
+    assert.equal(w.calls[0].signal.aborted, false);
+    st.mock.timers.tick(51999);
+    assert.equal(await longerDone(), false, 'longer timeoutMs still waits at 59,999 ms');
+    w.calls[0].resolve();
+    assert.deepEqual(await longer, verified(w.operation), 'longer call verifies after service limit');
+
+    const longExpiry = w.ask({ timeoutMs: 60000 });
+    const longExpiryDone = track(longExpiry);
+    await w.awaitCalls(2, [longExpiry]);
+    st.mock.timers.tick(59999);
+    assert.equal(await longExpiryDone(), false, '60,000 ms call still waits at 59,999 ms');
+    st.mock.timers.tick(1);
+    assert.equal(await longExpiryDone(), true, '60,000 ms call ends at 60,000 ms');
+    assert.deepEqual(await longExpiry, unavailable(w.operation), '60,000 ms call ends at 60,000 ms');
+    assert.equal(w.calls[1].signal.aborted, true);
+
+    const nextDefault = w.ask();
+    const nextDone = track(nextDefault);
+    await w.awaitCalls(3, [nextDefault]);
+    st.mock.timers.tick(7999);
+    assert.equal(await nextDone(), false, 'next call without timeoutMs still waits at 7,999 ms');
+    st.mock.timers.tick(1);
+    assert.equal(await nextDone(), true, 'next call without timeoutMs ends at service limit');
+    assert.deepEqual(await nextDefault, unavailable(w.operation), 'next call without timeoutMs ends at service limit');
+    assert.equal(w.calls[2].signal.aborted, true);
+  });
+
+  await t.test('concurrent calls on the same service keep their own limits', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const concurrentLong = w.ask({ timeoutMs: 60000 });
+    const concurrentDefault = w.ask();
+    const concurrentShort = w.ask({ timeoutMs: 500 });
+    const longDone = track(concurrentLong), defDone = track(concurrentDefault), shortDone = track(concurrentShort);
+    await w.awaitCalls(3, [concurrentLong, concurrentDefault, concurrentShort]);
+    const [callLong, callDef, callShort] = w.calls;
+    st.mock.timers.tick(500);
+    assert.deepEqual([await shortDone(), await defDone(), await longDone()], [true, false, false]);
+    assert.deepEqual(await concurrentShort, unavailable(w.operation), 'concurrent short call ends at 500 ms');
+    assert.deepEqual([callShort.signal.aborted, callDef.signal.aborted, callLong.signal.aborted], [true, false, false]);
+    st.mock.timers.tick(7500);
+    assert.equal(await defDone(), true, 'concurrent default call ends at 8,000 ms');
+    assert.deepEqual(await concurrentDefault, unavailable(w.operation), 'concurrent default call ends at 8,000 ms');
+    assert.deepEqual([callDef.signal.aborted, callLong.signal.aborted], [true, false]);
+    assert.equal(await longDone(), false, 'concurrent long call still waits past 8,000 ms');
+    callLong.resolve();
+    assert.deepEqual(await concurrentLong, verified(w.operation), 'concurrent long call still verifies');
+  });
+
+  await t.test('the caller signal ends a long call at once and starts no further node call', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const signalled = w.ask({ timeoutMs: 60000, signal: controller.signal });
+    const sigDone = track(signalled);
+    await w.awaitCalls(1, [signalled]);
+    st.mock.timers.tick(10000);
+    assert.equal(await sigDone(), false, 'signalled long call still waits past service limit');
+    controller.abort(new Error('TEST-caller-abort'));
+    assert.equal(await sigDone(), true, 'caller signal ends long call at once');
+    assert.deepEqual(await signalled, unavailable(w.operation), 'caller signal ends long call at once');
+    assert.equal(w.calls[0].signal.aborted, true);
+    w.calls[0].resolve();
+    await flush();
+    assert.equal(w.reads.counts.getTransaction, 0, 'no further node call starts after caller abort');
+  });
+
+  await t.test('root verifyDealPassive accepts getter, hidden and inherited service while still refusing malformed timeoutMs before any chain read', async () => {
+    const { world, operation, request } = await paidWorld(t);
+    const { counts } = decisiveReads(world, [transfer(world, operation)]);
+    const { service } = world;
+    class ServiceRequest { get service() { return service; } }
+    const shapes = [
+      ['own getter service', () => ({ get service() { return service; }, ...request })],
+      ['class getter service', () => Object.assign(new ServiceRequest(), request)],
+      ['hidden service', () => Object.defineProperty({ ...request }, 'service', { value: service, enumerable: false })],
+      ['inherited service', () => Object.assign(Object.create({ service }), request)],
+    ];
+    let badTimeoutGetters = 0;
+    for (const [label, build] of shapes) {
+      await assert.rejects(verifyDealPassive(Object.defineProperty(build(), 'timeoutMs', { get() { badTimeoutGetters++; return 5000; }, enumerable: true })),
+        typeError('passive_request_invalid'), `${label} with timeoutMs getter`);
+      await assert.rejects(verifyDealPassive(Object.assign(build(), { timeoutMs: 0 })),
+        typeError('passive_request_invalid'), `${label} with out-of-range timeoutMs`);
+    }
+    assert.equal(badTimeoutGetters, 0, 'timeoutMs getter is never invoked');
+    assert.deepEqual(counts, NO_READS, 'refused timeoutMs makes zero chain reads');
+    for (const [label, build] of shapes) {
+      assert.deepEqual(await verifyDealPassive(build()), verified(operation), label);
+    }
+  });
+});
+
+test('a deadline during the nonce read network check aborts it, starts no getAddressNonce and frees the connection', async (t) => {
+  admitted(t);
+  let inNonceRead = false, blockSignal, release, reached, heldGate = false;
+  const arrived = new Promise((resolve) => { reached = resolve; });
+  const gate = new Promise((resolve) => { release = resolve; });
+  const taken = await paidWorld(t, {
+    reported: null,
+    nonceSlotProof: 'account',
+    native: ({ payer }) => passiveNativeWorld({
+      payer,
+      payee: OTHER_ADDRESS,
+      amount: '1000000000',
+      onFetch: (message, signal) => {
+        if (inNonceRead && message === 'getBlockByNumber' && !heldGate) {
+          heldGate = true;
+          blockSignal = signal;
+          reached();
+          return gate;
+        }
+        return undefined;
+      },
+    }),
+  });
+  const { native } = taken.world;
+  t.after(() => { release(); return native.source.close(); });
+  await native.seed();
+  const reader = native.source.chainReader();
+  for (const name of READS) taken.world.chain[name] = reader[name].bind(reader);
+  taken.world.chain.getAddressNonce = (...args) => { inNonceRead = true; return reader.getAddressNonce(...args); };
+
+  try {
+    const answer = taken.ask({ timeoutMs: 400 });
+    await Promise.race([arrived, answer.then((value) => { throw new Error(`settled before nonce network check: ${JSON.stringify(value)}`); })]);
+    assert.deepEqual(await answer, unavailable(taken.operation), 'deadline ends look-up while nonce read checks the network');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(blockSignal?.aborted, true, 'nonce read network check signal is aborted');
+    assert.equal(native.held(), false, 'connection fence is released');
+    assert.equal(native.fences.acquired, native.fences.released, 'every acquired connection fence was released');
+    assert.equal(native.source.isWalletIdle(taken.world.wallet.address), true, 'wallet is idle after aborted nonce read');
+    inNonceRead = false;
+    await native.source.observeBinding();
+  } finally {
+    inNonceRead = false;
+    release();
+  }
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(native.calls.filter((name) => name === 'getAddressNonce').length, 0, 'no getAddressNonce starts after deadline');
+  assert.equal(await reader.getAddressNonce(taken.world.wallet.address), NONCE + 1, 'getAddressNonce without options still works');
+  assert.deepEqual(await taken.ask(), { status: 'unused', stage: 'payment', operationId: taken.operation.id, evidence: { reservedNonce: NONCE, consumingTxHash: HASH, chainIdentity: IDENTITY } });
+
+  // The public chain reader forwards signal on getAddressNonce too and still works without options.
+  const pubCalls = [];
+  let holdPubBlock = true, pubBlockSignal, pubBlockRelease, pubBlockReached;
+  let holdPubNonce = false, pubNonceSignal, pubNonceRelease, pubNonceReached;
+  const pubBlockArrived = new Promise((resolve) => { pubBlockReached = resolve; });
+  const pubBlockGate = new Promise((resolve) => { pubBlockRelease = resolve; });
+  const pubNonceArrived = new Promise((resolve) => { pubNonceReached = resolve; });
+  const pubNonceGate = new Promise((resolve) => { pubNonceRelease = resolve; });
+  const abortableFetch = (_url, options) => new Promise((resolve, reject) => {
+    const { signal } = options;
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) return onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    const { message } = JSON.parse(options.body).params[0];
+    pubCalls.push(message);
+    const finish = (response) => {
+      signal.removeEventListener('abort', onAbort);
+      resolve(new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } }));
+    };
+    if (message === 'getBlockByNumber' && holdPubBlock) {
+      holdPubBlock = false;
+      pubBlockSignal = signal;
+      pubBlockReached();
+      pubBlockGate.then(() => finish({ number: 0, status: 'confirmed', hash: IDENTITY }));
+      return;
+    }
+    if (message === 'getAddressNonce' && holdPubNonce) {
+      holdPubNonce = false;
+      pubNonceSignal = signal;
+      pubNonceReached();
+      pubNonceGate.then(() => finish(NONCE + 1));
+      return;
+    }
+    finish(message === 'getBlockByNumber' ? { number: 0, status: 'confirmed', hash: IDENTITY } : NONCE + 1);
+  });
+  t.after(() => { pubBlockRelease(); pubNonceRelease(); });
+  const publicReader = createDemosPublicChainReader({ rpcUrl: 'https://rpc.invalid/', network: 'testnet', pinnedIdentity: IDENTITY, fetchImpl: abortableFetch });
+  const firstController = new AbortController();
+  const abortedDuringIdentity = publicReader.getAddressNonce(taken.world.wallet.address, { signal: firstController.signal });
+  abortedDuringIdentity.catch(() => {});
+  await pubBlockArrived;
+  firstController.abort(new Error('TEST-public-nonce-identity-abort'));
+  assert.equal(pubBlockSignal?.aborted, true, 'public reader aborted pinned identity check for getAddressNonce');
+  await assert.rejects(abortedDuringIdentity, { message: 'TEST-public-nonce-identity-abort' });
+  pubBlockRelease();
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  assert.equal(pubCalls.filter((name) => name === 'getAddressNonce').length, 0, 'public reader starts no getAddressNonce after abort');
+  assert.equal(await publicReader.getAddressNonce(taken.world.wallet.address), NONCE + 1, 'public reader getAddressNonce without options still works');
+  holdPubNonce = true;
+  const secondController = new AbortController();
+  const abortedDuringNonce = publicReader.getAddressNonce(taken.world.wallet.address, { signal: secondController.signal });
+  abortedDuringNonce.catch(() => {});
+  await pubNonceArrived;
+  secondController.abort(new Error('TEST-public-nonce-abort'));
+  assert.equal(pubNonceSignal?.aborted, true, 'public reader aborted in-flight getAddressNonce');
+  await assert.rejects(abortedDuringNonce, { message: 'TEST-public-nonce-abort' });
+  pubNonceRelease();
 });
 
 test('a provider that mimics the local account answers is refused for a package-created service', async (t) => {

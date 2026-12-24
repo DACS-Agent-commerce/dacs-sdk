@@ -355,6 +355,26 @@ const NODE2_BLOCKS = new Map([[0, 'tp1-node-observations/block0-2026-10-20.json'
   [1, 'tp1-node-observations/block1-2026-10-20.json'], [2, 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']]
   .map(([height, file]) => [height, JSON.parse(readFileSync(new URL(file, observations), 'utf8')).body]));
 
+test('the seller session\'s observer reads the approved chain from the recorded Node2 answers and refuses a genesis of another chain', async t => {
+  const answers = new Map(NODE2_BLOCKS), heights = [];
+  const observe = async () => {
+    const w = await seller(t, { held: true });
+    w.node.intercept = row => {
+      const call = row.body?.params[0];
+      if (call?.message !== 'getBlockByNumber') return undefined;
+      heights.push(call.data.blockNumber);
+      return new Response(answers.get(call.data.blockNumber), { headers: { 'content-type': 'application/json' } });
+    };
+    return w.session.observer.observe();
+  };
+  assert.equal((await observe()).chainIdentity, TP1_APPROVED_IDENTITY_RECORD.chainIdentity);
+  assert.deepEqual(heights, [0, '0', 1, 2]);
+  const other = JSON.parse(answers.get('0'));
+  other.response.hash = 'd'.repeat(64);
+  answers.set('0', JSON.stringify(other));
+  await assert.rejects(observe(), error => typeof error?.code === 'string');
+});
+
 test('the delivery source refuses an omitted or changed Node2 option', async t => {
   const { TP1_DELIVERY_SOURCE_OPTIONS: reviewed, createDevnetDeliveryTransport } = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');
   const w = await seller(t, { held: true }), options = deliveryOptions(w);
