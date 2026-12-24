@@ -2,8 +2,9 @@
 // broadcast as told; a write it did not apply reads as exactly unknown, its body as not found and its account number as unused.
 // It pages the wallet's whole history, and `spendNumber` lets another transaction of the wallet use the next account number.
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { T0, jsonResponse, ok } from './seller-node-wallet-world.mjs';
+import { mnemonicSigner } from './seller-wallet-session-world.mjs';
 
 const envelope = (result, response, extra) => ({ result, response, require_reply: false, extra });
 // The scripted confirmation names reference block 1, so a search through block 3 covers every block the write could be in.
@@ -21,18 +22,20 @@ const BROADCASTS = {
   hidden: () => undefined,
 };
 
+// The key of every seller world: the fixture mnemonic's.
+const signer = await mnemonicSigner();
+const signHex = (text) => `0x${signer.sign(Buffer.from(text, 'utf8')).toString('hex')}`;
+
 /**
- * Includes a native transfer of the wallet `address` at its next account number in block 1 of `node`, as another program with the
- * same key would send it. Returns its hash.
+ * Includes a native transfer of the wallet `address` at its next account number in block 1 of `node`, signed with the fixture key as
+ * another program with that key would send it. Returns its hash.
  */
 export function spendNumber(node, address) {
-  const nonce = node.nonce + 1, hash = nonce.toString(16).padStart(2, '0').repeat(32);
-  node.applied.set(hash, { hash, signature: { type: 'ed25519', data: `0x${'7'.repeat(128)}` }, content: { type: 'native', from: address, to: RECEIVER, from_ed25519_address: address, amount: 1, nonce,
-    timestamp: T0, transaction_fee: { network_fee: 0, rpc_fee: 0, additional_fee: 0, rpc_address: null }, data: ['native', { nativeOperation: 'send', args: [RECEIVER, 1] }],
-    gcr_edits: [{ type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }] } });
+  const nonce = node.nonce + 1, spent = signedTransaction(nativePaymentContent({ from: address, to: RECEIVER, amount: '1', nonce, timestamp: T0 }), signHex);
+  node.applied.set(spent.hash, spent);
   node.nonce = nonce;
   node.save?.();
-  return hash;
+  return spent.hash;
 }
 
 /**

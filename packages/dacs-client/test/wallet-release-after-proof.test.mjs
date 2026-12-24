@@ -62,19 +62,20 @@ function assertPaidOnce(w, p, hash) {
   assert.equal(w.sends(), 0, 'reading back sends nothing');
 }
 
-// A handed-off purchase whose wallet sent A, reported by the portal; the node says A was included and failed.
-async function failedPayment(t) {
-  const w = await retainedLaneWorld(t, standIns), p = await w.issue('TEST-failed');
-  await w.sendRecorded(p, { hash: A });
-  nodeReports(w, p, A, { mode: 'failed' });
-  const { operation, verification } = await w.reportPortal(p, A);
+// A handed-off purchase whose wallet sent a payment, reported by the portal; the node says it was included and failed. Its hash is
+// A, or with `trueHash` the one of its signed content.
+async function failedPayment(t, { trueHash = false } = {}) {
+  const w = await retainedLaneWorld(t, standIns), p = await w.issue('TEST-failed'), hash = trueHash ? w.signedTransfer(p).hash : A;
+  await w.sendRecorded(p, { hash });
+  nodeReports(w, p, hash, { mode: 'failed' });
+  const { operation, verification } = await w.reportPortal(p, hash);
   assert.deepEqual([operation.status, verification.outcome], ['payment_uncertain', 'execution_failed']);
-  return { w, p };
+  return { w, p, hash };
 }
-async function cancelledPayment(t) {
-  const { w, p } = await failedPayment(t);
+async function cancelledPayment(t, options) {
+  const { w, p, hash } = await failedPayment(t, options);
   assert.equal((await cancel(w, p)).cancelled, true);
-  return { w, p };
+  return { w, p, hash };
 }
 // Another purchase of this wallet, at another price, handed off at the nonce the cancelled payment of `p` was to use.
 async function handedOffAtSameNonce(w, p) {
@@ -128,16 +129,17 @@ test('a failed payment blocks the wallet until a later read confirms it, and the
 
 for (const replacementState of ['payment_handoff', 'payment_uncertain']) {
   test(`a cancelled payment that lands late is paid once and ends the ${replacementState} purchase at its nonce as superseded, never as paid`, async (t) => {
-    const { w, p } = await cancelledPayment(t), replacement = await handedOffAtSameNonce(w, p);
+    const { w, p, hash } = await cancelledPayment(t, { trueHash: true }), replacement = await handedOffAtSameNonce(w, p);
     if (replacementState === 'payment_uncertain') {
-      await w.sendRecorded(replacement, { hash: B });
-      nodeReports(w, replacement, B, { mode: 'failed' });
-      await w.reportPortal(replacement, B);
+      const own = w.signedTransfer(replacement).hash;
+      await w.sendRecorded(replacement, { hash: own });
+      nodeReports(w, replacement, own, { mode: 'failed' });
+      await w.reportPortal(replacement, own);
     }
     assert.equal(statusOf(w, replacement), replacementState);
-    nodeReports(w, p, A);
+    nodeReports(w, p, hash);
     assert.equal((await verify(w, p)).verification.outcome, 'verified');
-    assertPaidOnce(w, p, A);
+    assertPaidOnce(w, p, hash);
     const { operation, verification } = await verify(w, replacement);
     assert.deepEqual([operation.status, verification.supersededBy, verification.nativeLaneResolved, paid(w, replacement)], ['superseded', p.operationId, true, false]);
     await nextPurchaseIsHandedOut(w, p);

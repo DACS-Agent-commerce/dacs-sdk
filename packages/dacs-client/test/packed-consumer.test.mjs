@@ -201,7 +201,7 @@ test('packed RPC endpoint subpath resolves alone and imports no wallet signing j
     import assert from 'node:assert/strict';
     import { registerHooks } from 'node:module';
     // The whole import graph the subpath may have; resolving anything else throws inside the import.
-    const allowed = new Set(['@kynesyslabs/dacs-client/rpc-endpoint', './dacs/network-binding.mjs', '@kynesyslabs/dacs/wire/node-endpoint', 'node:crypto', 'node:util']);
+    const allowed = new Set(['@kynesyslabs/dacs-client/rpc-endpoint', './dacs/node-endpoint.mjs', '@kynesyslabs/dacs/wire/node-endpoint']);
     const resolved = [];
     registerHooks({ resolve(specifier, context, next) {
       if (!allowed.has(specifier)) throw new Error('refused import of ' + specifier);
@@ -217,7 +217,7 @@ test('packed RPC endpoint subpath resolves alone and imports no wallet signing j
     assert.equal(entry.assertNodeRpcEndpoint({ rpcUrl: 'https://h/' }), 'https://h/');
     const installed = new URL('node_modules/@kynesyslabs/', import.meta.url).href;
     assert.deepEqual(resolved.map(url => url.replace(installed, '')),
-      ['dacs-client/src/rpc-endpoint.mjs', 'dacs-client/src/dacs/network-binding.mjs', 'node:crypto', 'node:util', 'dacs/dist/wire/node-endpoint.js']);
+      ['dacs-client/src/rpc-endpoint.mjs', 'dacs-client/src/dacs/node-endpoint.mjs', 'dacs/dist/wire/node-endpoint.js']);
     // The guard is live: the wallet, journal, signing wire and SQLite modules are refused.
     for (const specifier of ['node:sqlite', '@kynesyslabs/dacs/wire', '@kynesyslabs/dacs', '@kynesyslabs/dacs-client', '@kynesyslabs/dacs-client/node-wallet',
       '@kynesyslabs/dacs-client/wallet/durable-journal', '@kynesyslabs/demosdk/websdk']) {

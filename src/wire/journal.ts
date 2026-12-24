@@ -15,6 +15,8 @@
 // only after the attempt's own end, so a superseded attempt never records one and no attempt starts after it. An attempt is issued only if its lease still runs
 // when its publication is done. Every request's nonce key is published too: the same signed request again is peer_request_replayed (409).
 import { randomBytes } from "node:crypto";
+import { selectedRig } from "../internal/rig-context.js";
+import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statfsSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -101,13 +103,15 @@ function syncDirectory(directory: string): void {
 
 /** Publish `name` with exactly `contents`, durably; false if it already exists. */
 function publish(store: Store, name: string, contents: string): boolean {
+  const rig = selectedRig();
+  rig?.assertWrite();
   assertSameDirectory(store);
   const temporary = join(store.directory, `tmp-${randomBytes(16).toString("hex")}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   let published = true, primary: unknown;
   try {
     try {
-      const bytes = Buffer.from(contents, "utf8");
+      const bytes = Buffer.from(rig ? canonicalize(stampEvidence(JSON.parse(contents) as JsonRecord)) : contents, "utf8");
       for (let offset = 0; offset < bytes.length;) {
         const count = writeSync(fd, bytes, offset, bytes.length - offset);
         if (count === 0) corrupt("STORE-WRITE-NO-PROGRESS");
@@ -151,10 +155,13 @@ function readRecord(store: Store, name: string, maxBytes: number): JsonRecord | 
       if (n === 0) break;
       read += n;
     }
+    let value: unknown;
     try {
-      const value: unknown = JSON.parse(bytes.subarray(0, read).toString("utf8"));
-      return isRecord(value) ? value : undefined;
+      value = JSON.parse(bytes.subarray(0, read).toString("utf8"));
     } catch { return undefined; }
+    if (!isRecord(value)) return undefined;
+    try { return readEvidence(value); }
+    catch (error) { return fail("seller_replay_guard_invalid", 500, "NETWORK-PROFILE-MISMATCH", error); }
   } finally { closeSync(fd); }
 }
 

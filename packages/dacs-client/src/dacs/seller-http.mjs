@@ -10,6 +10,7 @@
 // readback-only answers are unavailable, with their class and cause kept.
 import { isIP } from 'node:net';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+import { activeRig } from '../util/network-selection.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isDacsPublicAddressV1, RawJsonAdmissionError } from '@kynesyslabs/dacs';
 import { classifySellerAnswer, SELLER_ANSWER_CLASS, SELLER_EFFECT_UNRESOLVED } from './seller-response-class.mjs';
@@ -145,13 +146,13 @@ function answerOrError(verdict, answer, status) {
   throw unavailable;
 }
 
-/** Parses a seller endpoint: an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
+/** Parses an exact rig seller endpoint or an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
 function parsePublicEndpoint(publicEndpoint) {
   const refusal = new TypeError('seller agent endpoint must be a public https origin: no credentials, path, query, fragment or private address');
   if (!isPublicEndpoint(publicEndpoint)) throw refusal;
   const url = new URL(publicEndpoint);
   const host = url.hostname.replace(/^\[(.*)\]$/, '$1');
-  if (isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
+  if (!activeRig() && isIP(host) !== 0 && !isDacsPublicAddressV1(host)) throw refusal;
   return url;
 }
 
