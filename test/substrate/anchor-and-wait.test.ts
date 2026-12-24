@@ -2682,7 +2682,7 @@ describe("DemosAdapter storage write failed row verification", () => {
 
   it.each([
     ["failed", { state: "failed", blockNumber: 42 }, "canonical-failed"],
-    ["confirmed", { state: "included", blockNumber: 42 }, "canonical-confirmed"],
+    ["confirmed", { state: "included", blockNumber: 42 }, "native-visible"],
   ])("keeps a sent write open on a bare failed status until a later recheck finds its %s row, without a new write", async (rowStatus, laterStatus, stage) => {
     const { adapter, raw, wallet } = await makeAdapter();
     const rowOf = raw.getTxByHash.getMockImplementation()!;
