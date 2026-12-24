@@ -251,6 +251,19 @@ test('sdk-provider native send refuses when signature domain changes between con
   assert.equal(w.counts.broadcast, 0, 'nothing broadcast when signature domain changed before sending');
 });
 
+// The transport reads the inactive answer at the first confirmation and keeps it; the domain becomes active right after it.
+for (const [label, send] of [['native payment', 'sendNative'], ['storage anchor CREATE', 'sendCreate']]) {
+  test(`a ${label} signed in the active form within a minute of the transport's inactive answer is signed once and its bytes are sent once`, async (t) => {
+    let info = inactiveInfo();
+    const w = await walletWorld(t, { networkInfoFn: (counts) => { if (counts.confirm > 0) info = activeInfo(7); return info; }, signWithChainId: () => (info.forks.signatureDomain.activated ? 7 : null) });
+    assert.equal((await w[send]()).success, false, 'the first write is not broadcast');
+    assert.deepEqual([w.counts.sign, w.counts.confirm, w.counts.broadcast], [1, 1, 0]);
+    const sent = await w[send]();
+    assert.equal(sent.success, true, JSON.stringify(sent));
+    assert.deepEqual([w.counts.sign, w.counts.confirm, w.counts.broadcast], [2, 2, 1], 'one signature, one confirmation and one broadcast for the second write');
+  });
+}
+
 for (const [label, badInfo] of [
   ['missing chainId', { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true } } }],
   ['text chainId', activeInfo('7')],

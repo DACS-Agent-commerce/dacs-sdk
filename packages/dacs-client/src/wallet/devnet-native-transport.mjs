@@ -896,11 +896,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The node's signature domain for the connection a request runs on: null while the signatureDomain fork is inactive,
   // else its chain id. The answer is evidence for that connection only. An active one is kept and never replaced by an
   // inactive one, an inactive one is reused for a minute, and a read that fails or is malformed is never kept. Called only under a lease, so a request refused
-  // before it holds one reads nothing.
+  // before it holds one reads nothing. `reused` tells a kept answer from one just read; `fresh` passes over a kept inactive one.
   let signatureDomainEvidence = null;
-  const readSignatureDomain = async () => {
+  const readSignatureDomain = async ({ fresh = false } = {}) => {
     const connection = await context(), kept = signatureDomainEvidence;
-    if (kept && sameContext(kept.connection, connection) && (kept.chainId !== null || now() - kept.readAt < INACTIVE_SIGNATURE_DOMAIN_REUSE_MS)) return kept.chainId;
+    if (kept && sameContext(kept.connection, connection) && (kept.chainId !== null || (!fresh && now() - kept.readAt < INACTIVE_SIGNATURE_DOMAIN_REUSE_MS))) return { chainId:kept.chainId, reused:true };
     let info;
     try { info = await node('getNetworkInfo', {}); } catch (cause) {
       throw Object.assign(new Error('the node\'s signature domain could not be read', { cause }), { code:'signature_domain_unreadable' });
@@ -911,16 +911,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // Another request may have kept an active answer for this connection while this read was in flight. The fork does
     // not deactivate, so a late inactive answer never replaces it: the kept active domain is the one that applies.
     const current = signatureDomainEvidence;
-    if (!active && current && current.chainId !== null && sameContext(current.connection, connection)) return current.chainId;
+    if (!active && current && current.chainId !== null && sameContext(current.connection, connection)) return { chainId:current.chainId, reused:false };
     signatureDomainEvidence = { connection, readAt:now(), chainId:active ? chainId : null };
-    return signatureDomainEvidence.chainId;
+    return { chainId:signatureDomainEvidence.chainId, reused:false };
   };
   // Refuses unless the signature is the sender's over what the node's signature domain says it covers: the hash while the
-  // fork is inactive, `demos-tx:v1:<chain id>:<hash>` once it is active. No other form is accepted.
+  // fork is inactive, `demos-tx:v1:<chain id>:<hash>` once it is active. No other form is accepted. The fork may have
+  // become active since a kept inactive answer was read, so a signature that answer does not cover is checked once more
+  // against a fresh one; only the form the fresh answer names lets the write go on.
   const verifyTransactionSignature = async (tx) => {
-    const chainId = await readSignatureDomain();
-    const message = chainId === null ? tx.hash : `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${tx.hash}`;
-    if (!verifyDemosSignature({ address:tx.content.from, message, signature:tx.signature.data })) fail('native_only',ONLY_ORIGINAL_SENDS);
+    const signedUnder = (chainId) => verifyDemosSignature({ address:tx.content.from, message:chainId === null ? tx.hash : `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${tx.hash}`, signature:tx.signature.data });
+    const { chainId, reused } = await readSignatureDomain();
+    if (signedUnder(chainId)) return;
+    if (chainId !== null || !reused || !signedUnder((await readSignatureDomain({ fresh:true })).chainId)) fail('native_only',ONLY_ORIGINAL_SENDS);
   };
   function signedTransaction(body, headers) {
     const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : call.data?.response?.data?.transaction;
@@ -1406,8 +1409,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         try {
           // The chain and the absence of the write are read here, before the confirmation. Between the confirmation and
           // the resend the node receives no write and no other confirmation. Only local checks run, plus at most one
-          // getNetworkInfo read for the signature-domain check, made only when the kept answer is older than a minute.
-          // That read never changes the kept reference block.
+          // getNetworkInfo read for the signature-domain check, made only when the kept answer is older than a minute or
+          // is inactive and does not cover the signature. That read never changes the kept reference block.
           binding=await storageRecoveryBinder.recover(r.networkBinding);
           if(!await absent()) return answered('write_not_clearly_unknown');
           // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
@@ -1575,7 +1578,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         await continueSignedOperation(l,tx);
         // A CREATE's chain read happens here, under the operation's fence and before its confirmation. After the
         // confirmation the node receives only its broadcast, plus at most one getNetworkInfo read for the broadcast's
-        // signature-domain check, made only when the kept answer is older than a minute.
+        // signature-domain check, made only when the kept answer is older than a minute or is inactive and does not cover the signature.
         if(create)l.binding=await binder.beforeBroadcast(l.binding);
         // An acknowledged confirmation is final for its bytes: in the operation that holds it, a repeated
         // confirmation is answered from the retained record and the node is not asked again.

@@ -155,6 +155,58 @@ test('an inactive answer that turns active is picked up after the minute, and ba
   assert.equal((await confirmUnderLease(w, w.signedTransfer(2, undefined, domainForm(7)))).result, 200);
 });
 
+test('a transfer signed in the active form while the kept answer is inactive is checked on a fresh answer, and its bytes are sent once', async t => {
+  let at = Date.now();
+  const w = world(t);
+  w.open({}, { now: () => at });
+  await confirmUnderLease(w, w.signedTransfer(1));
+  w.node.networkInfo = networkInfo(true, 7);
+  at += ONE_MINUTE_MS - 1;
+  const lease = await w.lease(), tx = w.signedTransfer(2, undefined, domainForm(7)), confirmation = await w.confirm(tx);
+  assert.equal(confirmation.result, 200);
+  assert.equal(w.node.networkInfoReads, 2, 'one fresh read');
+  await w.prepareBroadcast(lease.leaseId, tx.hash);
+  await w.broadcast(confirmation);
+  assert.deepEqual(w.node.broadcasts, [tx.hash], 'the bytes signed first are sent once');
+  await assert.rejects(w.broadcast(confirmation));
+  assert.deepEqual(w.node.broadcasts, [tx.hash], 'and not again');
+  assert.equal(w.node.networkInfoReads, 2, 'the fresh active answer is kept');
+});
+
+test('a signature that neither the kept inactive answer nor the fresh one covers is refused after one fresh read', async t => {
+  const w = world(t);
+  w.open({});
+  await confirmUnderLease(w, w.signedTransfer(1));
+  await assert.rejects(confirmUnderLease(w, w.signedTransfer(2, undefined, domainForm(7))), refusedWith('native_only'));
+  assert.equal(w.node.networkInfoReads, 2, 'the fresh answer is inactive too');
+  w.node.networkInfo = networkInfo(true, 8);
+  await assert.rejects(confirmUnderLease(w, w.signedTransfer(2, undefined, domainForm(7))), refusedWith('native_only'));
+  assert.equal(w.node.networkInfoReads, 3, 'the fresh answer names another chain id');
+  assert.equal(w.node.confirms, 1, 'neither signature reached the node');
+});
+
+test('a fresh answer that cannot be read lets nothing go on, and the same bytes go on once it can', async t => {
+  const w = world(t);
+  w.open({});
+  await confirmUnderLease(w, w.signedTransfer(1));
+  const tx = w.signedTransfer(2, undefined, domainForm(7));
+  w.node.networkInfo = new Error('TEST-node-down');
+  await assert.rejects(confirmUnderLease(w, tx), refusedWith('signature_domain_unreadable'));
+  w.node.networkInfo = { chainId: 7 };
+  await assert.rejects(confirmUnderLease(w, tx), refusedWith('signature_domain_malformed'));
+  assert.equal(w.node.confirms, 1);
+  w.node.networkInfo = networkInfo(true, 7);
+  assert.equal((await confirmUnderLease(w, tx)).result, 200);
+  assert.equal(w.node.confirms, 2);
+});
+
+test('a signature refused on an answer read for the same request is not read for again', async t => {
+  const w = world(t);
+  w.open({});
+  await assert.rejects(confirmUnderLease(w, w.signedTransfer(1, undefined, domainForm(7))), refusedWith('native_only'));
+  assert.equal(w.node.networkInfoReads, 1);
+});
+
 test('the domain evidence of one connection is not used on another connection', async t => {
   const w = world(t);
   w.node.networkInfo = networkInfo(true, 7);
