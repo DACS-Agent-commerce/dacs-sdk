@@ -323,6 +323,7 @@ async function dispatch(argv, options = {}) {
 // What the command prints for a Listing that was not sent and that no later run sends.
 const NOT_SENT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
 const NOT_SENT_HELD = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
+const NOT_SENT_UNKNOWN = 'This Listing was not sent, and no later run sends it. Whether a retained write still holds the wallet could not be read; run dacs-seller status before publishing a new listingId.\n';
 /** Runs `w`'s command: `{ stdout, error }`. */
 async function runCommand(w, options) {
   const stdout = sink();
@@ -1002,4 +1003,26 @@ test('when a Listing was not sent and the wallet is free a new listingId publish
     assert.equal(blocked.error?.code, 'listing_publication_unresolved', `${label}: a new listingId is refused while held`);
     assert.deepEqual({ creates: effectsOf(w).creates, broadcasts: effectsOf(w).broadcasts }, { creates: before.creates, broadcasts: before.broadcasts }, label);
   }
+});
+
+test('when a Listing was not sent and the held-write check itself fails, the command says the wallet state could not be read', async (t) => {
+  const { StatementSync } = await import('node:sqlite');
+  const w = await commandWorld(t);
+  w.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  assert.notEqual((await runCommand(w)).error, null);
+  w.node.reply = null;
+  const { all } = StatementSync.prototype;
+  let tripped = 0;
+  t.mock.method(StatementSync.prototype, 'all', function failArtifactEntries(...args) {
+    const rows = Reflect.apply(all, this, args);
+    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/'))) {
+      tripped += 1;
+      throw new Error('TEST artifact journal read failed');
+    }
+    return rows;
+  });
+  const unresolved = await runCommand(w);
+  assert.equal(tripped, 1, 'heldWrite read failed once');
+  assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail, stdout: unresolved.stdout },
+    { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT_UNKNOWN });
 });

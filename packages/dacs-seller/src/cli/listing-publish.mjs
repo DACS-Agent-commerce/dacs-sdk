@@ -43,6 +43,7 @@ const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
 const NOT_SENT_DETAILS = new Set(['not-sent', 'confirmation-unknown', 'confirmation-not-usable']);
 const NOT_SENT_TEXT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
 const NOT_SENT_HELD_TEXT = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
+const NOT_SENT_UNKNOWN_TEXT = 'This Listing was not sent, and no later run sends it. Whether a retained write still holds the wallet could not be read; run dacs-seller status before publishing a new listingId.\n';
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -240,7 +241,7 @@ async function resumePublication(run, version, { railAuthority, readDeploymentEv
   try { fields = await publishStoredStages(run, effects); } catch (error) {
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
       const held = await effects.heldWrite().catch(() => null);
-      run.onNotSentHeld?.(held?.state !== 'free');
+      run.onNotSentWallet?.(held?.state === 'free' ? 'free' : held?.state === 'held' ? 'held' : 'unknown');
     }
     await effects.close().catch(() => {});
     throw error;
@@ -312,8 +313,9 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, not-sent, confirmation-unknown or confirmation-not-usable; the last three
- * after it wrote to `stdout` that the Listing was not sent and either needs a new listingId when the wallet is free, or that the
- * wallet stays held by the unsent write when a retained write still blocks the next write),
+ * after it wrote to `stdout` that the Listing was not sent and either needs a new listingId when the wallet is free, that the
+ * wallet stays held by the unsent write when a retained write still blocks the next write, or that whether a retained write
+ * still holds the wallet could not be read when the check failed),
  * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped, seller_wallet_journal_full (nothing was
  * signed for the CREATE; a rerun asks again), seller_not_ready, listing_durability_failed and eb_history_unavailable.
  */
@@ -327,7 +329,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
-  let lock = null, reader = null, published, claim, notSentHeld = false;
+  let lock = null, reader = null, published, claim, notSentWallet = 'unknown';
   try {
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
@@ -335,9 +337,11 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
-      connection, reader, scanOwnedListings, onNotSentHeld: (held) => { notSentHeld = held; } });
+      connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
   } catch (error) {
-    if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) stdout.write(notSentHeld ? NOT_SENT_HELD_TEXT : NOT_SENT_TEXT);
+    if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
+      stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
+    }
     throw error;
   } finally {
     // A close that throws skips the release: the lock stays until this process exits.
