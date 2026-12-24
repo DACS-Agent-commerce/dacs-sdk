@@ -32,6 +32,8 @@ function wallet(t, { file = false } = {}) {
   const path = join(dir, 'journal.sqlite'), calls = { sign: 0, signed: [], signedContents: [], broadcast: [], reads: [], networkInfo: 0 }, faults = { sign: [], broadcast: [], nonce: [], state: [], networkInfo: [] };
   // The node's getNetworkInfo answer, which a test may change; the signature-domain fork starts inactive.
   const network = { answer: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } } };
+  // The hashes the chain proves can never be executed while their number is unused.
+  const over = new Set();
   const input = (extra = {}) => evidenceInput(node.claim, extra);
   const open = (extra = {}) => createPaymentEvidenceWalletJournal({ path, readTimeoutMs: 200,
     signCreate: async (asked) => {
@@ -68,6 +70,7 @@ function wallet(t, { file = false } = {}) {
       if (typeof fault === 'function') fault();
       if (fault === 'throw') throw new Error('TEST state read failed');
       if (fault === 'malformed') return 'unknown';
+      if (over.has(hash)) return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false };
       return { state: node.transactionState(hash), checkedThroughBlock: node.accountNonce() };
     },
     readNetworkInfo: async () => {
@@ -77,7 +80,7 @@ function wallet(t, { file = false } = {}) {
       if (fault === 'hang') return new Promise(() => {});
       return network.answer;
     }, ...extra });
-  return { dir, path, chainFile, calls, faults, network, get chain() { return node.chain; }, other: () => node.other(), reload, open, input };
+  return { dir, path, chainFile, calls, faults, network, over, get chain() { return node.chain; }, other: () => node.other(), reload, open, input };
 }
 
 test('an address is signed once: the kept signed CREATE is broadcast again as the same bytes, also after the journal is reopened', async (t) => {
@@ -226,7 +229,7 @@ test('a CREATE signed over the bare hash is refused once the fork is active, and
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'nothing was kept');
 });
 
-test('a kept CREATE signed over the bare hash is refused, and not broadcast again, while its absence is not proved through the fork activation', async (t) => {
+test('a kept CREATE signed over the bare hash is refused, and not broadcast again, once the fork is active and nothing proves its fate', async (t) => {
   const w = wallet(t), journal = w.open();
   t.after(() => journal.close());
   w.faults.broadcast.push('throw');
@@ -237,16 +240,15 @@ test('a kept CREATE signed over the bare hash is refused, and not broadcast agai
   const pending = w.open({ readTransactionState: async () => 'pending' });
   t.after(() => pending.close());
   w.network.answer = activeFork(7, 1);
-  await assert.rejects(pending.reconcilePaymentEvidence(w.input()), { code: 'wallet_journal_conflict' }, 'a CREATE the node still holds is not proved absent');
+  await assert.rejects(pending.reconcilePaymentEvidence(w.input()), { code: 'wallet_journal_conflict' }, 'a CREATE the node still holds may be executed');
   assert.equal(w.calls.broadcast.length, 1, 'the kept bytes were not sent again');
   assert.equal(w.calls.sign, 1, 'nothing was signed again');
 });
 
-// A bare-hash CREATE is replaced only on a fenced proof that reaches the block the fork begins at
-// (activationHeight itself), for a CREATE the node dropped or still holds as pending, and only
-// while its nonce is free: one the account nonce reached is never given to a new signature.
+// The change of the form ends nothing: a bare-hash CREATE the node dropped or still holds as pending stays held however far
+// a fenced answer reaches past the block the fork begins at, and only the chain's proof that it can never be executed frees it.
 for (const held of ['absent', 'pending']) {
-  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'holds as pending'} is refused, and kept, unless a fenced proof reaches the fork's activation height`, async (t) => {
+  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'holds as pending'} is refused, and kept, however far past the fork's activation height a fenced answer reaches`, async (t) => {
     const w = wallet(t), journal = w.open();
     t.after(() => journal.close());
     w.faults.broadcast.push('drop');
@@ -258,34 +260,38 @@ for (const held of ['absent', 'pending']) {
       for (const ask of [handle.reconcilePaymentEvidence, handle.anchorEvidence]) await assert.rejects(ask(w.input()), { code: 'wallet_journal_conflict' }, label);
     };
     w.network.answer = activeFork(7, 5);
-    await refused('the proof stops one block before the activation height', proof(0, 4, 4));
-    await refused('the proof stops short of the nonce snapshot', proof(0, 9, 5));
+    await refused('the answer stops one block before the activation height', proof(0, 4, 4));
+    await refused('the answer stops short of the nonce snapshot', proof(0, 9, 5));
     // A nonce the account reached is not free. An absent CREATE is then superseded as overtaken (not here);
     // a pending one stays live, so its nonce is never given to a new signature.
     if (held === 'pending') await refused('the nonce was reached', proof(1, 5, 5));
+    await refused('the answer reaches the activation height', proof(0, 5, 5));
+    await refused('the answer reaches far past the activation height', proof(0, 500, 500));
     assert.equal(w.calls.sign, 1, 'nothing was signed again');
     assert.equal(w.calls.broadcast.length, 1, 'the kept bytes were not sent again');
-    const reaching = proof(0, 5, 5);
-    t.after(() => reaching.close());
-    assert.equal((await reaching.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the proof reaches the activation height');
+    w.over.add(first);
+    assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the chain proves that it can never be executed');
   });
 }
 
-// The fork activates while a CREATE signed over the bare hash was never executed, whether the node
-// dropped it or still holds it as pending: it can no longer land, so a retry must not be held on it
-// for good. Each route that reads the kept CREATE is covered.
+// The fork activates while a CREATE signed over the bare hash was not executed, whether the node dropped it or still holds it
+// as pending. It stays held, and is replaced in the new form once the chain proves that it can never be executed. Each route
+// that reads the kept CREATE is covered.
 for (const [route, run] of [
   ['reconcile, then anchor', async (journal, w) => { assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned'); return journal.anchorEvidence(w.input()); }],
   ['anchor', (journal, w) => journal.anchorEvidence(w.input())],
   ['ensure', (journal, w) => journal.ensureEvidence({ ...w.input(), expectedJournalId: journal.journalId })],
 ]) for (const held of ['absent', 'pending']) {
-  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'still holds as pending'} is replaced, at its own nonce, once the fork activates: ${route}`, async (t) => {
+  test(`a bare-hash CREATE the node ${held === 'absent' ? 'never had' : 'still holds as pending'} is held once the fork activates, and replaced at its own nonce on the chain's proof: ${route}`, async (t) => {
     const w = wallet(t), journal = w.open();
     t.after(() => journal.close());
     w.faults.broadcast.push('drop');
     const first = (await journal.anchorEvidence(w.input())).txHash;
     if (held === 'pending') w.chain.pending.push(first);
     w.network.answer = activeFork(7);
+    await assert.rejects(run(journal, w), { code: 'wallet_journal_conflict', message: /earlier signature form; it stays held until the chain proves/ });
+    assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1], 'nothing was signed or sent while it is held');
+    w.over.add(first);
     w.faults.sign.push({ nonce: 1, signedOver: CHAIN_BOUND('7') });
     const { status, txHash } = await run(journal, w);
     assert.equal(status, 'submitted');
@@ -303,9 +309,10 @@ test('a replaced bare-hash CREATE keeps its record, and a failed or restarted re
   w.faults.broadcast.push('drop');
   const first = (await journal.anchorEvidence(w.input())).txHash;
   w.network.answer = activeFork(7);
+  w.over.add(first);
   const answer = await journal.reconcilePaymentEvidence(w.input());
   assert.deepEqual([answer.status, answer.txHash], ['unsigned', first]);
-  assert.match(answer.reason, /signed over the bare hash/);
+  assert.match(answer.reason, /can never be executed/);
   w.faults.sign.push('throw');
   await assert.rejects(journal.anchorEvidence(w.input()), /TEST wallet failed before signing/);
   journal.close();
@@ -322,7 +329,7 @@ test('a replacement signed over the bare hash again is refused once the fork is 
   const w = wallet(t), journal = w.open();
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
-  await journal.anchorEvidence(w.input());
+  w.over.add((await journal.anchorEvidence(w.input())).txHash);
   w.network.answer = activeFork(7);
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned');
   w.faults.sign.push({ nonce: 1 });

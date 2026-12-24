@@ -8,7 +8,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { closeAt, evidenceSeller, FIRST_BLOCK, overAt } from './helpers/evidence-replacement-world.mjs';
 
-const { evidenceAdapter, evidenceOf } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
+const { evidenceAdapter, evidenceOf, signText } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
+const { signatureDomainPrefix } = await import('../../dacs-client/src/dacs/transaction-signature-domain.mjs');
 const { openDurableWalletJournal } = await import('../../dacs-client/src/wallet/durable-journal.mjs');
 const { sha256Hex } = await import('@kynesyslabs/dacs');
 const { QUALIFIED_NODE_BUILDS } = await import('../src/devnet-demo/deployment-qualification.mjs');
@@ -255,6 +256,31 @@ test('a record that failed four times stops for a person with a plain text, and 
   s.chain.injectConfirmed(s.chain.broadcasts[3].hash);
   await s.ask();
   assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 1, deliveries: 1 });
+});
+
+test('a record signed before the switch of the signature form is held until the chain proves it is over, and its replacements in the new form count among the three', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.activationHeight = FIRST_BLOCK + 1;
+  for (const head of [FIRST_BLOCK + 1, CLOSE_AT, OVER - 1]) {
+    s.chain.head = head;
+    assert.deepEqual([await s.ask(), await s.ask('b')], ['wallet_journal_conflict', 'signer_lane_busy'], `block ${head}`);
+    const { message } = s.order('a').error;
+    assert.match(message, /earlier signature form; it stays held until the chain proves that it can never be executed/);
+    assert.ok(message.length <= AGENT_MESSAGE_LIMIT, `${message.length} characters`);
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  }
+  s.chain.head = OVER;
+  for (let attempt = 2; attempt <= 4; attempt += 1) {
+    await s.ask();
+    assert.deepEqual([s.counts().signatures, s.counts().sends], [attempt, attempt], `signature ${attempt}`);
+    await closeAndAdvance(s);
+  }
+  assert.equal(await s.ask(), 'payment_evidence_person_required');
+  const formOf = ({ hash, signature }) => ['', signatureDomainPrefix(1)].find((prefix) => signature.data === signText(`${prefix}${hash}`));
+  assert.deepEqual(s.chain.broadcasts.map(formOf), ['', ...Array(3).fill(signatureDomainPrefix(1))]);
+  assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 0, deliveries: 0 });
 });
 
 test('every qualified node build without referenceBlockRoom10 is matched by the proof\'s verified-build rule', () => {

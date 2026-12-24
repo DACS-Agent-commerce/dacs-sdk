@@ -22,7 +22,7 @@ const READ_TIMEOUT_MS = 5_000;
 /** The evidence journal over `wallet`'s adapter through the payment-evidence pass; `operations` collects the passes it ran. */
 export function openEvidenceJournal({ directory, wallet, operations = [] }) {
   const pass = createPaymentEvidencePass({ adapter: wallet.adapter, runCreate: async (operation, work) => { operations.push(operation); return work(); } });
-  return createPaymentEvidenceWalletJournal({ path: join(directory, 'evidence.sqlite'), ...pass, readTimeoutMs: READ_TIMEOUT_MS });
+  return createPaymentEvidenceWalletJournal({ path: join(directory, 'evidence.sqlite'), ...pass, readNetworkInfo: () => wallet.readNetworkInfo(), readTimeoutMs: READ_TIMEOUT_MS });
 }
 
 /**

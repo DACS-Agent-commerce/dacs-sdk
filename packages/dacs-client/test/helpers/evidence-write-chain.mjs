@@ -44,13 +44,14 @@ export function memoryJournal() {
 
 /**
  * The adapter of one wallet process over `chain` and `journal`, with the approval double `approval`. `signatures` counts its
- * transaction signatures, `causes` keeps why an answer was `pending`, and `reservation()` reads the signer's stored record.
+ * transaction signatures, `causes` keeps why an answer was `pending`, `reservation()` reads the signer's stored record and
+ * `readNetworkInfo()` the node's answer.
  */
 export function evidenceAdapter({ chain, journal = memoryJournal(), approval = recordingApproval(), handle = chain.handle, fetchImpl = chain.fetchImpl, readQualifiedBuild }) {
   const wallet = { signatures: 0, causes: [], approval, journal };
   const demos = { rpc_url: ENDPOINT, getAddress: () => address, connect: async () => {}, signMessage: async text => ({ type: 'ed25519', data: signText(text) }),
     nodeCall: async (message, data) => (await handle({ method: 'nodeCall', params: [{ message, data }] })).response,
-    async sign({ content }, { finalContent }) {
+    async sign({ content }, { finalContent, signatureDomain }) {
       const operation = content.data[1], os = dem => String(BigInt(dem) * OS_PER_DEM);
       const signed = { ...content, amount: '0', from_ed25519_address: address, transaction_fee: { network_fee: os(NETWORK_FEE), rpc_fee: os(RPC_FEE), additional_fee: '0', rpc_address: null },
         gcr_edits: [{ type: 'balance', operation: 'remove', isRollback: false, account: address, txhash: '', amount: os(1) },
@@ -60,7 +61,8 @@ export function evidenceAdapter({ chain, journal = memoryJournal(), approval = r
       finalContent(signed);
       wallet.signatures += 1;
       const hash = digest(JSON.stringify(signed));
-      return { hash, content: signed, signature: { type: 'ed25519', data: signText(hash) } };
+      const prefix = signatureDomain.activated ? `demos-tx:v1:${signatureDomain.chainId}:` : '';
+      return { hash, content: signed, signature: { type: 'ed25519', data: signText(`${prefix}${hash}`) } };
     } };
   let stamp = 0, time = 1_793_102_400_000;
   const reservations = createSignerReservations({ journal, pins, openApproval: text => approval.open(text), settleApproval: (ledgerId, outcome, reason, requestText) => approval.settle({ ledgerId, requestText }, outcome, reason) });
@@ -68,7 +70,7 @@ export function evidenceAdapter({ chain, journal = memoryJournal(), approval = r
   const adapter = createPaymentEvidenceCreateAdapter({ reservations, approval, demos, observer, journal, pins, transportBinding: { TEST: 'binding' }, clock: { now: () => { time += 1; return time; } }, rpcUrl: ENDPOINT,
     isWalletLocked: () => false, owner: { getContext: async () => ({ ...pins, connectionId: chain.connection }) }, fetchImpl, stamps: { next: () => { stamp += 1; return stamp; } }, stopped: () => false,
     recordCause: (_answer, error) => { wallet.causes.push(error); }, readQualifiedBuild });
-  return Object.assign(wallet, { adapter, reservations, reservation: () => reservations.current(address) });
+  return Object.assign(wallet, { adapter, reservations, reservation: () => reservations.current(address), readNetworkInfo: () => observer.readNodeInfo('getNetworkInfo') });
 }
 
 /** Every message of an error and its causes, outermost first, as one text. */

@@ -1424,13 +1424,12 @@ must send the public `Host`, or it is answered 421.
   earlier block is still checked against the bare hash. Any other message is
   refused, and so is a bare-hash signature for a transaction at or after an
   active fork's `activationHeight` (a kept CREATE the node already executed is
-  not checked again against the present answer). A kept bare-hash CREATE that
-  the node has not executed, absent or still pending in its queue, and which the
-  node proves not executed through an active fork's `activationHeight` itself,
-  can no longer be executed:
-  the journal supersedes it, and the next signature may use the same nonce. One
-  not proved that far stays refused as another evidence
-  (`wallet_journal_conflict`) and is not sent again. The journal reads the
+  not checked again against the present answer). A kept bare-hash CREATE from
+  before the fork activated is not over because of the fork. It stays held in
+  the form it was signed in (`wallet_journal_conflict`), is not sent again, and
+  nothing is signed in its place until the chain proves that it can never be
+  executed (`never-executed`, below); its replacement is signed in the form the
+  node then uses and counts among the three. The journal reads the
   answer through `readNetworkInfo({ signal })` on every call (like the other
   wallet reads it is given `readTimeoutMs`, and its reader limits the size of
   the reply); a read that fails,
@@ -1516,10 +1515,8 @@ must send the public `Host`, or it is answered 421.
   `{ state: 'absent', checkedThroughBlock }` from a complete authenticated
   transaction index, including failed transactions, on the same chain.
   `checkedThroughBlock` must be at least the nonce snapshot's `blockHeight`.
-  A bare nonce or an unfenced absence never authorizes supersession. A pending
-  CREATE may carry the same proof, `{ state: 'pending', checkedThroughBlock }`;
-  it does not release the CREATE, it only lets a bare-hash CREATE be replaced
-  once the signature-domain fork is active.
+  A bare nonce or an unfenced absence never authorizes supersession, and
+  neither does any absence while the CREATE's own nonce is not reached.
   A reader that proves from the chain that the kept CREATE can never be executed
   answers `{ state: 'never-executed', numberUsedBy, sameLogicalAddress }`, as the
   production wallet session's reader does. `numberUsedBy` is null while the

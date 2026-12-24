@@ -17,6 +17,7 @@ const RECORDED_OLD_NETWORK_INFO = JSON.parse(
   readFileSync(new URL('../../packages/dacs-seller/test/fixtures/testnet-network-info.json', import.meta.url), 'utf8'),
 ).response;
 
+const CHAIN_ID = 1;
 const digest = (text) => createHash('sha256').update(text).digest('hex');
 const envelope = (result, response, extra = null) => ({ result, response, require_reply: false, extra });
 const field = (fill, bytes) => ({ type: 'ed25519', data: `0x${fill.repeat(bytes * 2)}` });
@@ -76,6 +77,8 @@ export function createReferenceBlockNode({
     notFoundMode,
     expiredMode,
     failedState,
+    /** Under the `new` rule, the block the chain-bound signature form begins at; null while the node reports that fork inactive. */
+    activationHeight: null,
     connection: 'TEST-connection',
     confirms: [],
     broadcasts: [],
@@ -167,8 +170,8 @@ export function createReferenceBlockNode({
       chain.record(transaction, 'confirmed', chain.head);
     },
     /**
-     * Forges one block with another transaction of `address`, truly signed with `signHex`, and returns its hash: a native payment at
-     * the next account number, with the members of `content` in place of its own.
+     * Forges one block with another transaction of `address`, truly signed with `signHex` in the form of that block, and returns its
+     * hash: a native payment at the next account number, with the members of `content` in place of its own.
      */
     spend(content = {}) {
       const nextNonce = nonceOf(defaultAccount) + 1;
@@ -176,7 +179,8 @@ export function createReferenceBlockNode({
       if (epoch > 0) blockEpochs.set(chain.head, epoch);
       setNonceOf(defaultAccount, nextNonce);
       const payment = nativePaymentContent({ from: defaultAccount, to: `0x${'5'.repeat(64)}`, amount: '1', nonce: nextNonce, timestamp: chain.head });
-      const transaction = signedTransaction({ ...payment, ...content }, signHex);
+      const prefix = chain.activationHeight !== null && chain.head >= chain.activationHeight ? `demos-tx:v1:${CHAIN_ID}:` : '';
+      const transaction = signedTransaction({ ...payment, ...content }, signHex, prefix);
       chain.record(transaction, 'confirmed', chain.head);
       return transaction.hash;
     },
@@ -228,10 +232,10 @@ export function createReferenceBlockNode({
         : {
             forks: {
               osDenomination: { activated: true },
-              signatureDomain: { activated: false },
+              signatureDomain: chain.activationHeight === null ? { activated: false } : { activated: true, activationHeight: chain.activationHeight },
               referenceBlockRoom10: { activated: chain.room10 },
             },
-            chainId: 1,
+            chainId: CHAIN_ID,
           }),
       getNetworkParameters: () => ({ networkFee, rpcFee }),
       getLastBlockNumber: () => chain.head,

@@ -8,6 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
@@ -169,6 +170,47 @@ test('a number used by a payment the wallet truly signed ends the write, and the
   assert.deepEqual(await r.state(), { state: 'never-executed', numberUsedBy: other, sameLogicalAddress: false });
   assert.deepEqual([(await r.wallet.reservation()).active, (await r.sign('b')).nonce, settlements(r.wallet, 'released')], [null, r.kept.nonce + 1, 1]);
 });
+
+// The signature form of the network switches at a block: before it a signature covers the bare hash, from it on the chain id too.
+const BARE = { activated: false, chainId: null }, CHAIN_BOUND = { activated: true, chainId: 1 }, PREFIX = signatureDomainPrefix(1);
+/** The form the signature of the signed bytes has. */
+const formOf = ({ signedTransaction, txHash }) => [[BARE, ''], [CHAIN_BOUND, PREFIX]].find(([, prefix]) => JSON.parse(signedTransaction).signature.data === signText(`${prefix}${txHash}`))?.[0];
+const savedForm = async wallet => (await wallet.reservation()).active.signed.signatureDomain;
+
+test('a write signed before the switch of the signature form is held, closed and proven over in the form it was saved in, and only then is one signed in the new form', async () => {
+  const r = await signedOnce({ before: dropped });
+  r.chain.activationHeight = REFERENCE + 1;
+  r.chain.head = CLOSE_AT;
+  assert.deepEqual([await r.state(), formOf(r.kept), await savedForm(r.wallet)], [PENDING, BARE, BARE]);
+  assert.equal((await r.wallet.reservation()).active.signed.closed.block.number, CLOSE_AT, 'the kept bytes are read, so they can be closed');
+  r.chain.head = OVER - 1;
+  assert.deepEqual([await r.state(), await outcome(r.sign('a')), await outcome(r.sign('b')), r.counts()], [PENDING, r.kept.txHash, 'signer_lane_busy', { signatures: 1, sends: 1 }]);
+  r.chain.head = OVER;
+  assert.deepEqual([await r.state(), await r.state()], [NEVER, NEVER], 'with its reservation and without it');
+  r.chain.onBroadcast = () => {};
+  const next = await r.sign('a');
+  assert.deepEqual([next.nonce, formOf(next), await savedForm(r.wallet), r.counts()], [r.kept.nonce, CHAIN_BOUND, CHAIN_BOUND, { signatures: 2, sends: 1 }]);
+  assert.deepEqual([await outcome(r.wallet.adapter.broadcast(next)), await r.state(next), await r.state(next)], ['accepted', { state: 'applied' }, { state: 'applied' }]);
+});
+
+test('a write is signed and saved in the form read for its plan when the switch comes during its approval, and the same request then returns the same bytes', async () => {
+  const chain = evidenceChain({ head: REFERENCE }), wallet = evidenceAdapter({ chain });
+  wallet.approval.script.push(() => { chain.activationHeight = REFERENCE; });
+  const kept = await wallet.adapter.signCreate(evidenceOf('a'));
+  assert.deepEqual([chain.activationHeight, formOf(kept), await savedForm(wallet)], [REFERENCE, BARE, BARE]);
+  assert.deepEqual([await wallet.adapter.signCreate(evidenceOf('a')), wallet.signatures], [kept, 1]);
+});
+
+for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, true], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
+  test(`across the switch a number used by a payment signed in the ${form} form, in a block ${proves ? 'of that form ends' : 'of the other form does not end'} the hold`, async () => {
+    const r = await signedOnce({ before: dropped });
+    r.chain.activationHeight = activationHeight;
+    const other = numberUsed(r, ({ content }) => signedTransaction(content, signText, prefix));
+    r.chain.head = OVER;
+    assert.deepEqual(await r.state(), proves ? { state: 'never-executed', numberUsedBy: other, sameLogicalAddress: false } : PENDING);
+    assert.deepEqual([(await r.wallet.reservation()).active === null, r.counts()], [proves, { signatures: 1, sends: 1 }]);
+  });
+}
 
 /** The account number the signed transaction `hash` is proven to have used by its own content and signature, or null. */
 async function numberProvenBy({ chain, kept }, hash) {

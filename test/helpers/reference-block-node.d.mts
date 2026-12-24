@@ -26,6 +26,7 @@ export interface ReferenceBlockNode {
   notFoundMode: "400" | "404";
   expiredMode: "fail" | "drop";
   failedState: "failed" | "included";
+  activationHeight: number | null;
   connection: string;
   number: number;
   confirms: any[];

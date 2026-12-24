@@ -88,11 +88,8 @@
 //    { state: 'absent', checkedThroughBlock } from a complete authenticated
 //    transaction index (including failed transactions) on the same chain.
 //    Its coverage must reach the nonce snapshot's blockHeight. A bare nonce
-//    or an unfenced absence keeps the original signed CREATE alive. A CREATE the
-//    node still holds as pending may carry the same proof,
-//    { state: 'pending', checkedThroughBlock }: no block through that height
-//    includes it. It never supersedes a CREATE by itself; it only lets a
-//    bare-hash CREATE be replaced once the signature-domain fork is active (below).
+//    or an unfenced absence keeps the original signed CREATE alive, and so does
+//    any absence while the CREATE's own nonce is not reached.
 //  - readNetworkInfo({ signal }) -> the configured node's getNetworkInfo answer
 //    ({ forks: { osDenomination, signatureDomain: { activated, activationHeight } }, chainId }).
 //    It is read on every call, before anything is signed, sent or decided, and
@@ -100,13 +97,11 @@
 //    against the domain it selects. A read that fails, times
 //    out or answers anything unreadable refuses the call (wallet_signature_domain_unreadable)
 //    and nothing is signed or sent; a kept CREATE that may still be sent and was
-//    signed under the other domain is refused as another evidence
-//    (wallet_journal_conflict) and not sent again. The exception is a bare-hash
-//    CREATE once the fork is active, which the node proves it did not execute
-//    through the fork's activationHeight itself, whether it is absent or still
-//    pending (a fenced answer of readTransactionState, whose nonce is not yet
-//    reached): it can no longer be executed, so it is superseded,
-//    its nonce is free, and the next signCreate may answer that same nonce. A CREATE
+//    signed under the other domain is refused (wallet_journal_conflict) and not
+//    sent again. A bare-hash CREATE from before the fork activated is not over
+//    because of the fork: it stays held in the form it was signed in, and
+//    nothing is signed in its place, until readTransactionState proves its fate
+//    as for any other CREATE; its replacement then counts among the three. A CREATE
 //    the node already executed, or that was superseded, is not checked against the present domain.
 //    Left out, nothing is read and only a signature over the bare hash is
 //    accepted, so a CREATE signed for an active fork is refused (wallet_sign_invalid).
@@ -519,10 +514,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (!('value' in account)) return { alive: true, reason: `the account nonce could not be read: ${account.cause}` };
     if (!('value' in state)) return { alive: true, reason: `the kept CREATE's state could not be read: ${state.cause}` };
     const fenced = account.value.blockHeight !== null && state.value.checkedThroughBlock !== null && state.value.checkedThroughBlock >= account.value.blockHeight;
-    // `absentThrough`: the CREATE, absent or still pending in the node's queue, is proven not executed through this
-    // block, though its nonce is still free.
-    if (account.value.nonce < signed.nonce) return fenced ? { alive: true, absentThrough: state.value.checkedThroughBlock } : { alive: true };
-    if (state.value.state !== 'absent') return { alive: true };
+    // While its nonce is free the CREATE stays alive, however far the node has not found it.
+    if (account.value.nonce < signed.nonce || state.value.state !== 'absent') return { alive: true };
     if (!fenced) return { alive: true, reason: 'the kept CREATE has no complete absence observation through the account nonce snapshot' };
     return { alive: false, reason: `the kept signed CREATE ${signed.txHash} (nonce ${signed.nonce}) is not executed through block ${state.value.checkedThroughBlock} and the account nonce is ${account.value.nonce}; it can no longer be executed` };
   }
@@ -563,7 +556,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   async function liveFor(input, observed) {
     const { live, highestNonce } = keptFor(input), hint = observed.observedFate;
     // A write cleared as applied stays applied, whatever the chain answers now.
-    let checked = !live ? null : clearedOutcome(live.txHash) === 'applied' ? { alive: true, applied: true }
+    const checked = !live ? null : clearedOutcome(live.txHash) === 'applied' ? { alive: true, applied: true }
       : hint?.txHash === live.txHash ? hint.checked : await fate(live);
     const landed = await replacements.landedAfterAll(input.logicalAddress, live, checked, hint?.txHash === live?.txHash ? hint?.ended : undefined);
     if (landed) return { live: landed, highestNonce, applied: true };
@@ -571,13 +564,11 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     // Only a CREATE that may still be sent must be signed under the domain the node selects now.
     const cleared = clearedOutcome(live.txHash) !== undefined;
     if (checked.alive && !checked.applied && signedCreateProblem(live, input, observed.signatureDomain, cleared)) {
-      // A bare-hash CREATE the node has not executed through the block the active fork begins at, whether it is absent
-      // or still pending in the node's queue, can never be executed: the node takes only the chain-bound message from
-      // that block on. Its nonce is free for a new signature.
-      const { chainId, activationHeight } = observed.signatureDomain;
-      if (chainId === null || checked.absentThrough === undefined || checked.absentThrough < activationHeight
-          || signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared)) throw Object.assign(new Error('the wallet journal holds another evidence at this address'), { code: 'wallet_journal_conflict' });
-      checked = { alive: false, reason: `the kept signed CREATE ${live.txHash} (nonce ${live.nonce}) is signed over the bare hash and is not executed through block ${checked.absentThrough}, and the node's signature-domain fork is active from block ${activationHeight}; it can no longer be executed`, nonceFree: true };
+      // A CREATE signed over the bare hash before the node's form changed stays held in that form: the change ends nothing. It is
+      // not sent again, and nothing is signed in its place, until the chain proves its fate. Any other mismatch is another evidence.
+      const message = signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared) ? 'the wallet journal holds another evidence at this address'
+        : `the kept signed CREATE ${live.txHash} (nonce ${live.nonce}) is signed in the node's earlier signature form; it stays held until the chain proves that it can never be executed`;
+      throw Object.assign(new Error(message), { code: 'wallet_journal_conflict' });
     }
     if (checked.alive) return { live, highestNonce, applied: checked.applied, reason: checked.reason };
     replacements.supersede(input.logicalAddress, live.txHash, checked);
