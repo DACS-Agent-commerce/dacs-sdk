@@ -56,7 +56,10 @@ function broadcastsAt(world, logicalAddress) {
 
 const protocolSignatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
 
-async function waitForDiagnostic(lines, predicate, timeoutMs = 2000) {
+// Longer than an open order's report check waits before it starts, and the time one check stands for later requests.
+const AFTER_OPEN_CHECK_MS = 2_500, OPEN_CHECK_EVERY_MS = 5 * 60_000;
+
+async function waitForDiagnostic(lines, predicate, timeoutMs = 10_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (lines.some(predicate)) return;
@@ -347,7 +350,7 @@ test('already committed job after restart with differing module size keeps byte-
   lines.length = 0;
   const afterDelivery = await client.postCommit(job);
   assert.equal(afterDelivery.status, 200, JSON.stringify(afterDelivery.body));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await new Promise((resolve) => setTimeout(resolve, AFTER_OPEN_CHECK_MS));
   assert.deepEqual(lines.filter((line) => line.startsWith('seller-deliverable:')), []);
 });
 
@@ -364,6 +367,31 @@ test('a first commitment whose deliverable check ends after the Agreement deadli
   assert.equal(agent.retainsCommitmentWork(JOB), false);
   assert.equal(protocolSignatures(f), signaturesBefore);
   assert.equal(f.local.writes.length, 0);
+});
+
+test('repeated requests for an open order check its report after the answer and at most once in five minutes', async (t) => {
+  const f = await commitmentFixture(t);
+  let calls = 0;
+  const origProducer = f.config.deliverableProducer;
+  f.config.deliverableProducer = (input) => { calls += 1; return origProducer(input); };
+  const { agent } = await f.prepare();
+  await agent.commit({ jobId: JOB });
+  agent.close();
+  const reopened = await f.open();
+  const settled = () => new Promise((resolve) => setTimeout(resolve, AFTER_OPEN_CHECK_MS));
+  calls = 0;
+  for (let request = 0; request < 3; request += 1) await reopened.commit({ jobId: JOB });
+  assert.equal(calls, 0, 'no answer waits for the module');
+  await settled();
+  assert.equal(calls, 1, 'three requests share one check');
+  await reopened.commit({ jobId: JOB });
+  await settled();
+  assert.equal(calls, 1, 'a later request within five minutes starts none');
+  f.advance(OPEN_CHECK_EVERY_MS);
+  await reopened.commit({ jobId: JOB });
+  await settled();
+  assert.equal(calls, 2);
+  reopened.close();
 });
 
 test('a commitment CREATE asked for with an unknown outcome stays readback-only and is not refused by the deliverable check', async (t) => {
@@ -413,7 +441,8 @@ test('a commitment CREATE asked for with an unknown outcome stays readback-only 
   const emitted = lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`));
   assert.equal(emitted.length, 1, `expected one operator diagnostic for unknown outcome, got ${JSON.stringify(emitted)}`);
 
-  // A different measured size is a new state and emits once more, not on repeats.
+  // A different measured size is a new state and emits once more at the next check, not on repeats.
+  f.advance(OPEN_CHECK_EVERY_MS);
   producerExtra = 'extra-unknown-outcome-changed-length';
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
@@ -549,7 +578,7 @@ test('first signature for unchecked bytes is refused by the signing guard while 
   assert.doesNotThrow(() => sellerAgentMod.assertDeliverableChecked(expected, expected));
 
   // Integration check: an already-complete signature in durable state replays without calling the producer,
-  // whereas a stale signature pointer for other bytes cannot replace the check for a first signature.
+  // even when the producer is broken by then.
   const f = await proposalAdmissionFixture(t, { assembled: true });
   let producerBroken = false;
   let producerCalls = 0;

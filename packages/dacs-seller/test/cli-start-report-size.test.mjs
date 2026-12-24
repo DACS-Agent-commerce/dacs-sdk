@@ -235,6 +235,10 @@ test('a module that returns a report that cannot be published is refused before 
   await assert.rejects(world.start(), (error) => refused(error) && error.hint === 'restore-published-service');
   assert.equal(world.node.broadcasts.length, 0, 'nothing broadcast when start refuses');
 
+  // Publish names a module it cannot load as `start` does.
+  await assert.rejects(resolveServiceReportSize(configFor(completeConfig('/x'), join(dir, 'missing.mjs'), true), SELLER_CLAIM, 1),
+    (error) => error?.code === 'seller_capability_unavailable' && error.capability === 'deliverableProducer');
+
   // The declared size still counts when the module itself refuses the samples.
   const refusing = join(dir, 'refusing.mjs');
   writeFileSync(refusing, "export default () => { throw new Error('TEST refuses every sample'); };\n");

@@ -179,7 +179,8 @@ before signing and asks for the optional `service.expectedSizeBytes` member in
 sample purchases that nobody made. The module is also called once for each new purchase
 before the seller signs its Agreement and again before the seller signs its first
 commitment (ordinary or early), and a differing size or failure refuses that purchase
-(`deliverable_unavailable`); a real purchase may call it again at delivery. Once a
+(`deliverable_unavailable`). While an order is open, a repeated commitment request may
+call it again, at most once in five minutes for each order; delivery calls it too. Once a
 commitment is already sent or possibly sent, the seller never refuses it and instead
 logs an operator diagnostic once per failure state so the module can be corrected and the
 open order delivered. A commitment that was signed but provably never sent is checked

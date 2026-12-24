@@ -11,6 +11,7 @@ import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../dev
 import { OperationError } from '../operations.mjs';
 import { SellerConfigError } from './config-error.mjs';
 import { listingTermsFromConfig } from './config.mjs';
+import { capabilityUnavailable } from './seller-approvers.mjs';
 
 const SAMPLE_LEAD_MS = 60_000, SAMPLE_VALIDITY_MS = 30 * 24 * 3600_000, SAMPLE_SIG_BYTES = 64;
 const MAX_FIXED_POINT_PASSES = 3;
@@ -32,7 +33,8 @@ const SAMPLE_PURCHASES = Object.freeze([
 /**
  * Resolves the deliverable producer for `service`, with `producerClaim` as the report's producer. `{ kind: 'fixed-text', text }`
  * answers `text` for every purchase. `{ kind: 'text-module', modulePath }` imports the module once and calls its default export
- * with a copy of `{ agreement, listing, settlementId }` for each purchase, before signing the Agreement and at delivery. To work
+ * with a copy of `{ agreement, listing, settlementId }` for each purchase: before signing the Agreement and the first commitment,
+ * again while the order is open, and at delivery. To work
  * out the report size, `listing publish`, `doctor` and every `start` also call it with two sample purchases nobody made, so the
  * export must have no side effects: save no order, use up no licence and make no network call. Loading checks that `modulePath` is absolute, that the
  * module imports and that its default export is a function. The producer refuses, at each call, a result that is a promise or
@@ -160,14 +162,14 @@ export function resolveProducerReportSize(config, sellerClaim, version, produce,
 /**
  * Works out the canonical report size for `config` at `version`, loading `config.service` for `text-module`. With
  * `allowUnloadedFallback: true` (used by `doctor`), a module that cannot load falls back to `service.expectedSizeBytes` or
- * throws `service_report_size_required`.
+ * throws `service_report_size_required`; else it refuses `seller_capability_unavailable{deliverableProducer}`, as `start` does.
  */
 export async function resolveServiceReportSize(config, sellerClaim, version, { allowUnloadedFallback = false, expectedSizeBytes } = {}) {
   if (config.service.kind === 'fixed-text') return resolveProducerReportSize(config, sellerClaim, version, null);
   const declared = declaredSizeOf(config, version);
   let produce;
   try { produce = await loadServiceProducer(config.service, sellerClaim); } catch (cause) {
-    if (!allowUnloadedFallback) throw cause;
+    if (!allowUnloadedFallback) throw capabilityUnavailable('deliverableProducer', cause);
     if (declared !== undefined) return declared;
     throw sizeRequired('sample-refused', 'cannot determine a single report size because the text module could not be loaded; set service.expectedSizeBytes in seller.json', cause);
   }

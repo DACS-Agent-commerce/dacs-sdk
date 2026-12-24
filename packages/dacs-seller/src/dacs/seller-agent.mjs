@@ -71,6 +71,9 @@ export class SellerAgentError extends Error {
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
 const NATIVE_PROFILE_FIXTURE = Object.freeze({ read: fixtureDisabled, write: fixtureDisabled });
 const DELIVERY_SCHEMA_DEADLINE_MS = 10_000;
+// The operator's check of an open order's report: how long after the request it starts, so that a slow module does not delay the
+// answer, and how long one check of a job stands for its later requests.
+const OPEN_REPORT_CHECK_DELAY_MS = 2_000, OPEN_REPORT_CHECK_EVERY_MS = 5 * 60_000;
 const PLACEHOLDER_SETTLEMENT_ID = canonicalSellerSettlementId({ kind: 'demos', txHash: '0'.repeat(64) });
 const PLACEHOLDER_AGREEMENT_SIGNATURE = Buffer.alloc(64, 0).toString('base64url');
 // The seller agent's profile gates, each thrown only before any read, write,
@@ -610,7 +613,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return report;
   };
   const committedDeliverableDiagnostics = new Map(); // jobId -> last reported failure state key
-  const committedDeliverableChecksInFlight = new Set();
+  const deliverableCheckedAt = new Map(); // jobId -> when its report was last checked, or that check planned; oldest first
+  const noteDeliverableChecked = (jobId) => {
+    const at = now();
+    deliverableCheckedAt.delete(jobId);
+    for (const [job, checkedAt] of deliverableCheckedAt) { if (at - checkedAt < OPEN_REPORT_CHECK_EVERY_MS) break; deliverableCheckedAt.delete(job); }
+    deliverableCheckedAt.set(jobId, at);
+  };
   // Runs the native deliverable producer once for the exact Agreement, reusing
   // deliveryReport, reportProblem and verifyReportSchema, and discards the report.
   // Before a first signature or commitment (`committed: false`), logs bounded owner
@@ -618,6 +627,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // For an already-committed or possibly-committed order (`committed: true`), never
   // throws or changes state; logs the operator diagnostic once per failure state.
   async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false }) {
+    noteDeliverableChecked(jobId);
     const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
     const fail = (detail, { measuredBytes, cause } = {}) => {
       const context = {
@@ -631,8 +641,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (committedDeliverableDiagnostics.get(jobId) !== stateKey) {
           committedDeliverableDiagnostics.set(jobId, stateKey);
           const guidance = detail === 'schema-unavailable'
-            ? 'committed order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
-            : 'committed order deliverable check failed; correct the service module so the open order can be delivered';
+            ? 'open order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
+            : 'open order deliverable check failed; correct the service module so the open order can be delivered';
           writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
         }
         return false;
@@ -670,18 +680,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return true;
   }
   const scheduleCommittedDeliverableDiagnostic = (jobId, agreement) => {
-    if (!nativeProfile || !deliverableProducer || !agreement || committedDeliverableChecksInFlight.has(jobId)) return;
+    if (!nativeProfile || !deliverableProducer || !agreement || now() - (deliverableCheckedAt.get(jobId) ?? -Infinity) < OPEN_REPORT_CHECK_EVERY_MS) return;
     // A retained report is delivered as it is; what the module answers now no longer matters for this job.
-    if (sessions.get(jobId)?.deliverySentReport) return;
+    const reportSent = () => Boolean(sessions.get(jobId)?.deliverySentReport);
+    if (reportSent()) return;
     const snapshot = structuredClone(agreement);
-    committedDeliverableChecksInFlight.add(jobId);
-    const timer = setImmediate(() => {
-      Promise.resolve()
-        .then(() => verifyDeliverableBeforeSigning({ jobId, agreement: snapshot, committed: true }))
-        .catch(() => {})
-        .finally(() => { committedDeliverableChecksInFlight.delete(jobId); });
-    });
-    timer.unref?.();
+    noteDeliverableChecked(jobId);
+    setTimeout(() => {
+      if (!closed && !reportSent()) verifyDeliverableBeforeSigning({ jobId, agreement: snapshot, committed: true }).catch(() => {});
+    }, OPEN_REPORT_CHECK_DELAY_MS).unref();
   };
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
@@ -1301,8 +1308,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // expired delegation: it signs nothing and saves nothing (no session save, no
   // anchor row update, no slot release), so it answers only for a commitment
   // that is already retained and holds (readback required) before adopting one.
-  // It implies `readbackOnly`.
-  async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false } = {}) {
+  // It implies `readbackOnly`. `checkReport: false` is a payment's own readback: its delivery checks the report and answers why.
+  async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false, checkReport = true } = {}) {
     const session = sessionFor(jobId);
     assertBuyer(session.buyerBundle.presentedBy,jobId);
     assertRailPin(session.railPin, 'in-flight');
@@ -1447,7 +1454,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               if (!firstCommitmentAttempt) scheduleCommittedDeliverableDiagnostic(jobId, agreement);
               return {disposition:read.status==='rejected'?'rejected':'indeterminate',reason:read.reason};
             }
-            scheduleCommittedDeliverableDiagnostic(jobId, agreement);
+            if (checkReport) scheduleCommittedDeliverableDiagnostic(jobId, agreement);
             nativeCommitmentProjection=read.signedProjection;
             return {disposition:'present',anchored:{record:read.artifact,nativeAddress:read.receipt.nativeAddress,anchorTxRef:read.txRef,anchorReceipt:read.receipt}};
           },
@@ -2414,7 +2421,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // and the attempt's claim, whose check is asked again before each signature and send.
   async function finishOpenDelivery(request) {
     const { jobId } = request;
-    await commit({ jobId }, { readbackOnly: true });
+    await commit({ jobId }, { readbackOnly: true, checkReport: false });
     const session = sessions.get(jobId), work = session.nativeEvidenceWork;
     await assertPaymentStillVerifies(session, work);
     const open = await readOpenDelivery(session, work);
@@ -2515,7 +2522,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
     let step = 'commitment-readback', paymentVerified = false;
     try {
-      await commit({ jobId }, { readbackOnly: true });
+      await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
@@ -2580,7 +2587,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (work) {
       if (work.txHash !== hash || work.payerPayingKey !== payerPayingKey || work.agreementHash !== contentHash(session.agreement)
           || work.commitmentHash !== contentHash(session.commitment.record)) throw new SellerAgentError('seller_native_evidence_conflict', 'the retained exact payment/Agreement/commitment cannot change', 409);
-      try { await commit({ jobId }, { readbackOnly: true }); }
+      try { await commit({ jobId }, { readbackOnly: true, checkReport: false }); }
       catch (error) {
         if (error instanceof SellerAgentError && !RETAINED_READBACK_FAILURES.has(error.code)) throw error;
         return heldNativeEvidence(work, { disposition: 'indeterminate', reason: `seller-commitment-readback-unavailable: ${String(error?.message ?? error).slice(0, 200)}`,
