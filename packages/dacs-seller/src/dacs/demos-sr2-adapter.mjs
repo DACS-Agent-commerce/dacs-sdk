@@ -16,8 +16,8 @@ import {
 import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson } from '../util/http.mjs';
-import { addressForClaim } from './demos-claims.mjs';
-import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
+import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
+import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
 import { STORAGE_HISTORY_PAGE_BYTES, findStorageCreateHash } from './storage-create-history.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
@@ -408,10 +408,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!object(signed) || !object(signed.content) || tx.hash !== txHash || !object(c) || signed.hash !== txHash
       || sha256Hex(JSON.stringify(signed.content)) !== txHash || signed.signature?.type !== 'ed25519' || !object(tx.signature) || canonicalize(tx.signature) !== canonicalize(signed.signature)
       || signed.content.from !== owner || c.from !== owner || c.from_ed25519_address !== owner) reject('invalid', 'transaction lacks the exact writer authorization');
-    const signedIn = (form, blockNumber) => verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain: form, blockNumber });
-    if (!signedIn(domain, tx.blockNumber)) {
+    if (!verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain, blockNumber: tx.blockNumber })) {
       // A signature over the hash alone in a block of the activation window says nothing for or against the CREATE.
-      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && signedIn(BARE_HASH_DOMAIN)) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
+      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && verifyDemosSignature({ address: owner, message: txHash, signature: tx.signature.data })) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
       reject('invalid', 'transaction lacks the exact writer authorization');
     }
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
