@@ -16,7 +16,8 @@ export const rpc = (response, extra = null) => jsonResponse({ result: 200, respo
  */
 export const pendingNode = ({ statusUnavailable }) => (row) => {
   const call = row.body?.params[0], message = call?.message || call?.extra;
-  if (message === 'broadcastTx') return rpc({ hash: call.data.response.data.transaction.hash });
+  // The node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+  if (message === 'broadcastTx') return rpc(null, { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: call.data.response.data.transaction.hash, disposition: 'mempool' });
   if (message === 'getTransactionStatus') return statusUnavailable ? jsonResponse({ result: 500, response: 'TEST-unavailable', require_reply: false, extra: null }) : rpc({ state: 'unknown' }, '');
   if (message === 'getTxByHash') return jsonResponse({ result: 400, response: 'error', require_reply: false, extra: null });
   return undefined;
