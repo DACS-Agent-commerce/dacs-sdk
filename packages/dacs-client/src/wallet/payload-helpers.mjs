@@ -55,3 +55,14 @@ export function storageConfirmationShapeMatches(data) {
     && (data.gas_operation == null || (hasKeys(data.gas_operation, ['fees'])
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
+
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
+export function broadcastTaken(answer, hash) {
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
+}

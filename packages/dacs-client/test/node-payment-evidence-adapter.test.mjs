@@ -987,10 +987,12 @@ const replyForms = {
     : typeof answer.response?.number === 'number' ? { ...answer, response: { ...answer.response, number: 2 } } : { ...answer, TEST_extra: 1 }),
   'a rejected answer': () => ({ result: 400, response: 'TEST-rejected', require_reply: false, extra: null }),
 };
+// These two fill only `response` of a broadcast answer whose `extra` names the sent hash as taken, so the write is accepted.
+const TAKEN_FORMS = ['an extra nested response member', 'a forged writeProof'];
 const readAnswers = signed => ({ getAddressNonce: ok(0), getTransactionStatus: ok({ state: 'included', blockNumber: 1 }),
   getTxByHash: ok(nodeTransactionAnswer(JSON.parse(signed.signedTransaction))),
   getBlockByNumber: ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [signed.txHash] } }) });
-test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; broadcast is outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
+test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; a broadcast is accepted only when its extra still names the sent hash as taken and the envelope is exact, else outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
   for (const [form, forge] of Object.entries(replyForms)) {
     for (const message of ['confirmTx', 'broadcastTx', 'getAddressNonce', 'getTransactionStatus', 'getTxByHash', 'getBlockByNumber']) {
       const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), label = `${message} with ${form}`;
@@ -1001,7 +1003,9 @@ test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStat
         // The forged member is on top of the node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
         replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction;
           return responseOf(forge({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } })); });
-        await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
+        if (TAKEN_FORMS.includes(form)) assert.deepEqual(await broadcastIn(w, signed), { status: 'accepted', txHash: signed.txHash }, label);
+        else await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label);
+        assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
       } else {
         // The nonce read is not part of proving an execution, so those bytes stay unexecuted for it.
         if (message !== 'getAddressNonce') applyWithoutBroadcast(w, signed);

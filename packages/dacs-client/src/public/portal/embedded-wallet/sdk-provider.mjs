@@ -593,6 +593,22 @@ export function storageConfirmationShapeMatches(data) {
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
 }
 
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
+// Whether the node took the broadcast write `hash` into its pool: result 200, no failure reported on any part, the sent hash in
+// `extra.hash` with `extra.disposition` "mempool", and no other hash field naming another hash. The node adds those two members to
+// `extra` of every write it took (withDisposition in its src/libs/network/endpointExecution.ts); `response` may hold the result of the
+// transaction type's own handler. Any other answer, also with result 200, leaves the outcome unknown. The wallet, the transport and the
+// storage submission share this one definition; the seller package's storage-write-recovery.mjs holds the same text.
+function broadcastTaken(answer, hash) {
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
+}
+
 const ANCHOR_FIELDS = ['kind', 'profile', 'network', 'owner', 'artifactKind', 'jobId', 'logicalAddress', 'contentHash', 'envelopeHash', 'transaction'];
 const ANCHOR_CONTENT_FIELDS = ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity'];
 const boundedLabel = (v, max) => typeof v === 'string' && v.length > 0 && v.length <= max && v.trim() === v && !/[\u0000-\u001f\u007f]/u.test(v);
@@ -1206,20 +1222,6 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     }
     return validity;
   }
-
-const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
-
-// Whether a broadcast reply is the node's acceptance of `hash`: result 200, no
-// failure reported on any part, `extra.hash === hash` with `extra.disposition === 'mempool'`,
-// and no other hash field naming another hash.
-function broadcastTaken(answer, hash) {
-  if (!isPlainObject(answer) || answer.result !== 200) return false;
-  const { response, extra } = answer;
-  if ([answer, response, extra].some(reportsFailure)) return false;
-  if (!isPlainObject(extra) || extra.hash !== hash || extra.disposition !== 'mempool') return false;
-  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
-  return others.every((value) => value === hash);
-}
 
   // Exactly one SDK broadcast. From here on nothing is retried and a lock no
   // longer changes the answer: the request may already have reached the node.

@@ -30,7 +30,19 @@ const unboundMempoolReplies = (hash) => [
   ['another hash', mempoolReply('b'.repeat(64))],
   ['another disposition', mempoolReply(hash, { disposition: 'relay' })],
   ['an extra key', mempoolReply(hash, { error: 'TEST' })],
-  ...['confirmationBlock', 'lastBlockNumber', 'published', 'hash', 'disposition'].map((key) => [`no ${key}`, withoutKey(mempoolReply(hash), key)]),
+  ...['hash', 'disposition'].map((key) => [`no ${key}`, withoutKey(mempoolReply(hash), key)]),
+  ['another hash in the response', { ...mempoolReply(hash), response: { hash: 'b'.repeat(64) } }],
+  ['another txHash in the response', { ...mempoolReply(hash), response: { txHash: 'b'.repeat(64) } }],
+  ['an error in the response', { ...mempoolReply(hash), response: { hash, error: 'TEST' } }],
+  ['a response without success', { ...mempoolReply(hash), response: { hash, success: false } }],
+];
+// Mempool replies that name the sent hash as taken: neither the other members of `extra` nor a filled response decide.
+const takenMempoolReplies = (hash) => [
+  ...['confirmationBlock', 'lastBlockNumber', 'published'].map((key) => [`no ${key}`, withoutKey(mempoolReply(hash), key)]),
+  ['confirmationBlock null', mempoolReply(hash, { confirmationBlock: null })],
+  ['published 1', mempoolReply(hash, { published: 1 })],
+  ['the hash in the response', { ...mempoolReply(hash), response: { hash } }],
+  ['a message in the response', { ...mempoolReply(hash), response: { message: 'Transaction applied, waiting for confirmation' } }],
 ];
 
 // Not-found answers that never prove absence through R+2.
@@ -43,14 +55,16 @@ const nonProofs = [
   ['a failed lookup', { result: 500, response: null, require_reply: false, extra: { reason: 'lookup_failed', error: 'TEST' } }],
 ];
 
-test('the mempool broadcast reply is accepted only when it names the hash that was sent, and both older replies keep their reading', () => {
+test('the mempool broadcast reply is accepted only when it names the hash that was sent, and both older replies stay unknown', () => {
   assert.equal(classifyStorageWriteSubmission(mempoolReply(HASH), HASH), 'accepted');
   assert.equal(classifyStorageWriteSubmission(mempoolReply(HASH, { published: false }), HASH), 'accepted');
   for (const [label, reply] of unboundMempoolReplies(HASH)) assert.equal(classifyStorageWriteSubmission(reply, HASH), 'unknown', label);
-  for (const reply of [mempoolReply(HASH, { confirmationBlock: null }), mempoolReply(HASH, { published: 1 }), { ...mempoolReply(HASH), response: { hash: HASH } }, { ...mempoolReply(HASH), result: 400 }])
+  for (const [label, reply] of takenMempoolReplies(HASH)) assert.equal(classifyStorageWriteSubmission(reply, HASH), 'accepted', label);
+  // The reply envelope stays strict: an object of exactly four members, a known result and no reply asked for.
+  for (const reply of [{ ...mempoolReply(HASH), result: 400 }, { ...mempoolReply(HASH), result: 202 }, { ...mempoolReply(HASH), require_reply: true }, { ...mempoolReply(HASH), unexpected: true }, null, 'accepted', [mempoolReply(HASH)]])
     assert.equal(classifyStorageWriteSubmission(reply, HASH), 'unknown', JSON.stringify(reply));
-  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { hash: HASH }, require_reply: false, extra: null }, HASH), 'accepted');
-  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { message: 'Transaction relayed to validators' }, require_reply: false, extra: { confirmationBlock: 1 } }, HASH), 'accepted');
+  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { hash: HASH }, require_reply: false, extra: null }, HASH), 'unknown');
+  assert.equal(classifyStorageWriteSubmission({ result: 200, response: { message: 'Transaction relayed to validators' }, require_reply: false, extra: { confirmationBlock: 1 } }, HASH), 'unknown');
 });
 
 test('the refusal of a node that is not a staked validator is its own definite answer, never an acceptance', () => {
@@ -101,6 +115,13 @@ test('a mempool reply naming the sent hash is kept as accepted, and a not-found 
 for (const [index, [label]] of unboundMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} stays unknown, and recovery sends the same bytes again one gap later`, async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => unboundMempoolReplies(hash)[index][1]);
   for (const row of await rows(c, tx)) assert.equal(row.storageWriteSubmission, 'unknown');
+  c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
+  await sentAgainAfterGap(c, tx);
+});
+
+for (const [index, [label]] of takenMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} is kept as accepted, and recovery sends the same bytes again one gap later`, async (t) => {
+  const { c, tx } = await sendAnswered(t, (hash) => takenMempoolReplies(hash)[index][1]);
+  for (const row of await rows(c, tx)) assert.deepEqual([row.stage, row.storageWriteSubmission], ['broadcast-accepted', 'accepted']);
   c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: R + 2 }) : undefined);
   await sentAgainAfterGap(c, tx);
 });

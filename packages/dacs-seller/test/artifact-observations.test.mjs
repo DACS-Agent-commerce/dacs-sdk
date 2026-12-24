@@ -58,9 +58,10 @@ test('unsigned recovery checks exact scope and both retained signed journals', a
   assert.equal(unsignedIntent(address, row, [], [['demo/wallet/TEST', signed[1]]]), false);
   assert.equal(unsignedIntent(address + 'x', row, [], []), false);
 });
-test('storage submission requires exact hash or positively accepted validator relay', () => {
-  const hash = 'a'.repeat(64); assert.equal(classifyStorageWriteSubmission(rpc(200,{ hash }),hash),'accepted');
-  assert.equal(classifyStorageWriteSubmission(rpc(200,{ message: 'Transaction relayed to validators' },{ confirmationBlock: 1 }),hash),'accepted');
+test('storage submission requires the exact hash in the node\'s pool, not a hash or a relay message in the response alone', () => {
+  const hash = 'a'.repeat(64); assert.equal(classifyStorageWriteSubmission(rpc(200,{ hash }),hash),'unknown');
+  assert.equal(classifyStorageWriteSubmission(rpc(200,{ message: 'Transaction relayed to validators' },{ confirmationBlock: 1 }),hash),'unknown');
+  assert.equal(classifyStorageWriteSubmission(rpc(200,null,{ confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' }),hash),'accepted');
   for (const value of [rpc(200,null),rpc(200,{ hash, success: false }),rpc(200,{ hash:'b'.repeat(64) }),rpc(200,{ hash, error:'TEST' }),rpc(200,{ message:'Transaction relayed to validators' },{ confirmationBlock:-1 })]) assert.equal(classifyStorageWriteSubmission(value,hash),'unknown');
 });
 test('storage absence, nonce and confirmation projections fail closed', async () => {

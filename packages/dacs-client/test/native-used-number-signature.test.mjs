@@ -208,6 +208,24 @@ for (const write of Object.keys(WRITES)) {
     await assertReleased(c, tx, node.hash, 'the node names the chain id');
   });
 
+  test(`${write} is finished only by its own signature's form, whatever form the node names now`, async (t) => {
+    const active = networkInfo(true, CHAIN_ID), { signatureDomain, ...otherForks } = active.forks;
+    const forms = {
+      'the form with a chain id since block 0': active,
+      'the form with a chain id since a block after the inclusion': { ...active, forks: { ...otherForks, signatureDomain: { ...signatureDomain, activationHeight: BLOCK + 1 } } },
+      'the form over the hash': networkInfo(false, CHAIN_ID),
+      'no form': { ...active, forks: otherForks },
+      'no forks': { chainId: CHAIN_ID },
+    };
+    for (const [name, info] of Object.entries(forms)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held, other: held === BARE ? PREFIXED : BARE }), { c, tx, node } = world, message = `held '${held}', the node names ${name}`;
+      node.network = envelope(200, info, null);
+      await assertHeld(world, node.hash, `${message}, the other in the other form`);
+      node.prefix = held;
+      await assertReleased(c, tx, node.hash, `${message}, both in one form`);
+    }
+  });
+
   test(`${write} whose own signature does not verify is finished only by a transaction the wallet keeps`, async (t) => {
     const world = await retained(t, write), { c, tx, node } = world;
     tx.signature = ed25519(stranger.signHex(tx.hash));

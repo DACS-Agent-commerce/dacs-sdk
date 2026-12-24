@@ -12,10 +12,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeBroadcastAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { classifyStorageWriteSubmission } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
+import { broadcastTaken } from '../src/wallet/payload-helpers.mjs';
 import { buildNativeTransferPayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementWalletTransport, createSdkWalletSession, DEVNET_AGREEMENT_STORAGE_KIND } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
@@ -205,8 +207,87 @@ async function broadcastWorld(t, broadcastReply, { inclusionWaitMs = 0 } = {}) {
     });
   };
   const laneKey = JSON.stringify([PINS.network, PINS.chainIdentity, address]);
-  return { wallet, journal, laneKey, broadcasts, sendNative, sendCreate };
+  // The transport's lane and intent rows of the write that was sent first.
+  const transportRows = async () => [await journal.get(`devnet/native-wallet/${laneKey}`), await journal.get(`devnet/native-transfer/${broadcasts[0]}`)];
+  return { wallet, journal, laneKey, broadcasts, transportRows, sendNative, sendCreate };
 }
+
+// Answers of real nodes. RECORDED: a node gave it. SOURCE: src/libs/network/endpointExecution.ts of node builds e6af8f4, 7b2059527 and
+// b4f11efe2. Each is [name, answer to a broadcast of `hash`, what the wallet reports, what the storage submission is saved as].
+const TAKEN = ['broadcast_accepted', 'accepted'], UNKNOWN = ['outcome_unknown', 'unknown'];
+const NODE_ANSWERS = [
+  ['a taken write that was published (SOURCE)', nodeBroadcastAnswer, ...TAKEN],
+  ['a taken write that was not published (RECORDED: published, hash and disposition)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, published: false } }), ...TAKEN],
+  ['a taken write without a confirmation block (SOURCE)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, confirmationBlock: null } }), ...TAKEN],
+  ['a taken write whose handler put its own result into the response (SOURCE)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { message: 'Transaction applied, waiting for confirmation' } }), ...TAKEN],
+  // TEST: the same answer with one part that contradicts it.
+  ['another hash in the response (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash: OTHER_HASH } }), ...UNKNOWN],
+  ['an error in the response (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash, error: 'TEST' } }), ...UNKNOWN],
+  ['a response without success (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash, success: false } }), ...UNKNOWN],
+  ['no disposition (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, hash } }), ...UNKNOWN],
+  ['another disposition (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), extra: { ...nodeBroadcastAnswer(hash).extra, disposition: 'relay' } }), ...UNKNOWN],
+  ['no hash in extra (TEST)', (hash) => ({ ...nodeBroadcastAnswer(hash), response: { hash }, extra: { confirmationBlock: 102, lastBlockNumber: 100, published: true, disposition: 'mempool' } }), ...UNKNOWN],
+  // test/substrate/fixtures/demos-node-replies/write-lifecycle/pending.json
+  ['an applied write without a hash, of an older build (RECORDED)', () => ({ result: 200, response: { message: 'Transaction applied, waiting for confirmation' } }), ...UNKNOWN],
+  ['an applied write without a hash, of an older build, in a full envelope', () => ok({ message: 'Transaction applied, waiting for confirmation' }), ...UNKNOWN],
+  ['a refusal by the pool (SOURCE)', () => ok({ message: 'Failed to add transaction to mempool' }, { error: 'TEST pool refusal' }), ...UNKNOWN],
+  ['the refusal of a node that is no validator (SOURCE)', () => ({ result: 400, require_reply: false, extra: { error: 'NOT_A_VALIDATOR' },
+    response: { message: 'This node is not a staked validator and does not accept transactions; submit to a validator RPC' } }), 'broadcast_rejected', 'refused-not-validator'],
+  // The answers to a status, a transaction and a network read name no taken write either.
+  ['an inclusion status of an older build (RECORDED)', () => ok({ state: 'included', blockNumber: 7 }, ''), ...UNKNOWN],
+  ['an inclusion status (RECORDED)', () => ok({ state: 'included', blockNumber: 17216, resultCommittedInBlock: 17217, checkedThroughBlock: 23009 }, ''), ...UNKNOWN],
+  ['an inclusion status before the next block (RECORDED)', () => ok({ state: 'included', blockNumber: 17216, resultCommittedInBlock: null, checkedThroughBlock: 17216 }, ''), ...UNKNOWN],
+  ['a pending status (SOURCE)', () => ok({ state: 'pending' }, ''), ...UNKNOWN],
+  ['an unknown status of an older build (RECORDED)', () => ok({ state: 'unknown' }, ''), ...UNKNOWN],
+  ['an unknown status (RECORDED)', () => ({ result: 404, response: { state: 'unknown', checkedThroughBlock: 23009 }, require_reply: false, extra: { reason: 'not_found' } }), 'broadcast_rejected', 'unknown'],
+  ['an included transaction (RECORDED)', (hash) => ok({ content: {}, signature: {}, ed25519_signature: null, hash, status: 'confirmed', blockNumber: 17216, attrs: {} }), ...UNKNOWN],
+  ['the network information (RECORDED)', () => ok({ forks: { osDenomination: { activationHeight: 0, activated: true, currentHeight: 23009 }, signatureDomain: { activationHeight: 0, activated: true, currentHeight: 23009 } }, chainId: 1337 }), ...UNKNOWN],
+];
+for (const [label, answer, status, submission] of NODE_ANSWERS) {
+  test(`the wallet, the transport and the storage submission read a node's answer the same way: ${label}`, async (t) => {
+    for (const send of ['sendNative', 'sendCreate']) {
+      const w = await broadcastWorld(t, answer), sent = await w[send](), [hash] = w.broadcasts;
+      assert.deepEqual([sent.data.hash, sent.success ? sent.data.status : sent.error.code], [hash, status], send);
+      const saved = [status === 'broadcast_accepted' ? 'broadcast-accepted' : 'broadcast-answered', send === 'sendCreate' ? submission : undefined];
+      for (const row of await w.transportRows()) assert.deepEqual([row.stage, row.storageWriteSubmission], saved, send);
+      assert.equal(classifyStorageWriteSubmission(answer(hash), hash), submission);
+      assert.equal(broadcastTaken(answer(hash), hash), status === 'broadcast_accepted');
+      assert.equal((await w[send]()).success, false, 'the next write is refused');
+      assert.deepEqual(w.broadcasts, [hash], 'one broadcast');
+    }
+  });
+}
+
+test('a taken write is a result-200 answer that names the sent hash as taken into the pool, no other hash and no failure', () => {
+  const hash = 'a'.repeat(64), taken = nodeBroadcastAnswer(hash), extra = (changes) => ({ ...taken, extra: { ...taken.extra, ...changes } });
+  const without = (part, key) => Object.fromEntries(Object.entries(part).filter(([name]) => name !== key));
+  assert.equal(broadcastTaken(taken, hash), true);
+  assert.equal(broadcastTaken(extra({ confirmationBlock: 0, lastBlockNumber: 0, published: false }), hash), true);
+  // Nothing else is required: neither the other members nor their values decide.
+  for (const [label, answer] of [
+    ...['response', 'require_reply'].map((key) => [`no ${key}`, without(taken, key)]),
+    ...['confirmationBlock', 'lastBlockNumber', 'published'].map((key) => [`no extra.${key}`, { ...taken, extra: without(taken.extra, key) }]),
+    ...[null, '2', -1, 1.5].flatMap((value) => [[`confirmationBlock ${value}`, extra({ confirmationBlock: value })], [`lastBlockNumber ${value}`, extra({ lastBlockNumber: value })]]),
+    ...[null, 1, 'true'].map((value) => [`published ${value}`, extra({ published: value })]),
+    ['a reply asked for', { ...taken, require_reply: true }], ['the members of the transport', { ...taken, referenceBlock: 1, writeProof: { disposition: 'pending' } }],
+    ['the sent hash in every hash field', { ...extra({ txHash: hash }), response: { hash, txHash: hash } }], ['a message in the response', { ...taken, response: { message: 'TEST' } }],
+    ['a text as the response', { ...taken, response: 'TEST' }], ['a response with success', { ...taken, response: { success: true } }],
+  ]) assert.equal(broadcastTaken(answer, hash), true, label);
+  for (const [label, answer] of [
+    ...['result', 'extra'].map((key) => [`no ${key}`, without(taken, key)]),
+    ...['hash', 'disposition'].map((key) => [`no extra.${key}`, { ...taken, extra: without(taken.extra, key) }]),
+    ['another hash', extra({ hash: OTHER_HASH })], ['the hash in capitals', extra({ hash: hash.toUpperCase() })], ['a txHash beside the hash', extra({ txHash: OTHER_HASH })],
+    ['another disposition', extra({ disposition: 'relay' })], ['an error beside the hash', extra({ error: 'TEST' })],
+    ['another result', { ...taken, result: 202 }], ['a text as the result', { ...taken, result: '200' }], ['an error beside the envelope', { ...taken, error: 'TEST' }],
+    ['a response with another hash', { ...taken, response: { hash: OTHER_HASH } }], ['a response with another txHash', { ...taken, response: { hash, txHash: OTHER_HASH } }],
+    ['an error in the response', { ...taken, response: { hash, error: 'TEST' } }],
+    ['a response without success', { ...taken, response: { success: false } }], ['the hash in the response alone', ok({ hash })],
+    ['a relay without a hash', ok({ message: 'Transaction relayed to validators' }, { confirmationBlock: 1 })],
+    ['no answer', null], ['a text', 'accepted'], ['a list', [taken]],
+  ]) assert.equal(broadcastTaken(answer, hash), false, label);
+  for (const other of [undefined, null, '', OTHER_HASH]) assert.equal(broadcastTaken(taken, other), false, String(other));
+  assert.equal(broadcastTaken(extra({ hash: undefined }), undefined), false, 'no hash on either side');
+});
 
 for (const [label, reply] of [
   ['genuine mempool disposition with exact extra.hash', (hash) => genuineMempool(hash)],
@@ -295,9 +376,9 @@ test('sdk-provider storage anchor CREATE keeps broadcast-started in journal on a
   assert.equal(w.broadcasts.length, 1, 'lane remains held without any second broadcast');
 });
 
-for (const [label, send, rowKey] of [
-  ['a payment', (w) => w.sendNative(), (w) => `devnet/native-wallet/${w.laneKey}`],
-  ['a storage CREATE', (w) => w.sendCreate(), (w) => w.laneKey],
+for (const [label, send, rowKey, submission] of [
+  ['a payment', (w) => w.sendNative(), (w) => `devnet/native-wallet/${w.laneKey}`, undefined],
+  ['a storage CREATE', (w) => w.sendCreate(), (w) => w.laneKey, 'unknown'],
 ]) {
   test(`sdk-provider holds the wallet lane after a result-200 broadcast reply with response.hash only, and sends nothing again: ${label}`, async (t) => {
     const w = await broadcastWorld(t, (hash) => ok({ hash }));
@@ -309,6 +390,7 @@ for (const [label, send, rowKey] of [
     const kept = await w.journal.get(rowKey(w));
     assert.equal(['observed', 'failed'].includes(kept.stage), false, 'the write is not finished');
     assert.equal(kept.hash, w.broadcasts[0]);
+    for (const row of await w.transportRows()) assert.deepEqual([row.stage, row.storageWriteSubmission], ['broadcast-answered', submission]);
 
     for (const again of [w.sendNative, w.sendCreate]) {
       const second = await again();
