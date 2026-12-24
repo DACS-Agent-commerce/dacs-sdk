@@ -1,30 +1,12 @@
 // Unshipped test helper for the status tests: a snapshot of a directory tree and a spy on what this process opens, reads, lists
-// and changes on disk. Load modules that use better-sqlite3 or node:sqlite with a later `await import`, so both constructors are
-// counted. A static import of node:sqlite in the same graph binds the uncounted one first, for every later ESM import too.
+// and changes on disk. Load modules that use better-sqlite3 or node:sqlite with a later `await import`, or preload
+// count-database-opens.mjs with `--import`, so both constructors are counted (a static import of node:sqlite in the same graph
+// binds the uncounted one first, for every later ESM import too).
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
-import { createRequire, syncBuiltinESMExports } from 'node:module';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { databaseOpens } from './count-database-opens.mjs';
-
-// Install once, before a consumer saves the constructor or an ESM import binds it. This keeps counting
-// independent of whether a resolve hook sees require('node:sqlite'). Each spy reads its own slice of the log.
-const sqlite = createRequire(import.meta.url)('node:sqlite');
-sqlite.DatabaseSync = class DatabaseSync extends sqlite.DatabaseSync {
-  #entry;
-
-  constructor(...args) {
-    super(...args);
-    this.#entry = { path: String(args[0]), readonly: args[1]?.readOnly === true };
-    if (this.isOpen) databaseOpens.push(this.#entry);
-  }
-
-  open(...args) {
-    const result = super.open(...args);
-    databaseOpens.push(this.#entry);
-    return result;
-  }
-};
 
 // The calls that create, change or remove an entry, on node:fs and node:fs/promises.
 const CHANGES = ['appendFile', 'copyFile', 'link', 'mkdir', 'mkdtemp', 'rename', 'rm', 'rmdir', 'symlink', 'truncate', 'unlink', 'writeFile'];
