@@ -175,7 +175,8 @@ function transferReads(node) {
 // (`{ payload, header, text }`) for a host to be sent; `pay(jobId, { txHash })` includes one transfer for the job (or names the
 // transfer `txHash`, one already included) and sends the payment request. `admit` and `agree` resolve the job's state `{ jobId, context, agreement, agreementHash,
 // ... }`, the others the host's answer `{ status, body }`; a refused challenge, context request or proposal rejects.
-// `moveTo(host)` sends the later requests of the same jobs to `host`, a restart of the seller on a port of its own.
+// `moveTo(host)` sends the later requests of the same jobs to `host`, a restart of the seller on a port of its own. `adopt(job)` goes on
+// with a job that an earlier process's driver agreed, its state as JSON, and serves its Agreement CREATE on this world's node.
 export async function buyerDriver(world, started, { clock = () => T0 + world.wall.offsetMs } = {}) {
   const { walletSession } = started, host = { url: started.host.url, listingPin: started.host.listingPin }, jobs = new Map();
   let sequence = 0, agreements = 0;
@@ -218,6 +219,10 @@ export async function buyerDriver(world, started, { clock = () => T0 + world.wal
     job.signedProjection = record.projection;
     return job;
   }
+  const adopt = (job) => {
+    world.node.serveRecord(agreementRecord(job.agreement, buyerBindingFor(started.binding), FIRST_AGREEMENT_BLOCK + agreements++));
+    return Object.assign(jobOf(job.jobId), job);
+  };
   const signCommit = (jobId) => wire.signRequest(PATHS.commitments, { jobId, signedProjection: jobOf(jobId).signedProjection }, { jobId, agreementHash: jobOf(jobId).agreementHash });
   const commit = async (jobId) => post(PATHS.commitments, await signCommit(jobId));
   // The commitment a payment request carries: the record and receipt the port reads back, and the CREATE that wrote them.
@@ -237,7 +242,7 @@ export async function buyerDriver(world, started, { clock = () => T0 + world.wal
     job.txHash = txHash ?? world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(finalizedAt / 1000) * 1000) });
     return send(PATHS.payments, job, { jobId, txHash: job.txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
   }
-  return { admit, agree, commit, signCommit, pay, newJobId, moveTo: ({ url }) => { host.url = url; } };
+  return { admit, adopt, agree, commit, signCommit, pay, newJobId, moveTo: ({ url }) => { host.url = url; } };
 }
 
 // The operator at the approval files: each new pending ask's summary is shown once to `world.manual.answer`, projected to the
@@ -290,9 +295,10 @@ function answerAsks(world) {
  * process kept in its `chainFile`. The Listing and its CREATE are the same, since both are signed deterministically.
  * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
  * or, as a seller that published over the same node connection, that session's exact transport binding.
+ * `stewardTag` names the rail steward, so that hosts started in two processes pin the same rail; by default each world has its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -313,7 +319,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   // One rail steward for every start of this world: a restarted seller still finds the rail its open orders pinned.
   let steward = null;
   world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
-    steward ??= railSteward();
+    steward ??= railSteward(stewardTag);
     standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));

@@ -182,7 +182,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
   'src/devnet-demo/artifact-projection-check.mjs': { effect: {}, pure: ['createAnchorProjectionChecker', 'indexKeptSignatureDomains', 'projectionContentText', 'projectionShapeAdmitted', 'projectionWithinBudget', 'receiptBlockNumber', 'sdkSignedCandidate'] },
   'src/devnet-demo/wallet-lane-hold.mjs': { effect: {}, pure: ['artifactRowSuppression', 'blockingSourceRows', 'findHeldWrite', 'isBlockingWalletLaneRow', 'isFreeTransportRow', 'isProvenOnChainFailure', 'isReleasedRow', 'isWithheldTransportRow'] },
-  'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'withheldCreatesOf'] },
+  'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'unsignedProofOf', 'withheldCreatesOf'] },
   'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf', 'untriedReason', 'replacementIdOf', 'operationOf', 'signedHashOf'] },
   'src/devnet-demo/buyer-access.mjs': { effect: {  }, pure: ['createOperatorBuyerAccess', 'operatorBuyerAccessConfig'] },
   'src/devnet-demo/connection-authority.mjs': { effect: {}, pure: ['createConnectionAuthorityReader'] },
@@ -195,6 +195,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'lastNewOrderAt', 'packagedDeploymentRecordEnd', 'readPackagedDeploymentRecord', 'readQualificationObservation'] },
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
+  'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['createNeverSignedProof'] },
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'replaceFile', 'syncDirectory', 'syncFile'] },
   'src/devnet-demo/late-write-watch.mjs': { effect: {  }, pure: ['lateWriteWatchOpen', 'watchLateWrite'] },
@@ -212,6 +213,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
+  // The wallet's asks link a request to its sign line and have the ledger save that the key was asked; they sign and send nothing.
+  'src/devnet-demo/wallet-asks.mjs': { effect: {}, pure: ['announceWalletAsk', 'announcedOperation', 'linkSignLine', 'recordWalletAsk', 'signLineOfThisProcess'] },
   // The wallet journals' room reads stored rows and free disk space and answers or refuses; it signs, sends and stores nothing.
   'src/devnet-demo/wallet-journal-room.mjs': { effect: {  }, pure: ['createWalletJournalRoom', 'freeDiskBytes', 'journalRowFacts', 'walletJournalReport'] },
   // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
@@ -478,12 +481,14 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/authority-reader.mjs#createSellerAuthorityReader': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor': { role: [], effect: { publish: ['publish'], read: ['artifactAnchor.resend'], readRetained: ['artifactAnchor.resend'],
     resumeRetained: ['resumeRetained'] },
-    pure: ['hasIntent', 'readNetworkInfo', 'reconcileApprovals', 'retainedSignedCreate', 'verifyReceipt', 'withheldCreates'] },
+    pure: ['hasIntent', 'readNetworkInfo', 'reconcileApprovals', 'retainedSignedCreate', 'unsignedProof', 'verifyReceipt', 'withheldCreates'] },
   'src/devnet-demo/artifact-projection-check.mjs#createAnchorProjectionChecker': { role: [], effect: {},
     pure: ['domainFromRow', 'projectionAuthentic', 'readCurrentDomain', 'readNetworkInfo', 'rememberKeptDomains', 'rememberSavedDomain', 'sameDomain', 'savedDomainOf', 'verifyReceiptProjection'] },
   'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: ['waitsFor'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },
+  // The proof reads the ledger line, the lock, the wallet's history and the chain, and answers; it stores nothing.
+  'src/devnet-demo/never-signed-line.mjs#createNeverSignedProof': { role: [], effect: {}, pure: ['()'] },
   // The approval only decides: it signs and sends nothing, and the write it approves signs inside the guarded boundary.
   'src/devnet-demo/operator-approval.mjs#composeSellerApproval': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/operator-approval.mjs#createExactOperatorApproval': { role: [], effect: {}, pure: ['()'] },
@@ -513,7 +518,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     effect: { finalize: ['sellerWalletSession.finalize'], runCreate: ['effectBoundary'], 'artifactAnchor.publish': ['publish'], 'artifactAnchor.read': ['effectBoundary'],
       'artifactAnchor.readRetained': ['effectBoundary'], 'artifactAnchor.resumeRetained': ['resumeRetained', 'effectBoundary'] },
     pure: ['close', 'connectionAuthority', 'authority.authorityRpc', 'authority.claim', 'authority.context', 'authority.connectionGeneration', 'artifactAnchor.retainedSignedCreate',
-      'artifactAnchor.hasIntent', 'artifactAnchor.readNetworkInfo', 'artifactAnchor.verifyReceipt', 'artifactAnchor.withheldCreates', ...CHAIN_READER_MEMBERS] },
+      'artifactAnchor.hasIntent', 'artifactAnchor.readNetworkInfo', 'artifactAnchor.unsignedProof', 'artifactAnchor.verifyReceipt', 'artifactAnchor.withheldCreates', ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/seller-wallet-session.mjs#createNodeAuthorityReader': { ...CONNECTION_PAIR, pure: [...CONNECTION_PAIR.pure, ...CHAIN_READER_MEMBERS] },
   'src/devnet-demo/node-chain-readers.mjs#createNodeChainReaders': { role: [], effect: {}, pure: CHAIN_READER_MEMBERS },
   // The Agreement anchor only reads; native delivery and the DEM context are registered descriptors and the rail record is data.

@@ -358,6 +358,50 @@ describe("shared storage-write fate proof module", () => {
     });
   });
 
+  it("proves, for a write whose signed bytes are not known, only an unused account number over the whole window, and refuses a used one", async () => {
+    const prove = (node: ReturnType<typeof scriptedNode>, closingBlock: typeof CLOSING_BLOCK | null = CLOSING_BLOCK) =>
+      substrate.proveNeverExecuted({
+        hash: null,
+        nonce: NONCE,
+        create: CREATE,
+        closingBlock,
+        address: ADDRESS,
+        pins: PINS,
+        reads: node.reads,
+        signal: new AbortController().signal,
+      });
+
+    const over = scriptedNode();
+    await expect(prove(over)).resolves.toEqual({ numberUsedBy: null, sameLogicalAddress: false });
+    expect(over.asked).not.toContain("getTransactionStatus");
+    expect(over.asked).not.toContain("getTxByHash");
+    expect(over.asked.filter((message) => message === "getBlockByNumber")).toHaveLength(17);
+    expect(over.asked.slice(-2)).toEqual(["getAddressNonce", "getNetworkInfo"]);
+
+    const missing: Record<string, Record<string, unknown>> = {
+      "the window is not over": { head: END - 1 },
+      "the closing block has another hash": { blockHashes: { [CLOSING]: "11".repeat(32) } },
+      "the last block of the window cannot be read": {
+        replies: { getBlockByNumber: ({ blockNumber }: Record<string, unknown>) => (blockNumber === END ? envelope(200, null) : undefined) },
+      },
+      "the number is used during the proof": { numbers: [NONCE - 1, NONCE] },
+      "the number cannot be read again": { numbers: [NONCE - 1, null] },
+      "the node build is unknown": { networkInfos: [{ forks: { osDenomination: { activated: true } } }] },
+      "the node build changes": { networkInfos: [ROOM10_INFO, { forks: {} }] },
+      "the connection changes": { connections: ["TEST-1", "TEST-2"] },
+      "the number is used by a found transaction": {
+        numbers: [NONCE],
+        history: { status: "found", hash: OTHER },
+        listed: { 104: [OTHER] },
+      },
+      "the number is used and the history names nothing": { numbers: [NONCE] },
+    };
+    for (const [part, overrides] of Object.entries(missing)) {
+      await expect(prove(scriptedNode(overrides)), part).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+    await expect(prove(scriptedNode(), null)).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+  });
+
   it("validates RPC envelopes, nonces, and searched-through absence via the shared reply helpers", () => {
     expect(substrate.rpcEnvelope(envelope(200, 1, null), 200, null)).toBe(true);
     expect(substrate.rpcEnvelope(envelope(200, 1, ""), 200, null)).toBe(false);

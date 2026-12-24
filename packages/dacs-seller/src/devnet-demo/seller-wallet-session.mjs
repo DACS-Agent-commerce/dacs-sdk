@@ -19,6 +19,8 @@ import { SellerKeyError } from '../seller-key.mjs';
 import { createDevnetDemoArtifactAnchor } from './artifact-anchor.mjs';
 import { createConnectionAuthorityReader } from './connection-authority.mjs';
 import { createSellerCreatePass, lateSellerCreatePass } from './create-pass.mjs';
+import { readQualificationObservation } from './deployment-qualification.mjs';
+import { createNeverSignedProof } from './never-signed-line.mjs';
 import { createNodeChainReaders } from './node-chain-readers.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { createSellerNodeWallet } from './seller-node-wallet.mjs';
@@ -26,7 +28,7 @@ import { createSellerNodeWallet } from './seller-node-wallet.mjs';
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
 const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
-const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'readNetworkInfo']);
+const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'unsignedProof', 'verifyReceipt', 'readNetworkInfo']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
@@ -88,13 +90,17 @@ export function createNodeAuthorityReader(inputs) {
 // Its wallet CREATEs and resends run through runCreate, the port's one pass over the host's effect boundary and this session;
 // `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step;
 // `withheldReopen` is the wallet's reopen of a withheld CREATE, which only the anchor's explicit resume reaches. A job's explicit
-// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding.
-function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, domainLatch }) {
+// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding; the anchor's
+// own unsigned proof asks the same reader about every write to one address. Approval reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
+// run; its chain part reads through `passiveSource` and, for a node build that does not report its block window, `readQualifiedBuild`.
+function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
-    ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
+    ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
+  const neverSigned = createNeverSignedProof({ journal: session.transport.journal, pins: session.transport.pins, address: session.address, stateLock, chain: { source: passiveSource, readQualifiedBuild } });
+  const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included) => approve.reconcile(included, neverSigned) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests, reconcileApprovals: approve?.reconcile, journalRoom: session.journalRoom, passiveSource,
+    approvedCreateRequests, reconcileApprovals, journalRoom: session.journalRoom, passiveSource,
     readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
 }
 
@@ -286,8 +292,9 @@ export function createSellerWalletSession(options) {
         const domainLatch = createSignatureDomainLatch();
         const { runCreate } = createSellerCreatePass({ effectBoundary, session: finalized, stopped, feeCeilingOs, clock });
         evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity, domainLatch });
+        const readQualifiedBuild = ({ signal }) => readQualificationObservation({ binding, currentLocal: owner.currentLocal, observer: wallet.observer, source: wallet.sourceCapability, readDeploymentEvidence, clock, signal });
         const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
-          withheldReopen: wallet.withheldReopen, approve, passiveSource, domainLatch });
+          withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;

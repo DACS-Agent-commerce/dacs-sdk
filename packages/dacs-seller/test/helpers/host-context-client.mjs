@@ -3,6 +3,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consumer.mjs';
@@ -30,6 +31,17 @@ export const provingNoIntent = (anchor) => ({ ...anchor, readRetained: async (qu
   const read = await anchor.readRetained(query, options);
   return query.proofOfNoIntent === true && read.status === 'absent' ? provenUnsignedAbsence('TEST no CREATE intent') : read;
 } });
+
+/** Waits until the settled context row of `jobId` under `dataDirectory` has released its hold, then marks that release pending again in the store. */
+export async function holdReleaseAgain(dataDirectory, jobId) {
+  const db = new Database(join(dataDirectory, 'transport', 'transport.sqlite'));
+  try {
+    const pending = db.prepare(`SELECT json_extract(record, '$.cleanup.releasePending') AS pending FROM kit_context_admissions WHERE jobId = ? AND state = 'settled'`);
+    for (let turn = 0; turn < 1000 && pending.get(jobId)?.pending !== 0; turn++) await new Promise((resolve) => setImmediate(resolve));
+    if (pending.get(jobId)?.pending !== 0) throw new Error('TEST the settled row never released its hold');
+    db.prepare(`UPDATE kit_context_admissions SET record = json_set(record, '$.cleanup.releasePending', json('true')) WHERE jobId = ?`).run(jobId);
+  } finally { db.close(); }
+}
 
 /** A registered context capability in the host's Vet mode; `overrides` replace only the callbacks they name. */
 export const contextCapability = (overrides = {}) => createDemDeliveryContext({ authority: 'TEST-host-context', vetMode: KIT_TP1_VET_MODE, resolveSeller: async () => null,

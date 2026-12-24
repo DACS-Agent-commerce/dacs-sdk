@@ -23,6 +23,9 @@
 //             again last must still be unused, the node's head read right after
 //             it must not be lower than before, and the node build must be a
 //             known rule at both the start and the end of the proof.
+// A CREATE whose signed bytes are not known has no hash. Only the second way
+// can prove its end, and it then holds for every transaction signed for that
+// number up to the closing block; there is no record of its own to ask for.
 // All of it is read over one connection.
 import { DacsError } from "../errors.js";
 import {
@@ -122,7 +125,8 @@ export interface StorageWriteClosingBlock {
 }
 
 export interface StorageWriteFateInput {
-  readonly hash: string;
+  /** The transaction hash of the signed CREATE, or null when its signed bytes are not known. */
+  readonly hash: string | null;
   readonly nonce: number;
   readonly create: StorageWriteFateCreate;
   readonly closingBlock: StorageWriteClosingBlock | null | undefined;
@@ -301,7 +305,9 @@ export function usedAccountNumber({
  * Proves that the signed storage CREATE `{hash, nonce, create, closingBlock}` of `address` can never be executed. `create` is its
  * storage operation and `closingBlock` is the confirmed `{number, hash}` read and saved after the reservation was marked closed.
  * Resolves `{numberUsedBy, sameLogicalAddress}`: `numberUsedBy` is null while its account number is unused, else the hash of the
- * other transaction that used it, and `sameLogicalAddress` tells whether that one is a write for the same logical address. Rejects
+ * other transaction that used it, and `sameLogicalAddress` tells whether that one is a write for the same logical address. With
+ * `hash` null, for signed bytes that are not known, only an unused number is proven, for every transaction that names a reference
+ * block up to `closingBlock`; a used number is refused, because the transaction that used it may be the write itself. Rejects
  * with StorageWriteFateError (`code: FATE_UNPROVEN`), the missing part as its cause, whenever any part cannot be shown, and with a
  * read's own error or the abort's reason.
  */
@@ -347,7 +353,7 @@ export async function proveNeverExecuted({
       record.status === BODY_FAILED &&
       isNonNegativeBlockNumber(record.blockNumber) &&
       (state.blockNumber === undefined || state.blockNumber === record.blockNumber);
-    if (!claimed || !reads.failedMatches(record)) return false;
+    if (hash === null || !claimed || !reads.failedMatches(record)) return false;
     const blockNumber = record.blockNumber as number;
     return includedInBlock(await answered("getBlockByNumber", { blockNumber }), hash, blockNumber);
   }
@@ -361,6 +367,9 @@ export async function proveNeverExecuted({
   }
 
   async function provenByOther(): Promise<StorageWriteFateProof> {
+    if (hash === null) {
+      throw unproven("the account number is used and the write has no known hash to tell it from the transaction that used it");
+    }
     const found = await reads.transactionAt(nonce, signal);
     if (found?.status !== "found" || !HEX64.test(found.hash ?? "")) {
       throw unproven("the account history does not show which transaction used the number");
@@ -460,8 +469,8 @@ export async function proveNeverExecuted({
     const blocks = await Promise.all(
       numbers.map((blockNumber) => answered("getBlockByNumber", { blockNumber })),
     );
-    const listed = [
-      saved.content.ordered_transactions.includes(hash),
+    const ordered: readonly unknown[][] = [
+      saved.content.ordered_transactions,
       ...blocks.map((block, index) => {
         if (
           !isRecord(block) ||
@@ -472,15 +481,18 @@ export async function proveNeverExecuted({
         ) {
           throw unproven(`block ${numbers[index]} cannot be read`);
         }
-        return block.content.ordered_transactions.includes(hash);
+        return block.content.ordered_transactions;
       }),
     ];
-    if (listed.includes(true)) {
-      if (!(await recordedAsFailed(await ownReplies()))) {
-        throw unproven("a block lists the write and the node shows no failed record of it");
+    // Without a hash there is no listing or reply of the write itself to read; the unused number, read last, decides alone.
+    if (hash !== null) {
+      if (ordered.some((transactions) => transactions.includes(hash))) {
+        if (!(await recordedAsFailed(await ownReplies()))) {
+          throw unproven("a block lists the write and the node shows no failed record of it");
+        }
+      } else {
+        await assertOver(end);
       }
-    } else {
-      await assertOver(end);
     }
     if ((await accountNumber()) !== before) {
       throw unproven("the account number changed during the proof");

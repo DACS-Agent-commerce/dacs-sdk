@@ -52,6 +52,7 @@ export function boundedArtifactReads(anchor, { signal, timeoutMs }) {
   // validation instead of becoming a wrapper function.
   const overrides = new Map();
   if (typeof anchor.readRetained === 'function') overrides.set('readRetained', read((reason) => ({ status: 'indeterminate', reason }), 'native artifact', anchor.readRetained));
+  if (typeof anchor.unsignedProof === 'function') overrides.set('unsignedProof', read(null, 'own journal', anchor.unsignedProof));
   if (typeof anchor.verifyReceipt === 'function') overrides.set('verifyReceipt', read('indeterminate', 'native artifact receipt', anchor.verifyReceipt));
   // The agent calls publish on this view; keep the operator's capability as
   // the receiver, as it was before the view existed.

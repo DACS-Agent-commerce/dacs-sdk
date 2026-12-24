@@ -1,0 +1,94 @@
+// A seller process killed after its key was asked and before anything of the signature was saved, and its next starts: real processes
+// over the production wallet session, the real policy ledger, the wallet's own history and the client's scripted node, whose last block
+// a test moves. The line is held with a message until the window is proven, ends once, and its number then serves a normal approval. A
+// new purchase meanwhile gets an answer it may repeat, reaches no commitment and so no payment, and its commitment is sent once the line
+// has ended (asked-line-purchase.test.mjs takes such a purchase through a running host to its payment evidence).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
+import { jsonResponse, ok, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { approvalLedgerLines } from './helpers/seller-wallet-session-world.mjs';
+import { jobCallerWorld } from './helpers/seller-job-caller-world.mjs';
+import { losingNode, spendNumber } from './helpers/lost-write-node.mjs';
+
+// Imported after the world helpers, which install the client's purchase-admission hook first.
+const { toldLines } = await import('./helpers/asked-line-world.mjs');
+const { JOB } = await import('./helpers/protocol-fixture.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+
+const PROCESS_TEST_TIMEOUT_MS = 300_000;
+const CLOSED_FORMAT = 'dacs-node2-seller-policy-wallet-closed/v1';
+// The scripted node is at block 1 when the key is asked, so block 12 closes the line and block 28 proves it over.
+const REFERENCE_BLOCK = 1, CLOSES_AT = REFERENCE_BLOCK + 11, OVER_AT = CLOSES_AT + 16;
+const TX_HASH = '9'.repeat(64);
+// Lets `chain.head` be the node's last block.
+const lastBlock = (chain) => (node) => {
+  node.reply = (row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : undefined);
+};
+const closedLines = (directory) => approvalLedgerLines(directory).filter(({ format }) => format === CLOSED_FORMAT);
+const causesOf = (error) => { const links = []; for (let link = error; link instanceof Error && links.length < 16; link = link.cause) links.push(`${link.code}: ${link.message}`); return links.join(' <- '); };
+
+for (const [kind, artifactKind] of [['commitment', 'FinalityCommitmentRecord'], ['delivery', 'Deliverable']]) {
+  test(`a ${artifactKind} whose key was asked by a process killed before the signature was saved is held at each start with a message, ends once after its proven window, and is then approved, signed and sent once`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+    const files = sellerFiles(t), told = toldLines(t), chain = { head: REFERENCE_BLOCK };
+    await killedSeller(t, files, 'after-key', kind);
+    const [line] = openLines(files.directory);
+    assert.deepEqual([line.walletAsked, line.referenceBlock, line.request.content.nonce], [true, REFERENCE_BLOCK, 1], 'the line names the transaction the key was asked for');
+    const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true, script: lastBlock(chain) });
+    for (const head of [CLOSES_AT - 1, CLOSES_AT, OVER_AT - 1]) {
+      chain.head = head;
+      await seller.world.restart();
+      assert.deepEqual([openLines(files.directory).map(({ reservationId }) => reservationId), signatures.length, seller.sent()], [[line.reservationId], 0, []], `held at block ${head}`);
+    }
+    assert.deepEqual(closedLines(files.directory).map(({ reservationId, closingBlock }) => [reservationId, closingBlock.number]), [[line.reservationId, CLOSES_AT]], 'one closing block, saved before it is counted from');
+    chain.head = OVER_AT;
+    await seller.world.restart();
+    assert.deepEqual(signLines(files.directory).ended, [{ reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' }]);
+    assert.deepEqual([signatures.length, seller.sent()], [0, []], 'the end of the line signs and sends nothing');
+    await seller.world.restart();
+    assert.equal(signLines(files.directory).ended.length, 1, 'ended once');
+    const [held, ended, ...more] = told();
+    assert.deepEqual([held.state, held.reason, held.reservationId, ended.state, ended.reason, more], ['open', 'wallet-asked', line.reservationId, 'ended', 'never-executed', []]);
+    assert.match(held.says, new RegExp(`the ${artifactKind} of order ${JOBS[0]}, account number 1: .* It is held .* The chain is at block ${REFERENCE_BLOCK}, so at least ${OVER_AT - REFERENCE_BLOCK} more blocks must pass`));
+    assert.match(ended.says, /account number 1 is free/);
+    const answer = await writeKind(seller, kind);
+    assert.equal(answer.status, 'present', answer.reason);
+    assert.deepEqual([signatures.length, seller.sent(), signLines(files.directory).signed.length], [1, [artifactKind], 2], 'the write has its own approval, one signature and one send');
+  });
+}
+
+test('another transaction that used the asked number ends the line at the next start, and the wallet writes on at the following number', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, 'after-key', 'commitment');
+  const [line] = openLines(files.directory), signatures = await spyTransactionSignatures(t.mock);
+  const seller = await openSignLineWorld(t, files, { open: true, script: (node) => { losingNode({ node }, { next: 'lands' }); spendNumber(node, line.request.address); } });
+  assert.deepEqual(signLines(files.directory).ended, [{ reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' }]);
+  assert.equal((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([signatures.length, seller.node.broadcasts.map(({ content }) => content.nonce)], [1, [2]]);
+});
+
+test('a new purchase on the number of an asked line gets a commitment answer it may ask again, no commitment and no payment, and its commitment is signed and sent once when the line has ended', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), chain = { head: REFERENCE_BLOCK }, node = replayNode(files.stateFile);
+  await killedSeller(t, files, 'after-key', 'delivery');
+  const [line] = openLines(files.directory), signatures = await spyTransactionSignatures(t.mock);
+  lastBlock(chain)(node);
+  const job = await jobCallerWorld(t, { directory: files.directory, world: { node, options: { journalMode: 'open' } } });
+  const intent = async () => (await job.session.artifactJournal.entries()).find(([, row]) => row?.input?.artifactKind === 'FinalityCommitmentRecord')?.[1];
+  for (const head of [REFERENCE_BLOCK, CLOSES_AT, OVER_AT - 1]) {
+    chain.head = head;
+    const refused = await job.commit().then(() => assert.fail('the commitment was made'), (error) => error);
+    assert.deepEqual([refused.code, refused.status], ['commitment_failed', 503], causesOf(refused));
+    assert.match(causesOf(refused), /sign-authorization-open/);
+    assert.deepEqual([(await intent())?.stage, (await intent())?.error], ['unsigned', 'sign-authorization-open'], 'askable again, with nothing signed');
+    // A buyer pays only after it has read the seller's commitment back from the chain, and the seller takes no payment before it.
+    assert.deepEqual([node.applied.size, node.broadcasts.length, signatures.length], [0, 0, 0], 'no commitment on the chain');
+    const payment = await job.agent.submitPayment({ jobId: JOB, txHash: TX_HASH, payerPayingKey: job.agreement.parties[0].primaryClaim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }).then(() => assert.fail('the payment was taken'), (error) => error);
+    assert.equal(payment.code, 'not_committed', causesOf(payment));
+  }
+  assert.deepEqual(openLines(files.directory).map(({ reservationId }) => reservationId), [line.reservationId]);
+  chain.head = OVER_AT;
+  const answered = await job.commit().then(() => null, (error) => error);
+  assert.doesNotMatch(causesOf(answered), /sign-authorization-open/, 'the number no longer stands in its way');
+  assert.deepEqual(signLines(files.directory).ended[0], { reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' });
+  assert.deepEqual([signatures.length, node.broadcasts.map(({ content }) => [content.data[1].metadata.artifactKind, content.nonce])], [1, [['FinalityCommitmentRecord', 1]]], 'the purchase\'s own commitment, signed once at the freed number');
+});

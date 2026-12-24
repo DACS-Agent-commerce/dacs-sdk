@@ -343,7 +343,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
   const handleBootstrap = async ({ rawBody, body, signal }) => {
     admitRouteBody(rawBody, body, BOOTSTRAP_BODY);
     const frozen = readFrozen(body);
-    const scope = wire.bootstrap.enter(Buffer.from(canonicalize({ delegation: body.delegation }), 'utf8').toString('base64url'));
+    const scope = wire.bootstrap.enter(Buffer.from(canonicalize({ delegation: body.delegation }), 'utf8').toString('base64url'), DACS_SELLER_HTTP_PATHS.contextChallenge);
     try {
       if (delegatesElsewhere(body.delegation, frozen)) refuseUnsigned('peer_delegation_mismatch', 409);
       const verified = await verifyDelegationOnce(body, frozen);
