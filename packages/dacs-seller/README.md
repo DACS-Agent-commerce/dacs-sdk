@@ -2193,6 +2193,16 @@ says how many blocks must still pass. A second line, `seller-policy-sign-line en
 number is free (`never-executed`). Nothing is signed for that entry by itself: a new write is approved
 as usual.
 
+Every write that the policy decides has such a ledger line before its key is called; without it nothing is
+signed. Three writes have none:
+
+- A Listing, also in policy mode, and every write in manual mode. The ledger keeps only the operator's
+  answer for them. It holds no account number for them, and does not check whether an open approval
+  holds theirs. The chain runs at most one write per number.
+- A payment evidence write. In policy mode its approval holds the account number, but the ledger does not
+  say that its key was asked: its own journal, `payment-evidence-journal.sqlite`, keeps what was signed
+  and sent.
+
 There is no timer. The seller checks at each start and when another write needs the number. Until the
 proof is complete the approval stays open:
 

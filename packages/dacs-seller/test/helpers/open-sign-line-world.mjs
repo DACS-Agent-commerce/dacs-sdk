@@ -63,7 +63,8 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, n
   t.after(() => policy.stop());
   const { authorizeHeld } = policy;
   if (gateAnswered) policy.authorizeHeld = (request, accepted) => authorizeHeld(request, accepted).finally(() => gateAnswered(request));
-  const composed = composeSellerApproval({ mode: 'policy', policy, manual: async (request) => operator(request) });
+  // The operator's answer to a Listing is asked only of an approval that keeps a record of it.
+  const composed = composeSellerApproval({ mode: 'policy', policy, manual: Object.assign(async (request) => operator(request), { approvedCreateRequests: async () => [] }) });
   const thenDecided = (work) => async (...args) => { const accepted = await work(...args); await decided?.(accepted); return accepted; };
   const approve = Object.assign(thenDecided(composed), composed, { retained: { ...composed.retained, prepare: thenDecided(composed.retained.prepare) } });
   const node = replayNode(files.stateFile);

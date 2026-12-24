@@ -27,7 +27,8 @@ export function linkSignLine(request, reservationId, save) {
 /**
  * Saves the wallet-asked line of `request`, once, when a sign line is linked to it. `signing` is the account number and the reference
  * block of the transaction the key is asked for, which the line names. Synchronous, so nothing runs between the saved line and the
- * key. Returns whether the line is saved. Throws when it cannot be saved, or names another transaction: the key must then not be called.
+ * key. Returns whether the line is saved: false when no sign line is linked, which the caller accepts only for a write that has none (a
+ * Listing, and every write in manual mode). Throws when it cannot be saved, or names another transaction: the key must then not be called.
  */
 export function recordWalletAsk(request, signing = {}) {
   const ask = asks.get(request);

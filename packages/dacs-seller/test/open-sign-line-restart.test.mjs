@@ -9,7 +9,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
 import { COMPOSITION_JOURNAL, jsonResponse, ok, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
-import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
+import { APPROVAL_LEDGER, mnemonicSigner } from './helpers/seller-wallet-session-world.mjs';
+import { listingRecord } from './helpers/wallet-journal-room-world.mjs';
 
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
@@ -169,6 +170,13 @@ for (const [what, options, signed] of [
   armed = false;
   assert.equal((await writeKind(seller, 'commitment', JOBS[1])).status, 'present');
   assert.deepEqual(signLines(files.directory).signed.map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce), [1, 1]);
+});
+
+test('a Listing the operator approves in policy mode is signed and sent once, and the ledger holds no sign line and no wallet-asked line for it', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { operator: ({ content }) => content.artifactKind === 'Listing' });
+  const answer = await seller.publish(listingRecord(await mnemonicSigner()));
+  assert.equal(answer.status, 'present', answer.reason);
+  assert.deepEqual([signatures.length, seller.sent(), signLines(files.directory)], [1, ['Listing'], { signed: [], asked: [], ended: [] }]);
 });
 
 test('the wallet-asked line is the ledger\'s last line when the key is called, and a write whose wallet-asked line cannot be saved is not signed and its sign line is released', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
