@@ -47,7 +47,7 @@
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
 // `pending` with its cause kept. It never answers `absent`.
-import { canonicalize, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
@@ -522,30 +522,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // For inclusion in block m, nodes predating result commitments return only state and blockNumber.
-  // Nodes that add only checkedThroughBlock do so for genesis or when the fork is inactive at m+1.
-  // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
-  // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
-  function requireCommittedInclusion(status) {
-    if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
-    const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
-    if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
-    if (hasKeys(status, ['state', 'blockNumber'])) return;
-    if (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber) throw refuse('readback_unverified');
-    if (hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock'])) return;
-    if (blockNumber === 0 || !hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock'])) throw refuse('readback_unverified');
-    const committedIn = blockNumber + 1;
-    if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) throw refuse('transaction_result_pending');
-    if (resultCommittedInBlock !== committedIn || checkedThroughBlock < committedIn) throw refuse('readback_unverified');
-  }
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
     if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
-    const status = statusAnswer.response;
-    requireCommittedInclusion(status);
+    const status = decodeDemosCommittedInclusion(statusAnswer.response);
+    if (status === null) throw refuse('readback_unverified');
+    if (status.state === 'pending') throw refuse('transaction_result_pending');
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
     if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse('readback_unverified');

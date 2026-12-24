@@ -24,7 +24,7 @@ import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Import the pure signed-to-executed projection from the core public root;
 // the substrate barrel eagerly loads an optional demosdk peer.
-import { demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosCommittedInclusion, demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from './devnet-source.mjs';
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'simulated-fixture';
@@ -389,6 +389,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
+    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
+    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -438,7 +442,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (saved && ((!embedded && canonicalize(c) !== canonicalize(saved.payload.content)) || txHash !== saved.authorizationMessage
       || exactHash(native.data) !== saved.envelopeHash || op.metadata.contentHash !== saved.hash || op.metadata.artifactKind !== saved.artifactKind)) reject('invalid', 'transaction differs from the retained wallet plan');
     const block = await nodeCall('getBlockByNumber', { blockNumber: tx.blockNumber });
-    if (!object(block) || block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
+    if (!object(block)) reject('indeterminate', 'the including block cannot be read');
+    if (block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
       || !integer(block.content?.timestamp) || !Array.isArray(block.content?.ordered_transactions) || !block.content.ordered_transactions.includes(txHash)
       || (live ? (!object(block.validation_data) || Object.keys(block.validation_data).length===0 || (block.validation_data.chainIdentity!==undefined && block.validation_data.chainIdentity!==identity)) : (block.validation_data?.simulated !== true || block.validation_data.chainIdentity !== identity))) reject('invalid', 'observed block does not establish source-bound inclusion');
     const observedAt = now();

@@ -7,7 +7,7 @@ import https from 'node:https';
 import { join } from 'node:path';
 import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeHistoryPage } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nodeHistoryPage, nodeInclusionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { replayNode } from './seller-node-wallet-world.mjs';
 import { LOOPBACK } from './doctor-running-world.mjs';
 import { createTestCertificateAuthority } from './public-tls-harness.mjs';
@@ -36,7 +36,7 @@ function answerRead(call, pathname, held) {
   if (call === null) return held && pathname === `/storage-program/${held.native.storageAddress}` ? json(held.native) : json({}, 404);
   if (call.message === 'getBlockByNumber') return reply(call.data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: RECORD.chainIdentity, content: {} } : held?.block ?? null);
   if (call.message === 'getTransactionHistory') return reply(nodeHistoryPage(call.data.address === held?.native.owner ? held.history : [], call.data));
-  const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: held?.rows ?? [], getNetworkInfo: held?.networkInfo ?? null,
+  const answers = { getTxByHash: held?.tx ?? null, getTransactionStatus: nodeInclusionAnswer(held?.tx), searchStoragePrograms: held?.rows ?? [], getNetworkInfo: held?.networkInfo ?? null,
     getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
   if (!Object.hasOwn(answers, call.message)) throw new Error(`TEST-unscripted-node-read:${call.message}`);
   return reply(answers[call.message]);

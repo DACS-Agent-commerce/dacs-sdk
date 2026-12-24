@@ -3,6 +3,11 @@
 A Demos node can report a transaction `included` in its status index while its
 transaction record says the transaction `failed`, for example with
 `TX_NONCE_INVALID_LOW` (#338). Inclusion alone therefore is not settlement.
+A node that reports `resultCommittedInBlock` gives `null` there until the next
+block has recorded the network's result, and then that block's number. While it
+is `null`, or when the block numbers do not fit together, the rail asks again and
+the seller's observer leaves the payment `pending` or `unavailable`; neither
+counts the payment as failed. A node without the field is read at the inclusion.
 After the status index reports `included`, `createPayDemRail().settle()` reads
 the node's transaction record for the retained signed hash using one bounded
 read-only `getTxByHash` RPC request per poll (64 KiB limit and a request

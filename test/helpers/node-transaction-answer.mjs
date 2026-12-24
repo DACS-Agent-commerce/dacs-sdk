@@ -22,6 +22,37 @@ export function nodeTransactionAnswer(signed, members = {}) {
 }
 
 /**
+ * The `getTransactionStatus` answer for the `getTxByHash` answer `transaction` once the next block has recorded the result, or
+ * for a hash the node does not hold (null). `members` replaces or adds members of an inclusion.
+ */
+export function nodeInclusionAnswer(transaction, members = {}) {
+  if (!transaction) return { state: 'not-found' };
+  const { blockNumber } = transaction;
+  return { state: 'included', blockNumber, checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber + 1, ...members };
+}
+
+/** The `getTransactionStatus` answers for a transaction in block `blockNumber`, before and after the next block recorded its result, and of nodes without that field. */
+export function nodeInclusionForms(blockNumber) {
+  return {
+    pending: { state: 'included', blockNumber, checkedThroughBlock: blockNumber, resultCommittedInBlock: null },
+    committed: nodeInclusionAnswer({ blockNumber }),
+    withoutResult: [{ state: 'included', blockNumber }, { state: 'included', blockNumber, checkedThroughBlock: blockNumber }],
+  };
+}
+
+/** Status answers for a transaction in block `blockNumber` whose block numbers do not fit together, by name. */
+export function unreadableInclusions(blockNumber) {
+  const answer = (members) => nodeInclusionAnswer({ blockNumber }, members);
+  return {
+    'the result recorded in the including block itself': answer({ resultCommittedInBlock: blockNumber }),
+    'the result recorded two blocks later': answer({ resultCommittedInBlock: blockNumber + 2, checkedThroughBlock: blockNumber + 2 }),
+    'the result recorded past the last checked block': answer({ checkedThroughBlock: blockNumber }),
+    'no result although the next block is checked': answer({ resultCommittedInBlock: null }),
+    'a last checked block before the inclusion': answer({ checkedThroughBlock: blockNumber - 1 }),
+  };
+}
+
+/**
  * The `/storage-program/<address>` body of the program the signed CREATE `signed` made: its public members, and no
  * transaction. `members` replaces or adds members of the body.
  */

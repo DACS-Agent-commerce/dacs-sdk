@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { startWorld } = await import('./helpers/cli-start-world.mjs');
 const { packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
@@ -305,6 +305,7 @@ async function serveRevokedMarker(world, binding) {
       return nodeAnswer({ ...nodeStorageAnswer(tx), createdByTx: tx.hash, interactionTxs: [tx.hash] });
     }
     if (call?.message === 'getTxByHash' && call.data.hash === tx.hash) return nodeAnswer({ result: 200, response: { ...tx, status: 'confirmed', blockNumber: 1 } });
+    if (call?.message === 'getTransactionStatus' && call.data.hash === tx.hash) return nodeAnswer({ result: 200, response: nodeInclusionAnswer({ blockNumber: 1 }) });
     return answerOthers(row);
   };
   return storageAddress;

@@ -273,7 +273,7 @@ const LISTING_VALIDITY_MS = 7 * 24 * 3600_000;
 const FUNDING_DEM = 1000;
 // What the installed `listing publish` reads to adopt the held Listing (as cli-https-fixture-node.test.mjs lists them).
 const ADOPTION_READS = ['getChainIdentity', 'getBlockByNumber', 'searchStoragePrograms', 'GET /storage-program/', 'getBlockByNumber', 'searchStoragePrograms',
-  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber'];
 const SUDOERS_USER = /^[a-z_][a-z0-9_-]*$/;
 const SUDOERS_UNSAFE = /[:"\\\s\x00-\x1f\x7f]/;
 const PLACEHOLDER = /<[a-z-]+>/;

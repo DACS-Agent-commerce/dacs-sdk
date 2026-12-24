@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeHistoryPage, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nodeHistoryPage, nodeInclusionAnswer, nodeSearchRow, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { identityDouble } from './init-identity-fixture.mjs';
 import { NOW, seller } from './protocol-fixture.mjs';
 import { readbackFixture } from './sr2-readback-fixture.mjs';
@@ -133,7 +133,8 @@ export function scriptedNode(published) {
     const prefixSearch = message === 'searchStoragePrograms' && call.data.options.exactMatch === false;
     if (prefixSearch && call.data.options.limit !== SCAN_PAGE_LIMIT) throw new Error(`TEST-unscripted-scan-limit:${call.data.options.limit}`);
     if (message === 'getTransactionHistory') return reply(nodeHistoryPage(call.data.address === held?.native.owner ? held.history : [], call.data));
-    const answers = { getTxByHash: held?.tx ?? null, searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : held?.rows ?? [],
+    const answers = { getTxByHash: held?.tx ?? null, getTransactionStatus: nodeInclusionAnswer(held?.tx),
+      searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : held?.rows ?? [],
       getNetworkInfo: held?.networkInfo ?? null, getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
     if (!Object.hasOwn(answers, message)) throw new Error(`TEST-unscripted-node-read:${message}`);
     return reply(answers[message]);

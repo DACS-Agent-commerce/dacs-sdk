@@ -41,7 +41,7 @@ const DAY_MS = 86_400_000;
 // The node build check fails on the fixture node's evidence in every runner run here.
 const FIXTURE_QUALIFICATION = /^FAIL node_build_(?:unverified|unavailable)$/;
 // The node reads the passive Listing reader makes; anything else would be a send or a write path.
-const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
+const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms']);
 
 // One connection guard per test: a second guard installed over the first would refuse what only the second admits.
 const guards = new WeakMap();

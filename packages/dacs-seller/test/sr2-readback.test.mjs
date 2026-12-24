@@ -4,6 +4,7 @@ import { attestationBundleHash, canonicalize, contentHash, decodeDemosAnchorRece
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../src/dacs/demos-sr2-adapter.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
+import { nodeInclusionAnswer, nodeInclusionForms, unreadableInclusions } from '../../../test/helpers/node-transaction-answer.mjs';
 const read = f => f.adapter.read(f.logicalAddress, { expectedWriter: f.expectedWriter });
 const TWIN = `stor-${'b'.repeat(40)}`;
 // Once listed, the writer also owns a conflicting program at the same logical address.
@@ -171,6 +172,54 @@ for (const [label, mutate] of [
   ['owner', f => { f.native.owner = buyer.address; }], ['provenance', f => { f.native.createdByTx = 'b'.repeat(64); }],
   ['inclusion', f => { f.tx.status = 'pending'; }],
 ]) test(`read refuses unauthenticated ${label}`, async () => { const f = readbackFixture(); mutate(f); await assert.rejects(read(f)); });
+const RESULT_PENDING = { code: 'indeterminate', message: 'the result of the including block is not recorded yet' };
+const inBlock1 = nodeInclusionForms(1);
+// The verdict on `receipt`, with the reason of an open one.
+async function verdictOf(f, receipt) {
+  let reason;
+  const verdict = await f.adapter.verifyReceipt({ receipt, logicalAddress: f.logicalAddress, artifact: f.artifact, artifactKind: 'Deliverable', expectedWriter: f.expectedWriter }, { onIndeterminate: error => { reason = error.message; } });
+  return reason === undefined ? verdict : `${verdict}: ${reason}`;
+}
+test('a record waits until the next block has recorded the result of its block, also after a restart', async () => {
+  const f = readbackFixture(), { receipt } = await read(f);
+  f.state.status = inBlock1.pending;
+  await assert.rejects(read(f), RESULT_PENDING);
+  await assert.rejects(f.adapter.recheck(receipt, { expectedWriter: f.expectedWriter }), RESULT_PENDING);
+  assert.equal(await verdictOf(f, receipt), `indeterminate: ${RESULT_PENDING.message}`);
+  const restarted = readbackFixture({ journal: f.journal });
+  restarted.state.status = inBlock1.pending;
+  await assert.rejects(read(restarted), RESULT_PENDING);
+  restarted.state.status = inBlock1.committed;
+  assert.deepEqual((await read(restarted)).artifact, f.artifact);
+  assert.equal(await verdictOf(restarted, receipt), 'valid');
+});
+test('a record whose block disappears after a first reading is open again, never refused, and counts in the block that includes it next', async () => {
+  const f = readbackFixture(), { receipt } = await read(f), { tx, block } = f.state;
+  f.state.block = null;
+  await assert.rejects(read(f), { code: 'indeterminate', message: 'the including block cannot be read' });
+  assert.equal(await verdictOf(f, receipt), 'indeterminate: the including block cannot be read');
+  Object.assign(f.state, { tx: null, status: { state: 'unknown' } });
+  assert.equal(await verdictOf(f, receipt), 'indeterminate: transaction inclusion is not established');
+  Object.assign(f.state, { tx: { ...tx, blockNumber: 3 }, block: { ...block, number: 3 }, status: nodeInclusionForms(3).pending });
+  await assert.rejects(read(f), RESULT_PENDING);
+  f.state.status = nodeInclusionForms(3).committed;
+  assert.equal((await read(f)).receipt.blockRef.height, '3');
+});
+test('a record is not established by a transaction status whose block numbers do not fit', async () => {
+  const f = readbackFixture(), { receipt } = await read(f), message = 'the transaction status does not establish its inclusion';
+  for (const [label, status] of Object.entries({ ...unreadableInclusions(1), 'another including block': nodeInclusionAnswer({ blockNumber: 2 }) })) {
+    f.state.status = status;
+    await assert.rejects(read(f), { code: 'indeterminate', message }, label);
+    assert.equal(await verdictOf(f, receipt), `indeterminate: ${message}`, label);
+  }
+});
+test('a record counts at its inclusion on a node that does not report the recorded result', async () => {
+  const f = readbackFixture();
+  for (const status of inBlock1.withoutResult) {
+    f.state.status = status;
+    assert.equal(await verdictOf(f, (await read(f)).receipt), 'valid', JSON.stringify(status));
+  }
+});
 test('original signed projection authenticates permitted executed integer normalization', async () => {
   const f = readbackFixture(); f.tx.content.nonce = '1'; f.tx.content.amount = '0'; f.tx.content.timestamp = String(f.tx.content.timestamp);
   assert.equal((await f.adapter.read(f.logicalAddress, { expectedWriter: f.expectedWriter, signedProjection: f.signed })).status, 'present');

@@ -6,6 +6,7 @@ import {
   type PayDemObservationClient,
 } from "../../src/seller/index.js";
 import { readNativeSendAmount, type NativeSendAmount } from "../../src/seller/payDemObserverReadOnly.js";
+import { nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 const HASH = "ab".repeat(32);
@@ -373,6 +374,61 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     });
     expect(client.getTxByHash).not.toHaveBeenCalled();
     expect(client.getBlockByNumber).not.toHaveBeenCalled();
+  });
+
+  const RESULT_PENDING = { status: "pending", reason: "the result of the including block is not recorded yet" };
+  const forms = nodeInclusionForms(BLOCK_NUMBER);
+  // An observer over a node whose status answer the test changes; `reads` lists what it was asked for.
+  function statusWorld() {
+    const fixture = includedFixture();
+    const node = { status: forms.pending as unknown, transaction: fixture.transaction as unknown, block: fixture.block as unknown };
+    const reads: string[] = [];
+    const fetchImpl = async (_input: string | URL | Request, init?: RequestInit) => {
+      const { message } = (JSON.parse(String(init?.body)) as { params: Array<{ message: string }> }).params[0]!;
+      reads.push(message);
+      const response = message === "getTransactionStatus" ? node.status : message === "getTxByHash" ? node.transaction : node.block;
+      return new Response(JSON.stringify({ result: 200, response, extra: null }), { headers: { "Content-Type": "application/json" } });
+    };
+    const observe = () => createPayDemSellerObserver({ rpc: "https://node.example", fetchImpl }).observeDemosTransfer(HASH);
+    return { node, reads, observe };
+  }
+
+  it("keeps a payment pending until the next block has recorded the result of its block, also for a new observer after a restart", async () => {
+    const { node, reads, observe } = statusWorld();
+    await expect(observe()).resolves.toEqual(RESULT_PENDING);
+    await expect(observe()).resolves.toEqual(RESULT_PENDING);
+    expect(reads).toEqual(["getTransactionStatus", "getTransactionStatus"]);
+
+    node.status = forms.committed;
+    await expect(observe()).resolves.toMatchObject({ status: "included", amountOs: "2398", blockNumber: BLOCK_NUMBER });
+  });
+
+  it.each(Object.entries(unreadableInclusions(BLOCK_NUMBER)))("leaves a payment unknown, not failed, at a status with %s", async (_label, status) => {
+    const { node, reads, observe } = statusWorld();
+    node.status = status;
+    await expect(observe()).resolves.toEqual({ status: "unavailable", reason: "included transaction status cannot be read" });
+    expect(reads).toEqual(["getTransactionStatus"]);
+  });
+
+  it.each(forms.withoutResult)("takes a payment at its inclusion on a node that answers %j", async (status) => {
+    const { node, observe } = statusWorld();
+    node.status = status;
+    await expect(observe()).resolves.toMatchObject({ status: "included", blockNumber: BLOCK_NUMBER });
+  });
+
+  it("asks again for a payment whose block disappears after a first reading, and takes it in the block that includes it next", async () => {
+    const { node, observe } = statusWorld(), later = BLOCK_NUMBER + 2, first = { ...node };
+    await expect(observe()).resolves.toEqual(RESULT_PENDING);
+    Object.assign(node, { status: forms.committed, block: null });
+    await expect(observe()).resolves.toMatchObject({ status: "unavailable" });
+    Object.assign(node, { status: { state: "unknown" }, transaction: null });
+    await expect(observe()).resolves.toMatchObject({ status: "not-found" });
+    Object.assign(node, {
+      status: nodeInclusionForms(later).committed,
+      transaction: { ...(first.transaction as object), blockNumber: later },
+      block: { ...(first.block as object), number: later },
+    });
+    await expect(observe()).resolves.toMatchObject({ status: "included", blockNumber: later });
   });
 
   it.each([

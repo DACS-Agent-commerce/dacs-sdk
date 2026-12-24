@@ -14,6 +14,7 @@ import {
   snapshotWireJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
+import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
 import { createDemosClient } from "./demosClient.js";
 import {
   confirmedEditDebitOs,
@@ -1176,8 +1177,11 @@ async function observeDemosTerminalByHash(
       if (status !== null && typeof status === "object" && !Array.isArray(status)) {
         const record = status as Record<string, unknown>;
         if (record.state === "included") {
-          const blockNumber = confirmedNonce(record.blockNumber);
-          if (blockNumber !== null) return { state: "included", blockNumber };
+          // Without a readable, recorded result this only waits: the next read decides.
+          const inclusion = decodeDemosCommittedInclusion(record);
+          if (inclusion?.state === "committed") {
+            return { state: "included", blockNumber: inclusion.blockNumber };
+          }
         } else if (record.state === "failed") {
           const blockNumber = record.blockNumber === undefined
             ? undefined
