@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
-import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { jsonResponse, ok, privateDataDirectory, replayNode, setPurchaseAdmission, settlingApproval, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { NOT_FOUND, SHOWN, spendNumber, losingNode } from './helpers/lost-write-node.mjs';
 import { GAP, active, lostWorld } from './helpers/lost-write-release-world.mjs';
 import { commandWorld } from './helpers/listing-publish-command-world.mjs';
@@ -239,7 +239,8 @@ const CUTS = {
   unrecorded: { signed: 2, signatures: 3, wait: 1000 },
   signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'free' },
   kept: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
-  sent: { signed: 2, sends: 3, wait: GAP },
+  // Read back as included: the wallet row it left is finished by the next write, and the status names it until then.
+  sent: { signed: 2, sends: 3, wait: GAP, state: 'held' },
 };
 // A seller that lost its Listing and is killed at `cut` of its replacement; resolves its data directory, the node's state and its log files.
 async function crashAt(t, cut) {
@@ -252,16 +253,18 @@ async function crashAt(t, cut) {
   return { directory, stateFile, logFile, output };
 }
 const filesIn = (directory) => readdirSync(directory, { recursive: true }).map((name) => join(directory, name)).filter((path) => statSync(path).isFile());
+// The databases in `directory`, all found before any is opened: closing one removes its side files.
+const databasesIn = (directory) => filesIn(directory).filter((path) => readFileSync(path).subarray(0, 15).toString() === 'SQLite format 3');
 const signedIn = (row) => { const { bytes } = JSON.parse(row); return { bytes, ...JSON.parse(Buffer.from(bytes, 'base64').toString()) }; };
 // Whether `text` holds anything of the signed transaction `tx`: its hash, its signature or its recorded bytes.
 const holdsAny = (text, tx) => [tx.hash, tx.signature.data.replace(/^0x/, ''), tx.bytes].some((part) => text.includes(part));
 // What a second signature of a write must repeat: everything but the time and, after another write of the wallet, the account number
-// with the storage address derived from it.
+// with the storage address derived from it, which its edits name too.
 const repeated = (signed, { renumbered = false } = {}) => {
   const { nonce, to, ...content } = signed;
   delete content.timestamp;
-  const [kind, { storageAddress, ...write }] = content.data;
-  return { ...content, data: [kind, write], ...(renumbered ? {} : { nonce, to, storageAddress }) };
+  const [kind, { storageAddress, ...write }] = content.data, same = { ...content, data: [kind, write] };
+  return renumbered ? JSON.parse(JSON.stringify(same).replaceAll(storageAddress, 'TEST-its-address')) : { ...same, nonce, to, storageAddress };
 };
 
 test('a crash at any point of a release makes one replacement', { timeout: 5 * ROW_TIMEOUT_MS }, async (t) => {
@@ -280,6 +283,7 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
     if (end === 'present') await assertReplacedOnce(w, lost, cut);
     else assert.equal((await w.intent()).supersedes.hash, lost.hash, cut);
     for (const row of await w.rows(lost.hash)) assert.equal(row.stage, 'failed', `${cut}: both rows are finished`);
+    if (cut === 'sent') assert.deepEqual([(await w.publishNext()).status, (await w.held()).state], ['present', 'free'], `${cut}: the next write goes through`);
   }
 });
 
@@ -316,8 +320,7 @@ test('after a crash with an unrecorded signature the same Listing is signed unde
 // The transactions the transport's journal in `directory` records as signed, read by a connection of its own.
 function recordedIn(directory) {
   const found = [];
-  for (const path of filesIn(directory)) {
-    if (readFileSync(path).subarray(0, 15).toString() !== 'SQLite format 3') continue;
+  for (const path of databasesIn(directory)) {
     const db = new DatabaseSync(path, { readOnly: true });
     try {
       if (db.prepare("SELECT name FROM sqlite_master WHERE name = 'records'").get()) found.push(...db.prepare("SELECT value FROM records WHERE key LIKE 'eb/%/signed'").all().map(({ value }) => signedIn(value).hash));
@@ -393,11 +396,10 @@ test('a replacement whose signature cannot be recorded is not sent, kept or prin
 test('a replacement is not signed while its history cannot be read', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const { directory, stateFile } = await crashAt(t, 'signed');
   let changed = 0;
-  for (const path of filesIn(directory)) {
-    if (readFileSync(path).subarray(0, 15).toString() !== 'SQLite format 3') continue;
+  for (const path of databasesIn(directory)) {
     const db = new DatabaseSync(path);
     try {
-      if (db.prepare("SELECT name FROM sqlite_master WHERE name = 'records'").get()) changed += Number(db.prepare("UPDATE records SET value = replace(value, 'demo/replacement/', 'demo/replacemenT/') WHERE key LIKE 'eb/%' AND value LIKE '%\"signed\"%demo/replacement/%'").run().changes);
+      if (db.prepare("SELECT name FROM sqlite_master WHERE name = 'records'").get()) changed += Number(db.prepare("UPDATE records SET value = replace(value, 'demo/replacement/', 'demo/replacemenT/') WHERE key LIKE 'eb/%/signed' AND value LIKE '%demo/replacement/%'").run().changes);
     } finally { db.close(); }
   }
   assert.ok(changed > 0, 'the record of the signature was changed');
@@ -423,8 +425,8 @@ test('a replacement is not signed while its history cannot be read', { timeout: 
 });
 
 // A Listing the node lost, its number used by another transaction, and its replacement stopped at `at`: once the operator approved it
-// ('approved', before anything is signed) or while the node confirms it ('confirmTx', after the signature). The stop is over and the
-// seller restarted. `publish(listingId?)` and `resume()` are the publisher and the explicit Listing resume of the restarted seller.
+// ('approved', before anything is signed) or while the node confirms it ('confirmTx', after the signature), or withheld there by the
+// purchase hold ('held', which records no stop). That is over and the seller restarted. `publish(listingId?)` and `resume()` are the publisher and the explicit Listing resume of the restarted seller.
 async function stoppedReplacement(t, at) {
   const stop = { on: false, armed: false };
   const w = await listingResumeWorld(t, { stopped: () => stop.on, operator: async () => { if (stop.armed && at === 'approved') stop.on = true; return true; } });
@@ -434,15 +436,21 @@ async function stoppedReplacement(t, at) {
   spendNumber(w.node, w.session.address);
   control.next = 'lands';
   stop.armed = true;
-  w.onNode((message) => { if (message === 'confirmTx' && at === 'confirmTx') stop.on = true; });
+  w.onNode((message) => {
+    if (message !== 'confirmTx') return;
+    if (at === 'confirmTx') stop.on = true;
+    if (at === 'held') setPurchaseAdmission('held');
+  });
   const stopped = await w.publish();
   w.onNode(null);
-  assert.deepEqual([stop.on, stopped.value], [true, undefined], 'the replacement was stopped');
+  setPurchaseAdmission('testnet-tp1');
+  assert.deepEqual([stop.on, stopped.value], [at !== 'held', undefined], 'the replacement was stopped');
   Object.assign(stop, { on: false, armed: false });
   const logicalAddress = await w.logicalAddress(), publication = await w.operationId();
   await w.world.restart();
+  // Each pass over the same signed bytes records them again, so `signed` counts the different ones.
   const rows = () => createEffectHistoryReader(w.world.session.transport.journal).readOperation({ lane: w.lane, operationId });
-  return { w, lost, logicalAddress, publication, signed: async () => (await rows()).filter(({ state }) => state === 'signed').length, dispatch: async () => classifyDispatchHistory(await rows()).status,
+  return { w, lost, logicalAddress, publication, signed: async () => new Set((await rows()).filter(({ state }) => state === 'signed').map(({ artifactHash }) => artifactHash)).size, dispatch: async () => classifyDispatchHistory(await rows()).status,
     intent: async () => (await w.world.session.artifactJournal.entries()).map(([, row]) => row).find((row) => row?.input?.logicalAddress === logicalAddress),
     publish: (listingId) => { const draft = listingDraft(w.world); return settled(listingPublisher(w.world)(listingId ? { ...draft, listingId } : draft)); },
     resume: () => settled(resumeDevnetDemoListingPublication({ anchor: w.world.port.artifactAnchor, logicalAddress })),
@@ -466,15 +474,18 @@ test('a replacement stopped after its signature goes out once, by the explicit r
   assert.deepEqual([effects(), await signed(), (await intent()).hash], [[2, 2], 1, replacement.hash], 'never a second signature or replacement');
 });
 
-test('listing publish sends a stopped replacement in a pass that names its Listing too', { timeout: ROW_TIMEOUT_MS }, async (t) => {
-  const { w, lost, logicalAddress, publication, signed, effects } = await stoppedReplacement(t, 'confirmTx'), { port, session, signer } = w.world;
-  const history = await readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress });
-  const own = { operationId: `demo/replacement/${lost.hash}`, suspensionOf: [publication] }, opened = [];
-  assert.deepEqual([history.signed.operationId, history.signed.suspensionOf], [own.operationId, own.suspensionOf]);
-  await dispatchRetainedListingCreate({ session, history, signer, approve: async () => true, currentAuthorization: () => true,
-    runCreate: (operation, work) => { opened.push(operation); return port.runCreate(operation, work); } });
-  assert.deepEqual(opened.map(({ operationId, suspensionOf }) => ({ operationId, suspensionOf })), [own]);
-  assert.deepEqual([effects(), await signed(), w.node.broadcasts[1].hash], [[2, 2], 1, history.signed.tx.hash], 'the kept bytes go out once');
+test('listing publish sends a withheld replacement in a pass that names its Listing too, and leaves a stopped one to the explicit resume', { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
+  for (const at of ['confirmTx', 'held']) {
+    const { w, lost, logicalAddress, publication, signed, effects } = await stoppedReplacement(t, at), { port, session, signer } = w.world;
+    const history = await readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress });
+    const own = { operationId: `demo/replacement/${lost.hash}`, suspensionOf: [publication] }, opened = [];
+    assert.deepEqual([history.signed.operationId, history.signed.suspensionOf], [own.operationId, own.suspensionOf], at);
+    const { code } = await settled(dispatchRetainedListingCreate({ session, history, signer, approve: async () => true, currentAuthorization: () => true,
+      runCreate: (operation, work) => { opened.push(operation); return port.runCreate(operation, work); } }));
+    assert.deepEqual(opened.map(({ operationId, suspensionOf }) => ({ operationId, suspensionOf })), [own], at);
+    if (at === 'confirmTx') assert.deepEqual([code, effects(), await signed()], ['seller_stopped', [2, 1], 1], 'a recorded stop refuses it and nothing is sent');
+    else assert.deepEqual([code, effects(), await signed(), w.node.broadcasts[1].hash], [undefined, [2, 2], 1, history.signed.tx.hash], 'the kept bytes go out once');
+  }
 });
 
 test('a replacement stopped before its signature is never signed, by a resume or by publishing it again', { timeout: ROW_TIMEOUT_MS }, async (t) => {

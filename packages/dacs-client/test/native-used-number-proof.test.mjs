@@ -144,10 +144,12 @@ test('a released write stays released only while the node shows nothing or a fai
     assert.deepEqual(await read(), released(tx), 'nothing is known of it');
     failedRecord();
     assert.deepEqual(await read(), released(tx), 'it is listed as failed');
-    for (const answer of [{ state: 'pending' }, { state: 'dropped' }, { state: 'unknown', code: 1 }]) {
+    for (const answer of [{ state: 'pending' }, { state: 'dropped' }]) {
       node.ownStatus = envelope(200, answer, '');
       assert.equal((await read()).disposition, 'pending', JSON.stringify(answer));
     }
+    node.ownStatus = envelope(200, { state: 'unknown', code: 1 }, '');
+    await assert.rejects(read(), { code: 'upstream_unavailable' }, 'an answer that is not exactly the unknown one says nothing');
     failedRecord();
     node.ownBody.response.status = 'confirmed';
     await assert.rejects(read(), { code: 'readback_unverified' }, 'it is confirmed');
