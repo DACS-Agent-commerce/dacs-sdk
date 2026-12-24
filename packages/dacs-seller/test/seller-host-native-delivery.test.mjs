@@ -195,6 +195,8 @@ function demosNode(now = () => NOW) {
 // Agreement and its settlement; `change` replaces any of its fields.
 const report = (change = {}) => ({ agreement, settlementId }) => ({ reportVersion: '1', kind: 'TEST-host-native-delivery/report', jobId: agreement.jobId,
   agreementHash: core.contentHash(agreement), settlementId, body: ['TEST report delivered by the standalone host.'], ...change });
+// Whether `payload` is the trial report the seller checks before a payment names it, not the report of a paid delivery.
+const isTrialReport = (payload) => payload.settlementId.includes('0'.repeat(64));
 
 // `schemaUrl: false`: the Listing's deliverable names no schema, so the SDK
 // runs no schema verifier over the prepared Deliverable.
@@ -2485,7 +2487,7 @@ test('an unavailable schema verifier preserves the permit and recovers on retry,
 for (const kind of ['never-settles', 'late', 'throws', 'malformed', 'invalid']) test(`a schema verifier that ${kind} holds the paid order with its permit unspent, and the fixed verifier delivers it once`, async (t) => {
   const schemaUrl = `urn:TEST:verifier-${kind}`;
   let fixed = true, aborted = 0;
-  const broken = { 'never-settles': (_input, { signal }) => { signal.addEventListener('abort', () => aborted++); return new Promise(() => {}); },
+  const broken = { 'never-settles': (input, { signal }) => { if (!isTrialReport(input.cleartextPayload)) signal.addEventListener('abort', () => aborted++); return new Promise(() => {}); },
     late: () => new Promise((resolve) => setTimeout(() => resolve({ disposition: 'valid' }), 400)),
     throws: () => { throw new Error('TEST verifier crashed'); },
     malformed: () => ({ disposition: 'valid', extra: true }),
@@ -3583,7 +3585,7 @@ for(const fault of ['malformed','malformed-valid','throw'])test(`a ${fault} sche
 
 test('one exact prepared candidate uses one successful schema verdict within the delivery run',async t=>{
  let calls=0;const schemaUrl='urn:TEST:single-candidate-check';
- const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:()=>++calls===1?{disposition:'valid'}:{disposition:'invalid',reason:'TEST inconsistent second answer'}}});
+ const w=await world(t,{deliverableExtension:{schemaUrl},deliverySchemaVerifier:{schemaUrl,verify:({cleartextPayload})=>isTrialReport(cleartextPayload)||++calls===1?{disposition:'valid'}:{disposition:'invalid',reason:'TEST inconsistent second answer'}}});
  const p=await w.purchase(),done=await p.claim(p.pay());assert.equal(done.delivery?.status,'delivery-ready',shown(done));assert.equal(calls,1);
 });
 
