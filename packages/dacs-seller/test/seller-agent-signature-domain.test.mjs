@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
-import { buyer, NOW, fixtureRecord } from './helpers/protocol-fixture.mjs';
+import { buyer, fixtureRecord } from './helpers/protocol-fixture.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 
 const activeInfo = (chainId = 1337, activationHeight = 0) => ({
@@ -19,6 +19,12 @@ function signedProjectionFor(agreement, { chainId = null } = {}) {
   const message = chainId === null ? tx.hash : `demos-tx:v1:${chainId}:${tx.hash}`;
   tx.signature = { type: 'ed25519', data: '0x' + buyer.signBytes(Buffer.from(message, 'utf8')).toString('hex') };
   return tx;
+}
+
+// The buyer's signature commitment as the seller's HTTP route passes it to the agent, then the ordinary commitment that reads it back.
+async function commitEarly(agent, agreement, signedProjection) {
+  assert.equal((await agent.commitOnSignature({ jobId: agreement.jobId, agreement, signedProjection })).status, 'commitment-held');
+  return agent.commit({ jobId: agreement.jobId, signedProjection });
 }
 
 const protocolSignatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
@@ -39,7 +45,7 @@ test('seller-agent early commit accepts chain-bound Agreement CREATE when signat
   const sigsBefore = protocolSignatures(f);
   const projection = signedProjectionFor(agreement, { chainId: 1337 });
 
-  const committed = await agent.commit({ jobId: agreement.jobId, signedProjection: projection }, { signatureAgreement: agreement });
+  const committed = await commitEarly(agent, agreement, projection);
   assert.equal(committed.status, 'committed');
   assert.equal(publishes(), 1, 'commitment published once');
   assert.equal(protocolSignatures(f) - sigsBefore, 1, 'commitment signed once');
@@ -57,7 +63,7 @@ test('seller-agent early commit refuses bare-hash Agreement CREATE when signatur
   const bare = signedProjectionFor(agreement, { chainId: null });
 
   await assert.rejects(
-    agent.commit({ jobId: agreement.jobId, signedProjection: bare }, { signatureAgreement: agreement }),
+    commitEarly(agent, agreement, bare),
     { code: 'signature_agreement_invalid' },
   );
   assert.equal(publishes(), 0);
@@ -67,15 +73,16 @@ test('seller-agent early commit refuses bare-hash Agreement CREATE when signatur
 test('seller-agent early commit retains pre-activation commitment across restart after activation without re-signing', async (t) => {
   let info = inactiveInfo();
   const f = await commitmentFixture(t, { early: true });
-  let publishes = 0;
+  let published = 0;
+  const publishes = () => published;
   const origPublish = f.native.publish;
-  f.native.publish = async (input) => { publishes++; return origPublish(input); };
+  f.native.publish = async (input) => { published++; return origPublish(input); };
   f.native.readNetworkInfo = async () => info;
 
   const { agent, agreement } = await f.prepare();
   const sigsBefore = protocolSignatures(f);
   const bare = signedProjectionFor(agreement, { chainId: null });
-  const first = await agent.commit({ jobId: agreement.jobId, signedProjection: bare }, { signatureAgreement: agreement });
+  const first = await commitEarly(agent, agreement, bare);
   assert.equal(first.status, 'committed');
   assert.equal(publishes(), 1);
   assert.equal(protocolSignatures(f) - sigsBefore, 1);
@@ -104,7 +111,7 @@ test('seller-agent early commit holds as substrate_unavailable when getNetworkIn
   const activeProj = signedProjectionFor(agreement, { chainId: 1337 });
 
   await assert.rejects(
-    agent.commit({ jobId: agreement.jobId, signedProjection: activeProj }, { signatureAgreement: agreement }),
+    commitEarly(agent, agreement, activeProj),
     { code: 'substrate_unavailable' },
   );
   assert.equal(publishes(), 0);
@@ -112,7 +119,7 @@ test('seller-agent early commit holds as substrate_unavailable when getNetworkIn
 
   mode = 'missing';
   await assert.rejects(
-    agent.commit({ jobId: agreement.jobId, signedProjection: activeProj }, { signatureAgreement: agreement }),
+    commitEarly(agent, agreement, activeProj),
     { code: 'substrate_unavailable' },
   );
   assert.equal(publishes(), 0);
@@ -120,7 +127,7 @@ test('seller-agent early commit holds as substrate_unavailable when getNetworkIn
 
   // Node recovers: the same early commit now succeeds once.
   mode = 'active';
-  const committed = await agent.commit({ jobId: agreement.jobId, signedProjection: activeProj }, { signatureAgreement: agreement });
+  const committed = await commitEarly(agent, agreement, activeProj);
   assert.equal(committed.status, 'committed');
   assert.equal(publishes(), 1);
   assert.equal(protocolSignatures(f) - sigsBefore, 1);
@@ -137,12 +144,12 @@ test('seller-agent early commit preserves inactive bare-hash acceptance and refu
   const bareProj = signedProjectionFor(agreement, { chainId: null });
 
   await assert.rejects(
-    agent.commit({ jobId: agreement.jobId, signedProjection: activeProj }, { signatureAgreement: agreement }),
+    commitEarly(agent, agreement, activeProj),
     { code: 'signature_agreement_invalid' },
   );
   assert.equal(publishes(), 0);
 
-  const committed = await agent.commit({ jobId: agreement.jobId, signedProjection: bareProj }, { signatureAgreement: agreement });
+  const committed = await commitEarly(agent, agreement, bareProj);
   assert.equal(committed.status, 'committed');
   assert.equal(publishes(), 1);
   assert.equal(protocolSignatures(f) - sigsBefore, 1);
