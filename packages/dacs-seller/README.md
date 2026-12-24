@@ -175,13 +175,17 @@ before signing and asks for the optional `service.expectedSizeBytes` member in
 
 `listing publish`, `doctor` and every `start` call the module's default export with two
 sample purchases that nobody made. The module is also called once for each new purchase
-before the seller signs its Agreement, and a differing size or failure refuses that
-purchase (`deliverable_unavailable`); a real purchase may call it again at delivery.
+before the seller signs its Agreement and again before the seller signs its first
+commitment (ordinary or early), and a differing size or failure refuses that purchase
+(`deliverable_unavailable`); a real purchase may call it again at delivery. Once a
+commitment is already signed or possibly signed, the seller never refuses it and instead
+logs an operator diagnostic once per failure state so the module can be corrected and the
+open order delivered.
 The module must therefore have no side effects: it saves no order, uses up no licence
 and makes no network call. It returns its text synchronously, and the same text each
-time it is called for the same purchase. A module whose size changes between the
-Agreement and the payment (such as from a clock or random values) can still block a
-delivery, and the order stays open until the module is corrected.
+time it is called for the same purchase. A module whose size changes between commitment
+and payment (such as from a clock or random values) can still hold delivery, and the
+order stays open until the module is corrected.
 
 When the configured text or module no longer gives the size the published Listing
 declares, `doctor` and `start` refuse with `listing_expected_size_mismatch` (or, for a
