@@ -30,7 +30,7 @@ export type RigProfileFailure =
   | "path_invalid" | "file_unreadable" | "file_size_invalid" | "file_changed"
   | "utf8_invalid" | "json_invalid" | "noncanonical" | "profile_shape_invalid" | "profile_version_unsupported"
   | "operator_key_missing" | "operator_key_invalid" | "operator_signature_invalid"
-  | "digest_invalid" | "digest_mismatch" | "chain_invalid" | "signature_chain_invalid" | "signature_chain_mismatch" | "block_two_hash_invalid"
+  | "digest_invalid" | "digest_mismatch" | "chain_invalid" | "signature_chain_invalid" | "public_signature_chain_id" | "signature_chain_mismatch" | "block_two_hash_invalid"
   | "activation_height_invalid" | "activation_height_mismatch"
   | "network_chain_invalid" | "network_chain_mismatch" | "network_fork_invalid" | "network_fork_inactive" | "network_height_invalid"
   | "rpc_origins_invalid" | "seller_origins_invalid" | "directory_origins_invalid" | "policy_origins_invalid"
@@ -164,7 +164,8 @@ function validStatusReply(reply: unknown): boolean {
 /** Read and validate the active signature domain from a fresh getNetworkInfo response. Throws {@link RigProfileError}. */
 export function rigSignatureDomain(info: unknown) {
   const network = attempt("network_chain_invalid", () => ownedFields(info, ["chainId", "forks"]));
-  check(isUint(network.chainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(network.chainId), "network_chain_invalid");
+  check(isUint(network.chainId), "network_chain_invalid");
+  check(!DENIED_SIGNATURE_CHAIN_IDS.includes(network.chainId), "public_signature_chain_id");
   const { signatureDomain } = attempt("network_fork_invalid", () => ownedFields(network.forks, ["signatureDomain"]));
   const fork = attempt("network_fork_invalid", () => ownedFields(signatureDomain, ["activated", "activationHeight"]));
   check(typeof fork.activated === "boolean", "network_fork_invalid");
@@ -196,7 +197,8 @@ function validate(file: unknown, now: number, operator: string | undefined, read
   const { chainId, genesisHash } = chain;
   attempt("chain_invalid", () => assertPrivateChain(genesisHash, chainId));
   check(!TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(genesisHash), "chain_invalid");
-  check(isUint(signatureChainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(signatureChainId), "signature_chain_invalid");
+  check(isUint(signatureChainId), "signature_chain_invalid");
+  check(!DENIED_SIGNATURE_CHAIN_IDS.includes(signatureChainId), "public_signature_chain_id");
   // Named chains can have a separate signature domain. Numeric text must be canonical.
   if (typeof chainId === "number") check(chainId === signatureChainId, "signature_chain_mismatch");
   if (typeof chainId === "string" && !Number.isNaN(Number(chainId))) check(chainId === String(signatureChainId), "signature_chain_mismatch");
@@ -318,7 +320,8 @@ function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>
       assertOpenWrite();
       const pending = Promise.resolve().then(write);
       activeWrites.add(pending);
-      void pending.finally(() => activeWrites.delete(pending));
+      const done = () => { activeWrites.delete(pending); };
+      void pending.then(done, done);
       return pending;
     },
     assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },

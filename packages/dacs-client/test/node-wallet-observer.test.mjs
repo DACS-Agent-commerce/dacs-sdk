@@ -87,6 +87,15 @@ test('a connection replacement during an observation refuses; provenance is stab
   assert.deepEqual(await w.observer.observe({}), { local: w.owner.local, chainIdentity: CHAIN, provenance: next });
 });
 
+test('an observer refuses a node whose reviewed blocks change between two observations', async () => {
+  const w = observerWorld();
+  answerWith(w, recordedAnswers);
+  await w.observer.observe({});
+  await w.observer.observe({});
+  answerWith(w, { ...recordedAnswers, 2: recordedBlock(2, body => { body.response.content.timestamp += 1; return body; }) });
+  await assert.rejects(w.observer.observe({}), { code: 'identity_mismatch', message: 'the reviewed Node2 blocks changed between identity reads' });
+});
+
 test('one aggregate deadline covers every read of an observation; past it the observation refuses tp1_authority_timeout and a late answer authorizes nothing', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = observerWorld(), blockZeroStalled = deferred(), blockOneStalled = deferred(), blockOneStarted = deferred();

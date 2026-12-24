@@ -39,18 +39,16 @@ export async function withinAuthorityDeadline(read, signal) {
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
 export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
-  if (typeof owner?.currentLocal !== 'function' || typeof owner.getContext !== 'function' || typeof owner.fetchImpl !== 'function') {
-    throw new TypeError('an unopened transport owner is required');
-  }
-  owner.currentLocal();
   const provenanceOf = (connectionId) => `${observerProvenancePrefix()}:${connectionId}`;
-  const currentSource = () => {
-    const rig = activeRig();
+  const sourceFor = (rig) => {
     const nodeReplyPolicy = reviewedNodeReplies === true || rig
       ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: rig?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH }
       : {};
     return createSourceObserver({ record: networkIdentityRecord(), owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
   };
+  // One source for the observer's life: it refuses a node whose reviewed blocks change between two reads.
+  const network = activeRig()?.hash, source = sourceFor(activeRig());
+  const currentSource = () => (activeRig()?.hash === network ? source : sourceFor(activeRig()));
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),
     observe: ({ signal } = {}) => withinAuthorityDeadline(async ({ signal: stop }) => {

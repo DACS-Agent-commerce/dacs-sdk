@@ -1,11 +1,6 @@
 // The `@kynesyslabs/dacs/listing/read-only` entry: what a reader needs to
 // validate a signed Listing, and nothing that creates or uses a private key.
-import { activeRig, selectedRig } from "../internal/rig-context.js";
-
-/** Return the active rig's committed-inclusion predicate, or undefined when unselected. */
-export function selectedInclusionCheck(): ((status: unknown, blockNumber: number) => boolean) | undefined {
-  return selectedRig()?.committedInclusion;
-}
+import { activeRig } from "../internal/rig-context.js";
 
 /** Return the read-only Directory and RPC pin policy for the active rig, or undefined when unselected. */
 export function selectedDirectoryPolicy(): Readonly<{

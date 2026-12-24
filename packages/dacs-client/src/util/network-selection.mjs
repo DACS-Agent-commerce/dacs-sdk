@@ -7,9 +7,6 @@ const selection = () => wire.selectedRig?.();
 /** Return the active verified rig profile, or undefined when unselected. */
 export const activeRig = () => selection()?.profile;
 
-/** Return true when the active rig confirms committed execution inclusion for `status` at `blockNumber`. */
-export const committedRigInclusion = (status, blockNumber) => selection()?.committedInclusion?.(status, blockNumber) === true;
-
 /** Validate a Demos node RPC endpoint under the active rig profile, or TP-1 when unselected. */
 export const selectedNodeEndpoint = wire.selectedNodeEndpoint ?? wire.canonicalNodeEndpoint;
 
@@ -21,9 +18,6 @@ export const networkIdentityDigests = () => {
   const rig = activeRig();
   return rig ? [rig.recordDigest] : wire.TP1_APPROVED_IDENTITY_RECORD_DIGESTS;
 };
-
-/** Return the canonical JSON network stamp for the active rig, or undefined when unselected. */
-export const networkStamp = () => JSON.stringify(activeRig()?.stamp);
 
 /** Verify that a live genesis hash and chain id belong to a private chain under the active selection. */
 export const assertPrivateChain = (hash, id) => selection().assertPrivateChain(hash, id);

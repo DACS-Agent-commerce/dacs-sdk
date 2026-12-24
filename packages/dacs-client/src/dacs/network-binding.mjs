@@ -170,7 +170,7 @@ export function rigGenesisProjection(height, value) {
 function chainIdentityAnswer(value) {
   const answer = exactRpcResponse(value);
   exactKeys(answer, ['chainId', 'genesisHash', 'genesisDataHash'], 'malformed_observation');
-  if (!isDemosChainId(answer.chainId)) fail('malformed_observation', 'The chain id must be non-empty text, a non-negative safe integer or null');
+  if (!isDemosChainId(answer.chainId)) fail('malformed_observation', 'The chain id must be text, a non-negative safe integer or null');
   bareHash(answer.genesisHash);
   bareHash(answer.genesisDataHash);
   return answer;
@@ -201,7 +201,7 @@ function stabilisedGenesisPolicy(value, expected) {
   if (typeof policy.documentation !== 'string' || !policy.documentation.trim() || policy.documentation.length > 512) {
     fail('invalid_policy', 'A stabilised genesis requires a reviewed reference');
   }
-  if (!isDemosChainId(policy.chainId) || (typeof policy.chainId === 'string' && policy.chainId.length > 160)) {
+  if (!isDemosChainId(policy.chainId) || (typeof policy.chainId === 'string' && (!policy.chainId.trim() || policy.chainId.length > 160))) {
     fail('invalid_policy', 'The reviewed chain id must be bounded text, a non-negative safe integer or null');
   }
   for (const key of ['genesisHash', 'genesisDataHash', 'blockOneHash']) policy[key] = identity(policy[key], 'invalid_policy');

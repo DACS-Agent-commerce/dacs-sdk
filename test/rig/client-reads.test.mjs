@@ -137,7 +137,6 @@ test('network-selection resolves per call and overlapping async client reads sta
 
   assert.equal(net.activeRig(), undefined);
   assert.equal(net.networkIdentityRecord(), wire.TP1_APPROVED_IDENTITY_RECORD);
-  assert.equal(net.networkStamp(), undefined);
 
   let releaseA;
   const gateA = new Promise(resolve => { releaseA = resolve; });

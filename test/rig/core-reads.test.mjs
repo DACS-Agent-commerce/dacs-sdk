@@ -152,7 +152,6 @@ test('unselected endpoint, listing, and read-only checks keep baseline public an
   assert.equal(wire.isPublicEndpoint('http://127.0.0.1:8787'), false);
   assert.equal(isListingPublicEndpoint('https://seller.example.com'), true);
   assert.equal(isListingPublicEndpoint('http://127.0.0.1:8787'), false);
-  assert.equal(readOnlyListing.selectedInclusionCheck(), undefined);
   assert.equal(readOnlyListing.selectedDirectoryPolicy(), undefined);
 
   // One shared chainId predicate: accepts null, non-empty text, and non-negative safe integers (not -0).
@@ -291,9 +290,8 @@ test('origin matching inside a profile is exact: rejects public, unlisted privat
       rpcOrigins: ['http://127.0.0.1:53550'],
       chainIdentity: rig.genesisHash,
     });
-    assert.equal(typeof readOnlyListing.selectedInclusionCheck(), 'function');
-    assert.equal(readOnlyListing.selectedInclusionCheck()({ state: 'included', blockNumber: 5, resultCommittedInBlock: 6 }, 5), true);
-    assert.equal(readOnlyListing.selectedInclusionCheck()({ state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, 4), false);
+    assert.equal(wire.selectedRig().committedInclusion({ state: 'included', blockNumber: 5, resultCommittedInBlock: 6 }, 5), true);
+    assert.equal(wire.selectedRig().committedInclusion({ state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, 4), false);
   }, quiet));
 });
 
@@ -409,6 +407,11 @@ test('scope write fencing refuses late unawaited writes and awaits tracked in-fl
     });
   }, quiet));
   assert.equal(finished, true);
+
+  // A tracked write that fails reaches its caller, and only its caller: the scope settles and no rejection is left unhandled.
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () =>
+    assert.rejects(wire.selectedRig().trackWrite(async () => { throw new Error('TEST disk full'); }), /TEST disk full/), quiet));
+  await new Promise(resolve => setImmediate(resolve));
 
   // 3. Recovery scope refuses assertWrite and trackWrite without running callback.
   let ran = false;

@@ -293,11 +293,16 @@ describe("DemosAdapter", () => {
       await expect(adapter.getChainIdentity()).resolves.toBe(genesisHash);
     });
 
+    it("takes an empty text chain id from a node, as before", async () => {
+      const { adapter } = await identityAdapter({ result: 200, response: { ...nodeIdentity, chainId: "" } });
+      await expect(adapter.getChainIdentity()).resolves.toBe(genesisHash);
+    });
+
     it.each([
       null, [], {}, { ...nodeIdentity, genesisHash: undefined },
       { ...nodeIdentity, genesisHash: 5 }, { ...nodeIdentity, genesisHash: " " },
       { ...nodeIdentity, chainId: -1 }, { ...nodeIdentity, chainId: 1.5 },
-      { ...nodeIdentity, chainId: Number.MAX_SAFE_INTEGER + 1 }, { ...nodeIdentity, chainId: "" },
+      { ...nodeIdentity, chainId: Number.MAX_SAFE_INTEGER + 1 },
       { ...nodeIdentity, chainId: " " }, { ...nodeIdentity, chainId: true },
       { ...nodeIdentity, chainId: undefined },
       { ...nodeIdentity, genesisDataHash: [] }, { ...nodeIdentity, genesisDataHash: undefined },
