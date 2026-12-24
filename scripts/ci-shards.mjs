@@ -356,6 +356,7 @@ export const WEIGHTS = {
     "slot-retirement.test.mjs": 1.8,
     "sr2-fixture-evidence-marking.test.mjs": 0.6,
     "sr2-foreign-readback-budget.test.mjs": 0.9,
+    "sr2-owner-first-lookup.test.mjs": 0.9,
     "sr2-live-binding.test.mjs": 1,
     "sr2-live-identity.test.mjs": 0.9,
     "sr2-program-name-entrypoints.test.mjs": 0.5,

@@ -1,0 +1,326 @@
+// Owner-first storage-program lookup on the seller SR-2 adapter: known addresses are read before the name index,
+// each candidate's exact owner is checked before its payload, and unresolved lookups never report absence.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } from '../src/dacs/demos-sr2-adapter.mjs';
+import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
+import { seller } from './helpers/protocol-fixture.mjs';
+
+const RPC_ORIGIN = 'http://127.0.0.1:9922';
+const OTHER_OWNER = `0x${'22'.repeat(32)}`;
+const addressOf = (index) => `stor-${index.toString(16).padStart(40, '0')}`;
+const listRow = (storageAddress, programName) => ({
+  storageAddress,
+  programName,
+  encoding: 'json',
+  sizeBytes: 256,
+  storageLocation: 'onchain',
+  createdAt: '2026-10-27T07:22:35.373Z',
+  updatedAt: '2026-10-27T07:22:35.373Z',
+});
+const json = (value, status = 200) => new Response(JSON.stringify(value), {
+  status,
+  headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' },
+});
+
+function createSellerNodeWorld({ includeOwnInList = true, ownPresent = true, retainedNativeAddress, adapterOptions = {} } = {}) {
+  const probe = readbackFixture();
+  const programs = new Map();
+  if (ownPresent) programs.set(probe.native.storageAddress, () => probe.native);
+  const state = {
+    rows: includeOwnInList && ownPresent ? [listRow(probe.native.storageAddress, probe.native.programName)] : [],
+    searchOverride: null,
+    programs,
+    sends: 0,
+    signatures: 0,
+  };
+  const journal = createInMemoryDemosSr2Journal(retainedNativeAddress === undefined ? [] : [{
+    planId: 'TEST-retained-plan',
+    scope: canonicalize([RPC_ORIGIN, DEMOS_SR2_FIXTURE_CHAIN_IDENTITY]),
+    logicalAddress: probe.logicalAddress,
+    writer: seller.claim,
+    nativeAddress: retainedNativeAddress,
+    stage: 'verified',
+    authorizationProfile: 'embedded-storage-anchor-create',
+    authorizationMessage: probe.signed.hash,
+    authorizedTransaction: probe.signed,
+    envelopeHash: sha256Hex(canonicalize(probe.native.data)),
+    hash: probe.native.metadata.contentHash,
+    artifactKind: probe.native.metadata.artifactKind,
+  }]);
+  const f = readbackFixture({
+    journal,
+    adapter: adapterOptions,
+    respond: async (url, init) => {
+      const { pathname } = new URL(url);
+      if (pathname.startsWith('/storage-program/')) {
+        const address = pathname.slice('/storage-program/'.length);
+        const handler = state.programs.get(address);
+        if (!handler) return json({ success: false }, 404);
+        const reply = await handler(init);
+        return reply instanceof Response ? reply : json(reply);
+      }
+      const parsed = JSON.parse(init.body);
+      if (parsed.method !== 'nodeCall') {
+        state.sends += 1;
+        throw new Error('unexpected write RPC');
+      }
+      const { message, data } = parsed.params[0];
+      if (message === 'searchStoragePrograms') {
+        if (state.searchOverride) {
+          const reply = await state.searchOverride(data, init);
+          return reply instanceof Response ? reply : json({ result: 200, response: reply, require_reply: false, extra: '' });
+        }
+        const offset = data.options?.offset ?? 0;
+        const limit = data.options?.limit ?? 50;
+        return json({ result: 200, response: state.rows.slice(offset, offset + limit), require_reply: false, extra: '' });
+      }
+      return undefined;
+    },
+  });
+  return { ...f, world: state, probe };
+}
+
+function addUnreadableForeign(f, mode) {
+  const addr = addressOf(1);
+  f.world.rows.unshift(listRow(addr, f.native.programName));
+  if (mode === 'error-500') {
+    f.world.programs.set(addr, () => json({ error: 'internal' }, 500));
+  } else if (mode === 'http-404') {
+    f.world.programs.delete(addr);
+  } else if (mode === 'malformed-json') {
+    f.world.programs.set(addr, () => new Response('{not-json', {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' },
+    }));
+  } else if (mode === 'oversized') {
+    const oversized = JSON.stringify({ success: true, storageAddress: addr, owner: OTHER_OWNER, padding: 'x'.repeat(1024 * 1024 + 64) });
+    f.world.programs.set(addr, () => new Response(oversized, {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' },
+    }));
+  }
+  return addr;
+}
+
+function addManyForeign(f, count) {
+  const foreignRows = [];
+  for (let i = 1; i <= count; i += 1) {
+    const addr = addressOf(i);
+    foreignRows.push(listRow(addr, f.native.programName));
+    f.world.programs.set(addr, () => ({
+      success: true,
+      storageAddress: addr,
+      owner: OTHER_OWNER,
+      programName: f.native.programName,
+      data: { other: i },
+      metadata: { logicalAddress: 'dacs4:other' },
+    }));
+  }
+  f.world.rows.unshift(...foreignRows);
+}
+
+const isUndecidedNotAbsent = (error) => error?.code === 'indeterminate' && error.observation !== 'name-index-miss';
+
+test('known-address lookup returns present and absent-chain lookup stays undecided with 0 sends across unreadable, oversized and 400 foreign programs', async () => {
+  const scenarios = [
+    ['unreadable foreign (HTTP 500)', (f) => addUnreadableForeign(f, 'error-500')],
+    ['unreadable foreign (HTTP 404)', (f) => addUnreadableForeign(f, 'http-404')],
+    ['unreadable foreign (malformed JSON)', (f) => addUnreadableForeign(f, 'malformed-json')],
+    ['oversized foreign (>1 MiB reply)', (f) => addUnreadableForeign(f, 'oversized')],
+    ['400 foreign programs (8 full pages)', (f) => addManyForeign(f, 400)],
+  ];
+
+  for (const [label, populate] of scenarios) {
+    // Supplied nativeAddress
+    const fSupplied = createSellerNodeWorld();
+    populate(fSupplied);
+    const rSupplied = await fSupplied.adapter.read(fSupplied.logicalAddress, {
+      expectedWriter: seller.claim,
+      nativeAddress: fSupplied.native.storageAddress,
+    });
+    assert.equal(rSupplied.status, 'present', `nativeAddress: ${label}`);
+
+    // Signed projection (content.to)
+    const fProj = createSellerNodeWorld();
+    populate(fProj);
+    const rProj = await fProj.adapter.read(fProj.logicalAddress, {
+      expectedWriter: seller.claim,
+      signedProjection: fProj.signed,
+    });
+    assert.equal(rProj.status, 'present', `signedProjection: ${label}`);
+
+    // Retained plan address
+    const fRetained = createSellerNodeWorld({ retainedNativeAddress: fSupplied.native.storageAddress });
+    populate(fRetained);
+    const rRetained = await fRetained.adapter.read(fRetained.logicalAddress, { expectedWriter: seller.claim });
+    assert.equal(rRetained.status, 'present', `retained: ${label}`);
+
+    // Receipt recheck (receipt.nativeAddress)
+    const fRecheck = createSellerNodeWorld();
+    populate(fRecheck);
+    const rRecheck = await fRecheck.adapter.recheck(rSupplied.receipt, { expectedWriter: seller.claim });
+    assert.equal(rRecheck.status, 'present', `recheck: ${label}`);
+
+    // Without an own record: undecided (never name-index-miss), 0 signatures, 0 sends.
+    const fNone = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    populate(fNone);
+    await assert.rejects(
+      fNone.adapter.read(fNone.logicalAddress, { expectedWriter: seller.claim }),
+      isUndecidedNotAbsent,
+      `no own: ${label}`,
+    );
+    assert.equal(fNone.world.signatures, 0, `0 signatures: ${label}`);
+    assert.equal(fNone.world.sends, 0, `0 sends: ${label}`);
+  }
+});
+
+test('unknown-address lookup returns present past unreadable or oversized foreign programs and stays undecided past the candidate limit', async () => {
+  for (const mode of ['error-500', 'http-404', 'malformed-json', 'oversized']) {
+    const f = createSellerNodeWorld();
+    addUnreadableForeign(f, mode);
+    const result = await f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim });
+    assert.equal(result.status, 'present', `unknown address with ${mode}`);
+  }
+
+  const fMany = createSellerNodeWorld();
+  addManyForeign(fMany, 400);
+  await assert.rejects(
+    fMany.adapter.read(fMany.logicalAddress, { expectedWriter: seller.claim }),
+    isUndecidedNotAbsent,
+    'unknown address with 400 foreign rows stays undecided',
+  );
+});
+
+test('foreign programs with readable other owner are skipped regardless of data, metadata, name or in-limit size, proving absence when no own record exists', async () => {
+  const hugeData = { payload: 'x'.repeat(200 * 1024) };
+  const cases = [
+    ['missing data', (addr, name) => ({ success: true, storageAddress: addr, owner: OTHER_OWNER, programName: name, metadata: {} })],
+    ['missing metadata', (addr, name) => ({ success: true, storageAddress: addr, owner: OTHER_OWNER, programName: name, data: {} })],
+    ['wrong programName', (addr) => ({ success: true, storageAddress: addr, owner: OTHER_OWNER, programName: 'other-program-name', data: {}, metadata: {} })],
+    ['huge data fitting answer', (addr, name) => ({ success: true, storageAddress: addr, owner: OTHER_OWNER, programName: name, data: hugeData, metadata: {} })],
+  ];
+
+  for (const [label, buildForeign] of cases) {
+    const f = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    const addr = addressOf(9);
+    f.world.rows = [listRow(addr, f.native.programName)];
+    f.world.programs.set(addr, () => buildForeign(addr, f.native.programName));
+    // Seller reports a cleanly completed index with no own record as name-index-miss.
+    await assert.rejects(
+      f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim }),
+      (error) => error?.code === 'indeterminate' && error.observation === 'name-index-miss',
+      `clean miss: ${label}`,
+    );
+  }
+});
+
+test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
+  const cases = [
+    ['malformed row', () => [{ storageAddress: 'bad-address', programName: 42 }]],
+    ['page of 51 rows', (name) => Array.from({ length: 51 }, (_, i) => listRow(addressOf(i + 1), name))],
+    ['unreadable list (HTTP 503)', () => json({ error: 'unavailable' }, 503)],
+  ];
+
+  for (const [label, override] of cases) {
+    const fKnown = createSellerNodeWorld();
+    fKnown.world.searchOverride = () => override(fKnown.native.programName);
+    const present = await fKnown.adapter.read(fKnown.logicalAddress, {
+      expectedWriter: seller.claim,
+      nativeAddress: fKnown.native.storageAddress,
+    });
+    assert.equal(present.status, 'present', `known own: ${label}`);
+
+    const fNone = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    fNone.world.searchOverride = () => override(fNone.native.programName);
+    await assert.rejects(
+      fNone.adapter.read(fNone.logicalAddress, { expectedWriter: seller.claim }),
+      isUndecidedNotAbsent,
+      `without own: ${label}`,
+    );
+  }
+});
+
+test('non-canonical or missing owner never proves absence', async () => {
+  const badOwners = [
+    ['missing owner', undefined],
+    ['non-string owner (number)', 12345],
+    ['non-string owner (null)', null],
+    ['uppercase foreign owner', `0x${'AA'.repeat(32)}`],
+    ['foreign owner without 0x', '22'.repeat(32)],
+    ['own owner in uppercase', `0x${seller.address.slice(2).toUpperCase()}`],
+    ['own owner without 0x', seller.address.slice(2)],
+    ['own owner with uppercase 0X', `0X${seller.address.slice(2)}`],
+  ];
+
+  for (const [label, owner] of badOwners) {
+    const f = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    const addr = addressOf(12);
+    f.world.rows = [listRow(addr, f.native.programName)];
+    f.world.programs.set(addr, () => {
+      const answer = {
+        success: true,
+        storageAddress: addr,
+        programName: f.native.programName,
+        data: {},
+        metadata: { logicalAddress: 'dacs4:other' },
+      };
+      if (owner !== undefined) answer.owner = owner;
+      return answer;
+    });
+    await assert.rejects(
+      f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim }),
+      isUndecidedNotAbsent,
+      `never name-index-miss: ${label}`,
+    );
+  }
+});
+
+test('two readable own records refuse with multiple-owned both with and without a known address', async () => {
+  for (const withKnown of [true, false]) {
+    const f = createSellerNodeWorld();
+    const twinAddr = addressOf(77);
+    f.world.rows.unshift(listRow(twinAddr, f.native.programName));
+    f.world.programs.set(twinAddr, () => ({ ...structuredClone(f.native), storageAddress: twinAddr }));
+    await assert.rejects(
+      f.adapter.read(f.logicalAddress, {
+        expectedWriter: seller.claim,
+        ...(withKnown ? { nativeAddress: f.native.storageAddress } : {}),
+      }),
+      { code: 'indeterminate', message: /multiple programs belong to this logical address and writer/ },
+      `withKnown=${withKnown}`,
+    );
+  }
+});
+
+test('a deadline expiring while reading foreign programs preserves a known own record, while caller cancellation ends the read', async () => {
+  // Deadline passes while foreign program stalls -> present.
+  const fDeadline = createSellerNodeWorld({ adapterOptions: { timeoutMs: 40 } });
+  const stalledAddr = addressOf(55);
+  fDeadline.world.rows.unshift(listRow(stalledAddr, fDeadline.native.programName));
+  fDeadline.world.programs.set(stalledAddr, () => new Promise(() => {}));
+  const present = await fDeadline.adapter.read(fDeadline.logicalAddress, {
+    expectedWriter: seller.claim,
+    nativeAddress: fDeadline.native.storageAddress,
+  });
+  assert.equal(present.status, 'present');
+
+  // Caller cancels while foreign program stalls -> cancellation reason.
+  const fCancel = createSellerNodeWorld({ adapterOptions: { timeoutMs: 5000 } });
+  fCancel.world.rows.unshift(listRow(stalledAddr, fCancel.native.programName));
+  const cancelController = new AbortController();
+  const cancelReason = new Error('caller-cancelled-lookup');
+  fCancel.world.programs.set(stalledAddr, () => {
+    setTimeout(() => cancelController.abort(cancelReason), 10);
+    return new Promise(() => {});
+  });
+  await assert.rejects(
+    fCancel.adapter.read(fCancel.logicalAddress, {
+      expectedWriter: seller.claim,
+      nativeAddress: fCancel.native.storageAddress,
+      signal: cancelController.signal,
+    }),
+    (error) => error === cancelReason,
+  );
+});
