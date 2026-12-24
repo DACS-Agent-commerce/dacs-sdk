@@ -1,18 +1,116 @@
 import { describe, expect, it, vi } from "vitest";
 
-import type {
-  FixedPricePayDemCommerceCoordinator,
-  FixedPricePayDemOrderInput,
-  FixedPriceX402CommerceCoordinator,
-  FixedPriceX402OrderInput,
+import {
+  FIXED_PRICE_PAY_DEM_COMMERCE_PROFILE,
+  FIXED_PRICE_PAY_DEM_REGISTRY_INDEX_REF,
+  FIXED_PRICE_PAY_DEM_STANDARD_REVISION,
+  FIXED_PRICE_X402_COMMERCE_PROFILE,
+  FIXED_PRICE_X402_REGISTRY_INDEX_REF,
+  FIXED_PRICE_X402_STANDARD_REVISION,
+  createFixedPricePayDemBuyerCoordinator,
+  createFixedPriceX402BuyerCoordinator,
+  createInMemoryFixedPricePayDemCoordinatorStore,
+  createInMemoryFixedPriceX402CoordinatorStore,
+  type FixedPricePayDemCommerceCoordinator,
+  type FixedPricePayDemOrderInput,
+  type FixedPriceX402CommerceCoordinator,
+  type FixedPriceX402EffectFence,
+  type FixedPriceX402OrderInput,
+  type FixedPriceX402TrackOperationResult,
 } from "@kynesyslabs/dacs/commerce";
 
+import {
+  createDacsFixedPricePayDemRoleOrderV1,
+  createDacsFixedPriceX402RoleOrderV1,
+} from "../src/liveOrder.js";
 import {
   createDacsLiveMultirailCoordinatorV1,
   type DacsLiveCommerceRailProfileV1,
 } from "../src/multirailCoordinator.js";
 
 const JOB = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
+const BUYER = "did:example:multirail-buyer";
+const SELLER = "did:example:multirail-seller";
+
+function buyerX402Order(jobId = JOB): Readonly<FixedPriceX402OrderInput> {
+  return createDacsFixedPriceX402RoleOrderV1({
+    role: "buyer",
+    jobId,
+    buyer: BUYER,
+    seller: SELLER,
+    protocol: {
+      commerceProfile: FIXED_PRICE_X402_COMMERCE_PROFILE,
+      standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
+      phase: "pay-x402",
+      orchestratorTopology: "seller-as-phase-orchestrator-v1",
+      orchestrator: SELLER,
+      rail: {
+        registryIndexRef: FIXED_PRICE_X402_REGISTRY_INDEX_REF,
+        registryIndexHash: "1".repeat(64),
+        railDefinitionRef: "dacs4:rail:x402%3Amultirail:1",
+        railDefinitionHash: "2".repeat(64),
+        railId: "x402:multirail",
+        railVersion: 1,
+        railType: "x402",
+        phaseHandler: "pay-x402",
+        network: "eip155:84532",
+        availability: "live",
+      },
+    },
+  });
+}
+
+function buyerPayDemOrder(jobId = JOB): Readonly<FixedPricePayDemOrderInput> {
+  return createDacsFixedPricePayDemRoleOrderV1({
+    role: "buyer",
+    jobId,
+    buyer: BUYER,
+    seller: SELLER,
+    protocol: {
+      commerceProfile: FIXED_PRICE_PAY_DEM_COMMERCE_PROFILE,
+      standardRevision: FIXED_PRICE_PAY_DEM_STANDARD_REVISION,
+      phase: "pay-dem",
+      orchestratorTopology: "seller-as-phase-orchestrator-v1",
+      orchestrator: SELLER,
+      rail: {
+        registryIndexRef: FIXED_PRICE_PAY_DEM_REGISTRY_INDEX_REF,
+        registryIndexHash: "3".repeat(64),
+        railDefinitionRef: "dacs4:rail:demos-native%3ADEM:1",
+        railDefinitionHash: "4".repeat(64),
+        railId: "demos-native:DEM",
+        railVersion: 1,
+        railType: "demos-native",
+        phaseHandler: "pay-dem",
+        network: "demos",
+        availability: "live",
+      },
+    },
+  });
+}
+
+function buyerOperations(
+  profile: DacsLiveCommerceRailProfileV1,
+  payments: DacsLiveCommerceRailProfileV1[],
+) {
+  const finalOperation = (track: string) =>
+    async ({ fence }: Readonly<{ fence: Readonly<FixedPriceX402EffectFence> }>):
+      Promise<FixedPriceX402TrackOperationResult> => {
+      await fence.assertCurrent();
+      if (track === "payment") payments.push(profile);
+      return {
+        status: "final",
+        outcome: "success",
+        reference: `${profile}:${track}:${fence.jobId}`,
+      };
+    };
+  return {
+    agreement: finalOperation("agreement"),
+    payment: finalOperation("payment"),
+    "payment-evidence": finalOperation("payment-evidence"),
+    "buyer-received": finalOperation("buyer-received"),
+    audit: finalOperation("audit"),
+  };
+}
 
 function order(
   phase: "pay-x402" | "pay-dem",
@@ -148,29 +246,49 @@ describe("live multirail coordinator", () => {
     });
   });
 
-  it("admits a job to one rail when two starts for it run at the same time over independent stores", async () => {
-    const x402 = fake("x402");
-    const payDem = fake("pay-dem");
-    const coordinator = createDacsLiveMultirailCoordinatorV1({
-      role: "buyer",
-      x402: x402.value as unknown as FixedPriceX402CommerceCoordinator,
-      payDem: payDem.value as unknown as FixedPricePayDemCommerceCoordinator,
-    });
+  it(
+    "admits one rail and runs one payment when two starts race over independent stores",
+    async () => {
+      const payments: DacsLiveCommerceRailProfileV1[] = [];
+      const x402 = createFixedPriceX402BuyerCoordinator({
+        store: createInMemoryFixedPriceX402CoordinatorStore({ now: () => 1_000 }),
+        workerId: "buyer-x402-worker",
+        operations: buyerOperations("x402", payments),
+      });
+      const payDem = createFixedPricePayDemBuyerCoordinator({
+        store: createInMemoryFixedPricePayDemCoordinatorStore({ now: () => 1_000 }),
+        workerId: "buyer-pay-dem-worker",
+        operations: buyerOperations("pay-dem", payments),
+      });
+      const coordinator = createDacsLiveMultirailCoordinatorV1({
+        role: "buyer",
+        x402,
+        payDem,
+      });
 
-    const results = await Promise.allSettled([
-      coordinator.startOrder(order("pay-x402")),
-      coordinator.startOrder(order("pay-dem")),
-    ]);
+      const results = await Promise.allSettled([
+        coordinator.startOrder(buyerX402Order()),
+        coordinator.startOrder(buyerPayDemOrder()),
+      ]);
+      const page = await coordinator.runPending({ limit: 10 });
 
-    expect(x402.value.startOrder.mock.calls.length + payDem.value.startOrder.mock.calls.length)
-      .toBe(1);
-    expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
-    const refused = results.find((result) => result.status === "rejected");
-    expect(refused).toMatchObject({
-      reason: { reasonCode: "multirail-job-profile-conflict" },
-    });
-    await expect(coordinator.getOrderStatus(JOB)).resolves.toMatchObject({ jobId: JOB });
-  });
+      expect(payments).toHaveLength(1);
+      expect(page.items.filter((item) => item.track === "payment")).toHaveLength(1);
+      expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+      expect(results.find((result) => result.status === "rejected")).toMatchObject({
+        reason: { reasonCode: "multirail-job-profile-conflict" },
+      });
+      const statuses = await Promise.all([
+        x402.getOrderStatus(JOB),
+        payDem.getOrderStatus(JOB),
+      ]);
+      expect(statuses.filter((status) => status !== null)).toHaveLength(1);
+      await expect(coordinator.getOrderStatus(JOB)).resolves.toMatchObject({
+        jobId: JOB,
+        milestone: "actor-audit-final",
+      });
+    },
+  );
 
   it("admits the other rail when the earlier start of the same job failed", async () => {
     const x402 = fake("x402");
