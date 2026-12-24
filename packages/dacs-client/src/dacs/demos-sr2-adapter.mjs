@@ -185,8 +185,10 @@ export function demosSr2TxRef(receipt) {
  * The SR-2 adapter over a registered source capability. Two optional inputs bound its reads. With `signal`, each source read
  * carries that signal joined with its own `timeoutMs` deadline and a 1 MiB reply limit, the binding observation carries
  * `{signal, timeoutMs}`, a read after the signal aborts refuses `source-read-timeout`, and a name index past its eight pages
- * refuses `source-read-over-limit`. With `readArtifactMaxBytes`, a native readback whose `data` has more canonical bytes refuses
- * `source-read-over-limit` before it is authenticated. A reply over the source's byte limit refuses `source-read-over-limit`.
+ * refuses `source-read-over-limit`. Beside an authenticated known program at most 32 other programs are read, and a deadline that
+ * ends while they are read keeps that program as the answer; the caller's own cancellation does not. With `readArtifactMaxBytes`,
+ * a native readback whose `data` has more canonical bytes refuses `source-read-over-limit` before it is authenticated. A reply over
+ * the source's byte limit refuses `source-read-over-limit`.
  */
 export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.fetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, signal, readArtifactMaxBytes }) {
   if(!isDevnetAgreementTransport(sourceCapability)||typeof sourceCapability.observeBinding!=='function') reject('source-held','an opaque independently supplied Agreement transport is required');
@@ -265,9 +267,14 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return value;
   }
 
+  // Whether `signal` ended at a deadline: AbortSignal.timeout's reason, or one of the two deadline errors this package aborts with.
+  const deadlinePassed = () => signal?.aborted === true
+    && (signal.reason?.name === 'TimeoutError' || signal.reason?.kind === 'timeout' || signal.reason?.code === 'source-read-timeout');
+
   // Read known addresses first, check each candidate's exact owner before its
   // payload, then scan bounded name-index pages to detect duplicate owned programs.
-  async function resolve(logicalAddress, expectedWriter, known = []) {
+  // `afterKnownFound(native)` runs between the two, for a known program of the writer.
+  async function resolve(logicalAddress, expectedWriter, known = [], afterKnownFound = async () => {}) {
     const owner = addressForClaim(expectedWriter);
     const programName = logicalToStorageProgramName(logicalAddress);
     await chainIdentity();
@@ -280,11 +287,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         expectedOwner: owner,
         knownAddresses: [...known, saved?.nativeAddress],
         cancelSignal: signal,
+        isDeadlineReached: deadlinePassed,
         pageSize: 50,
         maxPages: 8,
         readListPage: (offset, limit) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } }),
         readProgram: rawNativeRead,
         validateOwnProgram: validateOwnArtifactSize,
+        afterKnownFound: async (native, runListCheck) => { await afterKnownFound(native); await runListCheck(); },
       });
     } catch (error) {
       if (error instanceof DemosSr2Error) throw error;
@@ -425,25 +434,34 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     if (nativeAddress !== undefined && !NATIVE_ADDRESS.test(nativeAddress)) reject('invalid', 'malformed supplied native address');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
-    const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projectedTo]);
+    const authenticatedRecord = async (native) => {
+      const saved = await retained(logicalAddress, expectedWriter);
+      // An explicit projection never falls back to mutable public provenance. A
+      // wallet-adopted record uses its exact retained authorization message.
+      // Fixture/default reads keep their historical rich-projection path.
+      const embedded = saved?.authorizationProfile === 'embedded-storage-anchor-create';
+      const expectedHash = projection !== undefined ? projection?.hash
+        : embedded ? saved.authorizationMessage
+        : native.createdByTx;
+      const pinned = projection !== undefined || embedded;
+      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned);
+      // The metadata now equals the authenticated CREATE's: another kind or
+      // delivery scope there is the writer's contradiction, when the caller
+      // pinned that CREATE (a node-chosen one is refused unmarked).
+      const mark = pinned ? contradict : (message) => reject('invalid', message);
+      if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) mark('native readback binds another artifact kind');
+      if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) mark('native readback binds another delivery scope');
+      return record;
+    };
+    // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
+    // the refusal, is the answer only after the search.
+    let known;
+    const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projectedTo], async (own) => {
+      known = authenticatedRecord(own);
+      await known.catch(() => {});
+    });
     if (!native) return { status: 'absent', evidenceMode: mode };
-    const saved = await retained(logicalAddress, expectedWriter);
-    // An explicit projection never falls back to mutable public provenance. A
-    // wallet-adopted record uses its exact retained authorization message.
-    // Fixture/default reads keep their historical rich-projection path.
-    const embedded = saved?.authorizationProfile === 'embedded-storage-anchor-create';
-    const expectedHash = projection !== undefined ? projection?.hash
-      : embedded ? saved.authorizationMessage
-      : native.createdByTx;
-    const pinned = projection !== undefined || embedded;
-    const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned);
-    // The metadata now equals the authenticated CREATE's: another kind or
-    // delivery scope there is the writer's contradiction, when the caller
-    // pinned that CREATE (a node-chosen one is refused unmarked).
-    const mark = pinned ? contradict : (message) => reject('invalid', message);
-    if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) mark('native readback binds another artifact kind');
-    if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) mark('native readback binds another delivery scope');
-    return record;
+    return known ?? authenticatedRecord(native);
   }
 
   // Current-state half of `read` for a receipt this adapter already

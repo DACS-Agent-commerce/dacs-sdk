@@ -313,6 +313,24 @@ test('the public source reader enforces one MiB before decoding and a thirty sec
   }
 });
 
+test('the thirty second deadline keeps the authenticated program when only another program of the name is still being read', async t => {
+  const w = world(), rows = [{ storageAddress: nativeAddress(5), programName: w.op.programName }, ...w.state.pages[0]];
+  // The list answers, then the read of the other program stalls.
+  Object.defineProperty(w.state, 'pages', { get() { w.state.stall = 'storage-program'; return [rows]; } });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let settled = false;
+  const pending = w.reader().read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection }).finally(() => { settled = true; });
+  while (w.stalled.length === 0 && !settled) await settle();
+  t.mock.timers.tick(OPERATION_MS - 1);
+  await settle(); await settle();
+  assert.equal(settled, false, 'still waiting before thirty seconds');
+  t.mock.timers.tick(1);
+  const present = await pending;
+  assert.deepEqual([present.status, present.receipt.nativeAddress], ['present', w.op.storageAddress]);
+  assert.equal(w.stalled[0].signal.aborted, true, 'the stalled request is aborted');
+  assert.equal(w.calls.filter(message => message === 'storage-program').length, 2, 'nothing is read after the deadline');
+});
+
 test('the public source reader refuses unbounded pages records and artifacts', async () => {
   const readOf = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection });
   const readWithoutKnown = (w, options = {}) => w.reader(options).read(f.logical, { expectedWriter: w.writer });

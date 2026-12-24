@@ -269,6 +269,57 @@ describe("resolveOwnedStorageProgram", () => {
     expect(await lookup(miss), "marked miss").toMatchObject({ status: "present", source: "index" });
   });
 
+  it("reads at most 32 others beside an own program and keeps it when the deadline ends that search", async () => {
+    const ownAddr = addr(900);
+    const deadline = new Error("deadline");
+    const lookup = async (options: { count: number; known?: boolean; second?: string; abortAt?: string; isDeadline?: boolean }) => {
+      const controller = new AbortController();
+      const reads: string[] = [];
+      const reach = (at: string) => {
+        if (at !== options.abortAt) return;
+        controller.abort(deadline);
+        throw deadline;
+      };
+      const rows = [...Array.from({ length: options.count }, (_, i) => row(addr(i + 1))), ...(options.known ? [] : [row(ownAddr)])];
+      const result = await resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses: options.known ? [ownAddr] : [],
+        cancelSignal: controller.signal,
+        isDeadlineReached: () => options.isDeadline !== false && controller.signal.aborted,
+        readListPage: async (offset, limit) => {
+          reach("list");
+          return rows.slice(offset, offset + limit);
+        },
+        readProgram: async (a) => {
+          reads.push(a);
+          reach(a);
+          return ownProgram(a, a === ownAddr || a === options.second ? {} : { owner: OTHER });
+        },
+      }).catch((error: unknown) => error);
+      return { result, reads };
+    };
+    const present = (source: string) => ({ status: "present", program: ownProgram(ownAddr), source, complete: false });
+
+    const limited = await lookup({ count: 120, known: true });
+    expect(limited.result).toEqual(present("known"));
+    expect(limited.reads).toHaveLength(33);
+    const found = await lookup({ count: 40 });
+    expect(found.result, "the own program after 40 others").toEqual(present("index"));
+    expect((await lookup({ count: 120, known: true, second: addr(32) })).result, "a second own program among the 32").toEqual({
+      status: "multiple-owned",
+      addresses: [ownAddr, addr(32)],
+    });
+
+    const ended = await lookup({ count: 5, known: true, abortAt: addr(2) });
+    expect(ended.result, "deadline while others are read").toEqual(present("known"));
+    expect(ended.reads).toEqual([ownAddr, addr(1), addr(2)]);
+    expect((await lookup({ count: 5, known: true, abortAt: addr(2), isDeadline: false })).result, "cancelled by the caller").toBe(deadline);
+    expect((await lookup({ count: 5, known: true, abortAt: "list" })).result, "deadline during the list").toBe(deadline);
+    expect((await lookup({ count: 5, abortAt: addr(2) })).result, "deadline without an own program").toBe(deadline);
+  });
+
   it("enforces maxIndexedCandidates and propagates caller cancellation even after a known own record is found", async () => {
     const overBudget = await resolveOwnedStorageProgram({
       logicalAddress: LOGICAL,

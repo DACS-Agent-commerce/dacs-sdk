@@ -588,6 +588,28 @@ test('a deadline expiring while reading foreign programs preserves a known own r
   );
 });
 
+test('beside a known own program at most 32 others are read, and the caller\'s deadline during those reads keeps it', async () => {
+  const known = (w) => ({ expectedWriter: WRITER, signedProjection: w.projection });
+  const programReads = (w) => w.state.calls.filter((call) => call.kind === 'program').map((call) => call.address);
+  const many = createNodeWorld();
+  addManyForeign(many, 120);
+  assert.equal((await many.adapter().read(fixture.logical, known(many))).status, 'present');
+  assert.deepEqual(programReads(many), [many.op.storageAddress, ...Array.from({ length: 32 }, (_, index) => addressOf(index + 1))]);
+  many.state.programs.set(addressOf(32), () => ({ ...clone(many.ownNative), storageAddress: addressOf(32) }));
+  await assert.rejects(many.adapter().read(fixture.logical, known(many)), { code: 'indeterminate', message: /multiple programs belong/ }, 'a second own program among the 32');
+
+  // The deadline ends at the third of 120 foreign programs.
+  for (const [label, options, present] of [['known address', known, true], ['no known address', () => ({ expectedWriter: WRITER }), false]]) {
+    const w = createNodeWorld(), controller = new AbortController(), ended = new DOMException('TEST deadline', 'TimeoutError');
+    addManyForeign(w, 120);
+    w.state.programs.set(addressOf(3), () => { controller.abort(ended); return new Promise(() => {}); });
+    const read = w.adapter({ signal: controller.signal }).read(fixture.logical, options(w));
+    if (present) assert.deepEqual([(await read).status, (await read).receipt.nativeAddress], ['present', w.op.storageAddress], label);
+    else await assert.rejects(read, (error) => error?.code === 'source-read-timeout' && demosSr2LookupCause(error) !== undefined, label);
+    assert.equal(programReads(w).at(-1), addressOf(3), `${label}: nothing is read after the deadline`);
+  }
+});
+
 test('full client purchase succeeds and frees the wallet when an unreadable foreign program shares the Agreement name, both live and after a restart', async (t) => {
   const STRANGER_ADDR = addressOf(0xdead);
   const injectUnreadableForeign = (w) => {
