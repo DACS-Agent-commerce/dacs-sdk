@@ -279,14 +279,15 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     checkKey(key);
     const { text, bytes } = checkedRecord(value);
     const mine = held.getStore()?.get(key);
-    return trackNetworkWrite(guard, rigSelection, async () => {
-      tx('BEGIN IMMEDIATE', () => {
-        const m = meta();
-        const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
-        if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
-        writeRecord(m, key, text, bytes);
-      });
+    const write = () => tx('BEGIN IMMEDIATE', () => {
+      const m = meta();
+      const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
+      if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
+      writeRecord(m, key, text, bytes);
     });
+    // Without a profile the write ends inside this call, so the journal can be closed right after it.
+    if (!rigSelection) return void write();
+    return trackNetworkWrite(guard, rigSelection, async () => { write(); });
   }
 
   // Adds a record that does not exist yet while this context holds `laneKey`:
@@ -300,18 +301,19 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     const { text, bytes } = checkedRecord(value);
     const mine = held.getStore()?.get(laneKey);
     const mineAtKey = held.getStore()?.get(key);
-    return trackNetworkWrite(guard, rigSelection, async () => {
-      tx('BEGIN IMMEDIATE', () => {
-        const m = meta();
-        if (!mine || db.prepare('SELECT token FROM locks WHERE key = ?').get(laneKey)?.token !== mine) fail('journal-fenced', 'this context does not own the wallet lane lock; nothing was written');
-        // As `put`: a key another holder locks is not written (a key this context
-        // locks itself, such as the lane, passes with its own token).
-        const keyLock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
-        if (keyLock && keyLock.token !== mineAtKey) fail('journal-fenced', 'another holder owns this key; nothing was written');
-        if (db.prepare('SELECT 1 FROM records WHERE key = ?').get(key)) fail('journal-key-exists', 'the record already exists and is never overwritten; nothing was written');
-        writeRecord(m, key, text, bytes);
-      });
+    const write = () => tx('BEGIN IMMEDIATE', () => {
+      const m = meta();
+      if (!mine || db.prepare('SELECT token FROM locks WHERE key = ?').get(laneKey)?.token !== mine) fail('journal-fenced', 'this context does not own the wallet lane lock; nothing was written');
+      // As `put`: a key another holder locks is not written (a key this context
+      // locks itself, such as the lane, passes with its own token).
+      const keyLock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
+      if (keyLock && keyLock.token !== mineAtKey) fail('journal-fenced', 'another holder owns this key; nothing was written');
+      if (db.prepare('SELECT 1 FROM records WHERE key = ?').get(key)) fail('journal-key-exists', 'the record already exists and is never overwritten; nothing was written');
+      writeRecord(m, key, text, bytes);
     });
+    // Without a profile the write ends inside this call, so the journal can be closed right after it.
+    if (!rigSelection) return void write();
+    return trackNetworkWrite(guard, rigSelection, async () => { write(); });
   }
 
   const holderOf = (row) => classifyHolder(directory, { instance: row.instance, pid: row.pid, acquiredAt: row.acquired_at }, identity);
