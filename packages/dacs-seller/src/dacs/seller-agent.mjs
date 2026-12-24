@@ -958,6 +958,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           const observedAt = signed && priorAdmission ? priorAdmission.observedAt : now();
           const timeProblem = timeProblemAt(observedAt);
           if (timeProblem) return { disposition: 'rejected', reason: timeProblem };
+          if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
           if (deliveryContext) {
             const retained = session.demDeliveryContext;
             const resolved = retained ?? await resolveDemDeliverySellerContext(deliveryContext, { jobId, listing, buyerBundle: session.buyerBundle, generatedAt });
@@ -1039,6 +1040,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
                   ],
                 }));
                 try { await verifyDeliverableBeforeSigning({ jobId, agreement: candidateAgreement }); } catch (error) {
+                  if (!priorAdmission) delete session.proposalAdmission;
                   deliverableRefusal = error;
                   return { disposition: 'rejected', reason: error.code };
                 }
@@ -1051,7 +1053,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               const lateProblem = timeProblemAt(now());
               if (lateProblem) return { disposition: 'rejected', reason: lateProblem };
             }
-            if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
             session.demDeliveryContext = structuredClone(resolved);
             session.sellerBundle = structuredClone(sessionSeller);
             session.vetCheckpoint = { buyer: structuredClone(resolved.input.buyer.vetRecordRef), seller: structuredClone(resolved.input.seller.vetRecordRef) };
@@ -1061,7 +1062,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             const lateProblem = timeProblemAt(now());
             if (lateProblem) return { disposition: 'rejected', reason: lateProblem };
           }
-          if (!priorAdmission) session.proposalAdmission = { proposalHash: proposal.proposalHash, observedAt, admitted, generatedAt };
           return { disposition: 'present', value: agreementInput({ jobId, listing, buyerBundle: session.buyerBundle, generatedAt }) };
         },
         verifyContribution: contributionVerifier,
