@@ -120,6 +120,7 @@ test('rig profile refuses chain id 1 and public genesis from node, caller, and s
     const authority = createNodeAuthorityCapability({ owner, claim: () => 'did:demos:agent:' + '22'.repeat(32) });
     const identityReply = await authority.authorityRpc({ method: 'nodeCall', params: [{ message: 'getChainIdentity', data: {} }] });
     assert.equal(identityReply.response.genesisHash, rig.chain.genesisHash);
+    await assert.rejects(authority.authorityRpc({ method: 'nodeCall', params: [{ message: 'getPeerlist', data: {} }] }), { code: 'readonly_only' });
 
     // Signature prefix refuses chainId 1, inactive fork, and mismatched chainId under rig.
     assert.equal(await readTransactionSignaturePrefix(async () => ({
@@ -1032,6 +1033,9 @@ test('public-network owner, approval, reservation, and journal refuse use inside
     openApproval: async () => null,
     settleApproval: async () => {},
   });
+
+  // Without a profile the authority capability refuses the chain-identity read before anything is sent.
+  await assert.rejects(pubAuthority.authorityRpc({ method: 'nodeCall', params: [{ message: 'getChainIdentity', data: {} }] }), { code: 'readonly_only' });
 
   await withRigProfile(node.options.out, async () => {
     assert.throws(() => pubOwner.currentLocal(), { code: 'network_profile_mismatch' });
