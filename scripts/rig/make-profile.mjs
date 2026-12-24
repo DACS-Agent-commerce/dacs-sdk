@@ -8,7 +8,6 @@ import { parseArgs } from 'node:util';
 import { canonicalize, contentHash } from '@kynesyslabs/dacs/canonical';
 import { assertPrivateChain, parseRigProfile, privateRpcOrigin, rigRail, rigSignatureDomain, RigProfileError } from '@kynesyslabs/dacs/rig';
 
-const MAX_ORIGINS = 16;
 const MAX_KEY_FILE_BYTES = 4096;
 const MAX_NODE_RESPONSE_BYTES = 4 * 1024 * 1024;
 const NODE_TIMEOUT_MS = 10_000;
@@ -59,10 +58,6 @@ async function observe(endpoint, message, data = {}) {
 /** Observe a private node, generate or load 0600/0700 Ed25519 signer keys, and write a canonical signed v4 rig profile. Returns its SHA-256 hex digest. */
 export async function makeProfile({ rpc, sellerOrigins, directoryOrigins, policyOrigins, keys, artifact, enrollment, out }) {
   if (!privateRpcOrigin(rpc)) refuse();
-  for (const origins of [sellerOrigins, directoryOrigins, policyOrigins]) {
-    if (!Array.isArray(origins) || !origins.length || origins.length > MAX_ORIGINS ||
-        new Set(origins).size !== origins.length || !origins.every(privateRpcOrigin)) refuse();
-  }
   const endpoint = rpc + '/';
   const chain = await observe(endpoint, 'getChainIdentity');
   assertPrivateChain(chain?.genesisHash, chain?.chainId);

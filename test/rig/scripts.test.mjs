@@ -91,7 +91,7 @@ test('make-profile CLI accepts repeated role flags, refuses invalid inputs, and 
   const run = (...extra) => execFileAsync(process.execPath, [makeProfileScript, ...args, ...extra]);
 
   await assert.rejects(run(), error => error.code === 1 && /Expected --rpc/.test(error.stderr));
-  await assert.rejects(run('--policy-origin', 'https://buyer.example.com'), { code: 1 });
+  await assert.rejects(run('--policy-origin', 'https://buyer.example.com'), error => error.code === 1 && /rig_profile_invalid \(policy_origins_invalid\)/.test(error.stderr));
   await assert.rejects(execFileAsync(process.execPath, [
     makeProfileScript, '--rpc', 'https://buyer.example.com', '--keys', options.keys, '--artifact', options.artifact,
     '--enrollment', options.enrollment, '--out', join(dir, 'bad-rpc.json'),

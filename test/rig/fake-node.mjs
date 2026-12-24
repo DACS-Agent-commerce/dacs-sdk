@@ -1,10 +1,10 @@
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { generateKeyPairSync } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs/canonical';
+import { sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 
 // One trusted operator for concurrent profiles in the same test process.
@@ -12,15 +12,7 @@ const configured = new WeakSet();
 const operator = generateKeyPairSync('ed25519');
 export const operatorPin = operator.publicKey.export({ format: 'jwk' }).x;
 
-export function signProfile(file) {
-  const profile = { ...file };
-  delete profile.signature;
-  const input = Buffer.from(`dacs-rig-profile:v${profile.version}\n` + canonicalize(profile));
-  const value = sign(null, input, operator.privateKey).toString('base64url');
-  return Buffer.from(canonicalize({ ...profile, signature: { algorithm: 'ed25519', value } }));
-}
-
-export async function fakeNode(t, origins = {}, { replies, enrollmentKey, generate = true } = {}) {
+export async function fakeNode(t, origins = {}, { enrollmentKey, generate = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
   const chain = { chainId: 7, genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
   const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
@@ -40,18 +32,10 @@ export async function fakeNode(t, origins = {}, { replies, enrollmentKey, genera
     for await (const part of req) parts.push(part);
     const { message, data } = JSON.parse(Buffer.concat(parts).toString('utf8')).params[0];
     if (customHandler && await customHandler(message, data, res)) return;
-    if (replies) {
-      const row = replies.find(item => item.message === message && item.data.blockNumber === data?.blockNumber);
-      res.writeHead(row?.status ?? 404, { 'content-type': 'application/json' }).end(row?.raw);
-      return;
-    }
     const response = {
       getChainIdentity: chain,
       getNetworkInfo: info,
-      getAddressInfo: { balance: '1000000000000' },
-      getNetworkParameters: { networkFee: 1, rpcFee: 1 },
-      getAddressNonce: 0,
-      getBlockByNumber: data?.blockNumber === '0' ? { number: 0, hash: chain.genesisHash } : [null, first, second][data?.blockNumber],
+      getBlockByNumber: [null, first, second][data?.blockNumber],
     }[message];
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify(
@@ -94,7 +78,7 @@ export async function fakeNode(t, origins = {}, { replies, enrollmentKey, genera
   }
   const hash = generate ? await makeProfile(options) : null;
   return {
-    dir, chain, info, first, second, options, hash, endpoint: rpc + '/',
+    dir, chain, info, options, hash,
     setHandler(fn) { customHandler = fn; },
   };
 }
