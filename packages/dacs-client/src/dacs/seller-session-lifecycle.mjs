@@ -1,6 +1,7 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
+import { selectedTransactionMessage } from '../util/network-selection.mjs';
 import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
 const object=(value)=>value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -91,7 +92,7 @@ export function retainedAnswerProblem(operation,{projection=true}={}){
   if(projected!==proof.signedTransactionHash)return'its signed projection is not the one the payment-evidence receipt authenticated';
   let owner;
   try{owner=addressForClaim(seller);}catch{owner=null;}
-  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyDemosSignature({address:owner,message:signed.hash,signature:signed.signature.data}))return'its signed projection lacks the seller\'s authorization';
+  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyDemosSignature({address:owner,message:selectedTransactionMessage(signed.hash),signature:signed.signature.data}))return'its signed projection lacks the seller\'s authorization';
   return null;
 }
 // Fresh payment readback authenticates the original CREATE only with its

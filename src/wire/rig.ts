@@ -7,7 +7,7 @@ import { canonicalize } from "../canonical/jcs.js";
 import { contentHash, sha256Hex } from "../canonical/hash.js";
 import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
-import { activeRig, rigScope, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
+import { activeRig, rigScope, selectedRig, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
 import { assertPrivateChain, DENIED_SIGNATURE_CHAIN_IDS } from "./rig-deny.js";
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from "./profile.js";
 
@@ -30,7 +30,7 @@ export type RigProfileFailure =
   | "path_invalid" | "file_unreadable" | "file_size_invalid" | "file_changed"
   | "utf8_invalid" | "json_invalid" | "noncanonical" | "profile_shape_invalid" | "profile_version_unsupported"
   | "operator_key_missing" | "operator_key_invalid" | "operator_signature_invalid"
-  | "digest_invalid" | "digest_mismatch" | "chain_invalid" | "signature_chain_invalid" | "signature_chain_mismatch" | "block_two_hash_invalid"
+  | "digest_invalid" | "digest_mismatch" | "chain_invalid" | "signature_chain_invalid" | "public_signature_chain_id" | "signature_chain_mismatch" | "block_two_hash_invalid"
   | "activation_height_invalid" | "activation_height_mismatch"
   | "network_chain_invalid" | "network_chain_mismatch" | "network_fork_invalid" | "network_fork_inactive" | "network_height_invalid"
   | "rpc_origins_invalid" | "seller_origins_invalid" | "directory_origins_invalid" | "policy_origins_invalid"
@@ -164,7 +164,8 @@ function validStatusReply(reply: unknown): boolean {
 /** Read and validate the active signature domain from a fresh getNetworkInfo response. Throws {@link RigProfileError}. */
 export function rigSignatureDomain(info: unknown) {
   const network = attempt("network_chain_invalid", () => ownedFields(info, ["chainId", "forks"]));
-  check(isUint(network.chainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(network.chainId), "network_chain_invalid");
+  check(isUint(network.chainId), "network_chain_invalid");
+  check(!DENIED_SIGNATURE_CHAIN_IDS.includes(network.chainId), "public_signature_chain_id");
   const { signatureDomain } = attempt("network_fork_invalid", () => ownedFields(network.forks, ["signatureDomain"]));
   const fork = attempt("network_fork_invalid", () => ownedFields(signatureDomain, ["activated", "activationHeight"]));
   check(typeof fork.activated === "boolean", "network_fork_invalid");
@@ -196,7 +197,8 @@ function validate(file: unknown, now: number, operator: string | undefined, read
   const { chainId, genesisHash } = chain;
   attempt("chain_invalid", () => assertPrivateChain(genesisHash, chainId));
   check(!TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(genesisHash), "chain_invalid");
-  check(isUint(signatureChainId) && !DENIED_SIGNATURE_CHAIN_IDS.includes(signatureChainId), "signature_chain_invalid");
+  check(isUint(signatureChainId), "signature_chain_invalid");
+  check(!DENIED_SIGNATURE_CHAIN_IDS.includes(signatureChainId), "public_signature_chain_id");
   // Named chains can have a separate signature domain. Numeric text must be canonical.
   if (typeof chainId === "number") check(chainId === signatureChainId, "signature_chain_mismatch");
   if (typeof chainId === "string" && !Number.isNaN(Number(chainId))) check(chainId === String(signatureChainId), "signature_chain_mismatch");
@@ -287,29 +289,59 @@ export function withRigRecovery<T>(
   return select(load(path, true, pins), run, stderr);
 }
 
-/** Enforce write eligibility and current qualification age for the active rig scope; no-op under TP-1. Throws {@link RigProfileError}. */
-export function assertRigWrite(): void {
-  const rig = activeRig();
-  if (!rig) return;
+function assertWritable(rig: RigProfile): void {
   check(!rig.readOnly, "read_only");
   checkAge(rig.deployment.payload.observedAt, Date.now(), false);
 }
 
+/** Enforce write eligibility, open scope, and current qualification age for the active rig scope; no-op under TP-1. Throws {@link RigProfileError}. */
+export function assertRigWrite(): void {
+  selectedRig()?.assertWrite();
+}
+
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
-  check(!activeRig() || activeRig()?.hash === rig.hash, "profile_mismatch");
+  const outer = selectedRig();
+  check(!outer || outer.profile.hash === rig.hash, "profile_mismatch");
+  // A write scope inside another one belongs to it: the outer scope waits for it, and one started too late is refused.
+  return outer && !rig.readOnly ? outer.trackWrite(() => enter(rig, run, stderr)) : enter(rig, run, stderr);
+}
+
+function enter<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
+  let closed = false;
+  const activeWrites = new Set<Promise<unknown>>();
   const own = () => check(activeRig() === rig, "profile_mismatch");
+  const assertOpenWrite = () => {
+    own();
+    check(!closed, "profile_mismatch");
+    assertWritable(rig);
+  };
   const selection = Object.freeze({
     profile: rig,
     assertNetwork: (info: unknown) => { own(); assertRigNetwork(rig, info); },
     committedInclusion: (status: unknown, blockNumber: number) => { own(); return committedInclusion(rig, status, blockNumber); },
     validStatusReply: (reply: unknown) => { own(); return validStatusReply(reply); },
-    assertWrite: () => { own(); assertRigWrite(); },
+    assertWrite: assertOpenWrite,
+    trackWrite: <R>(write: () => Promise<R>): Promise<R> => {
+      assertOpenWrite();
+      const pending = Promise.resolve().then(write);
+      activeWrites.add(pending);
+      const done = () => { activeWrites.delete(pending); };
+      void pending.then(done, done);
+      return pending;
+    },
     assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },
     readEvidence: <R>(record: R) => { own(); return readEvidence(record); },
     stampEvidence: <R extends object>(record: R) => { own(); return stampEvidence(record); },
   });
-  return Promise.resolve().then(() => rigScope.run(selection, run, rig));
+  return Promise.resolve().then(async () => {
+    try {
+      return await rigScope.run(selection, run, rig);
+    } finally {
+      closed = true;
+      while (activeWrites.size > 0) await Promise.allSettled([...activeWrites]);
+    }
+  });
 }
 
 /** Return the active rig identity record, or the approved TP-1 identity record when no rig is active. */
