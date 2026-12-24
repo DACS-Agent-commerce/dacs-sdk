@@ -1065,7 +1065,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (selected === null || !answerOpen(p, selected)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+    if (selected === null || !answerOpen(p, selected)) {
+      if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
+        return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+      }
+      return runOrAskAgain({ requestId: selected, run: (requestId) => runCommand(pipe, requestId, timeoutMs), refusalOf: () => undefined,
+        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId),
+        admitAgain: (requestId) => admitEffect(pipe, route, payload, { members: { reaskOf: p.delegatedCommandHandoffs[requestId].reaskOf ?? requestId } }) });
+    }
     if (payments && sessionEnded(p)) return readPaymentBack(pipe, payload, timeoutMs);
     const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
     return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);

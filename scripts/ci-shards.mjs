@@ -426,6 +426,8 @@ export const WEIGHTS = {
     "test/checked-operation-history.test.mjs": 32,
     "test/commitment-anchor-reask-wire.test.mjs": 20,
     "test/commitment-anchor-reask.test.mjs": 40,
+    "test/commitment-answer-reask-wire.test.mjs": 30,
+    "test/commitment-answer-reask.test.mjs": 40,
     "test/commitment-contradiction-classifier.test.mjs": 1,
     "test/commitment-receipt-reader.test.mjs": 1,
     "test/completed-public-purchase-guards.test.mjs": 185,
