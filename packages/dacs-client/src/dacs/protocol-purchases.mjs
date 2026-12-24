@@ -1065,7 +1065,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
-    if (selected === null || !answerOpen(p, selected)) return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+    if (selected === null || !answerOpen(p, selected)) {
+      if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
+        return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+      }
+      return runOrAskAgain({ requestId: selected, run: (requestId) => runCommand(pipe, requestId, timeoutMs), refusalOf: () => undefined,
+        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId),
+        admitAgain: (requestId) => admitEffect(pipe, route, payload, { members: { reaskOf: p.delegatedCommandHandoffs[requestId].reaskOf ?? requestId } }) });
+    }
     if (payments && sessionEnded(p)) return readPaymentBack(pipe, payload, timeoutMs);
     const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
     return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);
@@ -1113,7 +1120,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
   }
   // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
+  // Another ask of a commitment is admitted only while the seller still takes new commands under the session.
   function admitEffect(pipe, route, payload, options) {
+    if (options !== undefined && route !== DACS_SELLER_HTTP_PATHS.payments) pipe.failures.unsent(() => {
+      if (sessionEnded(pipe.holder.get().state.protocol)) throw approvalError('session_key_expired');
+    });
     try { return admitCommand(pipe, route, payload, options); } catch (error) {
       if (route !== DACS_SELLER_HTTP_PATHS.payments || error?.code !== 'seller_request_limit') throw error;
       throw new OperationError(error.code, paidAndOpen(error.message), undefined, { cause: error });
