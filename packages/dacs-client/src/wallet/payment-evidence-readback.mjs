@@ -38,7 +38,7 @@ export const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify
  * - `verifyNeverExecuted(tx, closingBlock, signal)`: `proveNeverExecuted` for `tx`, counted from the saved closing block `{number, hash}`;
  * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closingBlock}` for the reservation `held` of `tx`, or null for an ended one.
  *   Once the write had its fair chance and `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
- *   last confirmed block and saves it with the mark. A head below one already answered is refused, and nothing is saved for it.
+ *   last confirmed block and saves it with the mark. A head below a block already shown as confirmed is refused, and nothing is saved for it.
  */
 export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations, isBeingSent }) {
   // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
@@ -124,16 +124,24 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   // The bounded reads of the pinned node the proof below makes.
   const chainReader = createDemosChainReader({ rpcUrl: pins.endpoint, network: pins.network, pinnedIdentity: pins.chainIdentity, timeoutMs: AUTHORITY_READ_DEADLINE_MS,
     fetchImpl: async (_url, { body, signal }) => Response.json(await post(JSON.parse(body), {}, signal)) });
-  // The highest head the node answered in this process. A lower answer is from a node that is behind: it may not have the block that
-  // executed a write yet, so its answers do not count.
-  let highestHead = 0;
-  function assertNotBehind(head) {
-    if (head < highestHead) throw refuse(FATE_UNPROVEN, new Error(`the node is at block ${head}, behind block ${highestHead}, which it reported before`));
-    highestHead = head;
+  // The highest block the node showed as confirmed in this process. A head below it is from a node that is behind: it may not have the block
+  // that executed a write yet, so its answers do not count. A head whose block was not read is compared only within the read that got it.
+  let highestConfirmed = 0;
+  function assertNotBehind(head, headBefore = 0) {
+    const reached = Math.max(highestConfirmed, headBefore);
+    if (head < reached) throw refuse(FATE_UNPROVEN, new Error(`the node is at block ${head}, behind block ${reached}, which it reported before`));
+  }
+  // `{number, hash}` of block `blockNumber`, which is remembered, or null when the node's answer does not show it as confirmed.
+  function confirmedBlock(answer, blockNumber) {
+    const block = rpcEnvelope(answer, 200, extra => extra === null || extra === '') ? answer.response : null;
+    if (!isObject(block) || block.number !== blockNumber || block.status !== 'confirmed' || !SHA256_HEX.test(block.hash)) return null;
+    highestConfirmed = Math.max(highestConfirmed, blockNumber);
+    return { number: blockNumber, hash: block.hash };
   }
   const fateReads = tx => ({
     call: async (message, data, signal) => {
       const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
+      if (message === 'getBlockByNumber') confirmedBlock(answer, data.blockNumber);
       if (message === 'getLastBlockNumber' && Number.isSafeInteger(answer?.response)) assertNotBehind(answer.response);
       return answer;
     },
@@ -163,22 +171,24 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   }
   const verifyNeverExecuted = (tx, closingBlock, signal) => proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, create: tx.content.data[1], closingBlock,
     address: signer, pins, reads: fateReads(tx), signal });
-  async function readHead(signal) {
+  async function readHead(signal, headBefore) {
     const head = await nodeRead('getLastBlockNumber', {}, signal);
     if (!Number.isSafeInteger(head) || head < 0) throw refuse(FATE_UNPROVEN, new Error('the last confirmed block number cannot be read'));
-    assertNotBehind(head);
+    assertNotBehind(head, headBefore);
     return head;
   }
-  async function readConfirmedClosingBlock(signal) {
-    const head = await readHead(signal), block = await nodeRead('getBlockByNumber', { blockNumber: head }, signal);
-    if (!isObject(block) || block.number !== head || block.status !== 'confirmed' || !SHA256_HEX.test(block.hash)) {
-      throw refuse(FATE_UNPROVEN, new Error(`the closing block ${head} cannot be read as confirmed`));
-    }
-    return { number: head, hash: block.hash };
+  async function readBlock(blockNumber, signal) {
+    const answer = await post({ method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber } }] }, {}, signal);
+    signal.throwIfAborted();
+    return confirmedBlock(answer, blockNumber);
   }
   // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
-  async function withClosingBlock(marked, signal) {
-    const recorded = await reservations.recordClosingBlock(marked, await readConfirmedClosingBlock(signal));
+  // `headBefore` is the head this call read before the mark. Its block is read first, so that a lower head is refused in later calls too.
+  async function withClosingBlock(marked, signal, headBefore) {
+    const before = headBefore === undefined ? null : await readBlock(headBefore, signal);
+    const head = await readHead(signal, headBefore), block = before?.number === head ? before : await readBlock(head, signal);
+    if (block === null) throw refuse(FATE_UNPROVEN, new Error(`the closing block ${head} cannot be read as confirmed`));
+    const recorded = await reservations.recordClosingBlock(marked, block);
     return { held: recorded, closingBlock: recorded.active.signed.closed.block };
   }
   async function closingStateFor(held, tx, readbackCode, signal) {
@@ -195,7 +205,7 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (held.active.operation === 'native' || !notExecuted || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
     const closableAt = Math.max(tx.content.reference_block, referenceBlock) + EXECUTION_WINDOW_BLOCKS, head = await readHead(signal);
     if (head < closableAt) throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${closableAt} is confirmed; the chain is at ${head}`));
-    return withClosingBlock(await reservations.closeSigned(held), signal);
+    return withClosingBlock(await reservations.closeSigned(held), signal, head);
   }
   return Object.freeze({ verifyExecution, verifyNeverExecuted, closingStateFor });
 }

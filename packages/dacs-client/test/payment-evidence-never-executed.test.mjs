@@ -618,6 +618,28 @@ test('a head below one the node answered before closes nothing and saves nothing
   assert.deepEqual([await r.state(), r.counts()], [NEVER, { signatures: 1, sends: 1 }]);
 });
 
+test('a head whose block the node does not show as confirmed is not remembered: the closing and the proof go on with the next answers', async () => {
+  const r = await signedOnce({ before: dropped });
+  // One answer names a head far above the chain, and its block cannot be read.
+  const oneHighHead = () => {
+    let left = 1;
+    r.chain.reply = message => (message === 'getLastBlockNumber' && left-- > 0 ? { result: 200, response: 5_000, require_reply: false, extra: null } : undefined);
+  };
+  r.chain.head = CLOSE_AT;
+  oneHighHead();
+  assert.deepEqual([await r.state(), await closedMark(r.wallet)], [PENDING, { block: null }], 'the closing that got it saves no block');
+  assert.deepEqual([await r.state(), (await closedMark(r.wallet)).block.number], [PENDING, CLOSE_AT]);
+  r.chain.head = OVER;
+  oneHighHead();
+  assert.deepEqual(await r.state(), PENDING, 'the proof that got it does not count');
+  // A block the node did show stays the lowest head that counts.
+  r.chain.head = OVER - 1;
+  assert.deepEqual(await r.state(), PENDING);
+  assert.match(causeText(r.wallet.causes.at(-1)), new RegExp(`the node is at block ${OVER - 1}, behind block ${OVER}`));
+  r.chain.head = OVER;
+  assert.deepEqual([await r.state(), r.counts()], [NEVER, { signatures: 1, sends: 1 }]);
+});
+
 test('the last reads of the proof do not count when they come from a node that is behind: the write stays held, and is applied once the node caught up', async () => {
   const r = await signedOnce({ before: dropped });
   r.chain.head = REFERENCE + 4;
