@@ -7,6 +7,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
 import { OS_DENOMINATION_REQUIRED, assertCanonicalOsSignedContent, requireOsDenominationActive } from '../dacs/os-denomination.mjs';
+import { sameSignatureDomain, signatureDomainFromNetworkInfo } from '../dacs/transaction-signature-domain.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -69,6 +70,19 @@ async function nodeValue(transport, message, data, accept) {
   const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message, data }] });
   if (answer?.result !== 200 || !accept(answer.response)) fail('upstream_unavailable', `the pinned node did not answer ${message}; nothing was prepared`);
   return answer.response;
+}
+
+async function readActiveSignatureDomain(transport) {
+  const info = await requireOsDenominationActive(async () => {
+    const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+    if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
+    return answer.response;
+  }, { errorFactory: (message, cause) => new OperationError(OS_DENOMINATION_REQUIRED, message, undefined, cause === undefined ? undefined : { cause }) });
+  try {
+    return signatureDomainFromNetworkInfo(info);
+  } catch (cause) {
+    throw new OperationError('signature_domain_malformed', cause.message, undefined, { cause });
+  }
 }
 
 // The retained rows of the wallet's lanes, read under their locks with no claim or write: a native row must be finished, and for a CREATE
@@ -145,11 +159,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const binding = await transport.observeBinding();
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
-    await requireOsDenominationActive(async () => {
-      const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
-      if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
-      return answer.response;
-    }, { errorFactory: (message, cause) => new OperationError(OS_DENOMINATION_REQUIRED, message, undefined, cause === undefined ? undefined : { cause }) });
+    const signatureDomain = await readActiveSignatureDomain(transport);
     const postFork = true;
     // The SDK reads the head again at signing. A changed height invalidates this exact approval.
     const referenceBlock = await readHead(transport);
@@ -157,7 +167,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     const callbackCanonical = strictPaidJson(approvalContent(projection.callback, feeCeilingOs, referenceBlock));
     const signedCanonical = strictPaidJson(projection.signedContent), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, referenceBlock, state: 'prepared' });
+    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, callbackCanonical, signedCanonical, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, referenceBlock, signatureDomain, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
@@ -194,7 +204,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     try { refuseUnreadableSend(request.params?.[0]); record = admitEntry(viewToken, request, options); } catch (error) { return refusalEnvelope(error); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
-    try { return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical))); } finally { record.state = 'consumed'; }
+    try {
+      let currentDomain;
+      try { currentDomain = await readActiveSignatureDomain(transport); } catch (error) { return refusalEnvelope(error); }
+      if (!sameSignatureDomain(currentDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'));
+      return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical)));
+    } finally { record.state = 'consumed'; }
   }
   return Object.freeze({
     viewFor(anchorJournal, send) {
