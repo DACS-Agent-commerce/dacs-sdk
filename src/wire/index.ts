@@ -47,6 +47,7 @@ export {
   type Tp1AuthorityScope,
   type Tp1AuthorityDecision,
   type Tp1AuthorityReader,
+  selectedNodeEndpoint,
 } from "./profile.js";
 export { selectedRig } from "../internal/rig-context.js";
 export { canonicalNodeEndpoint } from "./node-endpoint.js";

@@ -453,8 +453,8 @@ test('assertPrivateChain and profile validation refuse public, mainnet, fixture,
     [1, 1, 'chain_invalid'],
     ['1', 1, 'chain_invalid'],
     ['01', 1, 'chain_invalid'],
-    [null, 1, 'signature_chain_invalid'],
-    ['private-test', 1, 'signature_chain_invalid'],
+    [null, 1, 'public_signature_chain_id'],
+    ['private-test', 1, 'public_signature_chain_id'],
   ]) {
     const denied = buildProfile({
       observedAt: sample.observedAt,
@@ -463,7 +463,7 @@ test('assertPrivateChain and profile validation refuse public, mainnet, fixture,
     });
     assert.throws(() => parseRigProfile(denied.bytes, sample.observedAt, denied.operator.b64), refusal(reason));
   }
-  assert.throws(() => rigSignatureDomain({ chainId: 1, forks: { signatureDomain: { activated: true, activationHeight: 0 } } }), refusal('network_chain_invalid'));
+  assert.throws(() => rigSignatureDomain({ chainId: 1, forks: { signatureDomain: { activated: true, activationHeight: 0 } } }), refusal('public_signature_chain_id'));
 
   // Other private chain ids such as 1337 stay accepted
   for (const [chainId, signatureChainId] of [[1337, 1337], ['1337', 1337], [null, 1337]]) {
