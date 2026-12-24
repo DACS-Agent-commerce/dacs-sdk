@@ -300,7 +300,13 @@ export function assertRigWrite(): void {
 }
 
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
-  check(!activeRig() || activeRig()?.hash === rig.hash, "profile_mismatch");
+  const outer = selectedRig();
+  check(!outer || outer.profile.hash === rig.hash, "profile_mismatch");
+  // A write scope inside another one belongs to it: the outer scope waits for it, and one started too late is refused.
+  return outer && !rig.readOnly ? outer.trackWrite(() => enter(rig, run, stderr)) : enter(rig, run, stderr);
+}
+
+function enter<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
   stderr.write(`WARNING rig mode profile sha256=${rig.hash} — not testnet evidence\n`);
   let closed = false;
   const activeWrites = new Set<Promise<unknown>>();

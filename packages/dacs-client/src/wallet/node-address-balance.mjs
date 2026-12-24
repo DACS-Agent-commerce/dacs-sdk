@@ -3,7 +3,7 @@ import { OperationError } from '../client-errors.mjs';
 import { balanceOsFromNode, isRecord } from '../dacs/chain.mjs';
 import { normalizeDemosAddress } from '../signatures.mjs';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
-import { activeRig } from '../util/network-selection.mjs';
+import { activeRig, selectedNodeEndpoint } from '../util/network-selection.mjs';
 import { rigReadReply } from '../util/node-read-envelope.mjs';
 
 const ADDRESS_BALANCE_MAX_BYTES = 65_536;
@@ -23,12 +23,14 @@ function readRefusal(error, signal) {
  * 10,000 ms. It signs nothing, takes no connection fence and opens no file. Rejects OperationError seller_balance_malformed (a
  * malformed address, with the WalletFormatError as cause, or a reply without one exact balance), seller_balance_unavailable,
  * seller_balance_timeout or seller_balance_connection_changed (the owner's connection changed during the read), each with its
- * cause; transport_closed for a closed owner; and the caller's abort reason.
+ * cause; transport_closed for a closed owner; transport_mismatch, with nothing sent, for a node the selected own-network profile
+ * does not list; and the caller's abort reason.
  */
 export async function readNodeAddressBalance({ owner, address, signal }) {
   let normalized;
   try { normalized = normalizeDemosAddress(address); } catch (error) { throw refusal('seller_balance_malformed', error); }
   const { endpoint, connectionId } = owner.currentLocal();
+  if (activeRig() && selectedNodeEndpoint(endpoint) === null) throw refusal('transport_mismatch');
   const body = { method: 'nodeCall', params: [{ message: 'getAddressInfo', data: { address: normalized } }] };
   const reply = await fetchBoundedJson(endpoint, { method: 'POST', body, fetchImpl: (...args) => owner.fetchImpl(...args), timeoutMs: ADDRESS_BALANCE_TIMEOUT_MS,
     maxBytes: ADDRESS_BALANCE_MAX_BYTES, expectedOrigin: new URL(endpoint).origin, signal }).catch((error) => { throw readRefusal(error, signal); });

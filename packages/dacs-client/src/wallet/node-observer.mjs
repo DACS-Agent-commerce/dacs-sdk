@@ -2,12 +2,12 @@
 import { OperationError } from '../client-errors.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { observeWithDeadline, OutboundError } from '../util/http.mjs';
-import { activeRig, networkIdentityRecord } from '../util/network-selection.mjs';
+import { activeRig, networkIdentityRecord, selectedNodeEndpoint } from '../util/network-selection.mjs';
 import { rigReadReply } from '../util/node-read-envelope.mjs';
 import { createSourceObserver, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 
 const NODE_INFO_MESSAGES = Object.freeze(['getNetworkInfo', 'getNetworkParameters']);
-const refuse = code => { throw new OperationError(code, code); };
+const refuse = (code, cause) => { throw new OperationError(code, code, undefined, cause === undefined ? undefined : { cause }); };
 
 /**
  * Resolves `read({signal})` within the 10 s authority read deadline. Rejects tp1_authority_timeout with the timer's error as cause,
@@ -24,9 +24,9 @@ export async function withinAuthorityDeadline(read, signal) {
 /**
  * Returns the fence-free, read-only observer for a node owner: {observe({signal}),
  * readNodeInfo(message, {signal}), provenance()}. Its expected identity and block-one fallback
- * come only from TP1_APPROVED_IDENTITY_RECORD. With `reviewedNodeReplies: true` (default false) it reads the node's
+ * come only from TP1_APPROVED_IDENTITY_RECORD, or from the own-network profile it was made under. With `reviewedNodeReplies: true` (default false) it reads the node's
  * replies under the transport's reviewed Node2 policy: the four-field block-zero error, the block-one layout and the
- * reviewed block-two hash. Without it the observer applies no such policy. It acquires no connection fence, takes no
+ * reviewed block-two hash. Without it the observer applies no such policy, except under a profile, where it always does. It acquires no connection fence, takes no
  * journal lock and signs nothing, so it works while a fence is held and before any journal or
  * custody is opened. observe resolves {local, chainIdentity, provenance} for the owner's current
  * connection once the node's chain matches the record; readNodeInfo resolves the node's answer
@@ -36,7 +36,7 @@ export async function withinAuthorityDeadline(read, signal) {
  * no further read. A reader failure keeps its original error. provenance() names the connection
  * generation (the owner's connectionId) and throws transport_closed after close.
  * The observer belongs to the network it was made for: under another profile, or none, every call refuses with
- * network_profile_mismatch and nothing is read.
+ * network_profile_mismatch and nothing is read. Under a profile a node the profile does not list refuses with transport_mismatch.
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
 export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
@@ -58,10 +58,11 @@ export function createNodeObserver({ owner, clock = { now: () => Date.now() }, r
     async readNodeInfo(message, { signal } = {}) {
       if (!NODE_INFO_MESSAGES.includes(message)) refuse('readonly_only');
       requireOwnNetwork();
+      if (rig && selectedNodeEndpoint(owner.currentLocal().endpoint) === null) refuse('transport_mismatch');
       const answer = await withinAuthorityDeadline(({ signal: stop }) => source.post({ method: 'nodeCall', params: [{ message, data: {} }] }, {}, { signal: stop }), signal);
       if (answer?.result !== 200) refuse('upstream_unavailable');
       if (rig) {
-        try { rigReadReply(message, answer); } catch { refuse('upstream_unavailable'); }
+        try { rigReadReply(message, answer); } catch (error) { refuse('upstream_unavailable', error); }
       }
       return answer.response;
     },

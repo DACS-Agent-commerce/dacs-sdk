@@ -222,7 +222,7 @@ function stabilisedGenesisPolicy(value, expected) {
  * observation; it is never read as the literal-error marker.
  *
  * `stabilisedGenesis` must be exactly { representation: 'stabilised-genesis',
- * documentation, chainId (text or null), genesisHash (the pinned chain identity),
+ * documentation, chainId (text, a whole number or null), genesisHash (the pinned chain identity),
  * genesisDataHash, blockOneHash }. The reader must also have
  * `getChainIdentity(policy)`. Every bind reads numeric 0 (a confirmed block, never
  * the literal error), the chain identity and numeric 1. The three reads must agree

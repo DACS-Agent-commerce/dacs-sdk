@@ -2,13 +2,13 @@
 // share pins or permissions. Outside a rig scope every lookup yields TP-1 defaults.
 import * as wire from '@kynesyslabs/dacs/wire';
 
-const selection = () => wire.selectedRig?.();
+const selection = () => wire.selectedRig();
 
 /** Return the active verified rig profile, or undefined when unselected. */
 export const activeRig = () => selection()?.profile;
 
 /** Validate a Demos node RPC endpoint under the active rig profile, or TP-1 when unselected. */
-export const selectedNodeEndpoint = wire.selectedNodeEndpoint ?? wire.canonicalNodeEndpoint;
+export const selectedNodeEndpoint = wire.selectedNodeEndpoint;
 
 /** Return the active rig identity record, or the approved TP-1 identity record when unselected. */
 export const networkIdentityRecord = () => activeRig()?.record ?? wire.TP1_APPROVED_IDENTITY_RECORD;

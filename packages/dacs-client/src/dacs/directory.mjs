@@ -186,10 +186,10 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
   let simulated = false;
   // The generic TP-1 client receives its origin from the caller. A rig client is
   // confined to the same selected profile at construction and at each read.
-  const rig = listing.selectedDirectoryPolicy?.();
+  const rig = listing.selectedDirectoryPolicy();
   if (rig && !rig.directoryOrigins.includes(origin)) throw new OutboundError('invalid', 'directory origin not in rig profile');
   const observingFetch = async (input, init) => {
-    if (listing.selectedDirectoryPolicy?.()?.hash !== rig?.hash) throw new OutboundError('invalid', 'directory profile changed');
+    if (listing.selectedDirectoryPolicy()?.hash !== rig?.hash) throw new OutboundError('invalid', 'directory profile changed');
     const response = await fetchImpl(input, init);
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;

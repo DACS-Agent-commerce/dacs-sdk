@@ -159,7 +159,9 @@ function readRecord(store: Store, name: string, maxBytes: number): JsonRecord | 
     try {
       value = JSON.parse(bytes.subarray(0, read).toString("utf8"));
     } catch { return undefined; }
-    return isRecord(value) ? readEvidence(value) : undefined;
+    if (!isRecord(value)) return undefined;
+    try { return readEvidence(value); }
+    catch (error) { return fail("seller_replay_guard_invalid", 500, "NETWORK-PROFILE-MISMATCH", error); }
   } finally { closeSync(fd); }
 }
 

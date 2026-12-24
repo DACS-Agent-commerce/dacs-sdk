@@ -16,7 +16,7 @@ export async function openBuyerEnrollment({ endpoint, transportAuthority, claim,
   const admitted = rig ? rig.rpcOrigins.some((origin) => endpoint === `${origin}/`)
     : typeof endpoint === 'string' && endpoint.startsWith('https://');
   if (!admitted || transportAuthority !== BUYER_HOST_TRANSPORT_AUTHORITY) {
-    throw new OperationError('transport_mismatch', 'the buyer enrollment reads an https node with the buyer host label');
+    throw new OperationError('transport_mismatch', rig ? 'the buyer enrollment reads a node the selected profile lists, with the buyer host label' : 'the buyer enrollment reads an https node with the buyer host label');
   }
   const { openVerifiedEnrollmentReader } = await import('./verified-enrollment-reader.mjs');
   return openVerifiedEnrollmentReader({ endpoint, transportAuthority, claim, listingPin, trustedNode });

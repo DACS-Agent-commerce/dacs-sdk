@@ -1,4 +1,3 @@
-import { activeRig } from '../util/network-selection.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
@@ -7,6 +6,7 @@ import { canonicalize, contentHash, isSignedListing, validateListing, purchaseSu
 import { addressForClaim, normalizeDemosAddress } from '../signatures.mjs';
 import { DIRECTORY_CONTRACT_CODES } from './directory.mjs';
 import { checkCatalogObservation } from './listing-read-only.mjs';
+import { activeRig } from '../util/network-selection.mjs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 export { checkCatalogObservation } from './listing-read-only.mjs';
