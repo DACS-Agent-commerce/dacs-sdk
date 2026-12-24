@@ -331,10 +331,27 @@ test('already committed job after restart with differing module size keeps byte-
   assert.equal(paidWhileBroken.status, 200, JSON.stringify(paidWhileBroken.body));
   assert.equal(paidWhileBroken.body.status, 'payment-evidenced');
   assert.equal(broadcastsAt(world, deliverableAddress(job.jobId)).length, 0);
+  const openOrderLines = () => lines.filter((line) => line.startsWith('seller-deliverable: open order') && line.includes(`"jobId":"${job.jobId}"`));
+  assert.equal(openOrderLines().length, 1, 'the held delivery finds the same problem, which is not reported again');
+
+  // After another restart, no commitment is asked for: the held delivery itself tells the operator, once.
+  await started2.close();
+  const startedHeld = await world.start(withRail);
+  client.moveTo(startedHeld);
+  lines.length = 0;
+  for (let claim = 0; claim < 2; claim += 1) {
+    const held = await client.postPayment(job, { txHash: job.txHash });
+    assert.equal(held.body.delivery?.status, 'held', JSON.stringify(held.body));
+  }
+  await waitForDiagnostic(lines, () => openOrderLines().length > 0);
+  await new Promise((resolve) => setTimeout(resolve, AFTER_OPEN_CHECK_MS));
+  assert.equal(openOrderLines().length, 1);
+  assert.match(openOrderLines()[0], /"detail":"size-mismatch"/);
+  assert.match(openOrderLines()[0], /restore-published-service/);
 
   // Correct the module, restart, and retry payment claim: delivers exactly one Deliverable.
   mod.setState({ badJobs: [] });
-  await started2.close();
+  await startedHeld.close();
   const started3 = await world.start(withRail);
   client.moveTo(started3);
 

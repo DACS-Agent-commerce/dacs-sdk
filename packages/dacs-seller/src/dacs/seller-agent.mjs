@@ -620,6 +620,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     for (const [job, checkedAt] of deliverableCheckedAt) { if (at - checkedAt < OPEN_REPORT_CHECK_EVERY_MS) break; deliverableCheckedAt.delete(job); }
     deliverableCheckedAt.set(jobId, at);
   };
+  const deliverableContext = (jobId, detail, measuredBytes) => ({
+    jobId, detail,
+    ...(listing.offering.deliverable.expectedSizeBytes === undefined ? {} : { declaredBytes: listing.offering.deliverable.expectedSizeBytes }),
+    ...(measuredBytes === undefined ? {} : { measuredBytes }),
+  });
+  // Tells the operator why an open order's report cannot be delivered now, once for each reason and size.
+  const tellOpenReportProblem = (jobId, detail, measuredBytes) => {
+    const stateKey = `${detail}:${measuredBytes ?? ''}`;
+    if (committedDeliverableDiagnostics.get(jobId) === stateKey) return;
+    committedDeliverableDiagnostics.set(jobId, stateKey);
+    const unavailable = detail === 'schema-unavailable';
+    const guidance = unavailable
+      ? 'open order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
+      : 'open order deliverable check failed; correct the service module so the open order can be delivered';
+    const context = { ...deliverableContext(jobId, detail, measuredBytes), ...(unavailable ? {} : { hint: 'restore-published-service' }) };
+    writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
+  };
+  const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
+    : cause?.code === 'deliverable_producer_invalid' ? 'report-invalid' : 'producer-failed');
+  const reportProblemDetail = (problem) => (problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch');
+  const schemaProblem = (verdict) => (isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable');
   // Runs the native deliverable producer once for the exact Agreement, reusing
   // deliveryReport, reportProblem and verifyReportSchema, and discards the report.
   // Before a first signature or commitment (`committed: false`), logs bounded owner
@@ -630,24 +651,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     noteDeliverableChecked(jobId);
     const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
     const fail = (detail, { measuredBytes, cause } = {}) => {
-      const context = {
-        jobId, detail,
-        ...(declaredBytes === undefined ? {} : { declaredBytes }),
-        ...(measuredBytes === undefined ? {} : { measuredBytes }),
-        ...(committed && detail !== 'schema-unavailable' ? { hint: 'restore-published-service' } : {}),
-      };
-      if (committed) {
-        const stateKey = `${detail}:${declaredBytes ?? ''}:${measuredBytes ?? ''}`;
-        if (committedDeliverableDiagnostics.get(jobId) !== stateKey) {
-          committedDeliverableDiagnostics.set(jobId, stateKey);
-          const guidance = detail === 'schema-unavailable'
-            ? 'open order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
-            : 'open order deliverable check failed; correct the service module so the open order can be delivered';
-          writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
-        }
-        return false;
-      }
-      writeDiagnosticLine(`seller-deliverable: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
+      if (committed) { tellOpenReportProblem(jobId, detail, measuredBytes); return false; }
+      writeDiagnosticLine(`seller-deliverable: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', deliverableContext(jobId, detail, measuredBytes)))}`);
       const error = new SellerAgentError('deliverable_unavailable', 'the seller cannot produce a valid deliverable for this Agreement', 503, cause === undefined ? {} : { cause });
       error.detail = detail;
       if (declaredBytes !== undefined || measuredBytes !== undefined) {
@@ -656,11 +661,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       throw error;
     };
     let report;
-    try { report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID); } catch (cause) {
-      const detail = cause?.code === 'deliverable_producer_async' ? 'producer-async'
-        : cause?.code === 'deliverable_producer_invalid' ? 'report-invalid' : 'producer-failed';
-      return fail(detail, { cause });
-    }
+    try { report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID); } catch (cause) { return fail(producerProblem(cause), { cause }); }
     let measuredBytes, problem;
     try {
       measuredBytes = Buffer.byteLength(canonicalize(report), 'utf8');
@@ -668,13 +669,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     } catch (cause) {
       return fail('report-invalid', { cause });
     }
-    if (problem !== null) return fail(problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch', { measuredBytes });
+    if (problem !== null) return fail(reportProblemDetail(problem), { measuredBytes });
     if (schemaUrl !== undefined) {
       const verdict = await verifyReportSchema(report, { unrefTimer: committed });
-      if (verdict?.disposition !== 'valid') {
-        const detail = isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable';
-        return fail(detail, { measuredBytes, cause: verdict?.cause });
-      }
+      if (verdict?.disposition !== 'valid') return fail(schemaProblem(verdict), { measuredBytes, cause: verdict?.cause });
     }
     if (committed) committedDeliverableDiagnostics.delete(jobId);
     return true;
@@ -1308,7 +1306,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // expired delegation: it signs nothing and saves nothing (no session save, no
   // anchor row update, no slot release), so it answers only for a commitment
   // that is already retained and holds (readback required) before adopting one.
-  // It implies `readbackOnly`. `checkReport: false` is a payment's own readback: its delivery checks the report and answers why.
+  // It implies `readbackOnly`. `checkReport: false` is a payment's own readback: its delivery checks the report itself and tells the buyer and the operator why.
   async function commit({ jobId, signedProjection }, { readbackOnly = false, signatureAgreement, adopt = false, noLocalWrites = false, checkReport = true } = {}) {
     const session = sessionFor(jobId);
     assertBuyer(session.buyerBundle.presentedBy,jobId);
@@ -2025,15 +2023,25 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program' || logicalAddress !== deliverableAddress(session.jobId)) {
           return { status: 'rejected', reason: 'delivery preparation scope differs' };
         }
-        const report = deliveryReport(session, work.intake.settlementId);
+        const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(jobId, ...found); };
+        let report;
+        try { report = deliveryReport(session, work.intake.settlementId); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; }
         preparedCanonical = canonicalize(report);
+        const measuredBytes = Buffer.byteLength(preparedCanonical, 'utf8');
         // A producer can be corrected after payment; a size disagreement must not become the core's permanent preparation-failed handoff.
         const problem = reportProblem(report);
-        if (problem) return { status: 'indeterminate', reason: problem };
+        if (problem) {
+          tellOperator(reportProblemDetail(problem), measuredBytes);
+          return { status: 'indeterminate', reason: problem };
+        }
         if (schemaUrl !== undefined) {
           const verdict = await deps.verifyDeliverySchema({ schemaUrl, cleartextPayload: report });
-          if (verdict?.disposition !== 'valid') return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
+          if (verdict?.disposition !== 'valid') {
+            tellOperator(schemaProblem(verdict), measuredBytes);
+            return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
+          }
         }
+        committedDeliverableDiagnostics.delete(jobId);
         return { status: 'prepared', delivery: { artifact: { kind: phase, cleartextPayload: report, anchoredValue: report, access: { model: 'public' } } } };
       },
       submitDelivery: async (input) => {
