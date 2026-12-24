@@ -38,7 +38,7 @@ export async function seedPendingCreate(world, input) {
     if (seeded && call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(identityBlock(chainIdentity));
     if (call?.extra === 'broadcastTx' && hash === null) {
       hash = call.data.response.data.transaction.hash;
-      return jsonResponse(ok({ hash }));
+      return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } });
     }
     if (hash !== null && call?.data?.hash === hash && call.message === 'getTransactionStatus') {
       const answer = statusReads++ === 0 ? UNAVAILABLE : NOT_YET_KNOWN;

@@ -678,7 +678,7 @@ function wiredJournal(t, w, overrides = {}) {
   t.after(() => journal.close());
   return journal;
 }
-const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf(ok({ hash: row.body.params[0].data.response.data.transaction.hash })));
+const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: row.body.params[0].data.response.data.transaction.hash, disposition: 'mempool' } }));
 const heldBytes = async w => { const { signed, nonce } = (await recordOf(w)).active; return { txHash: signed.txHash, signedTransaction: signed.projectionText, nonce }; };
 
 test("through the kit journal over the real adapter, job B's evidence is refused signer_lane_busy while job A's sent CREATE has not executed, also after a restart, and goes out at the next nonce once A executed", async t => {

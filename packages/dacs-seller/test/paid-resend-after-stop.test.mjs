@@ -35,7 +35,7 @@ async function stoppedResend(t, [name, count], stop) {
   };
   const reply = (row) => {
     const call = row.body?.params?.[0], sent = call?.extra === 'broadcastTx' ? call.data?.response?.data?.transaction : undefined;
-    if (hash === null && sent?.content?.data?.[1]?.metadata?.logicalAddress === address) { hash = sent.hash; lost = true; return jsonResponse(ok({ hash })); }
+    if (hash === null && sent?.content?.data?.[1]?.metadata?.logicalAddress === address) { hash = sent.hash; lost = true; return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } }); }
     if (sent?.hash === hash) lost = false;
     if (!lost) return undefined;
     if (call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(FIRST_BLOCK);

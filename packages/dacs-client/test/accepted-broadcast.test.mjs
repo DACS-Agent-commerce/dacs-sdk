@@ -1,8 +1,9 @@
 // Accepted broadcast classification in the embedded wallet provider: only a
-// result-200 reply naming the exact sent transaction hash (in response or with
-// extra.disposition === 'mempool'), naming no other hash and reporting no
-// failure counts as broadcast_accepted. Every other non-4xx reply returns
-// outcome_unknown with hash and nonce, no second send, leaving the chain to decide.
+// result-200 reply naming the exact sent transaction hash in extra.hash with
+// extra.disposition === 'mempool', naming no other hash and reporting no
+// failure (or carrying a verified transport writeProof) counts as
+// broadcast_accepted. Every other non-4xx reply returns outcome_unknown with
+// hash and nonce, no second send, leaving the chain to decide.
 import { BOUND_PIN_VERSION, writingBoundary } from './helpers/transport-boundary.mjs';
 import assert from 'node:assert/strict';
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
@@ -11,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { isDacsProof } from '../src/wallet/node-signing-inputs.mjs';
@@ -59,7 +61,7 @@ function agreementArtifact(buyerClaim, signBuyerB64, seller) {
   };
 }
 
-async function broadcastWorld(t, broadcastReply) {
+async function broadcastWorld(t, broadcastReply, { inclusionWaitMs = 0 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'accepted-broadcast-'));
   const path = join(dir, 'journal.sqlite');
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -73,17 +75,23 @@ async function broadcastWorld(t, broadcastReply) {
     return { identity, timestamp, signature: signText(sha(`${identity}:${timestamp}`)) };
   };
   const broadcasts = [];
+  const applied = new Map();
   let nonce = 0;
   const fetchImpl = async (_url, init) => {
     const body = JSON.parse(init.body), call = body.params[0];
     let answer;
     if (body.method === 'nodeCall') {
-      const { message } = call;
-      if (message === 'getBlockByNumber') answer = ok({ number: 0, status: 'confirmed', hash: PINS.chainIdentity, content: {} });
-      else if (message === 'getAddressNonce') answer = ok(nonce);
+      const { message, data } = call;
+      if (message === 'getBlockByNumber') {
+        answer = ok(data.blockNumber === 0
+          ? { number: 0, status: 'confirmed', hash: PINS.chainIdentity, content: {} }
+          : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [...applied.keys()] } });
+      } else if (message === 'getAddressNonce') answer = ok(nonce);
       else if (message === 'getNetworkInfo') answer = ok(NETWORK_INFO);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 1, additionalFee: 0 });
       else if (message === 'getLastBlockNumber') answer = ok(1);
+      else if (message === 'getTransactionStatus') answer = ok(applied.has(data.hash) ? { state: 'included', blockNumber: 2 } : { state: 'unknown' });
+      else if (message === 'getTxByHash') answer = applied.has(data.hash) ? ok(nodeTransactionAnswer(applied.get(data.hash), { blockNumber: 2 })) : { result: 400, response: 'error', require_reply: false, extra: null };
       else throw new Error(`unexpected node read ${message}`);
     } else if (call.extra === 'confirmTx') {
       const tx = call.data;
@@ -95,6 +103,8 @@ async function broadcastWorld(t, broadcastReply) {
     } else {
       const tx = call.data.response.data.transaction;
       broadcasts.push(tx.hash);
+      applied.set(tx.hash, structuredClone(tx));
+      nonce = tx.content.nonce;
       answer = broadcastReply(tx.hash);
     }
     return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
@@ -102,7 +112,7 @@ async function broadcastWorld(t, broadcastReply) {
   const journal = openDurableWalletJournal({ path, mode: 'create' });
   const transportOwner = { getContext: () => ({ ...CONTEXT }), acquireConnectionFence: () => ({ context: { ...CONTEXT }, release() {} }) };
   const transport = createDevnetAgreementTransport({
-    expected: PINS, journal, fetchImpl, inclusionWaitMs: 0, inclusionPollMs: 1, sleep: async () => {},
+    expected: PINS, journal, fetchImpl, inclusionWaitMs, inclusionPollMs: 1, sleep: async () => {},
     boundary: writingBoundary({ owner: transportOwner, journal }), transportOwner,
   });
   const bindingRelay = async (body, headers) => {
@@ -200,8 +210,7 @@ async function broadcastWorld(t, broadcastReply) {
 
 for (const [label, reply] of [
   ['genuine mempool disposition with exact extra.hash', (hash) => genuineMempool(hash)],
-  ['response.hash matching sent hash', (hash) => ok({ hash })],
-  ['response.txHash matching sent hash', (hash) => ok({ txHash: hash })],
+  ['genuine mempool disposition with matching response.hash', (hash) => ({ ...genuineMempool(hash), response: { hash } })],
 ]) {
   test(`sdk-provider accepts broadcast reply: ${label}`, async (t) => {
     const w = await broadcastWorld(t, reply);
@@ -215,11 +224,16 @@ for (const [label, reply] of [
 }
 
 for (const [label, reply] of [
+  ['result 200 with response.hash only and no extra mempool fields', (hash) => ok({ hash })],
+  ['result 200 with response.txHash only and no extra mempool fields', (hash) => ok({ txHash: hash })],
   ['result 200 with message only and no hash', () => ok({ message: 'accepted' })],
   ['result 200 with null response and null extra', () => ok(null)],
   ['result 200 with extra.hash naming another hash', () => genuineMempool(OTHER_HASH)],
   ['result 200 with extra.hash and non-mempool disposition', (hash) => ({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'relay' } })],
   ['result 200 with extra.hash and missing disposition', (hash) => ({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash } })],
+  ['result 200 with mempool extra.hash and conflicting response.hash', (hash) => ({ ...genuineMempool(hash), response: { hash: OTHER_HASH } })],
+  ['result 200 with mempool extra.hash and conflicting response.txHash', (hash) => ({ ...genuineMempool(hash), response: { txHash: OTHER_HASH } })],
+  ['result 200 with mempool extra.hash and conflicting extra.txHash', (hash) => ({ ...genuineMempool(hash), extra: { ...genuineMempool(hash).extra, txHash: OTHER_HASH } })],
   ['result 200 with conflicting response.hash and response.txHash', (hash) => ok({ hash, txHash: OTHER_HASH })],
   ['result 200 with response.error alongside matching hash', (hash) => ok({ hash, error: 'node rejected' })],
   ['result 200 with response.success false alongside matching hash', (hash) => ok({ hash, success: false })],
@@ -235,6 +249,22 @@ for (const [label, reply] of [
     assert.equal(res.error.code, 'outcome_unknown');
     assert.deepEqual(res.data, { hash: w.broadcasts[0], nonce: 1 });
     assert.equal(w.broadcasts.length, 1, 'never resends on ambiguous broadcast answer');
+  });
+}
+
+for (const [label, reply] of [
+  ['mempool broadcast reply with verified inclusion', (hash) => genuineMempool(hash)],
+  ['result-200 reply without extra mempool fields when transport proves inclusion', () => ok(null)],
+]) {
+  test(`sdk-provider preserves transport writeProof on proven inclusion: ${label}`, async (t) => {
+    const w = await broadcastWorld(t, reply, { inclusionWaitMs: 500 });
+    const res = await w.sendNative();
+    assert.equal(res.success, true, JSON.stringify(res));
+    assert.equal(res.data.status, 'broadcast_accepted');
+    assert.equal(res.data.hash, w.broadcasts[0]);
+    assert.equal(res.data.writeProof?.disposition, 'included');
+    assert.equal(res.data.writeProof?.receipt?.hash, w.broadcasts[0]);
+    assert.equal(w.broadcasts.length, 1);
   });
 }
 

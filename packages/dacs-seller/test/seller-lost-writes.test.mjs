@@ -192,7 +192,7 @@ const takesResend = (node) => (call, tx) => {
   if (call?.extra === 'broadcastTx' && call.data.response.data.transaction.hash === tx.hash) {
     node.applied.set(tx.hash, structuredClone(tx));
     node.nonce = tx.content.nonce;
-    return ok({ hash: tx.hash });
+    return { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } };
   }
   if (!node.applied.has(tx.hash)) return undefined;
   return lookupOf(call, tx, 'getTransactionStatus') ? ok({ state: 'included', blockNumber: 1 }) : foundButUnknown(call, tx);

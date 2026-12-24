@@ -18,7 +18,7 @@ const reconcile = (world, input = evidenceInput(world)) => inWalletPass(world, (
 const spentIds = world => [...world.approval.settled].filter(([, outcome]) => outcome === 'spent').map(([id]) => id);
 const sentBytes = world => world.node.broadcasts.map(tx => JSON.stringify(tx));
 // A broadcast the node acknowledges but never includes.
-const dropBroadcasts = world => replyTo(world.node, 'broadcastTx', row => jsonResponse(ok({ hash: row.body.params[0].data.response.data.transaction.hash })));
+const dropBroadcasts = world => replyTo(world.node, 'broadcastTx', row => jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: row.body.params[0].data.response.data.transaction.hash, disposition: 'mempool' } }));
 
 test('an address is signed once and the kept CREATE is rebroadcast as the same bytes through the composition\'s adapter, also after reopen', async t => {
   const world = await sellerWalletWorld(t);

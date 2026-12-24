@@ -108,7 +108,7 @@ export function replayNode(stateFile) {
     if (call.extra === 'broadcastTx') {
       const tx = call.data.response.data.transaction;
       node.applied.set(tx.hash, structuredClone(tx)); node.nonce = tx.content.nonce; node.save();
-      return answer(ok({ hash: tx.hash }));
+      return answer({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
     }
     return undefined;
   };
