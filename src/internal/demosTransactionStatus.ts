@@ -15,7 +15,8 @@ const hasOwnKeys = (
   return own.length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 };
 
-const isNonNegativeBlockNumber = (value: unknown): value is number =>
+/** True for a non-negative safe integer block height (excluding `-0`). */
+export const isNonNegativeBlockNumber = (value: unknown): value is number =>
   typeof value === "number" &&
   Number.isSafeInteger(value) &&
   value >= 0 &&
