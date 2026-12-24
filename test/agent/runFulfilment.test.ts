@@ -1254,11 +1254,23 @@ describe("runFulfilmentCore", () => {
     }
   });
 
-  test("rejects contradictory commitment/payment timing and non-singular commit tx history", async () => {
+  test("delivers when the seller's clock put an earlier phase after the commitment's and the payment's block", async () => {
+    const f = fixture();
+    const fast = f.authorization.evidenceInput.observedAt + 600_000;
+    f.session.phaseResults[0]!.invokedAt = fast;
+    f.session.startedAt = fast;
+    f.session.lastUpdatedAt = fast;
+    f.deps.nowMs = () => fast;
+    const reconcile = f.deps.reconcileDelivery;
+    f.deps.reconcileDelivery = async (input) => {
+      const answer = await reconcile(input);
+      return answer.status === "complete" ? { ...answer, observedAt: fast } : answer;
+    };
+    await expect(runFulfilmentCore(f.request, f.deps)).resolves.toMatchObject({ decision: "completed" });
+  });
+
+  test("rejects a payment phase before the commitment's block and non-singular commit tx history", async () => {
     for (const mutate of [
-      (f: Fixture) => {
-        f.session.phaseResults[0]!.invokedAt = f.authorization.commitment.finalizedAt + 1;
-      },
       (f: Fixture) => {
         f.session.phaseResults[1]!.invokedAt = f.authorization.commitment.finalizedAt - 1;
       },

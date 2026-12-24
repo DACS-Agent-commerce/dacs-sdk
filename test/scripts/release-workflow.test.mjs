@@ -44,14 +44,14 @@ test("required build CI builds the Node host kit before it prepares the seller c
   assert.ok(hostBuild < runs.indexOf("npm run seller:test"));
 });
 
-test("main, pull requests and merge queues prepare on both pinned Node versions", () => {
+test("main, pull requests and merge queues prepare on the three pinned Node versions", () => {
   for (const event of ["push", "pull_request", "merge_group", "workflow_dispatch"]) assert.ok(Object.hasOwn(workflow.on, event));
   assert.ok(workflow.on.push.branches.includes("main"));
   assert.ok(release);
   assert.equal(release.if, undefined);
   assert.ok(!release["continue-on-error"]);
   assert.equal(release.strategy["fail-fast"], false);
-  assert.deepEqual(release.strategy.matrix["node-version"], ["22.22.2", "24.15.0"]);
+  assert.deepEqual(release.strategy.matrix["node-version"], ["20.19.0", "22.22.2", "24.15.0"]);
   const setup = release.steps.find(step => step.uses?.startsWith("actions/setup-node@"));
   assert.equal(setup.with["node-version"], "${{ matrix.node-version }}");
   assert.equal(release.steps.find(step => step.name === "Pin release npm client").if, undefined);
@@ -86,6 +86,28 @@ test("failed manual checks retain evidence and still prepare unless cancelled", 
 
 const workflows = readdirSync(workflowsDirectory).filter(name => name.endsWith(".yml"))
   .map(name => ({ name, jobs: parse(readFileSync(new URL(name, workflowsDirectory), "utf8")).jobs }));
+
+test("checkout, setup-node and upload-artifact stay on the verified Node 24 action pins", () => {
+  const pins = new Map([
+    ["actions/checkout", "fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09"], // v5.1.0
+    ["actions/setup-node", "a0853c24544627f65ddf259abe73b1d18a591444"], // v5.0.0
+    ["actions/upload-artifact", "b7c566a772e6b6bfb58ed0dc250532a479d7789f"], // v6.0.0
+  ]);
+  const seen = new Set();
+  const mismatches = [];
+  for (const { name, jobs } of workflows) for (const [id, job] of Object.entries(jobs)) {
+    for (const { uses } of job.steps ?? []) {
+      if (!uses) continue;
+      const [action, ref] = uses.split("@");
+      if (!pins.has(action)) continue;
+      seen.add(action);
+      if (ref !== pins.get(action)) mismatches.push(`${name} ${id}: ${uses}`);
+    }
+  }
+  assert.equal(seen.size, pins.size, "all three action families are checked");
+  assert.deepEqual(mismatches, [], "every use must keep its verified Node 24 pin, including newly added jobs");
+});
+
 const pinsNpm = line => /\bnpm (?:install|i)\b/.test(line) && /\s(?:-g|--global)\b/.test(line) && /\snpm@/.test(line);
 
 // A global install of npm over the npm that is running it fails midway with
@@ -111,7 +133,7 @@ test("every workflow job that pins npm checks the pinned version in the next ste
       checked += 1;
     });
   }
-  assert.equal(checked, 4);
+  assert.equal(checked, 5);
 });
 
 test("the engine-floor job runs the SQLite lease, transaction nesting and iterator tests", () => {
@@ -150,6 +172,15 @@ test("the buyer root smoke step and the floor job pack and install the candidate
   assert.equal(syntax.status, 0, syntax.stderr);
 });
 
+// The release test files run one at a time and include real npm installs, stalled-registry cases and the five-archive SBOM runs, which
+// together take about twenty minutes on a hosted runner; a limit below this ends the job in the middle of the last files.
+const RELEASE_TEST_MIN_TIMEOUT_MINUTES = 30;
+test("the job that runs the release test files has a time limit that leaves room for all of them", () => {
+  const job = workflow.jobs["release-packages"];
+  assert.ok(job.steps.some((step) => step.run === "npm run release:test"), "release-packages runs release:test");
+  assert.ok(job["timeout-minutes"] >= RELEASE_TEST_MIN_TIMEOUT_MINUTES, `release-packages timeout-minutes is ${job["timeout-minutes"]}`);
+});
+
 // A hung step must end the job instead of holding a runner for GitHub's default 360 minutes.
 const MAX_JOB_TIMEOUT_MINUTES = 60;
 test("every job of the CI, package-artifact and secret-scan workflows sets a timeout of at most an hour", () => {
@@ -159,4 +190,24 @@ test("every job of the CI, package-artifact and secret-scan workflows sets a tim
       assert.ok(Number.isInteger(minutes) && minutes > 0 && minutes <= MAX_JOB_TIMEOUT_MINUTES, `${name} ${id}: timeout-minutes is ${minutes}`);
     }
   }
+});
+
+
+test("package-artifact runs the dependency audit in preparation mode right after the release set is verified, with no condition and no continue-on-error", () => {
+  const steps = workflow.jobs["package-artifact"].steps;
+  const at = steps.findIndex(({ run }) => run === "npm run release:set:verify -- --output-dir package-artifacts/release-set");
+  const audit = steps[at + 1];
+  assert.ok(at >= 0);
+  assert.equal(audit.run, "npm run release:dependency-audit -- --mode preparation --release-set package-artifacts/release-set");
+  assert.equal(audit.if, undefined);
+  assert.equal(audit["continue-on-error"], undefined);
+});
+
+test("the seller-templates job checks out and sets up Node with the same pinned actions as the build-test job", () => {
+  const pinned = (job, action) => {
+    const uses = ci.jobs[job].steps.filter(step => step.uses?.startsWith(`${action}@`)).map(step => step.uses);
+    assert.equal(uses.length, 1, `expected one ${action} step in ${job}`);
+    return uses[0];
+  };
+  for (const action of ["actions/checkout", "actions/setup-node"]) assert.equal(pinned("seller-templates", action), pinned("build-test", action));
 });

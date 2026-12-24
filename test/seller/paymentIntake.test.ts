@@ -10,6 +10,7 @@ import {
   createInMemorySellerReceiptStore,
   isValidSellerReceiptClaim,
   isSellerFulfilmentHandoff,
+  observePayDemTransferCore,
   sellerFulfilmentCandidateHash,
   sellerFulfilmentAuditSourceHash,
   verifySellerPaymentIntake,
@@ -136,6 +137,7 @@ function listingAtCommitResolution(
 function makeContext(
   kind: "pay-dem" | "pay-x402",
   store: SellerReceiptStore = createInMemorySellerReceiptStore(),
+  demPrice = "1.25",
 ): Context {
   const isDemos = kind === "pay-dem";
   const buyerBundle = identity(
@@ -209,7 +211,7 @@ function makeContext(
     ],
     pricing: {
       kind: "fixed",
-      price: { amount: isDemos ? "1.25" : "2.5", currency: isDemos ? "DEM" : "USDC" },
+      price: { amount: isDemos ? demPrice : "2.5", currency: isDemos ? "DEM" : "USDC" },
     },
     acceptedRails: [railRef],
     terms: { deadlineSecAfterCommit: 9 },
@@ -826,6 +828,20 @@ describe("verifySellerPaymentIntake", () => {
     },
   );
 
+  it("accepts an observation that also reports the payer's total debit, and rejects a malformed one", async () => {
+    const accepted = makeContext("pay-dem");
+    accepted.demosObservation = { ...accepted.demosObservation, totalDebitOs: "2250000000" } as never;
+    await expect(verifySellerPaymentIntake(accepted.input, accepted.deps)).resolves.toMatchObject({
+      disposition: "verified", fulfilment: "claim",
+    });
+
+    const malformed = makeContext("pay-dem");
+    malformed.demosObservation = { ...malformed.demosObservation, totalDebitOs: 2_250_000_000 } as never;
+    await expect(verifySellerPaymentIntake(malformed.input, malformed.deps)).resolves.toMatchObject({
+      disposition: "error", reason: "demos-observation-invalid-result", fulfilment: "none",
+    });
+  });
+
   it.each(["failed", "unknown", null, true, "confirmed"])(
     "rejects an included observation with execution %s before fulfilment",
     async (execution) => {
@@ -973,6 +989,112 @@ describe("verifySellerPaymentIntake", () => {
       fulfilment: "none",
       reason: "demos-transfer-invalid",
     });
+  });
+
+  it("rejects an invalid Demos observation that names its block the same way", async () => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "invalid", reason: "transaction is not a native DEM transfer", blockNumber: 7 };
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "rejected",
+      fulfilment: "none",
+      reason: "demos-transfer-invalid",
+    });
+  });
+
+  it.each([
+    { status: "invalid", blockNumber: -1 }, { status: "invalid", blockNumber: "7" }, { status: "invalid", blockNumber: null },
+    { status: "failed", blockNumber: 7 }, { status: "pending", blockNumber: 7 },
+    { status: "unavailable", code: "other" }, { status: "unavailable", code: null }, { status: "pending", code: "amount-unreadable" },
+    { status: "invalid", code: "amount-unreadable" }, { status: "failed", code: "amount-unreadable" },
+    { status: "unavailable", code: "amount-unreadable" }, { status: "unavailable", payer: "aa".repeat(32), payee: "bb".repeat(32) },
+  ])("answers an invalid result for the Demos observation %j", async (observation) => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = observation as never;
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "error",
+      fulfilment: "none",
+      reason: "demos-observation-invalid-result",
+    });
+  });
+
+  it("answers an unreadable amount with its own reason, apart from a read that failed", async () => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "unavailable", reason: "transaction status read failed" };
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "indeterminate", fulfilment: "none", reason: "demos-unavailable",
+    });
+    ctx.demosObservation = { status: "unavailable", code: "amount-unreadable", payer: "aa".repeat(32), payee: "bb".repeat(32) };
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "indeterminate", fulfilment: "none", reason: "demos-amount-unreadable",
+    });
+  });
+
+  it.each([
+    ["payer", "cc".repeat(32), "bb".repeat(32)], ["payee", "aa".repeat(32), "cc".repeat(32)], ["payer (no account address)", "nobody", "bb".repeat(32)],
+  ])("rejects a transfer with an unreadable amount and another %s than this order's", async (_account, payer, payee) => {
+    const ctx = makeContext("pay-dem");
+    ctx.demosObservation = { status: "unavailable", code: "amount-unreadable", payer, payee };
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "rejected", fulfilment: "none", reason: "demos-transfer-party-or-identity-mismatch",
+    });
+  });
+
+  // The node's record of the buyer's transfer, observed by the SDK's own observer.
+  const observeTransferOf = (ctx: Context, sendAmount: unknown, projectedAmount: unknown): void => {
+    const hash = "ab".repeat(32);
+    ctx.deps.observeDemosTransfer = (txHash) => observePayDemTransferCore(txHash, {
+      getTransactionStatus: async () => ({ state: "included", blockNumber: 88 }),
+      getTxByHash: async () => ({
+        hash,
+        status: "confirmed",
+        blockNumber: 88,
+        content: {
+          type: "native",
+          nonce: 7,
+          from: "aa".repeat(32),
+          from_ed25519_address: "aa".repeat(32),
+          to: "bb".repeat(32),
+          amount: projectedAmount,
+          data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
+        },
+      }),
+      getBlockByNumber: async () => ({
+        number: 88,
+        status: "confirmed",
+        content: { timestamp: 5, ordered_transactions: [hash] },
+      }),
+    });
+  };
+
+  it.each([["DEM", 2], ["OS", 2_000_000_000]])(
+    "takes no payment from a number in the send that names the price in %s, and accepts the same transfer once its amount is readable",
+    async (_unit, amount) => {
+      const store = createInMemorySellerReceiptStore();
+      const claim = vi.fn(store.claim.bind(store));
+      const ctx = makeContext("pay-dem", { ...store, claim }, "2");
+      observeTransferOf(ctx, amount, amount);
+      await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+        disposition: "indeterminate", fulfilment: "none", reason: "demos-amount-unreadable",
+      });
+      expect(claim).not.toHaveBeenCalled();
+
+      observeTransferOf(ctx, "2000000000", "2000000000");
+      await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
+        .resolves.toMatchObject({ disposition: "verified", fulfilment: "claim" });
+      expect(claim).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("settles a transfer once whose content.amount is a whole number of DEM beside OS text in the send", async () => {
+    const store = createInMemorySellerReceiptStore();
+    const ctx = makeContext("pay-dem", store, "2");
+    observeTransferOf(ctx, "2000000000", 2);
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
+      .resolves.toMatchObject({ disposition: "verified", fulfilment: "claim", settlementId: `demos:${"ab".repeat(32)}` });
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
+      .resolves.toMatchObject({ disposition: "verified", fulfilment: "already-claimed" });
   });
 
   it("requires the authenticated FinalityCommitmentRecord signer", async () => {

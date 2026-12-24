@@ -28,6 +28,7 @@ import { createSellerTransportStore } from './helpers/bound-transport-store.mjs'
 import { readOnlyRoleOf, testEffectBoundary } from './helpers/agent-signing.mjs';
 
 import { PATHS, CONTINUING, answeredStatus, continuingWorld, BUYER, session, SESSION, PIN, stubAgent, CLAIM_PREFIX, MAX_RESPONSE_BYTES, MAX_BODY_BYTES, MAX_HEADER_CHARS, MAX_REQUEST_LIFETIME_MS, MAX_SIGNED_LIFETIME_MS, SKEW_MS, DAY_MS, JOURNAL_LEASE_MS, derive, jobFor, MUTATING, identityBody, statementsDuring, world, proposeJob } from './helpers/wire-routes-world.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const OLD_PIN_VERSION = 'dacs-demos-testnet-identity/2026-10-15';
 // The buyer's key as a wire signer with all of its roles: another seller than the agent's.
@@ -391,12 +392,14 @@ test('with commitOnSignature, commitments/signature is a wire route: a signed re
   const w = await world(t, { commitOnSignature: true });
   const job = await proposeJob(w, 'signature-route');
   assert.equal((await job.post()).status, 200);
-  const signed = await w.buyerWire.signRequest(PATHS.commitmentSignature, { jobId: job.jobId }, { jobId: job.jobId, agreementHash: job.agreementHash });
+  // The early route carries exactly the job, the Agreement and the buyer's signed CREATE.
+  const earlyBody = { jobId: job.jobId, agreement: {}, signedProjection: {} };
+  const signed = await w.buyerWire.signRequest(PATHS.commitmentSignature, earlyBody, { jobId: job.jobId, agreementHash: job.agreementHash });
   const first = await w.send(PATHS.commitmentSignature, signed);
   assert.deepEqual({ status: first.status, body: first.body }, { status: 200, body: { status: 'committed', jobId: job.jobId } });
   await w.verified(first);
   const calls = w.agent.calls.signatureCommits;
-  const replay = await w.post(PATHS.commitmentSignature, { jobId: job.jobId }, { jobId: job.jobId, agreementHash: job.agreementHash });
+  const replay = await w.post(PATHS.commitmentSignature, earlyBody, { jobId: job.jobId, agreementHash: job.agreementHash });
   assert.equal(replay.status, 200);
   await w.verified(replay);
   assert.equal(w.agent.calls.signatureCommits, calls, 'the replay ran no second commitment');
@@ -513,19 +516,18 @@ test('P11a1-T20: the harness\'s old-domain proposal is refused; only the wire do
   assert.equal((await job.post()).status, 200, 'the same body under the wire domain is accepted');
 });
 
-test('P11a1-T21: with the shipped guard off, the host refuses and the handler\'s effect entries refuse as P51 defines', () => {
+test('P11a1-T21: with the guard re-held, the host refuses and the handler\'s effect entries refuse as P51 defines', () => {
   const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
   const script = `const { createSellerHttpHandler } = await import('./src/dacs/seller-http.mjs');
     const { startSellerHost } = await import('./src/host.mjs');
     const refusal = async (work) => { try { await work(); return null; } catch (error) { return error.code; } };
     console.log(JSON.stringify([await refusal(() => createSellerHttpHandler({}, { wire: {} })), await refusal(() => startSellerHost({}))]));`;
-  const withoutFixture = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutFixture } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
 });
 
-test('with the shipped guard off, the host refuses before it creates its data directory, and so does the handler composed as the host composes it', async (t) => {
+test('with the guard re-held, the host refuses before it creates its data directory, and so does the handler composed as the host composes it', async (t) => {
   const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
   const dataDirectory = join(await mkdtemp(join(tmpdir(), 'TEST-guard-off-')), 'seller-data');
   t.after(() => rm(dirname(dataDirectory), { recursive: true, force: true }));
@@ -533,8 +535,7 @@ test('with the shipped guard off, the host refuses before it creates its data di
     const { startSellerHost } = await import('./src/host.mjs');
     const refusal = async (work) => { try { await work(); return null; } catch (error) { return error.code; } };
     console.log(JSON.stringify([await refusal(() => createSellerHttpHandler({}, { wire: {}, context: {} })), await refusal(() => startSellerHost({ dataDirectory: process.env.TEST_DATA_DIRECTORY }))]));`;
-  const withoutFixture = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: withoutFixture, TEST_DATA_DIRECTORY: dataDirectory } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: packageDirectory, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), TEST_DATA_DIRECTORY: dataDirectory } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), ['kit_operation_guard_off', 'kit_operation_guard_off']);
   assert.equal(existsSync(dataDirectory), false, 'the refused host created nothing');

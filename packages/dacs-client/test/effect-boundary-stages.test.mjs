@@ -3,6 +3,7 @@
 // SQLite; no network, no keys.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createApprovalHold, takeApprovalHold, endApprovalHold } from '../src/wallet/approval-hold.mjs';
 import { boundaryWorld, code, cutAppend, flush, setPurchaseAdmission, states } from './helpers/effect-boundary-fixture.mjs';
 
 const confirm = (w, artifact, answer = 'TEST-answer', material = (result) => ({ confirmation: result })) =>
@@ -105,4 +106,48 @@ test('a stage the boundary does not know is a TypeError and records nothing', as
   const signed = await w.sign();
   await assert.rejects(w.boundary.dispatchPass(signed, () => 'TEST-answer', { stage: 'broadcast' }), TypeError);
   assert.deepEqual(await states(w, signed), ['signed']);
+});
+
+const settleSpy = () => {
+  const calls = [];
+  return { calls, settle: attempt => { calls.push(attempt); return Promise.resolve({ released: true }); } };
+};
+const approvalHold = settle => createApprovalHold({
+  requestText: 'TEST-request', attempt: 'TEST-attempt', stopped: () => false, revocationGeneration: () => 0, settle,
+});
+const ownsTestAttempt = attempt => attempt === 'TEST-attempt';
+
+test('release on a held approval hold settles once and resolves released true, and a repeat returns the same promise', async () => {
+  const spy = settleSpy();
+  const hold = approvalHold(spy.settle);
+  const first = hold.release();
+  assert.equal(hold.release(), first, 'a repeat release returns the same promise');
+  assert.deepEqual(await first, { released: true });
+  assert.deepEqual(spy.calls, ['TEST-attempt']);
+  assert.equal(hold.revision(), null);
+});
+
+test('release after the approval hold was taken resolves released false and never settles', async () => {
+  const spy = settleSpy();
+  const hold = approvalHold(spy.settle);
+  assert.equal(takeApprovalHold(hold, ownsTestAttempt), 'TEST-attempt');
+  const { released } = await hold.release();
+  assert.equal(released, false);
+  assert.deepEqual(await hold.release(), { released: false });
+  assert.deepEqual(spy.calls, []);
+});
+
+test('release after the approval hold was ended resolves released false and never settles', async () => {
+  const spy = settleSpy();
+  const taken = approvalHold(spy.settle);
+  assert.equal(takeApprovalHold(taken, ownsTestAttempt), 'TEST-attempt');
+  endApprovalHold(taken);
+  const { released: takenReleased } = await taken.release();
+  assert.equal(takenReleased, false);
+  const held = approvalHold(spy.settle);
+  endApprovalHold(held);
+  const { released: heldReleased } = await held.release();
+  assert.equal(heldReleased, false);
+  assert.equal(held.revision(), null);
+  assert.deepEqual(spy.calls, []);
 });

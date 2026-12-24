@@ -2,7 +2,7 @@
 // to look; the Listing returned is the chain's copy, read from an RPC whose
 // genesis identity matches the pin on this very call, and the Standard reader
 // must verify it. Nothing here holds a key, signs, writes or admits a purchase.
-import { canonicalize, contentHash } from '@kynesyslabs/dacs/listing/read-only';
+import { canonicalize, contentHash, selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { CLAIM, LISTING_ID, createDirectoryClient } from '../dacs/directory.mjs';
 import { checkCatalogObservation, displayRailResolution, validateListing } from '../dacs/listing-read-only.mjs';
 import { addressForClaim } from '../dacs/read-only-address.mjs';
@@ -43,7 +43,16 @@ ReadOnlyListingError.prototype.name = 'ReadOnlyListingError';
 const refuse = (reason) => { throw new ReadOnlyListingError(reason); };
 
 const isOrigin = (value) => typeof value === 'string' && URL.canParse(value) && new URL(value).origin === value && ['http:', 'https:'].includes(new URL(value).protocol);
-const isHttpUrl = (value) => typeof value === 'string' && URL.canParse(value) && ['http:', 'https:'].includes(new URL(value).protocol);
+// An http or https URL with no credentials, query or fragment: fetch refuses credentials, and empty delimiters can survive URL parsing.
+function isHttpUrl(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const trimmed = value.trim();
+  const { protocol, username, password, search, hash } = new URL(trimmed);
+  if (!['http:', 'https:'].includes(protocol)) return false;
+  if (username !== '' || password !== '' || search !== '' || hash !== '') return false;
+  if (trimmed.includes('?') || trimmed.includes('#')) return false;
+  return !/^https?:\/\/[^/?#]*@/i.test(trimmed);
+}
 
 function assertOptions({ directoryOrigin, rpcUrl, network, pinnedIdentity, directoryFetchImpl, chainFetchImpl, now }) {
   const valid = isOrigin(directoryOrigin) && isHttpUrl(rpcUrl) && network === TESTNET && typeof pinnedIdentity === 'string' && PIN.test(pinnedIdentity)
@@ -127,6 +136,13 @@ export function createReadOnlyListingVerifier(options = {}) {
   async function lookup(coordinates, call) {
     const { listingId, version, seller } = coordinates;
     const checkedAt = now();
+    const rig = selectedDirectoryPolicy();
+    if (rig) {
+      if (!rig.directoryOrigins.includes(directoryOrigin)) refuse('listing_directory_unavailable');
+      if (pinnedIdentity !== rig.chainIdentity || !rig.rpcOrigins.some((origin) => rpcUrl === origin || rpcUrl === `${origin}/`)) {
+        refuse('listing_chain_identity_mismatch');
+      }
+    }
     const directory = createDirectoryClient({ origin: directoryOrigin, timeoutMs: LISTING_DIRECTORY_TIMEOUT_MS, maxBytes: LISTING_DIRECTORY_PAGE_MAX_BYTES,
       detailMaxBytes: LISTING_DIRECTORY_DETAIL_MAX_BYTES, fetchImpl: budgetedFetch(directoryFetchImpl, call.budget, call.deadline) });
     const chain = createDemosPublicChainReader({ rpcUrl, network: TESTNET, pinnedIdentity, timeoutMs: LISTING_CHAIN_TIMEOUT_MS,

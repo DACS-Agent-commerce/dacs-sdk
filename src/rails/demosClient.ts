@@ -67,16 +67,24 @@ function redirectsFollowed(axiosError: unknown): unknown {
 function provesNotSent(error: unknown): boolean {
   if (field(error, "attempts") !== 1) return false;
   const axiosError = field(error, "cause");
-  if (redirectsFollowed(axiosError) !== 0) return false;
+  const redirects = redirectsFollowed(axiosError);
+  // Broadcast uses axios's native Node transport with redirects disabled.
+  // It has no follow-redirects counter, unlike confirmation and other posts.
+  const directBroadcast = redirects === undefined &&
+    field(error, "name") === "TransportError" &&
+    field(axiosError, "isAxiosError") === true &&
+    field(field(axiosError, "config"), "maxRedirects") === 0 &&
+    typeof field(field(axiosError, "request"), "getHeader") === "function";
+  if (redirects !== 0 && !directBroadcast) return false;
   if (field(axiosError, "response") !== undefined) return false;
   return NOT_CONNECTED_CODES.has(field(axiosError, "code"));
 }
 
 /**
- * A Demos client that sends each transaction post exactly once. demosdk
- * resends a post after a 502/503/504 or a dropped connection, which would
- * submit the same signed transaction again; a failed attempt instead takes the
- * caller's unknown-outcome path. When the failure proves the post never
+ * A Demos client that requests zero transport retries for transaction posts.
+ * In the pinned demosdk, broadcastTx already makes one POST; this wrapper also
+ * covers other transaction post paths through `_doPost`. An ambiguous failure
+ * takes the caller's unknown-outcome path. When the failure proves the post never
  * reached the node, the client throws {@link TransactionPostNotSentError}
  * instead, and demosdk's `call` hands it back as the answer's `response`.
  * Reads keep demosdk's retries.

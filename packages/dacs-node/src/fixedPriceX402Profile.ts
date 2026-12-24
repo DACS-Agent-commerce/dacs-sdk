@@ -68,6 +68,8 @@ import type {
   DacsBuyerAgreementTrackOptionsV1,
   DacsSellerAgreementTrackOptionsV1,
 } from "./agreementRuntime.js";
+import { fixedPriceAgreementPublicationId as agreementPublicationId } from
+  "./fixedPriceAgreementPublication.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
 import {
   resolveDacsX402ExistingListingV1,
@@ -113,8 +115,6 @@ const ADMISSION_DOMAIN = "dacs-fixed-price-x402-seller-admission:v2:" as const;
 const DRAFT_CLOCK_VERSION = "1" as const;
 const DRAFT_CLOCK_DOMAIN = "dacs-fixed-price-x402-agreement-clock:v1:" as const;
 const AGREEMENT_PUBLICATION_VERSION = "1" as const;
-const AGREEMENT_PUBLICATION_DOMAIN =
-  "dacs-fixed-price-x402-agreement-publication:v1:" as const;
 const COMMITMENT_CLOCK_VERSION = "1" as const;
 const COMMITMENT_CLOCK_DOMAIN = "dacs-fixed-price-x402-commitment-clock:v1:" as const;
 const COMMITMENT_PUBLICATION_VERSION = "1" as const;
@@ -604,10 +604,6 @@ export interface DacsFixedPriceX402BuyerAgreementPublicationV1 {
 
 function agreementClockId(jobId: string): string {
   return sha256Hex(`${DRAFT_CLOCK_DOMAIN}${jobId}`);
-}
-
-function agreementPublicationId(logicalAddress: string): string {
-  return sha256Hex(`${AGREEMENT_PUBLICATION_DOMAIN}${logicalAddress}`);
 }
 
 function captureAgreementClock(value: unknown): Readonly<AgreementClockRecordV1> {

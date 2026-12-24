@@ -27,6 +27,7 @@ import type {
   DacsNodeHealthStatus,
   DacsNodeReadinessStatus,
 } from "./events.js";
+import { loadDacsPayDemUnconfirmedPaymentV1 } from "./payDemPayment.js";
 import type { DacsNodeSqliteDatabase } from "./sqlite.js";
 import {
   createDacsLiveMultirailCoordinatorV1,
@@ -233,7 +234,9 @@ export interface DacsLiveRoleServiceV1 {
   stop(): Promise<void>;
   startOrder(order: Readonly<DacsLiveCommerceOrderInputV1>):
     Promise<DacsLiveCommerceOrderStatusV1>;
-  getOrderStatus(jobId: string): Promise<DacsLiveCommerceOrderStatusV1 | null>;
+  getOrderStatus(jobId: string): Promise<(DacsLiveCommerceOrderStatusV1 & {
+    readonly unconfirmedPayment?: ReturnType<typeof loadDacsPayDemUnconfirmedPaymentV1>;
+  }) | null>;
   queueMessage<Type extends DacsLiveOutboundMessageType>(
     input: Readonly<DacsLiveRoleSendInputV1<Type>>,
   ): Promise<Readonly<DacsHttpEnvelopeFor<Type>>>;
@@ -1391,7 +1394,12 @@ export function createDacsLiveRoleServiceV1(
       });
       return created;
     },
-    getOrderStatus: (jobId) => coordinator.getOrderStatus(jobId),
+    async getOrderStatus(jobId) {
+      const order = await coordinator.getOrderStatus(jobId);
+      if (!order) return null;
+      const payment = loadDacsPayDemUnconfirmedPaymentV1(database, order);
+      return payment ? Object.freeze({ ...order, unconfirmedPayment: payment }) : order;
+    },
     queueMessage,
     sendMessage,
     runOnce,

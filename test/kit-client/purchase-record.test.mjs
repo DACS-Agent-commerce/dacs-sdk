@@ -9,11 +9,11 @@ import '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, transferContent, NOW } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
 const { paymentReceipts } = await import('../../packages/dacs-client/src/dacs/purchase-completion.mjs');
 const { nativeWalletLaneKey } = await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
 
-const A = 'a1'.repeat(32), B = 'b2'.repeat(32);
+const A = 'a1'.repeat(32), B = 'b2'.repeat(32), LATER = { timestamp: NOW + 1 };
 const code = (expected) => (error) => error?.code === expected;
 const ofType = (w, p, type) => w.history(p).filter((event) => event.type === type);
 const reports = (w, p) => ofType(w, p, 'broadcast_reported').map((event) => event.data);
@@ -44,16 +44,16 @@ async function verifiedPurchase(t, key) {
 }
 
 test('a portal transition naming another hash yields neither receipt and a later attach of the same hash keeps the first source', async (t) => {
-  const { w, p } = await issued(t, 'TEST-other-hash');
+  const { w, p } = await issued(t, 'TEST-other-hash'), { hash: A } = w.signedTransfer(p), { hash: B, content } = w.signedTransfer(p, LATER);
   await w.sendRecorded(p, { hash: A });
-  w.node.set(p, { hash: B, mode: 'pending' });
+  w.node.set(p, { hash: B, content, mode: 'pending' });
   await w.reportPortal(p, B);
   assert.equal(w.operation(p).status, 'broadcast_reported');
   assert.equal(w.coordinates.get(p.operationId).reportedTxHash, B);
   assert.deepEqual(reports(w, p), [{ txHash: B, source: 'portal' }]);
   assert.deepEqual((await w.durable.entries()).filter(([key]) => key.startsWith('devnet/native-transfer/')).map(([key]) => key), [`devnet/native-transfer/${A}`]);
   noReceipt(w, p);
-  w.node.set(p, { hash: B, mode: 'executed' });
+  w.node.set(p, { hash: B, content, mode: 'executed' });
   assert.equal((await verifyDeal(w, p, B)).verification.outcome, 'verified');
   assert.deepEqual(reports(w, p), [{ txHash: B, source: 'portal' }]);
   assert.deepEqual(ofType(w, p, 'reported_hash_replaced'), []);
@@ -133,14 +133,20 @@ test('a native protocol purchase never reaches the nonce slot path and never sho
   assert.equal(await claimed.w.native.source.nativeTransferClaimed(from, payload), 'signature-lease');
   const failed = await issued(t, 'TEST-cancel-wallet-error');
   await failed.w.reportWalletError(failed.p);
-  assert.equal(failed.w.operation(failed.p).status, 'payment_uncertain');
-  for (const { w, p } of [claimed, failed]) {
+  assert.equal(failed.w.operation(failed.p).status, 'payment_handoff');
+  // Next to it, wallets whose confirmation or broadcast was started, and one a relay sends for.
+  const confirming = await issued(t, 'TEST-cancel-confirming'), sending = await issued(t, 'TEST-cancel-sending'), relayed = await issued(t, 'TEST-cancel-relayed', { ownRpc: false });
+  await confirming.w.recordPasses({ hash: A, content: transferContent(confirming.w.coordinates.get(confirming.p.operationId)) }, [['p1', 'signed'], ['p1', 'confirm-started']]);
+  confirming.w.node.set(confirming.p, { hash: A, mode: 'not-found' });
+  await sending.w.sendRecorded(sending.p, { hash: A, stage: 'broadcast-started' });
+  for (const { w, p } of [confirming, sending, relayed]) assert.equal((await w.reportWalletError(p)).operation.status, 'payment_uncertain');
+  for (const { w, p } of [claimed, failed, confirming, sending, relayed]) {
     let slotReads = 0;
     const read = w.chain.findTransferAtNonce;
     w.chain.findTransferAtNonce = (...args) => { slotReads++; return read(...args); };
     const result = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
-    assert.equal(result.cancelled, false);
-    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.equal(result.cancelled, p === failed.p);
+    assert.equal(w.operation(p).status, p === failed.p ? 'cancelled' : 'payment_uncertain');
     assert.equal(slotReads, 0);
     assert.deepEqual(w.history(p).filter((event) => event.data?.source === 'nonce-slot-readback'), []);
     noReceipt(w, p);
@@ -204,15 +210,15 @@ test('the public status shows both payment receipts from the stored history and 
 });
 
 test('a verified hash that replaced the saved pointer is rechecked without error and shows its payment receipt', async (t) => {
-  const { w, p } = await issued(t, 'TEST-replaced-pointer');
+  const { w, p } = await issued(t, 'TEST-replaced-pointer'), { hash: A } = w.signedTransfer(p), { hash: B, content } = w.signedTransfer(p, LATER);
   await w.sendRecorded(p, { hash: A });
   w.node.set(p, { hash: A, mode: 'pending' });
   await w.reportPortal(p, A);
-  w.node.set(p, { hash: B, mode: 'pending' });
+  w.node.set(p, { hash: B, content, mode: 'pending' });
   await verifyDeal(w, p, B);
   assert.deepEqual(ofType(w, p, 'reported_hash_replaced').map((event) => event.data), [{ txHash: B, source: 'verify_deal' }]);
   assert.equal(w.operation(p).status, 'broadcast_reported');
-  w.node.set(p, { hash: B, mode: 'executed' });
+  w.node.set(p, { hash: B, content, mode: 'executed' });
   assert.equal((await w.recheck(p)).verification.outcome, 'verified');
   const view = w.protocolStatus(p);
   assert.deepEqual(view.payment, w.receiptsFor(p, B, 'verify_deal').payment);

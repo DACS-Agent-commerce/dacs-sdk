@@ -5,8 +5,9 @@ bounded_support=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 read -r COMMAND_TIMEOUT_SECONDS DOCKER_PULL_TIMEOUT_SECONDS COMMAND_MAX_ATTEMPTS < <(
   node --input-type=module -e 'import(process.argv[2]).then(m => console.log(m.COMMAND_TIMEOUT_SECONDS, m.DOCKER_PULL_TIMEOUT_SECONDS, m.COMMAND_MAX_ATTEMPTS))' bounded-transport "$bounded_support/bounded-command.mjs"
 )
-# Scope npm admission to the wrappers rather than exporting it shell-wide, so an
-# unrelated Node process the rehearsal runs later keeps its own transport.
+# Export npm fetch timeout/retry settings to the sourcing shell and its descendants.
+# The wrappers below apply DACS_BOUNDED_NPM_HTTP and the NODE_OPTIONS hook only to
+# bounded commands and their descendants, without exporting them to this shell.
 export npm_config_fetch_timeout=15000 npm_config_fetch_retries=2
 export npm_config_fetch_retry_mintimeout=1000 npm_config_fetch_retry_maxtimeout=2000
 run_bounded() {

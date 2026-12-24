@@ -17,7 +17,7 @@ export function fixtureIdentityBundle(wallet, presentedAt) {
   return { ...unsigned, presentation: { kind: 'per-claim', signatures: [{ ref: wallet.claim, signature: sig }] } };
 }
 
-export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, publicEndpoint = 'https://seller.example/agent' } = {}) {
+export function fixtureListing(wallet, { listingId = 'fixture-report', version = 1, price = '2.5', now = Date.now(), notAfter, title = 'Fixture market report', category = 'services.market-report', pricing, acceptedRails, pipeline, publicEndpoint = 'https://seller.example.test' } = {}) {
   const draft = {
     dacsVersion: '1',
     listingVersion: version,

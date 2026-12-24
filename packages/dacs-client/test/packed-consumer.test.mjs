@@ -1,11 +1,10 @@
-// DC-CW11: behaviour of the packed archives after the hold is switched. The switched
-// copy rewrites only purchase-admission-state.mjs (P35's diff) in a temporary
-// directory; nothing here is committed, published or pinned.
+// Behaviour of the packed archives as they ship, admitting TP-1 testnet purchases, installed in an
+// empty directory; nothing here is committed, published or pinned.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { installPackedPair, packageDir, switchedCopy } from './helpers/packed-install.mjs';
+import { cpSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { copyCompositionFiles, installPackedPair, packageDir } from './helpers/packed-install.mjs';
 
 // The node RPC endpoint tests share one app with the packed client as it ships, plus the URL cases they judge.
 const rpcEndpointCleanups = [];
@@ -19,25 +18,16 @@ function installedRpcEndpointApp() {
   return rpcEndpointApp;
 }
 
-// What the composition test needs besides the installed package, copied into the empty app.
-const COMPOSITION_FILES = ['test/public-composition.test.mjs', 'test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
-  'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs', 'test/fixtures/tp1-authority-reader.mjs'];
-
-test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory (switched-copy archive, DC-CW11)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
-  for (const path of COMPOSITION_FILES) {
-    mkdirSync(dirname(join(app, path)), { recursive: true });
-    cpSync(join(packageDir, path), join(app, path));
-  }
-  // The helpers reach the package as ../../src; here that is the installed copy.
-  symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
+test('tests 24-29\'s composition passes from the packed client and core archives installed in an empty directory', t => {
+  const { app, run } = installPackedPair(t);
+  copyCompositionFiles(app, ['test/public-composition.test.mjs']);
   const output = run(process.execPath, ['--test', '--test-concurrency=1', 'test/public-composition.test.mjs'], app, { DACS_PACKED_COMPOSITION: '1' });
-  assert.match(output, /^# pass 6$/m, 'all six composition tests ran from the installed package');
+  assert.match(output, /^# pass 7$/m, 'all seven composition tests ran from the installed package');
   assert.match(output, /^# fail 0$/m);
 });
 
-test('the installed ./substrate/demos entry exports one testnet-pinned reader that both public factories use unchanged, and no reader internals or source paths (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+test('the installed ./substrate/demos entry exports one testnet-pinned reader that both public factories use unchanged, and no reader internals or source paths', t => {
+  const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'demos-reader.mjs'), `
     import assert from 'node:assert/strict';
     import { DatabaseSync } from 'node:sqlite';
@@ -111,8 +101,8 @@ test('the installed root exports the Agreement CREATE storage reserve as a posit
   run(process.execPath, ['anchor-exports.mjs'], app);
 });
 
-test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import is accepted by the packed client (switched-copy archive)', t => {
-  const { app, run } = installPackedPair(t, { clientDir: switchedCopy(t) });
+test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import is accepted by the packed client', t => {
+  const { app, run } = installPackedPair(t);
   writeFileSync(join(app, 'identity.mjs'), `
     import assert from 'node:assert/strict';
     import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
@@ -123,13 +113,42 @@ test('a binding made through the consumer\'s own @kynesyslabs/dacs/wire import i
     const store = createSqlitePurchaseStore(), currentLocal = () => ({ ...local });
     const feeCeiling = { feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n } };
     const accepted = createProtocolPurchases({ store, ...feeCeiling, admission: { binding, currentLocal } });
-    assert.equal(accepted.actionsAdmitted, true, 'the switched copy is admitted');
+    assert.equal(accepted.actionsAdmitted, true, 'the shipped package is admitted');
     // Admitted: the original ran and gave its own refusal, not the wrapper's.
     await assert.rejects(accepted.prepareTerms({ verification: {}, domain: {}, sellerClaim: 'TEST-seller' }), { code: 'dacs_protocol_unavailable' });
     const cloned = createProtocolPurchases({ store, ...feeCeiling, admission: { binding: structuredClone(binding), currentLocal } });
     await assert.rejects(cloned.prepareTerms({}), error => error.code === 'profile_not_admitted' && error.cause?.code === 'tp1_binding_required');
   `);
   run(process.execPath, ['identity.mjs'], app);
+});
+
+test("the packed client root exports createAgreementContextResolver and its value is accepted as the protocol's Agreement context", t => {
+  const { app, run } = installPackedPair(t);
+  writeFileSync(join(app, 'agreement-context.mjs'), `
+    import assert from 'node:assert/strict';
+    import { DatabaseSync } from 'node:sqlite';
+    import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+    import { createAgreementContextResolver, createCoordinateStore, createProtocolPurchases, createPurchaseService, createSqlitePurchaseStore, PURCHASE_STATE_SCHEMA } from '@kynesyslabs/dacs-client';
+    const local = { endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
+    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local, readAuthority: async scope => ({ local: { ...scope.local },
+      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-authority', sessionId: scope.sessionId, participants: [] }) });
+    const admission = { binding, currentLocal: () => ({ ...local }) };
+    const agreementContext = createAgreementContextResolver({ authority: 'operator:testnet-seller-route' });
+    assert.deepEqual(Object.keys(agreementContext).sort(), ['authority', 'resolve']);
+    assert.ok(Object.isFrozen(agreementContext));
+    const store = createSqlitePurchaseStore(), chain = { getTransactionFees: async () => 1n }, feeCeilingOs = '50000000000';
+    const protocol = createProtocolPurchases({ store, chain, feeCeilingOs, admission, dacsProtocol: { agreementContext } });
+    assert.equal(protocol.agreementContextConfigured, true);
+    assert.equal(createProtocolPurchases({ store, chain, feeCeilingOs, admission }).agreementContextConfigured, false);
+    const db = new DatabaseSync(':memory:');
+    try {
+      db.exec(PURCHASE_STATE_SCHEMA);
+      const service = createPurchaseService({ db, coordinates: createCoordinateStore({ db }), config: {}, ops: { get: () => null }, accounts: {}, verifier: {}, chain, challenges: {}, store,
+        purposes: { APPROVE_PURCHASE: 'purchase-approval' }, feeCeilingOs, admission, protocol });
+      assert.equal(service.actionsAdmitted, true, 'the service takes that protocol');
+    } finally { db.close(); }
+  `);
+  run(process.execPath, ['agreement-context.mjs'], app);
 });
 
 test('the installed ./node-wallet entry exports the keyless purchase source, and its result passes the Agreement transport check', t => {
@@ -182,7 +201,7 @@ test('packed RPC endpoint subpath resolves alone and imports no wallet signing j
     import assert from 'node:assert/strict';
     import { registerHooks } from 'node:module';
     // The whole import graph the subpath may have; resolving anything else throws inside the import.
-    const allowed = new Set(['@kynesyslabs/dacs-client/rpc-endpoint', './dacs/network-binding.mjs', '@kynesyslabs/dacs/wire/node-endpoint', 'node:crypto', 'node:util']);
+    const allowed = new Set(['@kynesyslabs/dacs-client/rpc-endpoint', './dacs/node-endpoint.mjs', '@kynesyslabs/dacs/wire/node-endpoint']);
     const resolved = [];
     registerHooks({ resolve(specifier, context, next) {
       if (!allowed.has(specifier)) throw new Error('refused import of ' + specifier);
@@ -198,7 +217,7 @@ test('packed RPC endpoint subpath resolves alone and imports no wallet signing j
     assert.equal(entry.assertNodeRpcEndpoint({ rpcUrl: 'https://h/' }), 'https://h/');
     const installed = new URL('node_modules/@kynesyslabs/', import.meta.url).href;
     assert.deepEqual(resolved.map(url => url.replace(installed, '')),
-      ['dacs-client/src/rpc-endpoint.mjs', 'dacs-client/src/dacs/network-binding.mjs', 'node:crypto', 'node:util', 'dacs/dist/wire/node-endpoint.js']);
+      ['dacs-client/src/rpc-endpoint.mjs', 'dacs-client/src/dacs/node-endpoint.mjs', 'dacs/dist/wire/node-endpoint.js']);
     // The guard is live: the wallet, journal, signing wire and SQLite modules are refused.
     for (const specifier of ['node:sqlite', '@kynesyslabs/dacs/wire', '@kynesyslabs/dacs', '@kynesyslabs/dacs-client', '@kynesyslabs/dacs-client/node-wallet',
       '@kynesyslabs/dacs-client/wallet/durable-journal', '@kynesyslabs/demosdk/websdk']) {

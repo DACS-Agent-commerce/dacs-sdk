@@ -155,8 +155,8 @@ async function makeAdapter(rpc: string) {
     chainIdentity: "test-chain",
     writeJournal,
   });
-  const raw = adapter.raw as any;
   await adapter.connect();
+  const raw = adapter.raw as any;
   raw.crypto = {
     ed25519KeyPair: { publicKey: new Uint8Array(32) },
     sign: vi.fn(async () => ({ signature: new Uint8Array(64) })),
@@ -260,11 +260,10 @@ describe("DemosAdapter transaction posts", () => {
       expect(node.count("execute:broadcastTx")).toBe(0);
       expect(error).toMatchObject({
         code: "prepare-failed",
-        receipt: { state: "not-broadcast" },
+        receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
       });
-      expect(puts.map((record) => record.stage)).not.toContain(
-        "broadcast-intent",
-      );
+      // The node was given the signed write, so its entry holds the wallet.
+      expect(puts.map((record) => record.stage)).toEqual(["signed"]);
     },
   );
 

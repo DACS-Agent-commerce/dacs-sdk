@@ -468,7 +468,7 @@ async function admitContinuation(request: WireRequestPayload, c: RequestCheck, l
   if (!isCommittedRoute(request.path)) return;
   if (c.commitment === null) fail("peer_agreement_uncommitted", 409);
   if (c.commitment === undefined) fail("seller_commitment_required", 500);
-  await commitmentReceiptTime(c.commitment, c.agreement, c.signedListing, c.readCommitmentReceipt, { binding: c.binding, seller: request.seller, listingPin, now: c.now,
+  await commitmentReceiptTime(c.commitment, c.agreement, c.signedListing, c.readCommitmentReceipt, { binding: c.binding, seller: request.seller, listingPin,
     request: { jobId: request.jobId, agreementHash: request.agreementHash, buyer: request.buyer } });
 }
 
@@ -507,7 +507,8 @@ export function wireOperationBinding(request: Pick<WireRequestPayload, "profile"
   return sha256Hex(canonicalize({ profile, buyer, agreementHash }));
 }
 
-function reserveEffectRequest(request: WireRequestPayload, store: object): WireEffect {
+/** Reserves the operation's next state for a request its caller admitted. */
+export function reserveEffectRequest(request: WireRequestPayload, store: object): WireEffect {
   const { buyer, seller, profile, nonce, jobId, path } = request;
   return reserveEffect(store, { key: sha256Hex(canonicalize({ buyer, seller, profile, nonce })), seller, jobId, path,
     binding: wireOperationBinding(request), requestHash: wireRequestHash(request) });

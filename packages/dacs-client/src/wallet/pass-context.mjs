@@ -1,8 +1,10 @@
 // The private context of one effect pass: the job class the pass belongs to and the
 // synchronous check that its authority is still current. The host that owns the job creates
-// one with `passContext` (exported by `./node-wallet`), and only the native transport reads it,
-// once at the start of each effectful call. A request field, a header, an operation field or
-// a wallet method never supplies a class or a check.
+// one with `passContext` (exported by `./node-wallet`). For a seller job pass the effect gate in
+// `node-wallet-session.mjs` reads it first and runs its `currentAuthorization` check before it
+// calls the transport; the native transport then reads it once at the start of each effectful
+// call. A request field, a header, an operation field or a wallet method never supplies a class
+// or a check.
 // The held facade makes one more kind of context for a relayed send, `relayPassContext`. It is
 // never exported from a package entry and `passContext` refuses its class.
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -18,12 +20,16 @@ const PLAIN_CONTEXT = brand({ operationClass: null });
 /**
  * Creates the context of a pass. `operationClass` is `'job-create'`, `'payment-evidence'` or
  * `'job-resume'` for a seller job pass, or `null` for a plain pass. `operationId` (optional) is
- * the job's own operation id, used as the effect boundary's operation id. `currentAuthorization`
- * is a synchronous function that returns `true` while the job's authority is current and throws
- * its cause otherwise; a job pass needs one. Throws `TypeError` for any other class.
+ * the job's own operation id, used as the effect boundary's operation id; when given it must be a
+ * non-empty string. One id covers exactly one signed transaction: a retry of that same transaction
+ * reuses it, and a second transaction needs a new id. `currentAuthorization` is a synchronous
+ * function that returns `true` while the job's authority is current and throws its cause
+ * otherwise; a job pass needs one. Throws `TypeError` for any other class or for an `operationId`
+ * that is given but is not a non-empty string.
  */
 export function passContext({ operationClass = null, operationId, currentAuthorization } = {}) {
   if (operationClass !== null && !JOB_CLASSES.includes(operationClass)) throw new TypeError(`operationClass is null or one of ${JOB_CLASSES.join(', ')}`);
+  if (operationId !== undefined && (typeof operationId !== 'string' || operationId.length === 0)) throw new TypeError('operationId must be a non-empty string when provided');
   return brand({ operationClass, operationId, currentAuthorization });
 }
 

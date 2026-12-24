@@ -13,8 +13,9 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD as RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
-const { serveStorageProgram, startWorld } = await import('./helpers/cli-start-world.mjs');
+const { startWorld } = await import('./helpers/cli-start-world.mjs');
 const { packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
@@ -282,7 +283,8 @@ function changedCopy(world, [from, to]) {
 
 /**
  * Puts on `world`'s fixture node the seller's signed revocation marker of its Listing, in a CREATE the seller signed on its
- * port's own transport `binding`, as a TP-1 node holds it once confirmed. Resolves the marker program's storage address.
+ * port's own transport `binding`, in richer answers than a TP-1 node gives: the transaction in the form it was signed in, and a
+ * program that names it. The marker reader holds no signed CREATE to compare. Resolves the marker program's storage address.
  */
 async function serveRevokedMarker(world, binding) {
   const { signer, node } = world, pin = listingPin(world.listing);
@@ -295,9 +297,16 @@ async function serveRevokedMarker(world, binding) {
   tx.content.data[1].metadata = { logicalAddress, artifactKind: 'RevocationMarker', contentHash: contentHash(marker), envelopeHash: sha256Hex(canonicalize(marker)), networkBinding: binding };
   tx.hash = sha256Hex(JSON.stringify(tx.content));
   tx.signature = { type: 'ed25519', data: `0x${signer.signBytes(Buffer.from(tx.hash)).toString('hex')}` };
-  node.applied.set(tx.hash, { ...structuredClone(tx), status: 'confirmed', blockNumber: 1 });
-  serveStorageProgram(node, { success: true, storageAddress, owner: signer.address, programName, data: structuredClone(marker),
-    metadata: structuredClone(tx.content.data[1].metadata), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+  node.applied.set(tx.hash, tx);
+  const answerOthers = node.intercept;
+  node.intercept = async (row) => {
+    const call = row.body?.params?.[0];
+    if (row.body === null && new URL(row.url).pathname === `/storage-program/${storageAddress}`) {
+      return nodeAnswer({ ...nodeStorageAnswer(tx), createdByTx: tx.hash, interactionTxs: [tx.hash] });
+    }
+    if (call?.message === 'getTxByHash' && call.data.hash === tx.hash) return nodeAnswer({ result: 200, response: { ...tx, status: 'confirmed', blockNumber: 1 } });
+    return answerOthers(row);
+  };
   return storageAddress;
 }
 
@@ -325,17 +334,29 @@ async function stopChild(child) {
   assert.deepEqual(await child.exited, { code: 0, signal: null });
 }
 
-test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one readback and one admission record; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
+test('a matching live Listing admits a testnet buyer when the port\'s own revocation read answers exactly `name-index-miss`, keeping the port\'s other five methods, with one admission record and two readbacks, the admission\'s and the fresh one before the seller\'s Vet write; an unverified-enrollment answer refuses the same buyer (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world);
   await child.host();
   const admitted = await contextOutcome(world, child, CHILD_JOBS[0]);
-  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 1 });
+  // Two Listing reads: the buyer admission's own, then the seller policy's read before it holds its Vet write.
+  assert.deepEqual({ status: admitted.status, surfaces: admitted.surfaces, readbacks: admitted.readbacks }, { status: 'admitted', surfaces: [missAnswer()], readbacks: 2 });
   assert.deepEqual(admitted.admissions.map(({ testnetListingAdmission: { endpoint, listingCanonical } }) => ({ endpoint, listingCanonical })),
     [{ endpoint: world.https.endpoint, listingCanonical: canonicalize(world.listing) }], 'one admission record for the node and the exact Listing');
   // Without the node's signed enrollment proof the same buyer's next job is refused at its challenge.
   world.https.answer = ({ message }) => (message === 'getParticipantEnrollmentProof' ? nodeAnswer({ result: 500, response: 'TEST no enrollment proof' }) : undefined);
   assert.equal((await (await child.buyer()).challenge(CHILD_JOBS[1])).status, 503);
   await stopChild(child);
+});
+
+test('a buyer admission reads the Listing exactly once; the default policy adds one read of its own before its write and manual approval adds none (through the bin)', CHILD_TEST, async (t) => {
+  const readsFor = async (config) => {
+    const world = await startChildWorld(t, { config }), child = runStartChild(world);
+    await child.host();
+    const { readbacks } = await contextOutcome(world, child, CHILD_JOBS[0]);
+    await stopChild(child);
+    return readbacks;
+  };
+  assert.deepEqual({ manual: await readsFor((config) => ({ ...config, sellerApproval: { mode: 'manual' } })), policy: await readsFor((config) => config) }, { manual: 1, policy: 2 });
 });
 
 test('start passes no production `trustedFinality` and no fixture trust wiring, and on a production chain identity the wrapper is the readers\' own admission: an ordinary missing marker refuses 503 and a core-verified present revoked marker refuses 409, both with zero `getStorageProof` and `getFinalizedHead` RPCs (through the bin)', CHILD_TEST, async (t) => {

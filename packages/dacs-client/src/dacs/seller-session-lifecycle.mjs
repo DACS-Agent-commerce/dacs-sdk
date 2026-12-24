@@ -1,6 +1,8 @@
 import { canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, boundTermsMismatch, deliverableAddress, deliveryEvidenceAddress, deliveryIsFinal, fixedPriceAgreementLogicalAddress, paymentEvidenceAddress, protocolSupport } from './purchase-protocol.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
+import { selectedTransactionMessage } from '../util/network-selection.mjs';
+import { FIXTURE_DELIVERY_SUBSTRATE, RECEIPT_LABEL_KEYS, fixtureReceiptLabels } from './receipt-label-read-profile.mjs';
 
 const object=(value)=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const HASH=/^[0-9a-f]{64}$/;
@@ -25,8 +27,15 @@ export function finalDeliveryProblem(operation){
 // receipt and the answer's; other substrates compare the whole receipt.
 const NATIVE_RECEIPT=['receiptVersion','substrate','finalityProfile','logicalAddress','nativeAddress','contentHash','writer','nonce','state','observationDisposition','transactionRef','blockRef'];
 const same=(left,right)=>{try{return canonicalize(left)===canonicalize(right);}catch{return false;}};
+const sameOn=(keys,left,right)=>keys.every((key)=>same(left[key],right[key]));
+// A delivery that a test-marked reader verified against a seller fixture receipt
+// (receipt-label-read-profile.mjs) also takes that receipt's fixture labels.
+const fixtureReceiptMatches=(delivery,receipt)=>fixtureReceiptLabels(delivery.anchorReceipt,receipt)
+  &&sameOn(NATIVE_RECEIPT.filter((key)=>!RECEIPT_LABEL_KEYS.includes(key)),delivery.anchorReceipt,receipt);
 const sameDeliveryReceipt=(delivery,receipt)=>object(receipt)&&(delivery.substrate==='source-native-one-node-delivery'
-  ?NATIVE_RECEIPT.every((key)=>same(delivery.anchorReceipt[key],receipt[key])):same(delivery.anchorReceipt,receipt));
+  ?sameOn(NATIVE_RECEIPT,delivery.anchorReceipt,receipt)
+  :delivery.substrate===FIXTURE_DELIVERY_SUBSTRATE?sameOn(NATIVE_RECEIPT,delivery.anchorReceipt,receipt)||fixtureReceiptMatches(delivery,receipt)
+    :same(delivery.anchorReceipt,receipt));
 // The seller can answer delivery-ready before its delivery evidence publishes;
 // a later fresh read of the same pointer verifies delivered, because
 // readDemDeliveryReady derives the status from the evidence it reads. That is
@@ -83,7 +92,7 @@ export function retainedAnswerProblem(operation,{projection=true}={}){
   if(projected!==proof.signedTransactionHash)return'its signed projection is not the one the payment-evidence receipt authenticated';
   let owner;
   try{owner=addressForClaim(seller);}catch{owner=null;}
-  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyDemosSignature({address:owner,message:signed.hash,signature:signed.signature.data}))return'its signed projection lacks the seller\'s authorization';
+  if(!owner||signed.content.from!==owner||signed.signature?.type!=='ed25519'||!verifyDemosSignature({address:owner,message:selectedTransactionMessage(signed.hash),signature:signed.signature.data}))return'its signed projection lacks the seller\'s authorization';
   return null;
 }
 // Fresh payment readback authenticates the original CREATE only with its
