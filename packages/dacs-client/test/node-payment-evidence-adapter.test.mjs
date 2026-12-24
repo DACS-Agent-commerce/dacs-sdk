@@ -232,7 +232,7 @@ test('a malformed reference block cannot reach payment-evidence approval', async
 
 test("a block, fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
-    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }], ['getLastBlockNumber', 2]]) {
+    ['getNetworkInfo', { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }], ['getLastBlockNumber', 2]]) {
     const w = await adapterWorld(t); let reads = 0;
     sdkMessage(w, message, () => (++reads > 1 ? answerWith(answer) : undefined));
     await assert.rejects(signIn(w, evidenceInput(w)), error => codes(error).includes('payload_mismatch'), message);
@@ -241,7 +241,7 @@ test("a block, fee, storage-edit or denomination change at a barrier inside the 
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
   const preFork = await adapterWorld(t);
-  sdkMessage(preFork, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: false } } }));
+  sdkMessage(preFork, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }));
   const signed = await signIn(preFork, evidenceInput(preFork));
   assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
@@ -678,7 +678,7 @@ function wiredJournal(t, w, overrides = {}) {
   t.after(() => journal.close());
   return journal;
 }
-const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf(ok({ hash: row.body.params[0].data.response.data.transaction.hash })));
+const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: row.body.params[0].data.response.data.transaction.hash, disposition: 'mempool' } }));
 const heldBytes = async w => { const { signed, nonce } = (await recordOf(w)).active; return { txHash: signed.txHash, signedTransaction: signed.projectionText, nonce }; };
 
 test("through the kit journal over the real adapter, job B's evidence is refused signer_lane_busy while job A's sent CREATE has not executed, also after a restart, and goes out at the next nonce once A executed", async t => {
@@ -998,7 +998,9 @@ test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStat
         replyFor(w, message, row => responseOf(forge(successfulConfirmation(row.body.params[0].data))));
         await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 0, `${label}: dispatches 0`);
       } else if (message === 'broadcastTx') {
-        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction; return responseOf(forge(ok({ hash }))); });
+        // The forged member is on top of the node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction;
+          return responseOf(forge({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } })); });
         await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
       } else {
         // The nonce read is not part of proving an execution, so those bytes stay unexecuted for it.

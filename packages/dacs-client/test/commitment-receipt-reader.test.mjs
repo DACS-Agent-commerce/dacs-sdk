@@ -15,7 +15,7 @@ const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-r
 const { createDemosSr2Adapter, createInMemoryDemosSr2Journal, isDemosSr2Contradiction } = await import('../src/dacs/demos-sr2-adapter.mjs');
 
 const CHAIN = Object.freeze({ chainIdentity: PINS.chainIdentity, substrate: 'demos' });
-const FULL_CHECK = ['storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber'];
+const FULL_CHECK = ['storage', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber'];
 const ONE_DAY_MS = 86_400_000;
 
 // A node, its offered tuple and a reader built from the retained purchase. `clock` drives readback and reader.
@@ -127,7 +127,7 @@ test('each independently altered receipt time, block, native address, transactio
     r.node.facts.tx = executedAnswer({ ...forged, hash: r.node.projection.hash });
     r.node.trace.length = 0;
     try { assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate'); } finally { r.node.facts.tx = executedAnswer(r.node.projection); }
-    assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash']);
+    assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash', 'getTransactionStatus']);
   });
 });
 
@@ -247,7 +247,7 @@ test('the configured node selects the bare or fork domain for every authenticate
     r.node.facts.networkInfo = networkInfo;
     r.node.trace.length = 0;
     assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate');
-    assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash', 'getNetworkInfo'], 'no block is read without a signature domain');
+    assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo'], 'no block is read without a signature domain');
   });
   await t.test('a CREATE signed in the domain form while the fork is reported inactive', async () => {
     const node = await commitmentFixtureNode({ record, projection: signedCreate(record, { messageFor: (hash) => `demos-tx:v1:1:${hash}` }) });

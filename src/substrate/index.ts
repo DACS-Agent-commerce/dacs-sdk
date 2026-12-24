@@ -65,7 +65,9 @@ export {
   type DemosSignedTransactionInput,
 } from "./demosSignedContent.js";
 export {
+  decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./demosTransactionStatus.js";
 export {

@@ -96,7 +96,7 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
     if (message === 'broadcastTx') {
       const hash = call.data.response.data.transaction.hash;
       sent.broadcasts.push(hash);
-      return reply({ hash });
+      return { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } };
     }
     throw new Error(`unexpected TEST node call ${message}`);
   };

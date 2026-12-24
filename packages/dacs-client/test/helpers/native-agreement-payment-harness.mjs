@@ -81,7 +81,7 @@ export async function startNativeAgreementChain({nativeFees=null}={}) {
           base.inclusion.includeApplied(tx);
           record.accepted.push(structuredClone(tx));
           if (faults.payment === 'drop-after-apply') return send(503, { error: 'SIMULATED unknown after apply' });
-          return send(200, envelope({ txHash: tx.hash, message: 'SIMULATED native accepted' }));
+          return send(200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
         }
       }
       if (parsed?.method === 'nodeCall') {

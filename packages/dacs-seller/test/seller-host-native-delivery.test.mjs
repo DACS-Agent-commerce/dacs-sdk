@@ -103,7 +103,7 @@ function demosNode(now = () => NOW) {
   const nodeCall = (message, data) => {
     switch (message) {
       case 'getBlockByNumber': return clone(blocks[data.blockNumber] ?? null);
-      case 'getNetworkInfo': return clone(INACTIVE_FORK_NETWORK_INFO);
+      case 'getNetworkInfo': return clone(faults.networkInfo ?? INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': { const tx = txs.get(String(data.hash).toLowerCase()); return tx ? { state: 'included', blockNumber: tx.blockNumber } : { state: 'not-found' }; }
       case 'getTxByHash': return clone(txs.get(String(data.hash).toLowerCase()) ?? null);
       case 'searchStoragePrograms': return faults.indexEmpty(data.query) ? []
@@ -461,10 +461,11 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
       const fault = faults.readAccountNonce.shift();
       if (typeof fault === 'function') await fault();
       if (fault === 'throw') throw new Error('TEST account nonce read failed');
-      return { nonce: node.accountNonce(sellerKey.address), blockHeight: node.blockHeight() };
+      const nonce = node.accountNonce(sellerKey.address);
+      return faults.plainWalletReads ? nonce : { nonce, blockHeight: node.blockHeight() };
     },
-    readNetworkInfo: readInactiveForkNetworkInfo,
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.blockHeight() }),
+    readNetworkInfo: async () => node.faults.networkInfo ?? readInactiveForkNetworkInfo(),
+    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), ...(faults.plainWalletReads ? {} : { checkedThroughBlock: node.blockHeight() }) }),
     broadcast: async ({ signedTransaction, txHash }) => {
       effects.broadcast.push(signedTransaction);
       const fault = faults.broadcast.shift();
@@ -1219,6 +1220,33 @@ test('a sent anchor the node dropped is broadcast again as the same signed trans
   assert.equal(w.createsAt(address), 1);
 });
 
+
+// Payment evidence signed over the hash alone that is in no block when the fork activates: a block up to the activation height + 50
+// may still hold it, so it is neither sent again nor replaced, and the buyer is told that the claim is held, not that it is rejected.
+// `faults.plainWalletReads`: the wallet's reads name no block, as the shipped payment evidence adapter answers.
+for (const [name, plain] of [['prove it absent only through a block of the activation window', false], ['name no block', true]]) {
+  test(`payment evidence signed before the fork activates and in no block is held, not rejected, while the wallet's reads ${name}`, async (t) => {
+    const w = await world(t);
+    const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
+    w.faults.broadcast.push('drop');
+    assert.equal((await p.claim(tx)).status, 'held');
+    const signed = w.signedCreate(address);
+    w.faults.plainWalletReads = plain;
+    w.node.faults.networkInfo = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: w.node.blockHeight() } }, chainId: 7 };
+    for (const restart of [false, true]) {
+      if (restart) { w.restartWallet(); await w.restart(); }
+      const held = await p.claim(tx);
+      assert.equal(held.status, 'held', shown(held));
+      assert.equal(held.anchorError?.code, 'wallet_journal_conflict', shown(held));
+      assert.equal(held.anchorOutcome, 'sent');
+      assert.equal(held.delivery, undefined, 'nothing is delivered on it');
+    }
+    assert.deepEqual(w.effects.signCreate, [address], 'nothing is signed again');
+    assert.equal(w.effects.broadcast.length, 1, 'nothing is sent again');
+    assert.deepEqual(w.signedCreate(address), signed);
+    assert.equal(w.createsAt(address), 0);
+  });
+}
 
 test('a journal that cannot read a kept CREATE\'s fate signs nothing anew: the claim stays held, and once the read answers the evidence is signed anew once and delivered', async (t) => {
   const w = await world(t);

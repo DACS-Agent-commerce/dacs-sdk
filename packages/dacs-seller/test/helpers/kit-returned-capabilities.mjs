@@ -30,6 +30,7 @@ import { createAnswerSigners } from '../../src/dacs/answer-signers.mjs';
 import { createSellerAuthorityReader } from '../../src/dacs/authority-reader.mjs';
 import { createBootstrapScopes } from '../../src/dacs/bootstrap-scope.mjs';
 import { signatureCommitmentAnchor } from '../../src/dacs/commit-on-signature.mjs';
+import { createSignatureDomainLatch } from '../../src/dacs/signature-domain.mjs';
 import { createContextEffectEvidence } from '../../src/dacs/compensation-proof.mjs';
 import { createContextWorkRegistry } from '../../src/dacs/context-work-registry.mjs';
 import { createCosignatureAnswer } from '../../src/dacs/cosignature-answer.mjs';
@@ -120,6 +121,7 @@ import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
 import { createWalletJournalRoom } from '../../src/devnet-demo/wallet-journal-room.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
+import { createAnchorProjectionChecker } from '../../src/devnet-demo/artifact-projection-check.mjs';
 import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
 import { loadKeyFile } from '../../src/seller-key.mjs';
 import { createImmutableReadbacks } from '../../src/util/immutable-readbacks.mjs';
@@ -292,6 +294,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState', () => createAbandonedPurchaseState({ admissionRecord: () => null, operationState: () => null, retainsCommitmentWork: () => false,
       holdsPayment: () => false, agreementDeadline: () => null, now: () => 0 })],
     ['src/dacs/context-work-registry.mjs#createContextWorkRegistry', () => createContextWorkRegistry()],
+    ['src/dacs/signature-domain.mjs#createSignatureDomainLatch', () => createSignatureDomainLatch()],
     ['src/dacs/host-ownership.mjs#createHostOwnership', () => createHostOwnership({ release: never('release') })],
     ['src/host-effect-gate.mjs#createHostEffectGate', () => createHostEffectGate(never('the stop check'))],
     ['src/host-owned-work.mjs#createOwnedWork', () => createOwnedWork()],
@@ -350,6 +353,7 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/approval-hold.mjs#createApprovalHold', () => createApprovalHold(UNUSED_HOLD)],
     ['src/devnet-demo/approval-hold.mjs#takeApprovalHold', () => takeApprovalHold(createApprovalHold(UNUSED_HOLD))],
     ['src/devnet-demo/artifact-anchor.mjs#createDevnetDemoArtifactAnchor', (w) => w.anchor.open()],
+    ['src/devnet-demo/artifact-projection-check.mjs#createAnchorProjectionChecker', () => createAnchorProjectionChecker({ owner: seller.address, sourceCapability: {} })],
     ['src/devnet-demo/native-delivery.mjs#createDevnetDemoDeliveryCapability', (w) => w.delivery],
     ['src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim })],
     ['src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer', () => createDevnetPurchasedReportProducer({ producer: seller.claim, produce: async () => ({}) })],

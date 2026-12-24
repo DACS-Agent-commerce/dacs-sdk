@@ -98,7 +98,7 @@ test('the lost write is read last', async (t) => {
   await assert.rejects(prove(c, tx, node.hash), { code: 'readback_unverified' });
   const again = usedNumber(c);
   await assertReleased(c, tx, again.hash);
-  assert.deepEqual(again.requests, ['identity', 'status other', 'body other', 'block', 'number', 'status own', 'body own', 'identity']);
+  assert.deepEqual(again.requests, ['identity', 'status other', 'body other', 'block', 'network', 'number', 'status own', 'body own', 'identity']);
 });
 
 test('a released write stays released only while the node shows nothing or a failed record', async (t) => {
@@ -159,8 +159,8 @@ async function retainedPayment(t) {
   await c.world.retain(tx, 'broadcast-accepted', { tries: null });
   return { c, tx, node: usedNumber(c) };
 }
-test('the payment proof reads the same requests in the same order as before', async (t) => {
-  const ORDINARY = ['identity', 'status other', 'body other', 'block'];
+test('the payment proof reads the other transaction, its block and then the signature form, and no more for an ordinary payer', async (t) => {
+  const ORDINARY = ['identity', 'status other', 'body other', 'block', 'network'];
   const { c, tx, node } = await retainedPayment(t), before = await rowsOf(c, tx);
   // An ordinary payer's proof reads neither the number edit, the account number nor the retained payment itself.
   Object.assign(node, { number: 0, ownStatus: envelope(200, { state: 'pending' }, '') });

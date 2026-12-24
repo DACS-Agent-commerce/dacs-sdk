@@ -983,7 +983,8 @@ for (const [label, expected] of Object.entries(LOST_EVIDENCE)) {
         if (label === 'the first answer was lost') throw new Error('TEST-answer-lost');
         // Only the first send waits for inclusion.
         if (w.node.broadcasts.length === 1) waited.add(tx.hash);
-        return reply(200, { hash: tx.hash }, null);
+        // The node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+        return reply(200, null, { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' });
       }
       if (call?.message === 'searchStoragePrograms') return reply(200, [], null);
       if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 0) return reply(200, { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, '');

@@ -615,7 +615,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);
-      else if (entry.step === 'getTransactionStatus') requests.at(-1)?.push(entry.locks);
+      else if (entry.step === 'getTransactionStatus' && !node.applied.some((create) => create.hash === entry.hash)) requests.at(-1)?.push(entry.locks);
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),

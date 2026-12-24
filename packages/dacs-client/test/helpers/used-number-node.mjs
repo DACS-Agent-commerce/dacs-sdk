@@ -5,7 +5,8 @@ import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '
 import { NOW } from './native-create-world.mjs';
 import { networkInfo } from './network-info.mjs';
 
-export const NUMBER = 1, BLOCK = 7, LATE_BLOCK = 9;
+// BLOCK is high enough for an activation window of 50 blocks to end below it.
+export const NUMBER = 1, BLOCK = 57, LATE_BLOCK = 59;
 export const STRANGER = `0x${'5'.repeat(64)}`;
 export const envelope = (result, response, extra) => ({ result, response, require_reply: false, extra });
 export const unknown = () => envelope(200, { state: 'unknown' }, '');

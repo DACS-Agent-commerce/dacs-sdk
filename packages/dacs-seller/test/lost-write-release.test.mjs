@@ -16,7 +16,7 @@ import { GAP, active, lostWorld } from './helpers/lost-write-release-world.mjs';
 import { commandWorld } from './helpers/listing-publish-command-world.mjs';
 import { listingDraft, listingPublisher, publishListing } from './helpers/seller-publish-listing.mjs';
 import { listingResumeWorld, settled } from './helpers/seller-withheld-world.mjs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionForms, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { isDeadRefusedCreate, isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
@@ -114,6 +114,30 @@ test('a write that landed under its own number and is shown late is never signed
     w.control.next = 'lands';
     assert.equal((await w.publishNext()).status, 'present');
     assert.deepEqual(w.effects(), [2, 2]);
+  }
+});
+
+test('a landed write frees the wallet once the node shows it included, in the status answer of older and of newer nodes', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  // Older nodes name the block alone, some with the last checked one; newer nodes also the next block, once that has recorded the result.
+  const { withoutResult: [block, checked], pending, committed } = nodeInclusionForms(1);
+  for (const [form, included] of Object.entries({ block, checked, committed })) {
+    const w = await lostWorld(t, { next: 'hidden' }), lost = await w.lose();
+    const shows = (response) => { w.control.shown.set(lost.hash, { result: 200, response, require_reply: false, extra: '' }); };
+    assert.equal((await w.held()).write.hash, lost.hash, `${form}: the node does not show it`);
+    w.control.hidden.clear();
+    if (included === committed) {
+      // The write is in a block, so it holds the wallet no longer; its Listing counts once the result is recorded.
+      shows(pending);
+      await assert.rejects(w.publish(), { code: 'indeterminate', message: 'the result of the including block is not recorded yet' });
+      assert.deepEqual(await w.held(), { state: 'free' }, 'its result is not recorded');
+    }
+    shows(included);
+    assert.equal((await w.publish()).status, 'present', form);
+    assert.deepEqual(await w.held(), { state: 'free' }, form);
+    assert.deepEqual([w.effects(), w.approvals(), w.programs()], [[1, 1], 1, [lost.hash]], `${form}: a read signs, asks and sends nothing`);
+    w.control.next = 'lands';
+    assert.equal((await w.publishNext()).status, 'present', form);
+    assert.deepEqual(w.effects(), [2, 2], form);
   }
 });
 

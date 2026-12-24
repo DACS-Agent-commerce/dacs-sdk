@@ -47,16 +47,15 @@
 // the storage program the CREATE made; it then ends the reservation holding them and settles its authorization spent, or ends it
 // without a settlement when the ledger refuses the spend and no longer holds the authorization open. Every other outcome is
 // `pending` with its cause kept. It never answers `absent`.
-import { canonicalize, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, logicalToStorageProgramName, sha256Hex, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
-import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
+import { createSignatureDomainLatch, hasSignatureDomainActivationHeight, inSignatureDomainPoolGrace, readTransactionSignaturePrefix, sameSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { classifyStorageWriteSubmission, rpcEnvelope, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
 import { EmbeddedWalletError } from '../public/portal/embedded-wallet/sdk-provider.mjs';
-import { verifyDemosSignature } from '../signatures.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { nativeWalletLaneKey } from './devnet-native-transport.mjs';
@@ -203,6 +202,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Kept as canonical text, so each plan gets its own copy and a later change to the caller's object reaches no CREATE.
   const bindingText = canonicalize(transportBinding);
   const signer = String(demos.getAddress()).toLowerCase(), inQueue = createQueue();
+  const signatureDomainLatch = createSignatureDomainLatch();
   // The sign attempts of `approveAhead` that this adapter made and that have not ended.
   const liveAttempts = new Set();
 
@@ -228,15 +228,17 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return observeWithDeadline(({ signal: stop }) => settleOnAbort(demos.nodeCall('getAddressNonce', { address: signer }), stop),
       { timeoutMs: AUTHORITY_READ_DEADLINE_MS, signal });
   }
-  // The approved fees and reference block come from the pinned chain.
+  // The approved fees, signature domain and reference block come from the pinned chain.
   async function readDebitInputs(signal) {
     await observer.observe({ signal });
     const info = await observer.readNodeInfo('getNetworkInfo', { signal }), parameters = await observer.readNodeInfo('getNetworkParameters', { signal });
     const postFork = info?.forks?.osDenomination?.activated;
     if (typeof postFork !== 'boolean' || !isWholeDem(parameters?.networkFee) || !isWholeDem(parameters?.rpcFee)) throw refuse('node_reply_invalid');
+    let signatureDomain;
+    try { signatureDomain = signatureDomainLatch.observe(info); } catch (cause) { throw refuse('node_reply_invalid', cause); }
     const head = await post({ method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] }, {}, signal);
     if (head?.result !== 200 || !Number.isSafeInteger(head.response) || head.response < 0) throw refuse('node_reply_invalid');
-    return { postFork, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee), referenceBlock: head.response };
+    return { postFork, signatureDomain, networkFeeDem: BigInt(parameters.networkFee), rpcFeeDem: BigInt(parameters.rpcFee), referenceBlock: head.response };
   }
 
   // Asks the ledger once and returns `{ledgerId, requestText}`. A refusal or failure is user_rejected, an answer that ended
@@ -279,39 +281,47 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // Signs the planned bytes of an approved claim `{request, held, plan, nonce}` and stores them. `finalCheck` runs in the gate's
   // last synchronous run, right before the plan's own final content check and the inner signature. A signature that arrives
   // after an abort is dropped.
-  async function signPlanned({ request, held, plan, nonce }, signal, finalCheck) {
+  async function signPlanned({ request, held, plan, nonce, debitInputs }, signal, finalCheck) {
     signal.throwIfAborted();
     await connected();
     const finalContent = content => { finalCheck(); return plan.finalContent(content); };
-    const signed = await settleOnAbort(demos.sign(structuredClone(plan.transaction), { nonce, finalContent }), signal);
+    const signed = await settleOnAbort(demos.sign(structuredClone(plan.transaction), { nonce, finalContent, signatureDomain: debitInputs.signatureDomain }), signal);
     const projectionText = JSON.stringify({ hash: signed.hash, content: signed.content, signature: { type: signed.signature.type, data: signed.signature.data } });
-    await reservations.bindSigned(held, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest });
+    await reservations.bindSigned(held, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest, signatureDomain: debitInputs.signatureDomain });
     return { signedTransaction: projectionText, txHash: signed.hash, nonce };
   }
   // Signs a fresh claim in one call and stores the bytes.
   async function signFresh(request, reservation, nonce, signal) {
     let held = reservation;
     try {
-      const { plan, requestText, held: intended } = await planFresh(request, held, nonce, signal);
+      const { plan, requestText, debitInputs, held: intended } = await planFresh(request, held, nonce, signal);
       held = intended;
       ({ held } = await approveFresh(held, requestText, signal));
-      return await signPlanned({ request, held, plan, nonce }, signal, () => {});
+      return await signPlanned({ request, held, plan, nonce, debitInputs }, signal, () => {});
     } catch (error) {
       await retireUnlessUncertain(held, error);
       throw error;
     }
   }
 
-  // The retained text as a signed storage CREATE of this signer: its hash, its signature and its shape.
-  function parseRetained({ signedTransaction, txHash }) {
+  // The retained text as a storage CREATE of this signer: its JSON shape, hash and operation fields.
+  function parseRetainedShape({ signedTransaction, txHash }) {
     let tx;
     try { tx = JSON.parse(signedTransaction); } catch (cause) { throw refuse(RETAINED_INVALID, cause); }
     const content = tx?.content;
-    const signed = hasKeys(tx, ['hash', 'content', 'signature']) && hasKeys(tx.signature, ['type', 'data']) && tx.hash === txHash && tx.signature.type === 'ed25519'
-      && isObject(content) && sha256Hex(JSON.stringify(content)) === txHash && verifyDemosSignature({ address: signer, message: txHash, signature: tx.signature.data });
-    if (!(signed && content.from === signer && content.type === 'storageProgram' && content.data?.[0] === 'storageProgram' && content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')) throw refuse(RETAINED_INVALID);
+    const valid = hasKeys(tx, ['hash', 'content', 'signature']) && hasKeys(tx.signature, ['type', 'data']) && tx.hash === txHash && tx.signature.type === 'ed25519'
+      && isObject(content) && sha256Hex(JSON.stringify(content)) === txHash
+      && content.from === signer && content.type === 'storageProgram' && content.data?.[0] === 'storageProgram' && content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM';
+    if (!valid) throw refuse(RETAINED_INVALID);
     return tx;
   }
+  // The retained text verified against the one signature domain that applies to it.
+  function parseRetained(retained, domain, blockNumber) {
+    const tx = parseRetainedShape(retained);
+    if (!verifyTransactionSignature({ address: signer, hash: retained.txHash, signature: tx.signature.data, domain, blockNumber })) throw refuse(RETAINED_INVALID);
+    return tx;
+  }
+  const reservationDomain = held => { try { return signatureDomainFromSavedRecord(held.active.signed.signatureDomain); } catch (cause) { throw refuse(RETAINED_INVALID, cause); } };
   // The reservation that holds the signed bytes of this hash, or null when none does. Other text under that hash is refused.
   async function reservationHolding({ signedTransaction, txHash }) {
     const held = await reservations.current(signer), signed = held?.active?.signed;
@@ -438,8 +448,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   async function replay(retained, signal, { hold = null, attempt = null } = {}) {
     assertUnlocked();
     signal.throwIfAborted();
-    const tx = parseRetained(retained), held = await reservationHolding(retained);
+    const held = await reservationHolding(retained);
     if (held === null) throw refuse(RETAINED_INVALID);
+    const tx = parseRetained(retained, reservationDomain(held));
     const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, signal);
     assertApprovalCovers(binding.requestText, tx.content);
     // The confirmation reaches the approval, so it is asked only of a node whose chain is the pinned one.
@@ -522,30 +533,22 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       && creationProvenanceMatches(program, tx.hash, true);
     if (!matches) throw refuse('readback_unverified');
   }
-  // For inclusion in block m, nodes predating result commitments return only state and blockNumber.
-  // Nodes that add only checkedThroughBlock do so for genesis or when the fork is inactive at m+1.
-  // Both forms trust the pinned node for inclusion as before. The SDK has no independent fork height.
-  // A reported resultCommittedInBlock must equal m+1 and be covered by checkedThroughBlock. Null stays pending.
-  function requireCommittedInclusion(status) {
-    if (!isObject(status) || status.state !== 'included') throw refuse('readback_unverified');
-    const { blockNumber, resultCommittedInBlock, checkedThroughBlock } = status;
-    if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw refuse('readback_unverified');
-    if (hasKeys(status, ['state', 'blockNumber'])) return;
-    if (!Number.isSafeInteger(checkedThroughBlock) || checkedThroughBlock < blockNumber) throw refuse('readback_unverified');
-    if (hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock'])) return;
-    if (blockNumber === 0 || !hasKeys(status, ['state', 'blockNumber', 'checkedThroughBlock', 'resultCommittedInBlock'])) throw refuse('readback_unverified');
-    const committedIn = blockNumber + 1;
-    if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) throw refuse('transaction_result_pending');
-    if (resultCommittedInBlock !== committedIn || checkedThroughBlock < committedIn) throw refuse('readback_unverified');
-  }
+  // The signature must have the form of the block that includes it, also while a reservation still holds the bytes.
   async function verifyExecution(tx, signal) {
     await observer.observe({ signal });
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
     if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
-    const status = statusAnswer.response;
-    requireCommittedInclusion(status);
+    const status = decodeDemosCommittedInclusion(statusAnswer.response);
+    if (status === null) throw refuse('readback_unverified');
+    if (status.state === 'pending') throw refuse('transaction_result_pending');
+    let domain;
+    try { domain = signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)); } catch (cause) { throw refuse('readback_unverified', cause); }
+    if (!hasSignatureDomainActivationHeight(domain)) throw refuse('readback_unverified');
+    if (!verifyTransactionSignature({ address: signer, hash: tx.hash, signature: tx.signature.data, domain, blockNumber: status.blockNumber })) {
+      throw refuse(inSignatureDomainPoolGrace(domain, status.blockNumber) ? 'readback_unverified' : RETAINED_INVALID);
+    }
     const executed = await nodeRead('getTxByHash', { hash: tx.hash }, signal);
     if (!await executedMatches(executed, tx, status.blockNumber, signal)) throw refuse('readback_unverified');
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse('readback_unverified');
@@ -572,7 +575,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // throws the cause otherwise.
   async function endIfExecuted(asked, signal) {
     signal.throwIfAborted();
-    const retained = await retainedFor(asked), tx = parseRetained(retained), held = await reservationHolding(retained);
+    const retained = await retainedFor(asked), held = await reservationHolding(retained);
+    const tx = held !== null ? parseRetained(retained, reservationDomain(held)) : parseRetainedShape(retained);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
     await verifyExecution(tx, signal);
     signal.throwIfAborted();
@@ -692,8 +696,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const chain = await readChainNonce({ signal });
     if (!Number.isSafeInteger(chain) || chain < 0) throw refuse('invalid_nonce');
     if (Math.max(chain + 1, current.floor) !== attempt.nonce) throw refuse('approval_mismatch');
-    const { postFork, networkFeeDem, rpcFeeDem, referenceBlock } = await readDebitInputs(signal), planned = attempt.debitInputs;
-    if (postFork !== planned.postFork || networkFeeDem !== planned.networkFeeDem || rpcFeeDem !== planned.rpcFeeDem
+    const { postFork, signatureDomain, networkFeeDem, rpcFeeDem, referenceBlock } = await readDebitInputs(signal), planned = attempt.debitInputs;
+    if (postFork !== planned.postFork || !sameSignatureDomain(signatureDomain, planned.signatureDomain) || networkFeeDem !== planned.networkFeeDem || rpcFeeDem !== planned.rpcFeeDem
       || referenceBlock !== planned.referenceBlock) throw refuse('approval_mismatch');
   }
   const ownsSignAttempt = attempt => attempt.kind === 'sign' && liveAttempts.has(attempt);
@@ -728,11 +732,12 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // Makes the kept bytes' authorization current before the pass: every step that asks nobody runs in the queue, and only a
   // replacement's `prepare` runs outside it, right after the checks run again. Signs and sends nothing.
-  async function approveSend(retained, tx, signal) {
-    const { held, open } = await inQueue(signal, async () => {
+  async function approveSend(retained, signal) {
+    const { held, tx, open } = await inQueue(signal, async () => {
       const holding = await reservationHolding(retained);
       if (holding === null) throw refuse(RETAINED_INVALID);
-      return { held: holding, open: await replayApproval(holding, signal, { ask: false }) };
+      const parsed = parseRetained(retained, reservationDomain(holding));
+      return { held: holding, tx: parsed, open: await replayApproval(holding, signal, { ask: false }) };
     });
     let binding = open;
     if (binding === null) {
@@ -776,7 +781,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     async approveSendAhead(retained, { signal = new AbortController().signal } = {}) {
       assertReadyToAsk();
       signal.throwIfAborted();
-      return approveSend(retained, parseRetained(retained), signal);
+      return approveSend(retained, signal);
     },
     broadcast(retained, { signal = new AbortController().signal, approval: hold } = {}) {
       return hold === undefined ? inQueue(signal, () => replay(retained, signal)) : broadcastWithHold(retained, hold, signal);

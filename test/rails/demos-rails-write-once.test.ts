@@ -86,7 +86,13 @@ async function startNode(failures: Record<string, number>, recordsTransfers = fa
       }
       const replies: Record<string, () => unknown> = {
         "execute:confirmTx": () => confirmation(content.data),
-        "nodeCall:getNetworkInfo": () => ({ forks: { osDenomination: { activated: true } } }),
+        "nodeCall:getNetworkInfo": () => ({
+          forks: {
+            osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+            signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+          },
+          chainId: 1,
+        }),
         "nodeCall:getAddressNonce": () => 0,
         "nodeCall:getLastBlockNumber": () => 6,
         "nodeCall:getTransactionStatus": () => ({ state: "pending" }),

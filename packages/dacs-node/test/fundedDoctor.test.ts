@@ -25,9 +25,12 @@ import {
   openDacsNodeSqliteDatabase,
   type DacsNodeSqliteDatabase,
 } from "../src/sqlite.js";
+import { createTestEd25519Signer } from "../../../test/helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../../../test/helpers/node-transaction-answer.mjs";
 
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
-const AUTHORITY = `did:demos:agent:${"33".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const AUTHORITY = `did:demos:agent:${SIGNER.publicKeyHex}`;
 const NOW = 10_000;
 
 let adapterCount = 0;
@@ -239,7 +242,7 @@ describe("funded doctor Demos smoke", () => {
 });
 
 describe("funded doctor Demos smoke with the real owner lookup", () => {
-  const WALLET = `0x${"33".repeat(32)}`;
+  const WALLET = SIGNER.address;
   const FOREIGN_OWNER = "ee".repeat(32);
   const ADDRESS = "stor-funded-doctor";
   const PROGRAM_NAME = logicalToStorageProgramName(prepared().logicalAddress);
@@ -477,7 +480,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
 });
 
 describe("funded doctor Demos smoke resumed under the same run ID", () => {
-  const WALLET = `0x${"33".repeat(32)}`;
+  const WALLET = SIGNER.address;
   const roots: string[] = [];
   const databases: DacsNodeSqliteDatabase[] = [];
 
@@ -535,6 +538,15 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { raw } = adapter;
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     vi.spyOn(raw, "getAddress").mockReturnValue(WALLET);
+    vi.spyOn(raw, "getAddressInfo").mockResolvedValue({ balance: 1_000_000_000_000n } as never);
+    const networkInfo = {
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
+    };
+    vi.spyOn(raw, "getNetworkInfo").mockResolvedValue(networkInfo as never);
     vi.spyOn(raw, "getAddressNonce").mockImplementation(
       async () => state.signed.length as never,
     );
@@ -555,6 +567,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
             nonce,
             data: ["storageProgram", payload],
           },
+          signature: SIGNER.signHash(hash, networkInfo),
         } as never;
       },
     );
@@ -569,13 +582,15 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
           response: { data: { transaction: { hash: string } } };
         }).response.data.transaction.hash;
         state.broadcast.push(hash);
-        return { result: 200, response: { hash } } as never;
+        return nodeBroadcastAnswer(hash) as never;
       },
     );
     // While a write is pending the node answers `pending` and has no row yet.
     vi.spyOn(raw, "nodeCall").mockImplementation(
       async (...args: unknown[]) => {
+        if (args[0] === "getNetworkInfo") return networkInfo as never;
         if (args[0] === "getAddressNonce") return state.signed.length as never;
+        if (args[0] === "getNetworkParameters") return { networkFee: 1, rpcFee: 1 } as never;
         if (args[0] === "getLastBlockNumber") return 42 as never;
         const hash = (args[1] as { hash: string }).hash;
         return (state.included && state.payloads.has(hash)

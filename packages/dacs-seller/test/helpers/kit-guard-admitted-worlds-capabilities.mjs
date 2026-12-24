@@ -8,7 +8,7 @@ import { target } from './kit-guard-world-target.mjs';
 
 const JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
 // The node reads the passive Listing reader and the history scan make; any other node call would be a send.
-const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionHistory', 'getTxByHash', 'searchStoragePrograms']);
+const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionHistory', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms']);
 // The Listing stage files that hold a signature: the identity presentation's and the Listing's.
 const SIGNATURE_STAGES = ['2-presentation.json', '4-listing-signature.json'];
 

@@ -19,6 +19,7 @@ import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { nativeWalletLaneKey, registerHeldTransportFacade } from '../../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
 import { walletLane, walletLaneKey } from '../../src/wallet/wallet-lane.mjs';
+import { networkInfo } from './network-info.mjs';
 import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS as RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
@@ -135,6 +136,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     } };
     const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message) => {
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
+      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: networkInfo() });
       // The source's node reports the same payer nonce as the service's chain, unless `sourceNonce` is set.
       return message === 'getAddressNonce' ? Response.json({ result: 200, response: world.sourceNonce ?? world.chainNonce }) : undefined;
     } });

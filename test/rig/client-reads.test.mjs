@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
@@ -15,6 +16,9 @@ import { createDemosNetworkBinder, rigGenesisProjection } from '../../packages/d
 import { createSellerHttpsClient } from '../../packages/dacs-client/src/dacs/seller-http.mjs';
 import { createSellerHttpsConnector } from '../../packages/dacs-client/src/dacs/seller-https-connector.mjs';
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-client/src/dacs/commit-on-signature.mjs';
+import { SUPPORTED_PIPELINE } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
+import { retainedAnswerProblem } from '../../packages/dacs-client/src/dacs/seller-session-lifecycle.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
 import { createListingVerifier } from '../../packages/dacs-client/src/dacs/verification.mjs';
 import { openBuyerEnrollment } from '../../packages/dacs-client/src/host/buyer-enrollment.mjs';
 import { parseTrustedNodePin } from '../../packages/dacs-client/src/host/enrollment-proof.mjs';
@@ -28,6 +32,8 @@ import { networkIdentityRecord } from '../../packages/dacs-client/src/util/netwo
 import { OperationError } from '../../packages/dacs-client/src/client-errors.mjs';
 import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
 import { rigScope } from '../../dist/internal/rig-context.js';
+import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
+import { FIXTURE_LISTING, boundTerms, retainedAnswerFixture } from '../../packages/dacs-client/test/helpers/retained-answer-fixture.mjs';
 
 const quiet = { write() {} };
 const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -709,6 +715,9 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
     // Inside rig: rig-domain signature accepted, bare-hash signature refused.
     assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim));
     assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
+    // The seller passes the form it read from its node; the profile's form decides here.
+    assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }));
+    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }), /buyer has not authorized/);
 
     // createListingVerifier stamps rig evidence fields and refuses a chain pinned to TP-1.
     const listing = {
@@ -745,6 +754,33 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
     assert.equal(verdict.evidence.chainNetwork, 'rig');
     assert.equal(verdict.evidence.chainMode, 'rig-chain-read');
     assert.deepEqual(verdict.evidence.networkProfile, profile.stamp);
+  }, quiet));
+});
+
+test('a retained seller answer is judged in the form of the rig profile inside the scope and in the form the node named outside it', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53578', signatureChainId: 31 });
+  const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0';
+  const fields = retainedAnswerFixture({ buyer, seller, jobId });
+  const listing = { listingId: 'listing', listingVersion: 1, offering: { deliverable: { kind: 'storage-program' } }, pricing: { kind: 'fixed', price: { amount: '1', currency: 'DEM' } },
+    pipeline: SUPPORTED_PIPELINE.map(kind => (kind === 'pay-dem' ? { kind, parameters: { rail: 'demos-native:DEM' } } : { kind })) };
+  // The purchase whose seller signed the payment-evidence CREATE over `prefix` and its hash, which the receipt proves.
+  const signedOver = prefix => {
+    const protocol = { ...structuredClone(fields), listing }, signed = protocol.sellerAnswer.signedProjection, { evidence } = protocol.paymentEvidence.anchorReceipt;
+    signed.signature.data = seller.signHex(prefix + signed.hash);
+    const proof = JSON.parse(Buffer.from(evidence.value, 'base64url').toString('utf8'));
+    evidence.value = Buffer.from(canonicalize({ ...proof, signedTransactionHash: demosSignedTransactionProofHash(signed) }), 'utf8').toString('base64url');
+    return { status: 'settled_verified', state: { protocol }, terms: { ...boundTerms({ seller }), listing: FIXTURE_LISTING, buyer: { wallet: buyer.address }, protocol: { jobId } } };
+  };
+  const bare = signedOver(''), ofRig = signedOver('demos-tx:v1:31:'), unauthorized = /lacks the seller's authorization/;
+  const active = signatureDomainFromNetworkInfo({ chainId: 31, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 1 } } });
+  assert.equal(retainedAnswerProblem(bare, { domain: BARE_HASH_DOMAIN }), null);
+  assert.match(retainedAnswerProblem(ofRig, { domain: BARE_HASH_DOMAIN }), unauthorized);
+  assert.equal(retainedAnswerProblem(ofRig, { domain: active }), null);
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    for (const domain of [BARE_HASH_DOMAIN, active]) {
+      assert.equal(retainedAnswerProblem(ofRig, { domain }), null);
+      assert.match(retainedAnswerProblem(bare, { domain }), unauthorized);
+    }
   }, quiet));
 });
 

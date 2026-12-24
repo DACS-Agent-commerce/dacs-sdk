@@ -22,6 +22,46 @@ export const isNonNegativeBlockNumber = (value: unknown): value is number =>
   value >= 0 &&
   !Object.is(value, -0);
 
+/** An `included` transaction status, and whether the network's result for its block is recorded. */
+export interface DemosCommittedInclusion {
+  /** `pending` until the next block has recorded the result; ask again. */
+  readonly state: "committed" | "pending";
+  /** The block that includes the transaction. */
+  readonly blockNumber: number;
+}
+
+/**
+ * Strictly reads the `included` response of `getTransactionStatus`.
+ *
+ * A node that reports `resultCommittedInBlock` gives `null` there until the block
+ * after the inclusion has recorded the network's result, and then exactly that
+ * block's number, covered by `checkedThroughBlock`. A node that does not report
+ * the field is taken at its inclusion: it answers with `state` and `blockNumber`,
+ * or adds only `checkedThroughBlock`.
+ *
+ * Returns `null` for any other state, member, block number or field type: the answer
+ * cannot be read, which is not a failed transaction.
+ */
+export function decodeDemosCommittedInclusion(status: unknown): DemosCommittedInclusion | null {
+  if (!isRecord(status) || status.state !== "included") return null;
+  const { blockNumber, checkedThroughBlock, resultCommittedInBlock } = status;
+  if (!isNonNegativeBlockNumber(blockNumber)) return null;
+  if (hasOwnKeys(status, ["state", "blockNumber"])) return { state: "committed", blockNumber };
+  if (!isNonNegativeBlockNumber(checkedThroughBlock) || checkedThroughBlock < blockNumber) return null;
+  if (hasOwnKeys(status, ["state", "blockNumber", "checkedThroughBlock"])) {
+    return { state: "committed", blockNumber };
+  }
+  if (blockNumber === 0 ||
+      !hasOwnKeys(status, ["state", "blockNumber", "checkedThroughBlock", "resultCommittedInBlock"])) {
+    return null;
+  }
+  const committedIn = blockNumber + 1;
+  if (resultCommittedInBlock === null && checkedThroughBlock < committedIn) return { state: "pending", blockNumber };
+  return resultCommittedInBlock === committedIn && checkedThroughBlock >= committedIn
+    ? { state: "committed", blockNumber }
+    : null;
+}
+
 /**
  * Strictly decodes a `getTransactionStatus` RPC envelope reporting that a
  * transaction hash is unknown to the node.

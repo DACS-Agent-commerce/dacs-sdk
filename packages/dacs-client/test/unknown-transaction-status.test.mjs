@@ -83,7 +83,7 @@ async function transportWorld(t, { inclusionWaitMs = 0, statusResponder } = {}) 
     node.broadcasts.push(tx.hash);
     node.applied.set(tx.hash, structuredClone(tx));
     node.nonce = tx.content.nonce;
-    return jsonResponse(ok({ message: 'TEST accepted' }));
+    return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
   };
 
   const journal = openDurableWalletJournal({ path, mode: 'create' });

@@ -322,7 +322,9 @@ export {
   type DemosSignedTransactionInput,
 } from "./substrate/demosSignedContent.js";
 export {
+  decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./substrate/demosTransactionStatus.js";
 // Pure error value: exporting this directly does not eagerly load demosdk.

@@ -21,8 +21,9 @@ async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'con
       const changed = await respond?.(url, init, state); if (changed !== undefined) return changed;
       if (new URL(url).pathname !== '/') return;
       const { message, data } = JSON.parse(init.body).params[0];
-      if (message === 'getTransactionStatus') return json({ result: 200, response: { state: 'included', blockNumber: observed.blockNumber } });
-      if (message === 'getTxByHash' && data.hash.replace(/^0x/, '') === observed.txHash.replace(/^0x/, '')) return json({ result: 200, response: {
+      const ofPayment = data?.hash?.replace(/^0x/, '') === observed.txHash.replace(/^0x/, '');
+      if (message === 'getTransactionStatus' && ofPayment) return json({ result: 200, response: { state: 'included', blockNumber: observed.blockNumber } });
+      if (message === 'getTxByHash' && ofPayment) return json({ result: 200, response: {
         hash: observed.txHash, status: bodyStatus, blockNumber: observed.blockNumber,
         content: { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
           data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer } } });

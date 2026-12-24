@@ -125,7 +125,8 @@ test('the seller Agreement reader refuses a CREATE written by another wallet, a 
   assert.deepEqual(await reader.readAgreement({ ...query, signedProjection: { hash: '0'.repeat(64) } }), rejected, 'another signed projection');
   const forged = structuredClone(entry);
   forged.signature.data = `0x${'5'.repeat(128)}`;
-  assert.deepEqual(await agreementAnchorOver({ applied: new Map([[forged.hash, forged]]) }).readAgreement(query), rejected, 'a failed signature');
+  const forgedNode = { endpoint: node.endpoint, fetch: node.fetch, blockOf: node.blockOf, applied: new Map([[forged.hash, forged]]) };
+  assert.deepEqual(await agreementAnchorOver(forgedNode).readAgreement(query), rejected, 'a failed signature');
   assert.deepEqual(await reader.readAgreement({ ...query, logicalAddress: fixedPriceAgreementLogicalAddress(JOB) }), { disposition: 'absent' });
 });
 

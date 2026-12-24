@@ -109,7 +109,7 @@ export async function startAnchorFixture({ postFork = true, networkFee = 2, rpcF
       if (call.message === 'getAddressNonce') return send(200, envelope(nonces.get(call.data.address) ?? 0));
       if (call.message === 'getLastBlockNumber') return send(200, envelope(1));
       if (call.message === 'getNetworkInfo') return send(200, envelope({ simulated: faults.simulated, chainIdentity: faults.chainIdentity,
-        forks: { osDenomination: { activated: faults.postFork, activationHeight: 0 } } }));
+        forks: { osDenomination: { activated: faults.postFork, activationHeight: 0 }, signatureDomain: { activated: false } } }));
       if (call.message === 'getNetworkParameters') {
         faults.beforeNetworkParameters?.();
         return send(200, envelope({ networkFee: faults.networkFee, rpcFee: faults.rpcFee }));
@@ -134,7 +134,7 @@ export async function startAnchorFixture({ postFork = true, networkFee = 2, rpcF
       programs.set(tx.content.to, clone(tx.content.data[1]));
       record.accepted.push(tx);
       if (faults.dropAfterApply) return send(503, { error: 'SIMULATED lost response after apply' });
-      return send(200, envelope({ message: 'SIMULATED accepted; no real inclusion or consensus', txHash: tx.hash }));
+      return send(200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
     }
     return send(200, { result: 400, response: 'unknown fixture call' });
   });

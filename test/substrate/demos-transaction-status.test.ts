@@ -2,13 +2,55 @@ import { describe, expect, it } from "vitest";
 
 import * as root from "../../src/index.js";
 import * as substrate from "../../src/substrate/index.js";
-import { decodeDemosUnknownTransactionStatus } from "../../src/substrate/demosTransactionStatus.js";
+import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus } from "../../src/substrate/demosTransactionStatus.js";
+import { nodeInclusionAnswer, nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 
 const CURRENT_UNKNOWN = (checkedThroughBlock: unknown) => ({
   result: 404,
   response: { state: "unknown", checkedThroughBlock },
   extra: { reason: "not_found" },
   require_reply: false,
+});
+
+describe("decodeDemosCommittedInclusion", () => {
+  const BLOCK = 7;
+  const forms = nodeInclusionForms(BLOCK);
+
+  it("is exported from both the root and substrate entrypoints", () => {
+    expect(root.decodeDemosCommittedInclusion).toBe(decodeDemosCommittedInclusion);
+    expect(substrate.decodeDemosCommittedInclusion).toBe(decodeDemosCommittedInclusion);
+  });
+
+  it("is pending until the next block has recorded the result, then committed", () => {
+    expect(decodeDemosCommittedInclusion(forms.pending)).toEqual({ state: "pending", blockNumber: BLOCK });
+    expect(decodeDemosCommittedInclusion(forms.committed)).toEqual({ state: "committed", blockNumber: BLOCK });
+    expect(decodeDemosCommittedInclusion({ ...forms.committed, checkedThroughBlock: BLOCK + 90 }))
+      .toEqual({ state: "committed", blockNumber: BLOCK });
+  });
+
+  it.each([...forms.withoutResult, { state: "included", blockNumber: 0 }])(
+    "takes %j, without the recorded result, at its inclusion",
+    (status) => {
+      expect(decodeDemosCommittedInclusion(status)).toEqual({ state: "committed", blockNumber: status.blockNumber });
+    },
+  );
+
+  it.each<[string, unknown]>([
+    ...Object.entries(unreadableInclusions(BLOCK)),
+    ["another state", nodeInclusionAnswer({ blockNumber: BLOCK }, { state: "failed" })],
+    ["an unknown member", nodeInclusionAnswer({ blockNumber: BLOCK }, { finality: "TEST" })],
+    ["a block number as text", { state: "included", blockNumber: String(BLOCK) }],
+    ["a negative block number", { state: "included", blockNumber: -1 }],
+    ["a missing block number", { state: "included" }],
+    ["a checked block as text", { state: "included", blockNumber: BLOCK, checkedThroughBlock: String(BLOCK) }],
+    ["a recorded result as text", nodeInclusionAnswer({ blockNumber: BLOCK }, { resultCommittedInBlock: String(BLOCK + 1) })],
+    ["a recorded result without the checked block", { state: "included", blockNumber: BLOCK, resultCommittedInBlock: BLOCK + 1 }],
+    ["a recorded result for the first block", nodeInclusionAnswer({ blockNumber: 0 })],
+    ["no object", null],
+    ["a list", [forms.committed]],
+  ])("cannot read %s", (_label, status) => {
+    expect(decodeDemosCommittedInclusion(status)).toBeNull();
+  });
 });
 
 describe("decodeDemosUnknownTransactionStatus", () => {

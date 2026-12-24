@@ -169,6 +169,7 @@ interface RecordedTransaction {
   hash: string;
   blockNumber: number;
   content: { from: string; to: string; data: unknown[] } & Record<string, unknown>;
+  signature: { type: string; data: string };
 }
 const RECORDED_HASH = "330dcf1dac0839ebc138d5e2a0db6db7b9567d769c8d4bd987b0d72d7d905918";
 const RECORDED_PAYER = "c0a58599ceaeba18f9c450133631cce4c45f4dc7a59c8026331504da3a913c2a";
@@ -180,12 +181,14 @@ const recorded = (): RecordedTransaction => structuredClone(node2.getTxByHash[RE
 /** The Demos stand-in signs, confirms and reads back the recorded transfer. */
 function answerWithRecordedTransfer() {
   setWalletAddress(`0x${RECORDED_PAYER}`);
-  const { content } = recorded();
+  const { content, signature } = recorded();
   // The wallet signs the post-fork wire amount as an OS string; the node's
-  // projection of the same send carries it as a number.
+  // projection of the same send carries it as a number. The signature is the
+  // recorded one, which the payer made over this hash.
   demosSdk.transfer.mockResolvedValue({
     hash: RECORDED_HASH,
     content: { type: "native", from: content.from, to: content.to, amount: "9500000000", nonce: RECORDED_NONCE, data: content.data },
+    signature,
   });
   demosSdk.confirm.mockResolvedValue({ response: { data: { transaction: { hash: RECORDED_HASH, content } } } });
   demosSdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: RECORDED_BLOCK });

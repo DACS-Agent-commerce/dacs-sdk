@@ -11,12 +11,12 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../src/dac
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { createAuthenticatedReceiptReader } from '../src/dacs/sr2-receipts.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
-import { nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeInclusionForms, nodeStorageAnswer, nodeTransactionAnswer, signedCreateContent, signedFromRecordedCreate, unprovedReferenceBlocks, unreadableInclusions } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const f = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
 const NOW = 1790000020000;
 const OPERATION_MS = 30000;
-const READ_MESSAGES = ['storage-program', 'getBlockByNumber', 'searchStoragePrograms', 'getTxByHash', 'getNetworkInfo'];
+const READ_MESSAGES = ['storage-program', 'getBlockByNumber', 'searchStoragePrograms', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo'];
 const clone = value => structuredClone(value);
 const writerOf = owner => 'did:demos:agent:' + owner.slice(2);
 // A node that reports the signatureDomain fork, not active: a bare-hash signature verifies.
@@ -51,6 +51,8 @@ function world({ projection = clone(f.valid), owner = f.owner, pins = f.pins } =
     block: { number: 7, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: 1790000010, ordered_transactions: [projection.hash] },
       validation_data: { TEST: 'single-node-observation', chainIdentity: f.pins.chainIdentity } },
     networkInfo: NETWORK_INFO,
+    // The node's transaction status, when it is not the one of `tx` with its result recorded.
+    status: null,
     pages: [[{ storageAddress: op.storageAddress, programName: op.programName }]],
     otherNatives: new Map(),
     nativeBytes: null,
@@ -75,6 +77,7 @@ function world({ projection = clone(f.valid), owner = f.owner, pins = f.pins } =
     else if (message === 'getBlockByNumber') value = data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: pins.chainIdentity, content: {} } : state.block;
     else if (message === 'searchStoragePrograms') value = state.pages[data.options.offset / 50] ?? [];
     else if (message === 'getTxByHash') value = state.tx;
+    else if (message === 'getTransactionStatus') value = state.status ?? nodeInclusionAnswer(state.tx);
     else if (message === 'getNetworkInfo') value = state.networkInfo;
     else throw new Error('TEST-unscripted-node-request');
     return new Response(JSON.stringify(body ? { result: 200, response: value } : value), { headers: { 'content-type': 'application/json' } });
@@ -181,6 +184,78 @@ test('the public receipt verifier preserves valid invalid and indeterminate verd
     assert.equal(await w.adapter().verifyReceipt(clone(input)), verdict, `private adapter: ${label}`);
     assert.equal(await w.reader().verifyReceipt(clone(input)), verdict, `public reader: ${label}`);
   }
+});
+
+const RESULT_PENDING = { code: 'indeterminate', message: 'the result of the including block is not recorded yet' };
+const STATUS_UNREADABLE = { code: 'indeterminate', message: 'the transaction status does not establish its inclusion' };
+const inBlock7 = nodeInclusionForms(7);
+
+// An order record whose signed CREATE was handed to the wallet and is not yet read back.
+function sentRecord() {
+  const w = richWorld();
+  const write = journal => w.adapter(journal).write({ logicalAddress: f.logical, artifact: clone(f.artifact), writer: w.writer,
+    artifactKind: w.op.metadata.artifactKind, transactionHash: w.projection.hash, receiptContentHash: w.op.metadata.contentHash });
+  const stages = async journal => (await journal.records()).map(record => record.stage);
+  return { w, write, stages, journal: createInMemoryDemosSr2Journal([{ ...retainedRecord(w), stage: 'authorization-issued' }]) };
+}
+
+test('an order record waits until the next block has recorded the result of its block, also after a restart', async () => {
+  const { w, write, stages, journal } = sentRecord();
+  w.state.status = inBlock7.pending;
+  await assert.rejects(write(journal), RESULT_PENDING);
+  assert.deepEqual(await stages(journal), ['authorization-issued'], 'the sent record stays as it was');
+  const restarted = createInMemoryDemosSr2Journal(await journal.records());
+  await assert.rejects(write(restarted), RESULT_PENDING);
+  w.state.status = inBlock7.committed;
+  assert.equal((await write(restarted)).transactionRef.value, w.projection.hash);
+  assert.deepEqual(await stages(restarted), ['verified']);
+  assert.deepEqual([...new Set(w.calls)].filter(message => !READ_MESSAGES.includes(message)), [], 'only reads reached the node');
+});
+
+test('an order record whose block disappears before its result is recorded is asked for again and counts in the block that includes it next', async () => {
+  const { w, write, stages, journal } = sentRecord(), { tx, block } = w.state;
+  w.state.status = inBlock7.pending;
+  await assert.rejects(write(journal), RESULT_PENDING);
+  Object.assign(w.state, { status: { state: 'unknown' }, tx: null, block: null });
+  await assert.rejects(write(journal), { code: 'indeterminate', message: 'transaction inclusion is not established' });
+  assert.deepEqual(await stages(journal), ['authorization-issued']);
+  Object.assign(w.state, { status: null, tx: { ...tx, blockNumber: 9 }, block: { ...block, number: 9 } });
+  assert.equal((await write(journal)).blockRef.height, '9');
+});
+
+test('an order record and its commitment read are not established by a status whose block numbers do not fit', async () => {
+  const cases = { ...unreadableInclusions(7), 'another including block': nodeInclusionAnswer({ blockNumber: 8 }) };
+  for (const [label, status] of Object.entries(cases)) {
+    const { w, write, stages, journal } = sentRecord();
+    w.state.status = status;
+    await assert.rejects(write(journal), STATUS_UNREADABLE, label);
+    assert.deepEqual(await stages(journal), ['authorization-issued'], label);
+    await assert.rejects(w.adapter().read(f.logical, { expectedWriter: w.writer, signedProjection: w.projection }), STATUS_UNREADABLE, label);
+  }
+});
+
+test('an order record counts at its inclusion on a node that does not report the recorded result', async () => {
+  for (const status of inBlock7.withoutResult) {
+    const { w, write, stages, journal } = sentRecord();
+    w.state.status = status;
+    await write(journal);
+    assert.deepEqual(await stages(journal), ['verified'], JSON.stringify(status));
+  }
+});
+
+test('a commitment receipt verifies only once the result of its block is recorded, and is open again when that block disappears', async () => {
+  const w = world(), options = { expectedWriter: w.writer, signedProjection: w.projection };
+  const { receipt } = await w.adapter().read(f.logical, options);
+  const verdicts = () => Promise.all([w.adapter(), w.reader()].map(reader => reader.verifyReceipt({ receipt, logicalAddress: f.logical, artifact: clone(f.artifact), ...options })));
+  w.state.status = inBlock7.pending;
+  assert.deepEqual(await verdicts(), ['indeterminate', 'indeterminate']);
+  await assert.rejects(w.adapter().read(f.logical, options), RESULT_PENDING);
+  w.state.status = inBlock7.committed;
+  assert.deepEqual(await verdicts(), ['valid', 'valid']);
+  w.state.block = null;
+  assert.deepEqual(await verdicts(), ['indeterminate', 'indeterminate'], 'the block is gone while the status still names it');
+  Object.assign(w.state, { status: { state: 'unknown' }, tx: null });
+  assert.deepEqual(await verdicts(), ['indeterminate', 'indeterminate'], 'the transaction is gone too');
 });
 
 test('the public source reader refuses an unregistered source and a mismatched endpoint before reading', async () => {

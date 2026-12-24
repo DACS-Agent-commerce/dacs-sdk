@@ -182,7 +182,7 @@ export async function startSdkChainFixture({ osDenominationActivated = true, net
         apply(tx);
         broadcasts.push({ hash: tx.hash, applied: true });
         if (faults.broadcastDropAfterApply) return req.socket.destroy();
-        return send(res, 200, { result: 200, response: JSON.stringify({ message: 'transaction accepted', hash: tx.hash }), require_reply: false, extra: null });
+        return send(res, 200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: blocks.length + 1, lastBlockNumber: blocks.length, published: true, hash: tx.hash, disposition: 'mempool' } });
       }
       return send(res, 200, { result: 400, response: 'unknown execute', require_reply: false, extra: null });
     }

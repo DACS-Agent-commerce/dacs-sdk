@@ -1,4 +1,6 @@
 import { createIdempotencyStore, createInMemorySettlementLog } from "../../src/rails/idempotency.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer, nodeInclusionForms, unreadableInclusions } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,7 +15,8 @@ import {
 // as `failed`. `createPayDemRail().settle()` must report success only when the
 // node's transaction record shows the exact prepared transfer executed.
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const PAYEE_HEX = "cd".repeat(32);
 const RECIPIENT = `0x${PAYEE_HEX}`;
 const TX_HASH = "85".repeat(32);
@@ -46,7 +49,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connectWallet = sdk.connectWallet;
     readonly getNetworkInfo = sdk.getNetworkInfo;
     readonly getTxByHash = sdk.getTxByHash;
-    readonly nodeCall = sdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? sdk.getNetworkInfo() : sdk.nodeCall(message, args);
     readonly transfer = sdk.transfer;
     readonly waitForNonce = sdk.waitForNonce;
 
@@ -152,7 +156,11 @@ beforeEach(() => {
   sdk.connect.mockResolvedValue(undefined);
   sdk.connectWallet.mockResolvedValue(undefined);
   sdk.getNetworkInfo.mockResolvedValue({
-    forks: { osDenomination: { activated: true } },
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
   });
   sdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => ({
     hash: TX_HASH,
@@ -169,6 +177,7 @@ beforeEach(() => {
       ],
       gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   }));
   sdk.confirm.mockImplementation(async (signed: {
     hash: string;
@@ -195,7 +204,7 @@ beforeEach(() => {
       },
     },
   }));
-  sdk.broadcast.mockResolvedValue({ result: 200, response: { hash: TX_HASH } });
+  sdk.broadcast.mockResolvedValue(nodeBroadcastAnswer(TX_HASH));
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: BLOCK });
   sdk.getTxByHash.mockImplementation(recordReturning(() => undefined));
   sdk.waitForNonce.mockResolvedValue(undefined);
@@ -291,7 +300,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     ).resolves.toEqual({
       ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
       failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+        blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: "cd".repeat(32), amountOs: AMOUNT_OS },
     });
     expect(sdk.getTxByHash).toHaveBeenCalledTimes(1);
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
@@ -521,7 +530,7 @@ describe("pay-dem reports ok only for an executed transfer (#338)", () => {
     await expect(settle(payDem)).resolves.toEqual({
       ...NOT_OK, errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
       failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-        blockNumber: BLOCK, payer: "ab".repeat(32), payee: "cd".repeat(32), amountOs: AMOUNT_OS },
+        blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: "cd".repeat(32), amountOs: AMOUNT_OS },
     });
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
@@ -645,6 +654,85 @@ describe("pay-dem node reads take time and are polled at the configured interval
   });
 });
 
+describe("pay-dem waits until the next block has recorded the result of the including block", () => {
+  const forms = nodeInclusionForms(BLOCK);
+  const waiting = () => createPayDemRail({
+    rpc: nodeUrl, secret: "test-secret", ...FAST, inclusionTimeoutMs: 20,
+  });
+
+  it("reads the transaction record only once the result is recorded", async () => {
+    sdk.nodeCall.mockResolvedValueOnce(forms.pending).mockResolvedValueOnce(forms.pending).mockResolvedValue(forms.committed);
+    sdk.getTxByHash.mockImplementation(async () => {
+      expect(statusReads()).toBe(3);
+      return broadcastRecord();
+    });
+
+    await expect(settle(await waiting())).resolves.toMatchObject({ ok: true, txHash: TX_HASH, blockNumber: BLOCK });
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the payment unknown and the payer held while the result is not recorded, and frees the payer once it is", async () => {
+    sdk.nodeCall.mockResolvedValue(forms.pending);
+    await expect(settle(await waiting())).resolves.toEqual(NOT_INCLUDED);
+    // Another rail for the same payer, as after a new `createPayDemRail`.
+    const second = await waiting();
+    const refused = expect(second.settle({ recipient: RECIPIENT, amount: AMOUNT_OS })).rejects.toThrow(/nothing was signed or broadcast/);
+    await vi.advanceTimersByTimeAsync(2_000);
+    await refused;
+    expect(sdk.getTxByHash).not.toHaveBeenCalled();
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+
+    sdk.nodeCall.mockResolvedValue(forms.committed);
+    await expect(settle(second)).resolves.toMatchObject({ ok: true });
+    expect(sdk.transfer).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not sign or send the payment again after a restart while the result is not recorded", async () => {
+    sdk.nodeCall.mockResolvedValue(forms.pending);
+    const log = createInMemorySettlementLog();
+    const settleOnce = async () => {
+      const settled = payDemSettle(await waiting(), {}, { store: createIdempotencyStore(log) })({
+        rail: "pay-dem", phase: "pay-dem", amount: "9.5", asset: "DEM",
+        payee: `did:demos:agent:${PAYEE_HEX}`, expectedPayee: PAYEE_HEX, jobId: "result-not-recorded", phaseIndex: 0,
+      }).then((value) => value, (error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(2_000);
+      return settled;
+    };
+    expect(await settleOnce()).toMatchObject({ ok: false, txHash: TX_HASH });
+    expect(await settleOnce()).toMatchObject({ message: expect.stringMatching(/refusing to resubmit/) });
+    expect(sdk.transfer).toHaveBeenCalledTimes(1);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(Object.entries(unreadableInclusions(BLOCK)))("keeps asking at a status with %s, and never reports a failure", async (_label, status) => {
+    sdk.nodeCall.mockResolvedValue(status);
+    await expect(settle(await waiting())).resolves.toEqual(NOT_INCLUDED);
+    expect(statusReads()).toBeGreaterThan(1);
+    expect(sdk.getTxByHash).not.toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(forms.withoutResult)("settles at the inclusion on a node that answers %j", async (status) => {
+    sdk.nodeCall.mockResolvedValue(status);
+    await expect(settle(await waiting())).resolves.toMatchObject({ ok: true, blockNumber: BLOCK });
+    expect(statusReads()).toBe(1);
+  });
+
+  it("settles in the block that includes the transfer next when its first block disappears", async () => {
+    const later = BLOCK + 2;
+    sdk.nodeCall
+      .mockResolvedValueOnce(forms.pending)
+      .mockResolvedValueOnce({ state: "unknown" })
+      .mockResolvedValueOnce(nodeInclusionForms(later).pending)
+      .mockResolvedValue(nodeInclusionForms(later).committed);
+    sdk.getTxByHash.mockImplementation(recordReturning((record) => { record.blockNumber = later; }));
+
+    await expect(settle(await waiting())).resolves.toMatchObject({ ok: true, blockNumber: later });
+    expect(statusReads()).toBe(4);
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("no failed or indeterminate execution causes another broadcast (#338)", () => {
   const request = {
     rail: "pay-dem",
@@ -690,12 +778,12 @@ describe("no failed or indeterminate execution causes another broadcast (#338)",
       ok: false,
       txHash: TX_HASH,
       chainId: "demos",
-      payer: "ab".repeat(32),
+      payer: SIGNER.publicKeyHex,
       payee: request.expectedPayee,
       ...(_case === "a failed record" ? {
         errorClass: "permanent", blockNumber: BLOCK, txRefKind: "demos",
         failureProof: { kind: "demos-failed-record", txHash: TX_HASH, nonce: NONCE,
-          blockNumber: BLOCK, payer: "ab".repeat(32), payee: request.expectedPayee, amountOs: AMOUNT_OS },
+          blockNumber: BLOCK, payer: SIGNER.publicKeyHex, payee: request.expectedPayee, amountOs: AMOUNT_OS },
       } : {}),
     };
     const first = settleOnce(request);
