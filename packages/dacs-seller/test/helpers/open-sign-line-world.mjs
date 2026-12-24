@@ -49,9 +49,9 @@ export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(di
  * `operator(request)` answers its holds (a hold fails the start's test when none is given), `decided(accepted)` runs after each
  * decision, payment evidence's included, before the wallet hears it, `gateAnswered(request)` once the sign gate has answered an operator's
  * answer, `script(node)` runs on the scripted node before the wallet session reads it, and `stopped` is the host's stop check. Resolves
- * `{ world, session, node, policy, records(job), agree(job), pay(job), publish(record, options), payEvidence(job), sent() }`: `agree`
- * and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, and `sent()` lists
- * the artifact kind of each CREATE the node was sent.
+ * `{ world, session, node, policy, records(job), agree(job), pay(job), publish(record, options), payEvidence(job), sent(), stop() }`:
+ * `agree` and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, `sent()` lists
+ * the artifact kind of each CREATE the node was sent, and `stop()` closes the seller and gives its lock back, for a later start in this test.
  */
 export async function openSignLineWorld(t, files, { open = false, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
   const signer = await mnemonicSigner(), purchases = new Map(), state = { pin: null };
@@ -91,7 +91,7 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, n
     return journal.ensureEvidence({ ...evidenceInputFor(signer.claim, job), expectedJournalId: journal.journalId, authorize: () => true });
   };
   return { world, session, node, policy, records, agree, pay, payEvidence, publish: (record, options) => publish(world, record, options),
-    sent: () => node.broadcasts.map((tx) => tx.content.data[1].metadata.artifactKind) };
+    sent: () => node.broadcasts.map((tx) => tx.content.data[1].metadata.artifactKind), stop: async () => { await world.stages.close(); world.lock.release(); } };
 }
 
 /**

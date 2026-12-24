@@ -77,14 +77,41 @@ for (const [cut, where] of [['after-key', 'after its key signed and before the s
   });
 }
 
-// Adds `record` to the wallet's history in the files a killed process left, through the client's own journal.
-async function plantRecord({ directory }, record) {
+// Runs `work` on the wallet's journal in the files a killed process left, through the client's own journal.
+async function withJournal({ directory }, work) {
   const lock = await acquireSellerStateLock(directory), journal = openDurableWalletJournal({ path: join(directory, COMPOSITION_JOURNAL), mode: 'open' });
-  try {
-    const key = `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${record.passId}/${record.state}`;
-    await journal.withOwnedOrAcquiredLane(record.lane, () => journal.appendUnderLock(record.lane, key, record));
-  } finally { journal.close(); lock.release(); }
+  try { return await work(journal); } finally { journal.close(); lock.release(); }
 }
+const plantRecord = (files, record) => withJournal(files, (journal) => {
+  const key = `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${record.passId}/${record.state}`;
+  return journal.withOwnedOrAcquiredLane(record.lane, () => journal.appendUnderLock(record.lane, key, record));
+});
+// The states the history has of the wallet's writes, each once.
+const savedStates = (files) => withJournal(files, async (journal) => [...new Set((await journal.entries()).filter(([key]) => key.startsWith('eb/')).map(([, { state }]) => state))].sort());
+
+for (const [cut, where, kind, artifactKind, received] of [
+  ['sending', 'once its send was saved as started, before the first byte', 'delivery', 'Deliverable', 0],
+  ['sent', 'right after its send', 'commitment', 'FinalityCommitmentRecord', 1],
+]) test(`a seller process killed ${where} leaves a history that shows the send, and the ${artifactKind}'s sign line and wallet-asked line stay open at every later start and at any height, with nothing signed on that number`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), told = stderrOf(t);
+  await killedSeller(t, files, cut, kind);
+  assert.equal(JSON.parse(readFileSync(files.stateFile, 'utf8')).broadcasts.length, received, 'what the node received');
+  assert.deepEqual(await savedStates(files), ['confirm-acknowledged', 'confirm-started', 'dispatch-started', 'signed']);
+  const [line] = openLines(files.directory), signatures = await spyTransactionSignatures(t.mock);
+  assert.deepEqual([line.artifactKind, line.walletAsked, line.referenceBlock], [artifactKind, true, 1]);
+  // The node shows neither the write nor a use of its number, and far more blocks than a proof reads.
+  for (const head of [12, 10_000]) {
+    const seller = await openSignLineWorld(t, files, { open: true, script: (node) => replyTo(node, 'getLastBlockNumber', () => jsonResponse(ok(head))) });
+    await assert.rejects(writeKind(seller, 'commitment', JOBS[1]), { code: 'indeterminate', message: /requires readback \(pending\)/ }, 'the send is not decided, so no other write is made');
+    await (kind === 'delivery' ? seller.pay(JOBS[0]) : seller.agree(JOBS[0]));
+    await assert.rejects(seller.world.options.approve(line.request), { code: 'approval_refused', reason: 'sign-authorization-open' });
+    assert.deepEqual([signatures.length, seller.sent().length], [0, received], 'nothing is signed or sent');
+    await seller.stop();
+  }
+  assert.deepEqual(told().map(({ reason, reservationId }) => [reason, reservationId]), [['wallet-asked', line.reservationId], ['wallet-asked', line.reservationId]]);
+  const { signed, asked, ended } = signLines(files.directory);
+  assert.deepEqual([signed.map(({ reservationId }) => reservationId), asked.map(({ reservationId }) => reservationId), ended], [[line.reservationId], [line.reservationId], []], 'both lines are as they were');
+});
 
 test('a record of the wallet\'s history that cannot be judged keeps a never-signed line open, and the operator is told that the history is the reason', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
   const files = sellerFiles(t), told = stderrOf(t);
