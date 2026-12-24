@@ -39,9 +39,9 @@ import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.
 import { AnchorWaitError } from "./AnchorWaitError.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
-import { DEMOS_OS_PER_DEM } from "./demosRecordBalance.js";
 import {
   assertDemosConfirmedWriteFee,
+  DEMOS_OS_PER_DEM,
   readDemosWriteFunds,
   verifyDemosSignedWriteOs,
 } from "./demosWriteOsDenomination.js";

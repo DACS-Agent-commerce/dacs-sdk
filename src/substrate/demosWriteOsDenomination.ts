@@ -12,8 +12,9 @@ import {
   isCanonicalOsText,
   requireOsDenominationActive,
 } from "../internal/osDenomination.js";
-import { DEMOS_OS_PER_DEM } from "./demosRecordBalance.js";
 
+export const DEMOS_OS_PER_DEM = 1_000_000_000n;
+/** A record costs 1 DEM for each started chunk of its JSON, and 1 DEM of gas. */
 const STORAGE_FEE_CHUNK_BYTES = 10_240;
 const GAS_DEM = 1n;
 
