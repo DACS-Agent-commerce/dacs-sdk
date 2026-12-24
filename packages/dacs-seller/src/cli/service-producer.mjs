@@ -100,18 +100,27 @@ function asyncModuleRefused(cause) {
   { field: 'service.modulePath', cause });
 }
 
-// Measures both sample purchases with `probeSize` on the sample Listing. An async module is always refused; other sample
-// errors or differing sample sizes fall back to `declared` when configured.
+function invalidReportRefused(cause) {
+  return Object.assign(new OperationError('service_report_invalid',
+    `the text module returned a report that cannot be published: it must be non-empty plain text, and the whole report at most ${MAX_STORAGE_ARTIFACT_BYTES} bytes`),
+  { field: 'service.modulePath', cause });
+}
+
+// Measures both sample purchases with `probeSize` on the sample Listing. A module that is async or returns an unpublishable
+// report is always refused; a sample the module itself refuses, or differing sample sizes, fall back to `declared` when configured.
 function measureSamples(config, sellerClaim, version, produce, probeSize, declared) {
   const sizes = [];
+  let refused = null;
   for (const sample of SAMPLE_PURCHASES) {
     const input = samplePurchaseInput(config, sellerClaim, version, sample, probeSize);
     try { sizes.push(Buffer.byteLength(canonicalize(produce(input)), 'utf8')); } catch (cause) {
       if (cause?.code === 'deliverable_producer_async') throw asyncModuleRefused(cause);
-      if (declared !== undefined) return { status: 'fallback', size: declared };
-      throw sizeRequired('sample-refused', 'cannot determine a single report size because the text module refused a sample purchase; set service.expectedSizeBytes in seller.json', cause);
+      if (cause?.code === 'deliverable_report_invalid') throw invalidReportRefused(cause);
+      refused ??= { cause };
     }
   }
+  if (refused && declared !== undefined) return { status: 'fallback', size: declared };
+  if (refused) throw sizeRequired('sample-refused', 'cannot determine a single report size because the text module refused a sample purchase; set service.expectedSizeBytes in seller.json', refused.cause);
   if (sizes.every((size) => size === sizes[0])) return { status: 'equal', size: sizes[0] };
   if (declared !== undefined) return { status: 'fallback', size: declared };
   throw sizeRequired('size-varies', 'cannot determine a single report size because the report\'s size changes from purchase to purchase; set service.expectedSizeBytes in seller.json');
@@ -120,8 +129,9 @@ function measureSamples(config, sellerClaim, version, produce, probeSize, declar
 /**
  * Works out the canonical report size for `config` at `version`, using an already-loaded `produce` for `text-module` or
  * `purchasedReportSize` for `fixed-text`. For `text-module`, samples two distinct purchases that reach no store, network or
- * signature. Throws SellerConfigError for an out-of-range size, `service_module_async` when the module returns a Promise (even
- * when `service.expectedSizeBytes` is set), `service_report_size_required` when sample sizes differ or a sample fails without
+ * signature. Throws SellerConfigError for an out-of-range size, `service_module_async` when the module returns a Promise and
+ * `service_report_invalid` when it returns a report that cannot be published (both even when `service.expectedSizeBytes` is
+ * set), `service_report_size_required` when sample sizes differ or a sample fails without
  * `service.expectedSizeBytes`, and `service_report_size_mismatch` naming both numbers when declared and worked-out sizes differ.
  */
 export function resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes: knownSize } = {}) {

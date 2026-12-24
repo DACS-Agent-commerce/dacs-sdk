@@ -1065,6 +1065,11 @@ test('doctor fails a confirmed Listing with a missing or mismatched report size 
 
   writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: varyingMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
   assert.equal(await listingShown(modWorld), 'PASS');
+
+  const largeMod = join(modWorld.parent, 'doctor-large.mjs');
+  writeFileSync(largeMod, "export default () => 'x'.repeat(17_000);\n");
+  writeConfig(modWorld.dataDirectory, { ...modWorld.config, service: { kind: 'text-module', modulePath: largeMod, expectedSizeBytes: modWorld.built.listing.offering.deliverable.expectedSizeBytes } });
+  assert.equal(await listingShown(modWorld), 'FAIL service_report_invalid{service.modulePath}');
 });
 
 test('a configured publicOrigin or represented term that differs from the authenticated published Listing fails doctor with listing_terms_differ naming it', async (t) => {

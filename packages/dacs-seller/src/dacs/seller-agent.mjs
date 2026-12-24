@@ -729,6 +729,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const withheldKind = async (jobId, artifactKind) => {
     try { return (await nativeArtifactAnchor.withheldCreates({ jobId })).some((candidate) => candidate.artifactKind === artifactKind); } catch { return false; }
   };
+  // The deliverable check before an unused commitment resume. A CREATE proven never sent is refused while the report is wrong, before
+  // the resume is taken, so its proof stays unused. Otherwise (also after a failed read) it may have been sent: only the operator is told.
+  async function checkDeliverableBeforeResume(jobId, agreement) {
+    if (!nativeProfile || !deliverableProducer || !unusedResumeFor(COMMITMENT_PATHS)) return;
+    const neverSent = await withheldKind(jobId, 'FinalityCommitmentRecord');
+    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: !neverSent }); } catch (error) { if (neverSent) throw refuseResume(error); }
+  }
   // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
   // A job whose settlement credit is contested keeps its own failure: no resume can send for it.
   async function withheldAnswer(path, jobId, result, admission) {
@@ -1380,6 +1387,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!noLocalWrites) persist(session);
     // An explicit resume this execution holds sends a withheld commitment CREATE, which the readback below reads; a refusal leaves here.
     if (!noLocalWrites && nativeArtifactAnchor && session.commitmentPublishAsked && !session.commitment && !session.signatureCommitmentHeld) {
+      await checkDeliverableBeforeResume(jobId, agreement);
       try {
         await resumeWithheldCreate({ paths: COMMITMENT_PATHS, logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord',
           currentAuthorization: commitmentCreatePass(jobId, session).currentAuthorization });

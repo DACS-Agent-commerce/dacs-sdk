@@ -167,8 +167,10 @@ For `text-module`, `listing publish` loads the module and builds the full report
 sample purchases using the Listing's terms; when all sample sizes match, that size is
 used automatically. The module must return a report of the same size for every
 purchase. A module whose default export returns a Promise is refused
-(`service_module_async`), even when `service.expectedSizeBytes` is set. When sample
-sizes differ or the module refuses a sample for another reason, `listing publish` stops
+(`service_module_async`), and so is one that returns a report that cannot be published
+because it is too large, empty or not plain text (`service_report_invalid`), even when
+`service.expectedSizeBytes` is set. When sample
+sizes differ or the module itself refuses a sample purchase, `listing publish` stops
 before signing and asks for the optional `service.expectedSizeBytes` member in
 `seller.json`. If `service.expectedSizeBytes` is set and the worked-out size differs,
 `listing publish` refuses and names both numbers (`service_report_size_mismatch`).
@@ -178,9 +180,12 @@ sample purchases that nobody made. The module is also called once for each new p
 before the seller signs its Agreement and again before the seller signs its first
 commitment (ordinary or early), and a differing size or failure refuses that purchase
 (`deliverable_unavailable`); a real purchase may call it again at delivery. Once a
-commitment is already signed or possibly signed, the seller never refuses it and instead
+commitment is already sent or possibly sent, the seller never refuses it and instead
 logs an operator diagnostic once per failure state so the module can be corrected and the
-open order delivered.
+open order delivered. A commitment that was signed but provably never sent is checked
+again before a buyer's explicit resume sends it: while the report is wrong the resume is
+refused (`seller_stopped`, cause `deliverable_unavailable`) and not used up, so the buyer
+can ask again once the module is corrected.
 The module must therefore have no side effects: it saves no order, uses up no licence
 and makes no network call. It returns its text synchronously, and the same text each
 time it is called for the same purchase. A module whose size changes between commitment
@@ -189,7 +194,7 @@ order stays open until the module is corrected.
 
 When the configured text or module no longer gives the size the published Listing
 declares, `doctor` and `start` refuse with `listing_expected_size_mismatch` (or, for a
-`text-module`, `service_module_async` or one of the two `service_report_size_` codes) and
+`text-module`, `service_module_async`, `service_report_invalid` or one of the two `service_report_size_` codes) and
 `hint: restore-published-service`. First restore the text or module this Listing was
 published with and start again, so that open orders can be delivered. Use a new
 `listingId` only for new sales: `listing publish` never replaces a published Listing.
@@ -2130,7 +2135,9 @@ it, then publish with a new `listingId`), `service_report_size_required` (a `tex
 service whose report size could not be worked out from samples needs
 `service.expectedSizeBytes` in `seller.json`), `service_report_size_mismatch`
 (declared `service.expectedSizeBytes` differs from the worked-out report size,
-naming both `declaredBytes` and `measuredBytes`), `listing_pin_capacity` (32 published Listings),
+naming both `declaredBytes` and `measuredBytes`), `service_report_invalid` (the
+`text-module` returned a report that cannot be published, for example one that is too
+large), `listing_pin_capacity` (32 published Listings),
 `listing_too_large{unsignedBytes, signedBytes, limitBytes}` (the signed Listing
 would not fit one storage CREATE; nothing was stored, signed or sent, so shorten
 the Listing's text in seller.json and run the command again),

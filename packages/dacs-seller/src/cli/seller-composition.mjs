@@ -418,7 +418,7 @@ const RESTORE_SERVICE_ADVICE = 'restore the text or module this Listing was publ
 // The report size of the loaded `text-module`; a size refusal of a published Listing also says to restore its module.
 function publishedModuleSize(config, sellerClaim, version, produce, expectedSizeBytes) {
   try { return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes }); } catch (error) {
-    if (['service_report_size_required', 'service_report_size_mismatch', 'service_module_async'].includes(error?.code)) error.hint = 'restore-published-service';
+    if (['service_report_size_required', 'service_report_size_mismatch', 'service_module_async', 'service_report_invalid'].includes(error?.code)) error.hint = 'restore-published-service';
     throw error;
   }
 }

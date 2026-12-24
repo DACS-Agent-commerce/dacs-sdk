@@ -4,7 +4,7 @@
 import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -121,6 +121,59 @@ test('an ordinary commitment request or recovery that finds its CREATE withheld 
   r.clock.advance(PAST_LEASE_MS);
   const after = await r.commit(jobId);
   assert.deepEqual([after.status, after.body.error], [503, 'operation_uncertain'], 'an earlier possible broadcast is not answered as withheld');
+});
+
+// A produced report text the test can change to one of another size, and the operator lines about `jobId`'s report, each with the proofs used by then.
+function changingReport(t, jobId) {
+  const report = { text: 'TEST report', lines: [], proofs: () => 0 };
+  const { write } = fs;
+  t.mock.method(fs, 'write', (fd, line, done, ...rest) => {
+    if (fd !== 2) return write.call(fs, fd, line, done, ...rest);
+    if (String(line).startsWith('seller-deliverable:') && String(line).includes(jobId)) report.lines.push({ line: String(line), proofs: report.proofs() });
+    if (typeof done === 'function') setImmediate(done);
+  });
+  return report;
+}
+
+test('an explicit resume of a commitment CREATE proven never sent is refused while the report size is wrong and keeps its proof unused; once the report is corrected a resume sends the identical CREATE once', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(30), report = changingReport(t, jobId);
+  const r = await resumeHostWorld(t, { producedText: () => report.text });
+  const retained = await withheldAfterRestart(r, jobId);
+  const before = r.effects();
+  report.text = 'TEST report of another size';
+  const refused = await r.commit(jobId, { resume: true });
+  await assertRefusedBeforeRegister(r, jobId, refused, 'deliverable_unavailable', before, { consumed: false });
+  assert.equal(report.lines.length, 1, 'the operator is told once');
+  assert.match(report.lines[0].line, /"detail":"size-mismatch"/);
+  assert.ok(!refused.body.message.includes('another size'), 'the buyer sees no module text');
+
+  report.text = 'TEST report';
+  r.clock.advance(PAST_LEASE_MS);
+  await assertWithheld(r, jobId, await r.commit(jobId));
+  r.clock.advance(PAST_LEASE_MS);
+  await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
+});
+
+test('an explicit resume of a commitment CREATE that may have been sent is not refused for a wrong report size: the operator is told before the resume uses its proof, and nothing is sent again', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(31), report = changingReport(t, jobId);
+  const r = await resumeHostWorld(t, { producedText: () => report.text });
+  await withheldAfterRestart(r, jobId);
+  report.proofs = () => r.ledgerFiles().length;
+  const lose = r.world.addReply((row) => (row.body?.params?.[0]?.extra === 'broadcastTx' ? Promise.reject(new Error('TEST the broadcast answer was lost')) : undefined));
+  const lost = await r.commit(jobId, { resume: true });
+  lose();
+  assert.equal(lost.body.error, 'operation_uncertain', JSON.stringify(lost.body));
+  assert.equal(await r.eligibility(jobId), 'earlier-possible');
+  const before = r.effects(), proofs = report.proofs();
+  report.text = 'TEST report of another size';
+  r.clock.advance(PAST_LEASE_MS);
+  const answer = await r.commit(jobId, { resume: true });
+  assert.notEqual(answer.body.cause, 'deliverable_unavailable', JSON.stringify(answer.body));
+  assert.equal(r.ledgerHas(answer.proof), true, 'the resume went on and used its proof');
+  assert.deepEqual(r.effects(), before, 'nothing was confirmed or sent again');
+  assert.equal(report.lines.length, 1, 'the operator is told once');
+  assert.match(report.lines[0].line, /correct the service module.*"detail":"size-mismatch"/);
+  assert.equal(report.lines[0].proofs, proofs, 'the operator was told before the resume used its proof');
 });
 
 test('a refusal raised before the reopen registers answers 503 seller_stopped with the original code as its cause and leaves the attempt open and the CREATE eligible; a failure after registration, a purchase hold re-applied at the reopen hook point, answers 503 operation_uncertain and leaves the CREATE never-transmitted', RESUME_TEST, async (t) => {

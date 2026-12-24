@@ -218,6 +218,29 @@ test('whole purchases with vet record addresses and agreed deliverable hash deli
   });
 });
 
+test('a module that returns a report that cannot be published is refused before publish and start, also with a declared size', async (t) => {
+  const dir = tempModuleDir(t);
+  const configFor = (config, modulePath, declared) => ({ ...config, service: { kind: 'text-module', modulePath, ...(declared ? { expectedSizeBytes: 592 } : {}) } });
+  const refused = (error) => error?.code === 'service_report_invalid' && error.field === 'service.modulePath' && !/expectedSizeBytes/.test(error.message);
+  const refuses = "if (agreement.jobId.endsWith('000001')) throw new Error('TEST refuses the first sample');";
+  const cases = { large: "return 'x'.repeat(17_000);", 'one-byte-over': "return 'x'.repeat(16_384);", empty: "return '';", number: 'return 7;', nothing: '', second: `${refuses} return 'x'.repeat(17_000);` };
+  for (const [name, body] of Object.entries(cases)) {
+    const modulePath = join(dir, `${name}.mjs`);
+    writeFileSync(modulePath, `export default ({ agreement }) => { ${body} };\n`);
+    for (const declared of [true, false]) {
+      await assert.rejects(resolveServiceReportSize(configFor(completeConfig('/x'), modulePath, declared), SELLER_CLAIM, 1), refused, `${name}, declared size: ${declared}`);
+    }
+  }
+  const world = await purchaseWorld(t, { config: (config) => configFor(config, join(dir, 'large.mjs'), true) });
+  await assert.rejects(world.start(), (error) => refused(error) && error.hint === 'restore-published-service');
+  assert.equal(world.node.broadcasts.length, 0, 'nothing broadcast when start refuses');
+
+  // The declared size still counts when the module itself refuses the samples.
+  const refusing = join(dir, 'refusing.mjs');
+  writeFileSync(refusing, "export default () => { throw new Error('TEST refuses every sample'); };\n");
+  assert.equal(await resolveServiceReportSize(configFor(completeConfig('/x'), refusing, true), SELLER_CLAIM, 1), 592);
+});
+
 test('a date-dependent module whose size differs at proposal time is refused before signing the Agreement', async (t) => {
   const dir = tempModuleDir(t);
   const modulePath = join(dir, 'date-size.mjs');

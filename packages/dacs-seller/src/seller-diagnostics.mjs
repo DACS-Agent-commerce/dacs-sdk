@@ -34,7 +34,7 @@ const DIAGNOSTIC_CODES = new Set([
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
-  'listing_expected_size_mismatch', 'service_report_size_required', 'service_report_size_mismatch', 'service_module_async',
+  'listing_expected_size_mismatch', 'service_report_size_required', 'service_report_size_mismatch', 'service_module_async', 'service_report_invalid',
   // Pre-sign deliverable check refusal (dacs/seller-agent.mjs).
   'deliverable_unavailable',
   // The operator's approval files and abort requests (cli/approval-channel.mjs), and a write whose approval no longer holds.
