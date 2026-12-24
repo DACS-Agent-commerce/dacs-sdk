@@ -70,6 +70,9 @@ export function confirmationTransaction(data) {
   return rig || (tx !== null && typeof tx === 'object' && !Array.isArray(tx) && !Object.hasOwn(tx, 'attrs')) ? tx : null;
 }
 
+/** Whether the node took the broadcast write `hash` into its pool, by the node's whole `answer`; false for every other answer, whose outcome is unknown. */
+export { broadcastTaken } from './payload-helpers.mjs';
+
 /** Makes the context of a job pass for `effectPass({..., context})`; see `pass-context.mjs`. */
 export { passContext } from './pass-context.mjs';
 /** The key-free Agreement relay view and pure public Agreement profile; see `keyless-agreement-transport.mjs`. */

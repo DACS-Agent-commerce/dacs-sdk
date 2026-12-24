@@ -1,6 +1,7 @@
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
 import { rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce } from '@kynesyslabs/dacs/substrate';
+import { broadcastTaken } from '@kynesyslabs/dacs-client/node-wallet';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 
 export { rpcEnvelope, storageWriteAccountNonce };
@@ -30,20 +31,6 @@ export function storageWriteIdentityMatches(block) {
 }
 
 const blockNumber=value=>Number.isSafeInteger(value) && value>=0;
-
-const isPlainObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
-
-// Whether the node took the broadcast write `hash` into its pool. The client package's embedded-wallet/sdk-provider.mjs holds the
-// same text of this function and its two helpers and says what it is; that package has no entry this one could import it from.
-function broadcastTaken(answer, hash) {
-  if (!isPlainObject(answer) || answer.result !== 200) return false;
-  const { response, extra } = answer;
-  if ([answer, response, extra].some(reportsFailure)) return false;
-  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
-  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
-  return others.every((value) => value === hash);
-}
 
 export function classifyStorageWriteSubmission(answer, hash) {
   // In production mode a current node that is not a staked validator refuses

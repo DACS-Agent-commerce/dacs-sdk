@@ -235,16 +235,15 @@ test('a mempool broadcast reply is accepted only when it names the hash that was
  assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'unknown');
  assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'unknown');
 });
-test('both packages hold one definition of a taken write and the same storage write recovery',()=>{
+test('both packages use one definition of a taken write and the same storage write recovery',()=>{
  const read=path=>readFileSync(new URL(path,import.meta.url),'utf8'),file='src/devnet-demo/storage-write-recovery.mjs';
- const own=read(`../${file}`),client=read(`../../dacs-client/${file}`),wallet=read('../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs');
- const definition=source=>['isPlainObject','reportsFailure','broadcastTaken'].map(name=>source.match(new RegExp(`^(?:const ${name} = .+;|function ${name}\\([\\s\\S]*?^\\})$`,'m'))?.[0]);
- assert.deepEqual(definition(own).map(part=>typeof part),['string','string','string']);assert.deepEqual(definition(own),definition(wallet));
+ const own=read(`../${file}`),client=read(`../../dacs-client/${file}`);
+ assert.match(own,/^import \{ broadcastTaken \} from '@kynesyslabs\/dacs-client\/node-wallet';$/m);
  assert.match(client,/^import \{ broadcastTaken \} from '\.\.\/wallet\/payload-helpers\.mjs';$/m);
- // Beside that definition this copy has only the kit's check before a signature, and the import of it.
+ // Beside its import this copy has only the kit's check before a signature, and the import of it.
  const kitCheck="{assertKitOperationAdmitted('storageWriteRpcSigner');return ",code=source=>source.split('\n').filter(line=>!/^(import|\/\/)/.test(line)).join('\n').replace(/\n{2,}/g,'\n');
  assert.equal(own.split(kitCheck).length,2);
- assert.equal(code(definition(own).reduce((source,part)=>source.replace(part,''),own).replace(kitCheck,'').replace(".toString('hex')}`;} : null;",".toString('hex')}` : null;")),code(client));
+ assert.equal(code(own.replace(kitCheck,'').replace(".toString('hex')}`;} : null;",".toString('hex')}` : null;")),code(client));
 });
 test('a node that is not a staked validator answers a definite refusal, never an acceptance',()=>{
  const hash='a'.repeat(64),reply=notValidatorReply();

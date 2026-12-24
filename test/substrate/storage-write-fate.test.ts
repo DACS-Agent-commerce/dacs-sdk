@@ -376,7 +376,7 @@ describe("shared storage-write fate proof module", () => {
     expect(over.asked).not.toContain("getTransactionStatus");
     expect(over.asked).not.toContain("getTxByHash");
     expect(over.asked.filter((message) => message === "getBlockByNumber")).toHaveLength(17);
-    expect(over.asked.slice(-2)).toEqual(["getAddressNonce", "getNetworkInfo"]);
+    expect(over.asked.slice(-3)).toEqual(["getAddressNonce", "getLastBlockNumber", "getNetworkInfo"]);
 
     const missing: Record<string, Record<string, unknown>> = {
       "the window is not over": { head: END - 1 },

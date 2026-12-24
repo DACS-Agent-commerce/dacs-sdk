@@ -77,7 +77,8 @@ export async function initHistory(path, io = DEFAULT_HISTORY_IO) {
 
 function parseEffectRecord(text, seq, lane) {
   let record;
-  try { record = readEvidence(JSON.parse(text)); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = JSON.parse(text); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = readEvidence(record); } catch (cause) { throw unavailable(`record ${seq} of lane ${lane} belongs to another network profile`, cause); }
   const hasText = (field) => typeof record?.[field] === 'string' && record[field].length > 0;
   // RegExp.test coerces its argument, so a one-element array would pass as its string: require strings first.
   const matches = (pattern, field) => typeof record[field] === 'string' && pattern.test(record[field]);
