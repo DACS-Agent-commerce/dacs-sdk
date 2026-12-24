@@ -319,6 +319,35 @@ test('a signature of the operation of an asked line that was sent, or that is no
   }
 });
 
+test('the wallet, the account number and the reference block of a confirmed write are read from its signed bytes, and one that is missing, unreadable or different from the line in any saved record of its operation keeps the line held at any height, with no block read for it', async (t) => {
+  const confirmed = ['confirm-started', 'confirm-unknown'], operation = 'TEST-operation-delivery', { address: other } = walletKey();
+  // Each saves what the history holds of the operation; the second item is the reason the line stays open for.
+  for (const [label, save, reason = 'wallet-asked'] of [
+    ['another wallet', (seller) => seller.saveSigned(seller.ownWrite((content) => { content.from = other; }), operation, confirmed)],
+    ['no reference block', (seller) => { const tx = seller.ownWrite(); delete tx.content.reference_block; seller.saveSigned(tx, operation, confirmed); }],
+    ['a reference block that is no number', (seller) => { const tx = seller.ownWrite(); tx.content.reference_block = String(REFERENCE_BLOCK); seller.saveSigned(tx, operation, confirmed); }],
+    ['another block in the bytes than in the columns beside them', (seller) => {
+      seller.saveSigned(seller.ownWrite((content) => { content.reference_block = REFERENCE_BLOCK + 1; }), operation, confirmed);
+      for (const [, record] of seller.history) Object.assign(record, { nonce: NONCE, referenceBlock: REFERENCE_BLOCK, reference_block: REFERENCE_BLOCK });
+    }],
+    ['a second signature for another block', (seller) => { seller.saveSigned(seller.ownWrite(), operation, confirmed); seller.saveSigned(seller.ownWrite((content) => { content.reference_block = REFERENCE_BLOCK + 1; }), operation, []); }],
+    ['a second signature at another number', (seller) => { seller.saveSigned(seller.ownWrite((content) => { content.nonce = NONCE + 1; }), operation, []); seller.saveSigned(seller.ownWrite(), operation, confirmed); }],
+    ['no account number', (seller) => { const tx = seller.ownWrite(); delete tx.content.nonce; seller.saveSigned(tx, operation, confirmed); }, 'history-unreadable'],
+    ['no signed bytes', (seller) => { seller.saveSigned(seller.ownWrite(), operation, confirmed); seller.history.shift(); }, 'history-unreadable'],
+    ['bytes that are not the ones the record names', (seller) => { seller.saveSigned(seller.ownWrite(), operation, confirmed); seller.history[0][1].bytes = Buffer.from(JSON.stringify(seller.otherWrite())).toString('base64'); }, 'history-unreadable'],
+  ]) {
+    const seller = await closedSeller(t);
+    seller.chain.head = OVER_AT * 100;
+    seller.chain.reads.length = 0;
+    save(seller);
+    assert.deepEqual(await seller.reconcile(), { released: [], held: [reason] }, label);
+    assert.deepEqual([(await seller.line()).outcome, await numberFree(seller), seller.chain.reads], [null, false, []], label);
+    seller.history.length = 0;
+    seller.saveSigned(seller.ownWrite(), operation, confirmed);
+    await assertEnds(seller);
+  }
+});
+
 // The lines another entry of the wallet, for order JOBS[1], has in the ledger: `named` are the members of its request's content.
 const besideLines = (seller, { named = {}, asked = false, retained = false } = {}) => {
   const request = structuredClone(seller.requestOf({ job: JOBS[1], ...(retained ? { artifactKind: 'SettlementEvidence', phase: 'pay-dem' } : {}) })), reservationId = randomUUID();
