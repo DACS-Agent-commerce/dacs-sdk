@@ -152,6 +152,8 @@ test('inside the 5 s gap after signed 409 peer_request_replayed nothing is sent,
   for (const route of [COMMITMENTS, PAYMENTS]) {
     await t.test(route, async (t) => {
       const b = await delegatedBuyerWorld(t, { paid: true });
+      // The seller's payment work moves the clock past the first ask's gap, so the payment's gap is the one after its second ask.
+      const asks = route === COMMITMENTS ? 1 : 2;
       let p;
       if (route === COMMITMENTS) {
         const planned = await plannedPaidPurchase(b);
@@ -162,21 +164,24 @@ test('inside the 5 s gap after signed 409 peer_request_replayed nothing is sent,
         p = await approvedPaidPurchase(b);
         b.changeNext(PAYMENTS, refusing(b, 409, 'peer_request_replayed'));
         await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
-      }
-      const [[firstId]] = entriesOn(b, p, route), signatures = b.signatures();
-      const due = protocolOf(b, p).sellerRequests[sessionRequestKey(firstId)].sentAt + REASK_GAP_MS;
-
-      await p.call('protocolRecheck');
-      if (due - 1 > b.now()) {
-        b.advanceBoth(due - 1 - b.now());
+        b.changeNext(PAYMENTS, refusing(b, 409, 'peer_request_replayed'));
+        b.advanceBoth(REASK_GAP_MS);
         await p.call('protocolRecheck');
       }
-      assert.deepEqual([b.commandSends(route).length, entriesOn(b, p, route).length, b.signatures()],
-        [1, 1, signatures], 'nothing is saved or sent inside the 5 s gap');
+      const signatures = b.signatures(), { requestId } = b.commandSends(route).at(-1);
+      assert.equal(b.commandSends(route).length, asks);
+      const due = protocolOf(b, p).sellerRequests[sessionRequestKey(requestId)].sentAt + REASK_GAP_MS;
 
-      b.advanceBoth(Math.max(0, due - b.now()));
+      assert.ok(due - 1 > b.now(), 'the gap after the latest ask is still open');
       await p.call('protocolRecheck');
-      assert.equal(b.commandSends(route).length, 2, 'one new command goes out after the gap');
+      b.advanceBoth(due - 1 - b.now());
+      await p.call('protocolRecheck');
+      assert.deepEqual([b.commandSends(route).length, entriesOn(b, p, route).length, b.signatures()],
+        [asks, asks, signatures], 'nothing is saved or sent inside the 5 s gap');
+
+      b.advanceBoth(due - b.now());
+      await p.call('protocolRecheck');
+      assert.equal(b.commandSends(route).length, asks + 1, 'one new command goes out after the gap');
       assert.equal(b.signatures(), signatures, 'no new wallet signature');
       if (route === COMMITMENTS) assert.equal(protocolOf(b, p).stage, 'seller-committed');
       else assertReceiptHeld(b, p);

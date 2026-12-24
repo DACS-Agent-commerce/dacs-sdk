@@ -18,19 +18,16 @@ const sellerAnswers = (b, route) => b.relayed(route).map(({ host }) => {
   return `${host.status} ${answer.error ?? answer.status}`;
 });
 
-/** Makes the seller's first storage read of `p`'s Agreement return absent while the first commitment command runs. */
+/** Makes the seller's first read of `p`'s Agreement find nothing while the first commitment command runs. */
 function hideAgreementOnce(b, p) {
-  const { script } = b.native.node, target = fixedPriceAgreementLogicalAddress(p.jobId);
+  const { agreementReads } = b.native, target = fixedPriceAgreementLogicalAddress(p.jobId);
   let hidden = false;
-  script.programRead = (record) => {
-    if (!hidden && b.commandSends(COMMITMENTS).length > 0 && b.relayed(COMMITMENTS).length === 0
-        && record?.metadata?.logicalAddress === target) {
-      hidden = true;
-      return null;
-    }
-    return record;
+  agreementReads.hide = (logicalAddress) => {
+    if (hidden || logicalAddress !== target || b.commandSends(COMMITMENTS).length === 0 || b.relayed(COMMITMENTS).length > 0) return false;
+    hidden = true;
+    return true;
   };
-  return () => { script.programRead = null; return hidden; };
+  return () => { agreementReads.hide = null; return hidden; };
 }
 
 test('commitment 422 agreement_not_anchored is asked again after the gap and reaches seller-committed with one write of each', async (t) => {
