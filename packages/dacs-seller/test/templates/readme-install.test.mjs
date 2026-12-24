@@ -37,7 +37,7 @@ const PUBLIC_ORIGIN = 'https://seller.example.invalid';
 const TEST_TIMEOUT_MS = 600_000;
 const PRIVATE_FILE_MODE = 0o600;
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
-const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'deployment-record', 'approvals', 'payments-to-check'];
+const STATUS_SECTIONS = ['guard', 'kill', 'suspensions', 'lock', 'deployment-record', 'approvals', 'payments-to-check', 'wallet'];
 // Installed commands run with no fixture loader: only PATH and TMPDIR, so no loader import, network trap or extra CA.
 const NO_FIXTURE_LOADER = Object.freeze({ env: Object.freeze({}) });
 
@@ -190,6 +190,7 @@ test('installed seller commands reach their handlers in same-user fixture worlds
   const status = await run(['status']);
   assert.equal(status.status, 0, status.stderr);
   assert.deepEqual(status.stdout.split('\n').filter((line) => /^[a-z-]+: /.test(line)).map((line) => line.split(':')[0]), STATUS_SECTIONS);
+  assert.ok(status.stdout.split('\n').includes('wallet: closed'), 'no seller is running, so the wallet section says closed');
   const keyText = readFileSync(join(complete.world.dataDirectory, SELLER_KEY_FILE), 'utf8');
   assert.ok(!status.stdout.includes(keyText.trim()) && Object.values(JSON.parse(keyText)).every((value) => typeof value !== 'string' || !status.stdout.includes(value)));
   const approvals = await run(['approvals', 'list']);

@@ -17,6 +17,7 @@ import { DELEGATION_MS, T0, nativePaymentWorld } from './helpers/native-payment-
 import { killAndReopen } from './helpers/payment-restart-process.mjs';
 import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
+import { countTries } from './helpers/transport-tries.mjs';
 
 // The deadline of one bounded source read, and the bound on a test that waits for a product step to reach a hook.
 const SOURCE_READ_TIMEOUT_MS = 10000;
@@ -732,7 +733,7 @@ async function checkNativeCheckpoints(t) {
 
 // An accepted CREATE the node does not show yet. The wallet has signed and sent it and the seller has kept it as issued, then the process
 // stops before the first readback. After the restart the node still answers pending. Only the seller's own recovery sends the stored bytes
-// again, once; nothing is signed again.
+// again, once until the next try is due; nothing is signed again.
 async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, attemptAfterCut }) {
   const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();
   let readback = 'stopped';
@@ -742,6 +743,13 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
     if (readback === 'stopped') throw new Error('TEST process stopped before the readback');
     return { disposition: 'pending' };
   };
+  // A node that does not show the CREATE does not count it in the account number either.
+  const readRpc = w.anchors.source.readRpc;
+  w.anchors.source.readRpc = async (...args) => {
+    const answer = await readRpc(...args), hidden = w.node.applied.some((entry) => entry.logicalAddress.startsWith(prefix));
+    return readback === 'pending' && hidden ? { ...answer, response: answer.response - 1 } : answer;
+  };
+  countTries(w.anchors.source);
   // The artifact anchor takes its source when it opens, so the seller reopens over the changed source before the payment starts.
   await w.restart();
   const send = async () => (await p.send(txHash)).body;
@@ -756,7 +764,7 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
   for (const recovery of [1, 2]) {
     // The payment evidence is anchored, so the answer is `payment-evidenced`; the delivery is held.
     assert.notEqual((await send()).delivery?.status, 'delivered', `${label}: recovery ${recovery} holds while the node shows nothing`);
-    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the retained bytes are resent once, with one RPC authentication, however often recovery runs`);
+    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the retained bytes are resent once, with one RPC authentication, however often recovery runs before the next try is due`);
   }
   readback = 'shown';
   showProgram();

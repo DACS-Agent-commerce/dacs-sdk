@@ -55,11 +55,11 @@ export async function confirmThroughFacade(w, wallet, tx) {
   return { answer, lease };
 }
 
-/** Retains `tx` in `w`'s journal as an accepted storage CREATE, the state the transport's recovery starts from. */
+/** Retains `tx` in `w`'s journal as an accepted storage CREATE whose next try is due, the state the transport's recovery starts from. */
 export async function retainAcceptedCreate(w, wallet, tx) {
   const { pins } = w.session.transport;
   const row = { hash: tx.hash, nonce: tx.content.nonce, stage: 'broadcast-accepted', signedTransaction: tx, networkBinding: await w.session.transport.observeBinding(),
-    storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null };
+    storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null, storageWriteTries: { count: 0, lastAt: 0 } };
   const lane = `devnet/native-wallet/${JSON.stringify([pins.network, pins.chainIdentity, wallet.address])}`;
   await w.journal().put(lane, row);
   await w.journal().put('devnet/native-transfer/' + tx.hash, row);

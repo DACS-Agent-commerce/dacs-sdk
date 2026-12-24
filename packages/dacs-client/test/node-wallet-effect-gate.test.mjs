@@ -415,7 +415,7 @@ test("serialized old pass cannot authorize a reopened composition", async t => {
   await old.run(async () => {});
 });
 
-test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery keeps its single resend consumed", async t => {
+test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery counts its resend and waits for the next gap", async t => {
   const w = await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); });
   await (await openPass(w)).run(() => w.send());
   const before = await w.lane();
@@ -427,9 +427,15 @@ test("a broadcast refused by the gate after the dispatch intent leaves that inte
   await retainAcceptedCreate(recovery, signer, create);
   recovery.node.intercept = scriptedRecoveryNode(recovery);
   const finalStop = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
-  await (await openPass(recovery, { pass: { finalStop } })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc: async message => signer.signBytes(Buffer.from(message)).toString('hex') }));
+  const recover = async pass => (await openPass(recovery, { pass })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc: async message => signer.signBytes(Buffer.from(message)).toString('hex') }));
+  // This refusal comes after the resend was started and does not say that nothing was sent, so the answer counts it as sent.
+  assert.equal((await recover({ finalStop })).reason, 'sent_again');
   assert.equal(recovery.node.broadcasts.length, 0);
-  assert.equal((await recovery.lane()).storageWriteResends, 1, "the recovery's reserved single resend stays consumed after the refusal, so no later pass resends");
+  const counted = await recovery.lane();
+  assert.deepEqual([counted.storageWriteResends, counted.storageWriteTries.count], [1, 1], 'the refused resend stays counted');
+  assert.equal((await recover({})).reason, 'resend_not_due', 'a later pass inside the gap resends nothing');
+  assert.equal(recovery.node.broadcasts.length, 0);
+  assert.deepEqual(await recovery.lane(), counted);
 });
 
 test("after a broadcast refusal, a restart transmits nothing by itself and a later pass keeps the retained signed bytes unsent", async t => {

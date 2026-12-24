@@ -18,12 +18,15 @@ credentials to the gated workflow" are done, the old ungated path stays open.
 
 Before approving the workflow:
 
-1. require reviewed, green heads for the complete dependency stack;
-2. merge through the documented parent-first order;
-3. verify that the manifests of all five packages (core, host, client, kit and
+1. if a new public network exists, first add its genesis hash and signature chain
+   id to the lists in `src/wire/rig-deny.ts`, so that no private network profile
+   can name it;
+2. require reviewed, green heads for the complete dependency stack;
+3. merge through the documented parent-first order;
+4. verify that the manifests of all five packages (core, host, client, kit and
    generator) carry one exact version and the publish policy;
-4. create the matching tag on that exact `main` commit; and
-5. enter the exact version, the reviewed qualification manifest and its SHA-256
+5. create the matching tag on that exact `main` commit; and
+6. enter the exact version, the reviewed qualification manifest and its SHA-256
    in the workflow dispatch form (see "Admitting the qualified release").
 
 The `publish-environment` job checks the dispatch first, before the `verify`
