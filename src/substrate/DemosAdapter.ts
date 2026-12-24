@@ -21,9 +21,12 @@ import {
 import { DacsError, SubstrateError } from "../errors.js";
 import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
+  readActiveDemosNetworkInfo,
+  SIGNATURE_DOMAIN_REQUIRED,
+} from "../crypto/demosTransactionSignature.js";
+import {
   OS_DENOMINATION_REQUIRED,
   OsDenominationRequiredError,
-  readOsActiveNetworkInfo,
 } from "../internal/osDenomination.js";
 import {
   createDemosClient,
@@ -1180,7 +1183,7 @@ export class DemosAdapter implements SubstrateAdapter {
     ctx: AnchorContext,
     stage: "before-sign" | "signed-unsaved" = "before-sign",
   ): Promise<Record<string, unknown>> {
-    return readOsActiveNetworkInfo((message, args) =>
+    return readActiveDemosNetworkInfo((message, args) =>
       this.waitFor(
         ctx,
         () => this.#requireDemos().nodeCall(message, args),
@@ -1224,6 +1227,9 @@ export class DemosAdapter implements SubstrateAdapter {
       if (error instanceof OsDenominationRequiredError) {
         throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
       }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
+      }
       throw refusal("the wallet's balance could not be compared with the record's fees", error);
     }
     if (funds.balanceOs < funds.costOs) {
@@ -1250,11 +1256,15 @@ export class DemosAdapter implements SubstrateAdapter {
         signed,
         () => this.readActiveOsDenomination(ctx, "signed-unsaved"),
         ceilings,
+        this.#requireDemos().getAddress(),
       );
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
       if (error instanceof OsDenominationRequiredError) {
         throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
       }
       throw error;
     }

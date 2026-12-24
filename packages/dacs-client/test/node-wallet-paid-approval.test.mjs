@@ -922,3 +922,37 @@ test('signature domain changing between enter check and provider read refuses pa
     assert.equal(w.counts.inSign, 1, 'CREATE follow-up: 1 signature');
   }
 });
+
+test('stale cached demosdk signature domain with fresh active approval refuses paid_approval_mismatch right before the key with zero new signatures', async t => {
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
+  const w = await paidWorld(t);
+  let currentInfo = inactiveDomain();
+  w.node.intercept = row => (row.body?.params?.[0]?.message === 'getNetworkInfo'
+    ? jsonReply(ok(currentInfo)) : null);
+
+  // First payment succeeds while signatureDomain is inactive, warming demosdk's 30s cached getNetworkInfo with inactive.
+  const firstRequest = w.request();
+  const { permit: firstPermit } = await permitFor(w.session.wallet, firstRequest);
+  const firstSent = await sendInPass(w, w.session.wallet, firstRequest, { paidApproval: firstPermit });
+  assert.equal(firstSent.success, true, `first payment: ${JSON.stringify(firstSent)}`);
+  assert.equal(w.counts.inSign, 1, 'first payment signed once');
+  assert.equal(w.node.broadcasts.length, 1, 'first payment broadcast once');
+  await w.session.transport.binding({ phase: 'readback', address: SENDER, hash: firstSent.data.hash });
+
+  // Node activates signatureDomain: every fresh getNetworkInfo read (prepare, enter, approvalCheck, recheck) sees active,
+  // while demosdk's stored cache still holds inactive so only the pre-key message check in signedContentCheck can refuse.
+  currentInfo = activeDomain(7);
+  const secondRequest = {
+    method: 'sendTransaction',
+    params: [buildNativeTransferPayload({ from: SENDER, to: PAYEE, amountOs: '2500000000', nonce: 2, timestamp: T0 + 1, encoding: 'os-string' })],
+  };
+  const { permit: secondPermit } = await permitFor(w.session.wallet, secondRequest);
+  const effectsBefore = w.effects().length;
+  const refused = await sendInPass(w, w.session.wallet, secondRequest, { paidApproval: secondPermit });
+  assert.equal(refused.success, false, `second payment: ${JSON.stringify(refused)}`);
+  assert.equal(refused.error?.code, 'paid_approval_mismatch', `second payment: ${JSON.stringify(refused)}`);
+  assert.equal(w.counts.inSign, 1, 'second payment: 0 new signatures');
+  assert.equal(w.effects().length, effectsBefore, 'second payment: 0 new execute calls');
+  assert.equal(w.node.broadcasts.length, 1, 'second payment: 0 new broadcasts');
+});

@@ -131,13 +131,14 @@ function refuseUnreadableSend(transaction) {
  * transfer_unreadable, paid_approval_required (no permit or an unknown one), paid_approval_used, paid_approval_mismatch (another view, another request), invalid_params
  * (another option member, a request that is not bounded plain JSON). An entered request spends the permit, whatever its outcome. Other methods pass to `send`.
  *
- * The provider calls `approvalCheck(callback)` where it would ask the host to approve a write: inside an entered request it returns true after it
- * compares the callback with the approved content and consumes the permit; with no entered request it returns undefined for any other method. It
- * throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used | paid_approval_required for a `sendTransaction` with no entered request).
- * `signedContentCheck(content, debit)` runs synchronously before the inner transaction signature: it returns `debit` plus the approved pass ceiling as
- * `requiredCeilingOs` when `content` is exactly the prepared Demos content and the callback consumed this request's permit, and throws
- * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, (paid_approval_used) for a CREATE `closeKeyCall` closed, or
- * (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
+ * The provider calls `approvalCheck(callback, networkInfo)` where it would ask the host to approve a write: inside an entered request it returns true after it
+ * compares the callback with the approved content (and, when `networkInfo` is given, its signature domain with the approved one) and consumes the permit;
+ * with no entered request it returns undefined for any other method. It throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used |
+ * paid_approval_required for a `sendTransaction` with no entered request). `signedContentCheck(content, debit, signed)` runs synchronously before the inner
+ * transaction signature: it returns `debit` plus the approved pass ceiling as `requiredCeilingOs` when `content` is exactly the prepared Demos content,
+ * the callback consumed this request's permit, and (when `signed` is given) `signed.message` matches the approved signature domain for `signed.hash`;
+ * otherwise it throws EmbeddedWalletError(paid_approval_mismatch, the cause kept), including when the message is in another form than the approved one,
+ * (paid_approval_used) for a CREATE `closeKeyCall` closed, or (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, projectPaidWrite, EmbeddedWalletError }) {
   // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.

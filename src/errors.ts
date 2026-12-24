@@ -77,6 +77,7 @@ const codeCategory = {
   "signature.signer_claim_invalid": "permanent",
   "signature.signer_inputs_mutated": "permanent",
   "signature.signer_output_invalid": "permanent",
+  "substrate.signature_domain_required": "substrate",
 } as const satisfies Record<string, FaultCategory>;
 
 /** A code from the catalog. */

@@ -12,9 +12,11 @@ import {
   payDemSettle,
   type PayDemPreparedTransfer,
 } from "../../src/rails/payDem.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
-const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const PAYER = SIGNER.address;
 const PAYEE = `0x${"cd".repeat(32)}`;
 const PAYEE_CLAIM = `did:demos:agent:${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
@@ -47,6 +49,7 @@ const INACTIVE_INFO = {
 interface SignedTransfer {
   hash: string;
   content: Record<string, unknown>;
+  signature: { type: "ed25519"; data: string };
 }
 
 const sdk = vi.hoisted(() => ({
@@ -142,7 +145,10 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   },
 }));
 
-function signedTransfer(overrides: Partial<Record<string, unknown>> = {}): SignedTransfer {
+function signedTransfer(
+  overrides: Partial<Record<string, unknown>> = {},
+  networkInfo: unknown = ACTIVE_INFO,
+): SignedTransfer {
   return {
     hash: TX_HASH,
     content: {
@@ -156,6 +162,7 @@ function signedTransfer(overrides: Partial<Record<string, unknown>> = {}): Signe
       gcr_edits: nativeSendEdits({ payer: PAYER, payee: PAYEE, amount: AMOUNT_OS, gas: "1000000000" }),
       ...overrides,
     },
+    signature: SIGNER.signHash(TX_HASH, networkInfo),
   };
 }
 
@@ -176,7 +183,7 @@ beforeEach(() => {
     if (message === "getNetworkInfo") return sdk.networkInfo();
     return { state: "included", blockNumber: BLOCK };
   });
-  sdk.transfer.mockImplementation(async () => signedTransfer());
+  sdk.transfer.mockImplementation(async () => signedTransfer({}, await sdk.networkInfo()));
   sdk.confirm.mockImplementation(async (tx: SignedTransfer) => ({
     response: { data: { valid: true, transaction: tx } },
   }));
@@ -339,7 +346,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
 
     // Wallet stays free once active again.
     info = ACTIVE_INFO;
-    sdk.transfer.mockImplementation(async () => signedTransfer());
+    sdk.transfer.mockImplementation(async () => signedTransfer({}, await sdk.networkInfo()));
     const retried = await rail.settle({ recipient: PAYEE, amount: AMOUNT_OS });
     expect(retried.ok).toBe(true);
   });
@@ -490,7 +497,9 @@ describe("pay-dem requires active OS text denomination before signing", () => {
 
   it("matches the client os-denomination module on active, refusal and signed-content rules", async () => {
     const clientModuleUrl = new URL("../../packages/dacs-client/src/dacs/os-denomination.mjs", import.meta.url).href;
-    const clientOsDenom = await import(clientModuleUrl) as typeof coreOsDenom;
+    const clientOsDenom = await import(clientModuleUrl) as typeof coreOsDenom & {
+      requireOsDenominationActive: (readNetworkInfo: () => Promise<unknown>) => Promise<unknown>;
+    };
     expect(coreOsDenom.OS_DENOMINATION_REQUIRED).toBe(clientOsDenom.OS_DENOMINATION_REQUIRED);
     expect(coreOsDenom.OS_AMOUNT_TEXT.source).toBe(clientOsDenom.OS_AMOUNT_TEXT.source);
 
@@ -526,7 +535,7 @@ describe("pay-dem requires active OS text denomination before signing", () => {
     }
 
     const cause = new Error("node error");
-    const coreRej = await coreOsDenom.requireOsDenominationActive(async () => { throw cause; })
+    const coreRej = await coreOsDenom.readOsActiveNetworkInfo(async () => { throw cause; })
       .then(() => undefined, (e: unknown) => e) as Error & { code?: string; cause?: unknown };
     const clientRej = await clientOsDenom.requireOsDenominationActive(async () => { throw cause; })
       .then(() => undefined, (e: unknown) => e) as Error & { code?: string; cause?: unknown };

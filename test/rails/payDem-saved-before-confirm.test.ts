@@ -10,9 +10,11 @@ import {
   payDemSettle,
   type PayDemPreparedTransfer,
 } from "../../src/rails/payDem.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
-const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const PAYER = SIGNER.address;
 const PAYEE = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const NONCE = 7;
@@ -23,6 +25,7 @@ const BLOCK = 42;
 interface SignedTransfer {
   hash: string;
   content: Record<string, unknown>;
+  signature: { type: "ed25519"; data: string };
 }
 
 const sdk = vi.hoisted(() => ({
@@ -66,6 +69,7 @@ function signedTransfer(to = PAYEE): SignedTransfer {
       data: ["native", { nativeOperation: "send", args: [to, AMOUNT_OS] }],
       gcr_edits: nativeSendEdits({ payer: PAYER, payee: to, amount: AMOUNT_OS, gas: "1000000000" }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   };
 }
 
@@ -194,7 +198,7 @@ describe("a pay-dem transfer is saved before the node confirms it", () => {
     { fault: "a signed debit it cannot read", arrange: () => sdk.transfer.mockImplementation(async () => {
       const { gcr_edits: edits, ...content } = signedTransfer().content;
       void edits;
-      return { hash: TX_HASH, content };
+      return { hash: TX_HASH, content, signature: SIGNER.signHash(TX_HASH) };
     }), refusal: /shows no readable debit/ },
     { fault: "an unknown denomination fork state", arrange: () => sdk.getNetworkInfo.mockResolvedValue({}), refusal: /OS denomination fork/ },
     { fault: "an unavailable fork read", arrange: () => sdk.getNetworkInfo.mockRejectedValue(new Error("network read failed")), refusal: /OS denomination fork/ },
@@ -342,7 +346,7 @@ describe("a pay-dem transfer whose confirmation does not reach the node", () => 
   /** The node never shows the first transfer; the payer's next one goes to another payee and executes. */
   function arrangeNextPayment(): void {
     const next = { payer: PAYER, payee: OTHER_PAYEE, amount: AMOUNT_OS, gas: "1000000000" };
-    const signedNext = { ...signedTransfer(OTHER_PAYEE), hash: OTHER_HASH };
+    const signedNext = { ...signedTransfer(OTHER_PAYEE), hash: OTHER_HASH, signature: SIGNER.signHash(OTHER_HASH) };
     const recordedNext = { ...signedNext, content: {
       ...signedNext.content, transaction_fee: recorded().content.transaction_fee, gcr_edits: nativeSendEdits(next),
     } };

@@ -166,7 +166,8 @@ export type AnchorWaitFailureCode =
   // A broadcast Demos write whose outcome the node's answers cannot settle.
   // Its journal entry is kept, so the wallet stays blocked until it resolves.
   | "demos-write-unresolved"
-  | "os_denomination_required";
+  | "os_denomination_required"
+  | "substrate.signature_domain_required";
 
 export interface AnchorWaitOptions {
   /** Confirmation level to reach before returning (default `read-visible`). */
