@@ -9,7 +9,7 @@ It says nothing about the deployed TP-1 build, its operators, its stewards, main
 The SDK generates, verifies, and binds a signed version 4 rig profile to an async scope through `@kynesyslabs/dacs/rig`.
 
 The following core and client read paths use the active rig profile's pins instead of TP-1.
-They look the profile up on every call. The node observer and the Directory client keep the network they were made for and refuse under any other.
+They look the profile up on every call. The node observer, the verified enrollment reader and the Directory client keep the network they were made for and refuse under any other.
 
 - Core wire and validation: `selectedNodeEndpoint`, `bindTp1Profile` and `assertTp1Binding` (bindings are scoped to the profile that created them), `isPublicEndpoint` and `isListingPublicEndpoint` (exact `sellerOrigins` matching), `selectedDirectoryPolicy` in `@kynesyslabs/dacs/listing/read-only`, `observePayDemTransferCore` (status envelope and committed inclusion checks), and network-stamped storage reads and writes in the wire request journal and filesystem seller receipt store.
 - Client read paths: `util/network-selection`, `util/node-read-envelope`, `wallet/chain-identity-read`, `wallet/node-observer`, `wallet/approved-record-pins`, `wallet/node-address-balance`, `dacs/network-binding`, `dacs/verification`, `dacs/chain`, `dacs/directory`, `dacs/seller-http`, `dacs/seller-https-connector`, `dacs/commit-on-signature`, `dacs/seller-session-lifecycle`, `host/enrollment-proof`, `host/buyer-enrollment`, `host/verified-enrollment-reader`, and `listing/read-only-verifier`.

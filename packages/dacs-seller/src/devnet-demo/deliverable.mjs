@@ -21,6 +21,26 @@ const reportFitsOneCreate = report => {
 /** Canonical kind string carried by a devnet purchased report. */
 export const DEVNET_PURCHASED_REPORT_KIND='dacs-chatgpt-plugin/devnet-purchased-report';
 
+// Shared report object builder used for both exact size calculation and delivered reports.
+const purchasedReport = (jobId, agreementHash, listing, title, settlementId, producer, text) => ({
+  reportVersion: '1', kind: DEVNET_PURCHASED_REPORT_KIND, jobId, agreementHash, listing, title, settlementId, producer,
+  content: { mediaType: 'text/plain; charset=utf-8', text },
+});
+
+/**
+ * Exact UTF-8 byte length of the canonical purchased report for a Listing's id, title, version and report text.
+ * Every per-purchase field has a fixed ASCII encoding, so the size depends only on these values.
+ */
+export function purchasedReportSize({ listingId, title }, version, text) {
+  const hash = '0'.repeat(64);
+  const report = purchasedReport('0'.repeat(26), hash, { listingId, version, contentHash: hash }, title,
+    `demos:${hash}`, `did:demos:agent:${hash}`, text);
+  return Buffer.byteLength(canonicalize(report), 'utf8');
+}
+
+// The producer returned something, but it is no publishable report; its own errors keep theirs.
+const reportInvalid = (message) => Object.assign(new TypeError(message), { code: 'deliverable_report_invalid' });
+
 // A genuine application producer: the supplied service function creates the
 // purchased bytes from the bound purchase facts. No fixture report, success
 // Boolean, or seller HTTP response can substitute for these returned bytes.
@@ -43,13 +63,12 @@ export function createDevnetPurchasedReportProducer({producer,produce}) {
     // Own the rejection before refusing the asynchronous result: otherwise the
     // producer's Promise would terminate the process even though the caller
     // caught this synchronous contract error.
-    if(result && typeof result.then==='function'){Promise.resolve(result).catch(()=>null);throw new TypeError('the durable seller producer must return deterministic bytes synchronously');}
+    if(result && typeof result.then==='function'){Promise.resolve(result).catch(()=>null);throw Object.assign(new TypeError('the durable seller producer must return deterministic bytes synchronously'),{code:'deliverable_producer_async'});}
     const text=typeof result==='string' ? result : result?.mediaType==='text/plain; charset=utf-8' && typeof result.text==='string' ? result.text : null;
-    if(!reportTextValid(text)) throw new TypeError('the purchased report must be bounded UTF-8 text');
-    const report=JSON.parse(canonicalize({reportVersion:'1',kind:DEVNET_PURCHASED_REPORT_KIND,jobId:agreement.jobId,
-      agreementHash:contentHash(agreement),listing:{...agreement.listingRef},title:listing.offering.title,settlementId,producer,
-      content:{mediaType:'text/plain; charset=utf-8',text}}));
-    if(!isDevnetPurchasedReport(report,{jobId:agreement.jobId,producer})) throw new TypeError(`the purchased report must pass the report predicate and fit one storage CREATE (${MAX_STORAGE_ARTIFACT_BYTES} canonical bytes)`);
+    if(!reportTextValid(text)) throw reportInvalid('the purchased report must be bounded UTF-8 text');
+    const report=JSON.parse(canonicalize(purchasedReport(agreement.jobId,contentHash(agreement),{...agreement.listingRef},
+      listing.offering.title,settlementId,producer,text)));
+    if(!isDevnetPurchasedReport(report,{jobId:agreement.jobId,producer})) throw reportInvalid(`the purchased report must pass the report predicate and fit one storage CREATE (${MAX_STORAGE_ARTIFACT_BYTES} canonical bytes)`);
     return report;
   };
 }

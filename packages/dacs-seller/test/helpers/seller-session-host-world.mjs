@@ -614,7 +614,7 @@ function withSessionHook(capabilities, hook) {
  * factory once the port and the Vet store are open and registered, just before the context provider is made. `afterFinalize(input,
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
- * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. The host's own errors pass through unchanged.
+ * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
  * `onPortOpen({ lease, port, startAnother, listing, buyerAccess, signer })` right after the port is open and registered (`publications`, when given,
  * replace the port's publications; the world then leaves `nativeDemDelivery` to its `afterFinalize`). `startAnother()` starts one more host
@@ -626,7 +626,7 @@ function withSessionHook(capabilities, hook) {
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, onLease = null, onPortOpen = null, publications = undefined } = {}) {
+  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -657,7 +657,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     buyerAccess, participantImplementations, publications: publications ?? publicationsWithEvidence(), journalMode });
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
-  const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
+  const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => producedText() });
   const listing = sellerListing(signer, deliverableProducer);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.

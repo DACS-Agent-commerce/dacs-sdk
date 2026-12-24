@@ -139,7 +139,7 @@ function assertSigningInput(input) {
   const integer = (value, minimum) => Number.isSafeInteger(value) && value >= minimum;
   const fields = { presentedAt: integer(input.presentedAt, 0), sessionNonce: SESSION_NONCE.test(input.sessionNonce ?? ''), listingVersion: integer(input.listingVersion, 1),
     notBefore: integer(input.notBefore, 0), notAfter: integer(input.notAfter, 0) && input.notAfter > input.notBefore,
-    expectedSizeBytes: integer(input.expectedSizeBytes, 1), createNonce: integer(input.createNonce, 1), timestamp: integer(input.timestamp, 0) };
+    createNonce: integer(input.createNonce, 1), timestamp: integer(input.timestamp, 0) };
   const refused = Object.keys(fields).find((field) => !fields[field]);
   if (refused !== undefined) throw new ChildRefusal('TEST-seller-child:input-invalid', refused);
 }
@@ -148,7 +148,7 @@ function assertSigningInput(input) {
 // hashed over its content in the member order the kit's wallet signs and signed by the same key.
 async function signHeldListing(input) {
   assertSigningInput(input);
-  const { dataDirectory, presentedAt, sessionNonce, listingVersion, notBefore, notAfter, expectedSizeBytes, createNonce, timestamp } = input;
+  const { dataDirectory, presentedAt, sessionNonce, listingVersion, notBefore, notAfter, createNonce, timestamp } = input;
   const [identity, { listingTermsFromConfig, readBoundSellerConfig }, { readStoredIdentity }, { SELLER_KEY_FORMAT, openSellerKey }, listingModule,
     { buildStorageProgramCreatePayload, deriveStorageAddress }, { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex }, { TP1_APPROVED_IDENTITY_RECORD: record }] = await Promise.all([
     installedIdentity(), installed('dacs-seller/src/cli/config.mjs'), installed('dacs-seller/src/cli/init.mjs'), installed('dacs-seller/src/seller-key.mjs'),
@@ -160,11 +160,11 @@ async function signHeldListing(input) {
   try {
     const sign = (text) => key.sign(Buffer.from(text));
     // The draft takes every term but the seller, whose identity is the presented bundle.
-    const terms = listingTermsFromConfig(config, claim);
+    const terms = listingTermsFromConfig(config, claim, listingVersion);
     delete terms.seller;
     const unsigned = buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce });
     const identityBundle = attachIdentityPresentation(unsigned, sign(unsigned.message).toString('base64url'));
-    const draft = buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter, expectedSizeBytes });
+    const draft = buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
     const listing = attachListingSignature(draft, sign(listingSigningMessage(draft)).toString('base64url'));
     const logicalAddress = logicalListingAddress(listing), programName = logicalToStorageProgramName(logicalAddress);
     const signedTransaction = buildStorageProgramCreatePayload({ from: address, storageAddress: deriveStorageAddress(address, programName, createNonce), programName,
@@ -218,7 +218,7 @@ export const SELLER_CHILD_OPERATIONS = Object.freeze({
   writeSellerConfig: Object.freeze({ inputFields: ['dataDirectory', 'config'], resultFields: ['configStat'], run: writeSellerConfig }),
   writeStartConfig: Object.freeze({ inputFields: ['dataDirectory', 'enrollmentAttestationKey', 'receiptFeeCeilings'], resultFields: ['configPath', 'mode', 'config'],
     run: writeStartConfig }),
-  signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter', 'expectedSizeBytes',
+  signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter',
     'createNonce', 'timestamp'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
   inspectSellerState: Object.freeze({ inputFields: ['dataDirectory', 'listingId'], resultFields: ['publication', 'keyStat', 'configStat', 'directoryStat'], run: inspectSellerState }),
   readPaymentEvidenceProjection: Object.freeze({ inputFields: ['dataDirectory', 'logicalAddress'], resultFields: ['signedTransaction', 'txHash'],

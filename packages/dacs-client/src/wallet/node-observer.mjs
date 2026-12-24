@@ -9,6 +9,12 @@ import { createSourceObserver, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZER
 const NODE_INFO_MESSAGES = Object.freeze(['getNetworkInfo', 'getNetworkParameters']);
 const refuse = (code, cause) => { throw new OperationError(code, code, undefined, cause === undefined ? undefined : { cause }); };
 
+/** Returns a check that throws network_profile_mismatch while the active network is not the one active now. */
+export function keepActiveNetwork() {
+  const opened = activeRig()?.hash;
+  return () => { if (activeRig()?.hash !== opened) refuse('network_profile_mismatch'); };
+}
+
 /**
  * Resolves `read({signal})` within the 10 s authority read deadline. Rejects tp1_authority_timeout with the timer's error as cause,
  * the caller's abort reason, or the read's own error.
@@ -46,7 +52,7 @@ export function createNodeObserver({ owner, clock = { now: () => Date.now() }, r
     : {};
   const source = createSourceObserver({ record: networkIdentityRecord(), owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
   // One source and one network for the observer's life: the source refuses a node whose reviewed blocks change between reads.
-  const requireOwnNetwork = () => { if (activeRig()?.hash !== rig?.hash) refuse('network_profile_mismatch'); };
+  const requireOwnNetwork = keepActiveNetwork();
   const provenanceOf = (connectionId) => { requireOwnNetwork(); return `${provenancePrefix}:${connectionId}`; };
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),

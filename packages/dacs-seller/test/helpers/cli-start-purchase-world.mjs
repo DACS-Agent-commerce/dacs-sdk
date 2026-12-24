@@ -3,9 +3,9 @@
 // drives jobs over loopback HTTP to a host startSellerHost runs with the real createSellerCapabilityFactory.
 //
 // Each stand-in is here because the real piece cannot run against the scripted node:
-// - The Listing carries its deliverable's size and is signed for the scripted node's clock (T0). `listing publish` signs neither:
-//   its terms have no expectedSizeBytes, which the seller agent requires before it answers a proposal, and its clock is the wall
-//   clock, while the scripted node's blocks are at T0. So stage 5 is adopted from a CREATE this world signs with the fixture key.
+// - The Listing is signed for the scripted node's clock (T0): `listing publish` signs at the wall clock, while the scripted
+//   node's blocks are at T0. Its deliverable size comes straight from `listingTermsFromConfig`. So stage 5 is adopted from a
+//   CREATE this world signs with the fixture key.
 // - The buyer's Agreement CREATE is signed here with the buyer's key and served by the fixture node; `node.serve` signs with the
 //   seller's key, and the seller's Agreement reader requires the buyer as writer.
 // - The buyer's transfer is answered by this world's node reads; the scripted node holds no transfer of its own.
@@ -33,7 +33,7 @@ const { answerEnrollmentProofs, FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KE
 const { fixtureIdentity } = await import('./listing-publish-command-world.mjs');
 const { LISTING_ID, adoptedStageFields, completeConfig, sink, writeConfig } = await import('./listing-publish-world.mjs');
 const { parsePolicyLedger } = await import('../../src/devnet-demo/operator-approval.mjs');
-const { parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
+const { listingTermsFromConfig, parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../../src/cli/config.mjs');
 const { approvalIdOfName, approvalPaths, decisionRecord, parseAskSummary } = await import('../../src/cli/approval-files.mjs');
 const { publishFileExclusive } = await import('../../src/devnet-demo/durable-file.mjs');
 const { runInit } = await import('../../src/cli/init.mjs');
@@ -41,7 +41,6 @@ const { deriveWalletIdentity } = await import('../../src/cli/node-identity.mjs')
 const { publishListingStage, readListingPublication } = await import('../../src/cli/listing-publication-record.mjs');
 const { createSellerCapabilityFactory } = await import('../../src/cli/seller-composition.mjs');
 const { createSellerEnrollmentSource } = await import('../../src/cli/seller-enrollment-source.mjs');
-const { loadServiceProducer } = await import('../../src/cli/service-producer.mjs');
 const { attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, listingSigningMessage } = await import('../../src/dacs/listing.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
@@ -94,15 +93,12 @@ async function fixtureSigner() {
   return { claim: identity.claim, address: identity.address, signBytes: (bytes) => Buffer.from(ed25519Sign(bytes, privateKey)) };
 }
 
-// The seller's signed Listing for seller.json's terms, valid around T0 and sized for the report `produce` makes.
-function purchaseListing(config, signer, produce) {
+// The seller's signed Listing for seller.json's terms, valid around T0.
+function purchaseListing(config, signer) {
   const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
   const identityBundle = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
-  const terms = { ...config.listing, identityBundle, publicEndpoint: config.publicOrigin, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS };
-  const unsized = buildListingDraft(terms);
-  const listingRef = { listingId: unsized.listingId, version: unsized.listingVersion, contentHash: contentHash(unsized) };
-  const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: unsized, settlementId: `demos:${'0'.repeat(64)}` });
-  const draft = buildListingDraft({ ...terms, expectedSizeBytes: Buffer.byteLength(canonicalize(sample)) });
+  const terms = listingTermsFromConfig(config, signer.claim, 1);
+  const draft = buildListingDraft({ ...terms, identityBundle, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS });
   return attachListingSignature(draft, signer.signBytes(Buffer.from(listingSigningMessage(draft))).toString('base64url'));
 }
 
@@ -303,7 +299,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
-  const listing = purchaseListing(config, signer, await loadServiceProducer(config.service, signer.claim));
+  const listing = purchaseListing(config, signer);
   const listingProgram = publishListing(node, listing, signer, listingBinding);
   const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);

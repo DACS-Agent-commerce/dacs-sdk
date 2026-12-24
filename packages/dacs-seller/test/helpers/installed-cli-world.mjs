@@ -9,7 +9,7 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { canonicalize, contentHash, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { freePort } from './caddy-harness.mjs';
 import { cliFixtureLoader } from './cli-fixture-loader.mjs';
 import { startHttpsCliFixtureNode } from './cli-https-fixture-node.mjs';
@@ -17,7 +17,6 @@ import { makeFixtureDeploymentRecord } from './fixture-deployment-record.mjs';
 import { SELLER_CHILD_OPERATIONS, hasExactFields } from './seller-user-child.mjs';
 
 const { SELLER_CONFIG_FILE, SELLER_KEY_FILE, listingTermsFromConfig, listingTermsFromListing, parseSellerConfig, sellerReceiptFeeCeilings } = await import('../../src/cli/config.mjs');
-const { loadServiceProducer } = await import('../../src/cli/service-producer.mjs');
 const { approvalIdOfName, approvalPaths, parseAskSummary } = await import('../../src/cli/approval-files.mjs');
 
 const SELLER_CHILD_PATH = fileURLToPath(new URL('./seller-user-child.mjs', import.meta.url));
@@ -152,19 +151,9 @@ const fixtureConfig = ({ dataDirectory, rpcUrl, publicOrigin }) => ({
   service: { kind: 'fixed-text', text: 'TEST response' }, sellerApproval: { mode: 'policy' },
 });
 
-// The canonical size of the report `config.service` produces as `producerClaim` under `config.listing`'s terms. Every member that
-// differs between jobs (job id, Agreement and Listing hashes, settlement id) has a fixed length, so one sample report has the size
-// of each real one: the size a Listing must declare for the seller to deliver.
-async function serviceReportSize(config, producerClaim) {
-  const produce = await loadServiceProducer(config.service, producerClaim);
-  const listing = { listingId: config.listing.listingId, listingVersion: 1, offering: { title: config.listing.title } };
-  const listingRef = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
-  return Buffer.byteLength(canonicalize(produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing, settlementId: `demos:${'0'.repeat(64)}` })));
-}
-
 /**
  * A new data directory under `work`, made by the installed `init`, with a complete seller.json naming `fixtureNode`'s rpcUrl and
- * `publicOrigin`, and a Listing the installed key signed, declaring the size of the report seller.json's service produces, with
+ * `publicOrigin`, and a Listing the installed key signed, with
  * its storage CREATE, held by `fixtureNode` as applied, and the
  * seller's address funded. Nothing is published locally: there is no stage. Every child runs under `loader` as this process's
  * user. Resolves `{ node, dataDirectory, listing, config, close() }`; `close()` removes the directory.
@@ -179,9 +168,9 @@ export async function preparePrepublicationSeller({ app, work, fixtureNode, load
   const config = fixtureConfig({ dataDirectory, rpcUrl: fixtureNode.rpcUrl, publicOrigin });
   const child = (operation, input) => runSellerUserChild({ operation, input, env: loader.env, mode: 'same-user' });
   await child('writeSellerConfig', { dataDirectory, config });
-  const now = Date.now(), expectedSizeBytes = await serviceReportSize(config, `did:demos:agent:${address.slice(2)}`);
+  const now = Date.now();
   const { listing, signedTransaction, claim } = await child('signHeldListing', { dataDirectory, presentedAt: now, sessionNonce: randomBytes(32).toString('hex'),
-    listingVersion: 1, notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, expectedSizeBytes, createNonce: 1, timestamp: now });
+    listingVersion: 1, notBefore: now - LISTING_LEAD_MS, notAfter: now + LISTING_VALIDITY_MS, createNonce: 1, timestamp: now });
   assert.equal(canonicalize(listingTermsFromListing(listing)), canonicalize(listingTermsFromConfig(parseSellerConfig(Buffer.from(JSON.stringify(config))), claim)),
     'the held Listing carries the terms seller.json gives');
   fixtureNode.holdListing({ listing, signedTransaction });

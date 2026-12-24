@@ -165,7 +165,7 @@ test('the HTTPS fixture holds the signed Listing CREATE and passes the passive a
   // A CREATE that is not the Listing's own signed one is refused and nothing is held, so the reader below still finds one program.
   const now = Date.now();
   const resigned = await runSellerUserChild({ operation: 'signHeldListing', env: accepted.loader.env, mode: 'same-user', input: { dataDirectory: world.dataDirectory,
-    presentedAt: now, sessionNonce: sha256Hex('TEST second presentation'), listingVersion: 1, notBefore: now - 60_000, notAfter: now + 3600_000, expectedSizeBytes: 1024, createNonce: 2, timestamp: now } });
+    presentedAt: now, sessionNonce: sha256Hex('TEST second presentation'), listingVersion: 1, notBefore: now - 60_000, notAfter: now + 3600_000, createNonce: 2, timestamp: now } });
   const tampered = structuredClone(resigned.signedTransaction);
   tampered.content.data[1].metadata.contentHash = sha256Hex('TEST other content');
   assert.throws(() => trusted.node.holdListing({ listing: resigned.listing, signedTransaction: tampered }), { message: 'TEST-held-listing-mismatch:hash' });

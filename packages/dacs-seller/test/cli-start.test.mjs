@@ -758,6 +758,34 @@ test('another job claiming the same settlement while the first job\'s delivery s
   ]);
 });
 
+test('with a paid order open, start refuses a changed service text and says to restore the published one; with the text restored it starts and delivers the order once', { timeout: START_DRAIN_DEADLINE_MS * 3 }, async (t) => {
+  const world = await startChildWorld(t), [jobId] = CHILD_JOBS, child = runStartChild(world);
+  const { jobs, states: [job] } = await committedJobs(world, child, [jobId]);
+  const [payout] = job.agreement.terms.payoutBindings;
+  // The buyer's transfer is on chain, and the seller stops before it is told of it.
+  const { timestamp } = child.recordsOf('commitmentRead').at(-1).read.receipt.blockRef;
+  const txHash = world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(timestamp / 1000) * 1000) });
+  child.signal('SIGTERM');
+  assert.deepEqual(await child.exited, EXITED_CLEANLY);
+
+  const published = world.config, sent = world.node.broadcasts.length;
+  writeConfig(world.dataDirectory, { ...published, service: { ...published.service, text: `${published.service.text} changed` } });
+  const changed = runStartChild(world);
+  assert.equal((await changed.exited).code, 1);
+  assert.equal(changed.stderr.text, '{"code":"listing_expected_size_mismatch","hint":"restore-published-service"}\n');
+  assert.equal(world.node.broadcasts.length, sent, 'the refused start sent nothing');
+
+  writeConfig(world.dataDirectory, published);
+  const next = runStartChild(world);
+  jobs.moveTo(await next.host());
+  approveEachAsk(world, next);
+  const answers = [await jobs.pay(jobId, { txHash }), await jobs.pay(jobId, { txHash })];
+  assert.deepEqual(answers.map(({ status, body }) => [status, body.status]), [[200, 'payment-evidenced'], [200, 'payment-evidenced']], JSON.stringify(answers.map(({ body }) => body)));
+  assert.deepEqual(paidWrites(world, jobId), { evidence: 1, deliverable: 1 }, 'one payment record and one delivery');
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, EXITED_CLEANLY);
+});
+
 // The records of `jobId`'s effect lane that belong to `operationId`, in order.
 const operationRecords = (world, jobId, operationId) => {
   const lane = join(world.dataDirectory, 'effects', `job-${jobId}`);
