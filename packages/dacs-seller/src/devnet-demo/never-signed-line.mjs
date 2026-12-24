@@ -4,9 +4,10 @@
 //   checked dispatch history, is the proof.
 // - For a line whose key was asked, a transaction may exist that nobody saved. No hash is known, so the proof holds for every
 //   transaction at the line's number, and it comes from the chain alone (proveNeverExecuted without a hash). The history shows that no
-//   signature of the line's own operation is saved, and the lock that the process is gone. Once the chain is a whole execution window
-//   past the reference block the line names, its last block is read and saved in the ledger as the line's closing block; a later check
-//   then proves the account number unused after every block of a further window and its margin was read.
+//   signature of the line's own operation was sent; the lock, or the end of the wallet's request, shows that nothing works on it. Once
+//   the chain is a whole execution window past the reference block the line names, its last block is read and saved in the ledger as the
+//   line's closing block; a later check then proves the account number unused after every block of a further window and its margin was
+//   read.
 // - An account number that is used ends the line only when the transaction that used it is proven: its content rebuilt to its hash,
 //   signed by this wallet and in its block. When it is exactly the approved write, the line ends as spent, which frees nothing.
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
@@ -31,7 +32,7 @@ const READ_LIMITS = Object.freeze({ timeoutMs: 10_000, maxBytes: 4 * 1024 * 1024
 // How much of the wallet's transaction history is searched for the one that used a number.
 const NUMBER_SEARCH = Object.freeze({ limit: 20, pages: 25 });
 const PROOF_BLOCKS = EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
-const ASKED_ONCE = 'the key was asked to sign it and no signed bytes are saved, so a signed transaction may exist. It is held and nothing is signed again for it.';
+const ASKED_ONCE = 'the key was asked to sign it and the wallet has not sent it, but a signed transaction may exist. It is held and nothing is signed again for it.';
 const CHECKED_AGAIN = 'It is checked again at the next start and when another write needs this number.';
 const OWN_SAVED = 'the wallet\'s history holds a signature of its operation, so the signed transaction may run. It is held and nothing is signed again for it. It ends once the chain shows this write, which every start checks.';
 const OTHER_SAVED = `the key was not asked to sign it, but the wallet's history holds a signature of another write at this number, which may still run. It is held and nothing is signed for it. ${CHECKED_AGAIN}`;
@@ -63,6 +64,14 @@ function signedAtNumber(rows, { lane, address, nonce }) {
   for (const artifactHash of unread) if (!read.has(artifactHash)) throw odd('an artifact has no signed record');
   return found;
 }
+
+// Whether the `records` of an asked line's own operation show exactly the transaction the line names, given to a node to confirm at most
+// and never sent. The proof of the line covers that transaction, as it covers one that nobody saved.
+const onlyConfirmed = (records, { request: { content }, referenceBlock }) => records.every((record) => {
+  if (record.state !== 'signed') return record.state.startsWith('confirm-');
+  const signed = signedContent(record);
+  return signed.from === content.wallet && signed.nonce === content.nonce && Number.isSafeInteger(referenceBlock) && signed.reference_block === referenceBlock;
+});
 
 // The bounded reads of one proof over the session's own connection, without its fence or its journal lock: an approval can be asked
 // inside a pass that holds them. `call` answers the node's reply as it is, `node` the response of a successful one.
@@ -175,15 +184,15 @@ async function askedLineEnd({ line, signedBlocks, chain, pins, address }) {
  * `{ source: { fetchImpl, currentLocal, observeIdentity }, readQualifiedBuild({ signal }) }`; without `chain` a line whose key was asked
  * stays open. `prove` resolves null when the open sign line `line` (a parsePolicyLedger row of the ledger at `ledgerPath`) was never
  * signed, else why that is not proven:
- * - `writer-running`: this process wrote the line;
+ * - `writer-running`: this process wrote the line, and its wallet has not handed it over (announceWalletAsk);
  * - `seller-lock-not-held`: this process does not hold the lock of the directory the ledger is in, so another writer may be alive;
  * - `operation-unnamed`: the line names no operation, so its wallet did not promise a wallet-asked line;
- * - `wallet-asked`: the key may have signed, or the history holds a signature under the operation of a line whose key was asked;
+ * - `wallet-asked`: the key may have signed, or the history shows that a signature of the line's operation was sent;
  * - `signature-recorded`: the key was not asked for this line, and the history holds a signature under its operation or at its wallet
  *   number;
  * - `history-unreadable`: the history could not be read whole, or holds a record that cannot be judged.
  * It resolves an object `{ reason, says }` instead of that reason alone where it has a text for the operator, `says`. For a line whose key
- * was asked and whose own signature the history does not hold, `{ outcome, reason, says, numberUsed }` ends the line: 'released' as
+ * was asked and whose own signature was at most given to a node to confirm, `{ outcome, reason, says, numberUsed }` ends the line: 'released' as
  * `never-executed`, or 'spent' when the transaction that used its number is exactly the approved write. `{ reason, says, until,
  * closingBlock }` keeps it open, with the block `until` which the chain must be read and the closing block the ledger must save, if there
  * is one; `reason` is `wallet-asked` (blocks must still pass, or the line names no reference block), `chain-unproven` (a part of the proof
@@ -204,10 +213,11 @@ export function createNeverSignedProof({ journal, pins, address, stateLock, chai
     try {
       // One read of the journal, so the operation and the numbers are judged on the same rows.
       const rows = await journal.entries();
-      own = (await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId })).length > 0;
+      const records = await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId });
+      own = records.length > 0 && !(line.walletAsked && onlyConfirmed(records, line));
       signedBlocks = signedAtNumber(rows, { lane, address, nonce: line.request.content.nonce });
     } catch { return 'history-unreadable'; }
-    // A saved signature is the readback's to decide, by its own bytes. Another operation's signature at the number may still run, so
+    // A signature that was sent is the readback's to decide, by its own bytes. Another operation's signature at the number may still run, so
     // it holds a line that was never asked, which nothing else proves; the proof of an asked line covers every transaction at the number.
     if (own || (!line.walletAsked && signedBlocks.length > 0)) return { reason: line.walletAsked ? 'wallet-asked' : 'signature-recorded', says: own ? OWN_SAVED : OTHER_SAVED };
     const end = line.walletAsked ? await askedLineEnd({ line, signedBlocks, chain, pins, address }) : null;

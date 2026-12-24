@@ -9,8 +9,14 @@ const written = new Set();
 
 const refuseSecondSave = () => { throw new Error('the wallet-asked line of this request was already tried; nothing was signed'); };
 
-/** Says that the wallet will call `recordWalletAsk(request)` before its key signs `request`. Called before the approval is asked. */
-export function announceWalletAsk(request) { asks.set(request, { save: null }); }
+/**
+ * Says that the wallet will call `recordWalletAsk(request)` before its key signs `request`. Called before the approval is asked. Called
+ * again after the wallet's request has ended, it hands the line over that is linked to `request`: this process works on it no more.
+ */
+export function announceWalletAsk(request) {
+  written.delete(asks.get(request)?.reservationId);
+  asks.set(request, { save: null });
+}
 
 /** Returns the id of the current operation when the wallet announced `request`, else null: such a request's sign line names no operation. */
 export const announcedOperation = (request) => (asks.has(request) ? currentCreateOperation()?.operationId ?? null : null);
@@ -20,7 +26,7 @@ export const announcedOperation = (request) => (asks.has(request) ? currentCreat
  * returns the numbers it names, or null when it names none; or it throws.
  */
 export function linkSignLine(request, reservationId, save) {
-  asks.set(request, { save });
+  asks.set(request, { reservationId, save });
   written.add(reservationId);
 }
 

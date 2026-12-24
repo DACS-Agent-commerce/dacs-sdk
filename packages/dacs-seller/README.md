@@ -2176,7 +2176,7 @@ open, no other write uses the number, and the start prints one line to stderr,
   of its operation, or of another write at its number, that may still run. When it is of this operation, the
   approval ends once the chain shows the write. When it is of another write, the approval stays open.
 - `wallet-asked`, `chain-unproven` or `number-used`: the key was asked to sign, so the write may be
-  signed. If its signature is saved, it ends only once the chain shows the write. If not, see below. A
+  signed. If the wallet has sent it, it ends only once the chain shows the write. If not, see below. A
   running seller keeps such an approval open too, once it has asked the node to confirm the signed write.
 - `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
   data directory as it is and find out why before you start it again.
@@ -2189,12 +2189,13 @@ open, no other write uses the number, and the start prints one line to stderr,
   could not be written, for example on a full disk. The seller still starts, and saves it at a later check.
 
 When the seller stopped after the key was asked and before the signature was saved, a signed write may
-exist that nobody can look up. The approval then ends only when the chain proves that nothing signed for
-it can run. Before the key is called, the ledger names the write's account number and the block its
-transaction refers to. The chain accepts a signed write only for a few blocks after that one. Once they
-have passed, the seller reads the last block and saves it. It then needs every block of the same span
-and a margin after the saved one, the account number still unused, and a node whose build it knows. That
-is at least 27 blocks in all. A signature that another write saved at the same number does not stop this;
+exist that nobody can look up. When the node was asked to confirm a signed write that was then not sent,
+the node has it. The approval then ends only when the chain proves that nothing signed for it can run.
+Before the key is called, the ledger names the write's account number and the block its transaction
+refers to. The chain accepts a signed write only for a few blocks after that one. Once they have passed,
+the seller reads the last block and saves it. It then needs every block of the same span and a margin
+after the saved one, the account number still unused, and a node whose build it knows. That is at least
+27 blocks in all. A signature that another write saved at the same number does not stop this;
 when it refers to a later block, the count starts there. The printed line names the entry, the order and
 the account number, and says how many blocks must still pass. A second line,
 `seller-policy-sign-line ended`, says when the number is free (`never-executed`). Nothing is signed for

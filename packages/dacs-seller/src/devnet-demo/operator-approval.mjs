@@ -793,6 +793,9 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(unsaved!==null)return unsaved;
     if(outcome!==null){
       if(row.attemptId)snapshot.attempts.get(row.attemptId).outcome=outcome;
+      // A line this process handed over is held by nothing of it any more.
+      open.delete(row.reservationId);
+      for(const[request,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(request);
       if(says!==null)tellLine('ended',row,reason,says);
       return null;
     }

@@ -281,11 +281,32 @@ test('a signature another operation saved at the number of an asked line for a l
   assert.ok(told()[0].says.includes('another signature saved at this number names no reference block'), told()[0].says);
 });
 
-test('a saved signature of the operation of an asked line keeps the line held at any height, and no block is read for it', async (t) => {
-  const told = toldLines(t);
-  for (const change of [() => {}, (content) => { content.nonce = NONCE + 1; }]) {
+test('a signature of the operation of an asked line that was given to a node to confirm and not sent leaves the line to the chain: it ends after its window, or as spent by exactly that transaction', async (t) => {
+  for (const states of [[], ['confirm-started'], ['confirm-started', 'confirm-unknown'], ['confirm-started', 'confirm-acknowledged'], ['confirm-withheld']]) {
+    const seller = await askedLineSeller(t);
+    seller.saveSigned(seller.ownWrite(), 'TEST-operation-delivery', states);
+    for (const head of [CLOSES_AT, OVER_AT - 1]) {
+      seller.chain.head = head;
+      await assertHeld(seller, 'wallet-asked');
+    }
+    seller.chain.head = OVER_AT;
+    await assertEnds(seller);
+  }
+  const seller = await askedLineSeller(t);
+  seller.saveSigned(seller.ownWrite(), 'TEST-operation-delivery', ['confirm-started', 'confirm-unknown']);
+  seller.chain.include(seller.ownWrite(), REFERENCE_BLOCK);
+  assert.deepEqual(await seller.reconcile(), { released: [], held: [] });
+  assert.deepEqual(await endsOf(seller), [{ outcome: 'spent', reason: undefined }]);
+});
+
+test('a signature of the operation of an asked line that was sent, or that is not the transaction the line names, keeps the line held at any height, and no block is read for it', async (t) => {
+  const told = toldLines(t), confirmed = ['confirm-started', 'confirm-unknown'];
+  for (const [change, states] of [
+    [undefined, ['confirm-started', 'dispatch-started']], [undefined, ['confirm-started', 'dispatch-withheld']], [undefined, [...confirmed, 'recovery-confirm-started']], [undefined, ['signed-held']],
+    [(content) => { content.nonce = NONCE + 1; }, confirmed], [(content) => { content.reference_block = REFERENCE_BLOCK + 1; }, confirmed],
+  ]) {
     const seller = await closedSeller(t);
-    seller.saveSigned(seller.ownWrite(change), 'TEST-operation-delivery');
+    seller.saveSigned(seller.ownWrite(change), 'TEST-operation-delivery', states);
     seller.chain.head = OVER_AT * 100;
     seller.chain.reads.length = 0;
     await assertHeld(seller, 'wallet-asked');

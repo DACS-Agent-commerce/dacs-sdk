@@ -175,6 +175,25 @@ for (const [answered, answer] of Object.entries(CONFIRMATIONS)) {
   });
 }
 
+test('a running seller frees the number of a write whose confirmation is lost once the chain proves that it can never run, and signs and sends the next write once', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files), chain = { head: 1 };
+  replyTo(seller.node, 'confirmTx', () => { throw new Error('TEST the answer is lost'); });
+  await writeKind(seller, 'commitment');
+  const [line] = openLines(files.directory);
+  assert.equal(line.walletAsked, true);
+  replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
+  // The transaction names block 1: its closing block is block 12, and its window is over at block 28.
+  for (chain.head of [1, 12, 27]) {
+    assert.match((await writeKind(seller, 'commitment', JOBS[1])).reason, /^sign-authorization-open/);
+    assert.deepEqual([signatures.length, seller.sent(), signLines(files.directory).ended], [1, [], []]);
+  }
+  chain.head = 28;
+  assert.equal((await writeKind(seller, 'commitment', JOBS[1])).status, 'present');
+  assert.deepEqual([signatures.length, seller.sent().length], [2, 1]);
+  assert.deepEqual(signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome), ['never-executed', 'spent']);
+  assert.deepEqual(signLines(files.directory).signed.map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce), [1, 1]);
+});
+
 for (const [what, options, signed] of [
   ['whose key fails', { onInnerSign: ({ inTransaction }) => { if (inTransaction) throw new Error('TEST the key failed'); } }, 0],
   ['whose signature fails its check', { onSigned: (transaction) => { transaction.hash = 'e'.repeat(64); } }, 1],

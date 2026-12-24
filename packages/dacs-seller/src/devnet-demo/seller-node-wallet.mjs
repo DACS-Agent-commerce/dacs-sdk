@@ -150,6 +150,8 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
+      // Nothing of this process works on a transaction it gave to a node to confirm and did not send: its line is handed to the proof.
+      if (attempt.left && !attempt.sent) announceWalletAsk(request);
     }
   }
   // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
