@@ -51,7 +51,7 @@ export async function startFixtureNode({ directory, tls, parties }) {
     const launch = await send("start", { directory, tls, parties });
     return { ...launch, pid: child.pid, stop,
       seed: value => send("seed", value), setFees: value => send("fees", value), hold: key => send("hold", key), release: key => send("release", key),
-      setReadback: (key, mode) => send("readback", { key, mode }), setFlipped: value => send("flip", value), setCreatingFields: value => send("creatingFields", value), state: () => send("state"),
+      setReadback: (key, mode) => send("readback", { key, mode }), setFlipped: value => send("flip", value), setCreatingFields: value => send("creatingFields", value), setSignatureDomain: value => send("signatureDomain", value), state: () => send("state"),
       held: key => { const { promise } = slot(key); promise.catch(() => {}); return promise; },
       history: () => existsSync(join(directory, HISTORY)) ? readFileSync(join(directory, HISTORY), "utf8").trim().split("\n").map(line => JSON.parse(line)) : [] };
   } catch (error) { await stop(); throw error; }
@@ -70,7 +70,7 @@ async function openLedger({ directory, tls, parties }) {
   network.response.nodeVersion.version = "fixture-node";
   const missing = { transaction: recorded(observations + "missing-tx.json"), status: recorded(observations + "missing-status.json") };
   const closed = new Map(), holds = new Map(), unreadable = new Set(), refusals = [], reads = {};
-  const state = { fees: { networkFee: 1, rpcFee: 0, additionalFee: 0 }, flipped: false, creatingFields: false, transmissions: 0, listing: null, launch: null };
+  const state = { fees: { networkFee: 1, rpcFee: 0, additionalFee: 0 }, flipped: false, creatingFields: false, signatureDomain: true, transmissions: 0, listing: null, launch: null };
   const shapes = { storage: new Set(), transaction: new Set() };
   const applied = () => [...ledger.applied.values()], heightOf = hash => [...ledger.applied.keys()].indexOf(hash) + FIRST_BLOCK;
   const tip = () => ledger.applied.size + FIRST_BLOCK - 1;
@@ -126,7 +126,11 @@ async function openLedger({ directory, tls, parties }) {
     },
     getTransactionHistory: ({ address, ...page }) => ok(nodeHistoryPage(programsOf(({ from }) => from === address).reverse().map(transactionAnswer), page)),
     getNetworkParameters: () => ok(state.fees),
-    getNetworkInfo: () => network,
+    getNetworkInfo() {
+      if (state.signatureDomain) return network;
+      const { signatureDomain: _, ...forks } = network.response.forks;
+      return { ...network, response: { ...network.response, forks } };
+    },
     getParticipantEnrollmentProof({ sellerClaim, participantClaim, listingPin, nonce }) {
       const entries = claims.includes(participantClaim) ? [signing.entryFor(participantClaim)] : [];
       return ok(signing.signResponse(signing.unsignedResponse({ request: { sellerClaim, participantClaim, listingPin, nonce },
@@ -207,6 +211,7 @@ async function openLedger({ directory, tls, parties }) {
     readback: ({ key: name, mode }) => { unreadable[mode === "inconclusive" ? "add" : "delete"](name); },
     flip: value => { state.flipped = value; },
     creatingFields: value => { state.creatingFields = value; },
+    signatureDomain: value => { state.signatureDomain = value; },
     state: () => ({ transmissions: state.transmissions, refusals, reads, shapes: { storage: [...shapes.storage], transaction: [...shapes.transaction].map(shape => JSON.parse(shape)) } }),
   } };
 }

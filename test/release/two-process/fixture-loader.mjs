@@ -1,11 +1,12 @@
 // Preload code of the two fixture children. The buyer's seller connector is the one module it replaces: the public seller origin leads to
 // the other process on loopback. Every other wrapper calls the installed code and returns its result, after at most a pause.
 import { createHash } from "node:crypto";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { request as httpRequest, ServerResponse } from "node:http";
 import { registerHooks } from "node:module";
+import { join } from "node:path";
 
-const PATHS = { challenge: "/dacs/v1/agreements/context/challenge", context: "/dacs/v1/agreements/context", payments: "/dacs/v1/payments",
+const BOOTSTRAP = "/dacs/v1/sessions/bootstrap", PATHS = { challenge: "/dacs/v1/agreements/context/challenge", context: "/dacs/v1/agreements/context", payments: "/dacs/v1/payments",
   commands: "/dacs/v1/sessions/commands" };
 const parsed = bytes => { try { return JSON.parse(bytes); } catch { return null; } };
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex");
@@ -25,7 +26,7 @@ function controlOf({ url, token }) {
 }
 
 /** One loopback request with the connector's contract. Nothing is sent when a transmit hook or the job report fails. */
-function connector({ sellerOrigin, kitUrl, control, holdDelivery }, ConnectorError) {
+export function connector({ sellerOrigin, kitUrl, control, holdDelivery }, ConnectorError) {
   return Object.freeze({ async send(options) {
     const { origin, path, method, headers, body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit } = options;
     const signal = AbortSignal.timeout(deadlineMs);
@@ -52,6 +53,8 @@ function connector({ sellerOrigin, kitUrl, control, holdDelivery }, ConnectorErr
         phase = "response";
         call.end(body);
       });
+      const nonce = path === BOOTSTRAP && parsed(Buffer.from(answer.body))?.sessionNonce;
+      if (nonce) await control("challenge", nonce);
       if (delivered(answer.body)) {
         await control("delivery", sha256(answer.body));
         if (holdDelivery) await control("barrier", { name: "seller-response", state: sha256(answer.body) });
@@ -64,9 +67,10 @@ function connector({ sellerOrigin, kitUrl, control, holdDelivery }, ConnectorErr
   } });
 }
 
-/** Whether a seller answer carries the finished delivery. */
+/** Whether a seller answer carries the finished delivery: a payment command's answer with the final receipt of the Deliverable's write. */
 export function delivered(bytes) {
-  return parsed(Buffer.from(bytes))?.status === "delivered";
+  const { request, result } = parsed(Buffer.from(bytes)) ?? {};
+  return request?.route === PATHS.payments && result?.answer?.delivery?.anchorReceipt?.state === "finalized";
 }
 
 /** Counts each signature of this process in its own file, so the count survives a kill. The first line proves the counter ran. */
@@ -102,7 +106,9 @@ const replaced = {
 };
 
 /** Installs the wrappers one child needs. The buyer has a `sellerOrigin`; the seller has none and keeps its own modules. */
-export function install({ sellerOrigin, kitUrl, control: address, holdDelivery, pauseAt, signerFile }) {
+export function install({ sellerOrigin, kitUrl, control: address, holdDelivery, pauseAt, signerFile, groups }) {
+  // The run may have ended while this process started. Then the directory is gone, and the process ends here.
+  if (groups) writeFileSync(join(groups, String(process.pid)), "group", { flag: "wx", mode: 0o600 });
   const control = controlOf(address), note = name => appendFileSync(signerFile, name + "\n", { mode: 0o600 });
   note("ready");
   let counted = false;

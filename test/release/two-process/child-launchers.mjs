@@ -1,7 +1,7 @@
 // Starts, kills and restarts the processes of one fixture purchase, and owns everything they leave behind.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { closeSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -17,13 +17,14 @@ import { createLoopbackTestTlsMaterial } from "../../../packages/dacs-client/tes
 import { openScriptedApprovalChannel } from "../../../packages/dacs-client/test/helpers/scripted-approval-channel.mjs";
 import { startFixtureNode } from "./fixture-node.mjs";
 import { createWallet, prepareBuyer, prepareSeller, SELLER_ORIGIN } from "./parties.mjs";
+import { caseSignal, controlDirectory, installedDirectory, registerProcess, retainEvidence } from "./records.mjs";
 import { answerSellerHolds } from "./seller-holds.mjs";
 
 export const BARRIER_WAIT_MS = 30_000, KIT_START_WAIT_MS = 60_000, KILL_EXIT_WAIT_MS = 10_000, CHILD_SECONDS = 100;
-const root = resolve(import.meta.dirname, "../../.."), driver = "qualification-client-driver.mjs", CONTROL_LIMIT = 4096;
+const root = resolve(import.meta.dirname, "../../.."), driver = "qualification-client-driver.mjs", CONTROL_LIMIT = 4096, LOG_LIMIT = 65_536;
 const helper = name => new URL("../../../packages/dacs-seller/test/helpers/" + name, import.meta.url).href;
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
-let consumer;
+let consumer, consumers, harnesses = 0;
 
 /**
  * Packs the five packages and unpacks them once into an empty consumer. Their dependencies come from the locked workspace, so this
@@ -42,20 +43,28 @@ export function packedConsumer() {
   for (const prefix of ["", "@kynesyslabs"]) for (const name of readdirSync(join(root, "node_modules", prefix))) {
     if (!name.startsWith(".") && !existsSync(join(modules, prefix, name))) symlinkSync(join(root, "node_modules", prefix, name), join(modules, prefix, name));
   }
-  copyFileSync(join(root, "scripts", driver), join(directory, driver));
-  copyFileSync(new URL("kit-child.mjs", import.meta.url), join(directory, "kit-child.mjs"));
   return consumer = directory;
+}
+
+/** Returns `{kit, client}`: the two consumers of the run's fresh install, or one packed consumer when a test file runs on its own. */
+export function installedConsumers() {
+  if (consumers) return consumers;
+  const [client, kit] = installedDirectory ? ["without-native", "with-native"].map(phase => join(installedDirectory, "consumer-" + phase)) : [packedConsumer(), packedConsumer()];
+  assert.ok(existsSync(client) && existsSync(kit), "fresh_install_missing");
+  copyFileSync(join(root, "scripts", driver), join(client, driver));
+  copyFileSync(new URL("kit-child.mjs", import.meta.url), join(kit, "kit-child.mjs"));
+  return consumers = { kit, client };
 }
 
 /** A consumer of its own whose installed files have `edits` applied, for a run that must fail without one protection. */
 export function editedConsumer(directory, edits) {
-  const copy = join(directory, "consumer"), scope = "node_modules/@kynesyslabs";
-  mkdirSync(join(copy, "node_modules"), { recursive: true });
-  for (const name of [driver, "kit-child.mjs"]) copyFileSync(join(packedConsumer(), name), join(copy, name));
-  cpSync(join(packedConsumer(), scope), join(copy, scope), { recursive: true, verbatimSymlinks: true });
-  for (const name of readdirSync(join(packedConsumer(), "node_modules"))) if (name !== "@kynesyslabs" && !existsSync(join(copy, "node_modules", name))) {
-    symlinkSync(realpathSync(join(packedConsumer(), "node_modules", name)), join(copy, "node_modules", name));
+  const copy = join(directory, "consumer"), { kit, client } = installedConsumers(), modules = join(copy, "node_modules");
+  for (const { name } of packages) cpSync(join(kit, "node_modules", name), join(modules, name), { recursive: true });
+  for (const prefix of ["", "@kynesyslabs"]) for (const name of readdirSync(join(kit, "node_modules", prefix))) {
+    if (!name.startsWith(".") && !existsSync(join(modules, prefix, name))) symlinkSync(realpathSync(join(kit, "node_modules", prefix, name)), join(modules, prefix, name));
   }
+  copyFileSync(join(client, driver), join(copy, driver));
+  copyFileSync(join(kit, "kit-child.mjs"), join(copy, "kit-child.mjs"));
   for (const [file, from, to] of edits) {
     const path = join(copy, file), before = readFileSync(path, "utf8"), after = before.replace(from, to);
     assert.notEqual(after, before, file + " " + from);
@@ -66,7 +75,7 @@ export function editedConsumer(directory, edits) {
 
 /** The loopback listener both children report to. A barrier answers only after `release`. */
 async function openControl(jobs) {
-  const token = randomBytes(32).toString("hex"), barriers = new Map(), deliveries = [];
+  const token = randomBytes(32).toString("hex"), barriers = new Map(), deliveries = [], challenges = [];
   const slot = name => barriers.get(name) ?? barriers.set(name, { reached: Promise.withResolvers(), released: Promise.withResolvers() }).get(name);
   const server = createServer(async (request, response) => {
     let text = "";
@@ -75,6 +84,7 @@ async function openControl(jobs) {
     const { name, value } = JSON.parse(text);
     if (name === "job") jobs.add(value);
     else if (name === "delivery") deliveries.push(value);
+    else if (name === "challenge") challenges.push(value);
     else if (name === "barrier") {
       slot(value.name).reached.resolve(value.state);
       await slot(value.name).released.promise;
@@ -82,7 +92,7 @@ async function openControl(jobs) {
     response.end();
   });
   await new Promise((done, refuse) => server.once("error", refuse).listen(0, "127.0.0.1", done));
-  return { address: { url: "http://127.0.0.1:" + server.address().port + "/", token }, port: server.address().port, deliveries,
+  return { address: { url: "http://127.0.0.1:" + server.address().port + "/", token }, port: server.address().port, deliveries, challenges,
     reached: name => slot(name).reached.promise, release: name => slot(name).released.resolve(),
     close: () => new Promise(done => { for (const { released } of barriers.values()) released.resolve(); server.close(done); server.closeAllConnections(); }) };
 }
@@ -99,7 +109,7 @@ async function within(promise, name, child, wait = BARRIER_WAIT_MS) {
 const describe = ({ exitCode, signal, stdout, stderr }) => JSON.stringify({ exitCode, signal, stdout: stdout.slice(-1500), stderr: stderr.slice(-3000) });
 
 // A preload given to this process, such as a host's own file ownership shim, also applies to its children.
-function ownPreloads() {
+export function ownPreloads() {
   return process.execArgv.flatMap((flag, index, all) => ["--require", "-r"].includes(flag) ? [flag, all[index + 1]] : flag.startsWith("--require=") ? [flag] : []);
 }
 
@@ -112,17 +122,22 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "two-process-"))), jobs = new Set(), children = [], closers = [];
   const own = close => { closers.push(close); };
   own(() => rmSync(directory, { recursive: true, force: true }));
-  let failure, outcome;
+  const signal = caseSignal(), stopped = Promise.withResolvers(), number = ++harnesses;
+  stopped.promise.catch(() => {});
+  signal.addEventListener("abort", () => stopped.reject(signal.reason), { once: true });
+  let failure, outcome, history = () => [];
   try {
-    const cwd = edits.length ? editedConsumer(directory, edits) : packedConsumer(), tls = createLoopbackTestTlsMaterial(), caFile = join(directory, "node-ca.pem");
+    const edited = edits.length ? editedConsumer(directory, edits) : null, { kit: kitCwd, client: clientCwd } = edited ? { kit: edited, client: edited } : installedConsumers(), tls = createLoopbackTestTlsMaterial(), caFile = join(directory, "node-ca.pem");
     writeFileSync(caFile, tls.cert, { mode: 0o600 });
     const wallets = { buyer: await createWallet(), seller: await createWallet() }, parties = { buyer: wallets.buyer.address, seller: wallets.seller.address };
     const node = await startFixtureNode({ directory, tls, parties });
+    own(registerProcess(node.pid));
     own(node.stop);
+    history = node.history;
     if (fees) await node.setFees(fees);
     const control = await openControl(jobs);
     own(control.close);
-    const dataDirectory = join(directory, "seller"), sellerRoot = realpathSync(join(cwd, "node_modules/@kynesyslabs/dacs-seller"));
+    const dataDirectory = join(directory, "seller"), sellerRoot = realpathSync(join(kitCwd, "node_modules/@kynesyslabs/dacs-seller"));
     const seller = await prepareSeller({ dataDirectory, wallet: wallets.seller, rpcUrl: node.launch.endpoint, enrollmentAttestationKey: node.trustedNode.publicKey });
     await node.seed(seller);
     const buyer = prepareBuyer({ directory, wallet: wallets.buyer, node, ...seller });
@@ -133,15 +148,14 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
     const holds = answerSellerHolds({ dataDirectory, jobs, decide: decideHold });
     own(async () => { await holds.close(); if (holds.errors.length) throw holds.errors[0]; });
     const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, NODE_NO_WARNINGS: "1", NODE_EXTRA_CA_CERTS: caFile };
-    const kitConfig = join(directory, "kit.json");
-    writeFileSync(kitConfig, JSON.stringify({ dataDirectory, seller: seller.config, launch: node.launch, railAuthority: seller.railAuthority,
-      seamUrl: helper("fixture-deployment-seam.mjs"), sessionKey: randomBytes(32).toString("hex") }), { mode: 0o600, flag: "wx" });
+    const kitInput = { dataDirectory, seller: seller.config, launch: node.launch, railAuthority: seller.railAuthority, seamUrl: helper("fixture-deployment-seam.mjs"), sessionKey: randomBytes(32).toString("hex") };
+    const envOf = trust => trust ? env : { ...env, NODE_EXTRA_CA_CERTS: undefined };
     let kit, launches = 0;
 
     function preload(name, options, lines = []) {
       const path = join(directory, name + "-" + ++launches + ".mjs"), signerFile = path + ".signer";
       writeFileSync(path, ["import { install } from " + JSON.stringify(new URL("fixture-loader.mjs", import.meta.url).href) + ";", ...lines,
-        "install(" + JSON.stringify({ ...options, control: control.address, signerFile }) + ");"].join("\n"), { mode: 0o600, flag: "wx" });
+        "install(" + JSON.stringify({ ...options, control: control.address, signerFile, groups: controlDirectory }) + ");"].join("\n"), { mode: 0o600, flag: "wx" });
       return { path, signerFile };
     }
     /** Wraps one started process. `kill` ends its whole group and waits until it is gone. */
@@ -154,7 +168,8 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
         return started;
       };
       child.finished = begin(start);
-      child.finished.catch(() => {});
+      const unregister = () => { if (controlDirectory && child.pid) rmSync(join(controlDirectory, String(child.pid)), { force: true }); };
+      child.finished.then(unregister, unregister);
       const end = async signal => {
         if (child.pid && alive(child.pid)) process.kill(signal === "SIGKILL" ? -child.pid : child.pid, signal);
         const late = await Promise.race([child.finished.then(() => false), sleep(KILL_EXIT_WAIT_MS * (signal === "SIGKILL" ? 1 : 3), true, { ref: false })]);
@@ -172,18 +187,20 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
       return child;
     }
     const h = {
-      node, parties, jobs, control, dataDirectory, buyerStore: buyer.durableStoreDir, input: buyer.input, buyerConfig: buyer.configPath, kitConfig, directory, describe, asked,
+      env, node, parties, jobs, control, dataDirectory, buyerStore: buyer.durableStoreDir, input: buyer.input, buyerConfig: buyer.configPath, kitInput, directory, passphraseFd, channel, describe, asked,
       sellerAsked: holds.asked, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, history: async () => node.history(),
-      /** Starts the seller and waits until it listens. With `listen: false` it returns at once. */
-      async startKit({ holdDelivery = false, listen = true, guard = "testnet-tp1", seam = true } = {}) {
+      /** Starts the seller and waits until it listens. With `listen: false` it returns at once. `config` replaces members of its input. */
+      async startKit({ holdDelivery = false, listen = true, guard = "testnet-tp1", seam = true, trust = true, config = {} } = {}) {
+        const kitConfig = join(directory, "kit-" + (launches + 1) + ".json");
+        writeFileSync(kitConfig, JSON.stringify({ ...kitInput, ...config }), { mode: 0o600, flag: "wx" });
         const guardUrl = pathToFileURL(join(sellerRoot, "src/kit-operation-guard.mjs")).href;
         const { path, signerFile } = preload("kit", { holdDelivery }, [
           "import { engageFixtureDeploymentSeam } from " + JSON.stringify(helper("fixture-deployment-seam.mjs")) + ";",
           "import { registerKitGuardFixture } from " + JSON.stringify(helper("kit-guard-fixture-register.mjs")) + ";",
           ...seam ? ["engageFixtureDeploymentSeam({ kit: " + JSON.stringify(sellerRoot) + " });"] : [],
           "registerKitGuardFixture([" + JSON.stringify(guardUrl) + "], { initial: " + JSON.stringify(guard) + " });"]);
-        const child = track("kit", signerFile, start => runReleaseCommand(process.execPath, [join(cwd, "kit-child.mjs"), kitConfig],
-          { cwd, env: cleanChildEnvironment(env), seconds: CHILD_SECONDS, start: start(path) }));
+        const child = track("kit", signerFile, start => runReleaseCommand(process.execPath, [join(kitCwd, "kit-child.mjs"), kitConfig],
+          { cwd: kitCwd, env: cleanChildEnvironment(envOf(trust)), seconds: CHILD_SECONDS, start: start(path) }));
         if (!listen) return child;
         await within(child.listening, "kit-listening", child, KIT_START_WAIT_MS);
         child.report = JSON.parse(/^kit-listening (.+)$/m.exec(child.output)[1]);
@@ -192,10 +209,10 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
         return kit = child;
       },
       /** Starts the installed driver on the buyer's one store, passphrase descriptor and approval channel. */
-      startClient({ holdDelivery = false, pauseAt, input = buyer.input } = {}) {
+      startClient({ holdDelivery = false, pauseAt, input = buyer.input, trust = true, passphrase = passphraseFd } = {}) {
         const { path, signerFile } = preload("client", { sellerOrigin: SELLER_ORIGIN, kitUrl: kit?.report.url, holdDelivery, pauseAt });
-        return track("client", signerFile, start => runDriverChild({ nodeBinary: process.execPath, driverPath: join(cwd, driver), configPath: buyer.configPath, input,
-          passphraseFd, approvalChannel: channel, cwd, env, seconds: CHILD_SECONDS, start: start(path) }));
+        return track("client", signerFile, start => runDriverChild({ nodeBinary: process.execPath, driverPath: join(clientCwd, driver), configPath: buyer.configPath, input,
+          passphraseFd: passphrase, approvalChannel: channel, cwd: clientCwd, env: envOf(trust), seconds: CHILD_SECONDS, start: start(path) }));
       },
       runClient: options => h.startClient(options).finished,
       /** Reads the published Listing with the release tools' reader. `changes` replaces members of its input. */
@@ -208,16 +225,21 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
         return JSON.parse(result.stdout);
       },
     };
-    outcome = await work(h);
+    const working = work(h);
+    working.catch(() => {});
+    outcome = await Promise.race([working, stopped.promise]);
     assert.deepEqual((await node.state()).refusals, [], "the node refused a read");
   } catch (error) { failure = error; }
   const errors = [];
-  for (const child of children.reverse()) await child.kill().catch(error => errors.push(error));
+  for (const child of children.toReversed()) await child.kill().catch(error => errors.push(error));
+  retainEvidence(number + "-history.jsonl", history().map(row => JSON.stringify(row) + "\n").join(""));
+  for (const [index, child] of children.entries()) {
+    const ended = await child.finished.catch(error => ({ stdout: "", stderr: String(error) }));
+    retainEvidence(number + "-" + (index + 1) + "-" + child.name + ".log", (ended.stdout + ended.stderr).slice(-LOG_LIMIT));
+  }
   for (const close of closers.reverse()) try { await close(); } catch (error) { errors.push(error); }
   if (children.some(child => child.pid && alive(child.pid)) || existsSync(directory)) errors.push(Error("teardown_incomplete"));
   if (failure) throw failure;
   if (errors.length) throw Object.assign(new AggregateError(errors, "teardown_failed: " + errors[0].message), { code: "teardown_failed" });
   return outcome;
 }
-
-export const digestOf = bytes => createHash("sha256").update(bytes).digest("hex");
