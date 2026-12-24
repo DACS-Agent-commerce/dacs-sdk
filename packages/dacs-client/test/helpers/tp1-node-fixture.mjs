@@ -21,8 +21,8 @@ export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(ne
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
-/** `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. */
-export function scriptedNode() {
+/** `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain. */
+export function scriptedNode(own = null) {
   // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
   const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1 };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
@@ -52,6 +52,7 @@ export function scriptedNode() {
     node.calls.push(row);
     const intercepted = await node.intercept?.(row);
     if (intercepted) return intercepted;
+    if (own?.answers(call?.message)) return fetch(url, init);
     let answer;
     if (body === null) {
       // The storage program read: the program an applied storage CREATE made, or a 404.
@@ -93,18 +94,20 @@ export function scriptedNode() {
   };
   return node;
 }
-export async function world(t, { held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {}, sessionOptionsFor = async () => ({}) } = {}) {
+/** With `own` (see own-network.mjs) the session is bound to that network's node; call it under that network. */
+export async function world(t, { own = null, held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {}, sessionOptionsFor = async () => ({}) } = {}) {
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
   const dir = mkdtempSync(join(tmpdir(), 'node-wallet-session-')), path = join(dir, 'journal.sqlite');
-  const node = scriptedNode(), authority = createAuthorityFixture(), key = mnemonicBytes();
+  const node = scriptedNode(own), authority = createAuthorityFixture(), key = mnemonicBytes();
+  const network = own ? { endpoint: own.endpoint, chainIdentity: own.rig.chain.genesisHash } : { endpoint: 'https://rpc.example.invalid/' };
   let journal, session;
   const owners = [], sessions = [];
   const clock = { now: () => T0 };
   async function start() {
     journal = openDurableWalletJournal({ path, mode: journal ? 'open' : 'create' });
-    const owner = ownerWrap(api.createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', fetchImpl: node.fetch }));
+    const owner = ownerWrap(api.createNodeTransportOwner({ ...network, transportAuthority: 'vector-authority', fetchImpl: node.fetch }));
     owners.push(owner);
-    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: authority.read });
+    const binding = await bindTp1Profile({ record: own?.rig.record ?? TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: own?.authority ?? authority.read });
     const admission = { binding, currentLocal: owner.currentLocal };
     // A seller composition requires the host's proof that it owns the state directory and its payment-evidence approval ledger.
     const sellerInputs = createSession === api.createNodeSellerComposition

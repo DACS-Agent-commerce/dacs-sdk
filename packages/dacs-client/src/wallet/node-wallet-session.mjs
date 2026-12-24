@@ -493,19 +493,17 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
       const attempt = { dispatched: false }; domains.before(this, request);
       try {
         if (url !== rpcUrl) fail('transport_mismatch');
-        if (activeRig() && request.method === 'nodeCall' && request.params?.length === 1) {
-          const { message, data: args } = request.params[0];
-          const data = await attempts.run(attempt, () => transport.rpc({ method: 'nodeCall', params: [{ message, data: args }] }, {}));
-          return (domains.after(this, request, data), { data });
-        }
-        const stamped = { ...headers };
+        // Under a profile a node read is sent as its message and data alone, without the authentication headers.
+        const read = activeRig() && request.method === 'nodeCall' && request.params?.length === 1 ? request.params[0] : null;
+        const stamped = read ? {} : { ...headers };
         if (stamped.signature) {
           stamped.timestamp = String(stamps.next(stamped.identity));
           // `raw`: demosdk 4.0.18 refuses to sign a bare 64-hex hash without it; 4.0.16 ignores it.
           const authHash = createHash('sha256').update(`${stamped.identity}:${stamped.timestamp}`).digest('hex');
           stamped.signature = (await this.signMessage(authHash, { raw: true })).data;
         }
-        const data = await attempts.run(attempt, () => transport.rpc(request, stamped));
+        const sent = read ? { method: 'nodeCall', params: [{ message: read.message, data: read.data }] } : request;
+        const data = await attempts.run(attempt, () => transport.rpc(sent, stamped));
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
         if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
         return (domains.after(this, request, data), { data });
