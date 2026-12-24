@@ -1,3 +1,4 @@
+import { activeRig, matchesRigDomain } from '../util/network-selection.mjs';
 // What a Demos transaction signature covers. While the node reports its
 // signatureDomain fork inactive, the sender signs the UTF-8 transaction hash.
 // Once it is active, the sender signs `demos-tx:v1:<chainId>:<hash>`, with the
@@ -26,10 +27,11 @@ const height = (v) => Number.isSafeInteger(v) && v >= 0;
  */
 export async function readTransactionSignaturePrefix(nodeCall, inclusionHeight) {
   const info = await nodeCall('getNetworkInfo', {});
-  if (typeof info?.forks?.osDenomination?.activated !== 'boolean') return null;
+  if (!matchesRigDomain(info) || typeof info?.forks?.osDenomination?.activated !== 'boolean') return null;
   const fork = info.forks.signatureDomain;
   if (typeof fork?.activated !== 'boolean') return null;
   if (!fork.activated) return '';
   if (!height(info.chainId) || !height(fork.activationHeight) || !height(inclusionHeight)) return null;
+  if (activeRig() && inclusionHeight < fork.activationHeight) return null;
   return inclusionHeight < fork.activationHeight ? '' : `${SIGNATURE_DOMAIN_TAG}:${info.chainId}:`;
 }
