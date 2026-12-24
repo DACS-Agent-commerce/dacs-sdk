@@ -652,7 +652,7 @@ test('the balance read and readNodeInfo send nothing to a node the selected prof
     assert.deepEqual(sent, []);
     const owner = ownerOf(`${rig.rpc}/`);
     assert.equal((await readNodeAddressBalance({ owner, address })).balanceOs, '123');
-    assert.deepEqual(await createNodeObserver({ owner }).readNodeInfo('getNetworkInfo'), { balance: '123' });
+    assert.deepEqual(await createNodeObserver({ owner }).readNodeInfo('getNetworkParameters'), { balance: '123' });
     assert.equal(sent.length, 2);
   }, quiet));
   // Without a profile the public node is read as before.
