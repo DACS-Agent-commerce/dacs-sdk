@@ -179,7 +179,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
-  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature` `walletBroadcast` and `deliverableBlock`.
+  // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature`, `walletSend`
+  // (before the node receives anything), `walletBroadcast` and `deliverableBlock`.
   const holds = new Map();
   const hold = (point) => {
     const held = {};
@@ -334,6 +335,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       onEvent('evidenceSigned');
       // A broadcast that fails before the node receives anything: the signed CREATE stays in the wallet journal.
       if (faults.walletBroadcast > 0) { faults.walletBroadcast--; throw new Error('TEST wallet broadcast failed'); }
+      await holdHere('walletSend');
       if (JSON.parse(signedTransaction).hash === txHash) node.receive(signedTransaction);
       // While the node makes timed blocks the send returns once the CREATE is in one, so one payment run waits for its evidence.
       await node.included(txHash);
