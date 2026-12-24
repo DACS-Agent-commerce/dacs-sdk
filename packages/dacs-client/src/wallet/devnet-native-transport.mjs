@@ -1055,9 +1055,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(!tries || !RESENDABLE_STAGES.has(row.stage) || !Number.isSafeInteger(at) || at<0) return null;
     return tries.lastAt>at ? at : tries.lastAt+Math.min(RESEND_GAP_MS*2**tries.count,RESEND_GAP_MAX_MS);
   };
-  // The tries a pending readback names. Only the intent row decides a resend: a write that has none keeps no next time.
+  // Payment evidence goes out again once at most: while the node accepted it under this profile and no second send was reserved.
+  const evidenceMayGoAgain = (row) => row.stage==='broadcast-accepted' && row.storageWriteSubmission==='accepted' && row.storageWriteSubmissionProfile===STORAGE_WRITE_SUBMISSION_PROFILE && (row.storageWriteResends ?? 0)===0;
+  // The tries a pending readback names. Only the intent row decides a resend: a write that has none keeps no next time. Payment
+  // evidence keeps no tries; its readback says when recoverStorageWrite would refuse it.
   const keptTries = (row,intentKept) => sellerArtifactCreate(row.signedTransaction.content)
-    ? { tries:{ count:triesOf(row)?.count ?? null,nextAt:intentKept ? nextTryAt(row) : null } } : {};
+    ? { tries:{ count:triesOf(row)?.count ?? null,nextAt:intentKept ? nextTryAt(row) : null } } : isPaymentEvidence(row.signedTransaction.content.data?.[1]) && !(intentKept && evidenceMayGoAgain(row)) ? { noFurtherSend:true } : {};
   // The fees a signed transaction commits the sender to, in OS: the SDK's fixed gas charge plus the three fees of its
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
@@ -1368,8 +1371,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const latest=await journal.get(lane(address));
       if(!r || JSON.stringify(r.signedTransaction)!==JSON.stringify(tx) || latest?.hash!==hash
         || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || r.nonce!==tx.content.nonce || !Object.hasOwn(r,'storageWriteGas')) return pending;
-      if(!own && (r.stage!=='broadcast-accepted' || r.storageWriteSubmission!=='accepted'
-        || r.storageWriteSubmissionProfile!==STORAGE_WRITE_SUBMISSION_PROFILE || (r.storageWriteResends ?? 0)!==0)) return pending;
+      if(!own && !evidenceMayGoAgain(r)) return pending;
       // The intent row first: it decides, also after a crash between the two.
       const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
       if(own) {

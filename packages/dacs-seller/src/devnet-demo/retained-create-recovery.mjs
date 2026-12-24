@@ -39,7 +39,7 @@ export async function signedHashOf(journal, { pins, owner, operationId }) {
  * Returns `{ waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) }`. The latter
  * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending, there is an
  * RPC signer and `projection` is a storage CREATE, and unless the next time the readback names for a try has come (`tries.nextAt`;
- * null: never). A stop, or the guard switched off, then also resolves false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
+ * null: never) or it says `noFurtherSend`. A stop, or the guard switched off, then also resolves false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
  * order's CREATE, which a read after the stop resends). Otherwise it runs the resend step and resolves true, so the caller reads back again; the
  * step rejects `indeterminate` for a CREATE that does not authenticate for `hash` or belongs to no operation it can consult,
  * `invalid` for a recovery row of other bytes, and with the caller's check's or runCreate's own error.
@@ -126,7 +126,8 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
     },
     async resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) {
       if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;
-      // An early read opens no pass, so it records and costs nothing.
+      // An early read opens no pass, so it records and costs nothing; nor does one of payment evidence that may not go out again.
+      if (observed.noFurtherSend === true) return false;
       if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;
       if (!kitOperationAdmitted()) {

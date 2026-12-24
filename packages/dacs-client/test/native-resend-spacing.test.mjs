@@ -295,14 +295,17 @@ test('recoverStorageWrite requires an accepted submission and current submission
       }
       await c.journal.put(key, updated);
     }
+    assert.equal((await c.world.readback(tx.hash)).noFurtherSend, true, `${label}: the readback says so`);
     assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, label);
     assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 }, `${label}: nothing is confirmed or resent`);
   }
   // Control: with accepted submission and the current submission profile, payment evidence is resent once.
   const control = await boundedCreateWorld(t), tx = await makePaymentEvidenceCreate(control.world, JOB_IDS[0], 1);
   await control.world.retain(tx, 'broadcast-accepted', { signed: true, tries: null });
+  assert.equal(Object.hasOwn(await control.world.readback(tx.hash), 'noFurtherSend'), false, 'one more send is open');
   assert.deepEqual(await control.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
   assert.deepEqual(control.calls, { confirmTx: 1, broadcastTx: 1 }, 'control resends once');
+  assert.equal((await control.world.readback(tx.hash)).noFurtherSend, true, 'its one resend is used');
   assert.deepEqual(await control.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
   assert.deepEqual(control.calls, { confirmTx: 1, broadcastTx: 1 }, 'payment evidence is resent at most once');
 });
