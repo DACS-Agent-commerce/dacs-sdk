@@ -148,7 +148,15 @@ test('network-selection resolves per call and overlapping async client reads sta
     getContext: () => ({ network: 'demos-testnet', endpoint: rigA.rpc + '/', transportAuthority: 'rig', connectionId: 'c-shared' }),
     fetchImpl: async () => { throw new Error('unused'); },
   };
-  const sharedObserver = createNodeObserver({ owner });
+  const otherNetwork = { code: 'network_profile_mismatch' };
+  // An observer refuses under every network but its own, before it reads anything.
+  const refusesHere = async observer => {
+    assert.throws(() => observer.provenance(), otherNetwork);
+    await assert.rejects(observer.observe({}), otherNetwork);
+    await assert.rejects(observer.readNodeInfo('getNetworkInfo'), otherNetwork);
+  };
+  const publicObserver = createNodeObserver({ owner });
+  let observerA;
 
   // Run rigA scope and rigB scope overlapping asynchronously.
   const previousEnv = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
@@ -159,10 +167,12 @@ test('network-selection resolves per call and overlapping async client reads sta
 
   process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = rigA.operatorKey;
   const promiseA = withRigProfile(rigA.path, async profileA => {
+    observerA = createNodeObserver({ owner });
+    await refusesHere(publicObserver);
     const before = {
       hash: net.activeRig()?.hash,
       recordId: net.networkIdentityRecord().recordId,
-      prov: sharedObserver.provenance(),
+      prov: observerA.provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
       txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
     };
@@ -171,7 +181,7 @@ test('network-selection resolves per call and overlapping async client reads sta
     const after = {
       hash: net.activeRig()?.hash,
       recordId: net.networkIdentityRecord().recordId,
-      prov: sharedObserver.provenance(),
+      prov: observerA.provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
       txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
     };
@@ -189,10 +199,11 @@ test('network-selection resolves per call and overlapping async client reads sta
     const seen = {
       hash: net.activeRig()?.hash,
       recordId: net.networkIdentityRecord().recordId,
-      prov: sharedObserver.provenance(),
+      prov: createNodeObserver({ owner }).provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
       txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
     };
+    await refusesHere(observerA);
     releaseA();
     await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(net.activeRig()?.hash, profileB.hash);
@@ -205,7 +216,8 @@ test('network-selection resolves per call and overlapping async client reads sta
   const resultA = await promiseA;
   assert.notEqual(resultA.hash, resultB.hash);
   assert.equal(net.activeRig(), undefined);
-  assert.equal(sharedObserver.provenance(), `dacs-node-observer:${wire.TP1_APPROVED_IDENTITY_RECORD.recordId}:c-shared`);
+  await refusesHere(observerA);
+  assert.equal(publicObserver.provenance(), `dacs-node-observer:${wire.TP1_APPROVED_IDENTITY_RECORD.recordId}:c-shared`);
 });
 
 test('bidirectional isolation across enrollment, approved pins, chain-identity-read, directory, and read-only verifier', async t => {

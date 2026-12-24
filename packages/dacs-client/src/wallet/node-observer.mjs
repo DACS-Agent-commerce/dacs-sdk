@@ -7,7 +7,6 @@ import { rigReadReply } from '../util/node-read-envelope.mjs';
 import { createSourceObserver, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, TP1_REVIEWED_BLOCK_TWO_HASH } from './devnet-native-transport.mjs';
 
 const NODE_INFO_MESSAGES = Object.freeze(['getNetworkInfo', 'getNetworkParameters']);
-const observerProvenancePrefix = () => `dacs-node-observer:${networkIdentityRecord().recordId}`;
 const refuse = code => { throw new OperationError(code, code); };
 
 /**
@@ -36,30 +35,32 @@ export async function withinAuthorityDeadline(read, signal) {
  * (tp1_authority_timeout, cause kept); a caller's abort rejects with its own reason and starts
  * no further read. A reader failure keeps its original error. provenance() names the connection
  * generation (the owner's connectionId) and throws transport_closed after close.
+ * The observer belongs to the network it was made for: under another profile, or none, every call refuses with
+ * network_profile_mismatch and nothing is read.
  * Throws TypeError for an owner without currentLocal, getContext and fetchImpl.
  */
 export function createNodeObserver({ owner, clock = { now: () => Date.now() }, reviewedNodeReplies = false } = {}) {
-  const provenanceOf = (connectionId) => `${observerProvenancePrefix()}:${connectionId}`;
-  const sourceFor = (rig) => {
-    const nodeReplyPolicy = reviewedNodeReplies === true || rig
-      ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: rig?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH }
-      : {};
-    return createSourceObserver({ record: networkIdentityRecord(), owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
-  };
-  // One source for the observer's life: it refuses a node whose reviewed blocks change between two reads.
-  const network = activeRig()?.hash, source = sourceFor(activeRig());
-  const currentSource = () => (activeRig()?.hash === network ? source : sourceFor(activeRig()));
+  const rig = activeRig(), provenancePrefix = `dacs-node-observer:${networkIdentityRecord().recordId}`;
+  const nodeReplyPolicy = reviewedNodeReplies === true || rig
+    ? { blockZeroErrorEnvelope: DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE, blockOneLayout: DEVNET_NODE2_BLOCK_LAYOUT, reviewedBlockTwoHash: rig?.blockTwoHash ?? TP1_REVIEWED_BLOCK_TWO_HASH }
+    : {};
+  const source = createSourceObserver({ record: networkIdentityRecord(), owner, now: () => clock.now(), timeoutMs: AUTHORITY_READ_DEADLINE_MS, ...nodeReplyPolicy });
+  // One source and one network for the observer's life: the source refuses a node whose reviewed blocks change between reads.
+  const requireOwnNetwork = () => { if (activeRig()?.hash !== rig?.hash) refuse('network_profile_mismatch'); };
+  const provenanceOf = (connectionId) => { requireOwnNetwork(); return `${provenancePrefix}:${connectionId}`; };
   return Object.freeze({
     provenance: () => provenanceOf(owner.currentLocal().connectionId),
     observe: ({ signal } = {}) => withinAuthorityDeadline(async ({ signal: stop }) => {
-      const { endpoint, transportAuthority, connectionId, chainIdentity } = await currentSource().bind({ signal: stop });
+      requireOwnNetwork();
+      const { endpoint, transportAuthority, connectionId, chainIdentity } = await source.bind({ signal: stop });
       return { local: { endpoint, transportAuthority, connectionId }, chainIdentity, provenance: provenanceOf(connectionId) };
     }, signal),
     async readNodeInfo(message, { signal } = {}) {
       if (!NODE_INFO_MESSAGES.includes(message)) refuse('readonly_only');
-      const answer = await withinAuthorityDeadline(({ signal: stop }) => currentSource().post({ method: 'nodeCall', params: [{ message, data: {} }] }, {}, { signal: stop }), signal);
+      requireOwnNetwork();
+      const answer = await withinAuthorityDeadline(({ signal: stop }) => source.post({ method: 'nodeCall', params: [{ message, data: {} }] }, {}, { signal: stop }), signal);
       if (answer?.result !== 200) refuse('upstream_unavailable');
-      if (activeRig()) {
+      if (rig) {
         try { rigReadReply(message, answer); } catch { refuse('upstream_unavailable'); }
       }
       return answer.response;
