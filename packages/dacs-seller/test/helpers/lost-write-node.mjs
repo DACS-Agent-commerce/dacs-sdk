@@ -15,7 +15,8 @@ export const NOT_FOUND = Object.freeze({ searched: envelope(404, null, { reason:
 export const SHOWN = Object.freeze({ pending: envelope(200, { state: 'pending' }, ''), unknown: envelope(200, { state: 'unknown' }, '') });
 const RECEIVER = `0x${'5'.repeat(64)}`;
 const BROADCASTS = {
-  forgotten: (hash) => jsonResponse(ok({ hash })),
+  // The node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+  forgotten: (hash) => jsonResponse(envelope(200, null, { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' })),
   refused: () => jsonResponse(envelope(400, 'TEST the node refused the write', null)),
   unanswered: () => { throw new TypeError('TEST the connection closed before the answer'); },
   lands: () => undefined,

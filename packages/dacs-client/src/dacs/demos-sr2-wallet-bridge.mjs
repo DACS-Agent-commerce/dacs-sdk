@@ -25,6 +25,8 @@ import { closeKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
+import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -33,6 +35,22 @@ const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const settlementRail = 'demos-native:DEM';
 const settlementPhaseIndex = 2;
 const exactKeys = (value, keys) => object(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
+
+function keptSignatureDomain(record) {
+  if (!object(record) || !Object.hasOwn(record, 'signatureDomain')) return BARE_HASH_DOMAIN;
+  const kept = record.signatureDomain;
+  if (!exactKeys(kept, ['activated', 'chainId']) || typeof kept.activated !== 'boolean') {
+    fail('authorization-required', 'the kept wallet signature domain is malformed');
+  }
+  if (!kept.activated) {
+    if (kept.chainId !== null) fail('authorization-required', 'the kept wallet signature domain is malformed');
+    return BARE_HASH_DOMAIN;
+  }
+  if (typeof kept.chainId !== 'number' || !Number.isSafeInteger(kept.chainId) || kept.chainId < 0) {
+    fail('authorization-required', 'the kept wallet signature domain is malformed');
+  }
+  return signatureDomainFromSavedRecord(kept);
+}
 
 export class DemosSr2BridgeError extends Error {
   constructor(code, message, options) { super(message, options); this.code = code; }
@@ -43,11 +61,11 @@ const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, m
  * The `anchor` and `resume` refusal codes that mean no wallet handoff was issued for the plan, so nothing was handed
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
  */
-export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued']);
+export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued', OS_DENOMINATION_REQUIRED]);
 
 // The wallet answers that mean it refused this write before its key was called. Only they start the proof that frees the wallet; every
 // other code, a missing answer and a thrown error leave the handoff issued.
-const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected']);
+const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected', OS_DENOMINATION_REQUIRED]);
 
 // The locked CREATE path of each bridge built here, by the bridge object itself. The purchase service takes a first CREATE only
 // through this path, so a bridge that would ignore the purchase's claim is never asked. Not reachable from the package's exports.
@@ -169,12 +187,16 @@ export function agreementRequestHash(createRequest) {
 const planRequestHash = (network, plan) => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
   { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
 
-/** Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request hash of an issued plan, and whether the refused call itself retired it. */
+/**
+ * Returns the retirement result without opening a wallet; throws the adapter or journal error on refusal. `recordNotIssued` gets the request
+ * hash of an issued plan, whether the refused call itself retired it, and whether the journal and the chain confirmed a fetched one.
+ */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
   const { laneKey, adapterJournal } = planLane({ network, journal, sourceCapability });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   return adapter.retireUnsentPlan({ ...proof, walletRecord: address => journal.get(laneKey(address)), hostRecord: readAgreementDelivery !== undefined,
-    recordNotIssued: (plan, refused) => recordNotIssued(plan && planRequestHash(network, plan), refused) });
+    signedInJournal: (plan) => signedInHistory({ journal, sourceCapability }, plan),
+    recordNotIssued: (plan, refused, confirmed) => recordNotIssued(plan && planRequestHash(network, plan), refused, confirmed) });
 }
 
 // Each `signed` record of this wallet's lane that is not a transfer, from the wallet journal and then the source's own. The bytes are
@@ -187,6 +209,14 @@ async function* signedCreateRecords({ journal, sourceCapability }, address) {
 }
 const signedTransactionOf = (record) => JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'));
 const namesPlan = ({ content }, plan) => content.to === plan.nativeAddress || content.nonce === plan.nonce || content.data?.[1]?.metadata?.logicalAddress === plan.logicalAddress;
+// Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. Unreadable bytes count as signed; an
+// unreadable history throws.
+async function signedInHistory(config, plan) {
+  for await (const record of signedCreateRecords(config, plan.owner)) {
+    try { if (namesPlan(signedTransactionOf(record), plan)) return true; } catch { return true; }
+  }
+  return false;
+}
 
 // Whether signed content makes exactly the edits of its plan (the storage fee, the program, gas and one nonce) and its gas and fees stay
 // within the limit it was claimed under. The wallet checks the same before it signs.
@@ -311,7 +341,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       if (checked?.verdict !== 'valid') fail('invalid', 'verified anchor content changed or is not reauthenticated', checked?.cause === undefined ? undefined : { cause: checked.cause });
       return result(visible, { plan, ...readback });
     }
-    await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record });
+    await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
     const signRpc=storageWriteRpcSigner(signer,input.writer);
     if(sourceCapability && signRpc && input.artifactKind==='SettlementEvidence') {
       await sourceCapability.recoverStorageWrite({signedTransaction:record.signedTransaction,signRpc});
@@ -412,6 +442,11 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (feeCeilingOs !== undefined && !keepsFeeLimit()) {
       fail('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; nothing was issued');
     }
+    await requireOsDenominationActive(async () => {
+      const answer = await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+      if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the node did not report the OS denomination fork as active; nothing was issued');
+      return answer.response;
+    }, { errorFactory: (message, cause) => new DemosSr2BridgeError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? undefined : { cause }) });
     const limited = { feeCeilingOs, refused: false };
     if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
     let handoff, permit, answer;
@@ -447,15 +482,6 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     try { return await finish(input, plan, address); } catch (error) { return observationError(error, plan); }
   }
 
-  // Whether the dispatch history shows this plan's CREATE, or another one at its nonce, as signed. Unreadable bytes count as signed; an
-  // unreadable history throws.
-  async function signedInHistory(plan, address) {
-    for await (const record of signedCreateRecords({ journal, sourceCapability }, address)) {
-      try { if (namesPlan(signedTransactionOf(record), plan)) return true; } catch { return true; }
-    }
-    return false;
-  }
-
   // The adapter holds this wallet's lane lock (the same key the wallet journal
   // uses), so the lane is read here without re-entering it: any signed record
   // naming this plan's address or nonce keeps the handoff fenced. The key is
@@ -469,7 +495,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
         const record = await journal.get(laneKey(address));
         if (record && (record.approved?.logicalAddress === plan.logicalAddress || record.nonce === plan.nonce
           || record.signedTransaction?.content?.nonce === plan.nonce)) return false;
-        return !await signedInHistory(plan, address);
+        return !await signedInHistory({ journal, sourceCapability }, plan);
       } });
   }
 

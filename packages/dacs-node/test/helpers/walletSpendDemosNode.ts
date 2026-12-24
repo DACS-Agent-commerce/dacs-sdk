@@ -13,6 +13,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { createDacsRemoteWalletSpendAuthorityV2 } from "../../src/walletSpendRemote.js";
+import { holdPorts } from "../../../../test/helpers/held-ports.mjs";
 
 /** The payer and payee of the recorded node2 transfers, bare lowercase hex. */
 export const DEMOS_PAYER = "c0a58599ceaeba18f9c450133631cce4c45f4dc7a59c8026331504da3a913c2a";
@@ -359,11 +360,7 @@ export async function demosNodeStub(state: DemosNodeState, options: Readonly<{
   return stub;
 }
 
-/** The address of a loopback port that nothing listens on. */
+/** The address of a loopback port that no program can listen on while this process runs. */
 export async function closedPortUrl(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return `http://127.0.0.1:${port}/`;
+  return `http://127.0.0.1:${(await holdPorts()).closed}/`;
 }

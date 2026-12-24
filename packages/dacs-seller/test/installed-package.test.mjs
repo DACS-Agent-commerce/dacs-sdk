@@ -937,7 +937,7 @@ function consumerWalletPrelude(app, endpoint = 'https://rpc.example.invalid/') {
   }
   cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   return `import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
@@ -1029,7 +1029,7 @@ function paymentWalletPrelude(app, endpoint, setup = 'const readDeploymentEviden
         nodeVersion: { version: RECORDED_REVIEWED_BUILD.reportedVersion } }));
       if (call?.extra === 'confirmTx') { node.confirms.push(structuredClone(call.data)); return reply(ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null,
         transaction: call.data }, signature: { type: 'ed25519', data: '0x' + '5'.repeat(128) }, rpc_public_key: { type: 'ed25519', data: '0x' + '6'.repeat(64) } })); }
-      if (call?.extra === 'broadcastTx') { const tx = call.data.response.data.transaction; node.broadcasts.push(structuredClone(tx)); node.applied.set(tx.hash, structuredClone(tx)); return reply(ok({ hash: tx.hash })); }
+      if (call?.extra === 'broadcastTx') { const tx = call.data.response.data.transaction; node.broadcasts.push(structuredClone(tx)); node.applied.set(tx.hash, structuredClone(tx)); return reply({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } }); }
       return undefined;
     };
     const dataDirectory = process.argv[1], mnemonic = await generateWalletMnemonic(), identity = await deriveWalletIdentity(mnemonic);

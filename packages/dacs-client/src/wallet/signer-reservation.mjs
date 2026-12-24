@@ -34,8 +34,9 @@ import { randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { verifyDemosSignature } from '../signatures.mjs';
+import { assertNoCallerSignatureDomain, savedSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
+import { activeRig, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 
 const FORMAT = 'dacs-signer-reservation/v3';
 const KEY_ROOT = 'devnet/signer-reservation';
@@ -66,6 +67,7 @@ function check(condition, message) { if (!condition) fail('signer_reservation_in
  * Returns `{released: [lock keys]}`. Throws `state_ownership_required` (cause kept) without the proof.
  */
 export async function releaseAbandonedJournalLocks({ journal, stateOwnership } = {}) {
+  selectedRig()?.assertWrite();
   let proven = false, reason;
   try {
     const inside = relative(realpathSync(stateOwnership.directory), realpathSync(journal.path));
@@ -83,16 +85,18 @@ export async function releaseAbandonedJournalLocks({ journal, stateOwnership } =
 }
 
 // The signed projection must be the transaction this signer signed for this nonce: its hash is the digest of its content
-// and its Ed25519 signature over that hash verifies against the signer's key.
+// and its Ed25519 signature verifies against the signer's key under the kept signature domain (bare hash when absent).
 function validateSigned(signed, signer, nonce) {
   check(isHex64(signed?.txHash) && isHex64(signed.inputDigest) && isText(signed.projectionText, MAX_TEXT_BYTES), 'invalid signed projection');
+  let domain;
+  try { domain = signatureDomainFromSavedRecord(signed.signatureDomain); } catch (cause) { fail('signer_reservation_invalid', cause); }
   let projection;
   try { projection = JSON.parse(signed.projectionText); } catch (cause) { fail('signer_reservation_invalid', cause); }
   check(projection?.hash === signed.txHash && projection.content?.from === signer && projection.content.nonce === nonce, 'signed fields mismatch');
   check(sha256Hex(JSON.stringify(projection.content)) === signed.txHash, 'transaction hash mismatch');
   const { signature } = projection;
   check(signature?.type === 'ed25519' && typeof signature.data === 'string' && SIGNATURE_DATA.test(signature.data)
-    && verifyDemosSignature({ address: signer, message: signed.txHash, signature: signature.data }), 'transaction signature invalid');
+    && verifyTransactionSignature({ address: signer, hash: signed.txHash, signature: signature.data, domain }), 'transaction signature invalid');
 }
 
 /**
@@ -108,7 +112,8 @@ function validateSigned(signed, signer, nonce) {
  */
 export function createSignerReservations({ journal, pins, openApproval = refused, settleApproval = refused } = {}) {
   check(['get', 'put', 'withWalletLock'].every(name => typeof journal?.[name] === 'function'), 'durable journal required');
-  check(pins?.network === 'demos-testnet' && isHex64(pins.chainIdentity) && isText(pins.pinVersion), 'trusted pins required');
+  const rig = activeRig(), network = rememberNetwork(), rigSelection = selectedRig();
+  check(pins?.network === 'demos-testnet' && isHex64(pins.chainIdentity) && isText(pins.pinVersion) && (!rig || pins.chainIdentity === rig.chain.genesisHash), 'trusted pins required');
   const manualApprovals = new Map();
   // signer -> attemptId of a reservation whose approval was settled `released` for a retirement whose put has not committed.
   // The reservation is still stored, so nothing may sign for it; `reserve` or a repeated `retireUnsigned` finishes it.
@@ -123,6 +128,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     if (active.signed !== null) { check(active.approvalIntent !== null, 'signed without approval intent'); validateSigned(active.signed, record.signer, active.nonce); }
   }
   async function readRecord(signer) {
+    network.assertSame();
     const record = await journal.get(keyOf(signer));
     if (record === undefined) return null;
     check(record?.format === FORMAT && record.signer === signer && isText(record.pinVersion), 'format or signer mismatch');
@@ -132,18 +138,21 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     return record;
   }
   async function write(record) {
-    const key = keyOf(record.signer);
-    try { await journal.put(key, record); } catch (cause) {
-      let saved;
-      try { saved = await journal.get(key); } catch { fail('signer_reservation_uncertain', cause); }
-      if (!isDeepStrictEqual(saved, record)) throw cause;
-    }
-    return record;
+    return trackNetworkWrite(network, rigSelection, async () => {
+      const key = keyOf(record.signer);
+      try { await journal.put(key, record); } catch (cause) {
+        let saved;
+        try { saved = await journal.get(key); } catch { fail('signer_reservation_uncertain', cause); }
+        if (!isDeepStrictEqual(saved, record)) throw cause;
+      }
+      return record;
+    });
   }
   // Runs `step` on the stored record under the signer's lock; a handle that is not the stored record is stale.
   // `step` returns the next `active`, UNCHANGED to return the stored record without a write, null to end the reservation
   // keeping the floor, or SPENT to end it with the floor past its nonce.
   async function update(reservation, step) {
+    network.assertWrite();
     check(isAddress(reservation?.signer), 'reservation required');
     return journal.withWalletLock(keyOf(reservation.signer), async () => {
       const record = await readRecord(reservation.signer);
@@ -166,6 +175,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * `beforeClaim()`, when given, runs first under the signer's lock; a throw refuses the claim and nothing is read or written.
    */
   async function reserve({ signer, operation, operationKey, readChainNonce, signal, beforeClaim } = {}) {
+    network.assertWrite();
     check(isAddress(signer) && OPERATIONS.includes(operation) && isText(operationKey) && typeof readChainNonce === 'function', 'invalid claim');
     return journal.withWalletLock(keyOf(signer), async () => {
       await beforeClaim?.();
@@ -220,17 +230,23 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     return record;
   }
   /**
-   * Stores the exact signed projection `{txHash, projectionText, inputDigest}` in one write and returns the reservation
-   * holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, and a projection whose
-   * hash, signer, nonce or Ed25519 signature do not match. Refuses `signer_retirement_unfinished` for a reservation whose
-   * retirement settled the approval released but did not commit.
+   * Stores the exact signed projection `{txHash, projectionText, inputDigest, signatureDomain?}` in one write and returns
+   * the reservation holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, an unverified
+   * signatureDomain, and a projection whose hash, signer, nonce or Ed25519 signature do not match. Refuses
+   * `signer_retirement_unfinished` for a reservation whose retirement settled the approval released but did not commit.
    */
-  async function bindSigned(reservation, { txHash, projectionText, inputDigest } = {}) {
+  async function bindSigned(reservation, input = {}) {
+    assertNoCallerSignatureDomain(input);
+    const { txHash, projectionText, inputDigest, signatureDomain } = input;
     return update(reservation, ({ signer, revision, active }) => {
       check(active.signed === null, 'signed bytes already bound');
       if (unfinishedRetirements.get(signer) === active.attemptId) fail('signer_retirement_unfinished', 'the approval was released and the retirement is not committed');
       check(active.approvalId !== null || (active.approvalIntent !== null && manualApprovals.get(signer) === revision), 'approval required before signed binding');
-      const signed = { txHash, inputDigest, projectionText };
+      let keptDomain;
+      if (signatureDomain !== undefined) {
+        try { keptDomain = savedSignatureDomain(signatureDomain); } catch (cause) { fail('signer_reservation_invalid', cause); }
+      }
+      const signed = keptDomain === undefined ? { txHash, inputDigest, projectionText } : { txHash, inputDigest, projectionText, signatureDomain: keptDomain };
       validateSigned(signed, signer, active.nonce);
       return { ...active, signed };
     });
@@ -305,6 +321,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * nothing. Throws `state_ownership_required` or the refusal of a retirement.
    */
   async function recover({ stateOwnership } = {}) {
+    network.assertWrite();
     await releaseAbandonedJournalLocks({ journal, stateOwnership });
     check(typeof journal.entries === 'function', 'journal entries required');
     for (const [key, row] of await journal.entries()) {

@@ -17,13 +17,13 @@ export const sellerPublications = () => ({
  * The scripted world for gate tests: a seller (default) or buyer composition on the exported transport owner, spied at the
  * inner signature. The owner is the exported one except for currentLocal(), which `replaceLocal(local)` makes report another
  * connection. `currentOwner()` is the current composition's owner; `clock` is the composition's mutable clock; `qualify` is
- * installed on a seller.
+ * installed on a seller. With `own` (see own-network.mjs) the composition is bound to that network's node; call it under that network.
  */
-export async function gateWorld(t, { seller = true, qualify, sessionOptions = {}, journalWrap } = {}) {
+export async function gateWorld(t, { own = null, seller = true, qualify, sessionOptions = {}, journalWrap } = {}) {
   const clock = { now: () => T0 };
   let owner, replaced = null;
   const w = await spiedWorld(t, {
-    createSession: seller ? api.createNodeSellerComposition : api.createNodeWalletSession,
+    own, createSession: seller ? api.createNodeSellerComposition : api.createNodeWalletSession,
     ownerWrap: raw => { replaced = null; owner = { ...raw, currentLocal: () => replaced ?? raw.currentLocal() }; return owner; }, journalWrap,
     sessionOptions: { clock, ...(seller ? { approveConfirmedWrite: null, publications: sellerPublications(), ...(qualify ? { qualify } : {}) } : {}), ...sessionOptions },
   });

@@ -19,6 +19,7 @@ import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { LISTING_AUTHORITY, captureServers, fetchAsHost, proxyListener, rawExchange, requestText, tlsListener } from './helpers/listener-host.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
+import { holdPorts } from '../../../test/helpers/held-ports.mjs';
 
 const HEADER_DEADLINE_MS = 10_000;
 const REQUEST_DEADLINE_MS = 15_000;
@@ -37,11 +38,6 @@ const portOf = (host) => Number(new URL(host.url).port);
 const refused = (code) => ({ name: 'TypeError', code });
 const without = (record, key) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
 
-const freePort = () => new Promise((resolve, reject) => {
-  const probe = createNetServer();
-  probe.once('error', reject);
-  probe.listen({ host: '127.0.0.1', port: 0 }, () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
-});
 const bindable = (port) => new Promise((resolve) => {
   const probe = createNetServer();
   probe.once('error', () => resolve(false));
@@ -176,7 +172,7 @@ test('no environment variable changes the mode and kit sources read only DACS_TE
 test('every listener refusal leaves no lock file and no bound port', async (t) => {
   const f = await contextHostFixture(t);
   const { listener } = tlsListener(await temporaryDirectory(t));
-  const port = await freePort();
+  const { reserved: port } = await holdPorts();
   const refusals = [
     proxyListener({ port, publicOrigin: 'https://other.example.invalid' }),
     proxyListener({ port, mode: 'plain' }),
@@ -209,8 +205,9 @@ test('close then start again on the same port in each mode', async (t) => {
   const f = await contextHostFixture(t);
   const { listener: tlsMode } = tlsListener(await temporaryDirectory(t));
   for (const listener of [proxyListener(), tlsMode]) {
-    const first = await f.start({ listener });
-    const port = portOf(first);
+    const { reserved: port } = await holdPorts();
+    const first = await f.start({ listener: { ...listener, port } });
+    assert.equal(portOf(first), port);
     await first.close();
     assert.equal(await lockExists(f.dataDirectory), false);
     const second = await f.start({ listener: { ...listener, port } });

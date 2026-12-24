@@ -27,34 +27,20 @@ import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
-import {
-  ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity,
-  contentHash,
-  isCompositeVerificationRecord,
-  isFinalityCommitmentRecord,
-  isCanonicalJobId,
-  logicalToStorageProgramName,
-  sha256Hex,
-  sellerFulfilmentVetModeOf,
-  SELLER_FULFILMENT_VET_MODES,
-} from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
+  isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
-import { buildStorageProgramCreatePayload, deriveStorageAddress, MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
-import { addressForClaim, verifyDemosSignature } from '../dacs/demos-claims.mjs';
+import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
+import { createAnchorProjectionChecker, indexKeptSignatureDomains, projectionShapeAdmitted, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
-import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
 import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
-import {
-  DEVNET_AGREEMENT_PROFILE,
-  DEVNET_DEMO_ARTIFACT_KIND,
-  DEVNET_DEMO_ARTIFACT_POLICY,
-  DEVNET_DEMO_ARTIFACT_TYPES,
-  isDevnetDemoTransport,
-} from '../dacs/devnet-source.mjs';
+import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
@@ -103,11 +89,6 @@ const nonceAnswer=(value)=>{
 const RELEASE_SEARCH=Object.freeze({limit:20,pages:25,timeoutMs:60_000});
 // A readback of a CREATE that can never land: the chain proved that the named other transaction used its nonce.
 const released=(answer)=>answer?.disposition==='failed' && answer.resolved===true && HASH.test(answer.consumedByHash ?? '');
-// A signed CREATE carries one artifact of at most MAX_STORAGE_ARTIFACT_BYTES
-// plus its fixed CREATE fields and bindings; a caller's projection larger than
-// this is refused before it is hashed.
-const SIGNED_CREATE_MAX_BYTES=4*MAX_STORAGE_ARTIFACT_BYTES;
-const SIGNED_PROJECTION_MAX_BYTES=SIGNED_CREATE_MAX_BYTES+1024; // Authentication envelope above the signed-content budget.
 
 // The caller authenticates expectedSigner: the Vet verifier or commitment
 // orchestrator, which may differ from the native storage owner. In the
@@ -160,7 +141,7 @@ function publicationSnapshot(sourceRows,walletRows) {
     const address=row?.transaction?.content?.data?.[1]?.metadata?.logicalAddress;
     return row?.signedTransaction || row?.hash || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
   });
-  return {classify,live,addresses,addressHashes,sourceRows,walletRows,superseded,rejected,projection:hash=>{const text=projections.get(hash);return text?JSON.parse(text):null;}};
+  return {classify,live,addresses,addressHashes,sourceRows,walletRows,keptDomains:indexKeptSignatureDomains(sourceRows,walletRows),superseded,rejected,projection:hash=>{const text=projections.get(hash);return text?JSON.parse(text):null;}};
 }
 function deliveryBindingValid(value,artifact,logicalAddress,hash) {
   return value?.version==='1' && value.profile==='dacs-native-delivery-publication/v1' && value.jobId===artifact.jobId
@@ -195,7 +176,7 @@ export function createDevnetDemoArtifactAnchor(options) {
 // options.reconcileApprovals: the policy ledger reconciler, given a read-only inclusion check for each retained CREATE request.
 // options.journalRoom: the wallet journals' room (createWalletJournalRoom), asked before a publication's intent is stored and its approval asked; none when absent.
 // options.withheldReopen: the wallet's {register, reopen, eligibility}, reached only by resumeRetained; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
-function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null,journalRoom=null,passiveSource=null},ports={}) {
+function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,approvedCreateRequests=null,reconcileApprovals=null,journalRoom=null,passiveSource=null,readNetworkInfo=null,domainLatch},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
   if(typeof runCreate!=='function') throw new TypeError('runCreate from createSellerCreatePass is required');
@@ -226,6 +207,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const immutable=createImmutableReadbacks();
   const cachedKinds=new Set(['Listing','CompositeVerificationRecord','FinalityCommitmentRecord']);
   const cacheScope=(input,projection,receipt)=>({purchaseId:input.artifact.jobId ?? null,locator:input.logicalAddress,contentHash:input.receiptContentHash,scope:{input,projection,receipt,binding:sourceCapability.transportBinding}});
+  const networkGuard=rememberNetwork();
   const kinds=new Set(sourceCapability.demoArtifactPublication.artifactKinds);
   let delegate;
   const wallet=walletFactory({anchorJournal:{get:(key)=>delegate.get(key),put:(key,value)=>delegate.put(key,value),withWalletLock:(key,work)=>delegate.withWalletLock(key,work)}});
@@ -235,10 +217,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   if(!wallet || typeof wallet.request!=='function' || typeof wallet.getPublicAccount!=='function' || typeof wallet.getWriteProfile!=='function') throw new TypeError('the packaged seller wallet contract is unavailable');
   const owner=wallet.getPublicAccount()?.address;
   const claim=owner ? `did:demos:agent:${owner.slice(2)}` : null;
+  const checker=createAnchorProjectionChecker({owner,sourceCapability,readNetworkInfo,domainLatch,readsNode:readNetworkInfo!==null||isDevnetDemoTransport(sourceCapability)||Boolean(activeRig())});
+  const projectionAuthentic=(projection,receipt,options)=>checker.projectionAuthentic(projection,receipt,options);
   const reader=ports.reader ?? createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),sourceCapability,binding,observeIdentity,ownWriter:claim,now});
   // The same node and connection read without the source's lock and fence, which a CREATE holds until it is in a block.
   const boundChain=async limits=>{const seen=await passiveSource.observeIdentity(limits);if(seen!==sourceCapability.transportBinding.chainIdentity) throw new Error('the observed chain identity is not the bound one');return seen;};
-  const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:TP1_APPROVED_IDENTITY_RECORD,
+  const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:networkIdentityRecord(),
     fetchImpl:passiveSource.fetchImpl,observeIdentity:boundChain,now});
   // The passive reader accepts any writer's record, so this checks that it names the exact binding, as the source does for the seller's own CREATE. A verdict
   // counts only when the connection is that binding's and the chain the bound one, before and after the read. Else it throws why: the check stays open.
@@ -261,7 +245,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // the coarse status or error below replaces it, to the collector of the call that is running (if any).
   const refusalProof=(kind,address,retainedHash,observedHash=null)=>reportNativeRefusal({kind,address,retainedHash,observedHash});
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
-  const snapshot=async()=>publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());
+  const snapshot=async()=>{const state=publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());checker.rememberKeptDomains(state.keptDomains);return state;};
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
@@ -274,10 +258,17 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       throw Object.assign(new Error(`seller nonce read failed or exceeded its deadline: ${cause.message}`,{cause}),{code:'indeterminate'});
     }
     const snapshot=nonceAnswer(response?.response);
-    if(!rpcEnvelope(response,200,null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
+    if(!rpcEnvelope(response,200,activeRig()?extra=>extra===null || extra==='':null) || snapshot.nonce===null) fail('indeterminate','seller nonce is unavailable');
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
+  async function createReferenceBlock() {
+    let answer;
+    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]},limits),NONCE_READ_LIMITS); }
+    catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
+    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0) fail('indeterminate','seller CREATE reference block is unavailable');
+    return answer.response;
+  }
   async function liveSourceRows() {
     const sourceRows=await sourceCapability.journal.entries();
     const state=publicationSnapshot(sourceRows,await journal.entries());
@@ -402,7 +393,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     }
     const projection=await publicProjection(hash);
     if(!projection) return {status:broadcastRejected(retained)?'rejected':'indeterminate',reason:broadcastRejected(retained)?'broadcast_rejected: no original signed CREATE retained':'the original public signed CREATE projection is unavailable',noResend:true};
-    if(!projectionAuthentic(projection,{transactionRef:{value:hash}})) return {status:'indeterminate',reason:'the original public signed CREATE does not authenticate',noResend:true};
+    if(!projectionAuthentic(projection,{transactionRef:{value:hash}},{domain:checker.domainFromRow(retained,hash)})) return {status:'indeterminate',reason:'the original public signed CREATE does not authenticate',noResend:true};
     // The adopted hash and bytes are saved before an active read may send them again. A passive read keeps them local until the
     // authenticated inclusion below saves them, so a pending or failed read leaves the journal as it was.
     if(!retained.signedTransaction) {retained={...retained,hash,signedTransaction:projection};if(resend)await journal.put(keyFor(input.logicalAddress),retained);}
@@ -501,6 +492,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // pass ('job-create' for a Listing too) and its synchronous current-authorization check, which runCreate
   // asks last before the signature and each transmission. Without them nothing is read, stored or sent.
   async function publish({logicalAddress,artifact,artifactKind,writer=claim,verifier=writer,deliveryBinding,authorize,authorizeSigning,reaskDenied=false,awaitInclusion=false,resend=true,operationClass,currentAuthorization}) {
+    networkGuard.assertWrite();
     assertKitOperationAdmitted('publish');
     if(typeof operationClass!=='string'||typeof currentAuthorization!=='function') fail('invalid','publish needs the pass\'s operationClass and currentAuthorization check; nothing was read, stored or sent');
     if(typeof wallet.approveAhead!=='function') fail('not-authorized','the wallet cannot take the operator approval before the create pass; nothing was read, stored or sent');
@@ -563,6 +555,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
       transaction.content.chainIdentity=sourceCapability.pins.chainIdentity;
+      if(activeRig()) transaction.content.reference_block=await createReferenceBlock();
       const metadata=transaction.content.data[1].metadata;
       metadata.contentHash=receiptContentHash;
       metadata.envelopeHash=exactHash(value);
@@ -572,7 +565,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(deliveryBinding) metadata.deliveryBinding=clone(deliveryBinding);
       // Include the SDK's execution edits before persisting or requesting a signature.
       if(!projectionShapeAdmitted(sdkSignedCandidate(transaction))) fail('invalid','demo CREATE exceeds signed projection limits');
-      const intent={stage:'intent',inputHash:exactHash(input),input:clone(input),transaction:clone(transaction),...(supersedes?{supersedes}:{})};
+      const currentDomain=await checker.readCurrentDomain();
+      const intent={stage:'intent',inputHash:exactHash(input),input:clone(input),transaction:clone(transaction),signatureDomain:checker.savedDomainOf(currentDomain),...(supersedes?{supersedes}:{})};
       if(authorize){
         const allowed=await authorize();
         if(allowed!==true) fail('not-authorized',`the caller withdrew this write (${typeof allowed==='string'?allowed.slice(0,160):'no answer'}); no intent was stored and nothing was sent`);
@@ -594,7 +588,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const issue=async(ahead,{intent,transaction,nonce})=>{
       const stored=await journal.get(keyFor(logicalAddress));
       if(!stored||canonicalize(stored)!==canonicalize(intent)) fail('approval_request_changed','the publication changed while its approval was asked; nothing was signed');
-      let answer=ahead.answer;
+      let answer=ahead.answer, issueDomain=checker.domainFromRow(intent);
       if(answer?.error?.code==='sign-authorization-open') {
         await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'sign-authorization-open'});
         return {status:'indeterminate',reason:`sign-authorization-open: ${answer.error.message ?? 'another write holds this wallet nonce'}`.slice(0,240),noResend:true};
@@ -604,6 +598,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // check refuses it as seller_stopped and records the suspension. The wallet answers its signing hook only for the exact
         // approved bytes, the stored intent was compared above, and the pass checks the operation's authorization last before it signs.
         if(ahead.approval.revision()===null&&stopped()!==true) fail('approval_ask_expired','the approval is no longer current; nothing was signed');
+        const recheckedDomain=await checker.readCurrentDomain();
+        if(!checker.sameDomain(recheckedDomain,issueDomain)) {
+          await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'signature-domain-changed'});
+          fail('indeterminate','signature domain changed while approval was pending; nothing was signed');
+        }
+        issueDomain=recheckedDomain;
         if(await nonceTakenBySource(nonce)||await nextCreateNonce()!==nonce) {
           await journal.put(keyFor(logicalAddress),{...intent,stage:'unsigned',error:'nonce-lane-changed'});
           fail('indeterminate','source wallet nonce lane changed during CREATE reservation');
@@ -624,8 +624,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // signed, stays suspended.
         const operation=operationOf(keyFor(logicalAddress),intent.supersedes), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
           &&!(await sourceCapability.journal.entries()).some(([key,row])=>key.startsWith('eb/')&&row?.operationId===operation.operationId);
+        networkGuard.assertWrite();
         answer=await runCreate({...operation,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
-          ()=>wallet.request(createWalletRequest(transaction),{approval:ahead.approval}));
+          ()=>{networkGuard.assertWrite();return wallet.request(createWalletRequest(transaction),{approval:ahead.approval});});
       }
       if(answer?.error?.code===OPERATOR_CLOSING) {
         // Not a decision: the custody reports it only when the approval was
@@ -648,10 +649,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       }
       const hash=answer?.data?.hash;
       const projection=(await snapshot()).projection(hash);
-      if(!HASH.test(hash ?? '') || !projection || !projectionAuthentic(projection,{transactionRef:{value:hash}}) || projection.content.from!==owner || canonicalize(projection.content.data?.[1]?.data)!==canonicalize(value)) {
+      if(!HASH.test(hash ?? '') || !projection || !projectionAuthentic(projection,{transactionRef:{value:hash}},{domain:issueDomain}) || projection.content.from!==owner || canonicalize(projection.content.data?.[1]?.data)!==canonicalize(value)) {
         await journal.put(keyFor(logicalAddress),{...intent,stage:'issued',error:'wallet-answer-unbound'});
         return {status:'indeterminate',reason:'wallet answer has no matching retained signed CREATE',noResend:true};
       }
+      checker.rememberSavedDomain(hash,intent.signatureDomain);
       const issued={...intent,stage:'issued',hash,issuedAt:now()};
       await journal.put(keyFor(logicalAddress),issued);
       return observe(input,issued,answer.data.writeProof,{...resendOptions,...(awaitInclusion?{watch:lateWriteWatch(issued.issuedAt,authorize)}:{})});
@@ -737,49 +739,22 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     try { authorizeJob(artifactKind,logicalAddress.split(':')[2]); } catch { return null; }
     const retained=await journal.get(keyFor(logicalAddress));
     if(retained?.stage!=='verified' || retained.input?.artifactKind!==artifactKind || retained.input?.writer!==claim || retained.input?.logicalAddress!==logicalAddress
-      || !projectionAuthentic(retained.signedProjection,{transactionRef:{value:retained.hash}})) return null;
+      || !projectionAuthentic(retained.signedProjection,{transactionRef:{value:retained.hash}},{domain:checker.domainFromRow(retained,retained.hash)})) return null;
     try { authorizeRetained(retained); } catch { return null; }
     return structuredClone(retained.signedProjection);
   }
-  // A projection is caller data until it authenticates locally: its content is
-  // JSON within one signed CREATE's size, its hash is the hash of that content,
-  // the seller signed that hash, and the receipt names that transaction. Only
-  // then may its job and kind choose the access check.
-  const projectionContentText=(content)=>{
-    if(content===null || typeof content!=='object') return null;
-    try { return JSON.stringify(boundedResolutionValue(content,{maxBytes:SIGNED_CREATE_MAX_BYTES,maxValues:8192,maxDepth:32,maxListEntries:4096})); } catch { return null; }
-  };
-  const projectionWithinBudget=projection=>{
-    try { boundedResolutionValue(projection,{maxBytes:SIGNED_PROJECTION_MAX_BYTES,maxValues:8192,maxDepth:34,maxListEntries:4096});return true; } catch { return false; }
-  };
-  // demosdk 4.0.18 sign/GCRGeneration duplicates the CREATE and its metadata.
-  // Long OS strings also cover fee byte overhead after the denomination fork.
-  const sdkSignedCandidate=transaction=>{
-    const content=clone(transaction.content),op=content.data[1],amount='9007199254740991000000000',from=content.from_ed25519_address;
-    content.amount='0';content.transaction_fee={network_fee:amount,rpc_fee:amount,additional_fee:'0',rpc_address:null};
-    content.gcr_edits=[{type:'balance',operation:'remove',isRollback:false,account:from,txhash:'',amount},
-      {type:'storageProgram',target:op.storageAddress,isRollback:false,txhash:'',context:{operation:'CREATE_STORAGE_PROGRAM',sender:from,data:{variables:op,metadata:op.metadata}}},
-      {type:'balance',account:from,operation:'remove',amount,txhash:'',isRollback:false},{type:'nonce',operation:'add',account:from,amount:1,txhash:'',isRollback:false}];
-    return {...transaction,content,hash:'0'.repeat(64),signature:{type:'ed25519',data:'0x'+'0'.repeat(128)}};
-  };
-  const projectionShapeAdmitted=p=>projectionWithinBudget(p)&&HASH.test(p?.hash ?? '')&&projectionContentText(p.content)!==null;
-  const projectionAuthentic=(projection,receipt)=>{
-    if(!projectionShapeAdmitted(projection)) return false;
-    const text=projectionContentText(projection.content);
-    return text!==null && sha256Hex(text)===projection.hash
-      && projection.signature?.type==='ed25519' && verifyDemosSignature({address:owner,message:projection.hash,signature:projection.signature.data})
-      && receipt.transactionRef.value===projection.hash;
-  };
   async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false},{onIndeterminate}={}) {
     // The request itself is checked first, with no read: this anchor's writer, an artifact of a kind it publishes in that writer's signed shape,
     // and a receipt naming a transaction hash.
     if(writer!==claim || !kinds.has(artifactKind) || !artifactValid(artifactKind,artifact,claim,verifier,vetMode) || !HASH.test(receipt?.transactionRef?.value ?? '')) return 'invalid';
     // A passive check answers every read it cannot make or trust 'indeterminate', and says why.
     const passively=passive&&passiveReader!==null,leftOpen=error=>{if(!passively) throw error;onIndeterminate?.(error);return 'indeterminate';};
-    const projection=signedProjection ?? await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
+    const ownProjection=await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
+    const projection=signedProjection ?? ownProjection;
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
     if(!projection) { authorizeJob(artifactKind,requestJob); return 'indeterminate'; }
-    if(!projectionAuthentic(projection,receipt)) return 'invalid';
+    const projVerdict=await checker.verifyReceiptProjection({projection,receipt},{onIndeterminate});
+    if(projVerdict!=='valid') return projVerdict;
     // Authorize the signed transaction's own job before the cache, the binder or the receipt reader; a request naming another job or kind
     // than that transaction is invalid without any read.
     const bound=createBinding(projection);
@@ -795,6 +770,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
   const resumeParts={observeSource,journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,releaseRecordedUnsent:wallet.releaseRecordedUnsent,resumeGateKey:approvalQueueKey,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
   resumeParts.reconcileApprovals=()=>reconcileApprovals?.(request=>retainedApprovalIncluded(resumeParts,request));
-  return Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,
+  return Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,readNetworkInfo:checker.readNetworkInfo,
     resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request)});
 }

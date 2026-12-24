@@ -42,7 +42,7 @@ test('the packed client subpath exposes the held createDevnetDeliveryTransport; 
   // The held state is the packed client re-held: a copy whose purchase hold constant is 'held'.
   const held = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held'), installedDependencyGraph: true });
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
@@ -100,7 +100,7 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
   cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
+  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';

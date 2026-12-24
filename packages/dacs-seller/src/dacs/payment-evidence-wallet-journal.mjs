@@ -92,7 +92,7 @@
 //    includes it. It never supersedes a CREATE by itself; it only lets a
 //    bare-hash CREATE be replaced once the signature-domain fork is active (below).
 //  - readNetworkInfo({ signal }) -> the configured node's getNetworkInfo answer
-//    ({ forks: { osDenomination, signatureDomain?: { activated, activationHeight } }, chainId }).
+//    ({ forks: { osDenomination, signatureDomain: { activated, activationHeight } }, chainId }).
 //    It is read on every call, before anything is signed, sent or decided, and
 //    every new CREATE, and every kept CREATE that may still be sent, is checked
 //    against the domain it selects. A read that fails, times
@@ -101,9 +101,9 @@
 //    signed under the other domain is refused as another evidence
 //    (wallet_journal_conflict) and not sent again. The exception is a bare-hash
 //    CREATE once the fork is active, which the node proves it did not execute
-//    through the fork's activationHeight itself, whether it is absent or still
-//    pending (a fenced answer of readTransactionState, whose nonce is not yet
-//    reached): it can no longer be executed, so it is superseded,
+//    through block activationHeight + 50 (a block up to there may still hold it),
+//    whether it is absent or still pending (a fenced answer of readTransactionState,
+//    whose nonce is not yet reached): it can no longer be executed, so it is superseded,
 //    its nonce is free, and the next signCreate may answer that same nonce. A CREATE
 //    the node already executed, or that was superseded, is not checked against the present domain.
 //    Left out, nothing is read and only a signature over the bare hash is
@@ -146,9 +146,11 @@ import { dirname, isAbsolute } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
-import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
+import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, unresolvedSend } from './payment-create-markers.mjs';
@@ -315,6 +317,7 @@ function signedCreateProblem(answer, input, signatureDomain, ceilingCleared = fa
   buildStorageProgramCreatePayload({ from, storageAddress, programName, logicalAddress: input.logicalAddress,
     signedListing: input.artifact, nonce: answer.nonce, timestamp: content.timestamp });
   // Around the node fee and the execution edits the signer adds (demosdk sign): the zero-value public on-chain CREATE.
+  if (activeRig() && (content.chainIdentity !== activeRig().chain.genesisHash || !Number.isSafeInteger(content.reference_block) || content.reference_block < 0)) return 'does not bind a rig reference block';
   if (!Object.keys(content).every((key) => CONTENT_MEMBERS.has(key)) || !Object.keys(op).every((key) => OPERATION_MEMBERS.has(key))
       || !Object.keys(metadata).every((key) => METADATA_MEMBERS.has(key))) return 'carries a member a storage CREATE does not';
   if (!ZERO_AMOUNTS.includes(content.amount) || !object(op.acl) || Object.keys(op.acl).join() !== 'mode' || op.acl.mode !== 'public' || op.storageLocation !== 'onchain') return 'is not the public zero-value on-chain CREATE';
@@ -344,6 +347,7 @@ function assertPrivateDirectory(directory) {
  */
 export function createSignedCreateJournal({ table, path, signCreate, broadcast, readAccountNonce, readTransactionState, now = () => Date.now(), readTimeoutMs = 10_000, readNetworkInfo, signatureChainId,
   approveAhead, approveSendAhead, approvalSignal } = {}) {
+  const network = rememberNetwork();
   assertNoCallerSignatureDomain({ signatureChainId });
   const approvesAhead = approveAhead !== undefined || approveSendAhead !== undefined;
   if (approvesAhead && (typeof approveAhead !== 'function' || typeof approveSendAhead !== 'function')) throw new TypeError('the wallet journal takes approveAhead and approveSendAhead together, or neither');
@@ -365,12 +369,11 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   try {
     // Another opener's initialization is waited for as long as a wallet read is.
     db.exec(`PRAGMA synchronous=FULL; PRAGMA busy_timeout=${readTimeoutMs}`);
-    if (db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'signed_creates'").get()) {
-      throw new TypeError('the wallet journal file has the earlier format, which kept no nonce; it is not read');
-    }
+    if (db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'signed_creates'").get()) throw new TypeError('the wallet journal file has the earlier format, which kept no nonce; it is not read');
     const initialized = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'journal_meta'").get();
     journalId = initialized ? db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get()?.value : undefined;
     if (!journalId) {
+      network.assertWrite();
       db.exec('PRAGMA journal_mode=DELETE');
       db.transaction(() => {
         db.exec(`CREATE TABLE IF NOT EXISTS ${table} (logical_address TEXT NOT NULL, receipt_content_hash TEXT NOT NULL,
@@ -387,10 +390,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         if (!db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get()) {
           if (db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get()) throw new TypeError('the wallet journal lost its identity while retaining signed CREATEs');
           db.prepare("INSERT INTO journal_meta VALUES ('journal-id', ?)").run(randomBytes(16).toString('hex'));
+          if (networkStamp()) db.prepare("INSERT INTO journal_meta VALUES ('network_profile', ?)").run(networkStamp());
         }
       }).immediate();
       journalId = db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get().value;
     }
+    if (db.prepare("SELECT value FROM journal_meta WHERE key = 'network_profile'").get()?.value !== networkStamp()) throw Object.assign(new TypeError('wallet journal network profile mismatch'), { code: 'network_profile_mismatch' });
     const own = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const foreign = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '*_creates' AND name <> ?").get(table);
     if (!own || foreign) throw new TypeError('the wallet journal file was made for another kind of journal; it is not read');
@@ -400,6 +405,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   db.exec('PRAGMA busy_timeout=0');
   let queue = Promise.resolve();
   async function locked(change) {
+    network.assertWrite();
     const previous = queue;
     let release;
     queue = new Promise((resolve) => { release = resolve; });
@@ -480,21 +486,20 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass; `marked` records
   // `sending` right before the broadcast and `withheld` after a refusal before it. An approving-ahead journal asks the approval first.
   async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
+    network.assertWrite();
     const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
     let invoking = false;
-    const invoke = (options) => { permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
+    const invoke = (options) => { network.assertWrite(); permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
+    const sendNow = async (extra) => { if (activeRig()) await readSignatureDomain(); await beforeSend?.(); network.assertWrite(); return withDeadline((signal) => invoke({ signal, ...extra }), broadcastTimedOut(retained.txHash)); };
     try {
-      if (!approvesAhead) { await beforeSend?.(); return await withDeadline((signal) => invoke({ signal }), broadcastTimedOut(retained.txHash)); }
+      if (!approvesAhead) return await sendNow({});
       const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
       if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
       permit();
       let approval;
       try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
       catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
-      try {
-        await beforeSend?.();
-        return await withDeadline((signal) => invoke({ signal, approval, authorize, jobId: input.jobId }), broadcastTimedOut(retained.txHash));
-      } finally { await approval.release(); }
+      try { return await sendNow({ approval, authorize, jobId: input.jobId }); } finally { await approval.release(); }
     } catch (error) { if (!invoking) marked?.withheld(); throw error; }
   }
   // Read the nonce snapshot before the transaction index. The latter must
@@ -539,14 +544,13 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // within the deadline refuses the call before it signs, sends or decides anything.
   // With no reader, only the bare hash is accepted.
   async function readSignatureDomain() {
-    if (readNetworkInfo === undefined) return BARE_HASH_DOMAIN;
+    if (readNetworkInfo === undefined) { if (activeRig()) throw Object.assign(new Error('a rig wallet journal requires readNetworkInfo'), { code: 'wallet_signature_domain_unreadable' }); return BARE_HASH_DOMAIN; }
     try { return signatureDomainFromNetworkInfo(await withDeadline((signal) => readNetworkInfo({ signal }), () => new Error('timed out'))); }
     catch (cause) { throw Object.assign(new Error(`the node's signature domain could not be read: ${reason(cause)}`, { cause }), { code: 'wallet_signature_domain_unreadable' }); }
   }
   // Runs `change({ signatureDomain, observedFate })` under the writer lock, after the node was read for it.
   async function lockedAfterObserving(input, change) {
-    const signatureDomain = await readSignatureDomain();
-    const observedFate = await observeFate(input);
+    network.assertWrite(); const signatureDomain = await readSignatureDomain(), observedFate = await observeFate(input);
     return locked(() => change({ signatureDomain, observedFate }));
   }
   // The live kept CREATE after its fate is known; one that can no longer be
@@ -562,12 +566,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     let nonceFree = false;
     const cleared = clearedOutcome(live.txHash) !== undefined;
     if (checked.alive && !checked.applied && signedCreateProblem(live, input, observed.signatureDomain, cleared)) {
-      // A bare-hash CREATE the node has not executed through the block the active fork begins at, whether it is absent
-      // or still pending in the node's queue, can never be executed: the node takes only the chain-bound message from
-      // that block on. Its nonce is free for a new signature.
+      // A bare-hash CREATE the node has not executed through the last block of the active fork's activation window,
+      // whether it is absent or still pending in the node's queue, can never be executed: a block of that window may
+      // still hold it, no later one can. Its nonce is free for a new signature.
       const { chainId, activationHeight } = observed.signatureDomain;
       if (chainId === null || checked.absentThrough === undefined || checked.absentThrough < activationHeight
-          || signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared)) throw Object.assign(new Error('the wallet journal holds another evidence at this address'), { code: 'wallet_journal_conflict' });
+          || inSignatureDomainPoolGrace(observed.signatureDomain, checked.absentThrough + 1) || signedCreateProblem(live, input, BARE_HASH_DOMAIN, cleared)) throw Object.assign(new Error('the wallet journal holds another evidence at this address'), { code: 'wallet_journal_conflict' });
       checked = { alive: false, reason: `the kept signed CREATE ${live.txHash} (nonce ${live.nonce}) is signed over the bare hash and is not executed through block ${checked.absentThrough}, and the node's signature-domain fork is active from block ${activationHeight}; it can no longer be executed` };
       nonceFree = true;
     }
@@ -580,9 +584,10 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // The signature for `input` when nothing is live: the bytes the adapter already holds (`ahead.answer`), or signCreate's,
   // with the approval taken ahead when the journal approves ahead.
   function signatureFor(input, permit, ahead) {
+    network.assertWrite();
     if (ahead?.answer !== undefined) { permit(); return ahead.answer; }
     const options = (signal) => (ahead ? { signal, approval: ahead.approval, authorize: authorizationOf(permit) } : { signal });
-    return withDeadline((signal) => { permit(); return signCreate(structuredClone(input), options(signal)); },
+    return withDeadline((signal) => { network.assertWrite(); permit(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
   async function prepareAnchor(input, observed, permit = allow, ahead = null) {
@@ -740,7 +745,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
 
   // Read only: the live kept CREATE's public signed projection, as signCreate gave it.
   async function readSignedProjection(input) {
-    if (!object(input) || typeof input.logicalAddress !== 'string') throw new TypeError('the wallet journal is asked about no journal address');
+    network.assertSame(); if (!object(input) || typeof input.logicalAddress !== 'string') throw new TypeError('the wallet journal is asked about no journal address');
     const live = db.prepare(`SELECT signed_transaction FROM ${table} WHERE logical_address = ? AND superseded_at IS NULL`).get(input.logicalAddress);
     return live ? JSON.parse(live.signed_transaction) : null;
   }

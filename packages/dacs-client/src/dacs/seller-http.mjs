@@ -148,7 +148,8 @@ function answerOrError(verdict, answer, status) {
 
 /** Parses an exact rig seller endpoint or an https origin with no credentials, path, query or fragment, and not a private or loopback IP literal. Throws TypeError for any other endpoint; a name is checked by the connector when it resolves. */
 function parsePublicEndpoint(publicEndpoint) {
-  const refusal = new TypeError('seller agent endpoint must be a public https origin: no credentials, path, query, fragment or private address');
+  const refusal = new TypeError(activeRig() ? 'seller agent endpoint must be a seller origin of the selected profile'
+    : 'seller agent endpoint must be a public https origin: no credentials, path, query, fragment or private address');
   if (!isPublicEndpoint(publicEndpoint)) throw refusal;
   const url = new URL(publicEndpoint);
   const host = url.hostname.replace(/^\[(.*)\]$/, '$1');

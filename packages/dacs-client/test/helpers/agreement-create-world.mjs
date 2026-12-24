@@ -6,6 +6,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { contentHash, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes, sha256Hex } from '@kynesyslabs/dacs';
+import { BLOCK_SECONDS, IDENTITY, scriptedNode } from './agreement-create-node.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 import { resolve } from './stored-request-flow-loader.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
@@ -29,43 +30,10 @@ const { openDurableWalletJournal } = await import('../../src/wallet/durable-jour
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
 const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
 
-const NETWORK = 'testnet', IDENTITY = 'f'.repeat(64), ENDPOINT = 'https://rpc.invalid/', SELLER_ENDPOINT = 'https://seller.invalid';
-const BLOCK_SECONDS = 1_790_000_000, WINDOW_MS = 3_600_000, PRICE_OS = 1_000_000_000n, SESSION_KEY = 'a'.repeat(64);
+const NETWORK = 'testnet', ENDPOINT = 'https://rpc.invalid/', SELLER_ENDPOINT = 'https://seller.invalid';
+const WINDOW_MS = 3_600_000, PRICE_OS = 1_000_000_000n, SESSION_KEY = 'a'.repeat(64);
 const RECEIPT_LIMITS = { receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000' };
 const JOBS = ['01M5YKPJG0248H248H248H248H', '01M5YKPJG0248H248H248H249A', '01M5YKPJG0248H248H248H249B'];
-const reply = (body) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
-
-// A node holding the buyer's account nonce and the CREATEs it took, each included in block 7. `hidden` leaves them unreadable, `status` is
-// the one it reports for them and `listed` whether its block lists them. `calls` names every read, and `before(name)` runs ahead of each.
-function scriptedNode() {
-  const node = { nonce: 6, created: [], broadcasts: 0, hidden: false, status: 'confirmed', listed: true, calls: [], before: undefined };
-  node.take = (signed) => { node.broadcasts += 1; node.nonce = signed.content.nonce; node.created.push(signed); };
-  node.fetch = async (url, options = {}) => {
-    const name = options.body ? JSON.parse(options.body).params[0].message : 'storage-program';
-    node.calls.push(name);
-    await node.before?.(name);
-    const created = node.hidden ? [] : node.created;
-    if (!options.body) {
-      const tx = created.find(({ content }) => String(url).endsWith(`/storage-program/${content.to}`));
-      if (!tx) return reply({ success: false });
-      const { content: { from, to, data: [, op] }, hash } = tx;
-      return reply({ success: true, data: op.data, owner: from, programName: op.programName, storageAddress: to, metadata: op.metadata, createdByTx: hash, interactionTxs: [hash] });
-    }
-    const { message, data } = JSON.parse(options.body).params[0], tx = created.find(({ hash }) => hash === data?.hash);
-    const response = {
-      getAddressNonce: () => node.nonce,
-      getNetworkInfo: () => ({ forks: { osDenomination: { activationHeight: 0, activated: true, currentHeight: 9 }, signatureDomain: { activationHeight: null, activated: false, currentHeight: 9 } } }),
-      searchStoragePrograms: () => created.filter(({ content }) => content.data[1].programName === data.query).map(({ content }) => ({ storageAddress: content.to, programName: content.data[1].programName })),
-      getTransactionStatus: () => (tx ? { state: 'included', blockNumber: 7 } : { state: 'unknown' }),
-      getTxByHash: () => (tx ? { ...tx, status: node.status, blockNumber: 7 } : null),
-      getBlockByNumber: () => (data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} } : { number: 7, status: 'confirmed', hash: 'b'.repeat(64),
-        content: { timestamp: BLOCK_SECONDS, ordered_transactions: node.listed ? created.map(({ hash }) => hash) : [] }, validation_data: { TEST: 'single-node-observation', chainIdentity: IDENTITY } }),
-    }[message];
-    if (!response) throw new Error(`TEST unexpected node call ${message}`);
-    return reply({ result: 200, response: response(), require_reply: false, extra: null });
-  };
-  return node;
-}
 
 function signedAgreement(buyer, seller, jobId) {
   const party = (role, wallet) => ({ role, primaryClaim: wallet.claim, bundleHash: 'e'.repeat(64), vetRecordRef: { anchor: { kind: 'https', locator: 'https://example.invalid/vet' }, contentHash: 'f'.repeat(64) } });
@@ -78,14 +46,14 @@ function signedAgreement(buyer, seller, jobId) {
 
 /**
  * Builds the world. `host.answer(request)` is the host's answer to the CREATE question: `true` gives the permit. `wallet.outcome` is
- * `'answers'` or `'lost'` (the node took the CREATE, the answer never came). `clock.skewMs` moves the service clock alone and
+ * `'answers'`, `'lost'` (the node took the CREATE, the answer never came) or `'refuses'` (over the fee limit, before it signs). `clock.skewMs` moves the service clock alone and
  * `stop.on` stops the host. `bridgeFor` replaces the packaged wallet bridge; with `serviceBridge` the service builds its own, with no host
- * callback. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
+ * callback. `readAgreementDelivery` is the host's delivery record. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
  * `at(point)` runs at each named point of a CREATE: handoff, signed, confirm-started, lane-record, broadcast (the node took it) and accepted.
  * `image()` copies both files as a process killed there leaves them, without this process's lease, and `reopen(image)` starts from that copy.
  * `purchase()` saves a new purchase whose Agreement the buyer signed; `reachGuard(id)` takes it on to its payment offer and guard.
  */
-export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
+export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDelivery } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-agreement-create-')));
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), node = scriptedNode(), artifacts = new Map(), accountId = `local:${buyer.address}`;
   let directory = join(root, 'live'), images = 0;
@@ -115,6 +83,7 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     request: async ({ params: [approved] }) => {
       world.wallet.requests += 1;
       await world.at?.('handoff');
+      if (world.wallet.outcome === 'refuses') return { success: false, error: { code: 'write-fee-cap' } };
       const signedTransaction = signCreate(approved.transaction.content), { hash, content } = signedTransaction, bytes = Buffer.from(JSON.stringify(signedTransaction)), history = createEffectHistory({ journal: open.file });
       const pass = { operationId: `TEST-${hash}`, lane: nativeWalletLaneKey(expected, buyer.address), kind: 'create', paidWrite: true, debitOs: '0', pinVersion: expected.pinVersion, artifactHash: sha256Hex(bytes), passId: 'p1' };
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }
@@ -158,7 +127,7 @@ export function agreementCreateWorld(t, { serviceBridge = false } = {}) {
     const ops = createPurchaseOperations({ db, store, handoffSecret: 'TEST-agreement-create-secret-0000000000', handoffTtlMs: 24 * WINDOW_MS, now }), coordinates = createCoordinateStore({ db, now });
     const accounts = createLocalPurchaseAccount({ db, store, wallet: buyer.address });
     const chain = { network: NETWORK, pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n, getAddressNonce: async () => node.nonce };
-    const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, ...(serviceBridge ? { walletFactory: requestWallet } : { bridgeFor: (operation) => (world.bridgeFor ?? packagedBridge)(operation) }) };
+    const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, readAgreementDelivery, ...(serviceBridge ? { walletFactory: requestWallet } : { bridgeFor: (operation) => (world.bridgeFor ?? packagedBridge)(operation) }) };
     const payment = nativeAgreementPaymentConfig(source, { walletConfig: walletAgreement, sellerSr2Commitment: { publicProjection: true }, coordinates, fetchImpl: node.fetch, now: () => Date.now() });
     globalThis[Symbol.for('TEST-wallet-protocol-flow')] = { payment, evidence: null, exchange, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-commitment-pending' }) }, answer: async () => { world.sellerCalls += 1; throw new Error('TEST-seller-offline'); } };
     const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-agreement-create', delegatedCommandsFor: () => ({ endpoint: SELLER_ENDPOINT, approval: fixtureApproval({ db, binding: offlineBinding, approvedAt: Date.now() }) }),

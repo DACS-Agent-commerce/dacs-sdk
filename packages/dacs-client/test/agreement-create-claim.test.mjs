@@ -123,6 +123,21 @@ for (const [name, close, status, why] of [
   });
 }
 
+for (const [name, withdrawnAt] of [['a withdrawal', new Date().toISOString()], ['a withdrawal saved as an empty string', '']]) {
+  test(`${name} during the question makes a late yes issue nothing; the purchase stays open, and a cancel frees the wallet for the next one`, async (t) => {
+    const w = agreementCreateWorld(t), first = w.purchase();
+    w.host.answer = () => { w.db.prepare('UPDATE operations SET withdrawn_at = ? WHERE id = ?').run(withdrawnAt, first); return true; };
+    await w.submit(first);
+    assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
+    const { status, stage, claimed, claims } = await unused(w, first), { outcome, reason } = w.row(first).state.protocol.attempts.at(-1);
+    assert.deepEqual({ status, stage, claimed, claims, outcome }, { status: 'agreement_pending', stage: 'prepared', claimed: undefined, claims: 0, outcome: 'indeterminate' });
+    assert.equal(reason, 'anchor: wallet anchor: create-not-claimed: the approval was withdrawn; the Agreement CREATE was not issued');
+    await w.cancel(first);
+    await laterPurchaseReachesItsGuard(w, name);
+    assert.deepEqual(await unused(w, first), { status: 'cancelled', ...RELEASED });
+  });
+}
+
 for (const [answer, name, status] of [[true, 'yes', 'cancelled'], [true, 'yes', 'expired'], [false, 'no', 'cancelled'], [false, 'no', 'expired']]) {
   test(`a late ${name} on a purchase that is ${status} and claimed its CREATE before is not told that nothing was sent`, async (t) => {
     const w = agreementCreateWorld(t), id = w.purchase();

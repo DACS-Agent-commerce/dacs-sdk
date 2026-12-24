@@ -50,7 +50,8 @@ test('a 200 broadcast reply carrying an included writeProof for a write the node
   const world = await settlingWorld(t);
   replyTo(world.node, 'broadcastTx', row => {
     const { hash } = row.body.params[0].data.response.data.transaction;
-    return jsonResponse({ ...ok({ hash }), writeProof: { disposition: 'included', receipt: { hash }, noResend: true } });
+    // The proof is on top of the node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+    return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' }, writeProof: { disposition: 'included', receipt: { hash }, noResend: true } });
   });
   const { answer } = await withClockAdvancing(t, () => artifactWrite(world));
   assert.equal(answer.data?.writeProof, undefined, 'the transport never passes on a proof the node supplied');

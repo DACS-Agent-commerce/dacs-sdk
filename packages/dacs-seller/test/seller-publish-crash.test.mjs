@@ -10,7 +10,7 @@ import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { jsonResponse, ok, privateDataDirectory, replayNode, settlingApproval } from './helpers/seller-node-wallet-world.mjs';
+import { jsonResponse, privateDataDirectory, replayNode, settlingApproval } from './helpers/seller-node-wallet-world.mjs';
 import { mnemonicSigner } from './helpers/seller-wallet-session-world.mjs';
 import { assertOwnRefusal } from './helpers/seller-publish-trace.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
@@ -259,7 +259,9 @@ async function resendHoldsTheFence(t) {
   // The first send got no clear answer; the resend's broadcast is accepted, and only that answer changes the kept row.
   const key = `devnet/native-transfer/${hash}`;
   await session.transport.journal.put(key, { ...await session.transport.journal.get(key), stage: 'broadcast-answered', storageWriteSubmission: 'unknown' });
-  node.reply = (row) => (broadcastHashOf(callOf(row)) === hash ? jsonResponse(ok({ hash })) : previous?.(row));
+  // The node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+  const taken = { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } };
+  node.reply = (row) => (broadcastHashOf(callOf(row)) === hash ? jsonResponse(taken) : previous?.(row));
   const other = { operationId: 'TEST-waiter', lane: 'TEST-other-lane', kind: 'seller-create', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null,
     pinVersion: effectBoundaryBinding(effectBoundary).profile.pinVersion };
   let waiter = null, submission = null;

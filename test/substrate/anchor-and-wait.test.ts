@@ -19,9 +19,16 @@ import {
   sha256Hex,
 } from "../../src/canonical/index.js";
 
-import { nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
+import { createTestEd25519Signer, type TestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer, nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const walletSigners = new Map<string, TestEd25519Signer>();
+function nextWallet(): string {
+  const signer = createTestEd25519Signer();
+  walletSigners.set(signer.address, signer);
+  return signer.address;
+}
 let fixtureId = 0;
 const writeJournal = createInMemoryDemosWriteJournal();
 
@@ -73,6 +80,7 @@ function signedStorageTransaction(
   payload: Record<string, unknown>,
   nonce: number,
 ) {
+  const signer = walletSigners.get(wallet);
   return {
     hash,
     content: {
@@ -82,6 +90,7 @@ function signedStorageTransaction(
       nonce,
       data: ["storageProgram", payload],
     },
+    ...(signer === undefined ? {} : { signature: signer.signHash(hash) }),
   };
 }
 
@@ -169,9 +178,7 @@ async function makeAdapter(options?: {
   fixtureId += 1;
   const id = fixtureId;
   const rpc = options?.rpc ?? `https://node-${id}.test`;
-  const wallet =
-    options?.wallet ??
-    `${WALLET.slice(0, -4)}${id.toString(16).padStart(4, "0")}`;
+  const wallet = options?.wallet ?? nextWallet();
   const adapter = new DemosAdapter({
     rpc,
     chainIdentity: "test-chain",
@@ -190,7 +197,7 @@ async function makeAdapter(options?: {
   let signedCount = 0;
   const signedPayloads = new Map<
     string,
-    { payload: Record<string, unknown>; nonce?: number }
+    { payload: Record<string, unknown>; nonce?: number; signature?: unknown }
   >();
   let lastObservedTxRef = "";
 
@@ -221,18 +228,16 @@ async function makeAdapter(options?: {
         options?.nonce ?? (await raw.getAddressNonce(wallet)) + 1;
       signedCount += 1;
       const hash = `tx-${id}-${signedCount}`;
-      signedPayloads.set(hash, { payload, nonce });
       const signed = signedStorageTransaction(wallet, hash, payload, nonce);
+      signedPayloads.set(hash, { payload, nonce, signature: signed.signature });
       return { ...signed, content: { ...signed.content, ...signedFee } };
     },
   );
   raw.tx.confirm = vi.fn(async (signed: { hash: string }) => ({
     response: { data: { transaction: { hash: signed.hash } } },
   }));
-  raw.tx.broadcast = vi.fn(async (validity: any) => ({
-    result: 200,
-    response: { hash: validity.response.data.transaction.hash },
-  }));
+  raw.tx.broadcast = vi.fn(async (validity: any) =>
+    nodeBroadcastAnswer(validity.response.data.transaction.hash));
   raw.nodeCall = vi
     .fn()
     .mockResolvedValue({ state: "included", blockNumber: 42 });
@@ -254,6 +259,7 @@ async function makeAdapter(options?: {
               data: ["storageProgram", signed.payload],
               ...signedFee,
             },
+            ...(signed.signature === undefined ? {} : { signature: signed.signature }),
           }),
     };
   });
@@ -271,6 +277,7 @@ async function makeAdapter(options?: {
     },
     validation_data: { signatures: ["validator-test-signature"] },
   }));
+  fundDemosWallet(raw);
   await adapter.connect();
 
   return {
@@ -300,7 +307,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses an over-ceiling mutable anchor fee before broadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -633,7 +644,8 @@ describe("DemosAdapter.anchorAndWait", () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
     const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
-    raw.getNetworkInfo = vi.fn(async () => ({ chainId: 1, forks: { signatureDomain: { activated: false, activationHeight: null } } }));
+    raw.getNetworkInfo = vi.fn(async () => ({ chainId: 1, forks: {
+      osDenomination: { activated: true }, signatureDomain: { activated: false, activationHeight: null } } }));
     const signed = { hash: "", content: {} as Record<string, unknown>, signature: {} as unknown };
     raw.storagePrograms.sign.mockImplementation(async (payload: Record<string, unknown>, options: { nonce: number }) => {
       const content = {
@@ -681,6 +693,48 @@ describe("DemosAdapter.anchorAndWait", () => {
     change = {};
     await expect(write("reference-block-proved-later")).resolves.toMatchObject({ state: "read-visible" });
     expect(raw.tx.broadcast.mock.calls.length).toBe(sent + 2);
+  });
+
+  it("authenticates a write and its evidence in the form the node names now, not in the form of the client's kept answer", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
+    const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
+    const networkInfo = (signatureDomain: Record<string, unknown>) =>
+      ({ chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain } });
+    // The client keeps the answer from before the activation; the node answers a direct read with the active form.
+    raw.getNetworkInfo = vi.fn(async () => networkInfo({ activated: false, activationHeight: null }));
+    const answers = raw.nodeCall;
+    let direct = 0;
+    raw.nodeCall = vi.fn(async (message: string, ...rest: unknown[]) => {
+      if (message !== "getNetworkInfo") return answers.call(raw, message, ...rest);
+      direct += 1;
+      return networkInfo({ activated: true, activationHeight: 40 });
+    });
+    const signed = { hash: "", content: {} as Record<string, unknown>, signature: {} as unknown };
+    raw.storagePrograms.sign.mockImplementation(async (payload: Record<string, unknown>, options: { nonce: number }) => {
+      const content = { type: "storageProgram", from: wallet, to: payload.storageAddress, amount: "0", data: ["storageProgram", payload], nonce: options.nonce, timestamp: 123,
+        transaction_fee: { network_fee: "1000", rpc_fee: "0", additional_fee: "0", rpc_address: null },
+        from_ed25519_address: wallet, gcr_edits: [{ type: "nonce", amount: 1, txhash: "" }], reference_block: 40 };
+      const hash = sha256Hex(JSON.stringify(content));
+      Object.assign(signed, { hash, content, signature: { type: "ed25519", data: `0x${sign(null, Buffer.from(`demos-tx:v1:7:${hash}`), privateKey).toString("hex")}` } });
+      recordSignedPayload(hash, payload, options.nonce);
+      return structuredClone(signed);
+    });
+    raw.getTxByHash.mockImplementation(async () => nodeTransactionAnswer(signed, { blockNumber: 42 }));
+    raw.getBlockByNumber.mockImplementation(async (number: number) => ({ number, hash: `block-${number}`, status: "confirmed",
+      content: { timestamp: 120, ordered_transactions: [signed.hash] }, validation_data: { signatures: ["validator-test-signature"] } }));
+
+    const { demosEvidence, state } = await adapter.anchorAndWait("form-named-now", { value: 1 }, { completion: "read-visible", timeoutMs: 1_000, pollMs: 1 });
+    expect(state).toBe("read-visible");
+    const receipt = demosWriteEvidenceToAnchorReceipt({ logicalAddress: "form-named-now", contentHash: contentHash({ value: 1 }), writer: wallet, evidence: demosEvidence! });
+    for (const verified of [() => adapter.verifyDemosWriteEvidence(demosEvidence!), () => adapter.verifyDemosAnchorReceipt(receipt)]) {
+      const before = direct;
+      await expect(verified()).resolves.toBe(true);
+      expect(direct).toBeGreaterThan(before);
+    }
+    expect(raw.getNetworkInfo).not.toHaveBeenCalled();
+    expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a mutable create signed with a different nonce", async () => {
@@ -958,9 +1012,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("continues from canonical confirmed nonce while the account index lags", async () => {
     fixtureId += 1;
     const rpc = `https://nonce-lag-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let accountNonce = 0;
@@ -1001,9 +1053,7 @@ describe("DemosAdapter.anchorAndWait", () => {
 
   it("updates the durable native slot when the name index is unavailable", async () => {
     fixtureId += 1;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `https://binding-first-${fixtureId}.test`,
       wallet,
@@ -1067,9 +1117,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("does not release the wallet lane from secondary included status alone", async () => {
     fixtureId += 1;
     const rpc = `https://secondary-included-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let canonicalConfirmed = false;
@@ -1123,9 +1171,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("coordinates accepted writes across adapter instances sharing a wallet", async () => {
     fixtureId += 1;
     const rpc = `https://shared-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let firstIncluded = false;
@@ -1164,9 +1210,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("coordinates equivalent spellings of the same RPC endpoint", async () => {
     fixtureId += 1;
     const endpointId = fixtureId;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `HTTPS://EQUIVALENT-${endpointId}.TEST:443/`,
       wallet,
@@ -1206,9 +1250,7 @@ describe("DemosAdapter.anchorAndWait", () => {
 
   it("coordinates distinct RPC endpoints for the same chain and wallet", async () => {
     fixtureId += 1;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({
       rpc: `https://primary-${fixtureId}.test`,
       wallet,
@@ -1246,9 +1288,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("keeps anchorWriteOnce and anchorAndWait serialized through nonce advancement", async () => {
     fixtureId += 1;
     const rpc = `https://cross-surface-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const immutable = await makeAdapter({ rpc, wallet });
     const mutable = await makeAdapter({ rpc, wallet });
     const name = "immutable";
@@ -1282,7 +1322,7 @@ describe("DemosAdapter.anchorAndWait", () => {
       data: value,
     });
     immutable.raw.broadcastAndWait = vi.fn(async () => ({
-      broadcast: { response: { hash: "tx-cross-surface-1" } },
+      broadcast: nodeBroadcastAnswer("tx-cross-surface-1"),
       status: { state: "included" },
     }));
 
@@ -1496,7 +1536,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses an over-ceiling confirmed Storage Program fee before broadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1524,7 +1568,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("refuses a capped Storage Program write when confirmed fees are absent", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 2n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
 
     await expect(adapter.anchorWriteOnce(
@@ -1538,7 +1586,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("broadcasts a Storage Program write at the exact confirmed fee ceiling", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1563,40 +1615,32 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it("normalizes legacy confirmed DEM fee numbers before applying an OS ceiling", async () => {
+  it("refuses signing when osDenomination is not active", async () => {
     const { adapter, raw } = await makeAdapter({
       maximumFeeOs: 3_000_000_000n, signedFee: { network_fee: 1, rpc_fee: 0, additional_fee: 0 },
     });
     raw.getNetworkInfo = vi.fn(async () => ({
       forks: { osDenomination: { activated: false } },
     }));
-    raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
-      response: {
-        data: {
-          transaction: { hash: signed.hash },
-          gas_operation: {
-            fees: {
-              network_fee: 1,
-              rpc_fee: 1,
-              additional_fee: 1,
-            },
-          },
-        },
-      },
-    }));
 
     await expect(adapter.anchorWriteOnce(
-      "immutable-at-legacy-dem-fee-ceiling",
+      "immutable-when-os-denomination-inactive",
       { value: 1 },
       { timeoutMs: 1_000, pollMs: 1 },
-    )).resolves.toMatchObject({ txRef: expect.stringMatching(/^tx-/) });
-    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    )).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
+    expect(raw.tx.confirm).not.toHaveBeenCalled();
+    expect(raw.tx.broadcast).not.toHaveBeenCalled();
   });
 
   it("retains failed-attempt fees and blocks aggregate-budget overspend before rebroadcast", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1651,7 +1695,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("enforces the retained per-write budget when the adapter ceiling is higher", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 10n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1678,7 +1726,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("uses the confirmed transaction fee only when gas-operation fees are absent", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -1708,7 +1760,11 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("does not fall back from a malformed gas-operation fee to transaction content", async () => {
     const { adapter, raw } = await makeAdapter({ maximumFeeOs: 3n });
     raw.getNetworkInfo = vi.fn(async () => ({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     }));
     raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
       response: {
@@ -2087,9 +2143,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("bounds hung anchorWriteOnce preparation without poisoning the shared queue", async () => {
     fixtureId += 1;
     const rpc = `https://hung-immutable-sign-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const immutable = await makeAdapter({ rpc, wallet });
     const mutable = await makeAdapter({ rpc, wallet });
     immutable.raw.storagePrograms.sign.mockImplementation(
@@ -2118,9 +2172,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("includes queueing in the total timeout and never signs a timed-out write", async () => {
     fixtureId += 1;
     const rpc = `https://queue-timeout-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let recover = false;
@@ -2312,9 +2364,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("uses hash inclusion despite a never-settling broadcast response", async () => {
     fixtureId += 1;
     const rpc = `https://hung-broadcast-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     first.raw.tx.broadcast.mockImplementation(() => deferred<unknown>().promise);
@@ -2464,9 +2514,7 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("treats a thrown transport timeout as ambiguous until hash reconciliation", async () => {
     fixtureId += 1;
     const rpc = `https://transport-timeout-${fixtureId}.test`;
-    const wallet = `${WALLET.slice(0, -4)}${fixtureId
-      .toString(16)
-      .padStart(4, "0")}`;
+    const wallet = nextWallet();
     const first = await makeAdapter({ rpc, wallet });
     const second = await makeAdapter({ rpc, wallet });
     let firstIncluded = false;

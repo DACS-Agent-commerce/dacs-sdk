@@ -14,6 +14,8 @@ import {
   type PayDemSettlementRecoveryContext,
 } from "../../src/rails/payDem.js";
 import type { SettleRequest } from "../../src/rails/settlementTypes.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
 // Walks the documented restart recipe (docs/pay-dem-execution.md, "Recovering a
@@ -25,7 +27,8 @@ import { nativeSendEdits } from "../support/payDemEdits.js";
 // is recovered once and that nothing is signed or broadcast again, not that
 // value moved once.
 
-const PAYER = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const PAYER = SIGNER.address;
 const PAYEE = `0x${"cd".repeat(32)}`;
 const FIRST_NONCE = 7;
 const INCLUSION_BLOCK = 42;
@@ -55,7 +58,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connectWallet = demosSdk.connectWallet;
     readonly getNetworkInfo = demosSdk.getNetworkInfo;
     readonly getTxByHash = demosSdk.getTxByHash;
-    readonly nodeCall = demosSdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? demosSdk.getNetworkInfo() : demosSdk.nodeCall(message, args);
     readonly transfer = demosSdk.transfer;
     readonly waitForNonce = demosSdk.waitForNonce;
 
@@ -95,16 +99,24 @@ beforeEach(() => {
   }));
   demosSdk.connect.mockResolvedValue(undefined);
   demosSdk.connectWallet.mockResolvedValue(undefined);
-  demosSdk.getNetworkInfo.mockResolvedValue({ forks: { osDenomination: { activated: true } } });
+  demosSdk.getNetworkInfo.mockResolvedValue({
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
+  });
   demosSdk.waitForNonce.mockResolvedValue(undefined);
   demosSdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => {
     signed += 1;
+    const hash = hashOf(signed);
     return {
-      hash: hashOf(signed),
+      hash,
       content: {
         nonce: FIRST_NONCE + signed - 1, type: "native", from: PAYER, to, amount: amountOs.toString(),
         data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
       },
+      signature: SIGNER.signHash(hash),
     };
   });
   demosSdk.confirm.mockImplementation(async (input: { hash: string; content: Record<string, unknown> }) => ({
@@ -116,7 +128,7 @@ beforeEach(() => {
     broadcastCalls += 1;
     const { transaction } = validity.response.data;
     node.set(transaction.hash, { status: "confirmed", transaction });
-    return { response: { hash: transaction.hash } };
+    return nodeBroadcastAnswer(transaction.hash);
   });
   demosSdk.nodeCall.mockImplementation(async (_message: string, args: { hash: string }) =>
     node.get(args.hash)?.status === "confirmed"
@@ -294,7 +306,7 @@ describe("recovering a pay-dem purchase after a restart", () => {
       broadcastCalls += 1;
       const { transaction } = validity.response.data;
       node.set(transaction.hash, { status: "pending", transaction });
-      return { response: { hash: transaction.hash } };
+      return nodeBroadcastAnswer(transaction.hash);
     });
     const first = await (await buildBridge(CRASH_AT, { inclusionTimeoutMs: 50 }))(request);
     expect(first.ok).toBe(false);

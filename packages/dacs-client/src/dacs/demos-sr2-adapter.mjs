@@ -1,3 +1,4 @@
+import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
 // loopback reads are permitted. The adapter has no key and never broadcasts.
 // It plans immutable CREATEs, authenticates the exact wallet authorization,
@@ -20,10 +21,10 @@ import {
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { canonicalSignature } from '../signatures.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
-import { readTransactionSignaturePrefix } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 
-// Supported public core helper for signed-to-executed content comparison.
-import { demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+// Supported public core helpers for the node's inclusion answer and the signed-to-executed content comparison.
+import { decodeDemosCommittedInclusion, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
 
@@ -35,6 +36,8 @@ const HANDOFF_MARK = 1;
 const PURCHASE_ENDED = 'purchase-ended-before-handoff';
 // The handoff was issued to the host, whose own record proves the request never left it.
 const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
+// The request was fetched. The host's record, this journal and the chain prove that it was never signed and can never be included.
+const PURCHASE_ENDED_UNSIGNED = 'purchase-ended-before-signature';
 // The wallet refused the write in the call that handed it over, before its key was called.
 const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
@@ -125,6 +128,10 @@ export const verifyReceiptWithCause = async (reader, input) => (typeof reader.ve
 const contradict = (message) => { throw demosSr2Contradiction(message); };
 export const demosSr2Contradiction = (message) => Object.assign(new DemosSr2Error('invalid', message), { contradiction: true });
 export const isDemosSr2Contradiction = (error) => error instanceof DemosSr2Error && error.code === 'invalid' && error.contradiction === true;
+// The signature domain a getNetworkInfo answer names, or null when it does not say.
+function namedSignatureDomain(info) {
+  try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
+}
 
 // Offline journal only. Retaining the same journal across adapter instances,
 // or restoring its serializable snapshot, preserves issued handoffs. A real
@@ -193,6 +200,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
   if (!journal || ['get', 'put', 'records', 'withWalletLock'].some((k) => typeof journal[k] !== 'function')) reject('journal-required', 'an explicit offline write journal is required');
   const base = endpoint.origin;
+  const network = rememberNetwork();
   const expectedIdentity=sourceCapability.pins.chainIdentity;
   const mode='explicit-pinned-transport-single-node';
   const scope = canonicalize([base, expectedIdentity,...([sourceCapability.transportBinding.bindingId])]);
@@ -202,6 +210,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const holdsLane = (record, writer) => record.writer === writer && !['verified', DENIED_UNSIGNED].includes(record.stage);
   const retained = async (logicalAddress, writer) => (await ownRecords()).find((r) => r.logicalAddress === logicalAddress && r.writer === writer);
   async function persist(record) {
+    network.assertWrite();
     await journal.put(record);
     const readback = await journal.get(record.planId);
     if (!readback || canonicalize(readback) !== canonicalize(record)) reject('journal-error', 'the exact adapter stage was not durably retained');
@@ -210,6 +219,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   const readOptions = () => (signal === undefined ? undefined
     : { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]), maxBytes: SIGNALLED_REPLY_MAX_BYTES });
   async function call(path, body) {
+    network.assertSame();
     const options = readOptions();
     try {
       options?.signal.throwIfAborted();
@@ -225,6 +235,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] });
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
+  }
+  async function requireCommittedCreate(hash, blockNumber) {
+    if (activeRig() && !committedRigInclusion(await nodeCall('getTransactionStatus', { hash }), blockNumber)) {
+      reject('indeterminate', 'the storage CREATE result commitment is unverified');
+    }
   }
   async function chainIdentity() {
     {
@@ -304,6 +319,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
+    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
+    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -319,12 +338,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // does not verify) establishes nothing, so it contradicts nothing either.
     // The signature covers the hash in the signature domain in force at the
     // block that included it, by the fork state this node reports, read once
-    // here; an unreadable domain verifies nothing.
+    // here; an unreadable domain verifies nothing. A signature over the hash
+    // alone in a block of the activation window cannot be decided from here.
     if (!object(signed) || !object(signed.content) || tx.hash !== txHash || !object(c) || signed.hash !== txHash
       || sha256Hex(JSON.stringify(signed.content)) !== txHash || signed.signature?.type !== 'ed25519' || !object(tx.signature) || canonicalize(tx.signature) !== canonicalize(signed.signature)) reject('invalid', 'transaction lacks the exact writer authorization');
-    const signaturePrefix = await readTransactionSignaturePrefix(nodeCall, tx.blockNumber);
-    if (signaturePrefix === null) reject('indeterminate', 'the node does not report a usable transaction signature domain');
-    if (!verifyDemosSignature({ address: owner, message: `${signaturePrefix}${txHash}`, signature: tx.signature.data })) reject('invalid', 'transaction lacks the exact writer authorization');
+    const domain = namedSignatureDomain(await nodeCall('getNetworkInfo', {})), signedMessage = transactionSignatureMessage(domain, txHash, tx.blockNumber);
+    if (signedMessage === null) reject('indeterminate', 'the node does not report a usable transaction signature domain');
+    const signedOver = (message) => verifyDemosSignature({ address: owner, message, signature: tx.signature.data });
+    if (!signedOver(signedMessage)) {
+      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && signedOver(txHash)) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
+      reject('invalid', 'transaction lacks the exact writer authorization');
+    }
     // Without a projection or retained authorization, the executed content is
     // the signed content itself; otherwise it is the node's rendering of it.
     const executedIsSigned = !embedded && !projected;
@@ -335,7 +359,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx,
       content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
-      signedMessage: () => `${signaturePrefix}${txHash}` });
+      signedMessage: () => signedMessage });
     if (comparison === null) reject('invalid', 'executed transaction names two reference blocks');
     // Retain the raw mismatch as a repeatable guard witness: only the narrow
     // authenticated comparison projection may turn that mismatch into a pass.
@@ -371,6 +395,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (!object(block) || block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
       || !integer(block.content?.timestamp) || !Array.isArray(block.content?.ordered_transactions) || !block.content.ordered_transactions.includes(txHash)
       || ((!object(block.validation_data) || Object.keys(block.validation_data).length===0 || (block.validation_data.chainIdentity!==undefined && block.validation_data.chainIdentity!==identity)))) reject('invalid', 'observed block does not establish source-bound inclusion');
+    await requireCommittedCreate(txHash, tx.blockNumber);
     const observedAt = now();
     if (!integer(observedAt)) reject('invalid', 'observation timestamp must be a nonnegative integer');
     const finalityProof = canonicalize(block.validation_data);
@@ -426,6 +451,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
       || !creationProvenanceMatches(native, txHash, Boolean(sourceCapability) && projected)) reject('invalid', 'current native readback differs from the authenticated receipt');
+    await requireCommittedCreate(txHash, Number(receipt.blockRef.height));
     return { status: 'present', evidenceMode: mode };
   }
 
@@ -466,9 +492,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
 
   // Under the handoff lock, record non-issuance before releasing the lane. A retry can finish either step.
-  // With `hostRecord`, `recordNotIssued` gets the plan of an issued handoff and must throw unless the host's record proves it unfetched.
+  // With `hostRecord`, `recordNotIssued` gets the plan of an issued handoff and must throw unless the host's record proves it unfetched. It
+  // saves nothing and answers false for a fetched one that the host proves unsigned; then it is called again after assertNeverIncluded.
   // A plan its own refused call already retired is kept as it is; the answer still needs every other condition, on each call.
-  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, recordNotIssued, hostRecord = false }) {
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false }) {
     return journal.withWalletLock(walletKey(writer), async () => {
       const planId = exactHash([scope, writer, logicalAddress]);
       const current = await journal.get(planId);
@@ -478,7 +505,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || !object(current.artifact) || contentHash(current.artifact) !== agreementHash) {
         reject('agreement_plan_missing', 'no matching Agreement plan for this wallet');
       }
-      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED].includes(current.retirement?.reason)) return { retired: true };
+      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_UNSIGNED].includes(current.retirement?.reason)) return { retired: true };
       const heldByHost = hostRecord && current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create'
         && !('authorizedTransaction' in current);
       const refused = current.stage === DENIED_UNSIGNED && current.retirement?.reason === REFUSED_BEFORE_SIGNATURE && !('authorizedTransaction' in current);
@@ -495,8 +522,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       const open = async () => (await ownRecords()).filter(plan => holdsLane(plan, writer));
       if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
-      recordNotIssued(heldByHost ? clone(current) : undefined, refused);
-      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason: heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED } });
+      const issued = heldByHost ? clone(current) : undefined, fetched = recordNotIssued(issued, refused) === false;
+      if (fetched) {
+        await assertNeverIncluded(current, signedInJournal);
+        recordNotIssued(issued, refused, true);
+      }
+      const reason = fetched ? PURCHASE_ENDED_UNSIGNED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
+      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason } });
       if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
       return { retired: true };
     });
@@ -650,7 +682,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   // The caller must supply the exact signed/approved envelope retained by the
   // injected wallet journal, not an RPC body or an untrusted hash pointer.
-  async function adoptWalletAuthorization({ planId, walletRecord }) {
+  async function adoptWalletAuthorization(request) {
+    assertNoCallerSignatureDomain(request);
+    network.assertWrite();
+    const { planId, walletRecord, domain = BARE_HASH_DOMAIN } = request ?? {};
     const saved = await journal.get(planId);
     if (!saved || saved.scope !== scope) reject('invalid', 'unknown wallet plan');
     return journal.withWalletLock(walletKey(saved.writer), async () => {
@@ -664,7 +699,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || approved.contentHash !== current.hash || approved.envelopeHash !== current.envelopeHash || (current.artifactKind !== undefined && approved.artifactKind !== current.artifactKind)
         || canonicalize(approved.transaction?.content) !== canonicalize(current.payload.content)
         || signed.hash !== walletRecord.hash || !HASH.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
-        || signed.signature?.type !== 'ed25519' || !verifyDemosSignature({ address: current.owner, message: signed.hash, signature: signed.signature.data })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
+        || signed.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address: current.owner, hash: signed.hash, signature: signed.signature.data, domain })) reject('authorization-required', 'the exact approved wallet signature and journal record are required');
       if (!signedCreateMatchesPlan(c, current)) reject('invalid', 'the signed SDK CREATE differs from its retained scope or coordinate');
       if (current.authorizedTransaction && canonicalize(current.authorizedTransaction) !== canonicalize(signed)) reject('invalid', 'retained wallet authorization cannot change');
       current.authorizedTransaction = clone(signed);
@@ -683,6 +718,32 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (!/^0x[0-9a-f]{64}$/.test(owner) || owner === plan.owner) return false;
     }
     return true;
+  }
+  // Whether the exact name index lists no program of this plan's owner or address.
+  async function indexListsNone(plan) {
+    const rows = await nodeCall('searchStoragePrograms', { query: plan.programName, options: { exactMatch: true, limit: 50, offset: 0 } });
+    return Array.isArray(rows) && rows.length < 50 && await ownedByOthers(rows, plan);
+  }
+
+  // Passes only when no signed record names `plan`, the account nonce is above the planned one and the node shows no program of this CREATE.
+  // The nonce is read first, so a CREATE included meanwhile is still seen. The node's 404 proves no absence alone; it counts only beside
+  // that nonce and the host's record.
+  async function assertNeverIncluded(plan, signedInJournal) {
+    let signed, open;
+    try {
+      signed = await signedInJournal(plan);
+      if (!signed) {
+        await chainIdentity();
+        const nonce = await nodeCall('getAddressNonce', { address: plan.owner });
+        if (!integer(nonce)) reject('indeterminate', 'account nonce is unavailable');
+        const missing = () => nativeRead(plan.nativeAddress).then(() => false, (error) => { if (error.cause?.kind === 'not-found') return true; throw error; });
+        open = nonce <= plan.nonce || !await missing() || !await indexListsNone(plan);
+      }
+    } catch (cause) {
+      throw new DemosSr2Error('agreement_delivery_unproven', 'the wallet journal or the chain could not be read to confirm the host\'s delivery record', { cause });
+    }
+    if (signed) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
+    if (open) reject('agreement_handoff_issued', 'the chain does not show that the fetched Agreement request can never be included');
   }
 
   // Terminal retirement of one explicitly denied, never-authorized embedded
@@ -703,8 +764,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (current.stage !== 'handoff-issued' || current.authorizationProfile !== 'embedded-storage-anchor-create' || current.authorizedTransaction) reject('authorization-required', 'only an unauthorized issued handoff can be retired');
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       await chainIdentity();
-      const rows = await nodeCall('searchStoragePrograms', { query: current.programName, options: { exactMatch: true, limit: 50, offset: 0 } });
-      if (!Array.isArray(rows) || rows.length >= 50 || !await ownedByOthers(rows, current)) reject('indeterminate', 'the name index does not prove the program absent');
+      if (!await indexListsNone(current)) reject('indeterminate', 'the name index does not prove the program absent');
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       current.stage = DENIED_UNSIGNED;

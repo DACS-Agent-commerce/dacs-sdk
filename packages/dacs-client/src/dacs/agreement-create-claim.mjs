@@ -13,8 +13,11 @@ const CREATE_CLAIMED = 'protocol_wallet_anchor_claimed';
 const RELEASE_REFUSED = 'protocol_wallet_anchor_release_refused';
 const recordedRefusal = (error) => error instanceof OperationError && (error.code === 'invalid_state' || error.code.startsWith('agreement_'));
 
-/** Whether the purchase `row` closed after it claimed its Agreement CREATE and before that CREATE was read back or proven unsent. */
-export const createReadbackDue = ({ status, state }) => status !== 'agreement_pending' && state?.protocol?.walletAnchorClaimed === true
+/**
+ * Whether the purchase `row` closed, or its approval was `withdrawn`, after it claimed its Agreement CREATE and before that CREATE was
+ * read back or proven unsent.
+ */
+export const createReadbackDue = ({ status, state }, withdrawn = false) => (withdrawn || status !== 'agreement_pending') && state?.protocol?.walletAnchorClaimed === true
   && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorReceipt;
 
 /**
@@ -46,8 +49,8 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   const suspended = (row) => checkRefuses(isSuspended, row);
 
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
-  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, not suspended and never claimed
-  // before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
+  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, its approval not withdrawn, not
+  // suspended and never claimed before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
   function claim(operation, { planId, nonce, nativeAddress, requestHash, feeCeilingOs, scope }) {
     return transaction(db, () => {
       const row = latest(operation), intent = row.state.protocol.walletAnchor;
@@ -55,6 +58,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
         envelopeHash: sha256Hex(canonicalize(intent.artifact)), network: pins.network, chainIdentity: pins.chainIdentity };
       const refusal = stopped() ? 'purchases are stopped'
         : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
+        : db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(row.id).withdrawn_at !== null ? 'the approval was withdrawn'
         : suspended(row) ? 'the purchase is suspended'
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
           : !saved || canonicalize(scope) !== canonicalize(saved) ? 'it differs from the saved intent' : null;
@@ -111,15 +115,15 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   const observe = async (path, operation) => (path ? path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor)
     : { status: 'indeterminate', code: 'this wallet bridge cannot read the claimed CREATE back' });
 
-  // The readback a closed purchase still owes (createReadbackDue). A verified CREATE is recorded once, which also frees the wallet;
-  // anything else, a bridge that cannot be built included, changes nothing and can be read again. The purchase keeps its status, and
-  // nothing goes to the wallet or the seller.
-  async function readBackClosed(operation) {
+  // The readback a closed or `withdrawn` purchase still owes (createReadbackDue). A verified CREATE is recorded once, which also frees
+  // the wallet; anything else, a bridge that cannot be built included, changes nothing and can be read again. The purchase keeps its
+  // status, and nothing goes to the wallet or the seller. A withdrawal is never taken back, so it still holds after the read.
+  async function readBackClosed(operation, withdrawn = false) {
     let result;
     try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return operation; }
     return transaction(db, () => {
       const row = latest(operation);
-      if (result.status !== 'native-read-visible' || !createReadbackDue(row)) return row;
+      if (result.status !== 'native-read-visible' || !createReadbackDue(row, withdrawn)) return row;
       const { nativeAddress, transactionRef } = result.receipt;
       return saveStep(row, { walletAnchorReceipt: plainJson(result.receipt) }, 'protocol_wallet_anchor_read_back', { planId: claimOf(row).planId, nativeAddress, transactionHash: transactionRef.value });
     });

@@ -19,7 +19,7 @@ const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs')
 
 const IDENTITY = 'f'.repeat(64), NONCE = 7, CLAIMED = 'protocol_wallet_anchor_claimed', LIMIT = 46_999_999_999n, GAS = 1_000_000_000n;
 const BEFORE_INCLUSION = ['intent', 'claim', 'handoff', 'signed'], MAY_BE_SENT = ['confirm-started', 'lane-record', 'broadcast', 'accepted', 'agreement'];
-const READS = ['getBlockByNumber', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms', 'storage-program'];
+const READS = ['getBlockByNumber', 'getNetworkInfo', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms', 'storage-program'];
 const ADMISSION = { binding: {}, currentLocal: () => ({}) };
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const isPlan = (key) => key.startsWith('sr2/adapter/'), isSigned = (key) => key.startsWith('eb/') && key.endsWith('/signed');
@@ -253,6 +253,10 @@ test('a CREATE that failed or is not included yet is unavailable', async () => {
     assert.deepEqual(await ask(w), unavailable(w), JSON.stringify(state));
   }
   Object.assign(w.node, { listed: true });
+  w.node.before = (name) => { if (name === 'getTransactionStatus') throw new Error('TEST status not readable'); };
+  assert.deepEqual(await ask(w), unavailable(w), 'the status cannot be read');
+  assert.ok(w.node.calls.includes('getTransactionStatus'));
+  w.node.before = undefined;
   assert.deepEqual(await ask(w), verified(w));
 });
 

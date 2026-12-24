@@ -11,7 +11,7 @@ import {
 import { createDevnetAgreementTransport, createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../src/wallet/devnet-native-transport.mjs';
 import { deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../../src/dacs/demos-sr2-adapter.mjs';
-import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 
 export const PINS = Object.freeze({ network: 'testnet', chainIdentity: 'f'.repeat(64), pinVersion: 'TEST-offered', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-offered-owner' });
@@ -65,8 +65,8 @@ const reply = (value) => new Response(JSON.stringify(value), { headers: { 'conte
 export const executedAnswer = (signed) => nodeTransactionAnswer(signed, { blockNumber: 7 });
 
 /**
- * The node world. `facts` holds the node's current answers (native, tx, block, networkInfo), each changeable by a test.
- * `failures` maps a read name ('binding', 'storage', 'getTxByHash', 'getNetworkInfo', 'getBlockByNumber') to the
+ * The node world. `facts` holds the node's current answers (native, tx, status, block, networkInfo), each changeable by a test.
+ * `failures` maps a read name ('binding', 'storage', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber') to the
  * error its fetch throws or the HTTP status it answers; `failBindingAfterStorage` fails only the chain-identity read
  * that follows the native storage read. `hold(name)` returns a release function and keeps that read pending until it
  * is called. With `settlement`, the source is the SettlementEvidence transport for the pay-dem phase.
@@ -84,6 +84,7 @@ export async function commitmentFixtureNode({ record: given, projection: givenPr
   const facts = {
     native: nodeStorageAnswer(projection),
     tx: executedAnswer(projection),
+    status: nodeInclusionAnswer(executedAnswer(projection)),
     block: { number: 7, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: stored ? STORED_BLOCK_SECONDS : BLOCK_SECONDS, ordered_transactions: [projection.hash] },
       validation_data: { TEST: 'single-node-observation', chainIdentity: pins.chainIdentity } },
     networkInfo: structuredClone(INACTIVE_DOMAIN),
@@ -103,7 +104,7 @@ export async function commitmentFixtureNode({ record: given, projection: givenPr
     const body = options.body ? JSON.parse(options.body) : null, message = body?.params?.[0]?.message, data = body?.params?.[0]?.data;
     if (!body) return answer('storage', reply(facts.native));
     if (message === 'getBlockByNumber' && data.blockNumber === 0) return answer('binding', reply({ result: 200, response: { number: 0, status: 'confirmed', hash: pins.chainIdentity, content: {} } }));
-    const known = { getTxByHash: facts.tx, getNetworkInfo: facts.networkInfo, getBlockByNumber: facts.block,
+    const known = { getTxByHash: facts.tx, getTransactionStatus: facts.status, getNetworkInfo: facts.networkInfo, getBlockByNumber: facts.block,
       searchStoragePrograms: [{ storageAddress: facts.native.storageAddress, programName: facts.native.programName }] };
     if (!Object.hasOwn(known, message)) throw new Error(`TEST node: unexpected read ${message}`);
     return answer(message, reply({ result: 200, response: known[message] }));

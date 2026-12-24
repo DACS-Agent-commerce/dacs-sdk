@@ -108,7 +108,7 @@ export function replayNode(stateFile) {
     if (call.extra === 'broadcastTx') {
       const tx = call.data.response.data.transaction;
       node.applied.set(tx.hash, structuredClone(tx)); node.nonce = tx.content.nonce; node.save();
-      return answer(ok({ hash: tx.hash }));
+      return answer({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
     }
     return undefined;
   };
@@ -199,11 +199,13 @@ export async function spyRpcSignatures(mocker, onSigned = () => {}) {
 export const replyTo = (node, message, respond) => { node.reply = row => ((row.body?.params[0].message || row.body?.params[0].extra) === message ? respond(row) : undefined); };
 export const jsonResponse = answer;
 
-/** Connects an owner to `node` and binds the TP-1 admission through the authority fixture, returned as `authority`. */
-export async function nodeConnection(node = replayNode()) {
-  const owner = api.createNodeTransportOwner({ endpoint: ENDPOINT, transportAuthority: 'vector-authority', fetchImpl: node.fetch });
+/** Connects an owner to `node` and binds the TP-1 admission through the authority fixture, returned as `authority`. With `own` (the
+ * client's own-network.mjs) the owner and the binding are that network's; call it under that network. */
+export async function nodeConnection(node = replayNode(), own = null) {
+  const network = own ? { endpoint: own.endpoint, chainIdentity: own.rig.chain.genesisHash } : { endpoint: ENDPOINT };
+  const owner = api.createNodeTransportOwner({ ...network, transportAuthority: 'vector-authority', fetchImpl: node.fetch });
   const authority = createAuthorityFixture();
-  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: authority.read });
+  const binding = await bindTp1Profile({ record: own?.rig.record ?? TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: own?.authority ?? authority.read });
   return { node, owner, authority, admission: { binding, currentLocal: owner.currentLocal } };
 }
 
@@ -229,11 +231,11 @@ export async function walletOptions({ connection, directory, stateLock, ...overr
 /**
  * Builds a seller Node wallet over a fresh scripted node in `directory` (a new private one by default). `t.after` closes the
  * wallet, the owner and the lock, and holds the client again. `restart()` closes the wallet and builds it again over the same
- * files, lock and node.
+ * files, lock and node. With `own` the wallet is that network's (see nodeConnection).
  */
-export async function sellerWalletWorld(t, { held = false, directory = privateDataDirectory(t), node = replayNode(), options = {} } = {}) {
+export async function sellerWalletWorld(t, { held = false, directory = privateDataDirectory(t), node = replayNode(), own = null, options = {} } = {}) {
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
-  const connection = await nodeConnection(node), stateLock = await acquireSellerStateLock(directory), diagnostics = [];
+  const connection = await nodeConnection(node, own), stateLock = await acquireSellerStateLock(directory), diagnostics = [];
   const built = await walletOptions({ connection, directory, stateLock, diagnostics: entry => diagnostics.push(entry), ...options });
   const world = { ...connection, directory, stateLock, diagnostics, options: built, approve: built.approve, approval: built.approve.retained, journals: [] };
   world.wallet = await createSellerNodeWallet(built);

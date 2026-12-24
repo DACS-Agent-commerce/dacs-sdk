@@ -21,6 +21,14 @@ import {
 import { DacsError, SubstrateError } from "../errors.js";
 import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
+  readActiveDemosNetworkInfo,
+  SIGNATURE_DOMAIN_REQUIRED,
+} from "../crypto/demosTransactionSignature.js";
+import {
+  OS_DENOMINATION_REQUIRED,
+  OsDenominationRequiredError,
+} from "../internal/osDenomination.js";
+import {
   createDemosClient,
   TransactionPostNotSentError,
 } from "../rails/demosClient.js";
@@ -35,6 +43,12 @@ import { AnchorWaitError } from "./AnchorWaitError.js";
 import { isDemosChainId } from "../canonical/demosChainId.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
+import {
+  assertDemosConfirmedWriteFee,
+  DEMOS_OS_PER_DEM,
+  readDemosWriteFunds,
+  verifyDemosSignedWriteOs,
+} from "./demosWriteOsDenomination.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
@@ -190,61 +204,6 @@ function sameDemosWallet(left: unknown, right: unknown): boolean {
     ? canonicalLeft === canonicalRight
     : typeof left === "string" && typeof right === "string" &&
       left.toLowerCase() === right.toLowerCase();
-}
-
-const DEMOS_OS_PER_DEM = 1_000_000_000n;
-
-function demosConfirmedFeeComponentOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (typeof value === "string" && /^(?:0|[1-9][0-9]*)$/.test(value)) {
-    return BigInt(value);
-  }
-  if (!postFork && typeof value === "number" && Number.isSafeInteger(value) &&
-      value >= 0 && !Object.is(value, -0)) {
-    return BigInt(value) * DEMOS_OS_PER_DEM;
-  }
-  return undefined;
-}
-
-function demosConfirmedTransactionFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (!isJsonObject(value)) return undefined;
-  const network = demosConfirmedFeeComponentOs(value.network_fee, postFork);
-  const rpc = demosConfirmedFeeComponentOs(value.rpc_fee, postFork);
-  const additional = demosConfirmedFeeComponentOs(value.additional_fee, postFork);
-  return network === undefined || rpc === undefined || additional === undefined
-    ? undefined : network + rpc + additional;
-}
-
-function demosConfirmedValidityFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  const data = isRecord(value) && isRecord(value.response) &&
-      isRecord(value.response.data)
-    ? value.response.data : undefined;
-  if (data === undefined) return undefined;
-  if (data.gas_operation !== null && data.gas_operation !== undefined) {
-    if (!isJsonObject(data.gas_operation) ||
-        data.gas_operation.fees === null || data.gas_operation.fees === undefined) {
-      return undefined;
-    }
-    return demosConfirmedTransactionFeeOs(data.gas_operation.fees, postFork);
-  }
-  return isRecord(data.transaction) && isRecord(data.transaction.content)
-    ? demosConfirmedTransactionFeeOs(data.transaction.content.transaction_fee, postFork)
-    : undefined;
-}
-
-function demosOsDenominationActivated(value: unknown): boolean | undefined {
-  return isRecord(value) && isRecord(value.forks) &&
-      isRecord(value.forks.osDenomination) &&
-      typeof value.forks.osDenomination.activated === "boolean"
-    ? value.forks.osDenomination.activated : undefined;
 }
 
 function demosTransferAmountOs(
@@ -1213,33 +1172,77 @@ export class DemosAdapter implements SubstrateAdapter {
     validity: unknown,
     requireConfirmedFee = false,
   ): Promise<bigint | undefined> {
-    const maximumFeeOs = this.config.maximumFeeOs;
-    if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
-    const postFork = demosOsDenominationActivated(
-      await this.#requireDemos().getNetworkInfo(),
+    return assertDemosConfirmedWriteFee(
+      validity,
+      (message, args) => this.#requireDemos().nodeCall(message, args),
+      this.config.maximumFeeOs,
+      requireConfirmedFee,
     );
-    if (postFork === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling cannot authenticate the network denomination",
-      );
-    }
-    const confirmedFeeOs = demosConfirmedValidityFeeOs(validity, postFork);
-    if (confirmedFeeOs === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling requires authoritative confirmed transaction fees",
-      );
-    }
-    if (maximumFeeOs !== undefined && confirmedFeeOs > maximumFeeOs) {
-      throw new SubstrateError(
-        "Demos confirmed transaction fee exceeds maximumFeeOs",
-      );
-    }
-    return confirmedFeeOs;
+  }
+
+  private readActiveOsDenomination(
+    ctx: AnchorContext,
+    stage: "before-sign" | "signed-unsaved" = "before-sign",
+  ): Promise<Record<string, unknown>> {
+    return readActiveDemosNetworkInfo((message, args) =>
+      this.waitFor(
+        ctx,
+        () => this.#requireDemos().nodeCall(message, args),
+        "OS denomination check",
+      ),
+    { stage });
   }
 
   /**
-   * Refuse a signed write whose own fee is over a ceiling or cannot be read,
-   * while the node has nothing yet.
+   * Refuse a record the wallet cannot pay for or a network without active OS
+   * denomination, before it is signed.
+   */
+  private async assertBalanceCoversRecord(
+    ctx: AnchorContext,
+    data: Record<string, unknown>,
+  ): Promise<void> {
+    const refusal = (why: string, cause?: unknown) => this.fail(
+      ctx,
+      "prepare-failed",
+      `Demos record ${ctx.receipt.name} was not signed and nothing was sent: ${why}`,
+      cause,
+    );
+    const demos = this.#requireDemos();
+    const fundsReader = {
+      getAddress: () => demos.getAddress(),
+      getAddressInfo: (address: string) => demos.getAddressInfo(address),
+      nodeCall: (message: string, args: Record<string, unknown>) =>
+        message === "getNetworkInfo"
+          ? this.waitFor(ctx, () => demos.nodeCall(message, args), "OS denomination check")
+          : demos.nodeCall(message, args),
+    };
+    let funds: Awaited<ReturnType<typeof readDemosWriteFunds>>;
+    try {
+      funds = await this.waitFor(
+        ctx,
+        () => readDemosWriteFunds(fundsReader, data),
+        "wallet balance check",
+      );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
+      }
+      throw refusal("the wallet's balance could not be compared with the record's fees", error);
+    }
+    if (funds.balanceOs < funds.costOs) {
+      throw refusal(
+        `the wallet holds ${funds.balanceOs} OS and the record costs ${funds.costOs} OS; add DEM and write it again`,
+      );
+    }
+  }
+
+  /**
+   * Refuse a signed write that lacks active OS text denomination or whose fee
+   * is over a ceiling or unreadable, while the node has nothing yet.
    */
   private async assertSignedFeeWithinCaps(
     ctx: AnchorContext,
@@ -1248,29 +1251,26 @@ export class DemosAdapter implements SubstrateAdapter {
   ): Promise<void> {
     const ceilings = [this.config.maximumFeeOs, feeBudget?.maximumPerWriteFeeOs]
       .filter((ceiling) => ceiling !== undefined);
-    const fee = isRecord(signed) && isRecord(signed.content)
-      ? signed.content.transaction_fee : undefined;
-    if (ceilings.length === 0) return;
-    const postFork = demosOsDenominationActivated(await this.waitFor(
-      ctx,
-      () => this.#requireDemos().getNetworkInfo(),
-      "signed fee ceiling",
-    ));
-    const feeOs = postFork === undefined
-      ? undefined : demosConfirmedTransactionFeeOs(fee, postFork);
-    if (feeOs === undefined) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        "Demos signed transaction shows no readable fee to check against its ceiling; the node was given nothing",
+    let checked: Awaited<ReturnType<typeof verifyDemosSignedWriteOs>>;
+    try {
+      checked = await verifyDemosSignedWriteOs(
+        signed,
+        () => this.readActiveOsDenomination(ctx, "signed-unsaved"),
+        ceilings,
+        this.#requireDemos().getAddress(),
       );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
+      }
+      throw error;
     }
-    if (ceilings.some((ceiling) => feeOs > ceiling)) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        `Demos signed transaction fee ${feeOs} OS exceeds its ceiling; the node was given nothing`,
-      );
+    if (checked.problem !== undefined) {
+      throw this.fail(ctx, "prepare-failed", checked.problem);
     }
   }
 
@@ -1608,7 +1608,7 @@ export class DemosAdapter implements SubstrateAdapter {
     hash: string,
     sender: string,
     signedContent: unknown,
-    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().getNetworkInfo(),
+    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().nodeCall("getNetworkInfo", {}),
   ): Promise<unknown> {
     const transaction = isRecord(transactionResult) &&
         isRecord(transactionResult.response)
@@ -2648,7 +2648,7 @@ export class DemosAdapter implements SubstrateAdapter {
         failedRow: row?.status === "failed" ? row.row : undefined,
         readNetworkInfo: () => this.waitFor(
           ctx,
-          () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+          () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
           "signature domain read",
         ),
       });
@@ -2704,7 +2704,7 @@ export class DemosAdapter implements SubstrateAdapter {
       transaction,
       readNetworkInfo: () => this.waitFor(
         ctx,
-        () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+        () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
         "signature domain read",
       ),
     });
@@ -3414,6 +3414,7 @@ export class DemosAdapter implements SubstrateAdapter {
         "owner-bound storage lookup",
       );
       ctx.receipt.address = prepared.address;
+      await this.assertBalanceCoversRecord(ctx, data);
       const lease = this.activeWriteLease;
       if (!lease) throw new DacsError("Demos write journal lease is missing");
       const preparedRecord: DemosWriteJournalRecord = {
@@ -4167,6 +4168,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
 
       // Absent → CREATE ONLY. Never call the update-capable anchor() path here.
+      await this.assertBalanceCoversRecord(ctx, data);
       const nonce = await this.waitFor(
         ctx,
         this.nextAnchorNonce(key),

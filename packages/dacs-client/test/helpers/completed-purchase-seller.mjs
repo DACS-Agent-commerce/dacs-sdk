@@ -4,6 +4,7 @@ import { ARTIFACT_SEPARATORS, canonicalize, contentHash, logicalToStorageProgram
 import { createNodeTransportOwner } from '../../src/wallet/node-wallet-session.mjs';
 import { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../../src/wallet/devnet-native-transport.mjs';
 import { PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
+import { networkInfo } from './network-info.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 import { KIT_TP1_VET_MODE } from '../../../dacs-seller/src/host.mjs';
 import { agreementInput, listingPin } from '../../../dacs-seller/src/dacs/purchase-protocol.mjs';
@@ -61,7 +62,7 @@ async function openAnchor({ source, reader, node, register, now, events }) {
     artifactKinds: [commitmentKind, vetKind, 'Deliverable', evidenceKind], pins: source.pins, transportBinding: source.transportBinding });
   for (const name of ['journal', 'sourceJournal']) register(name, () => anchors[name].rows.clear());
   anchors.controls.reader = reader;
-  anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(seller.address), require_reply: false, extra: null });
+  anchors.source.readRpc = async (_path, body) => ({ result: 200, response: body.params[0].message === 'getNetworkInfo' ? networkInfo() : node.accountNonce(seller.address), require_reply: false, extra: null });
   anchors.source.binding = async ({ hash }) => ({ disposition: node.applied.has(hash) ? 'included' : 'absent' });
   anchors.source.observeBinding = async () => source.observeBinding();
   anchors.controls.request = async ({ transaction }) => {

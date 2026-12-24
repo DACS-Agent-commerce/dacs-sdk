@@ -82,7 +82,9 @@ async function atStage(stage, codeFor, run) {
   try {
     return await run();
   } catch (error) {
-    const own = error instanceof OperationError && ENROLLMENT_CODES.includes(error.code) ? error.code : undefined;
+    // The connection's own network check throws its code on a plain error.
+    const named = error instanceof OperationError || error?.code === 'network_profile_mismatch';
+    const own = named && ENROLLMENT_CODES.includes(error.code) ? error.code : undefined;
     throw refusal(own ?? codeFor(error), `the ${stage} failed`, error);
   }
 }

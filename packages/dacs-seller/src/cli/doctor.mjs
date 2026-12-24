@@ -6,7 +6,8 @@ import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DEMO_ARTIFACT_TYPES, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
@@ -165,7 +166,7 @@ function checkRuntime() {
 async function checkPin(node) {
   try {
     await node.observer.observe();
-    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: node.owner.currentLocal(), readAuthority: node.readAuthority });
+    const binding = await bindTp1Profile({ record: networkIdentityRecord(), local: node.owner.currentLocal(), readAuthority: node.readAuthority });
     return { result: passed('node-pin', 'tp1_pin_ok'), binding };
   } catch (error) {
     return { result: failed('node-pin', pinFailureCode(error)), binding: null };

@@ -1,6 +1,7 @@
 // Rehosted native recovery assertions; no portal/browser or live wallet needed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
@@ -193,7 +194,7 @@ test('retained readback never resends through an unqualified deployment; qualifi
 
 test('RPC submission and absence envelopes require exact fields and matching transaction hashes',()=>{
  const hash='a'.repeat(64),ok={result:200,response:{hash},require_reply:false,extra:null};
- assert.equal(classifyStorageWriteSubmission(ok,hash),'accepted');
+ assert.equal(classifyStorageWriteSubmission(ok,hash),'unknown');
  for(const answer of [{...ok,result:400},{...ok,require_reply:true},{...ok,extra:{}},{...ok,response:{hash:'b'.repeat(64)}},{...ok,response:{hash,error:'failed'}},{...ok,response:null},{...ok,unexpected:true}])assert.equal(classifyStorageWriteSubmission(answer,hash),'unknown');
  const status={result:200,response:{state:'unknown'},require_reply:false,extra:''},absent={result:400,response:'error',require_reply:false,extra:null};
  assert.equal(storageWriteAbsent(status,absent),true);
@@ -214,14 +215,30 @@ test('a mempool broadcast reply is accepted only when it names the hash that was
  assert.equal(classifyStorageWriteSubmission(mempoolReply(hash,{published:false}),hash),'accepted');
  const missing=key=>{const extra={...reply.extra};delete extra[key];return {...reply,extra};};
  for(const answer of [mempoolReply('b'.repeat(64)),mempoolReply(hash.toUpperCase()),mempoolReply(hash,{disposition:'relay'}),mempoolReply(hash,{disposition:undefined}),
-  ...Object.keys(reply.extra).map(missing),mempoolReply(hash,{error:'TEST'}),mempoolReply(hash,{extraKey:1}),
-  mempoolReply(hash,{confirmationBlock:-1}),mempoolReply(hash,{confirmationBlock:null}),mempoolReply(hash,{lastBlockNumber:1.5}),mempoolReply(hash,{published:'true'}),
-  {...reply,result:400},{...reply,require_reply:true},{...reply,response:{hash}},{...reply,response:{message:'Failed to add transaction to mempool'}},{...reply,unexpected:true}])
+  missing('hash'),missing('disposition'),mempoolReply(hash,{error:'TEST'}),{...reply,response:{hash:'b'.repeat(64)}},{...reply,response:{hash,txHash:'b'.repeat(64)}},
+  {...reply,response:{hash,error:'TEST'}},{...reply,response:{hash,success:false}},
+  {...reply,result:400},{...reply,result:202},{...reply,require_reply:true},{...reply,unexpected:true},null,'accepted',[reply]])
   assert.equal(classifyStorageWriteSubmission(answer,hash),'unknown',JSON.stringify(answer));
+ // Neither the other members of extra nor a filled response decide; a response reports a failure by `error` or `success: false`.
+ for(const answer of [...['confirmationBlock','lastBlockNumber','published'].map(missing),mempoolReply(hash,{extraKey:1}),
+  mempoolReply(hash,{confirmationBlock:-1}),mempoolReply(hash,{confirmationBlock:null}),mempoolReply(hash,{lastBlockNumber:1.5}),mempoolReply(hash,{published:'true'}),
+  {...reply,response:{hash}},{...reply,response:{message:'Failed to add transaction to mempool'}}])
+  assert.equal(classifyStorageWriteSubmission(answer,hash),'accepted',JSON.stringify(answer));
  assert.equal(classifyStorageWriteSubmission(reply,undefined),'unknown');
- // Both node 61b8e75 shapes keep their reading.
- assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'accepted');
- assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'accepted');
+ // Neither node 61b8e75 shape names a write in the node's pool.
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{hash},require_reply:false,extra:null},hash),'unknown');
+ assert.equal(classifyStorageWriteSubmission({result:200,response:{message:'Transaction relayed to validators'},require_reply:false,extra:{confirmationBlock:1}},hash),'unknown');
+});
+test('both packages hold one definition of a taken write and the same storage write recovery',()=>{
+ const read=path=>readFileSync(new URL(path,import.meta.url),'utf8'),file='src/devnet-demo/storage-write-recovery.mjs';
+ const own=read(`../${file}`),client=read(`../../dacs-client/${file}`),wallet=read('../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs');
+ const definition=source=>['isPlainObject','reportsFailure','broadcastTaken'].map(name=>source.match(new RegExp(`^(?:const ${name} = .+;|function ${name}\\([\\s\\S]*?^\\})$`,'m'))?.[0]);
+ assert.deepEqual(definition(own).map(part=>typeof part),['string','string','string']);assert.deepEqual(definition(own),definition(wallet));
+ assert.match(client,/^import \{ broadcastTaken \} from '\.\.\/wallet\/payload-helpers\.mjs';$/m);
+ // Beside that definition this copy has only the kit's check before a signature, and the import of it.
+ const kitCheck="{assertKitOperationAdmitted('storageWriteRpcSigner');return ",code=source=>source.split('\n').filter(line=>!/^(import|\/\/)/.test(line)).join('\n').replace(/\n{2,}/g,'\n');
+ assert.equal(own.split(kitCheck).length,2);
+ assert.equal(code(definition(own).reduce((source,part)=>source.replace(part,''),own).replace(kitCheck,'').replace(".toString('hex')}`;} : null;",".toString('hex')}` : null;")),code(client));
 });
 test('a node that is not a staked validator answers a definite refusal, never an acceptance',()=>{
  const hash='a'.repeat(64),reply=notValidatorReply();

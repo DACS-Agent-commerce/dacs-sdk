@@ -33,6 +33,7 @@
 // All approval and payment handoffs are held while the package's
 // purchase-action admission is held.
 import { createPortalCapability } from './portal-capability.mjs';
+import { OS_DENOMINATION_REQUIRED } from './dacs/os-denomination.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
 import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
@@ -297,6 +298,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const insertApproval = db.prepare(`INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
+  const withdrawnAt = db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot proves its payment can never land only where the bound network counts one
   // nonce for every key of the account; set it only when that holds there. Cancel, verify_deal's mismatch and alternate-key supersession, and verifyDealPassive's unused verdict all rely on it.
@@ -770,6 +772,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const t = operation.terms;
     if (operation.status === 'payment_handoff') return readbackOnly(operation);
     if (operation.status !== 'approved') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (config.demAmountEncoding !== 'os-string') {
+      throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a payment for signing requires os-string');
+    }
     // A network fee over the host's ceiling saves, moves and offers nothing.
     // The seller receipt is checked against this same fee read below.
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
@@ -945,8 +950,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // A closed purchase continues nothing, but the Agreement CREATE it claimed may still need its one readback.
     if (!continuesProtocol(operation)) return protocol?.available && createReadbackDue(operation) ? { ...result, operation: await protocol.recheck(operation, coordinates.get(operation.id)) } : result;
     const stored = ops.get(operation.accountId, operation.id);
-    // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain.
-    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())) return { ...result, operation: stored };
+    // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain. So does
+    // a withdrawn one whose claimed Agreement CREATE is not read back yet; that read resumes nothing.
+    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())
+      && !createReadbackDue(stored, withdrawnAt.get(stored.id).withdrawn_at !== null)) return { ...result, operation: stored };
     try { hostStop.assert(); } catch (refusal) {
       if (resumeSuspensionId) throw refusal;
       suspendPurchase(stored, refusal);
@@ -2022,6 +2029,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // The release uses the payment nonce, so it replaces the payment in the total.
       // The release transfer is a paid write: over the host's ceiling cancel refuses with the purchase left as it was.
       const release = async (reason) => {
+        if (config.demAmountEncoding !== 'os-string') {
+          throw new OperationError(OS_DENOMINATION_REQUIRED, 'DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only; preparing a release transfer for signing requires os-string');
+        }
         await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         return open(reason);
       };

@@ -18,9 +18,12 @@ import {
   executePayDemFundedRun,
   readPayDemFundedPreparedTransfer,
 } from "../integration/pay-dem-funded-run.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 import { nativeSendEdits } from "../support/payDemEdits.js";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const RECIPIENT = `0x${"cd".repeat(32)}`;
 const TX_HASH = "12".repeat(32);
 const OTHER_TX_HASH = "34".repeat(32);
@@ -50,7 +53,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connectWallet = sdk.connectWallet;
     readonly getNetworkInfo = sdk.getNetworkInfo;
     readonly getTxByHash = sdk.getTxByHash;
-    readonly nodeCall = sdk.nodeCall;
+    readonly nodeCall = (message: string, args?: Record<string, unknown>) =>
+      message === "getNetworkInfo" ? sdk.getNetworkInfo() : sdk.nodeCall(message, args);
     readonly transfer = sdk.transfer;
     readonly waitForNonce = sdk.waitForNonce;
 
@@ -84,7 +88,11 @@ beforeEach(() => {
   sdk.connect.mockResolvedValue(undefined);
   sdk.connectWallet.mockResolvedValue(undefined);
   sdk.getNetworkInfo.mockResolvedValue({
-    forks: { osDenomination: { activated: true } },
+    forks: {
+      osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+      signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+    },
+    chainId: 1,
   });
   sdk.transfer.mockImplementation(async (to: string, amountOs: bigint) => ({
     hash: TX_HASH,
@@ -100,6 +108,7 @@ beforeEach(() => {
       ],
       gcr_edits: nativeSendEdits({ payer: WALLET, payee: to, amount: amountOs.toString() }),
     },
+    signature: SIGNER.signHash(TX_HASH),
   }));
   sdk.confirm.mockImplementation(async (input?: {
     hash: string;
@@ -131,7 +140,7 @@ beforeEach(() => {
       },
     };
   });
-  sdk.broadcast.mockResolvedValue({ response: { hash: TX_HASH } });
+  sdk.broadcast.mockResolvedValue(nodeBroadcastAnswer(TX_HASH));
   sdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: 42 });
   // The node's transaction record (#338): by default it is exactly the
   // broadcast transaction, executed at the included block, with the nonce
@@ -233,7 +242,7 @@ describe("createPayDemRail nonce coordination", () => {
           amount: "1000000000",
         }],
       },
-      signature: { type: "ed25519", data: "00" },
+      signature: SIGNER.signHash(TX_HASH),
       hash: TX_HASH,
       status: "pending",
       blockNumber: 0,
@@ -283,7 +292,7 @@ describe("createPayDemRail nonce coordination", () => {
           "txhash",
           "amount",
         ]);
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     // The executed record's edits show the payer's debit, unlike the wire-shape edit above.
     sdk.getTxByHash.mockResolvedValue({
@@ -427,6 +436,7 @@ describe("createPayDemRail nonce coordination", () => {
         amount: amountOs.toString(),
         data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
       },
+      signature: SIGNER.signHash(TX_HASH),
     }));
     const journalPreparedTransfer = vi.fn(async () => undefined);
     const rail = await createPayDemRail({
@@ -489,6 +499,7 @@ describe("createPayDemRail nonce coordination", () => {
           { nativeOperation: "send", args: [RECIPIENT, "2"] },
         ],
       },
+      signature: SIGNER.signHash(TX_HASH),
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -526,7 +537,8 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
-    ).rejects.toThrow(/denomination fork state is unavailable/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(sdk.transfer).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
@@ -607,7 +619,7 @@ describe("createPayDemRail nonce coordination", () => {
       expect(prepared).toEqual({
         txHash: TX_HASH,
         nonce: 7,
-        payer: "ab".repeat(32),
+        payer: SIGNER.publicKeyHex,
         payee: "cd".repeat(32),
         amountOs: "1000000000",
         denomination: "os",
@@ -622,7 +634,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -668,7 +680,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
 
     await expect(rail.settle({
@@ -693,7 +705,7 @@ describe("createPayDemRail nonce coordination", () => {
     });
     sdk.broadcast.mockImplementation(async () => {
       order.push("broadcast");
-      return { response: { hash: TX_HASH } };
+      return nodeBroadcastAnswer(TX_HASH);
     });
     const effectFence = {
       owner: "payment-worker",
@@ -967,7 +979,7 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1" }),
-    ).rejects.toThrow(/do not bind the requested native transfer/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
@@ -1110,55 +1122,9 @@ describe("createPayDemRail nonce coordination", () => {
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
-  it("converts pre-fork numeric amounts and fees from DEM to OS", async () => {
+  it("refuses signing when osDenomination is not active", async () => {
     sdk.getNetworkInfo.mockResolvedValue({
       forks: { osDenomination: { activated: false } },
-    });
-    sdk.transfer.mockResolvedValue({
-      hash: TX_HASH,
-      content: {
-        nonce: 7,
-        type: "native",
-        from: WALLET,
-        to: RECIPIENT,
-        amount: 1,
-        data: [
-          "native",
-          { nativeOperation: "send", args: [RECIPIENT, 1] },
-        ],
-        gcr_edits: nativeSendEdits({ payer: WALLET, payee: RECIPIENT, amount: 1 }),
-      },
-    });
-    sdk.confirm.mockResolvedValue({
-      response: {
-        data: {
-          gas_operation: null,
-          transaction: {
-            hash: TX_HASH,
-            content: {
-              nonce: 7,
-              type: "native",
-              from: WALLET,
-              to: RECIPIENT,
-              amount: 1,
-              data: [
-                "native",
-                { nativeOperation: "send", args: [RECIPIENT, 1] },
-              ],
-              transaction_fee: {
-                network_fee: 1,
-                rpc_fee: 0,
-                additional_fee: 0,
-              },
-              gcr_edits: [
-                { type: "balance", operation: "remove", isRollback: false, account: WALLET, txhash: "", amount: 1 },
-                { type: "balance", operation: "add", isRollback: false, account: RECIPIENT, txhash: "", amount: 1 },
-                { type: "balance", operation: "remove", isRollback: false, account: WALLET, txhash: "", amount: 1 },
-              ],
-            },
-          },
-        },
-      },
     });
     const rail = await createPayDemRail({
       rpc: nodeUrl,
@@ -1168,7 +1134,9 @@ describe("createPayDemRail nonce coordination", () => {
 
     await expect(
       rail.settle({ recipient: RECIPIENT, amount: "1000000000" }),
-    ).rejects.toThrow(/exceeds maxTotalDebitOs/);
+    ).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(sdk.transfer).not.toHaveBeenCalled();
+    expect(sdk.confirm).not.toHaveBeenCalled();
     expect(sdk.broadcast).not.toHaveBeenCalled();
   });
 
@@ -1367,6 +1335,7 @@ describe("pay-dem waits for the node's nonce read before signing the next paymen
           nonce: node.nonce + 1, type: "native", from: WALLET, to, amount: amountOs.toString(),
           data: ["native", { nativeOperation: "send", args: [to, amountOs.toString()] }],
         },
+        signature: SIGNER.signHash(TX_HASH),
       };
     });
     sdk.waitForNonce.mockImplementation(async (_address: string, nonce: number) => {
@@ -1490,7 +1459,7 @@ describe("payDemSettle requires a prepared-transfer journal unless the caller al
 describe("pay-dem books what the chain debits, not the record's declared fee (#604)", () => {
   const DEM = 1_000_000_000n;
   const AMOUNT = 50n * DEM;
-  const PAYER = `0x${"ab".repeat(32)}`;
+  const PAYER = WALLET;
   // A node2 record (test/fixtures/demos-node2-records.json) declares
   // network_fee + rpc_fee = 2 DEM; its execution edits remove the amount and a
   // 1 DEM gas burn from the payer: a 300 DEM balance ends at 249.

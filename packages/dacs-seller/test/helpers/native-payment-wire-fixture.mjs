@@ -18,7 +18,7 @@ import { T0 } from './reservation-accounting-fixture.mjs';
 import { sellerApi as seller } from './seller-internal-api.mjs';
 import { anchorFixture, signSdkCreate } from './anchor-isolated-fixture.mjs';
 import { scriptedDemosNode } from './native-payment-node.mjs';
-import { readInactiveForkNetworkInfo } from './network-info.mjs';
+import { INACTIVE_FORK_NETWORK_INFO, readInactiveForkNetworkInfo } from './network-info.mjs';
 import { createSessionAdmissionFixture } from './session-admission-fixture.mjs';
 import { presentContextAnswer } from './host-context-callbacks.mjs';
 import { hostBuyer } from './host-context-client.mjs';
@@ -284,7 +284,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     const readerFor = (kind) => (kind === 'FinalityCommitmentRecord' ? finalized : node.reader);
     anchors.controls.reader = { read: (address, options) => readerFor(options?.expectedArtifactKind).read(address, options),
       verifyReceipt: (input) => readerFor(input.artifactKind).verifyReceipt(input) };
-    anchors.source.readRpc = async () => ({ result: 200, response: node.accountNonce(sellerKey.address), require_reply: false, extra: null });
+    anchors.source.readRpc = async (_path, body) => ({ result: 200, response: body.params[0].message === 'getNetworkInfo' ? INACTIVE_FORK_NETWORK_INFO : node.accountNonce(sellerKey.address),
+      require_reply: false, extra: null });
     anchors.source.binding = async ({ hash }) => (node.hasTransaction(hash) ? { disposition: 'included' } : { disposition: 'pending', tries: { count: 0, nextAt: 0 } });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
     if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
@@ -615,7 +616,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     /** For each payment request sent so far, the jobs whose durable lock was held at each read of the transfer the seller made for it. */
     transferReads: () => steps.reduce((requests, entry) => {
       if (entry.step === 'request') requests.push([]);
-      else if (entry.step === 'getTransactionStatus') requests.at(-1)?.push(entry.locks);
+      else if (entry.step === 'getTransactionStatus' && !node.applied.some((create) => create.hash === entry.hash)) requests.at(-1)?.push(entry.locks);
       return requests;
     }, []),
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),

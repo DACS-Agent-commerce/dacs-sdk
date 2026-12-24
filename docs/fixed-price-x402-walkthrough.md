@@ -155,7 +155,9 @@ node scripts/fixed-price-x402-walkthrough.mjs init --run-dir <run> \
 Run each printed `curl`. Do it **one wallet at a time**, and check that wallet's balance before you
 request for the next: the faucet can accept a request and send nothing. If a wallet stays at zero,
 start again with a new run directory rather than repeating the request. `dacs:setup` needs **both**
-wallets funded. A request gives about 2,400 DEM, far more than a run needs.
+wallets funded. A request gives about 2,400 DEM, far more than a run needs. A storage record that the
+wallet's balance does not cover, or whose cost cannot be compared with it, is refused before it is
+signed; nothing is saved as sent, so it can be written after a top-up.
 
 The buyer's EVM address also needs test USDC (Base Sepolia, chosen explicitly on the faucet; see
 `docs/live-e2e.md` §2), at least the `0.000001` that step 9 passes as its service amount. The buy's

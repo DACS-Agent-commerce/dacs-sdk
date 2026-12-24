@@ -232,7 +232,7 @@ test('a malformed reference block cannot reach payment-evidence approval', async
 
 test("a block, fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
-    ['getNetworkInfo', { forks: { osDenomination: { activated: false } } }], ['getLastBlockNumber', 2]]) {
+    ['getNetworkInfo', { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }], ['getLastBlockNumber', 2]]) {
     const w = await adapterWorld(t); let reads = 0;
     sdkMessage(w, message, () => (++reads > 1 ? answerWith(answer) : undefined));
     await assert.rejects(signIn(w, evidenceInput(w)), error => codes(error).includes('payload_mismatch'), message);
@@ -241,7 +241,7 @@ test("a block, fee, storage-edit or denomination change at a barrier inside the 
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
   const preFork = await adapterWorld(t);
-  sdkMessage(preFork, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: false } } }));
+  sdkMessage(preFork, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }));
   const signed = await signIn(preFork, evidenceInput(preFork));
   assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
@@ -678,7 +678,7 @@ function wiredJournal(t, w, overrides = {}) {
   t.after(() => journal.close());
   return journal;
 }
-const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf(ok({ hash: row.body.params[0].data.response.data.transaction.hash })));
+const keepBroadcastsOffChain = w => replyFor(w, 'broadcastTx', row => responseOf({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: row.body.params[0].data.response.data.transaction.hash, disposition: 'mempool' } }));
 const heldBytes = async w => { const { signed, nonce } = (await recordOf(w)).active; return { txHash: signed.txHash, signedTransaction: signed.projectionText, nonce }; };
 
 test("through the kit journal over the real adapter, job B's evidence is refused signer_lane_busy while job A's sent CREATE has not executed, also after a restart, and goes out at the next nonce once A executed", async t => {
@@ -987,10 +987,12 @@ const replyForms = {
     : typeof answer.response?.number === 'number' ? { ...answer, response: { ...answer.response, number: 2 } } : { ...answer, TEST_extra: 1 }),
   'a rejected answer': () => ({ result: 400, response: 'TEST-rejected', require_reply: false, extra: null }),
 };
+// These two fill only `response` of a broadcast answer whose `extra` names the sent hash as taken, so the write is accepted.
+const TAKEN_FORMS = ['an extra nested response member', 'a forged writeProof'];
 const readAnswers = signed => ({ getAddressNonce: ok(0), getTransactionStatus: ok({ state: 'included', blockNumber: 1 }),
   getTxByHash: ok(nodeTransactionAnswer(JSON.parse(signed.signedTransaction))),
   getBlockByNumber: ok({ number: 1, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [signed.txHash] } }) });
-test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; broadcast is outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
+test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStatus, getTxByHash, getBlockByNumber) × (extra top-level or nested response member, forged writeProof, contradicting nested status or block number, rejected answer after dispatch): never confirmed/applied; a broadcast is accepted only when its extra still names the sent hash as taken and the envelope is exact, else outcome_unknown; the reservation stays live; another address's signCreate refuses signer_lane_busy; settlements 0", async t => {
   for (const [form, forge] of Object.entries(replyForms)) {
     for (const message of ['confirmTx', 'broadcastTx', 'getAddressNonce', 'getTransactionStatus', 'getTxByHash', 'getBlockByNumber']) {
       const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), label = `${message} with ${form}`;
@@ -998,8 +1000,12 @@ test("replies table (confirmTx, broadcastTx, getAddressNonce, getTransactionStat
         replyFor(w, message, row => responseOf(forge(successfulConfirmation(row.body.params[0].data))));
         await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 0, `${label}: dispatches 0`);
       } else if (message === 'broadcastTx') {
-        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction; return responseOf(forge(ok({ hash }))); });
-        await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label); assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
+        // The forged member is on top of the node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+        replyFor(w, message, row => { const { hash } = row.body.params[0].data.response.data.transaction;
+          return responseOf(forge({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } })); });
+        if (TAKEN_FORMS.includes(form)) assert.deepEqual(await broadcastIn(w, signed), { status: 'accepted', txHash: signed.txHash }, label);
+        else await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }, label);
+        assert.equal(w.node.broadcasts.length, 1, `${label}: one dispatch`);
       } else {
         // The nonce read is not part of proving an execution, so those bytes stay unexecuted for it.
         if (message !== 'getAddressNonce') applyWithoutBroadcast(w, signed);

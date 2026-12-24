@@ -13,10 +13,11 @@ import {
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
+import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson } from '../util/http.mjs';
-import { addressForClaim } from './demos-claims.mjs';
-import { assertNoCallerSignatureDomain, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
+import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
+import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
 import { STORAGE_HISTORY_PAGE_BYTES, findStorageCreateHash } from './storage-create-history.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
@@ -24,7 +25,7 @@ import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Import the pure signed-to-executed projection from the core public root;
 // the substrate barrel eagerly loads an optional demosdk peer.
-import { demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosCommittedInclusion, demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from './devnet-source.mjs';
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'simulated-fixture';
@@ -117,7 +118,7 @@ function passiveExpectedIdentity(identityRecord) {
   if (TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES.includes(identityRecord?.chainIdentity)) reject('tp1_identity_fixture', 'the simulated fixture chain is not a live chain identity');
   let digest = null;
   try { digest = exactHash(identityRecord); } catch { /* an uncanonical record is not approved */ }
-  if (!TP1_APPROVED_IDENTITY_RECORD_DIGESTS.includes(digest)) reject('tp1_identity_unapproved', 'the identity record is not an SDK-approved record');
+  if (!networkIdentityDigests().includes(digest)) reject('tp1_identity_unapproved', 'the identity record is not an SDK-approved record');
   return identityRecord.chainIdentity;
 }
 
@@ -181,8 +182,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   if((sourceCapability !== null || passive) && typeof observeIdentity !== 'function') throw new TypeError('a live or passive adapter needs observeIdentity');
   if (passive && typeof suppliedFetch !== 'function') throw new TypeError('a passive adapter needs fetchImpl');
   const fetchImpl = suppliedFetch ?? globalThis.fetch;
+  const network = rememberNetwork();
   const passiveIdentity = passive ? passiveExpectedIdentity(identityRecord) : null;
-  if (passive && canonicalNodeEndpoint(rpcUrl, { chainIdentity: passiveIdentity }) === null)
+  if (passive && selectedNodeEndpoint(rpcUrl, { chainIdentity: passiveIdentity }) === null)
     reject('offline-only', 'passive SR-2 requires a canonical HTTPS or approved testnet HTTP root endpoint');
   const endpoint = new URL(rpcUrl);
   if (!passive && (sourceCapability ? rpcUrl !== sourceCapability.pins.endpoint : (endpoint.protocol !== 'http:' || !LITERAL_LOOPBACK.has(endpoint.hostname) || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || endpoint.pathname !== '/'))) {
@@ -253,7 +255,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return answer.response;
   }
   async function signatureDomain() {
-    const info = await nodeCall('getNetworkInfo');
+    const info = await nodeCall('getNetworkInfo', activeRig() ? {} : undefined);
     try { return signatureDomainFromNetworkInfo(info); }
     catch (cause) { reject('indeterminate', cause.message, { cause }); }
   }
@@ -389,6 +391,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     const tx = await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
+    // The record counts only once the network's result for its block is recorded too. Until then the caller asks again.
+    const inclusion = decodeDemosCommittedInclusion(await nodeCall('getTransactionStatus', { hash: txHash }));
+    if (inclusion?.blockNumber !== tx.blockNumber) reject('indeterminate', 'the transaction status does not establish its inclusion');
+    if (inclusion.state === 'pending') reject('indeterminate', 'the result of the including block is not recorded yet');
     const c = tx.content;
     const op = c?.data?.[1];
     const owner = addressForClaim(expectedWriter);
@@ -401,8 +407,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const signed = projected ? signedProjection : embedded ? saved.authorizedTransaction : { hash: tx.hash, content: c, signature: tx.signature };
     if (!object(signed) || !object(signed.content) || tx.hash !== txHash || !object(c) || signed.hash !== txHash
       || sha256Hex(JSON.stringify(signed.content)) !== txHash || signed.signature?.type !== 'ed25519' || !object(tx.signature) || canonicalize(tx.signature) !== canonicalize(signed.signature)
-      || signed.content.from !== owner || c.from !== owner || c.from_ed25519_address !== owner
-      || !verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain, blockNumber: tx.blockNumber })) reject('invalid', 'transaction lacks the exact writer authorization');
+      || signed.content.from !== owner || c.from !== owner || c.from_ed25519_address !== owner) reject('invalid', 'transaction lacks the exact writer authorization');
+    if (!verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain, blockNumber: tx.blockNumber })) {
+      // A signature over the hash alone in a block of the activation window says nothing for or against the CREATE.
+      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && verifyDemosSignature({ address: owner, message: txHash, signature: tx.signature.data })) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
+      reject('invalid', 'transaction lacks the exact writer authorization');
+    }
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
     }
@@ -438,9 +448,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (saved && ((!embedded && canonicalize(c) !== canonicalize(saved.payload.content)) || txHash !== saved.authorizationMessage
       || exactHash(native.data) !== saved.envelopeHash || op.metadata.contentHash !== saved.hash || op.metadata.artifactKind !== saved.artifactKind)) reject('invalid', 'transaction differs from the retained wallet plan');
     const block = await nodeCall('getBlockByNumber', { blockNumber: tx.blockNumber });
-    if (!object(block) || block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
+    if (!object(block)) reject('indeterminate', 'the including block cannot be read');
+    if (block.status !== 'confirmed' || block.number !== tx.blockNumber || !HASH.test(block.hash)
       || !integer(block.content?.timestamp) || !Array.isArray(block.content?.ordered_transactions) || !block.content.ordered_transactions.includes(txHash)
       || (live ? (!object(block.validation_data) || Object.keys(block.validation_data).length===0 || (block.validation_data.chainIdentity!==undefined && block.validation_data.chainIdentity!==identity)) : (block.validation_data?.simulated !== true || block.validation_data.chainIdentity !== identity))) reject('invalid', 'observed block does not establish source-bound inclusion');
+    const rig = selectedRig();
+    if (rig) {
+      const answer = await call('/', { method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: txHash } }] });
+      if (!rig.validStatusReply(answer) || !rig.committedInclusion(answer.response, tx.blockNumber)) {
+        reject('indeterminate', 'the storage CREATE result commitment is unverified');
+      }
+    }
     const observedAt = now();
     if (!integer(observedAt)) reject('invalid', 'observation timestamp must be a nonnegative integer');
     const finalityProof = canonicalize(block.validation_data);
@@ -472,6 +490,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   }
 
   async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, nativeAddress } = {}) {
+    network.assertSame();
     let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const native = await resolve(logicalAddress, expectedWriter, nativeAddress ?? projection?.content?.to);
@@ -524,6 +543,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   }
 
   async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+    network.assertSame();
     return boundedRead(async () => {
       receiptProof(receipt, expectedWriter, signedProjection);
       await reauthenticate(receipt, { expectedWriter, signedProjection });

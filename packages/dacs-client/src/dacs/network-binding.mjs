@@ -71,7 +71,7 @@ function identity(value, code = 'malformed_observation') {
 // The pin's endpoint, by the wire's one rule under the pinned chain identity.
 function endpoint(value, code, chainIdentity) {
   if (selectedNodeEndpoint(value, { chainIdentity }) === null) {
-    fail(code, 'A canonical root endpoint is required: https, or plain http on the approved testnet chain only; no path, credentials, query or fragment');
+    fail(code, activeRig() ? 'The endpoint is not an RPC origin of the selected profile, spelled with its trailing slash' : 'A canonical root endpoint is required: https, or plain http on the approved testnet chain only; no path, credentials, query or fragment');
   }
   return value;
 }

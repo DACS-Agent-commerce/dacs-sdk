@@ -48,13 +48,16 @@ function relayNode({ chainIdentity, nonce, before }) {
     getBlockByNumber: ({ data }) => ({ number: data.blockNumber, status: 'confirmed', hash: data.blockNumber === 0 ? chainIdentity : 'b'.repeat(64), content: {} }),
     getAddressNonce: () => nonce, getLastBlockNumber: () => 1, getNetworkInfo: () => networkInfo(), getTransactionStatus: () => ({ state: 'unknown' }),
     confirmTx: ({ data }) => { confirms.push(data.hash); return { data: { valid: true, gas_operation: null, transaction: data } }; },
-    broadcastTx: ({ data }) => { const { hash } = data.response.data.transaction; broadcasts.push(hash); return { hash }; },
+    broadcastTx: ({ data }) => { broadcasts.push(data.response.data.transaction.hash); return null; },
   };
+  // A taken write as node build b4f11efe2 answers it (src/libs/network/endpointExecution.ts).
+  const taken = (hash) => ({ confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' });
   const fetchImpl = async (_url, init) => {
     const call = JSON.parse(init.body).params[0], message = call.message ?? call.extra;
     await before(message);
     if (!answers[message]) throw new Error(`TEST unexpected relay node call ${message}`);
-    return Response.json({ result: 200, response: answers[message](call), require_reply: false, extra: null });
+    const response = answers[message](call);
+    return Response.json({ result: 200, response, require_reply: false, extra: message === 'broadcastTx' ? taken(broadcasts.at(-1)) : null });
   };
   return { fetchImpl, sent: () => ({ confirms: [...confirms], broadcasts: [...broadcasts] }) };
 }

@@ -1,7 +1,10 @@
 import { types as nodeTypes } from "node:util";
 
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
-import { decodeDemosUnknownTransactionStatus } from "../internal/demosTransactionStatus.js";
+import {
+  decodeDemosCommittedInclusion,
+  decodeDemosUnknownTransactionStatus,
+} from "../internal/demosTransactionStatus.js";
 import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
@@ -227,6 +230,16 @@ function unreadable(fact: string): DemosTransferObservation {
   return { status: "unavailable", reason: `the node gives no readable ${fact} for the transfer` };
 }
 
+/** A body or block that does not show the inclusion the status reports yet says nothing against the transfer. */
+function behindStatus(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the ${fact} does not show the reported inclusion yet` };
+}
+
+/** An answer about another transaction or block than the one asked for says nothing about the transfer. */
+function otherAnswer(reason: string): DemosTransferObservation {
+  return { status: "unavailable", reason };
+}
+
 /**
  * Resolve a native DEM transfer into the exact operational facts consumed by
  * the DACS-4 §9.5.9 seller intake gate.
@@ -310,13 +323,14 @@ export async function observePayDemTransferCore(
   if (state !== INCLUDED_STATE) {
     return { status: "unavailable", reason: `unsupported transaction state ${state}` };
   }
-  const statusBlockNumber = safeUint(status.blockNumber);
-  if (statusBlockNumber === null) {
-    return {
-      status: "unavailable",
-      reason: "included transaction status has no valid block number",
-    };
+  const inclusion = decodeDemosCommittedInclusion({ ...status, state });
+  if (inclusion === null) {
+    return { status: "unavailable", reason: "included transaction status cannot be read" };
   }
+  if (inclusion.state === "pending") {
+    return { status: "pending", reason: "the result of the including block is not recorded yet" };
+  }
+  const statusBlockNumber = inclusion.blockNumber;
 
   if (rig && !rig.committedInclusion(status, statusBlockNumber)) {
     return { status: "pending", reason: "transaction execution commitment is unverified" };
@@ -362,27 +376,32 @@ export async function observePayDemTransferCore(
   const transactionHash = canonicalTxHash(transaction.hash);
   if (transactionHash === null) return unreadable("transaction hash");
   if (transactionHash !== requestedHash) {
-    return invalid("transaction hash does not match the requested hash");
+    return otherAnswer("transaction hash does not match the requested hash");
   }
   if (typeof transaction.status !== "string") return unreadable("transaction state");
-  if (!INCLUDED_TRANSACTION_BODY_STATES.has(transaction.status.toLowerCase())) {
-    return invalid("transaction body does not represent included finality");
-  }
+  const bodyState = transaction.status.toLowerCase();
+  const bodyFailed = FAILED_STATES.has(bodyState);
+  if (!bodyFailed && !INCLUDED_TRANSACTION_BODY_STATES.has(bodyState)) return behindStatus("transaction body");
   const transactionBlockNumber = safeUint(transaction.blockNumber);
   if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
-    return invalid("transaction and status block numbers do not match");
+    return otherAnswer("transaction and status block numbers do not match");
   }
   const blockNumber = safeUint(block.number);
   if (blockNumber === null || typeof block.status !== "string") return unreadable("inclusion block");
-  if (blockNumber !== statusBlockNumber || block.status !== "confirmed") {
-    return invalid("transaction is not present in the expected confirmed block");
+  if (blockNumber > statusBlockNumber) {
+    return otherAnswer("block number does not match the requested block");
   }
+  if (blockNumber < statusBlockNumber || block.status !== "confirmed") return behindStatus("inclusion block");
   if (!Array.isArray(block.content.ordered_transactions)) return unreadable("block transaction list");
   if (!block.content.ordered_transactions.some(
     (value) => canonicalTxHash(value) === requestedHash,
   )) {
-    return invalid("confirmed block does not contain the transaction hash");
+    return behindStatus("block transaction list");
+  }
+  // A failed record settles the payment only in the confirmed block that lists it.
+  if (bodyFailed) {
+    return invalid("transaction body does not represent included finality");
   }
 
   const content = transaction.content;
@@ -539,6 +558,10 @@ export function createPayDemSellerObserver(
   }
 
   const nodeCall = async (message: string, data: Record<string, unknown>) => {
+    const listed = selectedRig()?.profile.rpcOrigins;
+    if (listed && !listed.some((origin) => rpc === origin || rpc === `${origin}/`)) {
+      throw new Error("pay-DEM seller observer rpc is not an RPC origin of the selected profile");
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const timedOut = new Promise<never>((_resolve, reject) => {

@@ -8,6 +8,7 @@ import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission } from './helpers/tp1-node-fixture.mjs';
 import { causeChain, spiedWorld } from './helpers/node-wallet-signing-spy.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { ownNetwork } from './helpers/own-network.mjs';
 import { claimForAddress } from '../src/signatures.mjs';
 import { boundJournalId } from '../src/wallet/journal-identity.mjs';
 const refusal = code => error => error.code === code || error.message === code;
@@ -47,7 +48,7 @@ for (const [name, reply, accepted] of [
   ['refuses a string status', { result: '200', response: 1 }, false],
   ['preserves a transport failure', heightReadError, false],
 ]) {
-  test('final height read ' + name + ' before signing', async t => {
+  const readsHeight = async (t, reply, options) => {
     const { Demos } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
     // Run the real SDK sign path up to the key operation, without a private key or signature.
     const sign = t.mock.fn(() => assert.fail('unexpected signature'));
@@ -57,7 +58,7 @@ for (const [name, reply, accepted] of [
       const identity = { publicKey: new Uint8Array(32).fill(1) };
       this.crypto = { ed25519KeyPair: identity, getIdentity: async () => identity, sign };
     });
-    const w = await world(t);
+    const w = await world(t, options);
     await sdk.connect('https://node-wallet.invalid/portal/api/devnet-native-wallet-rpc');
     let reads = 0;
     w.node.intercept = ({ body }) => {
@@ -85,6 +86,12 @@ for (const [name, reply, accepted] of [
     assert.equal(reads, 1);
     assert.equal(sign.mock.callCount(), 0);
     assert.equal(w.node.calls.some(row => row.body?.method === 'execute'), false);
+  };
+  test('final height read ' + name + ' before signing', t => readsHeight(t, reply));
+  test('final height read ' + name + ' before signing under a network profile', async t => {
+    const own = await ownNetwork(t);
+    // A profile takes a successful answer only with all members of a node reply.
+    await own.run(() => readsHeight(t, accepted ? { require_reply: false, extra: null, ...reply } : reply, { own }));
   });
 }
 

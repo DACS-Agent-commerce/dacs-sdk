@@ -376,7 +376,7 @@
   },
   "packages/dacs-seller/src/devnet-demo/artifact-anchor.mjs": {
     "no-unused-vars": {
-      "count": 3
+      "count": 2
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {

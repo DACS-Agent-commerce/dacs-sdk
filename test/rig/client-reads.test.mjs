@@ -5,6 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import * as wire from '@kynesyslabs/dacs/wire';
 import { TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
@@ -15,6 +16,9 @@ import { createDemosNetworkBinder, rigGenesisProjection } from '../../packages/d
 import { createSellerHttpsClient } from '../../packages/dacs-client/src/dacs/seller-http.mjs';
 import { createSellerHttpsConnector } from '../../packages/dacs-client/src/dacs/seller-https-connector.mjs';
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-client/src/dacs/commit-on-signature.mjs';
+import { SUPPORTED_PIPELINE } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
+import { retainedAnswerProblem } from '../../packages/dacs-client/src/dacs/seller-session-lifecycle.mjs';
+import { BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
 import { createListingVerifier } from '../../packages/dacs-client/src/dacs/verification.mjs';
 import { openBuyerEnrollment } from '../../packages/dacs-client/src/host/buyer-enrollment.mjs';
 import { parseTrustedNodePin } from '../../packages/dacs-client/src/host/enrollment-proof.mjs';
@@ -28,6 +32,8 @@ import { networkIdentityRecord } from '../../packages/dacs-client/src/util/netwo
 import { OperationError } from '../../packages/dacs-client/src/client-errors.mjs';
 import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
 import { rigScope } from '../../dist/internal/rig-context.js';
+import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
+import { FIXTURE_LISTING, boundTerms, retainedAnswerFixture } from '../../packages/dacs-client/test/helpers/retained-answer-fixture.mjs';
 
 const quiet = { write() {} };
 const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -127,6 +133,9 @@ async function makeRigFixture(t, overrides = {}) {
   };
 }
 
+// A node's getNetworkInfo answer with the fork active for `chainId` from block `activationHeight` on.
+const activeInfo = (chainId, activationHeight) => ({ chainId, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } });
+
 async function withOperator(key, fn) {
   const previous = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
   process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = key;
@@ -156,6 +165,12 @@ test('network-selection resolves per call and overlapping async client reads sta
     fetchImpl: async () => { throw new Error('unused'); },
   };
   const otherNetwork = { code: 'network_profile_mismatch' };
+  // What a signature covers under the node answer that names the profile's own domain; the other profile's answer is refused.
+  const infoOf = rig => activeInfo(rig.signatureChainId, rig.signatureDomainActivationHeight);
+  const signedUnder = (own, other) => {
+    assert.throws(() => signatureDomainFromNetworkInfo(infoOf(other)), { code: 'signature_domain_malformed' });
+    return transactionSignatureMessage(signatureDomainFromNetworkInfo(infoOf(own)), 'ab'.repeat(32));
+  };
   // An observer refuses under every network but its own, before it reads anything.
   const refusesHere = async observer => {
     assert.throws(() => observer.provenance(), otherNetwork);
@@ -181,7 +196,7 @@ test('network-selection resolves per call and overlapping async client reads sta
       recordId: net.networkIdentityRecord().recordId,
       prov: observerA.provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
-      txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
+      txMsg: signedUnder(rigA, rigB),
     };
     enteredA();
     await gateA;
@@ -190,7 +205,7 @@ test('network-selection resolves per call and overlapping async client reads sta
       recordId: net.networkIdentityRecord().recordId,
       prov: observerA.provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
-      txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
+      txMsg: signedUnder(rigA, rigB),
     };
     assert.deepEqual(before, after);
     assert.equal(after.hash, profileA.hash);
@@ -208,7 +223,7 @@ test('network-selection resolves per call and overlapping async client reads sta
       recordId: net.networkIdentityRecord().recordId,
       prov: createNodeObserver({ owner }).provenance(),
       policy: approvedSourcePolicy().reviewedBlockTwoHash,
-      txMsg: net.selectedTransactionMessage('ab'.repeat(32)),
+      txMsg: signedUnder(rigB, rigA),
     };
     await refusesHere(observerA);
     releaseA();
@@ -706,9 +721,16 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
   assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
 
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
-    // Inside rig: rig-domain signature accepted, bare-hash signature refused.
-    assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim));
-    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
+    // Inside rig: the node's answer names the form; the rig-domain signature is accepted and the bare-hash one refused.
+    const domain = signatureDomainFromNetworkInfo(activeInfo(profile.signatureChainId, profile.signatureDomainActivationHeight));
+    assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim, { domain }));
+    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, { domain }), /buyer has not authorized/);
+    // The profile does not supply a form: without a node answer, or with the bare-hash form, neither signature is accepted.
+    for (const options of [undefined, { domain: BARE_HASH_DOMAIN }]) {
+      for (const signed of [signedRig, signedBare]) {
+        assert.throws(() => verifyAgreementCreateAuthorization(signed, agreement, logicalAddress, writerClaim, options), /buyer has not authorized/);
+      }
+    }
 
     // createListingVerifier stamps rig evidence fields and refuses a chain pinned to TP-1.
     const listing = {
@@ -748,6 +770,37 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
   }, quiet));
 });
 
+test('a retained seller answer is judged in the form the node named, and a rig profile refuses a form that is not its own', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53578', signatureChainId: 31, signatureDomainActivationHeight: 1 });
+  const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), jobId = '01JABCDEFGHJKMNPQRSTVWXYZ0';
+  const fields = retainedAnswerFixture({ buyer, seller, jobId });
+  const listing = { listingId: 'listing', listingVersion: 1, offering: { deliverable: { kind: 'storage-program' } }, pricing: { kind: 'fixed', price: { amount: '1', currency: 'DEM' } },
+    pipeline: SUPPORTED_PIPELINE.map(kind => (kind === 'pay-dem' ? { kind, parameters: { rail: 'demos-native:DEM' } } : { kind })) };
+  // The purchase whose seller signed the payment-evidence CREATE over `prefix` and its hash, which the receipt proves.
+  const signedOver = prefix => {
+    const protocol = { ...structuredClone(fields), listing }, signed = protocol.sellerAnswer.signedProjection, { evidence } = protocol.paymentEvidence.anchorReceipt;
+    signed.signature.data = seller.signHex(prefix + signed.hash);
+    const proof = JSON.parse(Buffer.from(evidence.value, 'base64url').toString('utf8'));
+    evidence.value = Buffer.from(canonicalize({ ...proof, signedTransactionHash: demosSignedTransactionProofHash(signed) }), 'utf8').toString('base64url');
+    return { status: 'settled_verified', state: { protocol }, terms: { ...boundTerms({ seller }), listing: FIXTURE_LISTING, buyer: { wallet: buyer.address }, protocol: { jobId } } };
+  };
+  const bare = signedOver(''), ofRig = signedOver('demos-tx:v1:31:'), unauthorized = /lacks the seller's authorization/;
+  const active = signatureDomainFromNetworkInfo(activeInfo(31, 1)), otherStart = signatureDomainFromNetworkInfo(activeInfo(31, 0));
+  assert.equal(retainedAnswerProblem(bare, { domain: BARE_HASH_DOMAIN }), null);
+  assert.match(retainedAnswerProblem(ofRig, { domain: BARE_HASH_DOMAIN }), unauthorized);
+  assert.equal(retainedAnswerProblem(ofRig, { domain: active }), null);
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    assert.equal(retainedAnswerProblem(ofRig, { domain: active }), null);
+    // The bare hash in one of the first blocks of the chain-bound form is left undecided, as without a profile.
+    assert.match(retainedAnswerProblem(bare, { domain: active }), /cannot be decided from here \(activation window\)/);
+    assert.deepEqual([0, 1, 51, 52].map(block => inSignatureDomainPoolGrace(active, block)), [false, true, true, false]);
+    // The bare-hash form and a domain that starts at another block are not the profile's: both answers are refused.
+    for (const domain of [BARE_HASH_DOMAIN, otherStart]) {
+      for (const kept of [ofRig, bare]) assert.match(retainedAnswerProblem(kept, { domain }), unauthorized);
+    }
+  }, quiet));
+});
+
 test('the balance read and readNodeInfo send nothing to a node the selected profile does not list', async t => {
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53576' });
   const sent = [];
@@ -767,7 +820,7 @@ test('the balance read and readNodeInfo send nothing to a node the selected prof
     assert.deepEqual(sent, []);
     const owner = ownerOf(`${rig.rpc}/`);
     assert.equal((await readNodeAddressBalance({ owner, address })).balanceOs, '123');
-    assert.deepEqual(await createNodeObserver({ owner }).readNodeInfo('getNetworkInfo'), { balance: '123' });
+    assert.deepEqual(await createNodeObserver({ owner }).readNodeInfo('getNetworkParameters'), { balance: '123' });
     assert.equal(sent.length, 2);
   }, quiet));
   // Without a profile the public node is read as before.

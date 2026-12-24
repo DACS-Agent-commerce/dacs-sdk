@@ -16,6 +16,7 @@ import {
   ADMITTED_ADDRESS, LOOPBACK, SELLER_HOST, deferred, flush, harnessTlsPair, installConnectionGuard, startTlsHarness, watch,
 } from './helpers/doctor-running-world.mjs';
 import { registerListingConfirmationTraps, trappedCalls } from './helpers/listing-confirmation-trap.mjs';
+import { holdPorts } from '../../../test/helpers/held-ports.mjs';
 
 registerListingConfirmationTraps();
 const { withAdmittedTlsConnection } = await import('../src/cli/public-tls.mjs');
@@ -41,7 +42,7 @@ const DAY_MS = 86_400_000;
 // The node build check fails on the fixture node's evidence in every runner run here.
 const FIXTURE_QUALIFICATION = /^FAIL node_build_(?:unverified|unavailable)$/;
 // The node reads the passive Listing reader makes; anything else would be a send or a write path.
-const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTxByHash', 'searchStoragePrograms']);
+const LISTING_READS = new Set(['getBlockByNumber', 'getChainIdentity', 'getNetworkInfo', 'getTransactionStatus', 'getTxByHash', 'searchStoragePrograms']);
 
 // One connection guard per test: a second guard installed over the first would refuse what only the second admits.
 const guards = new WeakMap();
@@ -54,10 +55,10 @@ const guardFor = (t) => {
  * A runner world (`world` passes runnerWorld's options) and its HTTPS seller with a certificate valid `days` days, answering
  * with `serve(world)`'s respond function (the valid discovery document by default). The test's connection guard admits it.
  */
-async function servedWorld(t, { world: options = {}, serve, days } = {}) {
+async function servedWorld(t, { world: options = {}, serve, days, port } = {}) {
   const guard = guardFor(t);
   const world = await runnerWorld(t, options);
-  const server = await startHttpsSeller(t, { days, respond: serve ? serve(world) : serveBytes(discoveryDocument(world.stored).bytes) });
+  const server = await startHttpsSeller(t, { days, port, respond: serve ? serve(world) : serveBytes(discoveryDocument(world.stored).bytes) });
   guard.allow(server.port);
   return { guard, world, server };
 }
@@ -381,7 +382,9 @@ test("doctor --running passes when the public URL serves this seller's valid sig
 
 test('doctor --running fails, never skips, when the seller is stopped or the URL is unreachable', async (t) => {
   await t.test('a stopped seller refuses both connections', async (t) => {
-    const { world, server } = await servedWorld(t);
+    // Held before servedWorld guards this process's connections, so nothing else listens on the port once the seller stops.
+    const { reserved } = await holdPorts();
+    const { world, server } = await servedWorld(t, { port: reserved });
     await server.close();
     const run = await runRunner(world, { server });
     assert.deepEqual(runningShown(run), ['PASS', 'FAIL certificate_connection_failed{ECONNREFUSED}', 'FAIL discovery_unreachable{ECONNREFUSED}']);

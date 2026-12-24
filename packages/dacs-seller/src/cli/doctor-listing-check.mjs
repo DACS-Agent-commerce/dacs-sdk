@@ -3,7 +3,7 @@
 // The check builds no wallet, signer, anchor, journal or recovery capability, and the kit writes nothing. A `text-module` service
 // is loaded and called with two sample purchases, so the module's own code runs.
 import { sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
-import { assertNodeRpcEndpoint } from '@kynesyslabs/dacs-client/rpc-endpoint';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { differingListingTerms, listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
@@ -15,8 +15,6 @@ const LISTING = 'listing';
 const PUBLISHED_STAGE = 5;
 // Open orders need the service their Listing was published with; a new Listing serves only new sales.
 const RESTORE_SERVICE = Object.freeze({ hint: 'restore-published-service' });
-// The client's caller label for the TP-1 testnet; under it an http root is admitted only with the approved chain identity pin.
-const NODE_NETWORK = 'testnet';
 // The stage reader's refusals, shown as they are; any other refusal is listing_records_unavailable.
 const STAGE_READ_CODES = ['listing_records_disagree', 'seller_data_directory_unavailable'];
 // The readback's own reasons a Listing is unconfirmed, and the passive reader's codes for a failed read.
@@ -42,9 +40,10 @@ async function storedStages(dataDirectory, listingId) {
   }
 }
 
-// A passive reader on seller.json's node root, admitted by the client's node endpoint rule with seller.json's own chain pin.
+// A passive reader on seller.json's node root, admitted by the selected node endpoint rule with seller.json's own chain pin.
 function passiveReader(config, fetchImpl) {
-  const endpoint = assertNodeRpcEndpoint({ rpcUrl: `${new URL(config.rpcUrl).origin}/`, network: NODE_NETWORK, chainIdentity: config.rpcChainIdentity ?? null });
+  const endpoint = selectedNodeEndpoint(`${new URL(config.rpcUrl).origin}/`, { chainIdentity: config.rpcChainIdentity ?? null });
+  if (!endpoint) throw new Error('node-endpoint-refused');
   return createPassiveListingReader({ endpoint, fetchImpl });
 }
 

@@ -12,7 +12,7 @@ const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-mo
 const { jsonResponse, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 // After the host world, which puts the client's purchase admission under the test's control before the kit loads it.
-const { privateDirectory, until, watched } = await import('./helpers/approval-channel-world.mjs');
+const { privateDirectory, watched } = await import('./helpers/approval-channel-world.mjs');
 const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
 const { approvalIdOfName, approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
 const { publishFileExclusive } = await import('../src/devnet-demo/durable-file.mjs');
@@ -30,6 +30,16 @@ const EVIDENCE = RECORDS[0][1];
 // test's clock `now`: `renew()` runs each such timer that is due and resolves once the run has set its next one. The timer functions are
 // replaced by hand, because a mock of the test runner keeps every call and a claim makes very many.
 const RENEW_EVERY_MS = 20_000;
+// Waits until `check()` answers truthy and resolves that answer. File work takes as long as the disk needs while the test's clock stands
+// still, so only the end of the test ends the wait early.
+async function reached(t, check, what) {
+  for (;;) {
+    const answer = check();
+    if (answer) return answer;
+    if (t.signal.aborted) throw new Error(`TEST ${what} was not reached before the test ended`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
 function leaseRenewals(t, now) {
   const timers = new Map(), { setTimeout: start, clearTimeout: stop } = globalThis;
   globalThis.setTimeout = (run, ms, ...args) => {
@@ -44,7 +54,7 @@ function leaseRenewals(t, now) {
       clearTimeout(handle);
       const others = timers.size;
       run();
-      await until(() => timers.size > others, 'the renewed lease');
+      await reached(t, () => timers.size > others, 'the renewed lease');
     }
   };
 }
@@ -66,10 +76,11 @@ async function approvalWorld(t) {
     channel = await openApprovalChannel({ dataDirectory: directory, signal: lifecycle.signal, clock: { wall: now, monotonic: now },
       timer: { every: (ms, run) => { poll = run; return () => {}; } } });
   };
-  const publishDecision = async (approvalHash, decision) => {
+  // An ask that ends before it is published needs no decision.
+  const publishDecision = async (asked, approvalHash, decision) => {
     const pending = () => readdirSync(paths.pending).filter(approvalIdOfName).map((name) => JSON.parse(readFileSync(join(paths.pending, name), 'utf8')));
-    const { approvalId } = await until(() => pending().find((ask) => ask.approvalHash === approvalHash), 'the published ask');
-    await publishFileExclusive(join(paths.decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash, decision, decidedAt: now() })));
+    const { approvalId } = await reached(t, () => (asked.settled ? {} : pending().find((ask) => ask.approvalHash === approvalHash)), 'the published ask');
+    if (approvalId !== undefined) await publishFileExclusive(join(paths.decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash, decision, decidedAt: now() })));
   };
   const operator = async (record) => {
     const address = record.request.content.logicalAddress, asked = watched(channel.authorize(record));
@@ -77,7 +88,7 @@ async function approvalWorld(t) {
     if (!asked.settled) {
       opened.push({ address, at: now() });
       const decision = w.decide(address);
-      if (decision !== null) await publishDecision(record.approvalHash, decision);
+      if (decision !== null) await publishDecision(asked, record.approvalHash, decision);
       while (!asked.settled) { if (decision === null) await w.wait(); await poll(); }
     }
     await asked.done;

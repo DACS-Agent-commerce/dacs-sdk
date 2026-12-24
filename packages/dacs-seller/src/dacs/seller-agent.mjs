@@ -1,3 +1,4 @@
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createFixtureSettlement } from './fixture-settlement.mjs';
 import { operatorBuyerAccessConfig } from '../devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor } from '../devnet-demo/create-pass.mjs';
@@ -25,6 +26,7 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
+import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
 import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
@@ -103,6 +105,10 @@ const BUNDLE_PATHS = new Set(['/dacs/v1/bundles/request', '/dacs/v1/bundles/coun
 const SOURCE_CAUSE_BY_READ_FAILURE = Object.freeze({ timeout: 'timeout', 'reply-limit': 'too_large' });
 const sourceCauseOf = (readError) => SOURCE_CAUSE_BY_READ_FAILURE[readFailureCode(readError)] ?? 'unavailable';
 const sourceUnavailable = (cause) => new SellerTransportError('seller_source_unavailable', 503, { cause });
+// The Deliverable receipt check answers `invalid` for a receipt that differs and for a block that does not confirm it yet, so a reason names both.
+const receiptVerdictText = (verdict) => verdict === 'invalid' ? 'unconfirmed or different' : verdict;
+// The store shows no permit to compare with the payment work: it has no row for it, its row holds another permit, or the status is unknown.
+const PERMIT_UNREAD = 'seller_native_evidence_permit_unread';
 // What a completed commitment answer says, by route.
 const COMMITMENT_ANSWER_STATUS = Object.freeze({ '/dacs/v1/commitments': 'committed', '/dacs/v1/commitments/signature': 'commitment-held' });
 export const UNCERTAIN = Object.freeze({ error: 'operation_uncertain', message: 'The seller operation outcome is unavailable; no completion or finality is established.' });
@@ -237,6 +243,7 @@ export function buildReport({ agreement, listing, settlementId }) {
 const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
 export async function createSellerAgent({ effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null }) {
   assertKitOperationAdmitted('createSellerAgent');
+  const network = rememberNetwork();
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
   if (typeof simulatedFixture !== 'boolean') throw new TypeError('simulatedFixture must be true or false');
@@ -277,6 +284,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch(error){if(error.code==='buyer_access_closed')return true;throw error;}
   };
   const claim = effectSigner.claim;
+  const signatureDomainLatch = createSignatureDomainLatch();
+  const readSignatureNetworkInfo = typeof nativeArtifactAnchor?.readNetworkInfo === 'function'
+    ? () => nativeArtifactAnchor.readNetworkInfo()
+    : typeof agreementAnchor?.readNetworkInfo === 'function'
+      ? () => agreementAnchor.readNetworkInfo()
+      : typeof anchors?.readNetworkInfo === 'function'
+        ? () => anchors.readNetworkInfo()
+        : null;
   const nativeEvidence = nativePaymentEvidenceConfig(nativePaymentEvidence);
   const deliveryContext = demDeliveryContextConfig(demDeliveryContext);
   // The agent's one Vet mode (default counterparty): the host composes it, and it
@@ -691,7 +706,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
     : 'source-native-one-node-delivery; fixture Vet/Listing/commitment remain';
-  const persist = (session) => { durable?.saveSession(session); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
+  const persist = (session) => { network.assertWrite(); durable?.saveSession(session); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
   // The seller-state lock, checked last before an effect that leaves through
   // another journal: as the native publisher's authorize hook (called under its
   // address lock with nothing awaited before the CREATE intent), as its
@@ -705,7 +720,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const transportAuthority = new AsyncLocalStorage();
   const heldFor = (jobId) => {
     const transport = transportAuthority.getStore();
-    return () => { transport?.check(); assertSettlementCredit(jobId); return durable ? durable.assertHeld(jobId) : true; };
+    return () => { network.assertWrite(); transport?.check(); assertSettlementCredit(jobId); return durable ? durable.assertHeld(jobId) : true; };
   };
   // The pass of a job's native CREATE: heldFor's predicates and the lane's retained revision (`revisionOf` the job's current
   // session must still give `expected`), asked last before the CREATE is signed and before each transmission.
@@ -1337,9 +1352,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const projection = signedProjection ?? session.agreementSignedProjection;
     let candidate;
     if (early) {
+      let domain = BARE_HASH_DOMAIN;
+      if (readSignatureNetworkInfo !== null) {
+        try { domain = signatureDomainLatch.observe(await readSignatureNetworkInfo()); }
+        catch (error) { throw new SellerAgentError('substrate_unavailable', 'SR-2 signature domain is unavailable', 503, { cause: error }); }
+      }
       try {
         candidate = await verifySignatureAgreement(signatureAgreement, session, contributionVerifier);
-        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy);
+        verifyAgreementCreateAuthorization(signedProjection, candidate, agreementAddress, session.buyerBundle.presentedBy, { domain });
       }
       catch (error) { throw new SellerAgentError('signature_agreement_invalid', String(error.message).slice(0, 240),422,{cause:error}); }
     }
@@ -1686,7 +1706,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let problem;
     try {
       const read = await readNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
-      if (read.disposition !== 'present') throw sourceUnavailable({ absent: 'absent', rejected: 'changed' }[read.disposition] ?? 'unavailable');
+      // A completed answer rests on a permit this seller held, so a missing row is a changed source here. The stored outcome stays.
+      if (read.disposition !== 'present') throw sourceUnavailable(read.reason === PERMIT_UNREAD ? 'changed' : { absent: 'absent', rejected: 'changed' }[read.disposition] ?? 'unavailable');
       problem = (await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ)).problem
         ?? (stored.delivery.status === 'delivered' && drivesDeliveryEvidence(session) ? await nativeDeliveryEvidenceProblem(session) : null);
     } catch (error) { throw error instanceof SellerTransportError ? error : sourceUnavailable(sourceCauseOf(error)); }
@@ -2124,7 +2145,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         const verdict = await verifyNativeDemDeliveryReceipt(nativeDelivery, { jobId: session.jobId, logicalAddress, report, receipt: record.receipt,
           receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId),
           ...(record.signedProjection ? { signedProjection: record.signedProjection } : {}) });
-        if (verdict !== 'valid') return { status: 'indeterminate', reason: `native delivery receipt is ${verdict} against the bytes read back` };
+        if (verdict !== 'valid') return { status: 'indeterminate', reason: `native delivery receipt is ${receiptVerdictText(verdict)} against the bytes read back` };
         return { status: 'verified', value: { artifact: { kind: phase, cleartextPayload: structuredClone(record.artifact), anchoredValue: structuredClone(record.artifact), access: { model: 'public' } }, anchorReceipt: structuredClone(record.receipt) } };
       },
       verifyAnchorReceipt: async ({ purpose, expectedWriter, ref, receipt }) => {
@@ -2133,7 +2154,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if(!fulfilmentId)return{disposition:'indeterminate',reason:'native delivery fulfilment binding is unavailable'};
         const report=currentReport();
         const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
-        return{disposition:verdict==='valid'?'valid':verdict==='indeterminate'?'indeterminate':'invalid',...(verdict==='valid'?{}:{reason:'native delivery receipt authentication failed'})};
+        // Any other verdict can also mean a block that is not readable yet, which says nothing about the delivery.
+        return verdict==='valid'?{disposition:'valid'}:{disposition:'indeterminate',reason:`native delivery receipt is ${receiptVerdictText(verdict)} at its last check`};
       },
       verifyDeliverySchema: async ({ schemaUrl, cleartextPayload }) => {
         if (schemaUrl !== listing.offering.deliverable.schemaUrl || !candidateMatches(cleartextPayload, session, work.intake.settlementId, preparedCanonical)) {
@@ -2236,6 +2258,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
 
   function nativeEvidenceResponse(work, delivery) {
+    network.assertWrite();
     assertSettlementCredit(work.intake.jobId);
     return { status: 'payment-evidenced', settlementId: work.intake.settlementId, evidenceAddress: work.address,
       evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt, signedProjection: retainedNativeEvidenceProjection(work),
@@ -2284,8 +2307,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let permit;
     try { permit = await rawReceiptStore.inspectPermit(permitId); }
     catch(error) { return {disposition:'indeterminate',reason:`seller_native_evidence_permit_unavailable: ${String(error.message).slice(0,160)}`,code:String(error.code??'unknown').slice(0,64)}; }
-    if (!['available', 'already-consumed'].includes(permit.status) || permit.claim?.jobId !== jobId ||
-        canonicalize(permit.claim?.authorization) !== canonicalize(authorization)) return held('seller_native_evidence_permit_mismatch', 'rejected');
+    if (!['available', 'already-consumed'].includes(permit.status)) return held(PERMIT_UNREAD);
+    if (permit.claim?.jobId !== jobId || canonicalize(permit.claim?.authorization) !== canonicalize(authorization)) return held('seller_native_evidence_permit_mismatch', 'rejected');
     // demosEvidence.signedTransaction is canonical proof text, not a lossless
     // reconstruction of the JSON.stringify-ordered wallet signing bytes. Only
     // the exact retained public projection may be supplied as a fallback; an
@@ -2305,7 +2328,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (contentHash(read.artifact) !== intake.evidenceHash || canonicalize(read.artifact) !== canonicalize(work.evidence)) return held('seller_native_evidence_artifact_readback_mismatch', 'rejected');
     if (work.nativeReceipt && !sameNativeDeliveryReceipt(work.nativeReceipt, read.receipt)) return held('seller_native_evidence_receipt_readback_mismatch', 'rejected');
     if (work.publicSignedProjection && !sameNativeEvidenceProjection(work.publicSignedProjection,read.signedProjection)) return held('seller_native_evidence_projection_readback_mismatch', 'rejected');
-    if (work.publicSignedProjectionJson && (!retainedProjection || !sameNativeEvidenceProjection(retainedProjection,read.signedProjection))) return held('seller_native_evidence_projection_bytes_mismatch', 'rejected');
+    if (work.publicSignedProjectionJson && !retainedProjection) return held('seller_native_evidence_projection_unreadable');
+    if (work.publicSignedProjectionJson && !sameNativeEvidenceProjection(retainedProjection,read.signedProjection)) return held('seller_native_evidence_projection_bytes_mismatch', 'rejected');
     return { ...read, retainedProjection };
   }
 
@@ -2510,12 +2534,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // Everything before the durable work checkpoint is free of external effects:
   // the commitment is only read back, and the SDK permit claim, settlement
   // binding and evidence signature are local and replay-idempotent for this
-  // exact job/payment. A failure here is a no-effect transport answer; after
-  // verified intake it remains indeterminate so the buyer retries the paid order.
-  // Thrown,
-  // it would leave the authenticated transport fenced as uncertain with no
-  // retained work for its read-only reconciliation to reduce, so the paid
-  // order could never be delivered. A durable checkpoint keeps throwing.
+  // exact job/payment. The intake's own refusal is returned as it is. A failure
+  // caught here judges nothing about the payment: it is a no-effect transport
+  // answer, always indeterminate, so the buyer retries the paid order. Thrown, it
+  // would leave the transport fenced as uncertain with no retained work for its
+  // reconciliation, and the order undeliverable. A durable checkpoint keeps throwing.
   // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
   // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
   const observeForClaim = (jobId) => (afterPaymentObservation === null ? nativeEvidence.observeDemosTransfer : async (txHash) => {
@@ -2531,7 +2554,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
   }
   async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
-    let step = 'commitment-readback', paymentVerified = false;
+    let step = 'commitment-readback';
     try {
       await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
@@ -2539,8 +2562,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
       if (intake.reason === AMOUNT_UNREADABLE) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
-      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'indeterminate' ? { status: 'indeterminate', reason: intake.reason } : refusedPayment(intake, hash, jobId) };
-      paymentVerified = true;
+      if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'rejected' ? refusedPayment(intake, hash, jobId) : { status: 'indeterminate', reason: intake.reason } };
+      network.assertWrite();
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       step = 'evidence-signing';
@@ -2560,7 +2583,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (durable.loadSession(jobId)?.nativeEvidenceWork) throw error;
       delete session.nativeEvidenceWork;
       const cause = typeof error?.code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(error.code) ? error.code : step==='evidence-signing'?'evidence-signing-failed':'unclassified';
-      return { answer: { status: paymentVerified || step === 'commitment-readback' || error?.status === 503 ? 'indeterminate' : 'rejected', reason: 'seller_native_evidence_not_started', step, cause } };
+      return { answer: { status: 'indeterminate', reason: 'seller_native_evidence_not_started', step, cause } };
     }
   }
 
