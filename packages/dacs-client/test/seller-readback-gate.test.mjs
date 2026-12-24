@@ -104,12 +104,19 @@ const pendingCommitments = (w, again) => {
   return change;
 };
 
+// Submits the wallet's Agreement signature. A proposal whose answer came after the buyer's own request deadline is asked for again.
+const MAX_LATE_PROPOSALS = 5;
+const proposalWasLate = (w, p) => /^proposal-publication: .*deadline expired$/.test(w.stored(p.id).state.protocol.attempts.at(-1)?.reason ?? '');
+async function submitAgreement(w, p) {
+  await p.call('agreementSubmit', { agreementSignature: w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage) });
+  for (let asked = 0; asked < MAX_LATE_PROPOSALS && proposalWasLate(w, p); asked += 1) await p.call('protocolRecheck');
+}
+
 test('a saved held commit answer is replayed by recheck without sending the command again', async (t) => {
   for (const readback of ['verified', 'indeterminate']) {
     const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
     w.changeNext(PATHS.commitments, pendingCommitments(w, readback === 'indeterminate'));
-    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
-    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    await submitAgreement(w, p);
     assert.deepEqual([w.stored(p.id).state.protocol.stage, recordOfRoute(w, p, PATHS.commitments)?.lastClass], ['agreement-anchored', 'result'], readback);
     const saved = structuredClone(recordOfRoute(w, p, PATHS.commitments));
     await w.internalProtocol.recheck(w.stored(p.id), null);
@@ -130,8 +137,7 @@ test('a commitment answer that was lost is replayed once by recheck: a verified 
     armCommitmentReadback(t, null);
     const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
     w.gate(PATHS.commitments, 'lose-answer');
-    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
-    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    await submitAgreement(w, p);
     const [id, entry] = handoffOf(w, p, PATHS.commitments);
     assert.deepEqual([entry.stage, sentCommitments(w).length, w.stored(p.id).state.protocol.stage], ['pending', 1, 'agreement-anchored'], name);
     const commitment = sellerCommitment(w, p);
@@ -197,8 +203,7 @@ test('a held commit request is settled by the real readback: a matching record m
     const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
     // The seller's first commitment answer leaves the outcome unknown; recheck reuses it and reads the record back.
     w.changeNext(PATHS.commitments, resignedAnswer(w, () => ({ error: 'seller_effect_pending', message: 'TEST the seller effect is pending' }), 503));
-    const { agreementMessage } = w.stored(p.id).state.protocol.planned;
-    await p.call('agreementSubmit', { agreementSignature: w.walletSign(agreementMessage) });
+    await submitAgreement(w, p);
     const commitment = sellerCommitment(w, p), saved = w.stored(p.id).state.protocol.commitment;
     const [record, options] = make({ ...commitment, seller: { claim: w.native.sellerKey.claim, sign: (bytes) => w.native.sellerKey.sign(bytes) }, pin: w.stored(p.id).terms.listing });
     const read = readbackOf(w, commitment, record, options);
@@ -229,9 +234,49 @@ test('on a delegated transport, a recheck naming a host-stop suspension clears i
   assert.deepEqual(p.get().state.protocol.sellerRequests, records);
 });
 
+const COMMANDS = wire.DACS_SELLER_SESSION_PATHS.commands;
+/** Resolves once `done()` is true; it is asked again after each turn of the event loop. */
+const until = async (done) => { while (!done()) await new Promise((resolve) => { setTimeout(resolve, 5); }); };
+
+test('a proposal command repeated while the seller still works on it gets that run\'s answer, and one repeated after the answer is refused', async (t) => {
+  let hold = null;
+  const onAgent = (agent) => {
+    const { receiveProposal } = agent;
+    agent.receiveProposal = async (...args) => { await hold?.(); return receiveProposal.apply(agent, args); };
+  };
+  const w = await delegatedBuyerWorld(t, { paid: true, paidHost: { onAgent } }), { p } = await plannedPurchase(w), { counts } = w.host;
+  // The buyer's own command, which the front drops before the seller sees it.
+  w.gate(PATHS.proposals, 'lose-request');
+  await submitAgreement(w, p);
+  const { body } = w.sent(COMMANDS).at(-1);
+  assert.equal(JSON.parse(body.toString('utf8')).body.route, PATHS.proposals);
+  const ask = async () => { const answer = await w.post(COMMANDS, body); return { status: answer.status, peer: answer.headers.get(wire.DACS_SELLER_HTTP_HEADER), text: await answer.text() }; };
+  const entered = counts.commandScopes.length, signed = [counts.delegatedSignatures, counts.responseSignatures];
+  const effects = () => ({ proposals: counts.baseCalls.receiveProposal, signatures: [counts.delegatedSignatures - signed[0], counts.responseSignatures - signed[1]],
+    records: w.sellerCommandRows().filter((row) => row.route === PATHS.proposals).length });
+
+  let reach, release;
+  const reached = new Promise((resolve) => { reach = resolve; }), released = new Promise((resolve) => { release = resolve; });
+  hold = () => { reach(); return released; };
+  t.after(() => release());
+  const first = ask();
+  await reached;
+  const repeat = ask();
+  await until(() => counts.commandScopes.length === entered + 2);
+  release();
+  const [answer, repeated] = await Promise.all([first, repeat]);
+  assert.equal(answer.status, 200, answer.text);
+  assert.ok(answer.peer, 'the seller signed the answer');
+  assert.deepEqual(repeated, answer, 'both requests get the one run\'s signed answer');
+  assert.deepEqual(effects(), { proposals: 1, signatures: [1, 1], records: 1 });
+
+  const late = await ask();
+  assert.deepEqual([late.status, JSON.parse(late.text).error], [403, 'session_scope_refused']);
+  assert.deepEqual(effects(), { proposals: 1, signatures: [1, 1], records: 1 });
+});
+
 test('a delegated request with a lost answer keeps its identity across readback and reopen', async (t) => {
   const w = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(w);
-  const COMMANDS = '/dacs/v1/sessions/commands';
   const commands = () => w.sent(COMMANDS).map((request) => JSON.parse(request.body.toString('utf8')));
   const signature = () => w.walletSign(w.stored(p.id).state.protocol.planned.agreementMessage);
   const pending = () => Object.entries(w.stored(p.id).state.protocol.delegatedCommandHandoffs ?? {}).find(([, entry]) => entry.route === PATHS.proposals);
@@ -245,6 +290,8 @@ test('a delegated request with a lost answer keeps its identity across readback 
   assert.equal(w.host.counts.baseCalls.receiveProposal, 1, 'the seller ran the proposal once');
   const saved = lost.bodyB64;
   const proposalAnswers = () => w.relayed(PATHS.proposals).map(({ host }) => [host.status, JSON.parse(host.body.toString('utf8')).error]);
+  // The buyer stops waiting at its own request deadline; the repeat below is the one sent after the seller answered.
+  await until(() => proposalAnswers().length === 1);
   const repeatAnswersFrom = proposalAnswers().length;
   const repeatFrom = commands().length;
   w.gate(PATHS.proposals, 'lose-answer');
