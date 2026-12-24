@@ -19,6 +19,7 @@ import {
   rawPublicKey,
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
+import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
   createDemosClient,
   TransactionPostNotSentError,
@@ -447,7 +448,8 @@ type DemosStatusAnswer =
   | { state: "failed"; blockNumber: number | undefined };
 
 /**
- * The node answers `{state:"pending"}`, `{state:"unknown"}` (never seen),
+ * The node answers `{state:"pending"}`, `{state:"unknown"}` (with optional
+ * non-negative safe integer `checkedThroughBlock`, never seen),
  * `{state:"included", blockNumber}` or `{state:"failed", ...}`. The SDK's
  * transport-failure answer and the node's own read-error answer are
  * `transport-failure`; anything else is unrecognised.
@@ -464,10 +466,19 @@ function demosStatusAnswer(value: unknown): DemosStatusAnswer {
   switch (value.state) {
     case "pending":
       return { state: "pending" };
-    case "unknown":
-      return Object.keys(value).length === 1
+    case "unknown": {
+      if (Array.isArray(value)) return { state: "unrecognised" };
+      const keys = Object.keys(value);
+      const isPlain = keys.length === 1 && Object.hasOwn(value, "state");
+      const isCheckedThrough =
+        keys.length === 2 &&
+        Object.hasOwn(value, "state") &&
+        Object.hasOwn(value, "checkedThroughBlock") &&
+        isNonNegativeBlockNumber(value.checkedThroughBlock);
+      return isPlain || isCheckedThrough
         ? { state: "unknown" }
         : { state: "unrecognised" };
+    }
     case "included":
       return blockNumber === undefined
         ? { state: "unrecognised" }
