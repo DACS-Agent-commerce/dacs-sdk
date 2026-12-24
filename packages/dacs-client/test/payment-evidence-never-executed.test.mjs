@@ -302,6 +302,25 @@ test('an answer that is not exactly the kept bytes in a block that lists them pr
   assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
 });
 
+for (const [form, activationHeight] of [['the bare hash', INCLUDED], ['the chain id', REFERENCE]]) {
+  test(`without their reservation, kept bytes signed over ${form} are not accepted as executed while the node names no block for its active form`, async () => {
+    const chain = evidenceChain({ head: REFERENCE });
+    if (activationHeight <= REFERENCE) chain.activationHeight = activationHeight;
+    const wallet = evidenceAdapter({ chain }), kept = await wallet.adapter.signCreate(evidenceOf('a')), state = () => wallet.adapter.readTransactionState(kept);
+    assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
+    chain.activationHeight = activationHeight;
+    assert.deepEqual([await state(), (await wallet.reservation()).active], [{ state: 'applied' }, null]);
+    const { response, ...envelope } = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+    for (const signatureDomain of [{ activated: true }, { activated: true, activationHeight: null }, { activated: true, activationHeight: '100' }]) {
+      chain.reply = message => (message === 'getNetworkInfo' ? { ...envelope, response: { ...response, forks: { ...response.forks, signatureDomain } } } : undefined);
+      assert.deepEqual(await state(), PENDING, JSON.stringify(signatureDomain));
+      assert.match(causeText(wallet.causes.at(-1)), /readback_unverified/);
+    }
+    chain.reply = () => {};
+    assert.deepEqual([await state(), wallet.signatures, chain.broadcasts.length], [{ state: 'applied' }, 1, 1], 'once it names that block');
+  });
+}
+
 test('without their reservation, bytes whose signature is not the wallet\'s in either form are never applied, also when the node shows exactly the same bytes', async () => {
   const r = await signedOnce(), tx = JSON.parse(r.kept.signedTransaction);
   assert.deepEqual([await r.state(), (await r.wallet.reservation()).active], [{ state: 'applied' }, null]);
