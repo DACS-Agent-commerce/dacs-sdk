@@ -529,7 +529,7 @@ describe("checks that come before the save", () => {
       change(signed);
       return signed;
     };
-    await expect(write(first.adapter, "record-one")).rejects.toThrow(/nonce|transaction hash|exceeds its ceiling|no readable fee/);
+    await expect(write(first.adapter, "record-one")).rejects.toThrow(/nonce|transaction hash|exceeds its ceiling|no readable fee|canonical decimal OS text/);
     expect(world.node).toMatchObject({ confirms: 0, broadcasts: 0 });
     expect(await world.rows()).toEqual([]);
 
@@ -583,7 +583,6 @@ describe.each(WRITES)("$kind record write and the wallet's balance", ({ write })
     { missing: "an account without a balance", funds: { account: async () => ({}) } },
     { missing: "a balance that is not a whole amount", funds: { account: async () => ({ balance: "many" }) } },
     { missing: "a negative balance", funds: { account: async () => ({ balance: -1n }) } },
-    { missing: "no unit of the balance", funds: { network: async () => ({ forks: {} }) } },
     { missing: "a failed fee read", funds: { parameters: async () => { throw new Error("no answer"); } } },
     { missing: "no RPC fee", funds: { parameters: async () => ({ networkFee: 1 }) } },
     { missing: "a network fee that is not a whole amount", funds: { parameters: async () => ({ networkFee: 0.5, rpcFee: 1 }) } },
@@ -613,19 +612,20 @@ describe.each(WRITES)("$kind record write and the wallet's balance", ({ write })
     await expectNothingSigned(world);
   });
 
-  it("counts a balance in DEM on a network that does not count in OS", async () => {
-    const world = await openWorld();
-    world.node.funds.network = async () => ({ forks: { osDenomination: { activated: false } } });
-    giveBalance(world, 3n);
-    const { adapter } = await startProcess(world);
-    expect((await refusal(write(adapter, "record-one"))).message)
-      .toMatch(new RegExp(`holds ${3n * OS_PER_DEM} OS and the record costs ${COST} OS`));
-    await expectNothingSigned(world);
+  it("refuses before signing when osDenomination is missing or not active, and writes once active", async () => {
+    for (const networkReply of [{ forks: {} }, { forks: { osDenomination: { activated: false } } }]) {
+      const world = await openWorld();
+      world.node.funds.network = async () => networkReply;
+      const { adapter } = await startProcess(world);
+      const error = await refusal(write(adapter, "record-one"));
+      expect(error.code).toBe("os_denomination_required");
+      await expectNothingSigned(world);
 
-    world.node.funds.account = async () => ({ balance: 4n });
-    world.node.confirmAnswer = confirmed;
-    await write(adapter, "record-one");
-    expect(world.node.signed).toHaveLength(1);
+      world.node.funds.network = async () => ({ forks: { osDenomination: { activated: true } } });
+      world.node.confirmAnswer = confirmed;
+      await write(adapter, "record-one");
+      expect(world.node.signed).toHaveLength(1);
+    }
   });
 });
 

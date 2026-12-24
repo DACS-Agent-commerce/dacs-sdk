@@ -1566,34 +1566,22 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
   });
 
-  it("normalizes legacy confirmed DEM fee numbers before applying an OS ceiling", async () => {
+  it("refuses signing when osDenomination is not active", async () => {
     const { adapter, raw } = await makeAdapter({
       maximumFeeOs: 3_000_000_000n, signedFee: { network_fee: 1, rpc_fee: 0, additional_fee: 0 },
     });
     raw.getNetworkInfo = vi.fn(async () => ({
       forks: { osDenomination: { activated: false } },
     }));
-    raw.tx.confirm.mockImplementation(async (signed: { hash: string }) => ({
-      response: {
-        data: {
-          transaction: { hash: signed.hash },
-          gas_operation: {
-            fees: {
-              network_fee: 1,
-              rpc_fee: 1,
-              additional_fee: 1,
-            },
-          },
-        },
-      },
-    }));
 
     await expect(adapter.anchorWriteOnce(
-      "immutable-at-legacy-dem-fee-ceiling",
+      "immutable-when-os-denomination-inactive",
       { value: 1 },
       { timeoutMs: 1_000, pollMs: 1 },
-    )).resolves.toMatchObject({ txRef: expect.stringMatching(/^tx-/) });
-    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    )).rejects.toMatchObject({ code: "os_denomination_required" });
+    expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
+    expect(raw.tx.confirm).not.toHaveBeenCalled();
+    expect(raw.tx.broadcast).not.toHaveBeenCalled();
   });
 
   it("retains failed-attempt fees and blocks aggregate-budget overspend before rebroadcast", async () => {

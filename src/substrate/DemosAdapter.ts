@@ -21,6 +21,11 @@ import {
 import { DacsError, SubstrateError } from "../errors.js";
 import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
+  OS_DENOMINATION_REQUIRED,
+  OsDenominationRequiredError,
+  requireOsDenominationActive,
+} from "../internal/osDenomination.js";
+import {
   createDemosClient,
   TransactionPostNotSentError,
 } from "../rails/demosClient.js";
@@ -34,7 +39,12 @@ import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.
 import { AnchorWaitError } from "./AnchorWaitError.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
-import { DEMOS_OS_PER_DEM, demosOsDenominationActivated, readDemosRecordFunds } from "./demosRecordBalance.js";
+import { DEMOS_OS_PER_DEM } from "./demosRecordBalance.js";
+import {
+  assertDemosConfirmedWriteFee,
+  readDemosWriteFunds,
+  verifyDemosSignedWriteOs,
+} from "./demosWriteOsDenomination.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
@@ -190,52 +200,6 @@ function sameDemosWallet(left: unknown, right: unknown): boolean {
     ? canonicalLeft === canonicalRight
     : typeof left === "string" && typeof right === "string" &&
       left.toLowerCase() === right.toLowerCase();
-}
-
-function demosConfirmedFeeComponentOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (typeof value === "string" && /^(?:0|[1-9][0-9]*)$/.test(value)) {
-    return BigInt(value);
-  }
-  if (!postFork && typeof value === "number" && Number.isSafeInteger(value) &&
-      value >= 0 && !Object.is(value, -0)) {
-    return BigInt(value) * DEMOS_OS_PER_DEM;
-  }
-  return undefined;
-}
-
-function demosConfirmedTransactionFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (!isJsonObject(value)) return undefined;
-  const network = demosConfirmedFeeComponentOs(value.network_fee, postFork);
-  const rpc = demosConfirmedFeeComponentOs(value.rpc_fee, postFork);
-  const additional = demosConfirmedFeeComponentOs(value.additional_fee, postFork);
-  return network === undefined || rpc === undefined || additional === undefined
-    ? undefined : network + rpc + additional;
-}
-
-function demosConfirmedValidityFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  const data = isRecord(value) && isRecord(value.response) &&
-      isRecord(value.response.data)
-    ? value.response.data : undefined;
-  if (data === undefined) return undefined;
-  if (data.gas_operation !== null && data.gas_operation !== undefined) {
-    if (!isJsonObject(data.gas_operation) ||
-        data.gas_operation.fees === null || data.gas_operation.fees === undefined) {
-      return undefined;
-    }
-    return demosConfirmedTransactionFeeOs(data.gas_operation.fees, postFork);
-  }
-  return isRecord(data.transaction) && isRecord(data.transaction.content)
-    ? demosConfirmedTransactionFeeOs(data.transaction.content.transaction_fee, postFork)
-    : undefined;
 }
 
 function demosTransferAmountOs(
@@ -1204,33 +1168,17 @@ export class DemosAdapter implements SubstrateAdapter {
     validity: unknown,
     requireConfirmedFee = false,
   ): Promise<bigint | undefined> {
-    const maximumFeeOs = this.config.maximumFeeOs;
-    if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
-    const postFork = demosOsDenominationActivated(
-      await this.#requireDemos().getNetworkInfo(),
+    return assertDemosConfirmedWriteFee(
+      validity,
+      () => this.#requireDemos().getNetworkInfo(),
+      this.config.maximumFeeOs,
+      requireConfirmedFee,
     );
-    if (postFork === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling cannot authenticate the network denomination",
-      );
-    }
-    const confirmedFeeOs = demosConfirmedValidityFeeOs(validity, postFork);
-    if (confirmedFeeOs === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling requires authoritative confirmed transaction fees",
-      );
-    }
-    if (maximumFeeOs !== undefined && confirmedFeeOs > maximumFeeOs) {
-      throw new SubstrateError(
-        "Demos confirmed transaction fee exceeds maximumFeeOs",
-      );
-    }
-    return confirmedFeeOs;
   }
 
   /**
-   * Refuse a record the wallet cannot pay for, before it is signed. A signed
-   * record that the node then refuses would hold the wallet for good.
+   * Refuse a record the wallet cannot pay for or a network without active OS
+   * denomination, before it is signed.
    */
   private async assertBalanceCoversRecord(
     ctx: AnchorContext,
@@ -1242,15 +1190,18 @@ export class DemosAdapter implements SubstrateAdapter {
       `Demos record ${ctx.receipt.name} was not signed and nothing was sent: ${why}`,
       cause,
     );
-    let funds: Awaited<ReturnType<typeof readDemosRecordFunds>>;
+    let funds: Awaited<ReturnType<typeof readDemosWriteFunds>>;
     try {
       funds = await this.waitFor(
         ctx,
-        () => readDemosRecordFunds(this.#requireDemos(), data),
+        () => readDemosWriteFunds(this.#requireDemos(), data),
         "wallet balance check",
       );
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
       throw refusal("the wallet's balance could not be compared with the record's fees", error);
     }
     if (funds.balanceOs < funds.costOs) {
@@ -1261,8 +1212,8 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Refuse a signed write whose own fee is over a ceiling or cannot be read,
-   * while the node has nothing yet.
+   * Refuse a signed write that lacks active OS text denomination or whose fee
+   * is over a ceiling or unreadable, while the node has nothing yet.
    */
   private async assertSignedFeeWithinCaps(
     ctx: AnchorContext,
@@ -1271,29 +1222,26 @@ export class DemosAdapter implements SubstrateAdapter {
   ): Promise<void> {
     const ceilings = [this.config.maximumFeeOs, feeBudget?.maximumPerWriteFeeOs]
       .filter((ceiling) => ceiling !== undefined);
-    const fee = isRecord(signed) && isRecord(signed.content)
-      ? signed.content.transaction_fee : undefined;
-    if (ceilings.length === 0) return;
-    const postFork = demosOsDenominationActivated(await this.waitFor(
-      ctx,
-      () => this.#requireDemos().getNetworkInfo(),
-      "signed fee ceiling",
-    ));
-    const feeOs = postFork === undefined
-      ? undefined : demosConfirmedTransactionFeeOs(fee, postFork);
-    if (feeOs === undefined) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        "Demos signed transaction shows no readable fee to check against its ceiling; the node was given nothing",
+    let checked: Awaited<ReturnType<typeof verifyDemosSignedWriteOs>>;
+    try {
+      checked = await verifyDemosSignedWriteOs(
+        signed,
+        () => this.waitFor(
+          ctx,
+          () => requireOsDenominationActive(() => this.#requireDemos().getNetworkInfo()),
+          "signed fee ceiling",
+        ),
+        ceilings,
       );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      throw error;
     }
-    if (ceilings.some((ceiling) => feeOs > ceiling)) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        `Demos signed transaction fee ${feeOs} OS exceeds its ceiling; the node was given nothing`,
-      );
+    if (checked.problem !== undefined) {
+      throw this.fail(ctx, "prepare-failed", checked.problem);
     }
   }
 
@@ -1346,7 +1294,11 @@ export class DemosAdapter implements SubstrateAdapter {
     } catch (error) {
       throw this.fail(
         ctx,
-        error instanceof AnchorWaitError ? error.code : "prepare-failed",
+        error instanceof AnchorWaitError
+          ? error.code
+          : error instanceof OsDenominationRequiredError
+            ? OS_DENOMINATION_REQUIRED
+            : "prepare-failed",
         `Demos write ${txRef} may have been sent, but was not broadcast: ` +
           `${error instanceof Error ? error.message : String(error)}. ` +
           "Its journal entry is kept, so the wallet stays blocked until that " +

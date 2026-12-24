@@ -702,6 +702,7 @@ export const WEIGHTS = {
     "test/seller/paymentIntake.test.ts": 1.0,
     "test/seller/receiptStoreFs.test.ts": 3.4,
     "test/substrate/anchor-and-wait.test.ts": 2.3,
+    "test/substrate/demos-adapter-os-denomination.test.ts": 0.5,
     "test/substrate/demos-adapter-write-once.test.ts": 7.7,
     "test/substrate/demos-write-journal-fs.test.ts": 4.8,
     "test/substrate/demos-write-outcome.test.ts": 9.1,
