@@ -250,7 +250,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     fixture.transaction.blockNumber = BLOCK_NUMBER + 1;
 
     await expect(observePayDemTransferCore(HASH, fixtureClient(fixture))).resolves.toEqual({
-      status: "invalid",
+      status: "unavailable",
       reason: "transaction and status block numbers do not match",
     });
   });
@@ -432,18 +432,6 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   });
 
   it.each([
-    ["status block", (fixture: ReturnType<typeof includedFixture>) => {
-      fixture.status.blockNumber += 1;
-    }],
-    ["transaction hash", (fixture: ReturnType<typeof includedFixture>) => {
-      fixture.transaction.hash = "cd".repeat(32);
-    }],
-    ["transaction block", (fixture: ReturnType<typeof includedFixture>) => {
-      fixture.transaction.blockNumber += 1;
-    }],
-    ["a later block", (fixture: ReturnType<typeof includedFixture>) => {
-      fixture.block.number += 1;
-    }],
     ["a rejected transaction record", (fixture: ReturnType<typeof includedFixture>) => {
       fixture.transaction.status = "rejected";
     }],
@@ -482,6 +470,21 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
   ])("leaves the transfer unknown while the reads are behind the status, and includes it on a later read: %s", async (_name, behind) => {
     const fixture = includedFixture();
     const client = fixtureClient({ ...fixture, ...behind(fixture) } as typeof fixture);
+    await expect(observePayDemTransferCore(HASH, client)).resolves.toMatchObject({ status: "unavailable" });
+    await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
+      .resolves.toMatchObject({ status: "included", txHash: HASH, amountOs: "2398", blockNumber: BLOCK_NUMBER });
+  });
+
+  // The node answers a read with something other than what was asked for.
+  it.each<[string, (fixture: ReturnType<typeof includedFixture>) => Record<string, unknown>]>([
+    ["status block", ({ status }) => ({ status: { ...status, blockNumber: BLOCK_NUMBER + 1 } })],
+    ["transaction hash", ({ transaction }) => ({ transaction: { ...transaction, hash: "cd".repeat(32) } })],
+    ["another transaction that failed", ({ transaction }) => ({ transaction: { ...transaction, hash: "cd".repeat(32), status: "failed" } })],
+    ["transaction block", ({ transaction }) => ({ transaction: { ...transaction, blockNumber: BLOCK_NUMBER + 1 } })],
+    ["a later block", ({ block }) => ({ block: { ...block, number: BLOCK_NUMBER + 1 } })],
+  ])("leaves the transfer unknown when an answer is about another transaction or block, and includes it on a later read: %s", async (_name, other) => {
+    const fixture = includedFixture();
+    const client = fixtureClient({ ...fixture, ...other(fixture) } as typeof fixture);
     await expect(observePayDemTransferCore(HASH, client)).resolves.toMatchObject({ status: "unavailable" });
     await expect(observePayDemTransferCore(HASH, fixtureClient(fixture)))
       .resolves.toMatchObject({ status: "included", txHash: HASH, amountOs: "2398", blockNumber: BLOCK_NUMBER });

@@ -104,6 +104,10 @@ const BUNDLE_PATHS = new Set(['/dacs/v1/bundles/request', '/dacs/v1/bundles/coun
 const SOURCE_CAUSE_BY_READ_FAILURE = Object.freeze({ timeout: 'timeout', 'reply-limit': 'too_large' });
 const sourceCauseOf = (readError) => SOURCE_CAUSE_BY_READ_FAILURE[readFailureCode(readError)] ?? 'unavailable';
 const sourceUnavailable = (cause) => new SellerTransportError('seller_source_unavailable', 503, { cause });
+// The Deliverable receipt check answers `invalid` for a receipt that differs and for a block that does not confirm it yet, so a reason names both.
+const receiptVerdictText = (verdict) => verdict === 'invalid' ? 'unconfirmed or different' : verdict;
+// The store shows no permit to compare with the payment work: it has no row for it, its row holds another permit, or the status is unknown.
+const PERMIT_UNREAD = 'seller_native_evidence_permit_unread';
 // What a completed commitment answer says, by route.
 const COMMITMENT_ANSWER_STATUS = Object.freeze({ '/dacs/v1/commitments': 'committed', '/dacs/v1/commitments/signature': 'commitment-held' });
 export const UNCERTAIN = Object.freeze({ error: 'operation_uncertain', message: 'The seller operation outcome is unavailable; no completion or finality is established.' });
@@ -1700,7 +1704,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let problem;
     try {
       const read = await readNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
-      if (read.disposition !== 'present') throw sourceUnavailable({ absent: 'absent', rejected: 'changed' }[read.disposition] ?? 'unavailable');
+      // A completed answer rests on a permit this seller held, so a missing row is a changed source here. The stored outcome stays.
+      if (read.disposition !== 'present') throw sourceUnavailable(read.reason === PERMIT_UNREAD ? 'changed' : { absent: 'absent', rejected: 'changed' }[read.disposition] ?? 'unavailable');
       problem = (await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ)).problem
         ?? (stored.delivery.status === 'delivered' && drivesDeliveryEvidence(session) ? await nativeDeliveryEvidenceProblem(session) : null);
     } catch (error) { throw error instanceof SellerTransportError ? error : sourceUnavailable(sourceCauseOf(error)); }
@@ -2135,7 +2140,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         const verdict = await verifyNativeDemDeliveryReceipt(nativeDelivery, { jobId: session.jobId, logicalAddress, report, receipt: record.receipt,
           receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId),
           ...(record.signedProjection ? { signedProjection: record.signedProjection } : {}) });
-        if (verdict !== 'valid') return { status: 'indeterminate', reason: `native delivery receipt is ${verdict} against the bytes read back` };
+        if (verdict !== 'valid') return { status: 'indeterminate', reason: `native delivery receipt is ${receiptVerdictText(verdict)} against the bytes read back` };
         return { status: 'verified', value: { artifact: { kind: phase, cleartextPayload: structuredClone(record.artifact), anchoredValue: structuredClone(record.artifact), access: { model: 'public' } }, anchorReceipt: structuredClone(record.receipt) } };
       },
       verifyAnchorReceipt: async ({ purpose, expectedWriter, ref, receipt }) => {
@@ -2145,7 +2150,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         const report=deliveryReport(session,work.intake.settlementId);
         const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
         // Any other verdict can also mean a block that is not readable yet, which says nothing about the delivery.
-        return verdict==='valid'?{disposition:'valid'}:{disposition:'indeterminate',reason:`native delivery receipt is ${verdict} at its last check`};
+        return verdict==='valid'?{disposition:'valid'}:{disposition:'indeterminate',reason:`native delivery receipt is ${receiptVerdictText(verdict)} at its last check`};
       },
       verifyDeliverySchema: async ({ schemaUrl, cleartextPayload }) => {
         if (schemaUrl !== listing.offering.deliverable.schemaUrl || !candidateMatches(cleartextPayload, session, work.intake.settlementId, preparedCanonical)) {
@@ -2296,8 +2301,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let permit;
     try { permit = await rawReceiptStore.inspectPermit(permitId); }
     catch(error) { return {disposition:'indeterminate',reason:`seller_native_evidence_permit_unavailable: ${String(error.message).slice(0,160)}`,code:String(error.code??'unknown').slice(0,64)}; }
-    if (!['available', 'already-consumed'].includes(permit.status) || permit.claim?.jobId !== jobId ||
-        canonicalize(permit.claim?.authorization) !== canonicalize(authorization)) return held('seller_native_evidence_permit_mismatch', 'rejected');
+    if (!['available', 'already-consumed'].includes(permit.status)) return held(PERMIT_UNREAD);
+    if (permit.claim?.jobId !== jobId || canonicalize(permit.claim?.authorization) !== canonicalize(authorization)) return held('seller_native_evidence_permit_mismatch', 'rejected');
     // demosEvidence.signedTransaction is canonical proof text, not a lossless
     // reconstruction of the JSON.stringify-ordered wallet signing bytes. Only
     // the exact retained public projection may be supplied as a fallback; an

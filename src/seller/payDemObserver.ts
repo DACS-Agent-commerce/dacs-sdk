@@ -235,6 +235,11 @@ function behindStatus(fact: string): DemosTransferObservation {
   return { status: "unavailable", reason: `the ${fact} does not show the reported inclusion yet` };
 }
 
+/** An answer about another transaction or block than the one asked for says nothing about the transfer. */
+function otherAnswer(reason: string): DemosTransferObservation {
+  return { status: "unavailable", reason };
+}
+
 /**
  * Resolve a native DEM transfer into the exact operational facts consumed by
  * the DACS-4 §9.5.9 seller intake gate.
@@ -371,7 +376,7 @@ export async function observePayDemTransferCore(
   const transactionHash = canonicalTxHash(transaction.hash);
   if (transactionHash === null) return unreadable("transaction hash");
   if (transactionHash !== requestedHash) {
-    return invalid("transaction hash does not match the requested hash");
+    return otherAnswer("transaction hash does not match the requested hash");
   }
   if (typeof transaction.status !== "string") return unreadable("transaction state");
   const bodyState = transaction.status.toLowerCase();
@@ -382,12 +387,12 @@ export async function observePayDemTransferCore(
   const transactionBlockNumber = safeUint(transaction.blockNumber);
   if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
-    return invalid("transaction and status block numbers do not match");
+    return otherAnswer("transaction and status block numbers do not match");
   }
   const blockNumber = safeUint(block.number);
   if (blockNumber === null || typeof block.status !== "string") return unreadable("inclusion block");
   if (blockNumber > statusBlockNumber) {
-    return invalid("transaction is not present in the expected confirmed block");
+    return otherAnswer("block number does not match the requested block");
   }
   if (blockNumber < statusBlockNumber || block.status !== "confirmed") return behindStatus("inclusion block");
   if (!Array.isArray(block.content.ordered_transactions)) return unreadable("block transaction list");
