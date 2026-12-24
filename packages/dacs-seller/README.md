@@ -2170,14 +2170,44 @@ between an approval and the signature, the next start frees that number, as `nev
 has proven that nothing was signed: the ledger has no line saying the key was asked, and the wallet's
 whole history holds no signature of that operation or at that number. Otherwise the approval stays
 open, no other write uses the number, and the start prints one line to stderr,
-`seller-policy-sign-line stays open: {"reason":...}`:
+`seller-policy-sign-line stays open: ... {"reason":...}`:
 
-- `wallet-asked` or `signature-recorded`: the write may be signed. It ends once the chain shows it.
+- `signature-recorded`: the write is signed. It ends once the chain shows it.
+- `wallet-asked`, `chain-unproven` or `number-used`: the key was asked to sign, so the write may be
+  signed. If its signature is saved, it ends once the chain shows it. If not, see below.
 - `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
   data directory as it is and find out why before you start it again.
 - `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
 - `seller-lock-not-held`: the approvals are not in the data directory this seller has locked.
 - `clock-before-line`: this computer's clock shows a time before the approval. Correct the clock.
+
+When the seller stopped after the key was asked and before the signature was saved, a signed write may
+exist that nobody can look up. The approval then ends only when the chain proves that nothing signed for
+it can run. Before the key is called, the ledger names the write's account number and the block its
+transaction refers to. The chain accepts a signed write only for a few blocks after that one. Once they
+have passed, the seller reads the last block and saves it. It then needs every block of the same span
+and a margin after the saved one, the account number still unused, and a node whose build it knows. That
+is at least 27 blocks in all. The printed line names the entry, the order and the account number, and
+says how many blocks must still pass. A second line, `seller-policy-sign-line ended`, says when the
+number is free (`never-executed`). Nothing is signed for that entry by itself: a new write is approved
+as usual.
+
+There is no timer. The seller checks at each start and when another write needs the number. Until the
+proof is complete the approval stays open:
+
+- `wallet-asked`: blocks must still pass. An approval whose ledger line names no block, as earlier
+  versions wrote it, cannot be proven over and stays open.
+- `chain-unproven`: a read failed, the node's build is not known, or the chain no longer shows the saved
+  block. The line says what is missing.
+- `number-used`: a transaction used the account number, and it is not proven which one. Once it is
+  proven, the approval ends: as `never-executed` when it is another write of this wallet, or as spent when
+  it is exactly the approved write.
+
+While such an approval holds the number, a new purchase is refused at its first request with
+`503 operation_uncertain`: nothing is signed for it, and it gets no Agreement and no payment request. Its
+admission must then be cleaned up, and until that has ended the host takes no new purchase, also when the
+number is free again (`kit_admission_cleanup_pending`, see [Readiness](#readiness)). An order whose commitment is already on the chain can still be paid. Its payment is answered `held`, and it
+is recorded and delivered from the same transfer when the buyer asks again after the number is free.
 
 ### A write the node lost
 
