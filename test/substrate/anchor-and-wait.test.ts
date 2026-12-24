@@ -29,7 +29,6 @@ function nextWallet(): string {
   walletSigners.set(signer.address, signer);
   return signer.address;
 }
-const WALLET = nextWallet();
 let fixtureId = 0;
 const writeJournal = createInMemoryDemosWriteJournal();
 

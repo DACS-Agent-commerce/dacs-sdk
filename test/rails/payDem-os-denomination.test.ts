@@ -118,7 +118,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
       ) {
         return this._cachedNetworkInfo;
       }
-      let fresh: unknown = null;
+      let fresh: unknown;
       try {
         fresh = await this.nodeCall("getNetworkInfo", {});
       } catch {

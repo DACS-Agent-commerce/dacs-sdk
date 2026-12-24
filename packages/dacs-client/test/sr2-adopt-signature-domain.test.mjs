@@ -368,8 +368,8 @@ test('bridge adopts wallet record without signatureDomain member on an inactive 
   assert.equal(counts.inSign, 1);
 
   const key = anchorLaneKey(w);
-  const saved = await w.journal.get(key);
-  const { signatureDomain: _omitted, ...withoutDomain } = saved;
+  const withoutDomain = { ...await w.journal.get(key) };
+  delete withoutDomain.signatureDomain;
   await w.journal.put(key, withoutDomain);
 
   const resumed = await makeBridge(w).resume(input);

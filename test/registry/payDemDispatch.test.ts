@@ -32,7 +32,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connect = demosSdk.connect;
     readonly connectWallet = demosSdk.connectWallet;
     readonly getNetworkInfo = demosSdk.getNetworkInfo;
-    readonly nodeCall = (message: string, _args?: Record<string, unknown>) =>
+    readonly nodeCall = (message: string) =>
       message === "getNetworkInfo" ? demosSdk.getNetworkInfo() : undefined;
     readonly transfer = demosSdk.transfer;
     readonly waitForNonce = vi.fn();
