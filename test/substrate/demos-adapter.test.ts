@@ -229,6 +229,21 @@ describe("DemosAdapter", () => {
       await expect(adapter.getChainIdentityDetails()).resolves.toMatchObject({ chainId: null, source: "node-call" });
     });
 
+    it.each([0, 5])("accepts a non-negative safe integer chain id (%i) and keeps JSON types distinct", async (chainId) => {
+      const { adapter } = await identityAdapter({ result: 200, response: { ...nodeIdentity, chainId } }, { genesisHash, chainId });
+      await expect(adapter.getChainIdentityDetails()).resolves.toMatchObject({ chainId, source: "node-call" });
+      const { adapter: textPin } = await identityAdapter(
+        { result: 200, response: { ...nodeIdentity, chainId } },
+        { genesisHash, chainId: String(chainId) },
+      );
+      await expect(textPin.getChainIdentityDetails()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
+      const { adapter: numPin } = await identityAdapter(
+        { result: 200, response: { ...nodeIdentity, chainId: String(chainId) } },
+        { genesisHash, chainId },
+      );
+      await expect(numPin.getChainIdentityDetails()).rejects.toMatchObject({ code: "chain_identity_mismatch" });
+    });
+
     it.each([
       [200, { result: 400, response: "Unknown message: getChainIdentity" }],
       [200, { result: 404, response: "not found" }],
@@ -281,7 +296,10 @@ describe("DemosAdapter", () => {
     it.each([
       null, [], {}, { ...nodeIdentity, genesisHash: undefined },
       { ...nodeIdentity, genesisHash: 5 }, { ...nodeIdentity, genesisHash: " " },
-      { ...nodeIdentity, chainId: 5 }, { ...nodeIdentity, chainId: undefined },
+      { ...nodeIdentity, chainId: -1 }, { ...nodeIdentity, chainId: 1.5 },
+      { ...nodeIdentity, chainId: Number.MAX_SAFE_INTEGER + 1 }, { ...nodeIdentity, chainId: "" },
+      { ...nodeIdentity, chainId: " " }, { ...nodeIdentity, chainId: true },
+      { ...nodeIdentity, chainId: undefined },
       { ...nodeIdentity, genesisDataHash: [] }, { ...nodeIdentity, genesisDataHash: undefined },
     ])("refuses malformed identity replies: %j", async (response) => {
       const { adapter, fetch } = await identityAdapter({ result: 200, response });

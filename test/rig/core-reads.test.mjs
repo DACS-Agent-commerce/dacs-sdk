@@ -1,0 +1,419 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { canonicalize, contentHash, isDemosChainId, sha256Hex } from '@kynesyslabs/dacs/canonical';
+import { isListingPublicEndpoint } from '@kynesyslabs/dacs/artifacts';
+import * as readOnlyListing from '@kynesyslabs/dacs/listing/read-only';
+import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
+import * as wire from '@kynesyslabs/dacs/wire';
+import { canonicalNodeEndpoint, TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
+import {
+  RigProfileError,
+  readEvidence,
+  rigRail,
+  stampEvidence,
+  withRigProfile,
+  withRigRecovery,
+} from '@kynesyslabs/dacs/rig';
+
+const quiet = { write() {} };
+
+function keyPair() {
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const b64 = publicKey.export({ format: 'jwk' }).x;
+  const hex = Buffer.from(b64, 'base64url').toString('hex');
+  return { privateKey, b64, hex };
+}
+
+function edSign(privateKey, text) {
+  return { algorithm: 'ed25519', value: sign(null, Buffer.from(text), privateKey).toString('base64url') };
+}
+
+async function makeRigFixture(t, overrides = {}) {
+  const operator = keyPair();
+  const deployer = keyPair();
+  const steward = keyPair();
+  const enrollment = keyPair();
+  const observedAt = overrides.observedAt ?? Date.now() - 60_000;
+  const rpc = overrides.rpc ?? 'http://127.0.0.1:53550';
+  const seller = overrides.seller ?? 'http://127.0.0.1:8787';
+  const directory = overrides.directory ?? 'http://127.0.0.1:8788';
+  const policy = overrides.policy ?? 'http://127.0.0.1:8789';
+  const genesisHash = overrides.genesisHash ?? sha256Hex('rig-core-genesis-' + operator.b64);
+  const signatureChainId = overrides.signatureChainId ?? 7;
+  const signatureDomainActivationHeight = overrides.signatureDomainActivationHeight ?? 5;
+  const payload = {
+    artifactSha256: sha256Hex('artifact-' + operator.b64),
+    chainIdentity: genesisHash,
+    commit: sha256Hex('commit-' + operator.b64).slice(0, 40),
+    dirty: false,
+    reportedVersion: '0.1.0-rig',
+    endpoint: rpc + '/',
+    observedAt,
+    qualifiedOperations: ['fee', 'nonce', 'broadcast', 'confirmation'],
+  };
+  const stewardClaim = 'did:demos:agent:' + steward.hex;
+  const unsignedRail = rigRail(stewardClaim, Math.floor(observedAt / 1000));
+  const body = {
+    kind: 'rig',
+    version: 4,
+    chain: { chainId: signatureChainId, genesisHash, genesisDataHash: sha256Hex('data-' + operator.b64) },
+    signatureChainId,
+    signatureDomainActivationHeight,
+    blockTwoHash: sha256Hex('block-two-' + operator.b64),
+    rpcOrigins: [rpc],
+    sellerOrigins: [seller],
+    directoryOrigins: [directory],
+    policyOrigins: [policy],
+    enrollmentAttestationKey: enrollment.b64,
+    deployerPublicKey: deployer.hex,
+    deployment: {
+      schema: 'dacs-testnet-deployment/v1',
+      payload,
+      signature: edSign(deployer.privateKey, 'dacs-testnet-deployment:v1\n' + canonicalize(payload)),
+    },
+    railRecord: {
+      stewardPublicKey: steward.b64,
+      stewardClaim,
+      railRegistryVersion: 1,
+      production: false,
+      rail: {
+        ...unsignedRail,
+        signature: { signer: stewardClaim, ...edSign(steward.privateKey, 'dacs-rail:v1:' + contentHash(unsignedRail)) },
+      },
+    },
+  };
+  const signature = edSign(operator.privateKey, 'dacs-rig-profile:v4\n' + canonicalize(body));
+  const bytes = Buffer.from(canonicalize({ ...body, signature }));
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-core-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'profile.json');
+  await writeFile(path, bytes, { mode: 0o600 });
+  return {
+    path,
+    operatorKey: operator.b64,
+    hash: sha256Hex(bytes),
+    rpc,
+    seller,
+    directory,
+    genesisHash,
+  };
+}
+
+async function withOperator(key, fn) {
+  const previous = process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
+  process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = key;
+  try { return await fn(); }
+  finally {
+    if (previous === undefined) delete process.env.DACS_RIG_OPERATOR_PUBLIC_KEY;
+    else process.env.DACS_RIG_OPERATOR_PUBLIC_KEY = previous;
+  }
+}
+
+function authorityReaderFor(record) {
+  return scope => ({
+    local: scope.local,
+    chainIdentity: record.chainIdentity,
+    provenance: 'test-authority',
+    sessionId: scope.sessionId,
+    participants: scope.participants.map(claim => ({
+      claim,
+      profile: {
+        id: wire.TP1_PROFILE_ID,
+        revision: wire.TP1_PROFILE_REVISION,
+        base: wire.TP1_BASE_REVISION,
+        chainIdentity: record.chainIdentity,
+        pinVersion: record.pinVersion,
+      },
+      modules: wire.TESTNET_PROFILE_TP1.tuple,
+    })),
+  });
+}
+
+test('unselected endpoint, listing, and read-only checks keep baseline public and private behavior', () => {
+  assert.equal(typeof wire.selectedNodeEndpoint, 'function');
+  const endpoints = [
+    ['https://node2.demos.sh/', undefined],
+    ['http://10.0.0.1/', undefined],
+    ['http://10.0.0.1/', { chainIdentity: TP1_APPROVED_CHAIN_IDENTITY }],
+    ['http://127.0.0.1:53550/', undefined],
+    ['http://127.0.0.1:53550/', { chainIdentity: TP1_APPROVED_CHAIN_IDENTITY }],
+    ['http://127.0.0.1:53550/', { chainIdentity: '1'.repeat(64) }],
+    ['https://node2.demos.sh/extra', undefined],
+  ];
+  for (const [ep, opts] of endpoints) {
+    assert.equal(wire.selectedNodeEndpoint(ep, opts), canonicalNodeEndpoint(ep, opts), ep);
+  }
+  assert.equal(wire.isPublicEndpoint('https://seller.example.com'), true);
+  assert.equal(wire.isPublicEndpoint('http://127.0.0.1:8787'), false);
+  assert.equal(isListingPublicEndpoint('https://seller.example.com'), true);
+  assert.equal(isListingPublicEndpoint('http://127.0.0.1:8787'), false);
+  assert.equal(readOnlyListing.selectedInclusionCheck(), undefined);
+  assert.equal(readOnlyListing.selectedDirectoryPolicy(), undefined);
+
+  // One shared chainId predicate: accepts null, non-empty text, and non-negative safe integers (not -0).
+  assert.equal(isDemosChainId(null), true);
+  assert.equal(isDemosChainId('demos-testnet'), true);
+  assert.equal(isDemosChainId(0), true);
+  assert.equal(isDemosChainId(7), true);
+  assert.equal(isDemosChainId(Number.MAX_SAFE_INTEGER), true);
+  for (const invalid of [-0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '', '  ', true, {}, [], undefined]) {
+    assert.equal(isDemosChainId(invalid), false, `isDemosChainId(${Object.is(invalid, -0) ? '-0' : String(invalid)})`);
+  }
+});
+
+test('wire bindings and approved record digests are isolated per profile scope', async t => {
+  const rigA = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53551', seller: 'http://127.0.0.1:8781' });
+  const rigB = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53552', seller: 'http://127.0.0.1:8782' });
+
+  const tp1Local = { endpoint: 'https://node2.demos.sh/', transportAuthority: 'tls', connectionId: 'tp1-c1' };
+  const tp1Binding = await wire.bindTp1Profile({
+    record: wire.TP1_APPROVED_IDENTITY_RECORD,
+    local: tp1Local,
+    readAuthority: authorityReaderFor(wire.TP1_APPROVED_IDENTITY_RECORD),
+  });
+  await wire.assertTp1Binding(tp1Binding, tp1Local, { participants: ['did:demos:agent:' + '11'.repeat(32)], sessionId: 's1' });
+
+  let rigABinding;
+  let rigALocal;
+  let rigARecord;
+  await withOperator(rigA.operatorKey, () => withRigProfile(rigA.path, async profile => {
+    rigARecord = profile.record;
+    rigALocal = { endpoint: rigA.rpc + '/', transportAuthority: 'rig-local', connectionId: 'rig-a-c1' };
+
+    // Public record and public endpoint are refused inside rigA.
+    await assert.rejects(wire.bindTp1Profile({
+      record: wire.TP1_APPROVED_IDENTITY_RECORD,
+      local: tp1Local,
+      readAuthority: authorityReaderFor(wire.TP1_APPROVED_IDENTITY_RECORD),
+    }), { code: 'tp1_identity_unapproved' });
+    await assert.rejects(wire.bindTp1Profile({
+      record: profile.record,
+      local: tp1Local,
+      readAuthority: authorityReaderFor(profile.record),
+    }), { code: 'tp1_local_binding_invalid' });
+
+    // TP-1 binding made outside is refused inside rigA.
+    await assert.rejects(wire.assertTp1Binding(tp1Binding, tp1Local, {
+      participants: ['did:demos:agent:' + '11'.repeat(32)], sessionId: 's1',
+    }), { code: 'tp1_binding_required' });
+
+    // Rig A record and listed RPC bind and verify inside rigA.
+    rigABinding = await wire.bindTp1Profile({
+      record: profile.record,
+      local: rigALocal,
+      readAuthority: authorityReaderFor(profile.record),
+    });
+    await wire.assertTp1Binding(rigABinding, rigALocal, {
+      participants: ['did:demos:agent:' + '22'.repeat(32)], sessionId: 's2',
+    });
+  }, quiet));
+
+  // Rig A record and binding are refused outside any scope.
+  await assert.rejects(wire.bindTp1Profile({
+    record: rigARecord,
+    local: rigALocal,
+    readAuthority: authorityReaderFor(rigARecord),
+  }), { code: 'tp1_identity_unapproved' });
+  await assert.rejects(wire.assertTp1Binding(rigABinding, rigALocal, {
+    participants: ['did:demos:agent:' + '22'.repeat(32)], sessionId: 's2',
+  }), { code: 'tp1_binding_required' });
+
+  // Rig A binding and record are refused inside rigB.
+  await withOperator(rigB.operatorKey, () => withRigProfile(rigB.path, async () => {
+    await assert.rejects(wire.assertTp1Binding(rigABinding, rigALocal, {
+      participants: ['did:demos:agent:' + '22'.repeat(32)], sessionId: 's2',
+    }), { code: 'tp1_binding_required' });
+    await assert.rejects(wire.bindTp1Profile({
+      record: rigARecord,
+      local: rigALocal,
+      readAuthority: authorityReaderFor(rigARecord),
+    }), { code: 'tp1_identity_unapproved' });
+  }, quiet));
+});
+
+test('origin matching inside a profile is exact: rejects public, unlisted private, prefix, DNS, trailing dot, port, userinfo, and uppercase', async t => {
+  const rig = await makeRigFixture(t, {
+    rpc: 'http://127.0.0.1:53550',
+    seller: 'http://127.0.0.1:8787',
+    directory: 'http://127.0.0.1:8788',
+  });
+
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, profile => {
+    assert.equal(wire.isPublicEndpoint('http://127.0.0.1:8787'), true);
+    assert.equal(isListingPublicEndpoint('http://127.0.0.1:8787'), true);
+    assert.equal(wire.selectedNodeEndpoint('http://127.0.0.1:53550/'), 'http://127.0.0.1:53550/');
+    assert.equal(wire.selectedNodeEndpoint('http://127.0.0.1:53550/', { chainIdentity: rig.genesisHash }), 'http://127.0.0.1:53550/');
+    assert.equal(wire.selectedNodeEndpoint('http://127.0.0.1:53550/', { chainIdentity: TP1_APPROVED_CHAIN_IDENTITY }), null);
+
+    const badSellers = [
+      'https://seller.example.com',
+      'http://127.0.0.1:9999',
+      'http://10.0.0.5:8787',
+      'http://127.0.0.1:8787/',
+      'http://127.0.0.1:8787/extra',
+      'http://127.0.0.1:87870',
+      'http://localhost:8787',
+      'http://127.0.0.1.:8787',
+      'http://127.0.0.1:8788',
+      'http://user@127.0.0.1:8787',
+      'http://user:pass@127.0.0.1:8787',
+      'HTTP://127.0.0.1:8787',
+    ];
+    for (const candidate of badSellers) {
+      assert.equal(wire.isPublicEndpoint(candidate), false, `isPublicEndpoint(${candidate})`);
+      assert.equal(isListingPublicEndpoint(candidate), false, `isListingPublicEndpoint(${candidate})`);
+    }
+
+    const badRpcs = [
+      'https://node2.demos.sh/',
+      'http://127.0.0.1:53550',
+      'http://127.0.0.1:53550/extra',
+      'http://127.0.0.1:53551/',
+      'http://10.0.0.1:53550/',
+      'http://localhost:53550/',
+      'http://127.0.0.1.:53550/',
+      'http://user@127.0.0.1:53550/',
+      'HTTP://127.0.0.1:53550/',
+    ];
+    for (const candidate of badRpcs) {
+      assert.equal(wire.selectedNodeEndpoint(candidate), null, `selectedNodeEndpoint(${candidate})`);
+    }
+
+    const policy = readOnlyListing.selectedDirectoryPolicy();
+    assert.deepEqual(policy, {
+      hash: profile.hash,
+      directoryOrigins: ['http://127.0.0.1:8788'],
+      rpcOrigins: ['http://127.0.0.1:53550'],
+      chainIdentity: rig.genesisHash,
+    });
+    assert.equal(typeof readOnlyListing.selectedInclusionCheck(), 'function');
+    assert.equal(readOnlyListing.selectedInclusionCheck()({ state: 'included', blockNumber: 5, resultCommittedInBlock: 6 }, 5), true);
+    assert.equal(readOnlyListing.selectedInclusionCheck()({ state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, 4), false);
+  }, quiet));
+});
+
+test('payDemObserver enforces rig status reply form and committed inclusion under profile and preserves TP-1 outside', async t => {
+  const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 5 });
+  const txHash = 'aa'.repeat(32);
+  const from = '0x' + '11'.repeat(32);
+  const to = '0x' + '22'.repeat(32);
+  const makeClient = statusReply => ({
+    getTransactionStatus: async () => statusReply,
+    getTxByHash: async () => ({
+      result: 200,
+      response: {
+        hash: txHash,
+        status: 'confirmed',
+        blockNumber: 6,
+        content: {
+          type: 'native',
+          from,
+          from_ed25519_address: from,
+          to,
+          amount: '1000000000',
+          nonce: 1,
+          data: ['native', { nativeOperation: 'send', args: [to, '1000000000'] }],
+        },
+      },
+    }),
+    getBlockByNumber: async blockNumber => ({
+      result: 200,
+      response: {
+        number: blockNumber,
+        status: 'confirmed',
+        content: { ordered_transactions: [txHash], timestamp: 1_750_000_000_000 },
+      },
+    }),
+  });
+
+  // Public TP-1: two-field envelope without resultCommittedInBlock confirms as before.
+  const tp1Status = { result: 200, response: { state: 'included', blockNumber: 6 } };
+  const tp1Obs = await observePayDemTransferCore(txHash, makeClient(tp1Status));
+  assert.equal(tp1Obs.status, 'included');
+
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    // Malformed status envelope under rig is unavailable.
+    const badEnvelope = await observePayDemTransferCore(txHash, makeClient(tp1Status));
+    assert.equal(badEnvelope.status, 'unavailable');
+    assert.equal(badEnvelope.reason, 'transaction status envelope is malformed');
+
+    const badExtra = await observePayDemTransferCore(
+      txHash,
+      makeClient({ result: 200, response: { state: 'included', blockNumber: 6, resultCommittedInBlock: 7 }, extra: 'unexpected', require_reply: false }),
+    );
+    assert.equal(badExtra.status, 'unavailable');
+
+    // Missing resultCommittedInBlock under rig stays pending.
+    const uncommitted = await observePayDemTransferCore(
+      txHash,
+      makeClient({ result: 200, response: { state: 'included', blockNumber: 6 }, extra: null, require_reply: false }),
+    );
+    assert.equal(uncommitted.status, 'pending');
+    assert.equal(uncommitted.reason, 'transaction execution commitment is unverified');
+
+    // Inclusion below activation height stays pending.
+    const preActivation = await observePayDemTransferCore(
+      txHash,
+      makeClient({ result: 200, response: { state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, extra: null, require_reply: false }),
+    );
+    assert.equal(preActivation.status, 'pending');
+
+    // Valid committed inclusion with extra: "" or extra: null confirms.
+    for (const extra of [null, '']) {
+      const committed = await observePayDemTransferCore(
+        txHash,
+        makeClient({ result: 200, response: { state: 'included', blockNumber: 6, resultCommittedInBlock: 7, checkedThroughBlock: 7 }, extra, require_reply: false }),
+      );
+      assert.equal(committed.status, 'included', `extra=${JSON.stringify(extra)}`);
+    }
+  }, quiet));
+});
+
+test('scope write fencing refuses late unawaited writes and awaits tracked in-flight writes before settling', async t => {
+  const rig = await makeRigFixture(t);
+
+  // 1. Unawaited work attempting assertWrite after withRigProfile settles is refused.
+  let lateWrite;
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () => {
+    const sel = wire.selectedRig();
+    lateWrite = new Promise((resolve, reject) => {
+      setTimeout(() => {
+        try { sel.assertWrite(); resolve('wrote'); }
+        catch (err) { reject(err); }
+      }, 15);
+    });
+  }, quiet));
+  await assert.rejects(lateWrite, err => err instanceof RigProfileError && err.reason === 'profile_mismatch');
+
+  // 2. Tracked write started inside run without await delays settlement until done.
+  let finished = false;
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () => {
+    const sel = wire.selectedRig();
+    assert.equal(typeof sel.trackWrite, 'function');
+    void sel.trackWrite(async () => {
+      await new Promise(resolve => setTimeout(resolve, 25));
+      finished = true;
+    });
+  }, quiet));
+  assert.equal(finished, true);
+
+  // 3. Recovery scope refuses assertWrite and trackWrite without running callback.
+  let ran = false;
+  await withOperator(rig.operatorKey, () => withRigRecovery(rig.path, () => {
+    const sel = wire.selectedRig();
+    assert.throws(() => sel.assertWrite(), err => err instanceof RigProfileError && err.reason === 'read_only');
+    assert.throws(() => sel.trackWrite(async () => { ran = true; }), err => err instanceof RigProfileError && err.reason === 'read_only');
+  }, quiet));
+  assert.equal(ran, false);
+
+  // 4. Evidence stamps stay absent outside a rig scope and mismatch across scopes.
+  const plain = { ok: true };
+  assert.equal(stampEvidence(plain), plain);
+  const stamped = await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () => stampEvidence(plain), quiet));
+  assert.deepEqual(stamped.networkProfile, { kind: 'rig', hash: rig.hash });
+  assert.throws(() => readEvidence(stamped), { message: 'network_profile_mismatch' });
+});
