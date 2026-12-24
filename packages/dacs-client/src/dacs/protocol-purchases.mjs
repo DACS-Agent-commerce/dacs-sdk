@@ -2473,6 +2473,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const told = (cause) => (closedUnsent && cause?.code === 'invalid_state'
       ? new OperationError('invalid_state', closedUnsent.message, { status: closedUnsent.status }, { cause }) : cause);
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
+    // Set by a result whose plan was retired on the proof that this CREATE was never signed.
+    let provenUnsigned = false;
+    const withProof = (result) => { provenUnsigned = result.plan?.stage === DENIED_UNSIGNED; return result; };
     // Why a CREATE is not there. Its plan is retired only on the proof that this CREATE was never signed, so the buyer is told that; the
     // purchase keeps its claim and never asks for this CREATE again.
     const createReason = (result) => (result.plan?.stage === DENIED_UNSIGNED ? `the Agreement CREATE was refused and nothing was signed (${result.code})` : result.code);
@@ -2497,7 +2500,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;
-        try { result = previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }, createFeeCeilingOs); }
+        try { result = withProof(previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }, createFeeCeilingOs)); }
         catch (error) {
           // In the pinned adapter `wallet-fenced` precedes any new
           // plan/handoff/wallet request, so a fresh intent is discarded for it.
@@ -2521,7 +2524,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const retained = retainedInput();
         if (!retained) return { disposition: 'absent', reason: 'this operation has not issued a wallet CREATE intent' };
         if (!sameRetainedScope(retained)) return { disposition: 'rejected', reason: 'retained wallet CREATE owner or Agreement scope changed' };
-        try { return nativeResult(await readRetainedCreate(retained)); }
+        try { return nativeResult(withProof(await readRetainedCreate(retained))); }
         catch (error) { await settleFailedAttempt(error, provesNotIssued(error)); return bridgeError(error); }
       },
       verifyAnchorReceipt: async ({ expectedWriter, ref, receipt }) => {
@@ -2539,9 +2542,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
-    if (progress.disposition === 'rejected') return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
+    // A claimed CREATE may be signed or sent. Whoever refuses then, the seller, the wallet or a readback, the outcome stays unknown and
+    // the purchase open; only the proof that the CREATE was never signed makes it a refusal.
+    const mayBeOut = progress.disposition === 'rejected' && !provenUnsigned && createClaim.claimOf(current) !== null;
+    if (progress.disposition === 'rejected' && !mayBeOut) return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     if (progress.disposition !== 'anchored') {
-      try { return note(current, 'agreement', progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched }); }
+      try { return note(current, 'agreement', mayBeOut ? 'indeterminate' : progress.disposition, `${progress.stage}: ${progress.reason}`, {}, { causeCode: seller.failureCause, dispatched: seller.failureDispatched }); }
       catch (cause) { throw told(cause); }
     }
     const agreement = plainJson(progress.result.agreement);
