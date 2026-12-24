@@ -864,7 +864,8 @@ test('a retained selection refuses every method after its scope ends or inside a
     readOnlySel = wire.selectedRig();
     assert.equal(readOnlySel.profile.readOnly, true);
     assert.throws(() => readOnlySel.assertWrite(), refusal('read_only'));
-    assert.throws(() => readOnlySel.stampEvidence(plain), refusal('read_only'));
+    // Readers stamp a record to compare it with the stored text; only a write needs `assertWrite`.
+    assert.deepEqual(readOnlySel.stampEvidence(plain), stampedA);
     assert.deepEqual(readOnlySel.readEvidence(stampedA), plain);
     assert.doesNotThrow(() => readOnlySel.assertNetwork(a.networkInfo));
     assert.equal(readOnlySel.committedInclusion(status, 1), true);

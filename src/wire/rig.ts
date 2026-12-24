@@ -307,7 +307,7 @@ function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>
     assertWrite: () => { own(); assertRigWrite(); },
     assertPrivateChain: (genesisHash: string, chainId: unknown) => { own(); assertPrivateChain(genesisHash, chainId); },
     readEvidence: <R>(record: R) => { own(); return readEvidence(record); },
-    stampEvidence: <R extends object>(record: R) => { own(); check(!rig.readOnly, "read_only"); return stampEvidence(record); },
+    stampEvidence: <R extends object>(record: R) => { own(); return stampEvidence(record); },
   });
   return Promise.resolve().then(() => rigScope.run(selection, run, rig));
 }
