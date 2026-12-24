@@ -354,7 +354,7 @@ test('stopped: every active method of both purchase factories rejects writes_sto
   const stop = { now: true };
   const world = await realFactories(t, { stopped: () => stop.now });
   const readsBefore = world.authority.state.calls;
-  const passiveProtocol = ['assertBuyerAccess', 'supportsMode', 'readIssued', 'readIssuedPayment', 'observeReportedPayment', 'assertSellerReceiptReservation', 'readRetainedNativePaymentLane'];
+  const passiveProtocol = ['assertBuyerAccess', 'supportsMode', 'readIssued', 'readIssuedPayment', 'observeReportedPayment', 'assertSellerReceiptReservation', 'readRetainedNativePaymentLane', 'readClaimedCreate'];
   const passiveService = ['status', 'portalOperation', 'portalEvidence', 'verifyDeal', 'planRunning', 'nativePaymentLaneRead', 'verifyDealPassive'];
   const members = [...activeMembers(world.protocol, passiveProtocol), ...activeMembers(world.service, passiveService)];
   assert.ok(members.length > 20);

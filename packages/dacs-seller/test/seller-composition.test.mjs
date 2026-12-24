@@ -17,6 +17,7 @@ import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, ok, 
 import { createSellerWalletSession, mnemonicSigner, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode } from './helpers/listing-create-fixture.mjs';
 import { railSteward } from './helpers/rail-authority-fixture.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 
 // Client modules load after the helpers, which install the client's purchase-hold test hook first.
 const { DEVNET_DEMO_ARTIFACT_KIND, tp1AuthorityLabel } = await import('@kynesyslabs/dacs-client/node-wallet');
@@ -43,7 +44,6 @@ const { fixtureListing } = await import('./fixtures/listings.mjs');
 const KIT = fileURLToPath(new URL('../', import.meta.url));
 const REPOSITORY = fileURLToPath(new URL('../../../', import.meta.url));
 const SELLER_WALLET_JOURNAL = 'seller-wallet.sqlite';
-const DEPLOYMENT_OBSERVED_AT = 1_795_759_768_000;
 const DAY_MS = 86_400_000;
 const CREATE_OP = 'demo/artifact/TEST-retained-listing';
 const BUILD_CODES = ['node_build_unverified', 'node_build_drift', 'node_build_unavailable', 'node_build_timeout', 'node_build_fixture'];
@@ -251,7 +251,7 @@ test('the retained local pin view counts distinct stage-5 pins by canonical byte
   const signer = await mnemonicSigner();
   const publish = (directory, listingId, listing = fixtureListing(signer, { listingId, now: T0 })) => publishListingStage(directory, listingId, 5, { origin: 'adopted', listing,
     logicalAddress: logicalListingAddress(listing), listingVersion: listing.listingVersion, reference: { nativeAddress: 'TEST-native', transactionRef: { value: 'a'.repeat(64) } },
-    signedProjection: null, contentHash: contentHash(listing), observedAt: T0 }).then(() => listing);
+    signedProjection: { TEST: 'projection' }, contentHash: contentHash(listing), observedAt: T0 }).then(() => listing);
   const directory = privateDataDirectory(t);
   assert.deepEqual(await composition.readRetainedListingPins(directory), new Set(), 'no listing directory is an empty view');
   const listings = [await publish(directory, 'TEST-a'), await publish(directory, 'TEST-b')];

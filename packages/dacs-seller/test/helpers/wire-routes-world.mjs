@@ -29,7 +29,7 @@ import { createPublicRoutes } from '../../src/public-routes.mjs';
 
 /** The host's readiness causes, each of which `w.hold(cause, true)` makes hold. */
 export const READINESS_CAUSES = Object.freeze(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch',
-  'kit_capacity_drain', 'kit_operation_guard_off']);
+  'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off']);
 
 export const PATHS = DACS_SELLER_HTTP_PATHS;
 export const CONTINUING = [PATHS.payments, PATHS.bundleRequest, PATHS.bundleCountersignature];

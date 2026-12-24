@@ -1,20 +1,10 @@
-// Unshipped test helper: a seller host with commitment on signature. startSellerHost takes no commitOnSignature option, so a test
-// that needs the signature route composes the host's own agent, purchase capacity and HTTP handler with `commitOnSignature: true`
-// itself, through signature-commitment-host-hook.mjs; everything else is the shipped host. Importing this module registers the hook,
-// so a test imports it before the host module is loaded. A host started outside `withCommitmentOnSignature` is the shipped host.
+// Unshipped test helper: a seller host with commitment on signature. startSellerHost reads `commitOnSignature` from its capability
+// factory's result, and the installed start's factory returns none, so a test that starts the host through that factory and needs
+// the signature route sets the host's setting to true itself, through signature-commitment-host-hook.mjs; everything else is the
+// shipped host. Importing this module registers the hook, so a test imports it before the host module is loaded. A host started
+// outside `withCommitmentOnSignature` is the shipped host.
 import { register } from 'node:module';
 
-let enabled = false;
+export { signatureCommitmentOptions, withCommitmentOnSignature } from './signature-commitment-options.mjs';
 
-/** The options the hooked host adds to each composition call: `{ commitOnSignature: true }` while enabled, otherwise none. */
-export function signatureCommitmentOptions() {
-  return enabled ? { commitOnSignature: true } : {};
-}
-
-/** Hosts started from now until the end of test `t` mount the signature route. */
-export function withCommitmentOnSignature(t) {
-  enabled = true;
-  t.after(() => { enabled = false; });
-}
-
-register('./signature-commitment-host-hook.mjs', import.meta.url, { data: { optionsUrl: import.meta.url } });
+register('./signature-commitment-host-hook.mjs', import.meta.url, { data: { optionsUrl: new URL('./signature-commitment-options.mjs', import.meta.url).href } });

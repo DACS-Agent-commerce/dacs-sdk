@@ -36,8 +36,14 @@ export const sellerCommitmentWitness = (commitment) => createHash('sha256').upda
 
 const held = () => new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
 const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed and nothing was signed or sent`, undefined, options);
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const NUMERIC_TEXT = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 const text = (value) => typeof value === 'string' && value.length > 0;
 const instant = (value) => (text(value) ? Date.parse(value) : NaN);
+// Commitment timestamps are saved as Unix milliseconds (non-negative safe integers in Date range) or ISO date text.
+const commitmentTimeValid = (value) => (typeof value === 'number'
+  ? Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE_MS
+  : text(value) && !NUMERIC_TEXT.test(value) && !Number.isNaN(Date.parse(value)));
 const lastEvent = (history, type) => history.findLast((event) => event.type === type) ?? null;
 
 // The purchase's declared domain and transport binding; with the protocol's own source pins, also their exact match.
@@ -63,7 +69,7 @@ function retainedCreate(operation) {
 function assertHandoff(operation, coords, handoff) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
   if (!d) throw unverified('handoff event');
-  if (!text(commitment?.signer) || !text(commitment.contentHash) || Number.isNaN(instant(commitment.committedAt))
+  if (!text(commitment?.signer) || !text(commitment.contentHash) || !commitmentTimeValid(commitment.committedAt)
     || !(instant(commitment.verifiedAt) <= instant(handoff.at))) throw unverified('seller commitment');
   const chainMode = operation.state.preparedVerification?.evidence?.chainMode;
   if (!text(chainMode) || d.recheck !== chainMode || d.commitment !== purchaseCommitment(operation) || d.sellerCommitmentWitness !== sellerCommitmentWitness(commitment)) {

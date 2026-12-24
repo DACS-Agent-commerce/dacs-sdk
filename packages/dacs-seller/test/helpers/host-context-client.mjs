@@ -45,7 +45,8 @@ export const contextCapability = (overrides = {}) => createDemDeliveryContext({ 
 export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT, startHost = startSellerHost } = {}) {
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-host-context-'));
-  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger and has no early commit.
+  // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger. Without the early commitment
+  // setting the host leaves that route unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const key of ['durableDirectory', 'commitOnSignature', 'vetMode', 'challengeLedger']) delete config[key];
   const hosts = [];
@@ -68,10 +69,10 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
  * challenge request without sending it, `signContext(jobId, nonce, options)` the context request over that nonce, `signedChallenge(jobId)` does the
  * same as `signChallenge` and answers `{ path, header, text }`, `post(path, signed, { headers })` sends a signed request as it is, with any extra `headers` (its answer also carries the
  * response `header` and the request `payload`, and `verify(answer)` resolves when its response signature verifies under the buyer's binding), and `send(path, jobId, body)` signs `body` under a new envelope at the buyer's clock and posts it. Each
- * request sent is also pushed, as `{ url, init }`, onto `requests` when given.
+ * request sent is also pushed, as `{ url, init }`, onto `requests` when given. `agent` is the `fetchAsHost` option.
  */
 export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: buyerKey = buyer, seller: sellerKey = seller, clock = () => NOW, requests,
-  connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), direct = false }) {
+  connection = () => ({ ...TEST_CONNECTION }), readAuthority = authorityReader(), direct = false, agent }) {
   const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: connection(), readAuthority });
   const session = testWallet(99), support = purchaseSupport(listing);
   const wire = await wireBuyer({ buyer: signerOf(buyerKey), seller: signerOf(sellerKey), listingPin: host.listingPin, clock, connection, readAuthority });
@@ -84,7 +85,7 @@ export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: b
   };
   const sign = (path, jobId, body, { delegated = !direct } = {}) => wire.signRequest(path, body, { jobId, agreementHash: sha256Hex(canonicalize(body.scope)),
     delegation: delegated ? delegationFor(jobId) : null, signer: signerOf(delegated ? session : buyerKey), text: JSON.stringify(body) });
-  const hostFetch = fetchAsHost({ ca, ...(listing.seller.publicEndpoint ? { authority: new URL(listing.seller.publicEndpoint).host } : {}) });
+  const hostFetch = fetchAsHost({ ca, agent, ...(listing.seller.publicEndpoint ? { authority: new URL(listing.seller.publicEndpoint).host } : {}) });
   const post = async (path, signed, { signal, headers = {} } = {}) => {
     const init = { method: 'POST', headers: { 'content-type': 'application/json', [DACS_SELLER_HTTP_HEADER]: signed.header, ...headers }, body: signed.text, signal };
     requests?.push({ url: host.url + path, init });
@@ -118,7 +119,9 @@ export async function hostBuyer(host, listing, { jobId: defaultJob, ca, buyer: b
   };
   // The first admission a proposal needs: the challenge, then the context request over it. Returns the presentation the host accepted.
   // A refusal is thrown with the code and status the host answered.
-  const refusal = (step, answer) => Object.assign(new Error(`TEST the ${step} was refused: ${answer.text}`), { code: answer.body?.error, status: answer.status });
+  const refusal = (step, answer) => Object.assign(new Error(`TEST the ${step} was refused: ${answer.text}`), {
+    code: answer.body?.error, status: answer.status, detail: answer.body?.message,
+  });
   const admit = async (jobId = defaultJob) => {
     const issued = await challenge(jobId);
     if (issued.status !== 200) throw refusal('challenge', issued);

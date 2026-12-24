@@ -1,12 +1,18 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
 
 // Keep the production gate executable as plain Node ESM; a computed import lets
 // this TypeScript suite exercise it without shipping a second declaration API.
 const auditModulePath = "../../scripts/check-npm-advisories.mjs";
+const cliPath = resolve(import.meta.dirname, auditModulePath);
 const {
   collectAuditVersions,
   decodeAuditResponse,
+  directDependencyEntries,
   requestBulkAdvisories,
   requestOsvAdvisories,
   validateAdvisories,
@@ -54,6 +60,24 @@ describe("npm bulk advisory gate", () => {
       optional: ["2.0.0"],
       "shared-optional-dev": ["5.0.0"],
     });
+  });
+
+  it("resolves a dependency upward to its lock location, and on request past omitted entries, absent optional ones and links", () => {
+    const packages = {
+      "": { dependencies: { a: "1.0.0" } },
+      "node_modules/a": { version: "1.0.0", dependencies: { b: "^1.0.0" } },
+      "node_modules/a/node_modules/b": { version: "2.0.0", optional: true },
+      "node_modules/b": { version: "1.0.0" },
+      "node_modules/linked": { resolved: "../linked", link: true },
+    };
+    const resolveFrom = (location: string, dependencies: Record<string, string>, options?: object) =>
+      directDependencyEntries(packages, location, { dependencies }, new Set(["optional"]), options);
+    expect(resolveFrom("node_modules/a", { b: "^1.0.0" })).toEqual([{ name: "b", version: "2.0.0", location: "node_modules/a/node_modules/b" }]);
+    expect(resolveFrom("node_modules/a", { b: "^1.0.0" }, { skipOmitted: true })).toEqual([{ name: "b", version: "1.0.0", location: "node_modules/b" }]);
+    expect(() => resolveFrom("node_modules/a", { absent: "1.0.0" })).toThrow("cannot resolve direct dependency absent from node_modules/a");
+    expect(resolveFrom("node_modules/a", { absent: "1.0.0" }, { allowMissing: true })).toEqual([]);
+    expect(resolveFrom("", { linked: "1.0.0" })).toEqual([]);
+    expect(resolveFrom("", { linked: "1.0.0" }, { includeLinks: true })).toEqual([{ name: "linked", version: undefined, location: "node_modules/linked" }]);
   });
 
   it("decodes both ordinary JSON and unlabelled gzip responses", () => {
@@ -209,5 +233,40 @@ describe("npm bulk advisory gate", () => {
         { package: { ecosystem: "npm", name: "direct" }, version: "1.0.1" },
       ],
     });
+  });
+
+  it("bulk-advisory function and CLI defaults ignore hostile npm_config_registry while an explicit loopback registry works", async () => {
+    const hostile = "https://registry.example.invalid/";
+    const bulkUrl = (registry: string) => `${registry}-/npm/v1/security/advisories/bulk`;
+    const recorded = (registry?: string) => {
+      const fetchImpl = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+      return { fetchImpl, request: requestBulkAdvisories({ direct: ["1.0.0"] }, { ...(registry ? { registry } : {}), attempts: 1, fetchImpl }) };
+    };
+    vi.stubEnv("npm_config_registry", hostile);
+    try {
+      const byDefault = recorded();
+      await byDefault.request;
+      expect(String(byDefault.fetchImpl.mock.calls[0]?.[0])).toBe(bulkUrl("https://registry.npmjs.org/"));
+      const loopback = recorded("http://127.0.0.1:4873/");
+      await loopback.request;
+      expect(String(loopback.fetchImpl.mock.calls[0]?.[0])).toBe(bulkUrl("http://127.0.0.1:4873/"));
+    } finally { vi.unstubAllEnvs(); }
+
+    // The command line, with a preloaded fetch that records each URL and answers without the network.
+    const directory = mkdtempSync(join(tmpdir(), "dacs-advisory-registry-"));
+    try {
+      const log = join(directory, "urls.log"), stub = join(directory, "record-fetch.mjs");
+      writeFileSync(join(directory, "package-lock.json"), JSON.stringify(lockfile));
+      writeFileSync(stub, `import { appendFileSync } from "node:fs";
+globalThis.fetch = async (url) => { appendFileSync(${JSON.stringify(log)}, String(url) + "\\n"); return new Response("{}", { status: 200 }); };\n`);
+      const firstUrl = (registryArguments: string[]) => {
+        rmSync(log, { force: true });
+        spawnSync(process.execPath, ["--import", stub, cliPath, "--prefix", directory, "--scope", "all", "--threshold", "none", ...registryArguments],
+          { encoding: "utf8", env: { PATH: process.env.PATH ?? "", npm_config_registry: hostile } });
+        return readFileSync(log, "utf8").split("\n")[0];
+      };
+      expect(firstUrl([])).toBe(bulkUrl("https://registry.npmjs.org/"));
+      expect(firstUrl(["--registry", "http://127.0.0.1:4873/"])).toBe(bulkUrl("http://127.0.0.1:4873/"));
+    } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 });

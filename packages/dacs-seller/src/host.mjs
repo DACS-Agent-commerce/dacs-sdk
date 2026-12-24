@@ -70,10 +70,11 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES, canonicalize, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
+import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
@@ -83,7 +84,7 @@ import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
 import { JOURNAL_ACCOUNTING_FILE } from './dacs/journal-accounting-file.mjs';
-import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
+import { admitCapabilityNames, admitFinalizedCapabilities, admitStartOptions, connectionIdentityObserver, newOrdersUntilOption, productionPaymentPairOptionError } from './dacs/host-start-options.mjs';
 import { assertKitDataFormat } from './dacs/kit-data-format.mjs';
 import { PASSIVE_RETAINED_READ, isDeadRefusedCreate, isProvenUnsignedAbsence } from './dacs/native-dem-delivery-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wallet-journal.mjs';
@@ -91,22 +92,32 @@ import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
 import { admissionRecordReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
+import { createOperatorAbort } from './dacs/operator-abort.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './dacs/seller-capacity-defaults.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute, createWireSellerContextRoute } from './dacs/seller-context-route.mjs';
-import { SELLER_HTTP_MAX_CONCURRENT, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
+import { SELLER_HTTP_MAX_SCOPES, createOrdinaryCompletionPort, createSellerHttpHandler } from './dacs/seller-http.mjs';
 import { createPurchaseCapacity } from './dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationCoordinator } from './dacs/seller-reservation-accounting.mjs';
-import { createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
+import { sellerCapabilityStore } from './dacs/seller-delegated-capabilities.mjs';
+import { createDelegatedCommand, keptPaymentCommands, mergedCommandRows } from './dacs/seller-delegated-command.mjs';
+import { createOpenPaymentPass } from './dacs/seller-open-payments.mjs';
+import { createContextCommandRows } from './dacs/seller-delegated-context.mjs';
+import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
+import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
+import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
+import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
+import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
-import { createStopCheck, killState } from './kill-switch.mjs';
+import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { trackConnections } from './host-connections.mjs';
 import { createHostEffectGate } from './host-effect-gate.mjs';
+import { listenOrRefuse } from './host-listen.mjs';
 import { createOwnedWork, startDeadline } from './host-owned-work.mjs';
 import { createHostPhases } from './host-phases.mjs';
 import { watchStartupAbort } from './host-startup-abort.mjs';
@@ -114,6 +125,7 @@ import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
 import { createHostReadiness } from './readiness.mjs';
+import { boundedArtifactReads } from './bounded-artifact-reads.mjs';
 
 /** The one Vet mode the kit host runs its agent in: the TP-1 G3 orchestrator mode,
  * in which the seller verifies and signs both Vet records. No option, environment
@@ -177,95 +189,24 @@ function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }
   };
 }
 
-// A native artifact readback is an operator capability. Every accepted read
-// gets the host's shutdown signal and the request deadline, and answers with an
-// uncertain result when either fires, so a request waiting on one lets close()
-// proceed. The capability's own work is not abandoned: it is tracked separately
-// from that early answer, because a readback can still update the journal (the
-// stock anchor's readRetained can recover a source transaction through
-// observeSource). `drain` therefore waits for that work to settle before the
-// journal, agent and state lock are released. A capability that honours the
-// signal stops early; one that does not keeps ownership until it finishes.
-function boundedArtifactReads(anchor, { signal, timeoutMs }) {
-  const pending = new Set();
-  const read = (uncertain, name, method) => (input, options) => {
-    const entry = {};
-    let done = false;
-    let timer;
-    pending.add(entry);
-    const promise = new Promise((resolve, reject) => {
-      const finish = (settle, value) => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-        settle(value);
-      };
-      const cause = (reason) => (typeof uncertain === 'function' ? uncertain(reason) : uncertain);
-      const onAbort = () => finish(resolve, cause('the seller host stopped while the readback was in flight'));
-      timer = setTimeout(() => finish(resolve, cause(`the ${name} readback exceeded its ${timeoutMs} ms deadline`)), timeoutMs);
-      if (signal.aborted) { onAbort(); return; }
-      signal.addEventListener('abort', onAbort, { once: true });
-      // Forward the caller's limits and the shutdown signal; a capability that
-      // supports cancellation stops, and every other one still runs to the end.
-      const workSignal = options?.signal ? AbortSignal.any([options.signal, signal]) : signal;
-      entry.work = Promise.resolve().then(() => {
-        if (done) return undefined;
-        return method.call(anchor, input, { ...(options ?? {}), signal: workSignal });
-      });
-      entry.work.then(
-        (value) => { pending.delete(entry); finish(resolve, value); },
-        (error) => { pending.delete(entry); finish(reject, error); },
-      );
-    });
-    entry.promise = promise;
-    // Aborted (or past its deadline) before the capability was ever called:
-    // there is no underlying work to retain ownership for.
-    if (!entry.work) pending.delete(entry);
-    return promise;
-  };
-  // Keep the capability's own shape and its receiver: property access (metadata
-  // getters included) is forwarded to the operator's capability, while methods
-  // are bound to it. Only the readback operations the capability actually has
-  // are replaced; a missing one still reaches the agent's own capability
-  // validation instead of becoming a wrapper function.
-  const overrides = new Map();
-  if (typeof anchor.readRetained === 'function') overrides.set('readRetained', read((reason) => ({ status: 'indeterminate', reason }), 'native artifact', anchor.readRetained));
-  if (typeof anchor.verifyReceipt === 'function') overrides.set('verifyReceipt', read('indeterminate', 'native artifact receipt', anchor.verifyReceipt));
-  // The agent calls publish on this view; keep the operator's capability as
-  // the receiver, as it was before the view existed.
-  if (typeof anchor.publish === 'function') overrides.set('publish', (...args) => anchor.publish(...args));
-  const bound = new Map();
-  const receiverMethod = (key, value) => {
-    if (typeof value !== 'function' || Object.hasOwn(value, 'prototype')) return value;
-    const cached = bound.get(key);
-    if (cached?.value === value) return cached.bound;
-    const method = value.bind(anchor);
-    bound.set(key, { value, bound: method });
-    return method;
-  };
-  const view = new Proxy(Object.create(null), {
-    get: (_target, key) => overrides.has(key) ? overrides.get(key) : receiverMethod(key, Reflect.get(anchor, key, anchor)),
-    has: (_target, key) => overrides.has(key) || key in anchor,
-    getOwnPropertyDescriptor: (_target, key) => {
-      if (overrides.has(key)) return { value: overrides.get(key), writable: false, enumerable: true, configurable: true };
-      const descriptor = Object.getOwnPropertyDescriptor(anchor, key);
-      return descriptor && { ...descriptor, configurable: true };
-    },
-    ownKeys: () => [...new Set([...Reflect.ownKeys(anchor), ...overrides.keys()])],
-    getPrototypeOf: () => anchor,
-    // The view is read-only; none of its writes may reach the operator's
-    // capability.
-    set: () => false,
-    defineProperty: () => false,
-    deleteProperty: () => false,
-    preventExtensions: () => false,
-  });
-  return {
-    anchor: view,
-    drain: () => Promise.allSettled([...pending].map((entry) => entry.work)),
-  };
+// The session and capability stores register their tables under the host lease, which a host started under KILL or a stop request
+// does not hold, so each store over the custody's handle is made by `make()` for the first request that reaches it (a stopped host
+// refuses before that).
+function deferredStore(make) {
+  let store = null;
+  return new Proxy(Object.freeze({}), { get: (_, member) => (store ??= make())[member] });
 }
+
+// The startup pass over the delegated session keys, before the host listens. Under KILL or a stop request it writes nothing and
+// the start goes on, as every other effect refuses then; any other failure fails the start.
+function sweepDelegatedKeysAtStartup(sessions, isStopped) {
+  try { sessions.sweep(); } catch (error) {
+    if (!(error instanceof SellerTransportError && error.code === 'seller_stopped' && isStopped())) throw error;
+  }
+}
+
+// The early commitment setting: false when absent, else exactly true or false; any other value is refused with `commit_on_signature_invalid`.
+const admitCommitOnSignature = (value) => { try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); } };
 
 const journalAccountingMismatch = (detail, cause) => Object.assign(
   new Error(`kit_journal_accounting_mismatch: ${detail}`, cause === undefined ? undefined : { cause }), { code: 'kit_journal_accounting_mismatch' });
@@ -314,12 +255,20 @@ function admitListener(listener, listing) {
   return { ...admitted, tls: { cert: listener.tls.cert, key: listener.tls.key } };
 }
 
-// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() }
-// (host-phases.mjs). Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
+// Resolves once the host listens: { url, publicOrigin, listingPin, seller, timeouts, drain(), close(options), idle({ deadlineMs }), phase() } (host-phases.mjs),
+// plus `sessions` { begin, state, sweep, reports, retireNow } when `delegatedSessions` is given; `retireNow` records one job's report and deletes no key. Once the host is closed every effect refuses `seller_stopped` with `reason` 'host-closed'.
+// `delegatedSessions: { encryptionKey }` requires a 32-byte Uint8Array; any other value throws TypeError
+// `seller_session_key_invalid` before the lock. The host copies it before locking and seals delegated keys with it in the transport store.
+// Keys are reported at startup and after each periodic sweep. The copy is zeroed on start failure, or after the store closes and before unlocking.
+// Delegated hosts serve `/dacs/v1/sessions/begin`: wallet proof gets a session claim signed by the seller's read-only role; ordinary hosts return not found.
+// Direct nonpublic Base requests refuse 403 seller_session_identity_required; `/dacs/v1/sessions/commands` serves state, buyer-copy, context, proposal, commitment, payment and bundle commands.
 // `url` is the local listener's address (http in proxy mode, https in tls mode) and
 // `publicOrigin` the origin the Listing advertises.
-// It takes two options, `{ dataDirectory, buildCapabilities }`, and two optional ones, an AbortSignal `signal` with
-// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock). When `signal` aborts, the start
+// It takes two options, `{ dataDirectory, buildCapabilities }`, and four optional ones: an AbortSignal `signal` with
+// `abortDeadlineMs` (milliseconds; each refused alone or malformed with a TypeError before the lock), a `beforeListen`
+// function and `delegatedSessions` (above). The host awaits `beforeListen({ requestAdmissionCompensation, register })` under the lock, after its startup sweep and
+// before it listens: `requestAdmissionCompensation(jobId, { trigger: 'operator-abort' })` is the operator's abort of one job
+// (operator-abort.mjs) and `register` is the lease's. A hook that rejects fails the start with its error. When `signal` aborts, the start
 // stops at its next awaited step, the effect gate and request gate close, the host enters `closed` and closes what it opened,
 // within `abortDeadlineMs`, then rejects `host_start_aborted` (cause: the signal's reason); one already aborted rejects so before the
 // lock. Work that has not settled by then, or a closer that fails, rejects `host_start_unsettled` with the lock kept, and the caller
@@ -341,11 +290,12 @@ function admitListener(listener, listing) {
 // Rejects with KitOperationGuardError (kit_operation_guard_off) first of all,
 // before reading the options, while the kit's operation guard is off; then with
 // OperationError `runtime_unsupported` on an unsupported Node; then, before any file, with a TypeError of code
-// `host_capability_factory_required` when the options are anything but those four (a capability passed beside them
+// `host_capability_factory_required` when the options are anything but those six (a capability passed beside them
 // included), and a TypeError for a data directory that is not private. A second host on a held
 // directory is refused `seller_state_locked` and its factory never runs. A factory's error is the startup error
 // itself. After the lock and the factory, and before any state of the host's own, it refuses with a TypeError a result
 // member that is missing, unknown, malformed or not private (`listener_invalid` or `listener_origin_mismatch` for the listener).
+// A host that cannot listen on its address refuses with `listener_unavailable` and a `reason` (host-listen.mjs).
 // It rejects with the startup error, unchanged, once every registered stop settled and everything opened before it closed. A
 // failed start whose cleanup also fails, or one of whose registered stops rejected, rejects with an AggregateError of code
 // `host_start_unsettled`: its `cause` is the startup error, its `errors` the cleanup failures and its `pending` the names still
@@ -354,9 +304,12 @@ function admitListener(listener, listing) {
 // mode is refused with a TypeError (code `vet_mode_mismatch`) before any state of the host's own.
 // `publishSignedCreates: true` (default false) puts the seller's own retained signed
 // CREATEs, read from `artifactAnchor.retainedSignedCreate`, in its answers: the job's
-// commitment in the commit answer, and the job's Deliverable in a payments answer
-// that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
+// commitment in the commit answer, and the job's Deliverable and delivery evidence in a
+// payments answer that reports its delivery ready. A value that is not a boolean, and `true` over an anchor without
 // `retainedSignedCreate`, are refused with a TypeError before any state of the host's own.
+// `commitOnSignature: true` (default false) mounts the early commitment route, `commitments/signature`, and allots each purchase
+// a slot for it. A value that is not a boolean is refused with a TypeError of code `commit_on_signature_invalid`, after the lock and
+// the factory and before any state of the host's own. The setting is not stored: start one data directory with the same value.
 // The startup errors include the binding's own (`tp1_*`, with the reader's
 // error kept as the cause; `tp1_authority_timeout` after 10,000 ms), which come
 // after the lock and the factory and before any state of the host's own; the effect history's or the wallet
@@ -374,15 +327,17 @@ function admitListener(listener, listing) {
 // sweep that cannot record a row it visited refuses startup with its AggregateError.
 // The host takes a new purchase only while none of its readiness causes holds, and its admission transaction, signed routes and
 // discovery document all read that one answer: `draining` (drain() or close() has begun), `kill_present`, `journal_unavailable` (the journal
-// directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain` and
-// `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
+// directory is gone, replaced or unreadable), `kit_admission_cleanup_pending`, `kit_journal_accounting_mismatch`, `kit_capacity_drain`,
+// `deployment_record_ending` (the time is past the factory's `newOrdersUntil`) and `kit_operation_guard_off`. A new purchase is refused `seller_not_ready` while one holds.
 // The host serves the signed discovery document, cached and signed again when readiness changes, and the unsigned `/health`,
 // `/ready` and `/status` routes, which report that readiness and its causes.
 // While `<dataDirectory>/KILL` exists (any entry, or one the host cannot inspect) every effect refuses `seller_stopped`;
 // signed reads, refusals and readback stay available.
 export async function startSellerHost(options) {
   assertKitOperationAdmitted('startSellerHost');
-  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs } = admitStartOptions(options);
+  const { dataDirectory, buildCapabilities, signal, abortDeadlineMs, beforeListen } = admitStartOptions(options);
+  // The seller's key option is read once, here: the admission helper admits its name and hands its value to no one.
+  const { delegatedSessions } = options;
   // The caller's startup abort; a signal already aborted refuses here, before the lock.
   const startup = watchStartupAbort({ signal, abortDeadlineMs });
   // The process stop flag or `<dataDirectory>/KILL`, read again at every boundary that makes or admits an effect.
@@ -396,8 +351,9 @@ export async function startSellerHost(options) {
   let closingGate = false;
   const setClosingGate = () => { closingGate = true; };
   startup.attach({ gate, phases, writers, setClosingGate });
-  let lock = null, ownership = null, lease = null;
+  let lock = null, ownership = null, lease = null, delegatedKey = null;
   try {
+    delegatedKey = delegatedSessions === undefined ? null : copyDelegatedKey(delegatedSessions);
     // One live process owns the state for its lifetime (this one too, for a second start); taken before the capability factory
     // runs or any state is opened, and released after all of it. A refused lock runs no factory and leaves nothing to close.
     // The controller owns the lock and everything opened under it from the moment the lock arrives, also after an abort.
@@ -407,6 +363,8 @@ export async function startSellerHost(options) {
       // The factory and the afterFinalize hook register what they open through this one lease.
       lease = phases.own(ownership);
     });
+    // Adopted first, so it closes last: after the store, before the lock.
+    if (delegatedKey !== null) ownership.adopt('delegated-key', delegatedKey.zero);
     let walletSession, productionPort = false, stagesOpening = null;
     // The host owns the returned port as the factory returns, before it reads anything else of the result, and closes it on every
     // path: itself until the stages own it, then through the stages. A port's close() may be called twice and returns its first outcome.
@@ -429,6 +387,8 @@ export async function startSellerHost(options) {
     }
     // The ceilings every committed answer's seller receipt adds to the Agreement price; there is no default.
     const receiptFeeCeilings = receiptFeeCeilingsConfig(capabilities.receiptFeeCeilings);
+    // One early commitment setting for the capacity, the agent and the handler, checked here, before any state of the host's own.
+    const commitOnSignature = admitCommitOnSignature(capabilities.commitOnSignature), newOrdersUntil = newOrdersUntilOption(capabilities.newOrdersUntil);
     if (contextSessionState !== null && typeof contextSessionState !== 'function') throw new TypeError('contextSessionState must be a function');
     if (typeof publishSignedCreates !== 'boolean') throw new TypeError('publishSignedCreates must be boolean');
     if (publishSignedCreates && typeof artifactAnchor.retainedSignedCreate !== 'function') throw new TypeError('publishSignedCreates needs an artifactAnchor with retainedSignedCreate');
@@ -472,7 +432,7 @@ export async function startSellerHost(options) {
     // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
     // the signed routes keep the binding.
     stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: sellerListingPin,
-      retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_CONCURRENT });
+      retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_SCOPES });
     const stages = await startup.step('stages', stagesOpening);
     const { binding } = stages;
     const generation = randomBytes(16).toString('hex');
@@ -504,20 +464,22 @@ export async function startSellerHost(options) {
     let abandonedPurchaseState = () => null;
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
+      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, sessionState: sellerStoreInternals(store).sessionState });
+    const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState, journalRoom: session.journalRoom });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
     const artifact = boundedArtifactReads(artifactAnchor, { signal: lease.signal, timeoutMs: TIMEOUTS.requestTimeout });
-    // The host's own work beside its requests: the provider work, the running sweep and the readbacks, stopped once by stopHostWork.
+    // The host's own work beside its requests (provider work, payments that outlast their command, the sweep, readbacks), stopped once by stopHostWork.
     const contextWork = createContextWorkRegistry();
     let sweeping = null;
+    // Set as close() begins, before its first wait; the sweep stops then too.
+    let closeCalled = false;
     let hostWorkStopped = null;
     // The agent asks which context requests were admitted through these records; the admission transaction and the journal they read are
     // opened below, before any request is served.
@@ -530,7 +492,7 @@ export async function startSellerHost(options) {
     const agent = await startup.step('agent', createSellerAgent({ effectSigner: signer, integritySigner: signer.integritySigner, readOnlyAnswerSigner: signer.readOnlyAnswerSigner, effectBoundary, listing, observeDemosTransfer,
       afterPaymentObservation, now, durableDirectory: join(dataDirectory, 'seller'), jobSlotReleased: store.jobSlotReleased, closedBootstrapGate, agreementAnchor, nativeArtifactAnchor: artifact.anchor, deliverableProducer, buyerAccess,
       ...evidencePair, demDeliveryContext, nativeDemDelivery, railAuthority, sessionAdmission, challengeLedger: store.challenges, resumeDeliverableCreate, deliveryEvidenceEnabled, deliverySchemaVerifier, maxJobs, vetMode: KIT_TP1_VET_MODE,
-      contextRequest: records.exactRequest, receiptFeeCeilings }), (made) => {
+      contextRequest: records.exactRequest, receiptFeeCeilings, commitOnSignature }), (made) => {
       ownership.adopt('agent', () => made.close());
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
@@ -572,6 +534,7 @@ export async function startSellerHost(options) {
       kit_journal_accounting_mismatch: () => reconciliation.ready !== true,
       // Runs the slot retirement first, unless a store transaction is open.
       kit_capacity_drain: () => !admission.fitsNewPurchase(),
+      deployment_record_ending: () => !(now() <= newOrdersUntil),
       kit_operation_guard_off: () => !kitOperationAdmitted(),
     });
     const hostReady = () => readiness.current().ready;
@@ -590,9 +553,10 @@ export async function startSellerHost(options) {
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
-    // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and
-    // answer reads the wallet session's current connection again through it, and opens under its own bootstrap scope.
-    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: false, signedListing, readCommitmentReceipt, capacity, reservations, completion });
+    // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and answer reads the
+    // wallet session's connection again through it, under its own bootstrap scope, and reads authority fresh through `binding` (at most 10,000 ms for each
+    // read, `tp1_authority_timeout`). A delegated host's requests all come from its own dispatched commands, each signed under the buyer's delegation, so it requires one.
+    const wire = createWireContext({ binding, tp1Network: { connection: stages.local }, bootstrap: stages.bootstrap, signer, effectBoundary, store, journal, ready: hostReady, stopped: isStopped, now, agent, requireDelegation: delegatedKey !== null, signedListing, readCommitmentReceipt, capacity, reservations, completion });
     // The discovery document is signed through the read-only role and cached; its closer runs on a failed start and in close().
     const discovery = createDiscoveryPublisher({ seller: signer.claim, readSigner: wire.readSigner, binding, local: stages.local, publicOrigin: listenerPolicy.publicOrigin,
       listingPin: agent.listingPin, readiness, now, monotonicNow: () => performance.now() });
@@ -602,9 +566,8 @@ export async function startSellerHost(options) {
     // The route binds the provider's retained-scope reader once, as it is built, before any request or provider work.
     const explicitResume = createExplicitResume({ wire, ledger: resumeProofs });
     const contextRoute = createWireSellerContextRoute({ listing, wire, store, ledger: store.challenges, admissionTransaction: admission, coordinator: reservations, capacity, provider, assertBuyerAccess,
-      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume });
-    // The challenge route serves the challenge on the wire and names the paths; the wire route serves the context step.
-    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess }), ...contextRoute };
+      knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
+    const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
@@ -612,6 +575,27 @@ export async function startSellerHost(options) {
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
+    // The delegated session keys' lease ends when close() is called, the lock is lost, or KILL or a stop request is seen.
+    const custodyOptions = { store, lockHeld: lock.held, stopped: isStopped, closing: () => closeCalled || phases.phase() === 'closed', now,
+      encryptionKey: delegatedKey?.bytes, seller: sellerClaim, listingPin: sellerListingPin };
+    const custody = delegatedKey === null ? null : openDelegatedCustody(custodyOptions);
+    if (custody !== null) sweepDelegatedKeysAtStartup(custody.sessions, isStopped);
+    const retireNow = (jobId) => {
+      if (typeof jobId !== 'string' || !isCanonicalJobId(jobId)) throw new SellerTransportError('seller_session_request_invalid', 400);
+      const stop = readStopPredicate(() => custodyOptions.closing() || custodyOptions.stopped());
+      if (stop.stopped) throw new SellerTransportError('seller_stopped', 503, stop.cause === null ? undefined : { cause: stop.cause });
+      if (custody.internals.readSession(jobId) === null) throw new SellerTransportError('seller_session_unknown_job', 404);
+      return custody.internals.reportRetirement(jobId, now());
+    };
+    // The session routes and the command path are mounted only with delegated custody, over the one session store and the one
+    // capability store made from the custody's handle; bootstrap runs its context challenge through the host's own challenge route.
+    const sessionStore = custody === null ? null : deferredStore(() => sellerSessionStore(custody.internals));
+    const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
+    const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
+      internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
+      capabilityStore, commitOnSignature, newOrdersUntil });
+    // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
+    if (beforeListen !== undefined) await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
     // The state directories and the new transport database entry are durable
     // before listen permits an answer. SQLite's FULL synchronous mode syncs the
     // database file, not the directory entry naming it, so an answer sent before
@@ -623,8 +607,24 @@ export async function startSellerHost(options) {
     await startup.step('directory-sync', DURABLE_SYNC.directory(dataDirectory));
     // The commit answer's signed CREATE comes only from the seller's own anchor journal, never from the caller.
     const publicSignedCreates = publishSignedCreates ? publicSignedCreatesFor(artifact.anchor) : null;
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, publicSignedCreates, now, explicitResume,
-      publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+    // A delegated host refuses direct Base requests and mounts the command route over its command path, which dispatches to the
+    // state, buyer-copy and context routes. Its internal requests are signed only under its own endpoint proof: the discovery document it
+    // serves, verified against its Listing, with the same custody handle and lease the command path holds.
+    const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
+      readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
+    // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
+    let delegatedCommands = null;
+    if (custody !== null) {
+      const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
+        admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
+      const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
+        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
+      delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
+    }
+    const hostClosing = () => closeCalled || phases.phase() === 'closed';
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
+      delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
+    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
@@ -640,18 +640,15 @@ export async function startSellerHost(options) {
     const connections = trackConnections(server, { closingGate: () => closingGate, onOwedChange: checkIdle });
     ownership.adopt('listener', connections.closeServer);
     Object.assign(server, { headersTimeout: TIMEOUTS.headersTimeout, requestTimeout: TIMEOUTS.requestTimeout, keepAliveTimeout: TIMEOUTS.keepAliveTimeout, maxHeadersCount: MAX_HEADERS_COUNT });
-    await startup.step('listen', new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen({ host: listenerPolicy.host, port: listenerPolicy.port, exclusive: true }, () => { server.off('error', reject); resolve(); });
-    }));
+    await startup.step('listen', listenOrRefuse(server, listenerPolicy));
     // An abort that arrived as the listen resolved: the abort branch below cleans up instead of returning a running host.
     if (startup.aborted()) throw new Error('startup aborted after listen');
-    // Unfinished context rows are swept again while the host runs, one sweep at a time, and the units of purchases whose session has ended
-    // or been abandoned are given back. A sweep that cannot finish a row records its cause on that row and a later sweep tries again, so a
-    // failed pass has nothing more to report here.
+    finishOpenPayments();
+    // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
       sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
-        .finally(() => { sweeping = null; });
+        .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
+      finishOpenPayments();
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first
@@ -678,7 +675,7 @@ export async function startSellerHost(options) {
     // rejects with an AggregateError whose `pending` names what is still held.
     const { drain, close, idle } = phases.serve({ markDraining: () => discovery.serve(), endApprovalWaits: () => { if (productionPort) session.endApprovalWaits(); },
       endUnstarted: () => connections.endUnstarted(), endIdle: () => connections.endIdle(), servingWindow, setClosingGate,
-      stopSweep: () => clearInterval(sweepTimer), stopAccepting: () => connections.closeServer(), backgroundWork: stopHostWork });
+      stopSweep: () => { closeCalled = true; clearInterval(sweepTimer); }, stopAccepting: () => connections.closeServer(), backgroundWork: stopHostWork });
     return Object.freeze({
       url: `${listenerPolicy.mode === 'tls' ? 'https' : 'http'}://${listenerPolicy.host.includes(':') ? `[${listenerPolicy.host}]` : listenerPolicy.host}:${server.address().port}`,
       publicOrigin: listenerPolicy.publicOrigin,
@@ -689,8 +686,11 @@ export async function startSellerHost(options) {
       close,
       idle,
       phase: phases.phase,
+      ...(custody === null ? {} : { sessions: Object.freeze({ ...custody.sessions, retireNow }) }),
     });
   } catch (error) {
+    // No host is returned, so nothing uses the key copy again.
+    delegatedKey?.zero();
     // An aborted start answers with its cleanup's outcome: host_start_aborted, or host_start_unsettled with the lock kept.
     if (startup.aborted()) throw await startup.settle();
     // A refused lock opened nothing.

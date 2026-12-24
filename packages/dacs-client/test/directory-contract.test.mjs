@@ -6,16 +6,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { contentHash, encodeAddressSegment, signedBytes } from '@kynesyslabs/dacs';
-import { createDirectoryClient } from '../src/dacs/directory.mjs';
-import { createListingVerifier } from '../src/dacs/verification.mjs';
-import { createBuyerChainReadback } from '../src/dacs/buyer-chain-readback.mjs';
-import { DemosSr2Error } from '../src/dacs/demos-sr2-adapter.mjs';
-import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
-import { addressForClaim } from '../src/signatures.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
-import { fixtureListing, fixtureLocator } from './fixtures/listings.mjs';
-import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createDirectoryClient } = await import('../src/dacs/directory.mjs');
+const { createListingVerifier } = await import('../src/dacs/verification.mjs');
+const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
+const { DemosSr2Error } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
+const { addressForClaim } = await import('../src/signatures.mjs');
+const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
+const { fixtureListing, fixtureLocator } = await import('./fixtures/listings.mjs');
+const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
+const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 
 const contract = JSON.parse(readFileSync(new URL('./fixtures/directory-contract-c02.json', import.meta.url)));
 const CHECKED_AT = Date.UTC(2026, 2, 1);
@@ -105,8 +110,8 @@ const checkNamed = (result, name) => result.checks.find((check) => check.name ==
 
 // The Directory and chain checks all pass and the Standard reader gets past
 // its signature, validity and revocation steps. It then stops at step 8, the
-// rail step, because the client has no authenticated rail resolution yet, and
-// the purchase-support check holds for the same reason.
+// rail step, because purchase actions are held here, and the purchase-support
+// check holds for the same reason.
 function assertReachesRailAdmission(w, result) {
   assert.deepEqual(failedChecks(result), ['standard-reader-verified', RAIL_CHECK]);
   assert.match(checkNamed(result, 'standard-reader-verified').detail, /step 8: malformed-rail-authority/);

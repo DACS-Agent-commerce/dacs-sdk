@@ -10,17 +10,26 @@ import { QUALIFICATION_OPERATIONS } from "../../packages/dacs-seller/src/devnet-
 import { PINNED_ACCEPTANCE_NPM_VERSION } from "../../scripts/publish-exact-local-registry.mjs";
 import {
   CONSUME_RECEIPT_LOCK_MAX_BYTES, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES, QualificationManifestError,
-  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity, lockEntryName,
-  validateQualificationManifest,
+  REQUIRED_QUALIFICATION_RESULTS, admitConsumedGraphs, admitQualifiedRelease, admittedArchivesOf, assertFinalInstallGraph, dependencyGraphIdentity,
+  lockEntryName, readQualificationLock, validateQualificationManifest,
 } from "../../scripts/qualification-manifest.mjs";
-import { runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
+import { credentialFreeNpmEnvironment, runReleaseCommand, withoutCredentials } from "../../scripts/release-command.mjs";
 import { packages } from "../../scripts/release-checks.mjs";
+import { consumerPackages, externalPeers } from "../../scripts/release-consumer-commands.mjs";
+import { assertFinalInstallLock, finalInstallRecipe } from "../../scripts/release-install-recipe.mjs";
 import { registryClosureOf, startLoopbackNpmRegistry } from "./fixtures/loopback-npm-registry.mjs";
+import { createConsumeIntegrationWorld, installedEntries, mutatedScriptModule } from "./fixtures/release-consume-integration.mjs";
+import { RELEASE_SET_TEST_TIMEOUT_MS, releaseFixture, releaseSet } from "./fixtures/release-set-harness.mjs";
+import { admissionFixture } from "./helpers/release-admission-fixture.mjs";
 
 const REPOSITORY = fileURLToPath(new URL("../../", import.meta.url));
 const MODULE_PATH = join(REPOSITORY, "scripts", "qualification-manifest.mjs");
 const INSTALL_SECONDS = 900;
-const VERSION = "0.1.0-alpha.1";
+// The publisher's final-install deadline (its own constant in scripts/publish-release-set.mjs is not exported).
+const FINAL_INSTALL_SECONDS = 300;
+// Two real installs, a real native build from headers and a real final registry install.
+const CONSUME_INTEGRATION_TIMEOUT_MS = 1_500_000;
+const VERSION = "0.1.0-alpha.2";
 const TEST_RUN_KINDS = ["r1", "r2", "plugin-regression:http-mcp", "plugin-regression:stdio"];
 const SDK_NAMES = packages.map(({ name }) => name);
 const EDGE_MAPS = ["dependencies", "optionalDependencies", "peerDependencies"];
@@ -165,16 +174,23 @@ async function generateLocks() {
     const archiveForm = await install(join(work, "archive", "consumer"), files, "cache-archive");
     const registryForm = await install(join(work, "registry", "consumer"), registrySpecs, "cache-registry");
     const otherParent = await install(join(work, "elsewhere", "nested", "consumer"), files, "cache-elsewhere");
-    // The two installs of strict consume (scripts/release-checks.mjs consume) and the publisher's final registry install
-    // (scripts/release-install-recipe.mjs finalInstallRecipe), with the external peers the five declare.
-    const peers = [...new Set(archives.flatMap(({ manifest }) => Object.entries(manifest.peerDependencies ?? {})
-      .filter(([name]) => !SDK_NAMES.includes(name)).map(([name, range]) => `${name}@${range}`)))].sort();
-    const native = `better-sqlite3@${archives.find(({ manifest }) => manifest.name === "@kynesyslabs/dacs-node").manifest.optionalDependencies["better-sqlite3"]}`;
-    const strictConsumer = join(work, "strict", "consumer");
-    const strictWithoutNative = await install(strictConsumer, ["--omit=optional", ...files, ...peers], "cache-strict");
-    await npmInstall(strictConsumer, ["--omit=optional", "--save-exact", native], "cache-strict");
-    const strictWithNative = await lockOf(strictConsumer);
-    const finalInstall = await install(join(work, "final", "consumer"), ["--omit=optional", ...registrySpecs, ...peers], "cache-final");
+    // Strict consume's two installs (scripts/release-checks.mjs consume): core, dacs-node and the client with their
+    // peers, and all five from the archive form of the final install recipe; and the publisher's final registry install,
+    // the registry form of the same recipe.
+    const artifacts = archives.map(({ manifest }) => ({ manifest }));
+    const plain = consumerPackages(artifacts, "without-native").map(({ manifest }) => manifest.name);
+    const plainPeers = externalPeers(consumerPackages(artifacts, "without-native"), SDK_NAMES);
+    const recipeInstall = async (consumer, targets, source, cache) => {
+      const { args } = finalInstallRecipe(archives.map(({ manifest }) => manifest), targets, { cache: join(work, cache), source });
+      await mkdir(consumer, { recursive: true });
+      await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "qualification-consumer", version: "1.0.0", private: true }));
+      await run("npm", [...args, "--registry", registry.url], consumer, join(work, cache));
+      return lockOf(consumer);
+    };
+    const strictWithoutNative = await install(join(work, "strict-without-native", "consumer"),
+      ["--omit=optional", ...archives.filter(({ manifest }) => plain.includes(manifest.name)).map(({ path }) => path), ...plainPeers], "cache-strict-without");
+    const strictWithNative = await recipeInstall(join(work, "strict-with-native", "consumer"), files, "archive", "cache-strict-with");
+    const finalInstall = await recipeInstall(join(work, "final", "consumer"), registrySpecs, "registry", "cache-final");
     return {
       registryUrl: registry.url,
       admitted: archives.map(({ manifest, bytes }) => ({ name: manifest.name, version: manifest.version, integrity: sha512Integrity(bytes) })),
@@ -186,9 +202,9 @@ async function generateLocks() {
   } finally { await registry.close(); }
 }
 
-/** A validated manifest whose packages and consume graphs are those of the generated locks. */
-async function manifestForLocks({ withoutNative, withNative }) {
-  const { admitted } = await npmGeneratedLocks();
+/** A validated manifest whose packages are `admitted` (by default the generated locks' archives) and whose consume graphs are those of the locks. */
+async function manifestForLocks({ withoutNative, withNative }, given) {
+  const admitted = given ?? (await npmGeneratedLocks()).admitted;
   const manifest = validManifest();
   manifest.packages.forEach((entry, index) => Object.assign(entry, { version: admitted[index].version, integrity: admitted[index].integrity }));
   manifest.dependencyGraphs["consume:without-native"] = dependencyGraphIdentity(withoutNative, admitted);
@@ -304,29 +320,99 @@ test("two matching regular strict-consume receipt locks are admitted", async () 
   });
 });
 
-test("a real final registry install of the five, with optional dependencies omitted, has the graph of the real strict-consume receipt without the native dependency, and the final-install check admits it", async () => {
+test("a real final registry install of the five, with optional dependencies omitted, has the graph of the real five-package strict-consume install, and the final-install check admits it", async () => {
   const { admitted, strictWithoutNative, strictWithNative, finalInstall } = await npmGeneratedLocks();
   const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative: strictWithNative });
   const receiptsDirectory = await writeReceipts({ "without-native": strictWithoutNative, "with-native": strictWithNative });
   await admitConsumedGraphs({ manifest, receiptsDirectory });
-  assert.equal(dependencyGraphIdentity(finalInstall, admitted), dependencyGraphIdentity(strictWithoutNative, admitted));
-  assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), manifest.dependencyGraphs["consume:without-native"]);
+  assert.equal(dependencyGraphIdentity(finalInstall, admitted), dependencyGraphIdentity(strictWithNative, admitted));
+  assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), manifest.dependencyGraphs["consume:with-native"]);
 });
 
-test("when the native step gives consume:with-native another graph, the final-install check admits the real final install and refuses a lock with the with-native graph", async () => {
-  const { strictWithoutNative, finalInstall } = await npmGeneratedLocks();
-  // npm clears `optional` on a package the native step makes a root dependency.
-  const withNative = clone(strictWithoutNative);
-  delete withNative.packages[externalLocation(withNative, (entry) => entry.optional === true)].optional;
-  const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative });
-  const expected = manifest.dependencyGraphs["consume:without-native"];
-  assert.notEqual(manifest.dependencyGraphs["consume:with-native"], expected);
+test("the final-install check refuses a lock with the graph of the three-package install, where the driver is only an omitted optional entry", async () => {
+  const { strictWithoutNative, strictWithNative, finalInstall } = await npmGeneratedLocks();
+  const manifest = await manifestForLocks({ withoutNative: strictWithoutNative, withNative: strictWithNative });
+  const expected = manifest.dependencyGraphs["consume:with-native"];
+  assert.notEqual(manifest.dependencyGraphs["consume:without-native"], expected);
+  assert.equal(strictWithoutNative.packages["node_modules/better-sqlite3"].optional, true);
+  assert.equal(strictWithoutNative.packages["node_modules/@kynesyslabs/dacs-seller"], undefined);
+  assert.equal(strictWithNative.packages["node_modules/better-sqlite3"].optional, undefined, "the seller's driver is installed");
   assert.equal(assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(finalInstall)) }), expected);
-  assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(withNative)) }), (error) => {
+  assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(strictWithoutNative)) }), (error) => {
     assert.equal(error.code, "qualification_dependency_graph_changed");
-    assert.deepEqual(error.detail, { graph: "consume:without-native", expected, observed: manifest.dependencyGraphs["consume:with-native"] });
+    assert.deepEqual(error.detail, { graph: "consume:with-native", expected, observed: manifest.dependencyGraphs["consume:without-native"] });
     return true;
   });
+});
+
+const requestedPaths = (requests) => new Set(requests.map(({ path }) => decodeURIComponent(new URL(path, "http://127.0.0.1/").pathname)));
+const resolvedPath = (resolved) => decodeURIComponent(new URL(resolved).pathname);
+
+// Every entry npm installs, apart from the admitted packages, resolves to the public registry.
+function assertRegistryResolutions(lock, admitted, label) {
+  for (const [location, { resolved }] of installedEntries(lock, admitted)) {
+    assert.ok(typeof resolved === "string" && resolved.startsWith("https://registry.npmjs.org/"), `${label}: ${location} resolves to ${resolved}`);
+  }
+}
+
+test("a real final registry install matches the five-package consume receipt and refuses the three-package graph", { timeout: CONSUME_INTEGRATION_TIMEOUT_MS }, async () => {
+  const directory = await temporaryDirectory("release-consume-integration-");
+  const world = await createConsumeIntegrationWorld(directory);
+  try {
+    await world.consume(join(directory, "consume-scratch"), join(directory, "receipts"));
+    const { graphs, lockBytes: receiptBytes } = await world.receiptGraphs(join(directory, "receipts"));
+    const [withoutNative, withNative] = ["consume:without-native", "consume:with-native"].map((graph) => JSON.parse(receiptBytes[graph].toString("utf8")));
+    const manifest = await manifestForLocks({ withoutNative, withNative }, world.admitted);
+    for (const [graph, identity] of Object.entries(graphs)) assert.equal(manifest.dependencyGraphs[graph], identity);
+
+    // The publisher's final registry install: its consumer manifest, recipe, environment and deadline.
+    const consumer = join(directory, "final", "consumer");
+    await mkdir(consumer, { recursive: true });
+    await writeFile(join(consumer, "package.json"), JSON.stringify({ name: "dacs-final-install", version: "1.0.0", private: true }));
+    const recipe = finalInstallRecipe(world.manifests, world.admitted.map(({ name, version }) => `${name}@${version}`),
+      { cache: join(directory, "final", "npm-cache"), source: "registry" });
+    const installed = await world.withEnvironment(() => runReleaseCommand("npm", recipe.args,
+      { cwd: consumer, env: credentialFreeNpmEnvironment(process.env), seconds: FINAL_INSTALL_SECONDS }));
+    assert.deepEqual([installed.exitCode, installed.signal, installed.timedOut, installed.cause], [0, null, false, undefined], installed.stderr.slice(-4000));
+    const lockBytes = await readQualificationLock(join(consumer, "package-lock.json"));
+    const finalLock = JSON.parse(lockBytes.toString("utf8"));
+
+    const npmCalls = world.takeNpmCalls().filter((args) => args[0] !== "--version");
+    assert.deepEqual(npmCalls.map((args) => args[0]), ["install", "install", "rebuild", "install"]);
+    assert.deepEqual(npmCalls[3], recipe.args);
+    const requested = requestedPaths(await world.takeRequests());
+    for (const { name, version } of world.admitted) {
+      assert.ok(requested.has(`/${name}`), `the packument of ${name} was requested`);
+      assert.ok(requested.has(`/${name}/-/${name.split("/").pop()}-${version}.tgz`), `the canonical tarball of ${name} was requested`);
+    }
+    for (const [location, { resolved }] of installedEntries(finalLock, world.admitted)) {
+      assert.ok(requested.has(resolvedPath(resolved)), `${location}: ${resolved} was requested`);
+    }
+    assert.deepEqual(await world.failures(), []);
+    assertRegistryResolutions(finalLock, world.admitted, "final install");
+    assertRegistryResolutions(withoutNative, world.admitted, "without-native receipt");
+    assertRegistryResolutions(withNative, world.admitted, "with-native receipt");
+
+    const expected = graphs["consume:with-native"];
+    assert.equal(assertFinalInstallLock({ lockBytes, recipe, archives: world.admitted }), expected);
+    assert.equal(dependencyGraphIdentity(finalLock, world.admitted), expected);
+    assert.notEqual(expected, graphs["consume:without-native"]);
+    const finalGraphIsFivePackage = (assertGraph) => {
+      assert.equal(assertGraph({ manifest, lockBytes }), expected);
+      assert.notEqual(expected, graphs["consume:without-native"]);
+    };
+    finalGraphIsFivePackage(assertFinalInstallGraph);
+    assert.throws(() => assertFinalInstallGraph({ manifest, lockBytes: receiptBytes["consume:without-native"] }), (error) => {
+      assert.ok(error instanceof QualificationManifestError);
+      assert.equal(error.code, "qualification_dependency_graph_changed");
+      assert.deepEqual(error.detail, { graph: "consume:with-native", expected, observed: graphs["consume:without-native"] });
+      return true;
+    });
+
+    // A copy of the check that compares with the three-package graph fails the same positive assertion.
+    const copied = await mutatedScriptModule(directory, "qualification-manifest.mjs", 'const graph = "consume:with-native"', 'const graph = "consume:without-native"');
+    assert.throws(() => finalGraphIsFivePackage(copied.assertFinalInstallGraph));
+  } finally { await world.close(); }
 });
 
 test("a result whose contentSha256 does not hash its embedded record, or whose record's status or bindings disagree with the manifest's identities, is refused", () => {
@@ -397,7 +483,7 @@ test("table-driven identity mutations change one retained field at a time: locat
   const base = dependencyGraphIdentity(archiveForm, admitted);
   const manifest = await manifestForLocks({ withoutNative: archiveForm, withNative: registryForm });
   const finalGraph = (lock) => assertFinalInstallGraph({ manifest, lockBytes: Buffer.from(JSON.stringify(lock)) });
-  assert.equal(finalGraph(archiveForm), base, "the unchanged archive-form graph is the qualified without-native graph");
+  assert.equal(finalGraph(archiveForm), base, "the unchanged archive-form graph is the qualified with-native graph, which the registry form gave");
   const external = externalLocation(archiveForm);
   const mutations = {
     location: (lock) => {
@@ -429,7 +515,7 @@ test("table-driven identity mutations change one retained field at a time: locat
     assert.notEqual(observed, base, name);
     assert.throws(() => finalGraph(lock), (error) => {
       assert.ok(error instanceof QualificationManifestError && error.code === "qualification_dependency_graph_changed", `${name}: ${error}`);
-      assert.deepEqual(error.detail, { graph: "consume:without-native", expected: base, observed }, name);
+      assert.deepEqual(error.detail, { graph: "consume:with-native", expected: base, observed }, name);
       return error.message.includes(base) && error.message.includes(observed);
     }, name);
     const receiptsDirectory = await writeReceipts({ "without-native": lock, "with-native": registryForm });
@@ -865,5 +951,41 @@ test("the loopback registry answers a path with an invalid percent-escape 404, n
     assert.deepEqual(registry.failures, []);
   } finally {
     await registry.close();
+  }
+});
+
+test("release admission admits the normalized SBOMs a strict release set writes, and refuses a wrong subject SHA-512, npm's synthetic root or a changed SBOM byte", { timeout: RELEASE_SET_TEST_TIMEOUT_MS }, async () => {
+  const run = releaseSet(releaseFixture(), { strict: true });
+  assert.equal(run.status, 0, run.output);
+  const written = Object.fromEntries(await Promise.all(SDK_NAMES.map(async (name) => {
+    const record = run.provenance.packages[name];
+    return [name, { record, archive: await readFile(join(run.outputDirectory, record.filename)), sbom: await readFile(join(run.outputDirectory, record.sbom)) }];
+  })));
+  // Admission inputs around the written archives and SBOMs; the fixture derives every digest and the manifest from them.
+  const inputsWith = ({ edit = () => {}, tamper } = {}) => admissionFixture({ tamper, edit: (pieces) => {
+    for (const name of SDK_NAMES) {
+      pieces.archives[name].bytes = written[name].archive;
+      pieces.sboms[name] = JSON.parse(written[name].sbom.toString("utf8"));
+    }
+    edit(pieces);
+  } });
+  const admit = (inputs) => admitQualifiedRelease({ ...inputs, readNodeBuild: async () => inputs.manifest.node, deadlineMs: 10_000 });
+  const inputs = inputsWith();
+  for (const name of SDK_NAMES) {
+    assert.ok(inputs.sbomFiles[name].equals(written[name].sbom), `${name} SBOM is admitted as written`);
+    for (const field of ["sha256", "integrity", "sbomSha256", "sbomSubjectSha512"]) {
+      assert.equal(inputs.provenance.packages[name][field], written[name].record[field], `${name} ${field}`);
+    }
+  }
+  assert.deepEqual(await admit(inputs), { ok: true });
+  const [core] = SDK_NAMES;
+  const refusals = {
+    "a wrong subject SHA-512": inputsWith({ edit: (pieces) => { pieces.sboms[core].metadata.component.hashes[0].content = "ab".repeat(64); } }),
+    "npm's synthetic root": inputsWith({ edit: (pieces) => { pieces.sboms[core].metadata.component.name = "sbom-core"; } }),
+    "a changed SBOM byte": inputsWith({ tamper: (set) => { set.sbomFiles[core] = Buffer.from(set.sbomFiles[core]); set.sbomFiles[core][0] ^= 1; } }),
+  };
+  for (const [label, refused] of Object.entries(refusals)) {
+    const result = await admit(refused);
+    assert.deepEqual([result.ok, result.codes], [false, ["qualification_sbom_changed"]], label);
   }
 });

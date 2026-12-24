@@ -1,5 +1,5 @@
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
-import { logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
+import { assertListingFitsStorage, logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { LISTING_RESUME_ACTION } from './artifact-anchor.mjs';
@@ -34,9 +34,11 @@ function sameSignedTransaction(signedTransaction, signedProjection) {
 /**
  * Reads `listing` back at `logicalAddress` through `reader` (a passive Listing reader) and accepts it only as the same signed
  * Listing in its seller's finalized, established CREATE. `expectedReference` (`{ nativeAddress, transactionRef }`) and
- * `signedProjection`, when not null, must match what the chain holds. Returns `{ reference, receipt, signedProjection }`.
+ * `signedProjection`, when not null, must match what the chain holds. Returns `{ reference, receipt, signedProjection }`, with
+ * the signed CREATE that proved the Listing when `signedProjection` was null.
  * Throws OperationError `listing_publication_unconfirmed` with `detail` `listing-invalid`, `read-failed` (the read's error as
- * `cause`), `absent`, `not-final`, `mismatch` or `reference-differs`. It writes nothing and never runs recovery.
+ * `cause`), `reference-block-unproven` (the same, when the node does not prove the signed CREATE's reference block), `absent`,
+ * `not-final`, `mismatch` or `reference-differs`. It writes nothing and never runs recovery.
  */
 export async function authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference, signedProjection }) {
   const writer = listing?.seller?.identity?.presentedBy;
@@ -44,7 +46,7 @@ export async function authenticatedListingReadback({ reader, logicalAddress, lis
   let answer;
   try {
     answer = await reader.readPublishedListing({ logicalAddress, writer, signedProjection: signedProjection ?? undefined, nativeAddress: expectedReference?.nativeAddress });
-  } catch (cause) { throw unconfirmed('read-failed', cause); }
+  } catch (cause) { throw unconfirmed(cause?.observation === 'reference-block-unproven' ? cause.observation : 'read-failed', cause); }
   const receipt = answer?.receipt;
   if (answer?.status !== 'present' || !isAnchorReceipt(receipt)) throw unconfirmed('absent');
   if (receipt.state !== 'finalized' || receipt.observationDisposition !== 'established') throw unconfirmed('not-final');
@@ -53,7 +55,7 @@ export async function authenticatedListingReadback({ reader, logicalAddress, lis
   if (expectedReference !== null && (receipt.nativeAddress !== expectedReference.nativeAddress
       || canonicalize(receipt.transactionRef) !== canonicalize(expectedReference.transactionRef))) throw unconfirmed('reference-differs');
   if (signedProjection !== null && !sameSignedTransaction(answer.demosEvidence?.signedTransaction, signedProjection)) throw unconfirmed('mismatch');
-  return { reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, receipt, signedProjection };
+  return { reference: { nativeAddress: receipt.nativeAddress, transactionRef: receipt.transactionRef }, receipt, signedProjection: signedProjection ?? answer.signedProjection };
 }
 
 /**
@@ -77,7 +79,9 @@ export async function authenticatedListingReceipt({anchor,logicalAddress,listing
  * resolves with its `readback` (`{ reference, receipt, signedProjection }`); without it, through `anchor.read`.
  * `currentAuthorization` (optional) replaces the operator stop check before the signature and in both passes. `earlyCheck`
  * (optional) replaces it at the checks made outside a pass's synchronous tail: at the start, around the signer call and before
- * the CREATE. Throws a TypeError for a missing option or a runCreate the kit did not issue.
+ * the CREATE. Throws a TypeError for a missing option or a runCreate the kit did not issue. The publication rejects
+ * `listing_too_large` (assertListingFitsStorage) for a Listing too large to store once signed, before it reads the history,
+ * signs, or calls the anchor.
  */
 export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,loadRailResolution,runCreate,reader=null,currentAuthorization:running=null,earlyCheck=null}) {
   const readMethod=reader===null?typeof anchor?.read:typeof reader.readPublishedListing;
@@ -86,14 +90,17 @@ export function createDevnetDemoListingPublisher({anchor,sign,scanOwnListings,lo
   if(running!==null && typeof running!=='function') throw new TypeError('currentAuthorization must be a function');
   if(earlyCheck!==null && typeof earlyCheck!=='function') throw new TypeError('earlyCheck must be a function');
   if(!isSellerCreatePass(runCreate)) throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
-  return async(draft)=>{
+  return async(callerDraft)=>{
     assertKitOperationAdmitted('createDevnetDemoListingPublisher');
     // This one publication's check: the signature's pass and the CREATE's pass ask it last before the signature and each
     // transmission, so a stop requested meanwhile signs and sends nothing more. A Listing has no job; its pass class is job-create.
     const currentAuthorization=running ?? runningAuthorization();
     const checkRunning=earlyCheck ?? running ?? assertRunning;
     checkRunning();
+    // The size check awaits, so it and the publication work on one copy that the caller cannot change meanwhile.
+    const draft=structuredClone(callerDraft);
     const seller=draft.seller.identity.presentedBy;
+    await assertListingFitsStorage(draft);
     let signedListing=null, readback=null;
     const publication=await publishListingCore(draft,{
       sign:async(bytes)=>{

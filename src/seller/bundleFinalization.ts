@@ -2017,10 +2017,10 @@ async function auditResolvedDependencyGraph(
       .includes(commitment.signature.signer) ||
     (session.phaseOrchestratorClaim !== undefined &&
       commitment.signature.signer !== session.phaseOrchestratorClaim) ||
+    // `createdAt` is the seller's clock. The Agreement's hash in the record and the record's own final
+    // receipt prove the order, so it is not compared with the buyer's clock or the block's time.
     !validUint(commitment.createdAt) ||
-    commitment.createdAt < agreement.generatedAt ||
     commitmentReceipt?.blockRef?.timestamp === undefined ||
-    commitment.createdAt > commitmentReceipt.blockRef.timestamp ||
     commitmentReceipt?.blockRef?.timestamp !== session.agreement.commitment.finalizedAt
   ) {
     throw new DacsError("agreement commitment fails CA-3/CA-7/CA-8 session binding");

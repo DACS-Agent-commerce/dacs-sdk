@@ -101,9 +101,9 @@ export function createDemosPublicChainReader({ rpcUrl, network, pinnedIdentity, 
     },
     readStorageProgram: (locator) => pinnedRead(undefined, () => reader.readStorageProgram(locator)),
     getAddressBalance: (address, options) => pinnedRead(undefined, () => reader.getAddressBalance(address, options)),
-    getTransactionFees: () => pinnedRead(undefined, () => reader.getTransactionFees()),
+    getTransactionFees: (options) => pinnedRead(undefined, () => reader.getTransactionFees(options)),
     networkIdentity: (options) => observePinnedIdentity(options?.signal),
-    getAddressNonce: (address) => pinnedRead(undefined, () => reader.getAddressNonce(address)),
+    getAddressNonce: (address, options) => pinnedRead(options?.signal, () => reader.getAddressNonce(address, options)),
     observePurchaseTransfer: (hash, options) => pinnedRead(options?.signal, async () => {
       const observation = await reader.observeTransfer(hash, options);
       return observation.status === 'included' ? { status: 'unavailable', reason: NO_SOURCE_REASON } : observation;

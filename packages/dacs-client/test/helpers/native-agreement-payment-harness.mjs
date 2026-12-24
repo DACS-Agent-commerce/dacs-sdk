@@ -114,7 +114,7 @@ export async function startNativeAgreementHarness({ enabled = true, now = () => 
     DACS_READBACK_CACHE: readbackCache, DACS_DIRECTORY_ORIGIN: directory.url, DACS_CHAIN_RPC_URL: chain.url, DACS_ALLOWED_REDIRECT_ORIGINS: CALLBACK_ORIGIN, DACS_LOG_LEVEL: 'debug', DACS_EMBEDDED_WALLET_WRITES: 'simulated-loopback', DACS_MAX_UNPAID_PURCHASES_PER_ACCOUNT: maxUnpaid, DACS_MAX_UNPAID_PURCHASES_PER_WALLET: maxUnpaid, ...env });
   let active = enabled, restarts = 0;
   const build = () => createApp({ config, now, logger: createLogger({ level: 'debug', sink: (line) => logs.push(line) }), dacsProtocol: { anchorUrl: anchors.url,
-    sellerEndpoint: (claim) => endpoints.get(claim) ?? null, browserAgreement: { journal }, sellerSr2Commitment: { commitmentSubstrate: 'fixture', publicProjection: true }, ...(active ? { nativeAgreementPayment: { enabled: true } } : {}) } });
+    browserAgreement: { journal }, sellerSr2Commitment: { commitmentSubstrate: 'fixture', publicProjection: true }, ...(active ? { nativeAgreementPayment: { enabled: true } } : {}) } });
   let app = await build(); server.on('request', (req, res) => app.app(req, res));
   return { origin, mcpUrl: `${origin}/mcp`, chain, sellerChainUrl: chain.url, directory, anchors, endpoints, config, logs, dataDir,
     get app() { return app; }, get journal() { return journal; }, restarts: () => restarts, onClose: (fn) => closers.push(fn),

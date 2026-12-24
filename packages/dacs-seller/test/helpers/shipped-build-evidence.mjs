@@ -5,7 +5,7 @@
 /** The recorded reviewed build: the seven fields a reviewed build entry holds. */
 export const RECORDED_REVIEWED_BUILD = Object.freeze({
   chainIdentity: 'd59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc',
-  reportedVersion: '0.9.9 RC',
+  reportedVersion: '0.9.8',
   commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9',
   artifactSha256: 'c75d2b327254e70152de16747760c78415199e47a1e440e16a3ed2f27f8ae5fb',
   dirty: true,

@@ -1,0 +1,346 @@
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readSync, unlinkSync, writeFileSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { admitRawJson } from "@kynesyslabs/dacs";
+import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
+import {
+  BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createBuyerHostInputs,
+  createCoordinateStore, createDelegatedPurchaseApprovalReader, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability,
+  createPaidSendAuthorizer, createProtocolPurchases, createPurchaseChallenges, createPurchaseOperations,
+  createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore, driveCompletedPublicPurchase,
+  openBuyerEnrollment, openChildApprovalStep,
+} from "@kynesyslabs/dacs-client";
+import { createAuthenticatedReceiptReader } from "@kynesyslabs/dacs-client/dacs/sr2-receipts";
+import { createBuyerProtocolInputs } from "@kynesyslabs/dacs-client/host/buyer-protocol-inputs";
+import { parseTrustedNodePin } from "@kynesyslabs/dacs-client/host/verified-enrollment-reader";
+import { createNodeTransportOwner, DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, openKeystoreWalletSession, passContext } from "@kynesyslabs/dacs-client/node-wallet";
+import { createDemosPublicChainReader } from "@kynesyslabs/dacs-client/substrate/demos";
+import { TP1_DELIVERY_SOURCE_OPTIONS } from "@kynesyslabs/dacs-client/wallet/devnet-delivery-transport";
+import { openDurableWalletJournal } from "@kynesyslabs/dacs-client/wallet/durable-journal";
+
+const PASSPHRASE_CHILD_FD = 3, APPROVAL_CHILD_FD = 4, PASSPHRASE_LIMIT = 1024;
+const CONFIG_LIMIT = 64 * 1024, INPUT_LIMIT = 16 * 1024, EVENT_LIMIT = 4096;
+const TWO_PROCESS_RUN_TIMEOUT_MS = 1_800_000, PAID_PASS_WINDOW_MS = 10_000, PURCHASE_CHALLENGE_TTL_MS = 300_000;
+const GAS_FEE_OS = 1_000_000_000n;
+const CLIENT_CONFIG_KEYS = ["buyerKeystorePath", "buyerAddress", "buyerPassphraseFd", "durableStoreDir",
+  "chainRpcOrigin", "directoryOrigin", "publicOrigin", "listingId", "trustedNode", "buyerMandateCapOs"];
+const PROTOCOL_INPUT_KEYS = ["authority", "sourceCapability", "nativePaymentEvidence", "demDeliveryContext",
+  "directory", "receiptFeeCeilings", "buyerMandateCapOs", "close", "nativeSellerCommitment", "buyerAccess"];
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const exact = (value, names) => record(value) && Object.keys(value).length === names.length && names.every(key => Object.hasOwn(value, key));
+const origin = value => typeof value === "string" && value.startsWith("https://") && new URL(value).origin === value;
+const hex = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+function refuse(code, cause) { throw Object.assign(new Error(code, { cause }), { code }); }
+// The composition errors raised while no stop was requested. A stop that arrives during their cleanup must not report them as a clean stop.
+const failedBeforeStop = new WeakSet();
+
+function childInput(raw) {
+  try {
+    const input = admitRawJson(Buffer.from(raw), { maxBytes: INPUT_LIMIT });
+    const { sellerOrigin, buyerPublicOrigin, pinnedIdentity, listing } = input;
+    if (exact(input, ["sellerOrigin", "buyerPublicOrigin", "pinnedIdentity", "listing"]) &&
+        origin(sellerOrigin) && origin(buyerPublicOrigin) && hex(pinnedIdentity) &&
+        exact(listing, ["listingId", "version", "seller", "contentHash", "endpoint", "provenance"]) &&
+        listing.endpoint === sellerOrigin && Number.isSafeInteger(listing.version) && listing.version > 0) return input;
+  } catch (cause) { refuse("driver_input_invalid", cause); }
+  refuse("driver_input_invalid");
+}
+
+function readFile(path, limit) {
+  if (!lstatSync(path).isFile()) refuse("file_invalid");
+  const fd = openSync(path, "r");
+  try {
+    const bytes = Buffer.alloc(limit + 1);
+    return bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, 0));
+  } finally { closeSync(fd); }
+}
+
+function readClientConfig(path, input) {
+  try {
+    const config = admitRawJson(readFile(path, CONFIG_LIMIT), { maxBytes: CONFIG_LIMIT });
+    const { buyerPassphraseFd, buyerMandateCapOs, listingId, publicOrigin } = config;
+    parseTrustedNodePin(config.trustedNode);
+    if (exact(config, CLIENT_CONFIG_KEYS) && isAbsolute(config.buyerKeystorePath) && isAbsolute(config.durableStoreDir) &&
+        [config.chainRpcOrigin, config.directoryOrigin, publicOrigin].every(origin) && publicOrigin === input.buyerPublicOrigin &&
+        typeof listingId === "string" && listingId.length > 0 && listingId.length <= 256 && listingId === input.listing.listingId &&
+        typeof buyerPassphraseFd === "string" && /^[1-9]\d*$/.test(buyerPassphraseFd) && +buyerPassphraseFd >= 3 && +buyerPassphraseFd <= 1023 &&
+        typeof buyerMandateCapOs === "string" && /^[1-9]\d*$/.test(buyerMandateCapOs)) return config;
+  } catch (cause) { refuse("client_config_invalid", cause); }
+  refuse("client_config_invalid");
+}
+
+function readPassphrase() {
+  const bytes = Buffer.alloc(PASSPHRASE_LIMIT + 1);
+  try {
+    let count;
+    if (!fstatSync(PASSPHRASE_CHILD_FD).isFile()) refuse("passphrase_fd_missing");
+    try {
+      count = readSync(PASSPHRASE_CHILD_FD, bytes, 0, bytes.length, 0);
+    } finally { closeSync(PASSPHRASE_CHILD_FD); }
+    if (!count || count > PASSPHRASE_LIMIT) refuse("passphrase_invalid");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, count));
+  } catch (cause) {
+    refuse(["EBADF", "passphrase_fd_missing"].includes(cause.code) ? "passphrase_fd_missing" : "passphrase_invalid", cause);
+  } finally { bytes.fill(0); }
+}
+
+function createSecret(directory, path) {
+  const pending = path + "." + process.pid + "." + randomBytes(8).toString("hex") + ".tmp";
+  const fd = openSync(pending, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(fd, randomBytes(32).toString("hex"));
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    try { linkSync(pending, path); }
+    catch (error) { if (error.code !== "EEXIST") throw error; }
+  } finally { unlinkSync(pending); }
+  const parent = openSync(directory, "r");
+  try { fsyncSync(parent); } finally { closeSync(parent); }
+}
+
+function obtainHandoffSecret({ directory, db }) {
+  const path = join(directory, "handoff-secret");
+  if (!lstatSync(path, { throwIfNoEntry: false })) {
+    if (db.prepare("SELECT 1 FROM operations LIMIT 1").get()) refuse("handoff_secret_missing");
+    createSecret(directory, path);
+  }
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o7777) !== 0o600 || stat.size !== 64) refuse("handoff_secret_invalid");
+  const secret = readFile(path, 64).toString("utf8");
+  if (!hex(secret)) refuse("handoff_secret_invalid");
+  return secret;
+}
+
+function verifyHandoffSecret({ db, ops }) {
+  for (const { id } of db.prepare("SELECT id FROM operations ORDER BY created_at, id LIMIT 16").all()) {
+    if (!ops.getByHandoff(id, ops.handoffTokenFor(id))) refuse("handoff_secret_mismatch");
+  }
+}
+
+function recordingChain(reader, feeChain) {
+  const { network, pinnedIdentity, rpcOrigin, observer } = reader, log = [];
+  const wrapper = { network, pinnedIdentity, rpcOrigin, observer, reads: () => log.slice() };
+  Object.defineProperty(wrapper, "evidenceMode", { get: () => reader.evidenceMode, enumerable: true });
+  for (const method of ["readStorageProgram", "networkIdentity", "getAddressNonce", "getAddressBalance", "getTransactionFees",
+    "getTransaction", "findTransferAtNonce", "getIdentities", "observeTransfer", "observePurchaseTransfer", "observePassiveTransfer"]) {
+    if (feeChain && ["getTransactionFees", "getAddressBalance", "getAddressNonce"].includes(method)) {
+      wrapper[method] = feeChain[method];
+    } else if (typeof reader[method] === "function") wrapper[method] = (...args) => {
+      log.push({ method, args });
+      return reader[method](...args);
+    };
+  }
+  return Object.freeze(wrapper);
+}
+
+function deliveryFor(inputs, session, walletAgreement, listing) {
+  const receipts = createAuthenticatedReceiptReader({ rpcUrl: walletAgreement.rpcUrl, sourceCapability: inputs.sourceCapability });
+  async function readDelivery(input) {
+    if (typeof input?.logicalAddress !== "string" || !input.logicalAddress || !record(input.deliveryBinding)) {
+      return { status: "rejected", reason: "the delivery read scope differs" };
+    }
+    const answer = await receipts.read(input.logicalAddress, { expectedWriter: listing.seller, expectedArtifactKind: "Deliverable",
+      expectedDeliveryBinding: input.deliveryBinding, signedProjection: input.signedProjection });
+    return answer?.status === "present" ? { status: "present", artifact: answer.artifact, receipt: answer.receipt }
+      : { status: answer?.status ?? "indeterminate", reason: answer?.reason };
+  }
+  return createNativeDemDeliveryCapability({ authority: inputs.authority, binding: session.binding, submit: async () =>
+    ({ status: "rejected", reason: "the buyer publishes no seller delivery" }),
+    reconcile: readDelivery, read: readDelivery, verifyReceipt: receipts.verifyReceipt });
+}
+
+function paidAdapters({ session, owner, approval, stopped }) {
+  const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
+  // The purchase gives each paid write its own limit. The authorizer refuses a missing or unusable one before it asks the wallet,
+  // and the pass of a permit takes the limit that permit was approved with.
+  const limits = new WeakMap();
+  async function permitFor(wallet, request, feeCeilingOs) {
+    const permit = await authorizePaidSend(wallet, request, { feeCeilingOs });
+    limits.set(permit, feeCeilingOs);
+    return permit;
+  }
+  const authorizeForCall = (request, options) => permitFor(session.wallet, request, options?.feeCeilingOs);
+  const obtainPaidWritePermit = (request, members) => permitFor(members, request, members.feeCeilingOs);
+  async function refreshAuthority({ signal }) {
+    signal.throwIfAborted();
+    await assertTp1Binding(session.binding, owner.currentLocal());
+    signal.throwIfAborted();
+  }
+  async function sendInPass(view, args) {
+    const feeCeilingOs = limits.get(args[1].paidApproval);
+    if (feeCeilingOs === undefined) refuse("paid_write_limit_missing");
+    const fence = await owner.acquireConnectionFence();
+    try {
+      const pass = session.effectPass({ fence, context: passContext(), deadline: Date.now() + PAID_PASS_WINDOW_MS,
+        refreshAuthority, finalStop: stopped, synchronousChecks: [], feeCeilingOs });
+      return await session.runInEffectPass(pass, () => view.request(...args));
+    } finally { fence.release(); }
+  }
+  const paidView = view => Object.freeze({ ...view, request(...args) {
+    return args[0]?.method === "sendTransaction" && args[1]?.paidApproval ? sendInPass(view, args) : view.request(...args);
+  } });
+  const walletFactoryForBridge = options => paidView(session.walletFactory(options));
+  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletForCall: paidView(session.wallet) };
+}
+
+async function dispose(closers) {
+  let failure;
+  for (const close of closers.splice(0).reverse()) {
+    try { await close(); } catch (error) { failure ??= error; }
+  }
+  if (failure) throw failure;
+}
+
+/** Opens the installed buyer and returns its purchase inputs and close function. Rejects invalid files or refused admission. */
+export async function composeBuyer({ configPath, input, approval, stopped }) {
+  const config = readClientConfig(configPath, input);
+  let passphrase = readPassphrase();
+  const closers = [], close = () => dispose(closers);
+  const own = resource => { closers.push(() => resource.close()); return resource; };
+  try {
+    const { durableStoreDir: directory, buyerAddress, chainRpcOrigin, directoryOrigin, buyerMandateCapOs, trustedNode } = config;
+    const { listing, pinnedIdentity } = input, { listingId, version, contentHash } = listing;
+    const stat = lstatSync(directory, { throwIfNoEntry: false });
+    if (!stat?.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o022)) refuse("durable_store_invalid");
+    const db = own(new DatabaseSync(join(directory, "purchases.sqlite")));
+    db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+    db.exec(PURCHASE_STATE_SCHEMA);
+    const store = createSqlitePurchaseStore(), coordinates = createCoordinateStore({ db });
+    const accounts = createLocalPurchaseAccount({ db, store, wallet: buyerAddress });
+    const handoffSecret = obtainHandoffSecret({ directory, db });
+    const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: TWO_PROCESS_RUN_TIMEOUT_MS });
+    verifyHandoffSecret({ db, ops });
+    const path = join(directory, "wallet.journal");
+    const journal = own(openDurableWalletJournal({ path, mode: existsSync(path) ? "open" : "create" }));
+    const endpoint = chainRpcOrigin + "/", transportAuthority = BUYER_HOST_TRANSPORT_AUTHORITY;
+    const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS;
+    const enrollment = own(await openBuyerEnrollment({ endpoint, transportAuthority, claim: listing.seller,
+      listingPin: { listingId, version, contentHash }, trustedNode }));
+    const hostInputs = createBuyerHostInputs({ db, ops, selection: { listingId }, publicOrigin: config.publicOrigin,
+      feeCeilingOs, stopped, approval, enrollment });
+    if (hostInputs.transportAuthority !== transportAuthority) refuse("driver_input_missing");
+    const owner = own(createNodeTransportOwner({ endpoint, transportAuthority }));
+    const session = own(await openKeystoreWalletSession({ keystorePath: config.buyerKeystorePath, passphrase,
+      expectedAddress: buyerAddress, stopped, feeCeilingOs, journal, owner, identityRecord: TP1_APPROVED_IDENTITY_RECORD,
+      // The signed Agreement binds both publication declarations from the protocol source.
+      deliverySource: { ...TP1_DELIVERY_SOURCE_OPTIONS,
+        settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: "SettlementEvidence", phase: "pay-dem",
+          phaseIndex: 2, railId: "demos-native:DEM" },
+        deliveryPublication: { policy: DEVNET_DELIVERY_POLICY, artifactKind: "Deliverable", phase: "deliver-storage-program", phaseIndex: 3 } },
+      approve: hostInputs.approve, listings: hostInputs.listings, purchases: hostInputs.purchases,
+      participantImplementations: hostInputs.participantImplementations }));
+    passphrase = undefined;
+    function delegatedCommandsFor(operation) {
+      const endpoint = operation.state.protocol.listing?.seller?.publicEndpoint;
+      if (operation.terms.seller.claim !== listing.seller || operation.terms.protocol.sellerAgent !== input.sellerOrigin ||
+          endpoint !== listing.endpoint) refuse("seller_agent_changed");
+      return Object.freeze({ endpoint, approval: createDelegatedPurchaseApprovalReader({ db, accountId: accounts.accountId,
+        purchaseId: operation.id, binding: session.binding }) });
+    }
+    const inputs = await createBuyerProtocolInputs({ hostInputs, session, owner, journal, directoryOrigin, buyerMandateCapOs });
+    if (typeof inputs.close === "function") own(inputs);
+    const keys = Reflect.ownKeys(inputs);
+    if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
+    const adapters = paidAdapters({ session, owner, approval, stopped });
+    const admission = { binding: session.binding, currentLocal: owner.currentLocal };
+    const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
+    const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
+    const verifier = createListingVerifier({ admission, directory: inputs.directory, chain: feeChain });
+    const kind = TP1_CAPABILITIES.services.find(value => value === "fixed-text");
+    if (!kind) refuse("driver_input_missing");
+    const service = Object.freeze({ kind });
+    const walletAgreement = { sourceCapability: inputs.sourceCapability, network: inputs.sourceCapability.pins.network,
+      rpcUrl: inputs.sourceCapability.pins.endpoint, journal, walletFactory: adapters.walletFactoryForBridge,
+      obtainPaidWritePermit: adapters.obtainPaidWritePermit };
+    const sellerTransport = createSourceDemoSellerTransport({ authority: inputs.authority, binding: session.binding,
+      sessionPolicyFor: hostInputs.sessionPolicyFor, endpointProofFor: hostInputs.endpointProofFor,
+      effectBoundary: session.effectBoundary, delegatedCommandsFor });
+    const nativeDemDelivery = deliveryFor(inputs, session, walletAgreement, listing);
+    const common = { admission, db, ops, coordinates, store, stopped, chain, feeCeilingOs };
+    const protocolPurchases = createProtocolPurchases({ ...common, buyerAccess: inputs.buyerAccess,
+      receiptFeeCeilings: inputs.receiptFeeCeilings, buyerMandateCapOs: inputs.buyerMandateCapOs, listingVerifier: verifier,
+      service, dacsProtocol: { walletAgreement, nativeSellerCommitment: inputs.nativeSellerCommitment,
+        nativeAgreementPayment: inputs.sourceCapability, nativePaymentEvidence: inputs.nativePaymentEvidence,
+        sellerTransport, demDeliveryContext: inputs.demDeliveryContext, nativeDemDelivery } });
+    const challenges = createPurchaseChallenges({ db, store, origin: hostInputs.config.publicOrigin,
+      purpose: hostInputs.purposes.APPROVE_PURCHASE, ttlMs: PURCHASE_CHALLENGE_TTL_MS });
+    const purchaseService = createPurchaseService({ ...common, config: hostInputs.config, accounts, verifier, challenges,
+      protocol: protocolPurchases, purposes: hostInputs.purposes });
+    const purchase = { sellerOrigin: input.sellerOrigin, purchaseService, protocolPurchases, wallet: adapters.walletForCall,
+      chain, listing, accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend: adapters.authorizeForCall };
+    return { purchase, feeChain, session, owner, journal, ...adapters, close };
+  } catch (error) {
+    if (!stopped()) failedBeforeStop.add(error);
+    await close().catch(() => {});
+    throw error;
+  }
+}
+
+/** Returns the confirmed gas and component fees in OS, or null for incomplete or ambiguous evidence. */
+export function transactionFeeTotalOs(answer, hash, { expectedTotalOs } = {}) {
+  if (typeof answer?.hash !== "string" || typeof hash !== "string" || answer.hash.toLowerCase() !== hash.toLowerCase()) return null;
+  let total = GAS_FEE_OS, numeric = false;
+  for (const name of ["network_fee", "rpc_fee", "additional_fee"]) {
+    const value = answer.content?.transaction_fee?.[name];
+    if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)) numeric = true;
+    else if (typeof value !== "string" || !/^(0|[1-9]\d*)$/.test(value)) return null;
+    total += BigInt(value);
+  }
+  return numeric && total !== expectedTotalOs ? null : total.toString();
+}
+
+function emit(line) {
+  const json = JSON.stringify(line);
+  if (Buffer.byteLength(json) >= EVENT_LIMIT) refuse("driver_output_invalid");
+  process.stdout.write(json + "\n");
+}
+
+async function report({ jobId, transcript: { agreementCreateTxHash, paymentTxHash } }, chain) {
+  const expectedTotalOs = await chain.getTransactionFees().catch(() => null);
+  for (const [kind, hash] of [["agreement-create", agreementCreateTxHash], ["payment", paymentTxHash]]) {
+    const answer = await chain.getTransaction(hash).catch(() => null);
+    emit({ event: "paid-write", kind, hash, feeTotalOs: transactionFeeTotalOs(answer, hash, { expectedTotalOs }) });
+  }
+  emit({ outcome: "deliverable-verified", jobId, agreementCreateTxHash, paymentTxHash });
+}
+
+async function main() {
+  const input = childInput(process.argv[3]);
+  let flag = false, operationId = null, step, buyer, error;
+  const stopped = () => flag, stop = () => { flag = true; };
+  process.on("SIGTERM", stop).on("SIGINT", stop);
+  try {
+    step = openChildApprovalStep({ fd: APPROVAL_CHILD_FD, stopped });
+    buyer = await composeBuyer({ configPath: process.argv[2], input, approval: step.approval, stopped });
+    const { purchase, feeChain } = buyer, service = purchase.purchaseService;
+    purchase.purchaseService = Object.freeze({ ...service, async prepare(...args) {
+      const result = await service.prepare(...args);
+      const id = result.operation.id;
+      if (operationId === null) emit({ event: "operation", operationId: operationId = id });
+      else if (id !== operationId) refuse("operation_id_changed");
+      return result;
+    } });
+    if (Object.keys(purchase).length !== 9 || Object.values(purchase).some(value => value == null)) refuse("driver_input_missing");
+    const completed = await driveCompletedPublicPurchase(purchase);
+    await report(completed, feeChain);
+  } catch (cause) {
+    if (flag && !failedBeforeStop.has(cause)) emit({ event: "stopped", operationId });
+    else error = cause;
+  } finally {
+    try { await dispose([() => step?.close(), () => buyer?.close()]); } catch (cause) { error ??= cause; }
+    process.off("SIGTERM", stop).off("SIGINT", stop);
+  }
+  if (error) throw error;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) await main().catch(error => {
+  const name = error.code ?? error.message;
+  const code = /^[a-z][a-z0-9_]{0,80}$/.test(name) ? name : "driver_failed";
+  process.stderr.write(code + "\n");
+  emit({ event: "error", code });
+  // Something in the installed libraries can set process.exitCode back to 0 after this point, so the code is set as the process exits.
+  process.once("exit", () => { process.exitCode = code === "driver_input_invalid" ? 2 : 1; });
+});

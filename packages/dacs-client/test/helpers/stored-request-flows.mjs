@@ -1,87 +1,85 @@
-import * as moduleApi from 'node:module';
-import { sellerSessionDelegationSigningBytes } from '@kynesyslabs/dacs/wire';
-import { contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
-import { storedWorld, PATHS, bodyFor } from './stored-request-fixture.mjs';
-import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
-import { createSqlitePurchaseStore } from '../../src/seams/purchase-store-not-wired.mjs';
-import { agreementTerms } from '../../src/dacs/purchase-protocol.mjs';
-import { signatureCommitmentAnchor } from '../../src/dacs/commit-on-signature.mjs';
-import { resolve } from './stored-request-flow-loader.mjs';
-if (moduleApi.registerHooks) moduleApi.registerHooks({ resolve });
-else moduleApi.register(new URL('./stored-request-flow-loader.mjs', import.meta.url));
+import '../../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
+import { delegatedBuyerWorld, plannedPurchase } from './delegated-buyer-world.mjs';
+import { isRecord } from '../../src/dacs/chain.mjs';
+import { withSeller } from './seller-stand-in.mjs';
+import { useFixtureReceiptReadProfile } from '../../src/dacs/receipt-label-read-profile.mjs';
 const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?stored-flow');
 
-const FLOW_PATHS = { agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments };
+const FLOW_PATHS = { route: PATHS.proposals, agreement: PATHS.proposals, commit: PATHS.commitments, signature: PATHS.commitmentSignature, payment: PATHS.payments, replay: PATHS.commitments };
 
-/**
- * Runs one of the five seller flows through the real protocol service: `sellerFor`, the request records, wire
- * verification, SQLite saves and the note reducers. The coordinator and the authenticated source readbacks are
- * supplied at their existing seams. `configOverrides` adds to or replaces the protocol config; it may be an async function of
- * the stored world that returns them. `factoryOptions` adds to or replaces the protocol factory's options: `stopped`, and the
- * per-write fee ceiling (50 DEM) and fee-reading chain (a 1 OS fee) it is given by default. `termsPatch` adds members to the
- * purchase's saved terms, such as the `network` a prepared purchase saves.
- */
-export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}, termsPatch = {}) {
-  const s = await storedWorld(t, { paid: true, configureTerms(terms, listing) {
-    Object.assign(terms, termsPatch);
-    const unsigned = { ...listing };
-    delete unsigned.signature;
-    terms.listing = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(unsigned) };
-    terms.price = { amount: '1', currency: 'DEM', amountOs: '1000000000' };
-    terms.seller.payee = terms.seller.claim.slice('did:demos:agent:'.length);
-    if (kind === 'commit') delete terms.protocol.sellerAgreementProjection;
-  } });
-  return run(s, kind, beforeRun, configOverrides, factoryOptions);
+/** A planned purchase over the real delegated host, with request counts starting after preparation. */
+export async function delegatedStoredWorld(t, options = {}) {
+  let composition;
+  const w = await delegatedBuyerWorld(t, { paid: true, ...options, makeService: (given, factory) => { composition = given; return factory(given); } });
+  const { p: purchase } = await plannedPurchase(w);
+  const p = { op: w.stored(purchase.id), get: () => w.stored(purchase.id), get db() { return composition.db; }, get ops() { return composition.ops; } };
+  let from = w.commandSends().length;
+  const initialRevision = p.get().state.protocol.revision;
+  const patch = (change) => w.seedProtocol(purchase.id, change);
+  const s = { w, p, purchase, patch, initialRevision, options: () => composition,
+    commandSends: (route) => w.commandSends().slice(from).filter((sent) => route === undefined || sent.route === route),
+    snapshot: () => { from = w.commandSends().length; s.initialRevision = p.get().state.protocol.revision; },
+    signature: () => w.walletSign(p.get().state.protocol.planned.agreementMessage),
+    restart: () => w.restart() };
+  return s;
 }
 
-async function run(s, kind, beforeRun, configOverrides, factoryOptions) {
-  const { p, w, made } = s, jobId = w.job.jobId, address = fixedPriceAgreementLogicalAddress(jobId);
-  const agreement = { artifact: made.agreement, hash: made.agreementHash,
-    ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: made.agreementHash },
-    anchorReceipt: { logicalAddress: address }, terms: agreementTerms(made.agreement) };
-  if (kind === 'replay') agreement.signedProjection = { version: 'TEST-approved-create' };
-  const payload = { ...w.delegation.payload, expiresAt: made.agreement.terms.deadline };
-  const delegation = { payload, signature: w.buyer.sign(await sellerSessionDelegationSigningBytes(payload, w.binding, w.local)).toString('base64url') };
-  s.patch({ planned: { plan: { agreementHash: made.agreementHash }, draft: made.agreement, anchorAddress: address },
-    agreement, sessionDelegation: delegation, signatures: { agreement: 'TEST-retained-contribution' }, commitment: made.summaryWithBytes,
-    paymentEvidence: null });
-  const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {
-    signature: null,
-    payment: { unresolved() {}, withWorkflow: (_op, work) => work(), verifyAgreement: async () => {} },
-    evidence: { rpcOrigin: new URL(p.config.walletAgreement.rpcUrl).origin, readEvidence: async () => ({ disposition: 'indeterminate', reason: 'TEST-readback-pending' }) },
-    chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
-    async fetch(_url, init) { s.fetches.push(init); return s.reply(init); },
-    exchange: async ({ seller }) => { await seller.propose(bodyFor(PATHS.proposals)); return { disposition: 'indeterminate', stage: 'proposal', reason: 'TEST-retained' }; },
-  };
+/**
+ * Runs a purchase flow through real delegated commands and the durable buyer store. Optional coordinator and wallet controls
+ * apply after normal preparation; they never replace command answers. Rebuild uses the same composition after a clean reopen, with an optional protocol config patch.
+ */
+export async function sellerFlow(t, kind, beforeRun = () => {}, configOverrides = {}, factoryOptions = {}) {
+  if (!Object.hasOwn(FLOW_PATHS, kind) || typeof beforeRun !== 'function'
+    || !(typeof configOverrides === 'function' || isRecord(configOverrides)) || !isRecord(factoryOptions)) throw new TypeError('invalid seller flow options');
+  const notifies = new Map();
+  const s = await delegatedStoredWorld(t, (kind === 'signature' || configOverrides.commitOnSignature === true) ? {
+    paidHost: { commitOnSignature: true }, configure: (config) => ({ ...config, commitOnSignature: true,
+      walletAgreement: { ...config.walletAgreement, onCreateAuthorized: (id, notify) => notifies.set(id, notify) } }),
+  } : {});
+  const { p, w, purchase } = s;
+  const state = globalThis[Symbol.for('TEST-stored-request-flows')] = {};
+  const prepared = p.get().state.protocol;
+  s.made = { agreement: prepared.planned.draft, agreementHash: prepared.planned.plan.agreementHash };
+  s.agreementSignature = s.signature();
+  s.patch({ signatures: { agreement: s.agreementSignature } });
+  s.snapshot();
+  s.initialSignatures = w.signatures();
   const overrides = typeof configOverrides === 'function' ? await configOverrides(s) : configOverrides;
-  const config = { ...p.config, ...overrides, walletAgreement: { ...p.config.walletAgreement, ...overrides.walletAgreement } };
-  if (kind === 'commit') {
-    state.exchange = async () => ({ disposition: 'anchored', result: { agreement: made.agreement, agreementHash: made.agreementHash,
-      agreementRef: agreement.ref, anchorReceipt: agreement.anchorReceipt } });
+  const rebuild = (configPatch = {}) => {
+    const options = s.options(), config = options.dacsProtocol;
+    const service = withSeller(w.connector, () => createProtocolPurchases({ ...options, ...factoryOptions,
+      dacsProtocol: { ...config, ...overrides, walletAgreement: { ...config.walletAgreement, ...overrides.walletAgreement }, ...configPatch } }));
+    useFixtureReceiptReadProfile(service.chainReadback);
+    return service;
+  };
+  const service = rebuild();
+  // Payment begins after commitment; replay begins after the host committed but its answer was lost.
+  if (kind === 'payment' || kind === 'replay') {
+    if (kind === 'replay') w.gate(PATHS.commitments, 'lose-answer');
+    await purchase.call('agreementSubmit', { agreementSignature: s.agreementSignature });
+    if (kind === 'payment') await w.handOff(purchase);
+    s.snapshot();
   }
-  if (kind === 'signature') {
-    config.commitOnSignature = true;
-    config.walletAgreement.onCreateAuthorized = (_id, notify) => notify({ version: 1 });
-    config.walletAgreement.bridgeFor = () => ({ anchor: async () => ({ status: 'indeterminate' }) });
-    state.exchange = async ({ seller, anchorAdapter }) => {
-      await signatureCommitmentAnchor(anchorAdapter, seller, true).anchorAgreement({ artifact: made.agreement, agreementHash: made.agreementHash, logicalAddress: address });
-      await state.signature;
-      return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'TEST-retained' };
-    };
-  }
-  const service = createProtocolPurchases({ db: p.db, ops: p.ops, dacsProtocol: config, admission: w.admission,
-    coordinates: { unresolvedForSender: () => [] }, buyerAccess: { assertWallet() {} }, store: createSqlitePurchaseStore(), now: () => w.state.time,
-    feeCeilingOs: '50000000000', chain: { getTransactionFees: async () => 1n }, ...FIXTURE_RECEIPT_LIMITS, ...factoryOptions });
   await beforeRun(s, state, service);
   let result;
-  if (kind === 'payment') {
-    s.patch({ stage: 'payment-observed' }, 'settled_verified');
-    result = await service.recheck(p.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
-  } else if (kind === 'replay') {
-    s.patch({ stage: 'seller-committed' }, 'awaiting_approval');
-    state.chain.readCommitment = async () => ({ status: 'verified', ...made.summary, chainSignedCreate: { version: 'TEST-verified-create' } });
-    await service.recheckCommitment(p.get());
+  if (kind === 'route') result = p.get();
+  else if (kind === 'payment') {
+    await purchase.call('reportWalletResult', { txHash: w.buyerPays(purchase) });
     result = p.get();
-  } else result = await service.submitAgreement(p.get());
-  return { s, result, path: FLOW_PATHS[kind], service, commitmentAddress: finalityCommitmentAddress(jobId) };
+  } else if (kind === 'replay') {
+    result = await service.recheck(p.get(), null);
+  } else if (kind === 'signature') {
+    const hold = w.holdAgreementWrite();
+    const drive = service.submitAgreement(p.get(), { agreementSignature: s.agreementSignature });
+    try {
+      const { artifact, logicalAddress } = await Promise.race([hold.reached, drive.then(() => { throw new Error('the Agreement submission did not reach its write'); })]);
+      const projection = w.native.node.create(w.native.buyerKey, { logicalAddress, artifact, artifactKind: 'Agreement' });
+      const answered = w.whenWritten(({ event }) => event === 'protocol_seller_command_answered');
+      notifies.get(purchase.id)(projection);
+      await answered;
+    } finally { hold.release(); }
+    result = await drive;
+  } else result = await service.submitAgreement(p.get(), { agreementSignature: s.agreementSignature });
+  return { s, result, path: FLOW_PATHS[kind], service, rebuild };
 }
