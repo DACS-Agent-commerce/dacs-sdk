@@ -6,6 +6,7 @@
 import { randomBytes } from 'node:crypto';
 import { networkIdentityRecord } from '../util/network-selection.mjs';
 import { createNodeAuthorityCapability, createNodeObserver, createNodeTransportOwner, fetchBoundedNodeJson, listsWithin } from '../wallet/node-wallet-session.mjs';
+import { keepActiveNetwork } from '../wallet/node-observer.mjs';
 import { parseTrustedNodePin, pinValid, verifyEnrollmentAnswer } from './enrollment-proof.mjs';
 import { OperationError } from '../client-errors.mjs';
 
@@ -25,8 +26,10 @@ const NONCE_BYTES = 32;
 const HEX64 = /^[0-9a-f]{64}$/;
 const BYTE_LIMIT_MESSAGE = 'response exceeds byte limit';
 const CONNECTION_CHANGED_CODES = ['identity_mismatch', 'transport_closed'];
+// The binder's and the block reader's codes for a node that answers as another chain.
+const CHAIN_CHANGED_CODES = ['identity_mismatch', 'conflicting_identity'];
 const ENROLLMENT_CODES = ['enrollment_unverified', 'enrollment_invalid', 'enrollment_timeout', 'enrollment_too_large',
-  'enrollment_connection_changed', 'enrollment_unavailable'];
+  'enrollment_connection_changed', 'enrollment_unavailable', 'network_profile_mismatch'];
 // The verifier refuses every answer without a well-formed signed height and block hash before it compares blocks, so this
 // stand-in for a block that was never read cannot bind an answer.
 const UNREAD_BLOCK = Object.freeze({ height: 0, blockHash: '0'.repeat(64) });
@@ -59,6 +62,12 @@ const isTimeout = (error) => error?.code === 'tp1_authority_timeout' || error?.k
 function chainReadCode(error) {
   if (isTimeout(error) || isTimeout(error?.cause)) return 'enrollment_timeout';
   return CONNECTION_CHANGED_CODES.includes(error?.code) ? 'enrollment_connection_changed' : 'enrollment_unavailable';
+}
+
+// The refusal code for a failed second chain observation. The first one found the approved chain, so an identity refusal now,
+// the observer's own or its read's, is a changed chain.
+function secondReadCode(error) {
+  return [error?.code, error?.cause?.code].some((code) => CHAIN_CHANGED_CODES.includes(code)) ? 'enrollment_connection_changed' : chainReadCode(error);
 }
 
 // The refusal code for a failed enrollment request through the bounded bridge.
@@ -95,15 +104,18 @@ function signedBlockOf(answer) {
  * each inside one 10 s deadline. It rejects OperationError `enrollment_invalid` (a missing participant claim, a malformed
  * answer), `enrollment_unverified`, `enrollment_timeout`, `enrollment_too_large`, `enrollment_connection_changed` (a changed
  * connection or chain, or `close()`) or `enrollment_unavailable` (a failed read or a caller abort), with the original error as
- * `cause`. `close()` ends the active and queued calls and closes the connection. Throws OperationError `enrollment_invalid`
- * for a malformed pin, seller claim or Listing pin and `enrollment_unverified` for a pin of another chain, before any read,
+ * `cause`. The reader belongs to the network it was opened under: a call under any other network rejects
+ * `network_profile_mismatch` and sends nothing. `close()` ends the active and queued calls and closes the connection.
+ * Throws OperationError `enrollment_invalid` for a malformed pin, seller claim or Listing pin and `enrollment_unverified` for a pin of another chain, before any read,
  * and the transport owner's own error for a bad endpoint or authority.
  */
 export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fetchImpl, claim, listingPin, trustedNode, clock } = {}) {
   parseTrustedNodePin(trustedNode);
   if (!isNonEmptyString(claim)) throw refusal('enrollment_invalid', 'the seller claim is not a nonempty string');
   if (!pinValid(listingPin)) throw refusal('enrollment_invalid', 'the Listing pin is not {listingId, version, contentHash}');
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: networkIdentityRecord().chainIdentity });
+  // The network of the opening: every call reads this chain and refuses while another network is active.
+  const { chainIdentity } = networkIdentityRecord(), requireOwnNetwork = keepActiveNetwork();
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity });
   let capability;
   try {
     capability = createNodeAuthorityCapability({ owner, claim: () => claim });
@@ -132,7 +144,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   // The observed connection is the owner's, on the approved chain, and unchanged since `before`.
   async function observeConnection(observer, signal, before = null) {
     const observation = await observer.observe({ signal });
-    if (observation.chainIdentity !== networkIdentityRecord().chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
+    if (observation.chainIdentity !== chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
       (before !== null && (observation.provenance !== before.provenance || observation.chainIdentity !== before.chainIdentity))) {
       throw refusal('enrollment_connection_changed', 'the node connection or chain changed');
     }
@@ -157,6 +169,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   }
 
   async function readVerified(participantClaim, signal) {
+    requireOwnNetwork();
     // One observer for each call: it keeps the blocks it first read, so one odd answer must not refuse later calls.
     const observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
     const before = await atStage('first chain observation', chainReadCode, () => observeConnection(observer, signal));
@@ -166,7 +179,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
     let observedBlock = UNREAD_BLOCK;
     if (signedBlock !== null) {
       observedBlock = await atStage('selected-block read', chainReadCode, () => readBlock(signedBlock.height, signal));
-      await atStage('second chain observation', chainReadCode, () => observeConnection(observer, signal, before));
+      await atStage('second chain observation', secondReadCode, () => observeConnection(observer, signal, before));
     }
     return atStage('verification', () => 'enrollment_invalid', () => {
       signal.throwIfAborted();
@@ -184,6 +197,7 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
 
   async function entriesFor(participantClaim, { signal: caller } = {}) {
     if (!isNonEmptyString(participantClaim)) throw refusal('enrollment_invalid', 'the participant claim is not a nonempty string');
+    if (!closed) requireOwnNetwork();
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new DOMException('the enrollment read did not finish within 10 s', 'TimeoutError')), READ_DEADLINE_MS);
     const call = { deadline: deadline.signal, caller };

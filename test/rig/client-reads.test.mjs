@@ -23,6 +23,11 @@ import { approvedPins, approvedSourcePolicy } from '../../packages/dacs-client/s
 import { chainIdentityRead } from '../../packages/dacs-client/src/wallet/chain-identity-read.mjs';
 import { readNodeAddressBalance } from '../../packages/dacs-client/src/wallet/node-address-balance.mjs';
 import { createNodeObserver } from '../../packages/dacs-client/src/wallet/node-observer.mjs';
+import { openVerifiedEnrollmentReader } from '../../packages/dacs-client/src/host/verified-enrollment-reader.mjs';
+import { networkIdentityRecord } from '../../packages/dacs-client/src/util/network-selection.mjs';
+import { OperationError } from '../../packages/dacs-client/src/client-errors.mjs';
+import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
+import { rigScope } from '../../dist/internal/rig-context.js';
 
 const quiet = { write() {} };
 const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -106,6 +111,7 @@ async function makeRigFixture(t, overrides = {}) {
     path,
     operatorKey: operator.b64,
     enrollmentKey: enrollment.b64,
+    enrollmentPrivateKey: enrollment.privateKey,
     hash: sha256Hex(bytes),
     rpc,
     seller,
@@ -407,6 +413,115 @@ test('bidirectional isolation across enrollment, approved pins, chain-identity-r
       version: 1,
       seller: 'did:demos:agent:' + '11'.repeat(32),
     }), error => error?.cause?.message === 'directory profile changed' || error?.message === 'directory profile changed');
+  });
+});
+
+const ENROLLED_BUYER = 'did:demos:agent:' + 'b7'.repeat(32);
+
+/**
+ * A node at the profile's https root, which the public network accepts too. It answers every read as the chain of the caller's network and
+ * signs enrollments with the profile's attestation key. `sent` lists each request; `node.hold`, when set, delays the enrollment reply.
+ */
+function enrollmentNodeFor(t, rig) {
+  const node = { sent: [], hold: null };
+  const reply = async (_url, init) => {
+    const { message, data } = JSON.parse(init.body).params[0], { chainIdentity, pinVersion } = networkIdentityRecord();
+    node.sent.push(message);
+    const ok = response => jsonReply({ result: 200, response, require_reply: false, extra: '' });
+    if (message === 'getChainIdentity') return ok({ chainId: rig.signatureChainId, genesisHash: rig.genesisHash, genesisDataHash: rig.genesisDataHash });
+    if (message === 'getNetworkInfo') {
+      return ok({ chainId: rig.signatureChainId, forks: { signatureDomain: { activated: true, activationHeight: rig.signatureDomainActivationHeight } },
+        nodeVersion: { version: rig.reportedVersion, commit: rig.commit, dirty: false, artifactSha256: rig.artifactSha256 } });
+    }
+    if (message === 'getBlockByNumber') {
+      const { blockNumber } = data;
+      if (blockNumber === 0) return ok(chainIdentity === rig.genesisHash ? { number: 0, hash: chainIdentity } : { number: 0, status: 'confirmed', hash: chainIdentity, content: {} });
+      return ok({ number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { previousHash: chainIdentity } });
+    }
+    await node.hold?.();
+    const { sellerClaim, participantClaim, listingPin, nonce } = data, request = { sellerClaim, participantClaim, listingPin, nonce }, entry = entryFor(participantClaim);
+    const unsigned = unsignedResponse({ request, observedBlock: { height: 120345, blockHash: 'b'.repeat(64) } }, [{ ...entry, profile: { ...entry.profile, chainIdentity, pinVersion } }]);
+    return jsonReply(successEnvelope(signResponse({ ...unsigned, chainIdentity }, { privateKey: rig.enrollmentPrivateKey })));
+  };
+  node.open = () => {
+    const reader = openVerifiedEnrollmentReader({ endpoint: rig.rpc + '/', transportAuthority: 'TEST-enrollment', fetchImpl: reply, claim: 'did:demos:agent:' + '5e'.repeat(32),
+      listingPin: { listingId: 'l1', version: 1, contentHash: 'c4'.repeat(32) }, trustedNode: { chainIdentity: networkIdentityRecord().chainIdentity, publicKey: rig.enrollmentKey } });
+    t.after(() => reader.close());
+    return reader;
+  };
+  // The reader answers under the active network: one entry of that network's chain.
+  node.readsHere = async reader => {
+    const entries = await reader.entriesFor(ENROLLED_BUYER);
+    assert.deepEqual(entries.map(({ profile }) => profile.chainIdentity), [networkIdentityRecord().chainIdentity]);
+  };
+  node.refusesHere = async (reader, label) => {
+    const before = node.sent.length;
+    await assert.rejects(reader.entriesFor(ENROLLED_BUYER), error => error instanceof OperationError && error.code === 'network_profile_mismatch', label);
+    assert.equal(node.sent.length, before, `${label}: no request is sent`);
+  };
+  return node;
+}
+
+test('an enrollment reader answers under the network it was opened with and refuses under the other one before any request', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53578' }), node = enrollmentNodeFor(t, rig);
+  const publicReader = node.open();
+  await node.readsHere(publicReader);
+  let rigReader;
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    await node.refusesHere(publicReader, 'opened on the public testnet, called under the profile');
+    rigReader = node.open();
+    await node.readsHere(rigReader);
+  }, quiet));
+  await node.refusesHere(rigReader, 'opened under the profile, called on the public testnet');
+  await node.readsHere(publicReader);
+  // A closed reader still says that it is closed.
+  rigReader.close();
+  await assert.rejects(rigReader.entriesFor(ENROLLED_BUYER), { code: 'enrollment_connection_changed' });
+});
+
+test('an enrollment read that waits for an earlier one refuses before any request when the network is another one at its turn', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'https://127.0.0.1:53579' }), node = enrollmentNodeFor(t, rig);
+  // Starts one read that stays active and one that waits, switches the selection the reader sees to `other`, then ends the active read.
+  const switchesWhileWaiting = async (reader, other, label) => {
+    const caller = new AbortController();
+    let entered;
+    const active = new Promise(resolve => { entered = resolve; });
+    node.hold = () => { entered(); return new Promise(() => {}); };
+    const first = reader.entriesFor(ENROLLED_BUYER, { signal: caller.signal });
+    await active;
+    const waiting = reader.entriesFor(ENROLLED_BUYER), sent = node.sent.length;
+    const selection = t.mock.method(rigScope, 'getStore', () => other);
+    try {
+      caller.abort(new Error('TEST the caller left'));
+      await assert.rejects(first, { code: 'enrollment_unavailable' }, label);
+      await assert.rejects(waiting, { code: 'network_profile_mismatch' }, label);
+      assert.equal(node.sent.length, sent, `${label}: no request is sent`);
+    } finally {
+      selection.mock.restore();
+      node.hold = null;
+    }
+    await node.readsHere(reader);
+  };
+  const publicReader = node.open();
+  await withOperator(rig.operatorKey, async () => {
+    const selected = await withRigProfile(rig.path, async () => {
+      await switchesWhileWaiting(node.open(), undefined, 'from the profile to the public testnet');
+      return wire.selectedRig();
+    }, quiet);
+    await switchesWhileWaiting(publicReader, selected, 'from the public testnet to the profile');
+    // The selection changes inside the active read: its second chain read refuses with the same code.
+    let selection;
+    node.hold = () => { selection = t.mock.method(rigScope, 'getStore', () => selected); };
+    await assert.rejects(publicReader.entriesFor(ENROLLED_BUYER), { code: 'network_profile_mismatch' }).finally(() => selection.mock.restore());
+    // A call made under the other network refuses at once, although an earlier read is still active.
+    let entered;
+    const active = new Promise(resolve => { entered = resolve; });
+    node.hold = () => { entered(); return new Promise(() => {}); };
+    const first = publicReader.entriesFor(ENROLLED_BUYER);
+    await active;
+    await withRigProfile(rig.path, () => node.refusesHere(publicReader, 'called under the profile while a read is active'), quiet);
+    publicReader.close();
+    await assert.rejects(first, { code: 'enrollment_connection_changed' });
   });
 });
 

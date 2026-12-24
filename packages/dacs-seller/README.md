@@ -2011,7 +2011,9 @@ must send the public `Host`, or it is answered 421.
   `OperationError`s with the original error as `cause`:
   `enrollment_unverified`, `enrollment_invalid`, `enrollment_timeout`,
   `enrollment_too_large`, `enrollment_connection_changed` (also after `close()`)
-  and `enrollment_unavailable`. No reviewed node build serves the node method, so
+  and `enrollment_unavailable`. The reader keeps the network it was opened under:
+  a call under any other network refuses
+  `network_profile_mismatch` and sends nothing. No reviewed node build serves the node method, so
   a live read refuses `enrollment_unavailable`.
 - Each job read calls the seller reader's `readParticipantEvidence({ claim, sessionId, signal })`, which reads
   `participantImplementations.entriesFor(claim, { sessionId, signal })` for a buyer the job relates to this seller
