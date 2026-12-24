@@ -855,13 +855,28 @@ function anchorContentMatches(c, plan, debit, address, postFork, txHash = '') {
     && anchorFeesMatch(c.transaction_fee, debit, postFork, Boolean(txHash)) && c.transaction_fee.rpc_address === null;
 }
 
-async function anchorSignatureMatches(signed, address) {
-  if (!hasKeys(signed, ['content', 'signature', 'hash', 'status', 'blockNumber']) || signed.status !== '' || signed.blockNumber !== null
+const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1';
+
+function signatureDomainFromNetworkInfo(info) {
+  if (!isPlainObject(info) || !isPlainObject(info.forks) || !isPlainObject(info.forks.osDenomination) || typeof info.forks.osDenomination.activated !== 'boolean') return null;
+  const fork = info.forks.signatureDomain;
+  if (!isPlainObject(fork) || typeof fork.activated !== 'boolean') return null;
+  if (!fork.activated) return { activated: false, chainId: null };
+  if (typeof info.chainId !== 'number' || !Number.isSafeInteger(info.chainId) || info.chainId < 0) return null;
+  return { activated: true, chainId: info.chainId };
+}
+
+const sameSignatureDomain = (left, right) => Boolean(left && right && left.activated === right.activated && left.chainId === right.chainId);
+const signatureDomainMessage = (domain, hash) => (domain.activated ? `${SIGNATURE_DOMAIN_PREFIX}:${domain.chainId}:${hash}` : hash);
+
+async function anchorSignatureMatches(signed, address, domain) {
+  if (!domain || !hasKeys(signed, ['content', 'signature', 'hash', 'status', 'blockNumber']) || signed.status !== '' || signed.blockNumber !== null
     || !hasKeys(signed.signature, ['type', 'data']) || !HASH.test(signed?.hash ?? '') || signed.signature?.type !== 'ed25519' || !SIGNATURE_HEX.test(signed.signature.data ?? '')
     || await sha256HexOfText(JSON.stringify(signed.content)) !== signed.hash) return false;
   try {
     const bytes = (v) => Uint8Array.from(v.replace(/^0x/, '').match(/../g), (b) => Number.parseInt(b, 16));
-    return await verifyEmbeddedEd25519(bytes(address), bytes(signed.signature.data), new TextEncoder().encode(signed.hash));
+    const message = signatureDomainMessage(domain, signed.hash);
+    return await verifyEmbeddedEd25519(bytes(address), bytes(signed.signature.data), new TextEncoder().encode(message));
   } catch { return false; }
 }
 
@@ -981,6 +996,26 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
   let live = null;
   let generation = 0;
   let busy = false;
+  // Once this session's transport sees an active signature domain, it never reverts to bare hash in memory.
+  let seenActiveSignatureDomain = null;
+
+  function admitSignatureDomain(info) {
+    const domain = signatureDomainFromNetworkInfo(info);
+    if (!domain) return null;
+    if (seenActiveSignatureDomain !== null && (!domain.activated || domain.chainId !== seenActiveSignatureDomain.chainId)) return null;
+    if (domain.activated) seenActiveSignatureDomain = domain;
+    return domain;
+  }
+
+  async function readNetworkDomain(demos, started, extraAccept = () => true) {
+    const info = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => {
+      if (!extraAccept(v)) return false;
+      const domain = signatureDomainFromNetworkInfo(v);
+      return domain !== null && (seenActiveSignatureDomain === null || (domain.activated && domain.chainId === seenActiveSignatureDomain.chainId));
+    });
+    const domain = admitSignatureDomain(info);
+    return { info, postFork: info.forks.osDenomination.activated, domain };
+  }
 
   const publicView = () => (live
     ? {
@@ -1193,8 +1228,10 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     const fee = await nodeRead(demos, started, 'getNetworkParameters', {}, (v) => typeof v?.networkFee === 'number' && typeof v?.rpcFee === 'number');
     const debit = nativeDebit(plan, fee);
     if (!debit) throw new EmbeddedWalletError('unsupported', 'the node reported fees this wallet cannot show exactly before signing; nothing was signed');
-    // On an Agreement transport the denomination the node reports at approval is the one the signed content must carry.
-    const approvedPostFork = transport.devnetAgreement ? (await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => typeof v?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated : undefined;
+    // On a node transport, read the node's denomination and signature domain before approval and recheck before signing and sending.
+    const approvedNetwork = transport.devnetNative ? await readNetworkDomain(demos, started) : null;
+    const approvedPostFork = approvedNetwork?.postFork;
+    const approvedDomain = approvedNetwork?.domain;
     // The live nonce was compared with the planned one above (the loopback fixture reads none).
     const { callback } = await projectPaidWrite({ request: { method: 'sendTransaction', params }, transaction: tx, address, binding: networkFence, fee, postFork: approvedPostFork, chainNonce: plan.nonce, transactionTransport, relayOrigin, scopedPaidWrite: Boolean(paidApprovalCheck) });
     stillCurrent(started);
@@ -1208,6 +1245,11 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       const prepared=Number.isSafeInteger(tx.content.timestamp) && tx.content.timestamp > 0;
       lease=await bindingCall({ phase:'signature',binding:networkFence,...(prepared ? { transfer:{ nonce:plan.nonce,to:plan.to,amountOs:plan.amountOs.toString(),payloadDigest:await nativePayloadDigest(tx.content) } } : {}) });
       if(demos.rpc_url !== transport.rpcUrl || lease.binding?.network !== networkFence.network || lease.binding?.chainIdentity !== networkFence.chainIdentity) throw new EmbeddedWalletError('network_binding_unavailable','the approved native binding differs; nothing was signed');
+      const recheckedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
+      const recheckedDomain = admitSignatureDomain(recheckedNetwork);
+      if (!sameSignatureDomain(recheckedDomain, approvedDomain) || recheckedNetwork.forks.osDenomination.activated !== approvedPostFork) {
+        throw new EmbeddedWalletError('payload_mismatch', 'the node signature domain or denomination changed during approval; nothing was signed');
+      }
       if(await nextNonce(demos,started,address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan','the native nonce changed during approval; nothing was signed');
     }
     // SDK sign of the exact server payload with its exact nonce; the SDK fills
@@ -1226,7 +1268,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       || typeof signed.hash !== 'string' || !HASH.test(signed.hash) || signed.signature?.type !== 'ed25519') {
       throw new EmbeddedWalletError('payload_mismatch', 'the signed transaction differs from what was approved; nothing was sent');
     }
-    if(transport.devnetNative && !await anchorSignatureMatches(signed,address)) throw new EmbeddedWalletError('payload_mismatch','the SDK native signature/hash does not authenticate the original bytes');
+    if(transport.devnetNative && !await anchorSignatureMatches(signed,address,approvedDomain)) throw new EmbeddedWalletError('payload_mismatch','the SDK native signature/hash does not authenticate the original bytes');
     const originalSignedBytes=transport.devnetNative ? JSON.stringify(signed) : null;
     const validity = await confirmed(() => demos.confirm(signed), started);
     if (validity.response.data.transaction.hash.toLowerCase().replace(/^0x/, '') !== signed.hash) throw unmatchedConfirmation('the confirmed transaction hash differs from the signed hash');
@@ -1234,6 +1276,11 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
     stillCurrent(started);
     if(transport.devnetNative) {
       if(demos.rpc_url !== transport.rpcUrl || JSON.stringify(validity.response.data.transaction) !== originalSignedBytes) throw unmatchedConfirmation('the confirmed bytes differ from the original signed bytes');
+      const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
+      const confirmedDomain = admitSignatureDomain(confirmedNetwork);
+      if (!sameSignatureDomain(confirmedDomain, approvedDomain) || confirmedNetwork.forks.osDenomination.activated !== approvedPostFork) {
+        throw unmatchedConfirmation('the node signature domain or denomination changed before sending');
+      }
       const fresh=await bindingCall({ phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash });
       for(const k of ['network','chainIdentity','bindingId','endpoint','transportAuthority','connectionId']) if(fresh.binding?.[k] !== lease.binding?.[k]) throw new EmbeddedWalletError('network_binding_unavailable','the fenced transport changed before native broadcast');
     }
@@ -1259,8 +1306,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       if (previous && previous.stage !== 'broadcast-accepted') throw Object.assign(new EmbeddedWalletError('outcome_unknown', 'an issued anchor owns this wallet nonce lane; no other payload may be issued'), { data: { hash: previous.hash, nonce: previous.nonce } });
       stillCurrent(started);
       await connectRpc(demos, started);
-      const network = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => (transport.devnetAgreement || (v?.simulated === true && v?.chainIdentity === DACS_STORAGE_ANCHOR_CHAIN_IDENTITY)) && typeof v?.forks?.osDenomination?.activated === 'boolean');
-      const postFork = network.forks.osDenomination.activated;
+      const { postFork, domain: approvedDomain } = await readNetworkDomain(demos, started, (v) => transport.devnetAgreement || (v?.simulated === true && v?.chainIdentity === DACS_STORAGE_ANCHOR_CHAIN_IDENTITY));
       if (await nextNonce(demos, started, address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce differs from the approved CREATE coordinate');
       const fee = await nodeRead(demos, started, 'getNetworkParameters', {}, (v) => typeof v?.networkFee === 'number' && typeof v?.rpcFee === 'number');
       const debit = nativeDebit({ amountOs: plan.storageFeeOs }, fee);
@@ -1273,8 +1319,10 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       await approvedWrite(started, callback);
       if (demos.rpc_url !== transport.rpcUrl) throw new EmbeddedWalletError('payload_mismatch', 'the approved anchor RPC route changed; nothing was signed');
       const recheckedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
-      if ((!transport.devnetAgreement && (recheckedNetwork.simulated !== true || recheckedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY)) || recheckedNetwork.forks?.osDenomination?.activated !== postFork) {
-        throw new EmbeddedWalletError('payload_mismatch', 'the approved fixture network or denomination changed; nothing was signed');
+      const recheckedDomain = admitSignatureDomain(recheckedNetwork);
+      if ((!transport.devnetAgreement && (recheckedNetwork.simulated !== true || recheckedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY))
+        || recheckedNetwork.forks?.osDenomination?.activated !== postFork || !sameSignatureDomain(recheckedDomain, approvedDomain)) {
+        throw new EmbeddedWalletError('payload_mismatch', 'the approved fixture network, signature domain or denomination changed; nothing was signed');
       }
       if (await nextNonce(demos, started, address) !== plan.nonce) throw new EmbeddedWalletError('stale_plan', 'the wallet nonce changed during approval; nothing was signed');
       if(transport.devnetAgreement){lease=await sourcePhase({phase:'signature',binding});binding=lease.binding;}
@@ -1283,7 +1331,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       try { signed = await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce, finalContent }); }
       catch (error) { stillCurrent(started); throw signFailure(error, 'the SDK could not sign the anchor; nothing was sent'); }
       stillCurrent(started);
-      if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address)) {
+      if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, postFork) || !await anchorSignatureMatches(signed, address, approvedDomain)) {
         throw new EmbeddedWalletError('payload_mismatch', 'the signed anchor differs from the approved scope, CREATE, network or debit; nothing was sent');
       }
       const validity = await confirmed(() => demos.confirm(signed), started);
@@ -1298,8 +1346,10 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
         throw unmatchedConfirmation('the confirmation differs from the approved anchor or debit');
       }
       const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
-      if ((!transport.devnetAgreement && (confirmedNetwork.simulated !== true || confirmedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY)) || confirmedNetwork.forks?.osDenomination?.activated !== postFork) {
-        throw unmatchedConfirmation('the network or denomination changed during confirmation');
+      const confirmedDomain = admitSignatureDomain(confirmedNetwork);
+      if ((!transport.devnetAgreement && (confirmedNetwork.simulated !== true || confirmedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY))
+        || confirmedNetwork.forks?.osDenomination?.activated !== postFork || !sameSignatureDomain(confirmedDomain, approvedDomain)) {
+        throw unmatchedConfirmation('the network, signature domain or denomination changed during confirmation');
       }
       if(transport.devnetAgreement){if(JSON.stringify(data.transaction)!==JSON.stringify(signed))throw unmatchedConfirmation('the confirmed CREATE bytes differ from the original signed bytes');await sourcePhase({phase:'broadcast',leaseId:lease.leaseId,hash:signed.hash});}
       stillCurrent(started);

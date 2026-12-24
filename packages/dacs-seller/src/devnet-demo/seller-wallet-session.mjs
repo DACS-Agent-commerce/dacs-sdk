@@ -11,6 +11,7 @@ import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
+import { createSignatureDomainLatch } from '../dacs/signature-domain.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SellerKeyError } from '../seller-key.mjs';
@@ -95,8 +96,19 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
 // for and refuses later ones and every new signature; it is idempotent and never throws.
 function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity }) {
   const approvalsEnd = new AbortController();
+  const domainLatch = createSignatureDomainLatch();
   const pass = createPaymentEvidencePass({ runCreate, adapter: wallet.paymentEvidenceAdapter });
-  const journal = createPaymentEvidenceWalletJournal({ path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL), ...pass, approvalSignal: approvalsEnd.signal, now: () => clock.now() });
+  const journal = createPaymentEvidenceWalletJournal({
+    path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL),
+    ...pass,
+    readNetworkInfo: async ({ signal }) => {
+      const info = await wallet.observer.readNodeInfo('getNetworkInfo', { signal });
+      domainLatch.observe(info);
+      return info;
+    },
+    approvalSignal: approvalsEnd.signal,
+    now: () => clock.now(),
+  });
   try {
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: wallet.sourceCapability.pins.endpoint, sourceCapability: wallet.sourceCapability, binding, observeIdentity,
       now: () => clock.now(), anchorEvidence: journal.anchorEvidence, readSignedProjection: journal.readSignedProjection });

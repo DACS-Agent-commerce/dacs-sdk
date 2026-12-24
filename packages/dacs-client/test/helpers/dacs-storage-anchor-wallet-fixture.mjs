@@ -109,7 +109,7 @@ export async function startAnchorFixture({ postFork = true, networkFee = 2, rpcF
       if (call.message === 'getAddressNonce') return send(200, envelope(nonces.get(call.data.address) ?? 0));
       if (call.message === 'getLastBlockNumber') return send(200, envelope(1));
       if (call.message === 'getNetworkInfo') return send(200, envelope({ simulated: faults.simulated, chainIdentity: faults.chainIdentity,
-        forks: { osDenomination: { activated: faults.postFork, activationHeight: 0 } } }));
+        forks: { osDenomination: { activated: faults.postFork, activationHeight: 0 }, signatureDomain: { activated: false } } }));
       if (call.message === 'getNetworkParameters') {
         faults.beforeNetworkParameters?.();
         return send(200, envelope({ networkFee: faults.networkFee, rpcFee: faults.rpcFee }));

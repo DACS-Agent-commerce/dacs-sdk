@@ -30,6 +30,7 @@ import { createAnswerSigners } from '../../src/dacs/answer-signers.mjs';
 import { createSellerAuthorityReader } from '../../src/dacs/authority-reader.mjs';
 import { createBootstrapScopes } from '../../src/dacs/bootstrap-scope.mjs';
 import { signatureCommitmentAnchor } from '../../src/dacs/commit-on-signature.mjs';
+import { createSignatureDomainLatch } from '../../src/dacs/signature-domain.mjs';
 import { createContextEffectEvidence } from '../../src/dacs/compensation-proof.mjs';
 import { createContextWorkRegistry } from '../../src/dacs/context-work-registry.mjs';
 import { createCosignatureAnswer } from '../../src/dacs/cosignature-answer.mjs';
@@ -287,6 +288,7 @@ export function capabilityBuilders(t) {
     ['src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState', () => createAbandonedPurchaseState({ admissionRecord: () => null, operationState: () => null, retainsCommitmentWork: () => false,
       holdsPayment: () => false, agreementDeadline: () => null, now: () => 0 })],
     ['src/dacs/context-work-registry.mjs#createContextWorkRegistry', () => createContextWorkRegistry()],
+    ['src/dacs/signature-domain.mjs#createSignatureDomainLatch', () => createSignatureDomainLatch()],
     ['src/dacs/host-ownership.mjs#createHostOwnership', () => createHostOwnership({ release: never('release') })],
     ['src/host-effect-gate.mjs#createHostEffectGate', () => createHostEffectGate(never('the stop check'))],
     ['src/host-owned-work.mjs#createOwnedWork', () => createOwnedWork()],

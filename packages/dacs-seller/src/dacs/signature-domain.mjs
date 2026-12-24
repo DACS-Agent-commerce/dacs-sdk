@@ -22,8 +22,9 @@ function unreadable(message) {
 
 /**
  * The signature domain a node's `getNetworkInfo` answer selects: a frozen value to
- * give `transactionSignatureMessage`. An answer without a signature-domain fork, or
- * with one that is not active, selects the bare hash. An active fork selects the
+ * give `transactionSignatureMessage`. Both `forks.osDenomination.activated` and
+ * `forks.signatureDomain.activated` must be booleans. An inactive signature-domain
+ * fork selects the bare hash without needing `chainId`. An active fork selects the
  * chain-bound message from its `activationHeight` on, and needs `chainId` and
  * `activationHeight` to be safe nonnegative integers.
  * Throws an error with code `signature_domain_unreadable` for any other answer.
@@ -33,9 +34,9 @@ export function signatureDomainFromNetworkInfo(info) {
     throw unreadable('is not a readable fork status');
   }
   const fork = info.forks.signatureDomain;
-  if (fork !== undefined && (!object(fork) || typeof fork.activated !== 'boolean')) throw unreadable('has a signature-domain fork without an activated flag');
+  if (!object(fork) || typeof fork.activated !== 'boolean') throw unreadable('has a signature-domain fork without an activated flag');
   let chainId = null, activationHeight = null;
-  if (fork?.activated === true) {
+  if (fork.activated === true) {
     if (!safeCount(info.chainId)) throw unreadable('names an active signature-domain fork without a safe nonnegative chain id');
     if (!safeCount(fork.activationHeight)) throw unreadable('names an active signature-domain fork without a safe nonnegative activation height');
     chainId = info.chainId;
@@ -44,6 +45,26 @@ export function signatureDomainFromNetworkInfo(info) {
   const domain = Object.freeze({ chainId, activationHeight });
   readFromNode.add(domain);
   return domain;
+}
+
+/**
+ * Creates an in-memory monotonic latch: once a session has observed an active
+ * signature domain, it never returns to bare hash or changes `chainId`.
+ * Throws `signature_domain_unreadable` if a later reply regresses or changes chain id.
+ */
+export function createSignatureDomainLatch() {
+  let seenActive = null;
+  return Object.freeze({
+    observe(info) {
+      const domain = signatureDomainFromNetworkInfo(info);
+      if (seenActive !== null && (domain.chainId === null || domain.chainId !== seenActive.chainId)) {
+        throw unreadable('cannot revert from an active signature-domain fork or change chain id');
+      }
+      if (domain.chainId !== null) seenActive = domain;
+      return domain;
+    },
+    current: () => seenActive,
+  });
 }
 
 /**
