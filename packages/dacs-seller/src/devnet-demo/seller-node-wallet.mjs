@@ -131,7 +131,8 @@ function decisionAnswer(attempt, failure) {
 // the transport itself proved inclusion or the node refused the broadcast; otherwise unknown, which keeps the hold. A 200 reply
 // alone proves nothing. A shutdown that ended the approval answers the request with OPERATOR_CLOSING, which the caller keeps
 // askable. `signingCheck` asks the current request's check again at every gate phase before transmission, and then has the ledger
-// save each of the attempt's approved requests as asked of the key, right before the key signs; when that fails, nothing is signed.
+// save each of the attempt's approved requests as asked of the key, with the account number and the reference block of the transaction
+// the gate names, right before the key signs; when that fails, nothing is signed.
 // Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
 // signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
 // the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
@@ -178,11 +179,11 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       if (attempt?.mode === HOLD) return answerFromHold(attempt, request);
       return ask(request);
     },
-    signingCheck: ({ phase }) => {
+    signingCheck: ({ phase, nonce, referenceBlock }) => {
       if (TRANSMISSION_STAGES.includes(phase)) return;
       const attempt = scope.getStore();
       checkRequest(attempt, 'before it was signed');
-      for (const request of attempt?.approved ?? []) recordWalletAsk(request);
+      for (const request of attempt?.approved ?? []) recordWalletAsk(request, { nonce, referenceBlock });
     },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }

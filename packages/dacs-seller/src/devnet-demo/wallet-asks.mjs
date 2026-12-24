@@ -15,23 +15,30 @@ export function announceWalletAsk(request) { asks.set(request, { save: null }); 
 /** Returns the id of the current operation when the wallet announced `request`, else null: such a request's sign line names no operation. */
 export const announcedOperation = (request) => (asks.has(request) ? currentCreateOperation()?.operationId ?? null : null);
 
-/** Links `request` to its sign line `reservationId`; `save()` appends the line's synced wallet-asked line, or throws. */
+/**
+ * Links `request` to its sign line `reservationId`; `save({ nonce, referenceBlock })` appends the line's synced wallet-asked line and
+ * returns the numbers it names, or null when it names none; or it throws.
+ */
 export function linkSignLine(request, reservationId, save) {
   asks.set(request, { save });
   written.add(reservationId);
 }
 
 /**
- * Saves the wallet-asked line of `request`, once, when a sign line is linked to it. Synchronous, so nothing runs between the saved
- * line and the key. Throws when the line cannot be saved: the key must then not be called.
+ * Saves the wallet-asked line of `request`, once, when a sign line is linked to it. `signing` is the account number and the reference
+ * block of the transaction the key is asked for, which the line names. Synchronous, so nothing runs between the saved line and the
+ * key. Throws when the line cannot be saved, or names another transaction: the key must then not be called.
  */
-export function recordWalletAsk(request) {
+export function recordWalletAsk(request, signing = {}) {
   const ask = asks.get(request);
+  if (ask?.named && (signing.nonce !== ask.named.nonce || signing.referenceBlock !== ask.named.referenceBlock)) {
+    throw new Error('the wallet-asked line of this request names another transaction; nothing was signed');
+  }
   if (!ask?.save) return;
   const { save } = ask;
   // A save that failed may have left its line, so it is never tried twice.
   ask.save = refuseSecondSave;
-  save();
+  ask.named = save(signing);
   ask.save = null;
 }
 
