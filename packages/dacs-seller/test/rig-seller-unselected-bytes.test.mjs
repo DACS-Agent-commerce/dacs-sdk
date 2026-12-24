@@ -1,5 +1,5 @@
-// Fixed Rule 1: verifies that without a selected profile, signed transaction messages and saved seller records
-// match the exact bytes recorded at start-4 (763ba7c9f) before own-network seller changes.
+// Verifies that without a selected rig profile, signed transaction messages and saved seller records
+// match the canonical public TP-1 byte vectors without any networkProfile field.
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,8 +17,8 @@ import { createSellerTransportStore } from '../src/dacs/seller-transport-auth.mj
 import { publishListingStage } from '../src/cli/listing-publication-record.mjs';
 import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
 
-// Exact byte values recorded at start-4 (commit 763ba7c9f) before any seller profile edits.
-const START4_VECTORS = Object.freeze({
+// Canonical public TP-1 signed message and saved record byte vectors.
+const PUBLIC_TP1_VECTORS = Object.freeze({
   bareMsg: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   preForkMsg: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
   postForkMsg: 'demos-tx:v1:1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -30,7 +30,7 @@ const START4_VECTORS = Object.freeze({
   stage1: '{"format":"dacs-seller-listing-stage/v1","stage":1,"listingId":"l-1","listingVersion":1,"terms":{"seller":"did:demos:agent:1111111111111111111111111111111111111111111111111111111111111111","listingId":"l-1","displayName":"Shop","title":"T","description":"D","category":"c","tags":[],"publicEndpoint":"https://shop.example","priceDem":"1","deadlineSecAfterCommit":60},"presentedAt":1700000000,"notBefore":1700000000,"notAfter":1700086400,"unsignedIdentityBundle":{"bundleVersion":"1","presentedBy":"did:demos:agent:1111111111111111111111111111111111111111111111111111111111111111","presentedAt":1700000000,"sessionNonce":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","claims":[{"ref":"did:demos:agent:1111111111111111111111111111111111111111111111111111111111111111"}]},"bundleHash":"d1842edfbbb2859dd3ff1550bc3dc0392db3f86e5e018d4090a249e4e7ed3a99","message":"dacs-bundle-presentation:v1:d1842edfbbb2859dd3ff1550bc3dc0392db3f86e5e018d4090a249e4e7ed3a99"}\n',
 });
 
-test('unselected public network produces exact start-4 signed messages and saved record bytes', async (t) => {
+test('unselected public network produces exact TP-1 signed messages and saved record bytes', async (t) => {
   const base = mkdtempSync(join(tmpdir(), 'dacs-seller-unselected-'));
   const dir = join(base, 'priv');
   mkdirSync(dir, { mode: 0o700 });
@@ -39,24 +39,24 @@ test('unselected public network produces exact start-4 signed messages and saved
   const hash = 'a'.repeat(64);
   const bareDomain = signatureDomainFromNetworkInfo({ chainId: 1, forks: { osDenomination: { activated: true }, signatureDomain: { activated: false, activationHeight: 100 } } });
   const activeDomain = signatureDomainFromNetworkInfo({ chainId: 1, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 100 } } });
-  assert.equal(transactionSignatureMessage(bareDomain, hash), START4_VECTORS.bareMsg);
-  assert.equal(transactionSignatureMessage(activeDomain, hash, 99), START4_VECTORS.preForkMsg);
-  assert.equal(transactionSignatureMessage(activeDomain, hash, 100), START4_VECTORS.postForkMsg);
+  assert.equal(transactionSignatureMessage(bareDomain, hash), PUBLIC_TP1_VECTORS.bareMsg);
+  assert.equal(transactionSignatureMessage(activeDomain, hash, 99), PUBLIC_TP1_VECTORS.preForkMsg);
+  assert.equal(transactionSignatureMessage(activeDomain, hash, 100), PUBLIC_TP1_VECTORS.postForkMsg);
 
   await assertKitDataFormat(dir);
-  assert.equal(readFileSync(join(dir, 'kit-format.json'), 'utf8'), START4_VECTORS.kitFormat);
+  assert.equal(readFileSync(join(dir, 'kit-format.json'), 'utf8'), PUBLIC_TP1_VECTORS.kitFormat);
 
   const history = createEffectHistory({ dataDirectory: dir });
   await history.append('lane-1', { operationId: 'op-1', state: 'observed', pinVersion: 'tp1', artifactHash: 'c'.repeat(64) });
-  assert.equal(readFileSync(join(dir, 'effects', 'lane-1', '00000001.json'), 'utf8'), START4_VECTORS.effectRec);
+  assert.equal(readFileSync(join(dir, 'effects', 'lane-1', '00000001.json'), 'utf8'), PUBLIC_TP1_VECTORS.effectRec);
 
   const susp = createOperationSuspensions({ dataDirectory: dir, now: () => 1700000000000 });
   await susp.suspend({ operationId: 'op-1', cause: 'seller_stopped', boundary: 'EB1' });
-  assert.equal(readFileSync(join(dir, 'effects', 'suspensions', sha256Hex('op-1'), '00000001.json'), 'utf8'), START4_VECTORS.suspRec);
+  assert.equal(readFileSync(join(dir, 'effects', 'suspensions', sha256Hex('op-1'), '00000001.json'), 'utf8'), PUBLIC_TP1_VECTORS.suspRec);
 
   const ledgerPath = join(dir, 'approvals.jsonl');
   appendApprovalLedgerLine(ledgerPath, { format: 'dacs-seller-approval/v1', decision: 'approved', recordedAt: 1700000000000 });
-  assert.equal(readFileSync(ledgerPath, 'utf8'), START4_VECTORS.ledgerLine);
+  assert.equal(readFileSync(ledgerPath, 'utf8'), PUBLIC_TP1_VECTORS.ledgerLine);
 
   const pePath = join(dir, 'pe.sqlite');
   const peJournal = createPaymentEvidenceWalletJournal({
@@ -76,7 +76,7 @@ test('unselected public network produces exact start-4 signed messages and saved
   const trDb = new Database(trPath, { readonly: true });
   const trConfig = trDb.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get().value;
   trDb.close();
-  assert.equal(trConfig, START4_VECTORS.trConfig);
+  assert.equal(trConfig, PUBLIC_TP1_VECTORS.trConfig);
 
   const addr = `0x${'1'.repeat(64)}`;
   const seller = `did:demos:agent:${'1'.repeat(64)}`;
@@ -87,5 +87,5 @@ test('unselected public network produces exact start-4 signed messages and saved
     presentedAt: 1700000000, notBefore: 1700000000, notAfter: 1700086400,
     unsignedIdentityBundle: bundle, bundleHash, message,
   });
-  assert.equal(readFileSync(join(dir, 'listing', 'l-1', '1-intent.json'), 'utf8'), START4_VECTORS.stage1);
+  assert.equal(readFileSync(join(dir, 'listing', 'l-1', '1-intent.json'), 'utf8'), PUBLIC_TP1_VECTORS.stage1);
 });
