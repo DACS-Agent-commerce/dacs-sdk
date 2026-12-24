@@ -15,7 +15,7 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
-import { createDemosClient } from "./demosClient.js";
+import { createDemosClient, watchTransactionPosts } from "./demosClient.js";
 import {
   confirmedEditDebitOs,
   confirmedWireAmountOs,
@@ -2057,6 +2057,7 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
       let validity: unknown;
       let confirmedDebitOs: ConfirmedDebit | null;
       unprovenTransfers.set(unreadNonceKey, Object.freeze({ txHash, transfer: transferBinding }));
+      const neverSent = watchTransactionPosts(demos);
       try {
         // Confirmation returns the exact validity envelope consumed by
         // broadcast. Own it without changing its byte-significant wire order.
@@ -2067,6 +2068,16 @@ export async function createPayDemRail(config: PayDemRailConfig): Promise<PayDem
           effectiveMaxTotalDebitOs,
         );
       } catch (error) {
+        // The save names this transfer and no broadcast has begun, so a confirmation
+        // that never connected leaves its signed bytes in this process alone.
+        if (preparedJournal && neverSent()) {
+          unprovenTransfers.delete(unreadNonceKey);
+          throw new DacsError(
+            `pay-dem: transfer ${txHash} (nonce ${signedNonce}) was not sent: the connection to the node was ` +
+              "not made. This payment stays held and is not signed again; the payer's other payments can go on",
+            { cause: error },
+          );
+        }
         throw new DacsError(
           `pay-dem: transfer ${txHash} (nonce ${signedNonce}) may have been sent, but was not broadcast: ` +
             `${error instanceof Error ? error.message : String(error)}; ` +

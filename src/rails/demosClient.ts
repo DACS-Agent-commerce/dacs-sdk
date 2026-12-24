@@ -80,6 +80,27 @@ function provesNotSent(error: unknown): boolean {
   return NOT_CONNECTED_CODES.has(field(axiosError, "code"));
 }
 
+/** How many transaction posts a watched client began, and how many of them never connected. */
+interface TransactionPostWatch {
+  begun: number;
+  neverSent: number;
+}
+
+const postWatches = new WeakMap<object, TransactionPostWatch>();
+
+/**
+ * Watches the transaction posts of a {@link createDemosClient} client from now
+ * on, in place of its earlier watch. The returned function is true only when
+ * the client began at least one and every one of them never connected; one that
+ * has no result yet may have been sent. This is the transport's own finding,
+ * so it holds whatever error demosdk makes of it for its caller.
+ */
+export function watchTransactionPosts(client: object): () => boolean {
+  const watch: TransactionPostWatch = { begun: 0, neverSent: 0 };
+  postWatches.set(client, watch);
+  return () => watch.begun > 0 && watch.neverSent === watch.begun;
+}
+
 /**
  * A Demos client that requests zero transport retries for transaction posts.
  * In the pinned demosdk, broadcastTx already makes one POST; this wrapper also
@@ -99,10 +120,13 @@ export function createDemosClient<C extends new () => object>(
   const post = client._doPost.bind(demos);
   client._doPost = async (url, request, headers, opts = {}) => {
     if (!isTransactionPost(request)) return post(url, request, headers, opts);
+    const watch = postWatches.get(client);
+    if (watch) watch.begun += 1;
     try {
       return await post(url, request, headers, { ...opts, retries: 0 });
     } catch (error) {
       if (!provesNotSent(error)) throw error;
+      if (watch) watch.neverSent += 1;
       throw new TransactionPostNotSentError(
         `Demos transaction post to ${url} never reached the node`,
         { cause: error },
