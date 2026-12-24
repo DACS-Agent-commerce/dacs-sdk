@@ -97,6 +97,25 @@ test('a record of the wallet\'s history that cannot be judged keeps a never-sign
   assert.equal(told().length, 1, 'told once, not at every write');
 });
 
+test('a start that cannot write the ledger finishes, tells the operator and keeps a never-signed line open, and the next write on its number ends the line and is signed once', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), told = stderrOf(t), { openSync } = fs;
+  await killedSeller(t, files, 'approved', 'commitment');
+  const [line] = openLines(files.directory), before = ledgerText(files);
+  let full = true;
+  t.after(() => { fs.openSync = openSync; syncBuiltinESMExports(); });
+  fs.openSync = (path, flags, ...rest) => {
+    if (full && flags === 'a+' && String(path).endsWith(APPROVAL_LEDGER)) throw Object.assign(new Error('TEST the disk is full'), { code: 'ENOSPC' });
+    return openSync(path, flags, ...rest);
+  };
+  syncBuiltinESMExports();
+  const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
+  assert.deepEqual(told().map(({ reason, reservationId }) => ({ reason, reservationId })), [{ reason: 'ledger-unwritable', reservationId: line.reservationId }]);
+  assert.equal(ledgerText(files), before, 'the line is open');
+  full = false;
+  assert.equal((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome), signatures.length], [['never-signed', 'spent'], 1]);
+});
+
 test('a sign line of a process that still runs is never ended: a second start is refused and changes nothing, and once the process is gone the next start ends the line', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
   const files = sellerFiles(t), living = sellerProcess(t, files, 'alive', 'commitment');
   await living.heard('held');

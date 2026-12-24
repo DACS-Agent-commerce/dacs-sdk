@@ -597,7 +597,7 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * settle(request, outcome) completes a reservation, also after stop(); reconcile(included, proof) spends unresolved ones when the
  * retained CREATE reader proves inclusion, ends an open session line that proof(line, ledgerPath) (createNeverSignedProof) shows was
  * never signed or can never run, also later at the sign gate of a write on the same wallet nonce, and otherwise labels them held, with
- * openBecause saying why the proof does not hold; stop() ends
+ * openBecause saying why the proof does not hold, or that the ledger could not be written; stop() ends
  * waits, pending manual answers and purchase resolver and issuance waits, with nothing decided, and resolves once
  * what they left unsigned is released; when a release fails it rejects with the first failure after trying the
  * rest, and a later stop() retries what is still held. What a request holds is forgotten only once the ledger shows
@@ -765,28 +765,39 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   const openLinesTold=new Set();
   // What the operator reads of a line: `says` in plain words after the entry, its order and its account number, then the same as JSON.
   const tellLine=(what,row,reason,says)=>process.stderr.write(`seller-policy-sign-line ${what}: ${says===null?'':`entry ${row.reservationId}, the ${row.artifactKind} of ${row.jobId===null?'no order':`order ${row.jobId}`}, account number ${row.request.content.nonce}: ${says} `}${JSON.stringify({reason,jobId:row.jobId,artifactKind:row.artifactKind,reservationId:row.reservationId})}\n`);
+  // Tells the operator of an open line once for each reason and each block `until` which it must wait. Returns the reason.
+  const tellOpen=(row,reason,says=null,until=null)=>{
+    const told=`${row.reservationId} ${reason} ${until}`;
+    if(!openLinesTold.has(told)){openLinesTold.add(told);tellLine('stays open',row,reason,says);}
+    return reason;
+  };
+  // Runs `append`, which saves what is proven of an open line. Resolves null, else why the line stays open: a line whose end is not
+  // saved has not ended.
+  const saveProven=(row,append)=>{
+    try{append();return null;}
+    catch(error){return tellOpen(row,'ledger-unwritable',`the approval ledger could not be written${typeof error?.code==='string'?` (${error.code})`:''}, so what is proven of it is not saved. It is held and nothing is signed again for it. It is checked again at the next start and when another write needs this number.`);}
+  };
   // Ends an open session line on that proof, in the ledger and in `snapshot`, under the policy lock. Resolves
-  // null when it ended, undefined when there is no proof to ask for this row, else why the line stays open. The operator is told
-  // of each line and reason once; a line of this process is ordinary contention and is not reported. A closing block the proof
-  // read is saved first; the line then stays open until the chain is proven from that saved block.
+  // null when it ended, undefined when there is no proof to ask for this row, else why the line stays open. A line of this process
+  // is ordinary contention and is not reported. A closing block the proof read is saved first; the line then stays open until the
+  // chain is proven from that saved block.
   const endNeverSigned=async(snapshot,row)=>{
     if(neverSigned===null||row.signAuthorized!==true||row.retained)return undefined;
     const answer=clock()<row.recordedAt?'clock-before-line':await untilStopped(()=>neverSigned(row,evidencePath));
     live();
-    const{outcome=null,reason,says=null,closingBlock=null,numberUsed=false}=answer===null?{outcome:'released',reason:'never-signed'}:typeof answer==='string'?{reason:answer}:answer;
-    if(closingBlock!==null){
-      appendApprovalLedgerLine(evidencePath,{format:CLOSED_FORMAT,reservationId:row.reservationId,approvalHash:row.approvalHash,closingBlock,recordedAt:clock()});
-      row.closingBlock=closingBlock;
-    }
+    const{outcome=null,reason,says=null,until=null,closingBlock=null,numberUsed=false}=answer===null?{outcome:'released',reason:'never-signed'}:typeof answer==='string'?{reason:answer}:answer;
+    const unsaved=saveProven(row,()=>{
+      if(closingBlock!==null)appendApprovalLedgerLine(evidencePath,{format:CLOSED_FORMAT,reservationId:row.reservationId,approvalHash:row.approvalHash,closingBlock,recordedAt:clock()});
+      if(outcome!==null)Object.assign(row,{completedAt:appendCompletion(row,outcome,reason,lineIds(row)),outcome,numberUsed});
+    });
+    if(unsaved!==null)return unsaved;
     if(outcome!==null){
-      Object.assign(row,{completedAt:appendCompletion(row,outcome,reason,lineIds(row)),outcome,numberUsed});
       if(row.attemptId)snapshot.attempts.get(row.attemptId).outcome=outcome;
       if(says!==null)tellLine('ended',row,reason,says);
       return null;
     }
-    const told=`${row.reservationId} ${reason}`;
-    if(reason!=='writer-running'&&!openLinesTold.has(told)){openLinesTold.add(told);tellLine('stays open',row,reason,says);}
-    return reason;
+    if(closingBlock!==null)row.closingBlock=closingBlock;
+    return reason==='writer-running'?reason:tellOpen(row,reason,says,until);
   };
   const lineIds=(row)=>({reservationId:row.reservationId,approvalHash:row.approvalHash,...(row.attemptId?{attemptId:row.attemptId}:{})});
   // Whether another write's sign line still holds this wallet nonce, after ending each one that is proven over; a nonce the proof
@@ -1148,7 +1159,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       let spent=false;
       try{if(included)spent=await untilStopped(()=>included(structuredClone(row.request)))===true;}catch{ /* unreadable inclusion stays held */ }
       if(spent){
-        appendCompletion(row,'spent',undefined,lineIds(row));
+        const openBecause=saveProven(row,()=>appendCompletion(row,'spent',undefined,lineIds(row)));
+        if(openBecause!==null){held.push(describe(row,{...ids,state:'included-not-saved',openBecause}));continue;}
         open.delete(row.reservationId);open.delete(row.attemptId);
         for(const[request,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(request);
         continue;

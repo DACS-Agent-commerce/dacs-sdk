@@ -66,7 +66,7 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {
 /**
  * The seller of one test, whose ledger holds one open Deliverable line of a process that is gone: its key was asked for a transaction at
  * account number NONCE that names block REFERENCE_BLOCK (`named` false: a line without the two). Resolves its `chain`, `line()`, `rows()`,
- * `text()`, `request`, `key`, the `history` its journal returns, `stateLock` and:
+ * `text()`, `request`, `key`, the `history` its journal returns, the `clock` of its policies (`clock.now`), `stateLock` and:
  * - `policy(limits)`: another approval over the ledger;
  * - `approve(request, operationId)`: the policy's approval of a request whose wallet announced it, in its operation;
  * - `reconcile()`: the reconciliation of a start, `{ released, held }` with the reasons of the lines it kept;
@@ -79,12 +79,12 @@ export async function askedLineSeller(t, { named = true } = {}) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'ledger'), stateLock = await acquireSellerStateLock(directory);
   t.after(() => stateLock.release());
-  const key = walletKey(), chain = scriptedChain(), history = [];
+  const key = walletKey(), chain = scriptedChain(), history = [], clock = { now: T0 };
   const purchase = (jobId) => ({ jobId, seller: key.claim, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
     paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
   const requestOf = (options = {}) => requestFor({ nonce: NONCE, walletAddress: key.address, writer: key.claim, artifact: { producer: key.claim }, ...options });
   const deliveredPayloadHash = (job) => requestOf({ job }).content.contentHash;
-  const policy = (limits = {}) => createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: path, now: () => T0, sellerApproval: { mode: 'policy', ...limits },
+  const policy = (limits = {}) => createExactOperatorApproval({ maxTotalOs: '10000000000', evidencePath: path, now: () => clock.now, sellerApproval: { mode: 'policy', ...limits },
     policy: { address: key.address, seller: key.claim, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: async (jobId) => purchase(jobId), paymentPhaseIndex: () => 2,
       deliveryPhaseIndex: () => 3, deliveredPayloadHash } });
   const text = () => readFile(path, 'utf8'), rows = async () => parsePolicyLedger(await text()).rows;
@@ -98,7 +98,7 @@ export async function askedLineSeller(t, { named = true } = {}) {
   // This process's line under another reservation id is a gone process's line.
   const [{ reservationId: own }] = (await rows()).filter((row) => row.signAuthorized), reservationId = randomUUID();
   await writeFile(path, (await text()).replaceAll(own, reservationId));
-  const seller = { approve, chain, history, key, path, policy, request, requestOf, reservationId, rows, stateLock, text, historyError: null };
+  const seller = { approve, chain, clock, history, key, path, policy, request, requestOf, reservationId, rows, stateLock, text, historyError: null };
   seller.line = async () => (await rows()).find((row) => row.reservationId === reservationId);
   seller.prove = createNeverSignedProof({ pins: sourceBinding, address: key.address, chain: chain.proof,
     stateLock: { path: stateLock.path, held: () => stateLock.held() && !seller.lockLost }, journal: { entries: async () => { if (seller.historyError) throw seller.historyError; return history; } } });

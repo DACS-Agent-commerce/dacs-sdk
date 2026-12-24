@@ -2172,14 +2172,21 @@ whole history holds no signature of that operation or at that number. Otherwise 
 open, no other write uses the number, and the start prints one line to stderr,
 `seller-policy-sign-line stays open: ... {"reason":...}`:
 
-- `signature-recorded`: the write is signed. It ends once the chain shows it.
+- `signature-recorded`: the key was not asked for this approval, but the wallet's history holds a signature
+  of its operation, or of another write at its number, that may still run. When it is of this operation, the
+  approval ends once the chain shows the write. When it is of another write, the approval stays open.
 - `wallet-asked`, `chain-unproven` or `number-used`: the key was asked to sign, so the write may be
-  signed. If its signature is saved, it ends once the chain shows it. If not, see below.
+  signed. If its signature is saved, it ends only once the chain shows the write. If not, see below. A
+  running seller keeps such an approval open too, once it has asked the node to confirm the signed write.
 - `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
   data directory as it is and find out why before you start it again.
 - `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
 - `seller-lock-not-held`: the approvals are not in the data directory this seller has locked.
-- `clock-before-line`: this computer's clock shows a time before the approval. Correct the clock.
+- `clock-before-line`: this computer's clock shows a time before the approval. If the clock is wrong now,
+  correct it. If it was ahead when the approval was written, leave it: the approval is checked again once
+  the clock has passed that time.
+- `ledger-unwritable`: the end of the approval is proven, or a block of its proof was read, and the ledger
+  could not be written, for example on a full disk. The seller still starts, and saves it at a later check.
 
 When the seller stopped after the key was asked and before the signature was saved, a signed write may
 exist that nobody can look up. The approval then ends only when the chain proves that nothing signed for
