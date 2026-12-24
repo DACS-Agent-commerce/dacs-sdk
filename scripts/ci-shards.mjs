@@ -281,6 +281,7 @@ export const WEIGHTS = {
     "rig-seller-records-and-readonly.test.mjs": 2,
     "rig-seller-signing-guards.test.mjs": 2,
     "rig-seller-unselected-bytes.test.mjs": 2,
+    "rig-seller-wallet.test.mjs": 2,
     "route-recovery-table.test.mjs": 68,
     "seller-agent-contracts.test.mjs": 0.9,
     "seller-approval-before-pass.test.mjs": 5.7,

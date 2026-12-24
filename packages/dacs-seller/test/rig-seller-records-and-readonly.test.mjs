@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -16,6 +17,7 @@ import { publishListingStage, readListingPublication } from '../src/cli/listing-
 import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
 import { readOpenOrders } from '../src/cli/doctor-reports.mjs';
 import { TESTNET_ADMISSION_LOG_FILE, createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-listing-admission.mjs';
+import { openPartyVetStore } from '../src/devnet-demo/party-vet-store.mjs';
 import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
 import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE } from '../src/cli/config.mjs';
 import { main } from '../src/cli/main.mjs';
@@ -304,4 +306,51 @@ test('a retained Listing confirmation with node attributes is usable only under 
     assert.deepEqual(action({ ...tx, hash: 'e'.repeat(64), attrs }), unusable);
     assert.deepEqual(action({ ...tx, attrs: { ...attrs, total_fee: '3' } }), unusable);
   }, silentStderr());
+});
+
+// A party Vet store created with one row under the profile of `node`; `after(work)` runs work in that profile's scope once it has ended.
+async function partyVetStoreOf(t, node) {
+  const path = join(makeTempDir(t), 'party-vet.sqlite');
+  const { store, after } = await withRigProfile(node.options.out, async () => {
+    const created = openPartyVetStore({ path, mode: 'create' });
+    await created.update('job', () => ({ checkpoint: 'planned' }));
+    return { store: created, after: AsyncLocalStorage.snapshot() };
+  }, silentStderr());
+  t.after(() => store.close());
+  return { path, store, after };
+}
+const rowUnder = (node, path) => withRigProfile(node.options.out, async () => {
+  const store = openPartyVetStore({ path, mode: 'open' });
+  try { return await store.read('job'); } finally { store.close(); }
+}, silentStderr());
+
+test('a party Vet store opens only under the profile it was created with, and one created without a profile only without one', async (t) => {
+  const node = await fakeNode(t), other = await fakeNode(t), { path } = await partyVetStoreOf(t, node);
+  assert.deepEqual(await rowUnder(node, path), { checkpoint: 'planned' });
+  await assert.rejects(rowUnder(other, path), { code: 'journal-integrity' });
+  assert.throws(() => openPartyVetStore({ path, mode: 'open' }), { code: 'journal-integrity' });
+  assert.deepEqual(await rowUnder(node, path), { checkpoint: 'planned' }, 'a refused opening changes nothing');
+
+  const plainPath = join(makeTempDir(t), 'party-vet.sqlite'), plain = openPartyVetStore({ path: plainPath, mode: 'create' });
+  t.after(() => plain.close());
+  await plain.update('job', () => ({ checkpoint: 'plain' }));
+  await assert.rejects(rowUnder(node, plainPath), { code: 'journal-integrity' });
+  assert.deepEqual(await plain.read('job'), { checkpoint: 'plain' });
+});
+
+test('an open party Vet store is neither read nor changed under another profile or under none', async (t) => {
+  const node = await fakeNode(t), other = await fakeNode(t), { path, store } = await partyVetStoreOf(t, node);
+  const use = async () => {
+    await assert.rejects(async () => store.read('job'), { code: 'network_profile_mismatch' });
+    await assert.rejects(async () => store.update('job', () => ({ checkpoint: 'changed' })), { code: 'network_profile_mismatch' });
+  };
+  await withRigProfile(other.options.out, use, silentStderr());
+  await use();
+  assert.deepEqual(await rowUnder(node, path), { checkpoint: 'planned' });
+});
+
+test('an open party Vet store is not changed after its profile ended, and stays readable', async (t) => {
+  const node = await fakeNode(t), { store, after } = await partyVetStoreOf(t, node);
+  await assert.rejects(after(async () => store.update('job', () => ({ checkpoint: 'changed' }))), { code: 'rig_profile_invalid' });
+  assert.deepEqual(await after(async () => store.read('job')), { checkpoint: 'planned' });
 });

@@ -13,8 +13,9 @@ import { createEffectFence, FENCE_ACQUIRE_TIMEOUT_MS } from '../src/wallet/effec
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
 import { markNotSent } from '../src/wallet/not-sent-refusal.mjs';
 import { currentPassContext, passContext, runInPassContext } from '../src/wallet/pass-context.mjs';
-import { boundaryWorld, createEffectBoundary, setPurchaseAdmission, flush,
+import { boundaryWorld, createEffectBoundary, setPurchaseAdmission, flush, settleUntil,
   code, digest, signedBytes, states, cutAppend, noEffects } from './helpers/effect-boundary-fixture.mjs';
+import { ownNetwork } from './helpers/own-network.mjs';
 
 // A mutex standing in for the transport owner's connection fence, with timers
 // the test fires by hand.
@@ -788,4 +789,75 @@ test("a seller host's local admission is the last check before each effect: a cl
   assert.equal(outcome.error, duringStop.refusal, 'the host error, not stop_check_failed');
   assert.equal(during.signatures, 0, 'nothing was signed');
   assert.throws(() => createEffectBoundary({ ...during.options(), assertLocalEffectAdmission: 'hook' }), TypeError);
+});
+
+// A boundary made and used once under `own`, and the operations the profile tests sign with it.
+async function profileBoundary(t) {
+  const own = await ownNetwork(t), w = await own.run(() => boundaryWorld(t, own));
+  const op = name => ({ ...w.op, operationId: `TEST-${name}`, lane: `TEST-${name}` });
+  await own.run(() => w.run(op('first')));
+  assert.deepEqual([w.signatures, w.sent.length], [1, 1], 'under its own profile it signs and sends');
+  // `asked` counts the stop checks; the one with the number `at` is answered by `answer()`.
+  const holdStop = at => {
+    const held = { asked: 0, answer: null };
+    own.run(() => w.resetBoundary({ stopped: () => { held.asked += 1; return held.asked === at ? new Promise(resolve => { held.answer = () => resolve(false); }) : false; } }));
+    return held;
+  };
+  // Ends the profile while a stop check is open, then answers it, so the next step is the boundary's last synchronous check.
+  const endProfileAt = async held => {
+    await settleUntil(() => held.answer !== null);
+    const ended = own.close();
+    await flush();
+    held.answer();
+    return ended;
+  };
+  return { own, w, op, holdStop, endProfileAt };
+}
+
+test('a boundary made under a network profile refuses a new operation under another profile, or under none, before its first stop check', async t => {
+  const { w, op } = await profileBoundary(t), other = await ownNetwork(t), acquired = w.acquired;
+  w.events.length = 0;
+  for (const elsewhere of [work => other.run(work), work => work()]) {
+    await assert.rejects(elsewhere(() => w.sign(op('elsewhere'))), code('network_profile_mismatch'));
+    await assert.rejects(elsewhere(() => w.boundary.holdFence(op('elsewhere'))), code('network_profile_mismatch'));
+  }
+  assert.deepEqual([w.events, w.acquired, w.signatures], [[], acquired, 1], 'no stop check, no fence and no signature');
+});
+
+test('a boundary made under a network profile refuses a new operation after the profile ended, before its first stop check', async t => {
+  const { own, w, op } = await profileBoundary(t), acquired = w.acquired;
+  w.events.length = 0;
+  await own.close();
+  await assert.rejects(own.run(() => w.sign(op('late'))), code('rig_profile_invalid'));
+  await assert.rejects(own.run(() => w.boundary.holdFence(op('late'))), code('rig_profile_invalid'));
+  assert.deepEqual([w.events, w.acquired, w.signatures], [[], acquired, 1], 'no stop check, no fence and no signature');
+});
+
+test("a boundary's last check before a send refuses under another profile: nothing leaves and the pass is recorded withheld", async t => {
+  const { own, w, op } = await profileBoundary(t), other = await ownNetwork(t);
+  const artifact = await own.run(() => w.sign(op('switched')));
+  let left = 0;
+  await assert.rejects(own.run(() => w.boundary.dispatchPass(artifact, (_bytes, final) => other.run(() => final(() => {}, () => { left += 1; })))), code('network_profile_mismatch'));
+  assert.equal(left, 0, 'nothing left');
+  assert.deepEqual(await own.run(() => states(w, artifact)), ['signed', 'dispatch-started', 'dispatch-withheld']);
+});
+
+test("a boundary's last check refuses when the profile ends during the stop check before it: the key is not called, and a send does not leave", async t => {
+  const signing = await profileBoundary(t), beforeKey = signing.holdStop(3);
+  const unsigned = assert.rejects(signing.own.run(() => signing.w.sign(signing.op('ending'))), code('rig_profile_invalid'));
+  await signing.endProfileAt(beforeKey);
+  await unsigned;
+  assert.equal(beforeKey.asked, 3, 'the check right before the key was the one held');
+  assert.equal(signing.w.signatures, 1, 'the key was not called again');
+
+  const sending = await profileBoundary(t), artifact = await sending.own.run(() => sending.w.sign(sending.op('ending')));
+  // The third stop check comes before `send` is called; the fourth is the send's own last one.
+  const beforeSend = sending.holdStop(4);
+  let left = 0;
+  const unsent = assert.rejects(sending.own.run(() => sending.w.boundary.dispatchPass(artifact, (_bytes, final) => final(() => {}, () => { left += 1; }))), code('rig_profile_invalid'));
+  await sending.endProfileAt(beforeSend);
+  await unsent;
+  assert.equal(beforeSend.asked, 4, "the send's own last check was the one held");
+  assert.equal(left, 0, 'nothing left');
+  assert.deepEqual(await sending.own.run(() => states(sending.w, artifact)), ['signed', 'dispatch-started'], 'the pass stays recorded as begun, so it is not sent again by itself');
 });

@@ -15,6 +15,13 @@ const CHAIN_READS = ['getChainIdentity', 'getNetworkInfo', 'getBlockByNumber'];
 export async function ownNetwork(t) {
   const node = await fakeNode(t);
   node.info.forks.osDenomination = { activated: true };
+  // Block zero, as a node answers it: its number and hash alone.
+  node.setHandler((message, data, res) => {
+    if (message !== 'getBlockByNumber' || Number(data?.blockNumber) !== 0) return false;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ result: 200, response: { number: 0, hash: node.chain.genesisHash }, require_reply: false, extra: '' }));
+    return true;
+  });
   let end, opened;
   const ended = new Promise(resolve => { end = resolve; }), selected = new Promise((resolve, reject) => { opened = { resolve, reject }; });
   const scope = withRigProfile(node.options.out, async rig => { opened.resolve({ rig, run: AsyncLocalStorage.snapshot() }); await ended; }, quiet);
