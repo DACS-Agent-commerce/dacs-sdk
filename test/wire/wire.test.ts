@@ -332,17 +332,18 @@ describe("import closure", () => {
       }
     };
     visit(new URL("../../src/wire/index.ts", import.meta.url));
-    // Node built-ins only. node:child_process qualifies journal restart publication; node:fs and node:path
+    // Node built-ins only. The rig context uses node:async_hooks for per-call profile lookup.
+    // node:child_process qualifies journal restart publication; node:fs and node:path
     // access the local journal and its restart probe (journal.ts, journalRestart.ts). node:net
     // and node:url only parse claim hosts (identity/domainHost.ts: isIP, domainToASCII) for the Agreement validator (CA-7).
-    expect([...external].sort()).toEqual(["node:child_process", "node:crypto", "node:fs", "node:net", "node:path", "node:url", "node:util"]);
+    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:net", "node:path", "node:url", "node:util"]);
     // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
     // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
     // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation
     // runs, and the pure modules it loads: its pricing, RFQ and pay-alternative (APR-3) checks. None does I/O; the
     // built-in list above is unchanged.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
-    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^internal\/(?:deepFreeze|arrayBufferView|isRecord)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
+    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^internal\/(?:deepFreeze|arrayBufferView|isRecord|rig-context)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
     expect(modules.filter((module) => !allowed.test(module))).toEqual([]);
     for (const module of ["wire/index.ts", "wire/journal.ts", "wire/commitment.ts", "canonical/rawJson.ts", "artifacts/validators.ts", "negotiate/jobId.ts", "negotiate/commitment.ts"]) {
       expect(modules, module).toContain(module);
@@ -353,11 +354,12 @@ describe("import closure", () => {
 });
 
 describe("package export", () => {
-  it("adds ./wire and ./wire/node-endpoint and leaves every existing export as it was", () => {
+  it("exposes the rig selector separately from the wire and endpoint entries", () => {
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
     expect(pkg.exports["./wire"]).toEqual({ types: "./dist/wire/index.d.ts", import: "./dist/wire/index.js" });
     expect(pkg.exports["./wire/node-endpoint"]).toEqual({ types: "./dist/wire/node-endpoint.d.ts", import: "./dist/wire/node-endpoint.js" });
-    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"]);
+    expect(pkg.exports["./rig"]).toEqual({ types: "./dist/wire/rig.d.ts", import: "./dist/wire/rig.js" });
+    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"]);
   });
 
   it("ships no approval injection: approval.ts holds only the frozen approval list, and only profile.ts reads it", () => {
@@ -370,9 +372,10 @@ describe("package export", () => {
       if (typeof value === "function") expect((wireExports as Record<string, unknown>)[name], name).toBe(value);
     }
     const pkg = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-    // The only wire modules with a package path are the entry point and the import-free endpoint leaf.
+    // Only the wire entry, standalone endpoint and explicit rig selector have package paths.
     for (const [key, target] of Object.entries(pkg.exports)) {
       expect(key).not.toContain("*");
+      if (key === "./rig") continue;
       expect(JSON.stringify(target)).not.toMatch(/dist\/wire\/(?!index\.|node-endpoint\.)/);
     }
     // Shipped code and the packages that will consume ./wire (src/, packages/)
