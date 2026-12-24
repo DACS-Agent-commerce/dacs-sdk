@@ -257,7 +257,9 @@ const signedIn = (row) => { const { bytes } = JSON.parse(row); return { bytes, .
 const holdsAny = (text, tx) => [tx.hash, tx.signature.data.replace(/^0x/, ''), tx.bytes].some((part) => text.includes(part));
 // What a second signature of a write must repeat: everything but the time and, after another write of the wallet, the account number
 // with the storage address derived from it.
-const repeated = ({ timestamp: _, nonce, to, ...content }, { renumbered = false } = {}) => {
+const repeated = (signed, { renumbered = false } = {}) => {
+  const { nonce, to, ...content } = signed;
+  delete content.timestamp;
   const [kind, { storageAddress, ...write }] = content.data;
   return { ...content, data: [kind, write], ...(renumbered ? {} : { nonce, to, storageAddress }) };
 };
@@ -552,7 +554,8 @@ test('a write that may not be released holds the wallet and says so',{ timeout: 
   const w = await lostWorld(t), lost = await w.lose(), { journal } = w.world.session.transport;
   for (const [key, row] of await journal.entries()) {
     if (key.startsWith('eb/') || row?.hash !== lost.hash) continue;
-    const { storageWriteTries, ...unmarked } = row;
+    const unmarked = { ...row };
+    delete unmarked.storageWriteTries;
     await journal.put(key, unmarked);
   }
   w.spend();
@@ -650,7 +653,8 @@ test('a superseded wallet row whose readback is pending stays held with zero app
   w.spend();
   assert.ok(isDeadRefusedCreate(await w.read(active)));
   const [artifactKey, artifactRow] = (await w.world.session.artifactJournal.entries()).find(([, row]) => row?.input?.logicalAddress === w.listing.logicalAddress);
-  const { hash: _h, signedTransaction: _s, error: _e, ...base } = artifactRow;
+  const base = { ...artifactRow };
+  for (const member of ['hash', 'signedTransaction', 'error']) delete base[member];
   await w.world.session.artifactJournal.put(artifactKey, { ...base, stage: 'intent', supersedes: { hash: lost.hash, transaction: lost } });
   w.control.shown.set(lost.hash, SHOWN.pending);
   const beforeApprovals = w.approvals(), beforeEffects = w.effects();

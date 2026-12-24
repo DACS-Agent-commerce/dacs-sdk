@@ -105,7 +105,8 @@ test('the refusal of the next write names the reason of the last try, and a writ
   assert.equal(w.node.broadcasts.length, 2);
   for (const [name, row] of await w.session.transport.journal.entries()) {
     if (row?.hash !== lost.hash) continue;
-    const { storageWriteTries, ...old } = row;
+    const old = { ...row };
+    delete old.storageWriteTries;
     await w.session.transport.journal.put(name, old);
   }
   w.clock.time += 100 * GAP;
