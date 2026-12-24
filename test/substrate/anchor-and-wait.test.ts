@@ -695,6 +695,48 @@ describe("DemosAdapter.anchorAndWait", () => {
     expect(raw.tx.broadcast.mock.calls.length).toBe(sent + 2);
   });
 
+  it("authenticates a write and its evidence in the form the node names now, not in the form of the client's kept answer", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
+    const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
+    const networkInfo = (signatureDomain: Record<string, unknown>) =>
+      ({ chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain } });
+    // The client keeps the answer from before the activation; the node answers a direct read with the active form.
+    raw.getNetworkInfo = vi.fn(async () => networkInfo({ activated: false, activationHeight: null }));
+    const answers = raw.nodeCall;
+    let direct = 0;
+    raw.nodeCall = vi.fn(async (message: string, ...rest: unknown[]) => {
+      if (message !== "getNetworkInfo") return answers.call(raw, message, ...rest);
+      direct += 1;
+      return networkInfo({ activated: true, activationHeight: 40 });
+    });
+    const signed = { hash: "", content: {} as Record<string, unknown>, signature: {} as unknown };
+    raw.storagePrograms.sign.mockImplementation(async (payload: Record<string, unknown>, options: { nonce: number }) => {
+      const content = { type: "storageProgram", from: wallet, to: payload.storageAddress, amount: "0", data: ["storageProgram", payload], nonce: options.nonce, timestamp: 123,
+        transaction_fee: { network_fee: "1000", rpc_fee: "0", additional_fee: "0", rpc_address: null },
+        from_ed25519_address: wallet, gcr_edits: [{ type: "nonce", amount: 1, txhash: "" }], reference_block: 40 };
+      const hash = sha256Hex(JSON.stringify(content));
+      Object.assign(signed, { hash, content, signature: { type: "ed25519", data: `0x${sign(null, Buffer.from(`demos-tx:v1:7:${hash}`), privateKey).toString("hex")}` } });
+      recordSignedPayload(hash, payload, options.nonce);
+      return structuredClone(signed);
+    });
+    raw.getTxByHash.mockImplementation(async () => nodeTransactionAnswer(signed, { blockNumber: 42 }));
+    raw.getBlockByNumber.mockImplementation(async (number: number) => ({ number, hash: `block-${number}`, status: "confirmed",
+      content: { timestamp: 120, ordered_transactions: [signed.hash] }, validation_data: { signatures: ["validator-test-signature"] } }));
+
+    const { demosEvidence, state } = await adapter.anchorAndWait("form-named-now", { value: 1 }, { completion: "read-visible", timeoutMs: 1_000, pollMs: 1 });
+    expect(state).toBe("read-visible");
+    const receipt = demosWriteEvidenceToAnchorReceipt({ logicalAddress: "form-named-now", contentHash: contentHash({ value: 1 }), writer: wallet, evidence: demosEvidence! });
+    for (const verified of [() => adapter.verifyDemosWriteEvidence(demosEvidence!), () => adapter.verifyDemosAnchorReceipt(receipt)]) {
+      const before = direct;
+      await expect(verified()).resolves.toBe(true);
+      expect(direct).toBeGreaterThan(before);
+    }
+    expect(raw.getNetworkInfo).not.toHaveBeenCalled();
+    expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+    expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+  });
+
   it("refuses a mutable create signed with a different nonce", async () => {
     const { adapter, raw } = await makeAdapter();
     raw.storagePrograms.sign.mockResolvedValue({

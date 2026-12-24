@@ -1608,7 +1608,7 @@ export class DemosAdapter implements SubstrateAdapter {
     hash: string,
     sender: string,
     signedContent: unknown,
-    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().getNetworkInfo(),
+    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().nodeCall("getNetworkInfo", {}),
   ): Promise<unknown> {
     const transaction = isRecord(transactionResult) &&
         isRecord(transactionResult.response)
@@ -2648,7 +2648,7 @@ export class DemosAdapter implements SubstrateAdapter {
         failedRow: row?.status === "failed" ? row.row : undefined,
         readNetworkInfo: () => this.waitFor(
           ctx,
-          () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+          () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
           "signature domain read",
         ),
       });
@@ -2704,7 +2704,7 @@ export class DemosAdapter implements SubstrateAdapter {
       transaction,
       readNetworkInfo: () => this.waitFor(
         ctx,
-        () => this.#requireDemos().getNetworkInfo() as Promise<unknown>,
+        () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
         "signature domain read",
       ),
     });

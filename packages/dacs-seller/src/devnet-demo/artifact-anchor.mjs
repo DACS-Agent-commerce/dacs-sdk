@@ -756,7 +756,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const projection=signedProjection ?? ownProjection;
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
     if(!projection) { authorizeJob(artifactKind,requestJob); return 'indeterminate'; }
-    const projVerdict=await checker.verifyReceiptProjection({projection,receipt});
+    const projVerdict=await checker.verifyReceiptProjection({projection,receipt},{onIndeterminate});
     if(projVerdict!=='valid') return projVerdict;
     // Authorize the signed transaction's own job before the cache, the binder or the receipt reader; a request naming another job or kind
     // than that transaction is invalid without any read.

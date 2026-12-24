@@ -236,3 +236,31 @@ test('artifact-anchor refuses before signing when getNetworkInfo fails or lacks 
   mode = 'active';
   assert.equal(await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt: published.receipt, signedProjection: published.signedProjection, fresh: true }), 'valid');
 });
+
+test('artifact-anchor verifyReceipt gives the caller the reason for an undecided signature form', async () => {
+  let info = inactiveInfo();
+  const ctx = await openDomainAnchor({ networkInfo: () => { if (info === null) throw new Error('TEST-node-down'); return info; }, signChainId: () => null, blockHeight: () => 99 });
+  const anchor = ctx.open();
+  const logicalAddress = core.finalityCommitmentAddress(JOB);
+  const artifact = await ctx.f.artifact(JOB);
+  const { signedProjection } = await anchor.publish({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord' });
+  const check = async (receipt) => {
+    const reasons = [];
+    const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt, signedProjection, fresh: true }, { onIndeterminate: (error) => reasons.push([error.code, error.message]) });
+    return [verdict, reasons];
+  };
+  const receiptIn = (blockHeight) => makeReceipt(logicalAddress, artifact, signedProjection.hash, blockHeight);
+  const inWindow = receiptIn(120), { blockRef: _blockRef, ...withoutBlock } = inWindow;
+
+  info = activeInfo(1337, 100);
+  assert.deepEqual(await check(inWindow), ['indeterminate', [['indeterminate', 'the signature in a block of the activation window cannot be decided from here']]]);
+  assert.deepEqual(await check(withoutBlock), ['indeterminate', [['indeterminate', 'the receipt names no block, so the form of its signature cannot be decided from here']]]);
+  info = null;
+  assert.deepEqual(await check(inWindow), ['indeterminate', [['indeterminate', 'seller network info read failed: TEST-node-down']]]);
+
+  // A decided answer has no such reason.
+  info = activeInfo(1337, 100);
+  assert.deepEqual(await check(receiptIn(99)), ['valid', []]);
+  assert.deepEqual(await check(receiptIn(151)), ['invalid', []]);
+  assert.equal(ctx.walletCalls(), 1);
+});

@@ -148,14 +148,16 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
   }
 
   // The own signed CREATE is judged like any other: a signature that does not verify in a block of the activation window is undecided.
-  async function verifyReceiptProjection({ projection, receipt }) {
+  // `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer.
+  async function verifyReceiptProjection({ projection, receipt }, { onIndeterminate } = {}) {
     if (!readsNode) return projectionAuthentic(projection, receipt, { domain: BARE_HASH_DOMAIN }) ? 'valid' : 'invalid';
+    const undecided = (error) => { onIndeterminate?.(error); return 'indeterminate'; };
     let domain;
-    try { domain = await readCurrentDomain(); } catch { return 'indeterminate'; }
+    try { domain = await readCurrentDomain(); } catch (error) { return undecided(error); }
     const blockNumber = receiptBlockNumber(receipt);
-    if (domain.chainId !== null && blockNumber === undefined) return 'indeterminate';
+    if (domain.chainId !== null && blockNumber === undefined) return undecided(indeterminate('the receipt names no block, so the form of its signature cannot be decided from here'));
     if (projectionAuthentic(projection, receipt, { domain, blockNumber })) return 'valid';
-    return inSignatureDomainPoolGrace(domain, blockNumber) ? 'indeterminate' : 'invalid';
+    return inSignatureDomainPoolGrace(domain, blockNumber) ? undecided(indeterminate('the signature in a block of the activation window cannot be decided from here')) : 'invalid';
   }
 
   return Object.freeze({

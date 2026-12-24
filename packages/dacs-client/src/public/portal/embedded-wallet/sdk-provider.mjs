@@ -1145,8 +1145,9 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
   }
 
   // A read through the SDK's public nodeCall. A failed read comes back from
-  // the SDK as an error envelope, never as a usable value.
-  async function nodeRead(demos, started, message, data, accept) {
+  // the SDK as an error envelope, never as a usable value. `outcome` says
+  // what became of the write the read is for.
+  async function nodeRead(demos, started, message, data, accept, outcome = 'nothing was signed') {
     let value;
     let cause;
     try {
@@ -1157,7 +1158,7 @@ export function createSdkWalletSession({ DemosCtor, IdentitiesCtor, approve, isD
       cause = error;
     }
     stillCurrent(started);
-    if (!accept(value)) throw new EmbeddedWalletError('upstream_unavailable', `the configured Demos node did not answer ${message}; nothing was signed`, { cause });
+    if (!accept(value)) throw new EmbeddedWalletError('upstream_unavailable', `the configured Demos node did not answer ${message}; ${outcome}`, { cause });
     return value;
   }
 
@@ -1323,7 +1324,7 @@ function broadcastTaken(answer, hash) {
     stillCurrent(started);
     if(transport.devnetNative) {
       if(demos.rpc_url !== transport.rpcUrl || JSON.stringify(validity.response.data.transaction) !== originalSignedBytes) throw unmatchedConfirmation('the confirmed bytes differ from the original signed bytes');
-      const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
+      const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v), 'the signed transaction was not broadcast');
       const confirmedDomain = admitSignatureDomain(confirmedNetwork);
       if (!sameSignatureDomain(confirmedDomain, approvedDomain) || confirmedNetwork.forks.osDenomination.activated !== approvedPostFork) {
         throw unmatchedConfirmation('the node signature domain or denomination changed before sending');
@@ -1392,7 +1393,7 @@ function broadcastTaken(answer, hash) {
           || anchorOs(gas.rpc_fee, postFork, true) !== debit.rpcFeeOs || anchorOs(gas.additional_fee, postFork, true) !== 0n))) {
         throw unmatchedConfirmation('the confirmation differs from the approved anchor or debit');
       }
-      const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v));
+      const confirmedNetwork = await nodeRead(demos, started, 'getNetworkInfo', {}, (v) => isPlainObject(v), 'the signed transaction was not broadcast');
       const confirmedDomain = admitSignatureDomain(confirmedNetwork);
       if ((!transport.devnetAgreement && (confirmedNetwork.simulated !== true || confirmedNetwork.chainIdentity !== DACS_STORAGE_ANCHOR_CHAIN_IDENTITY))
         || confirmedNetwork.forks?.osDenomination?.activated !== postFork || !sameSignatureDomain(confirmedDomain, approvedDomain)) {

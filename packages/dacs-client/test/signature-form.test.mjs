@@ -262,6 +262,15 @@ for (const [label, send] of [['native payment', 'sendNative'], ['storage anchor 
     assert.equal(sent.success, true, JSON.stringify(sent));
     assert.deepEqual([w.counts.sign, w.counts.confirm, w.counts.broadcast], [2, 2, 1], 'one signature, one confirmation and one broadcast for the second write');
   });
+
+  test(`a ${label} whose network read fails after its signature says that the signed transaction was not broadcast`, async (t) => {
+    const w = await walletWorld(t, { networkInfoFn: (counts) => (counts.confirm > 0 ? null : inactiveInfo()) });
+    const res = await w[send]();
+    assert.equal(res.success, false, JSON.stringify(res));
+    assert.equal(res.error.code, 'upstream_unavailable');
+    assert.match(res.error.message, /did not answer getNetworkInfo; the signed transaction was not broadcast$/);
+    assert.deepEqual([w.counts.sign, w.counts.confirm, w.counts.broadcast], [1, 1, 0]);
+  });
 }
 
 for (const [label, badInfo] of [
