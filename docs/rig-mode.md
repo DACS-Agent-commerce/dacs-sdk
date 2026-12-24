@@ -1,0 +1,109 @@
+# Private Demos rig profile
+
+Use a signed rig profile to identify a private Demos network with valueless coins.
+**Rig output is not testnet evidence.**
+It says nothing about the deployed TP-1 build, its operators, its stewards, mainnet, or the value of an asset.
+
+## Current scope
+
+The SDK generates, verifies, and binds a signed version 4 rig profile to an async scope through `@kynesyslabs/dacs/rig`.
+Network reads, client wallet operations, seller commands, and purchase drivers do not read the rig scope and continue to use the approved TP-1 pins.
+
+Nothing enables rig mode by default.
+There is no environment switch, default profile path, hostname rule, or node reply that turns it on.
+Setting `DACS_RIG_OPERATOR_PUBLIC_KEY` by itself selects nothing.
+Calling `parseRigProfile` or `loadRigProfile` verifies a profile without activating a scope.
+
+## Private origins and chain identity
+
+A version 4 profile declares four separate origin lists: `rpcOrigins`, `sellerOrigins`, `directoryOrigins`, and `policyOrigins`.
+Each list holds 1 to 16 distinct bare origins in canonical URL spelling, with no trailing slash, credentials, path, query, or fragment.
+Only `http:` and `https:` origins for literal loopback (`127.0.0.0/8` or `[::1]`) and RFC 1918 IPv4 addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) are accepted.
+DNS names, public IP addresses, and non-canonical IP spellings are refused.
+
+The profile chain identity is verified by `assertPrivateChain`.
+Known public testnet genesis hashes, refused fixture chain identities, malformed hashes, and chain labels naming `main`, `mainnet`, or `production` are refused.
+When `chain.chainId` is a number or numeric text, it must match `signatureChainId` in canonical decimal form.
+
+## Generating a signed profile
+
+Start the private nodes from the intended node build and wait for two confirmed blocks.
+Obtain the deployed node artifact and the node's enrollment attestation public key file (raw 32-byte Ed25519 public key in canonical unpadded base64url).
+Keep the enrollment signing key on the node.
+Verify the genesis, build, and node operator independently before trusting a generated file, because the generator queries one HTTP endpoint and cannot authenticate the peer or prove which binary it runs.
+
+From the repository root, choose an absolute private directory outside Git (`RIG`) and run:
+
+```bash
+umask 077
+mkdir -p "$RIG"
+npm run build
+
+RPC="http://127.0.0.1:$RPC_PORT"
+SELLER_ORIGIN="http://127.0.0.1:8787"
+DIRECTORY_ORIGIN="http://127.0.0.1:8788"
+POLICY_ORIGIN="http://127.0.0.1:8789"
+PROFILE="$RIG/network.json"
+
+node scripts/rig/make-profile.mjs \
+  --rpc "$RPC" \
+  --seller-origin "$SELLER_ORIGIN" \
+  --directory-origin "$DIRECTORY_ORIGIN" \
+  --policy-origin "$POLICY_ORIGIN" \
+  --keys "$RIG/signers" \
+  --artifact "$NODE_ARTIFACT" \
+  --enrollment "$STAMP_PUBLIC_FILE" \
+  --out "$PROFILE"
+```
+
+Repeat `--seller-origin`, `--directory-origin`, or `--policy-origin` to allow more than one origin for that role.
+
+The generator creates or reloads three distinct Ed25519 private keys (`operator.pem`, `deployment.pem`, `steward.pem`) inside `--keys`.
+The key directory must be a real, non-symlink, owner-only `0700` directory.
+Each private key file must be a regular, single-link, owner-only `0600` file of at most 4096 bytes.
+The fourth key (`enrollmentAttestationKey`) must differ from all three local keys; reusing any key is refused with `key_reuse`.
+The profile file and `operator.pub` are created with mode `0600`, and existing profile files are never overwritten.
+The generator writes only a warning containing the canonical SHA-256 digest to stderr and prints no private key material.
+
+## Generating a local seller enrollment file
+
+With `DACS_RIG_OPERATOR_PUBLIC_KEY` set to the out-of-band operator public key (from `operator.pub`), generate a canonical `0600` seller enrollment file bound to the profile digest:
+
+```bash
+export DACS_RIG_OPERATOR_PUBLIC_KEY="$(cat "$RIG/signers/operator.pub")"
+node scripts/rig/make-enrollment.mjs \
+  --network-profile "$PROFILE" \
+  --seller-claim "did:demos:agent:<64 lowercase hex>" \
+  --out "$RIG/enrollment.json"
+```
+
+Existing output files are refused (`EEXIST`).
+
+## Verification, async scope, and evidence stamps
+
+Import the explicit selector from `@kynesyslabs/dacs/rig`:
+
+- `parseRigProfile(bytes, now?, operator?)` verifies canonical JSON bytes (at most 64 KiB, strict UTF-8, no BOM, JCS-canonical), v4 structure, operator signature, chain rules, origins, deployer build attestation, freshness (not in the future and at most 30 days old), rail steward signature, and distinct keys. It returns a deeply frozen `RigProfile` without entering a scope.
+- `loadRigProfile(path, pins?)` reads an absolute non-symlink regular file, verifies it against `DACS_RIG_OPERATOR_PUBLIC_KEY`, and optionally checks independent `RigProfilePins` (`hash` and a fresh `getNetworkInfo` signature domain and activation height).
+- `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Leaving `run` ends the scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
+- `withRigRecovery(path, run, stderr?, pins?)` enters a read-only scope that retains every check except the 30-day maximum age. Calling `assertRigWrite()` inside recovery mode throws `read_only`.
+- `stampEvidence(record)`, `readEvidence(record)`, and `networkStamp()` separate local records by network. Outside a rig scope, records stay unstamped and any `networkProfile` field is refused. Inside a rig scope, records carry `{ kind: "rig", hash }` and records from TP-1 or a different profile hash are refused with `network_profile_mismatch`.
+
+The ordinary wire entry point `@kynesyslabs/dacs/wire` exports only the read-only `selectedRig()` lookup and never exposes the scope writer.
+
+All profile verification failures throw `RigProfileError` with `code === "rig_profile_invalid"` and a stable `reason`, without attaching filesystem, key, or parser error details.
+
+## Upgrading from profile versions 1 through 3
+
+Profile versions 1 through 3 are refused with `rig_profile_invalid (profile_version_unsupported)` in both `withRigProfile` and `withRigRecovery`.
+Earlier operator signatures do not cover `signatureDomainActivationHeight`, so editing a file by hand invalidates its signature.
+Finish outstanding work with the original SDK, signed profile, operator pin, and state before migrating.
+Then regenerate a version 4 profile with `scripts/rig/make-profile.mjs` to a new path, create fresh enrollment with `scripts/rig/make-enrollment.mjs`, and start with fresh state directories.
+
+## Running the rig tests
+
+After building the SDK, run:
+
+```bash
+npm run rig:test
+```
