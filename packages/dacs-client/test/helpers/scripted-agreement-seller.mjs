@@ -22,7 +22,7 @@ export const LEFT_BEHIND = [
 
 /**
  * `seller.says` is the seller's signed Agreement state: 'the proposal' (it holds the buyer's proposal and signed it) or one of
- * CONTRADICTIONS. `seller.asked` counts the requests that reach it, `seller.withheld` those the client refuses because the approval was
+ * CONTRADICTIONS. `seller.asked` counts the requests that reach it, `seller.withheld` those this seller refuses because the approval was
  * withdrawn. `withdraw(id)` saves the withdrawal as a host does, or with the given value, and `reopen()` restarts the world with the same seller.
  */
 export function scriptedSellerWorld(t, options) {
