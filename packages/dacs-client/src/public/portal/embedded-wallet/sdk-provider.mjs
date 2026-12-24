@@ -1404,7 +1404,7 @@ function broadcastTaken(answer, hash) {
       assertProviderStopOpen();
       // A failed/ambiguous persistence operation prevents sending. Preserve
       // the issued lane even when the broadcast answer is lost or refused.
-      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString(), debit: approvedDebitRecord } };
+      const issued = { lane, stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signatureDomain: { activated: approvedDomain.activated, chainId: approvedDomain.chainId }, signedTransaction: structuredClone(signed), approved: { ...structuredClone(plan), storageFeeOs: plan.storageFeeOs.toString(), debit: approvedDebitRecord } };
       await journal.put(lane, issued);
       const retained = await journal.get(lane);
       if (JSON.stringify(retained) !== JSON.stringify(issued)) throw new EmbeddedWalletError('journal_error', 'the issued anchor was not retained exactly; nothing was sent');

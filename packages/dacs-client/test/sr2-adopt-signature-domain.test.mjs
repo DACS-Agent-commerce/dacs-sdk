@@ -6,10 +6,14 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../src/dacs/demos-sr2-adapter.mjs';
+import { createDemosSr2WalletBridge } from '../src/dacs/demos-sr2-wallet-bridge.mjs';
 import * as sigDomain from '../src/dacs/transaction-signature-domain.mjs';
 import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
+import { openDurableWalletJournal, walletLane, walletLaneKey } from '../src/wallet/durable-journal.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
+import { agreementConfiguration, agreementInput, readableNode, reply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
+import { finalizedWorld } from './helpers/finalized-node-world.mjs';
+import { buildCountingSigns } from './helpers/keystore-world.mjs';
 import { BOUND_PIN_VERSION, writingBoundary } from './helpers/transport-boundary.mjs';
 
 const OWNER = 'TEST-sr2-sig-domain';
@@ -204,4 +208,176 @@ test('adoptWalletAuthorization accepts bare hashes under an inactive domain or d
     }),
     TypeError,
   );
+});
+
+function attachDomainNode(w, initialInfo) {
+  readableNode(w.node, w.session.transport.pins.chainIdentity);
+  const baseIntercept = w.node.intercept;
+  const control = { info: initialInfo };
+  w.node.intercept = async (row) => {
+    if (row.body?.method === 'nodeCall' && row.body.params?.[0]?.message === 'getNetworkInfo') {
+      return reply(ok(control.info));
+    }
+    return baseIntercept(row);
+  };
+  return control;
+}
+
+function makeBridge(w, { loseAnswer = false } = {}) {
+  return createDemosSr2WalletBridge({
+    ...agreementConfiguration(w),
+    walletFactory: (options) => {
+      const wallet = w.session.walletFactory(options);
+      return {
+        ...wallet,
+        request: async (...args) => {
+          const answer = await wallet.request(...args);
+          return loseAnswer && answer.success ? { success: false, error: { code: 'outcome_unknown' } } : answer;
+        },
+      };
+    },
+  });
+}
+
+function anchorLaneKey(w) {
+  return walletLaneKey(walletLane({
+    network: w.session.wallet.getWriteProfile().network,
+    chainIdentity: w.session.transport.pins.chainIdentity,
+    address: w.session.wallet.getPublicAccount().address,
+  }));
+}
+
+async function planOf(w, input) {
+  return (await w.journal.entries())
+    .find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
+}
+
+test('bridge adopts active signatureDomain CREATE via kept wallet record and allows the next CREATE', async (t) => {
+  const w = await finalizedWorld(t);
+  const counts = await buildCountingSigns(t, w);
+  attachDomainNode(w, activeInfo(7));
+  const bridge = makeBridge(w);
+
+  const firstInput = await agreementInput(w);
+  const first = await bridge.anchor(firstInput);
+  assert.equal(first.status, 'native-read-visible', JSON.stringify(first));
+  assert.equal(counts.inSign, 1, 'exactly one signature for first CREATE');
+  assert.equal(w.node.broadcasts.length, 1, 'exactly one broadcast for first CREATE');
+
+  const kept = await w.journal.get(anchorLaneKey(w));
+  assert.deepEqual(kept.signatureDomain, { activated: true, chainId: 7 });
+
+  const secondInput = await agreementInput(w, SECOND_JOB);
+  const second = await bridge.anchor(secondInput);
+  assert.equal(second.status, 'native-read-visible', JSON.stringify(second));
+  assert.equal(counts.inSign, 2, 'one signature for second CREATE');
+  assert.equal(w.node.broadcasts.length, 2, 'one broadcast for second CREATE');
+});
+
+test('bridge resume adopts active signatureDomain CREATE after restart between broadcast and readback', async (t) => {
+  const w = await finalizedWorld(t);
+  const counts = await buildCountingSigns(t, w);
+  attachDomainNode(w, activeInfo(7));
+
+  const firstInput = await agreementInput(w);
+  const pending = await makeBridge(w, { loseAnswer: true }).anchor(firstInput);
+  assert.equal(pending.status, 'indeterminate', JSON.stringify(pending));
+  assert.equal(counts.inSign, 1);
+  assert.equal(w.node.broadcasts.length, 1);
+  assert.equal((await planOf(w, firstInput)).stage, 'handoff-issued');
+
+  const restarted = await w.restart();
+  attachDomainNode(restarted, activeInfo(7));
+  const resumedBridge = makeBridge(restarted);
+
+  const resumed = await resumedBridge.resume(firstInput);
+  assert.equal(resumed.status, 'native-read-visible', JSON.stringify(resumed));
+  assert.equal(counts.inSign, 1, '0 new signatures on resume');
+  assert.equal(w.node.broadcasts.length, 1, '0 new broadcasts on resume');
+
+  const secondInput = await agreementInput(restarted, SECOND_JOB);
+  const second = await resumedBridge.anchor(secondInput);
+  assert.equal(second.status, 'native-read-visible', JSON.stringify(second));
+  assert.equal(w.node.broadcasts.length, 2);
+});
+
+test('bridge adopts CREATE signed under bare hash when signatureDomain is active at readback without signing again', async (t) => {
+  const w = await finalizedWorld(t);
+  const counts = await buildCountingSigns(t, w);
+  const control = attachDomainNode(w, inactiveInfo());
+
+  const input = await agreementInput(w);
+  const pending = await makeBridge(w, { loseAnswer: true }).anchor(input);
+  assert.equal(pending.status, 'indeterminate', JSON.stringify(pending));
+  assert.equal(counts.inSign, 1);
+  assert.equal(w.node.broadcasts.length, 1);
+
+  control.info = {
+    forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 10 } },
+    chainId: 7,
+  };
+  const resumed = await makeBridge(w).resume(input);
+  assert.equal(resumed.status, 'native-read-visible', JSON.stringify(resumed));
+  assert.equal(counts.inSign, 1, 'no second signature when resuming under active domain');
+  assert.equal(w.node.broadcasts.length, 1, 'no second broadcast');
+});
+
+test('bridge refuses wallet record whose kept signatureDomain disagrees with its signature or is malformed, keeping lane held', async (t) => {
+  const cases = [
+    ['active signature with wrong chainId', activeInfo(7), { activated: true, chainId: 8 }],
+    ['active signature with inactive kept form', activeInfo(7), { activated: false, chainId: null }],
+    ['bare-hash signature with active kept form', inactiveInfo(), { activated: true, chainId: 7 }],
+    ['bare-hash signature with null signatureDomain', inactiveInfo(), null],
+    ['bare-hash signature with negative chainId', inactiveInfo(), { activated: true, chainId: -1 }],
+    ['bare-hash signature with non-null chainId and inactive flag', inactiveInfo(), { activated: false, chainId: 7 }],
+    ['bare-hash signature with extra member on signatureDomain', inactiveInfo(), { activated: false, chainId: null, extra: true }],
+  ];
+  for (const [label, nodeInfo, badDomain] of cases) {
+    const w = await finalizedWorld(t);
+    const counts = await buildCountingSigns(t, w);
+    attachDomainNode(w, nodeInfo);
+
+    const input = await agreementInput(w);
+    const pending = await makeBridge(w, { loseAnswer: true }).anchor(input);
+    assert.equal(pending.status, 'indeterminate', `${label}: ${JSON.stringify(pending)}`);
+    assert.equal(counts.inSign, 1, label);
+
+    const key = anchorLaneKey(w);
+    const saved = await w.journal.get(key);
+    await w.journal.put(key, { ...saved, signatureDomain: badDomain });
+
+    const refused = await makeBridge(w).resume(input);
+    assert.equal(refused.status, 'rejected', `${label}: ${JSON.stringify(refused)}`);
+    assert.equal(refused.code, 'authorization-required', label);
+    assert.equal((await planOf(w, input)).stage, 'handoff-issued', `${label}: plan stays held`);
+    assert.equal(counts.inSign, 1, `${label}: no second signature`);
+
+    const nextInput = await agreementInput(w, SECOND_JOB);
+    await assert.rejects(makeBridge(w).anchor(nextInput), { code: 'wallet-fenced' }, `${label}: next CREATE remains fenced`);
+  }
+});
+
+test('bridge adopts wallet record without signatureDomain member on an inactive network', async (t) => {
+  const w = await finalizedWorld(t);
+  const counts = await buildCountingSigns(t, w);
+  attachDomainNode(w, inactiveInfo());
+
+  const input = await agreementInput(w);
+  const pending = await makeBridge(w, { loseAnswer: true }).anchor(input);
+  assert.equal(pending.status, 'indeterminate', JSON.stringify(pending));
+  assert.equal(counts.inSign, 1);
+
+  const key = anchorLaneKey(w);
+  const saved = await w.journal.get(key);
+  const { signatureDomain: _omitted, ...withoutDomain } = saved;
+  await w.journal.put(key, withoutDomain);
+
+  const resumed = await makeBridge(w).resume(input);
+  assert.equal(resumed.status, 'native-read-visible', JSON.stringify(resumed));
+  assert.equal(counts.inSign, 1, 'no second signature');
+  assert.equal(w.node.broadcasts.length, 1, 'no second broadcast');
+
+  const secondInput = await agreementInput(w, SECOND_JOB);
+  const second = await makeBridge(w).anchor(secondInput);
+  assert.equal(second.status, 'native-read-visible', JSON.stringify(second));
 });

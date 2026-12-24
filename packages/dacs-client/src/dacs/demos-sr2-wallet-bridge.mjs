@@ -26,6 +26,7 @@ import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/walle
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './transaction-signature-domain.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -34,6 +35,25 @@ const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const settlementRail = 'demos-native:DEM';
 const settlementPhaseIndex = 2;
 const exactKeys = (value, keys) => object(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
+
+function keptSignatureDomain(record) {
+  if (!object(record) || !Object.hasOwn(record, 'signatureDomain')) return BARE_HASH_DOMAIN;
+  const kept = record.signatureDomain;
+  if (!exactKeys(kept, ['activated', 'chainId']) || typeof kept.activated !== 'boolean') {
+    fail('authorization-required', 'the kept wallet signature domain is malformed');
+  }
+  if (!kept.activated) {
+    if (kept.chainId !== null) fail('authorization-required', 'the kept wallet signature domain is malformed');
+    return BARE_HASH_DOMAIN;
+  }
+  if (typeof kept.chainId !== 'number' || !Number.isSafeInteger(kept.chainId) || kept.chainId < 0) {
+    fail('authorization-required', 'the kept wallet signature domain is malformed');
+  }
+  return signatureDomainFromNetworkInfo({
+    forks: { osDenomination: { activated: true }, signatureDomain: { activated: true } },
+    chainId: kept.chainId,
+  });
+}
 
 export class DemosSr2BridgeError extends Error {
   constructor(code, message, options) { super(message, options); this.code = code; }
@@ -312,7 +332,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       if (checked?.verdict !== 'valid') fail('invalid', 'verified anchor content changed or is not reauthenticated', checked?.cause === undefined ? undefined : { cause: checked.cause });
       return result(visible, { plan, ...readback });
     }
-    await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record });
+    await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
     const signRpc=storageWriteRpcSigner(signer,input.writer);
     if(sourceCapability && signRpc && input.artifactKind==='SettlementEvidence') {
       await sourceCapability.recoverStorageWrite({signedTransaction:record.signedTransaction,signRpc});
