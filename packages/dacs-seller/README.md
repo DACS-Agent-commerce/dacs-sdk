@@ -394,9 +394,13 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // is the client's createAuthorityReader over it; finalize({ binding, effectBoundary,
                          // stopped, feeCeilingOs, stateLock, dataDirectory }) resolves the session, with close();
                          // stopped is the host's stop check, answered synchronously (true or false).
-                         // After the lock and the factory, before any state of its own, the host binds the SDK's approved TP-1 record (no option,
-                         // environment variable or file names one) through its production reader over this
-                         // session, each read within 10,000 ms (tp1_authority_timeout). Under the lock it finalizes it.
+                         // After the lock and the factory, before any state of its own, the host binds the SDK's
+                         // approved TP-1 record (no option, environment variable or file names one) through its
+                         // production reader over this session. That bind does one start-up authority read and keeps
+                         // the reader on the binding, so the wire also reads authority fresh on each signed request
+                         // and when signing each wire answer (signWireResponse runs assertTp1Binding and
+                         // assertTp1Authority against the reader). Each authority read is bounded to 10,000 ms
+                         // (tp1_authority_timeout). Under the lock the host finalizes the session.
                          // createSellerWalletSession(...) is the production port (below); with it, artifactAnchor
                          // must be walletSession.artifactAnchor, or the host refuses with a TypeError
   participantImplementations, // { entriesFor(claim) -> [{ claim, profile, modules, evidence, revoked }] }: the
@@ -2292,11 +2296,24 @@ evidence or its delivery; the attempt's lease and ownership, the job lock, the s
 and the operator's approvals are still checked before each signature and send. A payment command is answered within 10 seconds, or
 half of what its request has left: with the payment's own answer, or with the signed 200 answer `{"status":"held",
 "reason":"payment_in_progress"}` while the payment goes on in the host. A host lets 8 payments go on that way; one more keeps its
-command waiting. Another command for the same transaction and payer gets the same answer until the payment is done, and then its
-stored result; another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
-again just then gets it too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
+command waiting. Another command for the same transaction and payer waits for the running payment within the same limit, and only then is
+its request opened and checked: it gets the stored result once the payment is done, else the in-progress answer. At most 4 commands of a
+host wait like that, one more is answered at once, and a host that stops or closes ends the wait. If the running payment ends without a
+result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command finds out why. Another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
+again just then gets the in-progress answer too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
 has expired, also when it expires while the answer waits for its signature: it is refused 408 `peer_expired`, unsigned, and a new
 command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
+
+A payment the seller accepted can stay open: its delivery is on chain, but the work stopped before its evidence or its answer was stored,
+and the buyer's session is over. The host finishes such a payment itself, once it listens and with every sweep, after the attempt's lease
+has run out (`src/dacs/seller-open-payments.mjs`). It goes through the recovery a payment command uses, with the same reservation, claim,
+job lock, approval and journals, one payment at a time. It never pays, delivers or sends anything again, a CREATE of another order
+included. It signs the delivery evidence only when the payment and exactly this order's Deliverable are read back from the chain and its
+own records show that no such evidence was ever signed, approved or sent. Evidence that may have been signed is only read back. A record
+that is missing, unreadable or from an earlier version proves nothing. Whatever is not clear stays open for the buyer's next command. The
+operator's stop, the host's close and a lost lease are checked before the signature and the send. A run that did not finish waits a minute
+before the next, then twice as long each time, up to an hour. The seller uses at most half of the operation's attempts that end by a
+lapsed lease; the rest stay for the buyer.
 
 A payment command sent with `x-dacs-replay-only: 1` is a lookup, and it also works after the session ended. It must be a command the
 seller stored during the session, sent again with the same ID and body, so it carries the job's capability and the buyer's

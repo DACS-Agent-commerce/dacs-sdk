@@ -77,6 +77,7 @@ for (const jump of [-60_000, 60_000]) {
       assertKitOperationAdmitted() {}, ROUTES: {}, SIGNATURE_ROUTES: {}, PAYMENT_PATH: '/dacs/v1/payments', createSellerEffectRoutes: () => ({}), loopbackSocket: () => true,
       DACS_SELLER_HTTP_LIMITS: { maxResponseBodyBytes: 10_000 }, SELLER_HTTP_MAX_CONCURRENT: 8, wireAuthenticator: () => ({}),
       createPaymentAskTurns, ASK_PLACE_KEPT_MS: 300_000,
+      createRefusalDiagnostics: () => () => null, DACS_SELLER_HTTP_PATHS: {}, DELEGATED_COMMANDS_PATH: '/commands',
       SINGLE_VALUE_HEADERS: [], SellerTransportError: class extends Error {}, WireError: class extends Error {}, DispatchedAnswer: class {},
     });
     const claim = 'seller';

@@ -677,6 +677,8 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     const { content } = forms.at(-1);
     assert.deepEqual([typeof content.nonce, typeof content.timestamp, Object.hasOwn(content, 'network'), Object.hasOwn(content, 'chainIdentity')], ['string', 'string', false, false]);
     assert.deepEqual([resumeEntries(w, p)[0][1].resumeReadback, suspensionOf(w, p)?.id, w.sent(COMMANDS).length, deliverablesOn(w).length], ['included', id, sends, 1]);
+    // The seller of this world reads its Deliverable without a pinned network, so its node answers in the signed form again.
+    node.script.transferRead = null;
     await assertReceiptByAct(w, p, id);
   });
 

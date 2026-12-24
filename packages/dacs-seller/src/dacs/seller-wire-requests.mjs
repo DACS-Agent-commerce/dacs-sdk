@@ -384,6 +384,14 @@ export function wireAuthenticator(wire, agent) {
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
       return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },
+    // Opens the seller's own attempt for a request it accepted before (`resumeAcceptedRequest`'s answer) with that request's body, in the
+    // shape `open` answers. The request's age and its session decided its acceptance then and are not asked again; `reserve` goes through
+    // the same accounting as a buyer's next request.
+    reopen: ({ request, reserve }, body) => {
+      limits.set(request, { request: Infinity, delegation: Infinity });
+      admitted.set(request, { checked: { body, reserve: async () => reserve() }, retainedWork: false });
+      return { body: structuredClone(body), read: false, readbackOnly: () => false, recheck: async () => {}, delegation: null };
+    },
     sign: async (request, status, text) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });

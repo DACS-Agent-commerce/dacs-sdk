@@ -23,21 +23,22 @@ function passSignerFor(effectSigner, exact) {
 /**
  * Builds the agent's signing helper over `effectBoundary` (the host's boundary), `effectSigner` (the key's effect role,
  * `{ sign(bytes) }`), `durable` (the seller's durable state, or null) and `pinVersion` (the boundary binding's).
- * `sign(bytes, { jobId, recheck, k1Rev, resumesAfterStop })` runs `recheck()` (the caller's synchronous signing-time checks), then one
+ * `sign(bytes, { jobId, recheck, beforeSignature, k1Rev, resumesAfterStop })` runs `recheck()` (the caller's synchronous signing-time checks), then one
  * sign pass for the operation `signature-<sha256 of bytes>` on lane `job-<jobId>`, with `resumesAfterStop: true` for a paid order's
  * signature, which a stop does not suspend. Its inner signer runs `recheck()`
- * again and then `durable.signOnce` (or the effect role directly without durable state), with nothing awaited
- * between them. A signature the pass or the durable state already retains is returned without signing again.
+ * again, then `beforeSignature()` (what the caller keeps before the key signs) and then `durable.signOnce` (or the effect
+ * role directly without durable state), with nothing awaited between them. A signature the pass or the durable state already retains is returned without signing again.
  * Resolves the signature bytes. Rejects with `recheck`'s error, the boundary's WireError or the durable state's error.
  */
 export function createAgentEffectSigner({ effectBoundary, effectSigner, durable, pinVersion }) {
-  return async function sign(bytes, { jobId, recheck = () => {}, k1Rev = null, resumesAfterStop = false }) {
+  return async function sign(bytes, { jobId, recheck = () => {}, beforeSignature = () => {}, k1Rev = null, resumesAfterStop = false }) {
     const exact = Buffer.from(bytes);
     const bytesHash = sha256Hex(exact);
     recheck();
     const { passSigner, during } = passSignerFor(effectSigner, exact);
     const innerSign = () => during(() => {
       recheck();
+      beforeSignature();
       return new Uint8Array(durable ? durable.signOnce(`signature:${bytesHash}`, exact, passSigner) : passSigner(exact));
     });
     const op = agentEffectOperation({ jobId, operationId: `signature-${bytesHash}`, k1Rev, pinVersion, resumesAfterStop });

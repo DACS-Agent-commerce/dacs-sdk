@@ -18,7 +18,7 @@ const { preparedAgreementPlans } = await import('../../src/dacs/demos-sr2-wallet
 const { createDevnetAgreementTransport } = await import('../../src/wallet/devnet-native-transport.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 
-const ACCOUNT = 'TEST-buyer', NETWORK = 'testnet', IDENTITY = 'f'.repeat(64), ENDPOINT = 'https://rpc.invalid/';
+const NETWORK = 'testnet', IDENTITY = 'f'.repeat(64), ENDPOINT = 'https://rpc.invalid/';
 const WINDOW_MS = 3_600_000;
 const RECEIPT_LIMITS = { receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000' };
 const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
@@ -26,6 +26,7 @@ const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_m
 setPurchaseAdmission('testnet-tp1');
 
 process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerAddress }) => {
+  const accountId = `local:${buyerAddress}`;
   const db = openDatabase(join(directory, 'purchases.sqlite'));
   const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'open', expectedJournalId: journalId, lockTimeoutMs: 15_000 });
   const expected = { network: NETWORK, chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: ENDPOINT, transportAuthority: 'TEST-owner' };
@@ -54,10 +55,10 @@ process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerA
   process.once('message', async (action) => {
     try {
       if (action === 'cancel-and-release') {
-        await service.cancel({ accountId: ACCOUNT, operationId });
+        await service.cancel({ accountId, operationId });
         process.send({ phase: 'cancelled' });
         await claim.releaseUnusedPlans(buyerClaim, null);
-        const row = ops.get(ACCOUNT, operationId);
+        const row = ops.get(accountId, operationId);
         const plan = (await journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === `dacs3:agreement:${row.terms.protocol.jobId}`)?.[1];
         process.send({ phase: 'done', status: row.status, stage: plan?.stage, reason: plan?.retirement?.reason, intent: row.state.protocol.walletAnchor, claimed: row.state.protocol.walletAnchorClaimed });
       }
