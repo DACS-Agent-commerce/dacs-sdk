@@ -19,6 +19,7 @@ import { signsTransactionHash } from '../../packages/dacs-client/src/wallet/node
 import { createSignerReservations } from '../../packages/dacs-client/src/wallet/signer-reservation.mjs';
 import { agreementProfileFor } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
 import { createSdkWalletSession } from '../../packages/dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs';
+import { nodeBroadcastAnswer } from '../helpers/node-transaction-answer.mjs';
 import { fakeNode } from './fake-node.mjs';
 
 const quiet = { write() {} };
@@ -390,9 +391,7 @@ async function makeRigTransportHarness(t, rig, node, { onSign = () => {}, onBroa
         const custom = await onBroadcast(body);
         if (custom) return custom;
         const hash = body.params[0].data.response.data.transaction.hash;
-        return new Response(JSON.stringify({
-          result: 200, response: { hash }, require_reply: false, extra: null,
-        }), { status: 200, headers: { 'content-type': 'application/json' } });
+        return new Response(JSON.stringify(nodeBroadcastAnswer(hash)), { status: 200, headers: { 'content-type': 'application/json' } });
       }
       return owner.fetchImpl(url, init);
     },

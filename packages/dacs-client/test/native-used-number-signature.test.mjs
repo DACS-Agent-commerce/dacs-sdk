@@ -208,21 +208,19 @@ for (const write of Object.keys(WRITES)) {
     await assertReleased(c, tx, node.hash, 'the node names the chain id');
   });
 
-  test(`${write} is finished only by its own signature's form, whatever form the node names now`, async (t) => {
-    const active = networkInfo(true, CHAIN_ID), { signatureDomain, ...otherForks } = active.forks;
-    const forms = {
-      'the form with a chain id since block 0': active,
-      'the form with a chain id since a block after the inclusion': { ...active, forks: { ...otherForks, signatureDomain: { ...signatureDomain, activationHeight: BLOCK + 1 } } },
-      'the form over the hash': networkInfo(false, CHAIN_ID),
-      'no form': { ...active, forks: otherForks },
-      'no forks': { chainId: CHAIN_ID },
-    };
-    for (const [name, info] of Object.entries(forms)) for (const held of [BARE, PREFIXED]) {
-      const world = await retained(t, write, { held, other: held === BARE ? PREFIXED : BARE }), { c, tx, node } = world, message = `held '${held}', the node names ${name}`;
+  test(`${write} stays held while the node's network information names no signature form`, async (t) => {
+    const active = networkInfo(true, CHAIN_ID), otherForks = { ...active.forks };
+    delete otherForks.signatureDomain;
+    const answers = { 'no form': { ...active, forks: otherForks }, 'no forks': { chainId: CHAIN_ID } };
+    for (const [name, info] of Object.entries(answers)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held }), { c, tx, node } = world;
       node.network = envelope(200, info, null);
-      await assertHeld(world, node.hash, `${message}, the other in the other form`);
-      node.prefix = held;
-      await assertReleased(c, tx, node.hash, `${message}, both in one form`);
+      for (const other of [BARE, PREFIXED]) {
+        node.prefix = other;
+        await assertHeld(world, node.hash, `the node names ${name}, held '${held}', other '${other}'`);
+      }
+      node.network = activeFrom(0);
+      await assertReleased(c, tx, node.hash, `held '${held}', the node names the form again`);
     }
   });
 

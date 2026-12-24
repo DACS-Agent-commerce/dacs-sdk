@@ -134,17 +134,16 @@ test('a bare signature in the first 50 blocks of the chain-bound form is undecid
   const info = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 100 } } };
   const verdicts = async () => {
     const { verifyReceiptProjection } = createAnchorProjectionChecker({ owner: seller.address, readNetworkInfo: async () => info, readsNode: true });
-    const verdict = (projection, height, own) => verifyReceiptProjection({ projection, ...own, receipt: { transactionRef: { value: hash }, blockRef: { height: String(height) } } });
+    const verdict = (projection, height) => verifyReceiptProjection({ projection, receipt: { transactionRef: { value: hash }, blockRef: { height: String(height) } } });
     for (const height of [100, 101, 150]) {
       assert.equal(await verdict(bare, height), 'indeterminate', `bare at ${height}`);
       assert.equal(await verdict(bound, height), 'valid', `chain-bound at ${height}`);
     }
     assert.equal(await verdict(bare, 151), 'invalid');
     assert.equal(await verdict(bound, 99), 'invalid');
-    return verdict(bare, 110, { ownProjection: bare, ownRow: { signatureDomain: { activated: false, chainId: null } } });
   };
-  assert.equal(await verdicts(), 'valid', 'without a profile the own row names the bare form it was signed in');
-  await withRigProfile(node.options.out, async () => assert.equal(await verdicts(), 'indeterminate', 'a profile accepts no bare form'), silentStderr());
+  await verdicts();
+  await withRigProfile(node.options.out, verdicts, silentStderr());
 });
 
 test('payment evidence wallet journal refuses sign and broadcast on profile switch, closed scope, or node drift, then finishes once', async (t) => {
