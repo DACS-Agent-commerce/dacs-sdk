@@ -292,6 +292,8 @@ const ACCEPTED = new Set(['committed', 'awaiting-claim', 'payment-evidenced', 'd
 
 const COUNTERSIGNED_HELP = 'Your counter-signature is saved and the buyer copy write was sent once. It is only read back, never sent again, and nothing more is signed. Call verify_deal, or re-check in the approval link, to read it back and finish the copy exchange.';
 
+const CLAIMED_CREATE_HELP = 'The one request for this Agreement CREATE was made and is never made again: the CREATE is only read back, from your wallet\'s record and the source-pinned chain. If the seller refuses the Agreement, cancel this purchase and then re-check it: that frees your wallet once the CREATE is found on the chain. Nothing is paid at this step.';
+
 // Only a buyer copy reference saved from an authenticated readback counts.
 // Older checks saved it from the write acknowledgement alone, so a completed
 // purchase saved that way reads as counter-signed and awaiting the readback
@@ -304,6 +306,7 @@ export function protocolStageHelp(operation) {
   const notSaved = operation?.state?.protocol?.notSaved;
   if (notSaved) return `This check's result was not saved: another check saved newer progress for this purchase first (saved step: ${notSaved.savedStage ?? 'unset'}). Call verify_deal again, or re-check in the approval link, to read the saved state.`;
   if (shownStage(operation?.state?.protocol) === 'awaiting-countersignature' && operation.state.protocol.bundle?.buyerSignature) return COUNTERSIGNED_HELP;
+  if (operation?.state?.protocol?.stage === 'agreement-signing' && operation.state.protocol.walletAnchorClaimed === true) return CLAIMED_CREATE_HELP;
   if(operation.terms?.protocol?.transportBinding?.source==='devnet-agreement-transport/v1'){
     if(operation.state?.protocol?.stage==='payment-observed')return 'One source-pinned RPC reports the approved native DEM tuple. The Agreement and seller commitment CREATEs used the same explicit transport. Finality is not independently established; unknown writes are readback-only and no payment is resent.';
     if(operation.state?.protocol?.stage==='seller-committed')return 'The two-party signed Agreement and seller FinalityCommitmentRecord both verify on the explicit source-pinned transport. Separately approve the exact native DEM debit; one-node inclusion is not independent finality.';
