@@ -2195,10 +2195,10 @@ transaction refers to. The chain accepts a signed write only for a few blocks af
 have passed, the seller reads the last block and saves it. It then needs every block of the same span
 and a margin after the saved one, the account number still unused, and a node whose build it knows. That
 is at least 27 blocks in all. A signature that another write saved at the same number does not stop this;
-when it refers to a later block, the count starts there. The printed line names the entry, the order and the account number, and
-says how many blocks must still pass. A second line, `seller-policy-sign-line ended`, says when the
-number is free (`never-executed`). Nothing is signed for that entry by itself: a new write is approved
-as usual.
+when it refers to a later block, the count starts there. The printed line names the entry, the order and
+the account number, and says how many blocks must still pass. A second line,
+`seller-policy-sign-line ended`, says when the number is free (`never-executed`). Nothing is signed for
+that entry by itself: a new write is approved as usual.
 
 Every write that the policy decides has such a ledger line before its key is called; without it nothing is
 signed. Three writes have none:
@@ -2219,7 +2219,8 @@ proof is complete the approval stays open:
   block. The line says what is missing.
 - `number-used`: a transaction used the account number, and it is not proven which one. Once it is
   proven, the approval ends: as `never-executed` when it is another write of this wallet, or as spent when
-  it is exactly the approved write.
+  it is exactly the approved write. Ending as spent this way frees nothing: the write is on the chain, its
+  number stays used, and it still counts towards the limits.
 
 While such an approval holds the number, a new purchase is refused at its first request with
 `503 operation_uncertain`: nothing is signed for it, and it gets no Agreement and no payment request. Its

@@ -319,6 +319,9 @@ test('a number used by exactly the approved write ends the line as spent, and no
   assert.deepEqual(await seller.reconcile(), { released: [], held: [] });
   assert.deepEqual(await endsOf(seller), [{ outcome: 'spent', reason: undefined }]);
   assert.match(told()[0].says, /it is exactly this approved write\. The entry is counted as spent/);
+  // The spent write still counts: with room for one write in the hour, the next one waits.
+  const next = await seller.policy({ maxWritesPerHour: 1 }).decide(seller.requestOf({ job: JOBS[1], nonce: NONCE + 1 }));
+  assert.deepEqual([next.outcome, next.reason], ['held', 'hourly-write-limit']);
 });
 
 for (const [label, spoil, missing] of [

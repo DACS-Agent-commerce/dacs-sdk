@@ -8,7 +8,7 @@
 //   past the reference block the line names, its last block is read and saved in the ledger as the line's closing block; a later check
 //   then proves the account number unused after every block of a further window and its margin was read.
 // - An account number that is used ends the line only when the transaction that used it is proven: its content rebuilt to its hash,
-//   signed by this wallet and in its block.
+//   signed by this wallet and in its block. When it is exactly the approved write, the line ends as spent, which frees nothing.
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
