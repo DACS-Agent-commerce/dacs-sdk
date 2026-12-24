@@ -5,16 +5,22 @@
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as PATHS, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported.
 installFactoryStandIns();
 
 const { buyerDriver, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
-const { jsonResponse, ok, runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
+const { T0, jsonResponse, ok, runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
 const { toldLines } = await import('./helpers/asked-line-world.mjs');
+const { brief } = await import('./helpers/claim-moments.mjs');
+const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
 const CHILD = new URL('./helpers/asked-line-host-child.mjs', import.meta.url);
 const HOST_TEST_TIMEOUT_MS = 300_000;
@@ -22,6 +28,9 @@ const HOST_TEST_TIMEOUT_MS = 300_000;
 const CLOSES_AT = 12, OVER_AT = 28;
 // How far a test moves the host's wall clock to pass the 300,000 ms lease of the order's last commitment attempt.
 const WIRE_LEASE_LAPSE_MS = 300_001;
+// How many attempts of one order may end without an outcome.
+const ATTEMPT_LIMIT = 16;
+const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const kindOf = (tx) => tx.content.data[1].metadata.artifactKind;
 
 // The host started again after the kill: `orders` as the child's buyer held them, `chain.head` the node's last block, `line()` the
@@ -66,6 +75,41 @@ test('while the line holds the number, an agreed order gets no commitment and an
   assert.deepEqual(sent(), ['FinalityCommitmentRecord']);
   assert.equal((await last.pay(committed.jobId, { txHash: committed.txHash })).body.status, 'payment-evidenced', 'the same transfer is evidenced, no second one is asked for');
   assert.equal((await last.pay(agreed.jobId)).body.status, 'payment-evidenced');
+  assert.equal(new Set(world.signatures).size, world.signatures.length, 'each write has a number of its own');
+  await started.close();
+});
+
+test('a paid order whose Deliverable needs the number of an open asked line has its delivery answered `held` in more claims than there are attempts, uses none of them up, and is delivered once after the line has ended', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
+  const told = toldLines(t), world = await purchaseWorld(t), chain = { head: 1 }, { node } = world, { intercept } = node, started = await world.start();
+  node.intercept = async (row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : intercept(row));
+  const order = await started.buyer.agree(started.buyer.newJobId()), { jobId } = order;
+  assert.equal((await started.buyer.commit(jobId)).body.status, 'committed');
+  // The payment evidence takes the wallet's next number. An earlier process left the line of another order's commitment on the one after it.
+  const number = node.nonce + 2, reservationId = randomUUID(), { requestBytes: own, totalOs, recordedAt } = world.ledger().lines.findLast((line) => line.format === SIGN_FORMAT);
+  const request = JSON.parse(own);
+  Object.assign(request.content, { jobId: started.buyer.newJobId(), nonce: number });
+  const requestBytes = JSON.stringify(request), approvalHash = sha256Hex(requestBytes);
+  appendFileSync(join(world.dataDirectory, SELLER_APPROVAL_LEDGER_FILE), [{ format: SIGN_FORMAT, reservationId, approvalHash, requestBytes, totalOs, recordedAt, operationId: 'TEST-another-order' },
+    { format: ASKED_FORMAT, reservationId, approvalHash, recordedAt, nonce: number, referenceBlock: 1 }].map((line) => `${JSON.stringify(line)}\n`).join(''));
+  assert.equal(world.ledger().rows.at(-1).walletAsked, true);
+  const claim = async (head) => {
+    chain.head = head;
+    world.wall.offsetMs += WIRE_LEASE_LAPSE_MS;
+    const buyer = await buyerDriver(world, started), job = buyer.adopt(order), answer = await buyer.pay(jobId, { txHash: order.txHash ?? null });
+    order.txHash = job.txHash;
+    return answer;
+  };
+  const spent = () => inspectWireOperation(openWireRequestJournal(join(world.dataDirectory, 'wire-journal'), { leaseMs: WIRE_LEASE_LAPSE_MS - 1, clock: () => T0 + world.wall.offsetMs }),
+    { seller: world.signer.claim, jobId, path: PATHS.payments }).superseded;
+  for (let claims = 1; claims <= ATTEMPT_LIMIT + 1; claims += 1) {
+    const held = await claim(claims < ATTEMPT_LIMIT ? 1 : claims === ATTEMPT_LIMIT ? CLOSES_AT : OVER_AT - 1);
+    assert.deepEqual([held.status, held.body.status, held.body.delivery?.status, spent()], [200, 'payment-evidenced', 'held', 0], `claim ${claims}: ${brief(held)}`);
+  }
+  assert.equal(node.broadcasts.filter((tx) => kindOf(tx) === 'Deliverable').length, 0, 'nothing is sent for the Deliverable while the line is open');
+  const delivered = await claim(OVER_AT);
+  assert.deepEqual([delivered.status, delivered.body.status, delivered.body.delivery?.status], [200, 'payment-evidenced', 'delivery-ready'], brief(delivered));
+  assert.deepEqual(told().map((line) => [line.reservationId, line.state, line.reason]).at(-1), [reservationId, 'ended', 'never-executed']);
+  assert.deepEqual(node.broadcasts.filter((tx) => tx.content.data[1].metadata.logicalAddress === deliverableAddress(jobId)).map((tx) => tx.content.nonce), [number], 'one Deliverable, on the freed number');
   assert.equal(new Set(world.signatures).size, world.signatures.length, 'each write has a number of its own');
   await started.close();
 });

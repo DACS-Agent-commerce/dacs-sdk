@@ -2095,10 +2095,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { ...read, retainedProjection };
   }
 
-  // Whether a Deliverable submission that ended ambiguous only awaits the operator: its ask ended unanswered, and the reader proves
-  // that nothing was signed. That is progress: the claim answers `held` and the next claim asks again.
+  // Whether a Deliverable submission that ended ambiguous only waits: its ask ended unanswered, or an open sign line holds the wallet's
+  // number, and the reader proves that nothing was signed. That is progress: the claim answers `held` and the next claim asks again.
   async function deliverableAskUnanswered(session, work, { fulfilmentId, reasons }) {
-    if (reasons?.[0]?.startsWith(`${OPERATOR_CLOSING}:`) !== true) return false;
+    if (![OPERATOR_CLOSING, 'sign-authorization-open'].some((waiting) => reasons?.[0]?.startsWith(`${waiting}:`))) return false;
     const report = deliveryReport(session, work.intake.settlementId);
     try {
       return isProvenUnsignedAbsence(await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
