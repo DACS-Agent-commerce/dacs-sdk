@@ -271,6 +271,7 @@ export const WEIGHTS = {
     "revocation-absence-proof-early-years.test.mjs": 0.5,
     "revocation-absence-proof.test.mjs": 0.5,
     "revocation-proof-primitives.test.mjs": 0.5,
+    "rig-seller-profile-cli.test.mjs": 2,
     "route-recovery-table.test.mjs": 68,
     "seller-agent-contracts.test.mjs": 0.9,
     "seller-approval-before-pass.test.mjs": 5.7,
