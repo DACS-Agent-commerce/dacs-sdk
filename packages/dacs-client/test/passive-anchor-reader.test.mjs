@@ -315,6 +315,142 @@ test('an abort, a deadline, a hold and a changed row are unavailable', async () 
   assert.deepEqual(await ask(w), verified(w));
 });
 
+test('a per-call timeoutMs bounds only its own anchor read, refuses malformed values with zero node calls and yields to signal', async (t) => {
+  const w = await stoppedAt('broadcast');
+  const service = createPurchaseService({ ...w.options, chainReadTimeoutMs: 150, admission: ADMISSION });
+  const request = { accountId: w.accountId, operationId: w.id, stage: 'anchor' };
+  const badRequest = (error) => error instanceof TypeError && error.message === 'passive_request_invalid';
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const holdAt = (target) => {
+    let release, reached;
+    const arrived = new Promise((resolve) => { reached = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    let held = false;
+    w.node.before = (name) => { if (name === target && !held) { held = true; reached(); return gate; } return undefined; };
+    return { arrived, release };
+  };
+  const drainLocks = async () => {
+    for (let tries = 0; tries < 50 && w.journal.inspectLocks().some(({ key }) => key.startsWith('devnet/source-read/')); tries += 1) await quiet();
+  };
+
+  await t.test('malformed timeoutMs values and accessors are refused with zero node calls', async () => {
+    w.node.calls.length = 0;
+    let getterCalls = 0;
+    for (const timeoutMs of [0, -1, 1.5, '60000', 60001, Number.NaN, null]) {
+      await assert.rejects(service.verifyDealPassive({ ...request, timeoutMs }), badRequest, `service ${String(timeoutMs)}`);
+      await assert.rejects(verifyDealPassive({ service, ...request, timeoutMs }), badRequest, `root ${String(timeoutMs)}`);
+    }
+    await assert.rejects(service.verifyDealPassive({ ...request, get timeoutMs() { getterCalls += 1; return 5000; } }), badRequest, 'service own getter');
+    await assert.rejects(verifyDealPassive({ service, ...request, get timeoutMs() { getterCalls += 1; return 5000; } }), badRequest, 'root own getter');
+    await assert.rejects(verifyDealPassive(Object.assign(Object.create({ get timeoutMs() { getterCalls += 1; return 5000; } }), { service, ...request })), badRequest, 'root inherited getter');
+    assert.equal(getterCalls, 0);
+    assert.deepEqual(w.node.calls, []);
+  });
+
+  await t.test('a shorter timeoutMs ends before the service limit and starts no further node call', async () => {
+    const slowService = createPurchaseService({ ...w.options, chainReadTimeoutMs: 3000, admission: ADMISSION });
+    const hold = holdAt('getTxByHash');
+    const rowsBefore = savedRows(w);
+    w.node.calls.length = 0;
+    const started = Date.now();
+    assert.deepEqual(await slowService.verifyDealPassive({ ...request, timeoutMs: 400 }), unavailable(w), 'shorter timeoutMs ends early');
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1500, `shorter limit ended well before service limit (${elapsed} ms)`);
+    hold.release();
+    await drainLocks();
+    assert.equal(w.node.calls.at(-1), 'getTxByHash', `no node call starts after shorter deadline: ${w.node.calls}`);
+    assert.equal(savedRows(w), rowsBefore, 'shorter timeoutMs leaves saved rows unchanged');
+  });
+
+  const awaitGate = (hold, pending) => Promise.race([hold.arrived, pending.then((value) => { throw new Error(`call settled before reaching node gate: ${JSON.stringify(value)}`); })]);
+
+  await t.test('a longer timeoutMs waits past the service limit and the next call without it ends at the service limit', async () => {
+    const longHold = holdAt('getTxByHash');
+    let settled = false;
+    const longCall = verifyDealPassive({ service, ...request, timeoutMs: 2000 });
+    longCall.finally(() => { settled = true; });
+    try {
+      await awaitGate(longHold, longCall);
+      await delay(250);
+      assert.equal(settled, false, 'longer timeoutMs still waits past 150 ms service limit');
+    } finally { longHold.release(); }
+    assert.deepEqual(await longCall, verified(w), 'longer timeoutMs verifies past service limit');
+
+    const nextHold = holdAt('getTxByHash');
+    const started = Date.now();
+    try {
+      assert.deepEqual(await service.verifyDealPassive(request), unavailable(w), 'next call without timeoutMs ends at service limit');
+    } finally { nextHold.release(); await drainLocks(); }
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 1500, `next call ended at service limit (${elapsed} ms)`);
+  });
+
+  await t.test('two concurrent calls keep their own limits', async () => {
+    let release, firstArrived;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const arrived = new Promise((resolve) => { firstArrived = resolve; });
+    let reached = false;
+    w.node.before = (name) => {
+      if (name !== 'getTxByHash') return undefined;
+      if (!reached) { reached = true; firstArrived(); }
+      return gate;
+    };
+    const longCall = service.verifyDealPassive({ ...request, timeoutMs: 2000 });
+    let longSettled = false;
+    longCall.finally(() => { longSettled = true; });
+    try {
+      await Promise.race([arrived, longCall.then((v) => { throw new Error(`long settled early: ${JSON.stringify(v)}`); })]);
+      const defaultCall = service.verifyDealPassive(request);
+      assert.deepEqual(await defaultCall, unavailable(w), 'concurrent default call ends at service limit');
+      assert.equal(longSettled, false, 'concurrent longer call still waits after default call timed out');
+    } finally { release(); w.node.before = undefined; }
+    assert.deepEqual(await longCall, verified(w), 'concurrent longer call verifies after release');
+    await drainLocks();
+  });
+
+  await t.test('the caller signal ends a long call at once past the service limit with no further node call', async () => {
+    const sigHold = holdAt('getTxByHash');
+    const rowsBefore = savedRows(w);
+    w.node.calls.length = 0;
+    const controller = new AbortController();
+    const longSignalled = service.verifyDealPassive({ ...request, timeoutMs: 60000, signal: controller.signal });
+    let sigSettled = false;
+    longSignalled.finally(() => { sigSettled = true; });
+    try {
+      await awaitGate(sigHold, longSignalled);
+      await delay(250);
+      assert.equal(sigSettled, false, '60,000 ms anchor call still waits past 150 ms service limit');
+      controller.abort();
+      assert.deepEqual(await longSignalled, unavailable(w), 'caller signal ends long anchor call at once');
+    } finally { sigHold.release(); await drainLocks(); }
+    assert.equal(w.node.calls.at(-1), 'getTxByHash', `no node call starts after caller abort: ${w.node.calls}`);
+    assert.equal(savedRows(w), rowsBefore, 'signalled long call leaves saved rows unchanged');
+  });
+
+  await t.test('a late readClaimedCreate answer after abort starts no networkIdentity read', async () => {
+    let settle, reached;
+    const arrived = new Promise((resolve) => { reached = resolve; });
+    let identityReads = 0;
+    const lateService = createPurchaseService({
+      ...w.options,
+      protocol: bindHostStop({ ...w.protocol, readClaimedCreate: () => { reached(); return new Promise((resolve) => { settle = resolve; }); } }, w.options.stopped),
+      chain: { ...w.options.chain, networkIdentity: (...args) => { identityReads += 1; return w.options.chain.networkIdentity(...args); } },
+      admission: ADMISSION,
+    });
+    const controller = new AbortController();
+    const answer = lateService.verifyDealPassive({ ...request, signal: controller.signal });
+    await arrived;
+    controller.abort();
+    assert.deepEqual(await answer, unavailable(w), 'aborted during readClaimedCreate');
+    settle({ txHash: w.sent.hash, nonce: NONCE });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(identityReads, 0, 'a late readClaimedCreate answer starts no networkIdentity read');
+  });
+
+  w.node.before = undefined;
+  assert.deepEqual(await ask(w, { service, timeoutMs: 8000 }), verified(w));
+});
+
 test('the anchor read changes, signs and sends nothing', async () => {
   for (const [point, state, expected] of [...MAY_BE_SENT.map((at) => [at, {}, verified]), ['broadcast', { status: 'failed' }, unavailable], ['broadcast', { hidden: true }, unavailable]]) {
     const w = await stoppedAt(point), plans = (await w.journal.entries()).filter(([key]) => isPlan(key)).map(([, { stage }]) => stage);
