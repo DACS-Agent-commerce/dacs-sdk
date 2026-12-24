@@ -66,6 +66,7 @@ export function blockingSourceRows(sourceRows, walletRows, { owner, isNativeWall
 function sourceReasonOf(row, recovery) {
   if (isWithheldTransportRow(row)) return 'withheld_before_send';
   if (row.stage === 'failed') return 'not_sent_again';
+  if (recovery?.reason === 'failed_in_block') return 'failed_in_block';
   if (row.signedTransaction?.content?.data?.[1]?.metadata?.artifactBinding === undefined) return untriedReason(recovery, 'not_sent_again');
   return row.storageWriteTries === undefined ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
 }

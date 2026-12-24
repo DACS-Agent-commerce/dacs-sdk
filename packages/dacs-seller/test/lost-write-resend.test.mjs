@@ -2,10 +2,12 @@
 // wallet is free for the next write. The production wallet session, transport and journals run over a scripted node and the test's
 // clock. seller-node-wallet-world.mjs comes first: it installs the purchase hold before any wallet module loads.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { T0 } from './helpers/seller-node-wallet-world.mjs';
+import { T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { losingNode, NOT_FOUND } from './helpers/lost-write-node.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { fixtureListing } = await import('./fixtures/listings.mjs');
 const { readHeldWrite } = await import('../src/cli/held-write-report.mjs');
@@ -113,4 +115,43 @@ test('the refusal of the next write names the reason of the last try, and a writ
   assert.equal((await w.publish()).status, 'indeterminate');
   assert.deepEqual([w.node.broadcasts.length, w.node.confirms.length, w.signatures()], [2, reads, 1]);
   assert.equal(Object.hasOwn(await w.session.transport.journal.get(key), 'storageWriteTries'), false, 'nothing adds the mark');
+});
+
+test('a write the node lists as failed in a block holds the wallet with reason failed_in_block', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const w = await lostWorld(t);
+  await w.publish();
+  const [lost] = w.node.broadcasts;
+  // Trigger one resend so the recovery row first holds sent_again.
+  w.clock.time += GAP;
+  await assert.rejects(w.publishNext(), /last try: sent_again/);
+  assert.equal((await readHeldWrite(w.world.directory)).write.reason, 'sent_again');
+  // The node now lists the write as failed in confirmed block 2.
+  const base = w.node.reply;
+  w.node.reply = (row) => {
+    const call = row.body?.params?.[0];
+    if (call?.message === 'getTransactionStatus' && call.data?.hash === lost.hash) return jsonResponse(ok({ state: 'failed' }));
+    if (call?.message === 'getTxByHash' && call.data?.hash === lost.hash) {
+      return jsonResponse(ok(nodeTransactionAnswer(lost, {
+        blockNumber: 2,
+        status: 'failed',
+        attrs: { code: 'TX_FAILED', message: 'failed in block', ...(lost.content.reference_block === undefined ? {} : { reference_block: lost.content.reference_block }) },
+      })));
+    }
+    if (call?.message === 'getBlockByNumber' && call.data?.blockNumber === 2) {
+      return jsonResponse(ok({ number: 2, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [lost.hash] } }));
+    }
+    return base(row);
+  };
+  await assert.rejects(w.publishNext(), { code: 'indeterminate', message: /requires readback \(failed\)/ });
+  assert.deepEqual(await readHeldWrite(w.world.directory), {
+    state: 'held',
+    write: { hash: lost.hash, kind: 'Listing', nonce: lost.content.nonce, tries: 1, lastTryAt: T0 + GAP, reason: 'failed_in_block' },
+  });
+  assert.equal((await w.publish()).status, 'indeterminate');
+  assert.deepEqual([w.signatures(), w.node.broadcasts.length], [1, 2], 'the wallet stays held and nothing is signed or sent again');
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+  const row = readme.split('\n').find((line) => line.startsWith('| `failed_in_block` |'));
+  assert.ok(row, 'README documents failed_in_block in the held-write table');
+  assert.match(row, /wallet stays held/i);
+  assert.match(row, /look the write up by its hash/i);
 });

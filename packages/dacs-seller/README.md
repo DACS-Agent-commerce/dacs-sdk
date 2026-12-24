@@ -2189,6 +2189,7 @@ the last try ended:
 | `write_not_clearly_unknown` | the node did not answer clearly, still holds the write, or the account number is not the next one | wait; if it stays, look the write up by its hash |
 | `resend_not_confirmed` | the node did not confirm the same bytes at the same fee | check the wallet's balance and the node's fees |
 | `not_sent_again` | something else ended the try, such as a stop, a changed connection or a failed read; payment evidence always shows this | read the host's log |
+| `failed_in_block` | the node recorded the write as failed in a confirmed block; nothing was applied and its bytes are not sent again | the wallet stays held; look the write up by its hash |
 | `saved_before_resend_rule` | the stored write does not say when it was sent, so its bytes are never sent again | look the write up by its hash; the wallet is free once it is on the chain |
 | `withheld_before_send` | the write was stopped at the last check before it was sent; its bytes are not sent again automatically | for a Listing that can still be dispatched, run `dacs-seller listing publish` again; for a paid order, resume it through the buyer's explicit resume once the stop is cleared; if a later confirmation also failed, the wallet stays held |
 | `stopped_before_send` | the write stopped after the wallet recorded it as started and before the transport recorded a send; its bytes are not sent again automatically | the wallet stays held by this unsent write |

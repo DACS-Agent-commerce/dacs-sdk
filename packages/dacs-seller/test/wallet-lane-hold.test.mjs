@@ -143,3 +143,25 @@ test('a wallet row at broadcast-started stays held even when its transport row i
     isNativeWalletLaneKey: isLane,
   }), { state: 'free' });
 });
+
+test('a write recorded as failed in a block stays held with reason failed_in_block', () => {
+  const rowWithTries = transportRow('broadcast-accepted', { storageWriteTries: { count: 1, lastAt: 2000 } });
+  const rowWithoutTries = transportRow('broadcast-accepted');
+  const recovery = [`demo/recovery/${HASH_A}`, { stage: 'held', reason: 'failed_in_block' }];
+  assert.deepEqual(findHeldWrite({
+    sourceRows: [[LANE_KEY, rowWithTries]],
+    artifactRows: [recovery],
+    isNativeWalletLaneKey: isLane,
+  }), {
+    state: 'held',
+    write: { hash: HASH_A, kind: 'Listing', nonce: 7, tries: 1, lastTryAt: 2000, reason: 'failed_in_block' },
+  });
+  assert.deepEqual(findHeldWrite({
+    sourceRows: [[LANE_KEY, rowWithoutTries]],
+    artifactRows: [recovery],
+    isNativeWalletLaneKey: isLane,
+  }), {
+    state: 'held',
+    write: { hash: HASH_A, kind: 'Listing', nonce: 7, tries: undefined, lastTryAt: undefined, reason: 'failed_in_block' },
+  });
+});

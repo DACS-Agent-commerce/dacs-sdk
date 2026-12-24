@@ -294,6 +294,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // a transaction; the source proves from the chain that it used the nonce, and saves that before it answers. A journal error is thrown.
   async function releaseIfNonceUsed(hash,projection,observed) {
     const {type,nonce}=projection?.content ?? {};
+    if(observed.disposition==='failed' && observed.resolved===false && projection) { await keepReason(hash,projection,'failed_in_block'); return observed; }
     if(observed.disposition!=='pending' || type!=='storageProgram' || !Number.isSafeInteger(nonce)) return null;
     let reason='number_used_read_failed';
     try {
