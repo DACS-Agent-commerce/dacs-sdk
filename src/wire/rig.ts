@@ -321,4 +321,10 @@ export const networkIdentityDigests = () => {
   return rig ? [rig.recordDigest] : TP1_APPROVED_IDENTITY_RECORD_DIGESTS;
 };
 
-export { networkStamp, readEvidence, stampEvidence } from "../internal/rig-evidence.js";
+/** Return the canonical JSON network stamp for the active rig profile, or undefined under TP-1. */
+export const networkStamp = (): string | undefined => {
+  const rig = activeRig();
+  return rig ? canonicalize(rig.stamp) : undefined;
+};
+
+export { readEvidence, stampEvidence } from "../internal/rig-evidence.js";

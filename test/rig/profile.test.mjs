@@ -790,7 +790,7 @@ test('evidence stamping and reading keep TP-1 and distinct rig profiles strictly
 
   let stampedA;
   await withRigProfile(fileA, () => {
-    assert.equal(networkStamp(), JSON.stringify({ kind: 'rig', hash: a.hash }));
+    assert.equal(networkStamp(), canonicalize({ kind: 'rig', hash: a.hash }));
     stampedA = stampEvidence(plain);
     assert.deepEqual(stampedA, { ...plain, networkProfile: { kind: 'rig', hash: a.hash } });
     assert.deepEqual(readEvidence(stampedA), plain);

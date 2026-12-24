@@ -25,6 +25,3 @@ export function readEvidence<T>(record: T): T {
   } else if (!rig) return record;
   throw new Error("network_profile_mismatch");
 }
-
-/** Return the canonical JSON network stamp for the active rig profile, or undefined under TP-1. */
-export const networkStamp = (): string | undefined => JSON.stringify(activeRig()?.stamp);
