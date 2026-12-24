@@ -12,7 +12,10 @@ import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { verifyRevocationMarkerProof } from '../dacs/revocation-absence-proof.mjs';
 import { REPLY_LIMIT_CODE, SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { OperationError } from '../operations.mjs';
-import { sellerDiagnostic } from '../seller-diagnostics.mjs';
+import { createRefusalDiagnostics, sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
+
+// The name of the commitment check in the operator's log.
+const COMMITMENT_READ = 'commitment-receipt-read';
 
 // Every chain read ends within this many milliseconds, or the caller's shorter `timeoutMs`.
 const READ_TIMEOUT_MS = 10_000;
@@ -146,11 +149,18 @@ export function createNodeChainReaders(inputs) {
     return chain();
   };
 
-  // The wire's commitment receipt reader: the bound anchor's fresh check of the anchored record's receipt.
+  // The wire's commitment receipt reader: the bound anchor's fresh check of the anchored record's receipt. Every signed answer needs it,
+  // so it is passive: it does not wait for the connection fence, which a delivery holds until its CREATE is in a block.
+  // Why a check stayed open goes to the operator's log: the codes and types of its errors, one line in ten seconds for each code.
+  const commitmentReads = createRefusalDiagnostics(new Set([COMMITMENT_READ]), () => performance.now());
+  const reportOpenCheck = (error) => {
+    const line = commitmentReads(COMMITMENT_READ, null, error);
+    if (line) writeDiagnosticLine(JSON.stringify(line));
+  };
   async function readCommitmentReceipt(anchored) {
     const { anchor } = bound();
     const verdict = await anchor.verifyReceipt({ logicalAddress: anchored.anchorReceipt.logicalAddress, artifact: anchored.record,
-      artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true });
+      artifactKind: 'FinalityCommitmentRecord', receipt: anchored.anchorReceipt, fresh: true, passive: true }, { onIndeterminate: reportOpenCheck });
     return VET_VERDICTS.includes(verdict) ? verdict : 'indeterminate';
   }
   Object.defineProperty(readCommitmentReceipt, 'chainIdentity', { value: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, enumerable: true });

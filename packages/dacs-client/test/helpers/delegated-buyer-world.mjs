@@ -39,6 +39,7 @@ const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-
 const { createNativeDemDeliveryCapability } = await import('../../src/dacs/native-dem-delivery-consumer.mjs');
 const { routeEntries, savedAnswer, savedCommandBody } = await import('../../src/dacs/delegated-commands.mjs');
 const { useFixtureReceiptReadProfile } = await import('../../src/dacs/receipt-label-read-profile.mjs');
+const { registerCreatePath } = await import('../../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { RECEIPT_FEE_CEILINGS } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
@@ -49,7 +50,13 @@ const { commandRows } = await import('../../../dacs-seller/test/helpers/delegate
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
+const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/seller-delegated-commands.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
+
+// What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
+const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
+  scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash: sha256Hex(canonicalize(wanted.artifact)),
+    network: pins.network, chainIdentity: pins.chainIdentity } });
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -163,19 +170,21 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     if (canonicalize(kept) !== canonicalize(artifact)) throw new Error('TEST the seller keeps another Agreement than the buyer anchors');
   };
   // The buyer's CREATE binds the source as the shipped artifact anchor binds a CREATE.
-  const writeAgreement = async (id, wanted, limitOs) => {
+  const writeAgreement = async (id, wanted, limitOs, claim) => {
     await takeIn(id, wanted);
     await heldAnchor(wanted);
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
     const cost = signedGasAndFeesOs(signed.content.transaction_fee);
     if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
+    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs }));
     node.apply(signed);
+    await node.committed(signed.hash);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
       transactionHash: signed.hash, hash: wanted.receiptContentHash, authorizedTransaction: signed });
     return { status: 'native-read-visible', artifact: wanted.artifact, receipt: agreementReceipt(node, signed, wanted) };
   };
-  const anchored = async (id, wanted, limitOs) => {
-    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted, limitOs));
+  const anchored = async (id, wanted, limitOs, claim) => {
+    if (!answers.has(wanted.logicalAddress)) answers.set(wanted.logicalAddress, await writeAgreement(id, wanted, limitOs, claim));
     return structuredClone(answers.get(wanted.logicalAddress));
   };
   // The armed hold of the next Agreement write: it waits after the seller's intake and before the node write, until released.
@@ -195,9 +204,11 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     const error = await hold.released;
     if (error !== undefined) throw error;
   };
-  // The bridge keeps the fee limit it is given: a CREATE that costs more is never applied to the node.
-  const bridgeFor = (operation) => ({ keepsFeeLimit: () => true, anchor: (wanted, limitOs) => anchored(operation.id, wanted, limitOs), resume: (wanted) => anchored(operation.id, wanted),
-    verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') });
+  // The bridge keeps the fee limit it is given: a CREATE that costs more is neither claimed nor applied to the node.
+  const bridgeFor = (operation) => registerCreatePath({ keepsFeeLimit: () => true, anchor: (wanted, limitOs) => anchored(operation.id, wanted, limitOs), resume: (wanted) => anchored(operation.id, wanted),
+    verifyReceipt: async ({ receipt, logicalAddress }) => (answers.has(logicalAddress) && canonicalize(answers.get(logicalAddress).receipt) === canonicalize(receipt) ? 'valid' : 'invalid') },
+  { anchor: (wanted, claim, limitOs) => anchored(operation.id, wanted, limitOs, claim),
+    observe: async (_planId, { logicalAddress }) => (answers.has(logicalAddress) ? structuredClone(answers.get(logicalAddress)) : { status: 'indeterminate', code: 'handoff-not-issued' }) });
 
   const reader = source.chainReader();
   const chain = { network: 'testnet', pinnedIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, networkIdentity: async () => ({ identity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, mode: 'public-chain-read' }),
@@ -224,7 +235,11 @@ function sendWallet(t, holder, approval, sourceBinding) {
   t.after(() => { journal?.close(); rmSync(dir, { recursive: true, force: true }); });
   const node = () => holder.native.node, key = () => holder.native.sellerKey;
   const signedDeliverable = ({ logicalAddress, artifact, artifactKind, deliveryBinding }) => {
-    const { content } = node().create(key(), { logicalAddress, artifact, artifactKind }, sourceBinding);
+    const { content: { gcr_edits: edits, ...members } } = node().create(key(), { logicalAddress, artifact, artifactKind }, sourceBinding);
+    // The seller's wallet signs sorted members, then the edits, with the amount, the fees and the debits as text in OS.
+    const { network_fee: networkFee, rpc_fee: rpcFee, additional_fee: additionalFee } = members.transaction_fee, signed = { ...members, amount: String(members.amount),
+      transaction_fee: { ...members.transaction_fee, network_fee: String(networkFee), rpc_fee: String(rpcFee), additional_fee: String(additionalFee) } };
+    const content = { ...Object.fromEntries(Object.keys(signed).sort().map((member) => [member, signed[member]])), gcr_edits: edits.map((edit) => (edit.type === 'balance' ? { ...edit, amount: String(BigInt(edit.amount) * 1_000_000_000n) } : edit)) };
     content.data[1].metadata.deliveryBinding = structuredClone(deliveryBinding);
     content.gcr_edits[1].context.data = { variables: structuredClone(content.data[1]), metadata: structuredClone(content.data[1].metadata) };
     const hash = sha256Hex(JSON.stringify(content));
@@ -287,7 +302,8 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `holdAuthority(answered = 0)`: the next `answered` authority reads of the binding answer, and every later one never does;
  * - `beforeConnect(hook)`: `hook()` runs once inside the connector's address lookup, after the request is reserved and before it is sent;
  * - `setEndpoint(resolve)`: `delegatedCommandsFor` answers `resolve(operation)` from now on;
- * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `now()`, `endpointProofCalls()`, `host`
+ * - `setLocal(local)`, `setBuyerAccessClosed(on)`, `setStopped(on)`, `advanceBoth(ms)` (both clocks), `setSellerBehind(ms)` (with the option
+ *   `ownClocks`: the seller's clock alone, that far behind the buyer's and the chain's; 0 sets it right again), `now()`, `endpointProofCalls()`, `host`
  *   (the paid delegated host world), `admission` and `post(path, body)` (a raw POST of the canonical body to the host);
  * - `commandSends(route)`: the `{ route, requestId }` of each seller command the front received, in order, on `route` or on every route;
  * - `connector`: the buyer's pinned connector, through the front;
@@ -296,7 +312,7 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * - `requestRecords(id)`: the real request records of purchase `id` over its stored row, which test calls may fill;
  * - `whenWritten(match)`: a promise of the first store write after the call, a transition `{ kind: 'transition', state, event, data }`
  *   or a record `{ kind: 'record', event, data }`, that `match` takes; it resolves after the write succeeded;
- * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it.
+ * - `writeStore(sql, ...args)`: one raw SQL write on the buyer's store, as no public call would make it, and `db`, its open connection.
  * The front forwards a request's explicit resume scope pointer to the host, and no other request header but `content-type`.
  * `makeService(options, factory)` builds each protocol service with its normal options, allowing tests to retain the composition.
  * `paid: true` makes each purchase a paid native purchase on the paid host's node: its Agreement CREATE is the buyer's real signed
@@ -326,20 +342,22 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * expiry policy puts each begin scope's expiry.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS } = {}) {
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   // The DEM delivery reader takes Vet records the seller signs; the operator reader takes the seller's own record only from another signer.
   // A paid buyer's sources come first, so the host's CREATEs bind the source the buyer verifies them with.
   let native = null;
-  const now = () => native.clock();
+  // How far the seller's clock is behind the buyer's and the chain's; with `ownClocks` the blocks carry the chain's time, not the seller's.
+  let sellerBehind = 0;
+  const now = () => native.clock() + sellerBehind;
   const paidSide = paid ? paidBuyer(t, { nativeOf: () => native, now, stored: (id) => stored(id), seed: (id, patch) => seedProtocol(id, patch), sends: () => commandSends().length, chainReadTimeoutMs }) : null;
   // The send control: the host's Deliverable goes through the send wallet, whose send approvals the test decides through `approval`.
   const approval = sendControl ? recordingApproval({ manual: true }) : null;
   const wallet = sendControl ? sendWallet(t, { get native() { return native; } }, approval, paidSide.sourceBinding) : null;
   const transform = sendControl?.capabilities ?? ((built) => built);
-  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
+  const host = await paidDelegatedHostWorld(t, { vettedContext: operatorContext ? 'independent' : 'seller', ...(ownClocks ? { stampedAt: (_kind, at) => at + sellerBehind } : {}), ...paidHost, sourceBinding: paidSide?.sourceBinding ?? null,
     ...(wallet ? { capabilities: (built) => transform(wallet.withJournal(built)) } : {}) });
   native = host.native;
   const { listing, buyerKey } = native;
@@ -354,15 +372,16 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const listingVerifier = { verify: async () => ({ transactable: true, checks: [], listing }) };
   // Start reads the seller's signed discovery document at the Listing's endpoint; this world's host serves it.
   answerDiscovery(t, { binding, local: { ...TEST_CONNECTION }, signer: { claim: seller, sign: native.sellerKey.signBytes }, listingPin: listingPinOf, publicEndpoint: endpoint, now: () => native.clock() });
-  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, proofCalls = 0, jobs = FIRST_JOB;
+  let local = { ...TEST_CONNECTION }, closed = false, stopped = false, signed = 0, approvals = 0, proofCalls = 0, jobs = FIRST_JOB;
   const admission = { binding, currentLocal: () => ({ ...local }) };
 
   // The front: each request goes to the running host as the seller's own listener receives it, unless a gate takes it.
   const forward = fetchAsHost({ authority: new URL(endpoint).host }), gates = new Map(), changes = new Map(), holds = new Map(), relayed = [];
-  // The host receives `content-type` and, when the buyer sent one, its explicit resume scope pointer byte for byte; no other header.
+  // The host receives `content-type` and, when the buyer sent them, its explicit resume scope pointer and its lookup header byte for byte;
+  // no other header.
   const hostAnswer = async (record) => {
-    const scope = record.headers[EXPLICIT_RESUME_SCOPE_HEADER];
-    const headers = { 'content-type': 'application/json', ...(scope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scope }) };
+    const passed = [EXPLICIT_RESUME_SCOPE_HEADER, REPLAY_ONLY_HEADER].filter((name) => record.headers[name] !== undefined);
+    const headers = { 'content-type': 'application/json', ...Object.fromEntries(passed.map((name) => [name, record.headers[name]])) };
     const reply = await forward(`${native.host().url}${record.path}`, { method: 'POST', headers, body: record.body });
     return { status: reply.status, headers: Object.fromEntries(ANSWER_HEADERS.filter((name) => reply.headers.has(name)).map((name) => [name, reply.headers.get(name)])),
       body: Buffer.from(await reply.arrayBuffer()) };
@@ -419,8 +438,10 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     return { status: 'native-read-visible', artifact, receipt: anchored.get(logicalAddress) };
   };
   // It pays no fee, so it keeps every fee limit.
-  const agreementWallet = { keepsFeeLimit: () => true, anchor: anchorVisible, resume: anchorVisible,
-    verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') };
+  const agreementWallet = registerCreatePath({ keepsFeeLimit: () => true, anchor: anchorVisible, resume: anchorVisible,
+    verifyReceipt: async ({ receipt, logicalAddress }) => (JSON.stringify(anchored.get(logicalAddress)) === JSON.stringify(receipt) ? 'valid' : 'invalid') },
+  { anchor: async (wanted, claim, feeCeilingOs) => { claim(claimedCreate(wanted, source.source.pins, { planId: `TEST-plan-${wanted.jobId}`, nonce: 1, nativeAddress: 'TEST-agreement', feeCeilingOs })); return anchorVisible(wanted); },
+    observe: (_planId, wanted) => anchorVisible(wanted) });
   const chain = paidSide?.chain ?? { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressBalance: async () => 10n ** 20n, getTransactionFees: async () => 1n, getAddressNonce: async () => 0 };
   const buyerAccess = { assertWallet() { if (closed) throw new OperationError('buyer_access_closed', 'TEST buyer access is closed'); } };
@@ -499,6 +520,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const handOff = async (p) => {
     const request = { operationId: p.id, token: p.token };
     const challenge = await current.service.issueApprovalChallenge({ ...request, address: buyerKey.address });
+    approvals++;
     const handoff = await current.service.approve({ ...request, challengeId: challenge.challengeId, signature: buyerKey.signWallet(challenge.message) });
     if (!handoff.payload) throw new Error(`TEST the approval was refused: ${handoff.refused ?? handoff.operation?.status}`);
     if (stored(p.id).status !== 'payment_handoff') throw new Error(`TEST the approval left the purchase ${stored(p.id).status}`);
@@ -508,7 +530,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     get service() { return current.service; },
     get protocol() { return current.protocol; },
     get internalProtocol() { return current.internalProtocol; },
-    control, get reader() { return current.reader; },
+    control, get reader() { return current.reader; }, get db() { return current.db; },
     purchase, stored, host, now, address: buyerKey.address, seedProtocol, commandSends,
     // How often the armed binding edit fired, and the number of seller commands sent when it last fired (paid worlds only).
     get bindingEditFired() { return paidSide?.edits.fired; },
@@ -535,7 +557,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),
     sent: (path) => tls.seen.requests.filter((request) => request.path === path),
-    signatures: () => signed,
+    signatures: () => signed, approvalSignatures: () => approvals,
     endpointProofCalls: () => proofCalls,
     walletSign: (message) => { signed++; return buyerKey.signBytes(Buffer.from(message, 'utf8')).toString('base64url'); },
     gate: (path, kind) => gates.set(path, kind),
@@ -558,6 +580,11 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     setBuyerAccessClosed: (on) => { closed = on; },
     setStopped: (on) => { stopped = on; },
     advanceBoth: (ms) => host.advance(ms),
+    setSellerBehind: (ms) => {
+      if (!ownClocks) throw new TypeError('TEST the seller has a clock of its own only with ownClocks');
+      native.setClock(now() - ms);
+      sellerBehind = ms;
+    },
     restart: () => { current.db.close(); current = open(); },
     post: (path, body) => fetchAsHost({ authority: new URL(endpoint).host })(`${native.host().url}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body }),
   };

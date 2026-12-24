@@ -65,12 +65,14 @@ function bareImportPackages(file) {
 // NODE_OPTIONS that load the unshipped guard loader, told where the guard module of the kit installed in `app` and of each kit copy
 // in `extraKits` is, with the guard starting at `initial`: 'testnet-tp1' (admitted) or 'off' (re-held, whatever the shipped switch
 // says). The register file goes in `work`.
-function kitGuardLoaderOptions(app, work, { initial = 'testnet-tp1', extraKits = [] } = {}) {
+function kitGuardLoaderOptions(app, work, { initial = 'testnet-tp1', extraKits = [], deploymentSeam = false } = {}) {
   const kits = [realpathSync(join(app, 'node_modules', '@kynesyslabs', 'dacs-seller')), ...extraKits];
   const guards = kits.map((kit) => pathToFileURL(join(kit, 'src', 'kit-operation-guard.mjs')).href);
   const registerLoader = join(work, `register-kit-guard-fixture-${initial}.mjs`);
+  const engage = deploymentSeam ? `import { engageFixtureDeploymentSeam } from ${JSON.stringify(DEPLOYMENT_SEAM_URL)};
+    engageFixtureDeploymentSeam({ kit: ${JSON.stringify(kits[0])} });` : '';
   writeFileSync(registerLoader, `import { registerKitGuardFixture } from ${JSON.stringify(KIT_GUARD_REGISTER_URL)};\n`
-    + `registerKitGuardFixture(${JSON.stringify(guards)}, { initial: ${JSON.stringify(initial)} });\n`);
+    + `registerKitGuardFixture(${JSON.stringify(guards)}, { initial: ${JSON.stringify(initial)} });\n` + engage);
   return `--import=${pathToFileURL(registerLoader).href}`;
 }
 
@@ -200,7 +202,7 @@ test('a packed kit installed outside the checkout imports its new modules', (t) 
     const { createPublicRoutes } = await import(${routesUrl});
     const wire = await import('@kynesyslabs/dacs/wire');
     const crypto = await import('node:crypto');
-    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'];
+    const causes = ['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending', 'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off'];
     const readiness = createHostReadiness(Object.fromEntries(causes.map((cause) => [cause, () => false])));
     const directory = ${JSON.stringify(directory)};
     const state = wireJournalState(directory, () => wire.openWireRequestJournal(directory, { leaseMs: 300000, clock: () => 0 }));
@@ -326,9 +328,10 @@ test('packed bin/main and identity/runtime imports avoid SQLite before doctor; o
     const child = runDoctor(nodeOptions);
     assert.equal(child.status, 1, child.stderr);
     const lines = child.stdout.split('\n');
-    assert.equal(lines.length, 16, 'fourteen checks, the verdict and the final newline');
+    assert.equal(lines.length, 17, 'fifteen checks, the verdict and the final newline');
     assert.equal(lines[5], runtimeLine);
-    assert.equal(lines[14], 'doctor: failed');
+    assert.equal(lines[12], 'wallet-journals: NOT-RUN config_unavailable');
+    assert.equal(lines[15], 'doctor: failed');
     assert.deepEqual(readdirSync(work).sort(), ['node-20-19.mjs'], 'no data directory, store or lock was created');
   }
 });
@@ -402,9 +405,8 @@ test('the README host API example block, extracted and run unchanged from the pa
   assert.equal(result.status, 0, `the README example run failed\n${result.stdout}\n${result.stderr}`);
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/, 'every import in the README example names a module the package ships');
   const readme = JSON.parse(result.stdout.trim().split('\n').at(-1));
-  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: readme.publicOrigin, buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
+  assert.deepEqual(readme, { factoryResults: 1, url: true, publicOrigin: 'https://seller.example.invalid', buyerAccess: { fromLease: true, readyWhileRunning: true, buyerOfUnknownJob: null, readyAfterClose: false, unknownRefusal: 'buyer_access_closed' }, locked: true, closed: true,
     oldForm: { startReached: true, refusal: 'host_capability_factory_required', factoryRuns: 0, touchedLock: false } });
-  assert.equal(typeof readme.publicOrigin, 'string');
 });
 
 // The packed host test, run once in the prepared consumer outside the repository and shared by the tests that read it: first
@@ -929,10 +931,11 @@ test('importing every packed src file of the installed seller by file URL yields
 // The start of a consumer child's script: the client's documented hold seam (its hook and double, copied beside the child) lifts
 // the hold, the client is imported where the installed seller resolves it, and the client fixture's own scripted node (its source
 // copied in) answers an owner bound through the installed wire.
-function consumerWalletPrelude(app) {
+function consumerWalletPrelude(app, endpoint = 'https://rpc.example.invalid/') {
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs', 'payment-evidence-approval-double.mjs']) {
     cpSync(new URL(`../../dacs-client/test/helpers/${name}`, import.meta.url), join(app, name));
   }
+  cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
   const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode()'), fixture.indexOf('export async function world')).replace('export ', '');
   const recordedReads = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
@@ -941,6 +944,7 @@ function consumerWalletPrelude(app) {
     import { realpathSync } from 'node:fs';
     import { pathToFileURL } from 'node:url';
     import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
+    import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from './node-transaction-answer.mjs';
     installPurchaseAdmissionHook(); (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
     const fromSeller = createRequire(realpathSync('node_modules/@kynesyslabs/dacs-seller/package.json'));
     const clientEntry = realpathSync(fromSeller.resolve('@kynesyslabs/dacs-client/node-wallet'));
@@ -949,7 +953,7 @@ function consumerWalletPrelude(app) {
     const T0 = 1793102400000, ok = response => ({ result: 200, response, require_reply: false, extra: null });
     const recordedReads = ${recordedReads};
     ${scriptedNode}
-    const node = scriptedNode(), owner = client.createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', fetchImpl: node.fetch });
+    const node = scriptedNode(), owner = client.createNodeTransportOwner({ endpoint: ${JSON.stringify(endpoint)}, transportAuthority: 'vector-authority', fetchImpl: node.fetch });
     const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: async scope => ({ local: scope.local,
       chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, provenance: 'TEST-installed-authority', sessionId: scope.sessionId, participants: [] }) });
     const admission = { binding, currentLocal: owner.currentLocal };
@@ -1004,20 +1008,19 @@ test('in a fresh child in the seller consumer, the client entry resolved through
   assert.deepEqual(answer, { factory: 'kit_operation_guard_off', demosdkAtRefusal: 0, demosdkAfterControl: true, sent: true, broadcasts: 1, clientEntry: true });
 });
 
-test('in the installed consumer, through the documented test seams, a payment-evidence signCreate inside a pass made with composition.effectPass reaches the inner gate through public entries only: the pass\'s fresh authority callback, stop check and each synchronous check run in order and the inner signature once; a stopped pass signs 0; no pass refuses effect_pass_required', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
-  const app = preparedConsumer(), work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-wallet-pass-')));
-  t.after(() => rmSync(work, { recursive: true, force: true }));
-  const dataDirectory = join(work, 'seller'), loaderOptions = kitGuardLoaderOptions(app, work);
-  mkdirSync(dataDirectory);
-  chmodSync(dataDirectory, 0o700);
+const DEPLOYMENT_SEAM_URL = new URL('./helpers/fixture-deployment-seam.mjs', import.meta.url).href;
+
+// Set up one installed wallet and its payment journal over a scripted node.
+function paymentWalletPrelude(app, endpoint, setup = 'const readDeploymentEvidence = shippedEvidenceReader({ endpoint: admission.binding.local.endpoint, clock: { now: () => T0 } });') {
   cpSync(new URL('./helpers/shipped-build-evidence.mjs', import.meta.url), join(app, 'shipped-build-evidence.mjs'));
-  const answer = runInConsumer(app, work, `${consumerWalletPrelude(app)}
+  return `${consumerWalletPrelude(app, endpoint)}
     const { createSellerNodeWallet } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-node-wallet.mjs'))});
     const { acquireSellerStateLock } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/seller-state-lock.mjs'))});
     const { generateWalletMnemonic, deriveWalletIdentity } = await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
     const { createPaymentEvidenceWalletJournal } = await import('@kynesyslabs/dacs-seller');
     const { recordingApproval } = await import('./payment-evidence-approval-double.mjs');
     const { RECORDED_REVIEWED_BUILD, shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');
+    ${setup}
     // The serving node's signed answer to a valid confirmTx, a broadcast it applies, and its build version.
     const reply = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
     node.intercept = async row => {
@@ -1040,7 +1043,7 @@ test('in the installed consumer, through the documented test seams, a payment-ev
     const wallet = await createSellerNodeWallet({ admission, owner, dataDirectory, journalMode: 'create', stateLock, signer: { claim: identity.claim },
       keyRecord: new TextEncoder().encode(JSON.stringify({ format: 'dacs-seller-key/v1', algorithm: 'ed25519', mnemonic })), approve, approvalMode: 'policy',
       clock: { now: () => T0 }, publications, stopped: async () => false, feeCeilingOs: '50000000000',
-      readDeploymentEvidence: shippedEvidenceReader({ endpoint: admission.binding.local.endpoint, clock: { now: () => T0 } }) });
+      readDeploymentEvidence });
     // The journal over the adapter's one-call members, which run inside the caller's own pass.
     const { signCreate, broadcast, readAccountNonce, readTransactionState } = wallet.paymentEvidenceAdapter;
     const journal = createPaymentEvidenceWalletJournal({ path: dataDirectory + '/seller-payment-evidence.sqlite', signCreate, broadcast, readAccountNonce, readTransactionState, now: () => T0 });
@@ -1058,6 +1061,69 @@ test('in the installed consumer, through the documented test seams, a payment-ev
         return await wallet.runInEffectPass(pass, work);
       } finally { fence.release(); }
     }
+  `;
+}
+
+function installedFixtureWrite(t, engaged) {
+  const app = preparedConsumer(), work = realpathSync(mkdtempSync(join(tmpdir(), 'seller-deployment-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const directory = join(work, 'seller');
+  mkdirSync(directory, { mode: 0o700 });
+  const nodeOptions = kitGuardLoaderOptions(app, work, { deploymentSeam: engaged });
+  const digest = label => createHash('sha256').update('TEST-' + label).digest('hex');
+  const endpoint = 'https://127.0.0.1:8443/';
+  const launch = { endpoint, authority: 'fixture', runId: digest('run').slice(0, 32), nodePublicKey: digest('node'), tlsCertificateSha256: digest('certificate') };
+  const setup = `
+    const expected = { ...${JSON.stringify(launch)}, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity };
+    const plain = () => expected;
+    const lease = ${engaged} ? (await import(${JSON.stringify(DEPLOYMENT_SEAM_URL)})).openFixtureDeploymentAdmission({ expected, readDeploymentEvidence: plain }) : null;
+    const readDeploymentEvidence = lease?.readDeploymentEvidence ?? plain;
+  `;
+  return runInConsumer(app, work, `${paymentWalletPrelude(app, endpoint, setup)}
+    const reason = error => {
+      for (let link = error; link; link = link.cause) {
+        if (link.code === 'deployment_unqualified' && link.details) return { code: link.code, details: link.details };
+      }
+      throw error;
+    };
+    try {
+      const { assertQualifiedDeployment } = await import(${JSON.stringify(installedSellerFile(app, 'src/devnet-demo/deployment-qualification.mjs'))});
+      const direct = lease && await assertQualifiedDeployment({ ...admission, phase: 'sign', readDeploymentEvidence,
+        observer: wallet.observer, source: wallet.sourceCapability, clock: { now: () => T0 } }).catch(reason);
+      const write = await inPass(() => journal.anchorEvidence(evidence('fixture'))).then(result => ({ sent: result.status }), reason);
+      console.log(JSON.stringify({ direct, write, confirms: node.confirms.length, broadcasts: node.broadcasts.length }));
+    } finally {
+      await lease?.close();
+      journal.close(); await wallet.close(); owner.close(); stateLock.release();
+    }`, { nodeOptions, args: [directory] });
+}
+
+// Both assertions observe the same open admission in the same child.
+let engagedResult;
+const engagedWrite = t => engagedResult ??= installedFixtureWrite(t, true);
+const unverifiedBuild = { code: 'deployment_unqualified', details: 'node_build_unverified' };
+
+test("in the installed consumer under the guard fixture loader with the fixture deployment seam engaged, a wallet given an admitted six-key fixture reader qualifies the node and one payment-evidence write is confirmed and broadcast once", { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const { write, confirms, broadcasts } = engagedWrite(t);
+  assert.deepEqual({ write, confirms, broadcasts }, { write: { sent: 'submitted' }, confirms: 1, broadcasts: 1 });
+});
+
+test("in the installed consumer under the guard fixture loader alone, the same six-key fixture evidence is refused deployment_unqualified node_build_unverified at the first write, with nothing confirmed or broadcast", { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const { write, confirms, broadcasts } = installedFixtureWrite(t, false);
+  assert.deepEqual({ write, confirms, broadcasts }, { write: unverifiedBuild, confirms: 0, broadcasts: 0 });
+});
+
+test("in the installed consumer with the fixture deployment seam engaged and an admission open, the installed assertQualifiedDeployment called directly refuses the admitted six-key evidence node_build_unverified", { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  assert.deepEqual(engagedWrite(t).direct, unverifiedBuild);
+});
+
+test('in the installed consumer, through the documented test seams, a payment-evidence signCreate inside a pass made with composition.effectPass reaches the inner gate through public entries only: the pass\'s fresh authority callback, stop check and each synchronous check run in order and the inner signature once; a stopped pass signs 0; no pass refuses effect_pass_required', { timeout: INSTALLED_TEST_TIMEOUT_MS }, (t) => {
+  const app = preparedConsumer(), work = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-wallet-pass-')));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const dataDirectory = join(work, 'seller'), loaderOptions = kitGuardLoaderOptions(app, work);
+  mkdirSync(dataDirectory);
+  chmodSync(dataDirectory, 0o700);
+  const answer = runInConsumer(app, work, `${paymentWalletPrelude(app)}
     const sent = await inPass(() => journal.anchorEvidence(evidence('a')));
     const passed = steps.splice(0);
     const stopped = await inPass(() => journal.anchorEvidence(evidence('b')), true).then(() => [], codes);

@@ -6,14 +6,16 @@
 // params:[{message,data}]} -> {result:200,response}). Transfer observation is
 // delegated to the SDK's observePayDemTransferCore.
 import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
 const LOCATOR = /^stor-[0-9a-f]{40}$/;
 const CHAIN_IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const HISTORY_PAGE_SIZE = 100;
+const HISTORY_PAGE_SIZE = 100, HISTORY_MAX_PAGES = 25;
 const HISTORY_STATUSES = ['confirmed', 'failed'];
 const SLOT_UNKNOWN = Object.freeze({ status: 'unknown' });
 const TX_HASH = /^[0-9a-f]{64}$/;
@@ -90,9 +92,9 @@ const demosAddressOrNull = (value) => {
 // - The status is confirmed or failed, as demosHistory.ts reads it. A failed
 //   row is never proof that its nonce was taken and is skipped before anything
 //   else in it is read.
-// - The payer is read as observePayDemTransferCore reads it:
-//   from_ed25519_address when present, else from (a present one that is
-//   unreadable is not replaced by from). A readable other payer is skipped.
+// - The payer is from_ed25519_address when present, else from (a present one
+//   that is unreadable is not replaced by from). The row only names a hash to
+//   read back, and that read needs the field. A readable other payer is skipped.
 //   An unreadable payer may be the wallet, so it is 'unknown' (a known
 //   fail-closed trade-off: anyone paying the wallet from such a key keeps
 //   that page unknown).
@@ -139,13 +141,23 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
   let simulated = false;
 
+  const assertRigRpcOrigin = () => {
+    const rig = selectedDirectoryPolicy();
+    if (rig && !rig.rpcOrigins.includes(base)) {
+      throw new OutboundError('invalid', 'chain RPC origin not in rig profile');
+    }
+    return rig;
+  };
+
   const observingFetch = async (input, init) => {
+    assertRigRpcOrigin();
     const response = await fetchImpl(input, { ...init, redirect: 'manual', credentials: 'omit' });
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;
   };
 
   function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    assertRigRpcOrigin();
     return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
@@ -161,6 +173,11 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     const payload = await nodePayload(message, data, observingFetch, signal);
     if (!payload || payload.result !== 200 || !Object.hasOwn(payload, 'response')) {
       throw new OutboundError('unavailable', `Demos RPC ${message} returned a non-200 result`);
+    }
+    // Under a rig profile, reject unexpected extra metadata on account and fee reads.
+    if (selectedDirectoryPolicy() && ['getAddressInfo', 'getAddressNonce', 'getNetworkParameters'].includes(message)
+        && Object.hasOwn(payload, 'extra') && !emptyOrNull(payload.extra)) {
+      throw new OutboundError('invalid', 'Unexpected metadata on a Demos account or fee read');
     }
     return payload.response;
   }
@@ -203,6 +220,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   async function readStorageProgram(locator) {
+    assertRigRpcOrigin();
     if (!LOCATOR.test(locator)) throw new OutboundError('invalid', 'storage program locator is malformed');
     let body;
     try {
@@ -231,8 +249,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
 
   // Exact account nonce. Errors propagate (never coerced to 0) so an
   // unavailable node cannot masquerade as "nothing was broadcast".
-  async function getAddressNonce(address) {
-    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) });
+  async function getAddressNonce(address, { signal } = {}) {
+    const response = await nodeCall('getAddressNonce', { address: normalizeDemosAddress(address) }, { signal });
     return nonceFromNode(response);
   }
 
@@ -241,30 +259,41 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   // Which of the address's own confirmed transactions took `nonce`, read from
-  // one page of the node's history of the address. The answer is a locator,
+  // the node's history of the address. The answer is a locator,
   // not finality: the caller reads the transaction back by its hash
   // (observeTransfer). Each row is classified by slotRow; `limit` is the page
   // size asked for, a whole number from 1 to HISTORY_PAGE_SIZE (the SDK's
   // DEMOS_HISTORY_MAX_PAGE_SIZE, which cannot be imported here because its
-  // module loads demosdk).
+  // module loads demosdk). `pages` is how many pages may be read, a whole
+  // number from 1 (the default) to HISTORY_MAX_PAGES. The search ends after the
+  // page with an own row at or below the nonce, and at an empty page; a short
+  // page is not the end, because a node may cut a page.
   // Returns { status: 'found', hash } for exactly one own row at the nonce on
-  // a page whose own rows are newest first by nonce, else { status: 'unknown' }.
+  // pages whose own rows are newest first by nonce, else { status: 'unknown' }.
   // It never answers free or skipped: the node orders the history by signed
   // timestamp, so a page can drop the slot's row and still hold own rows on
   // both sides of it.
-  // Throws OutboundError 'invalid' for a nonce or page size out of range and
-  // WalletFormatError for a malformed address (both before any request),
+  // Throws OutboundError 'invalid' for a nonce, page size or page count out of
+  // range and WalletFormatError for a malformed address (both before any request),
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, signal } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
+    if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
     const wallet = normalizeDemosAddress(address);
-    const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start: 0, limit }, { signal });
-    if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
     let found = null, last = Infinity;
-    for (const tx of history) {
+    async function* rows() {
+      for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
+        const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start, limit }, { signal });
+        if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
+        if (history.length === 0) return;
+        yield* history;
+        start += history.length;
+      }
+    }
+    for await (const tx of rows()) {
       const row = slotRow(tx, wallet);
       if (row === 'unknown') return SLOT_UNKNOWN;
       if (row === 'skip') continue;

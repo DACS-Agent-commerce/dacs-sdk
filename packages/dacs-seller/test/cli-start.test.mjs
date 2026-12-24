@@ -37,6 +37,7 @@ const { listingRefusal } = await import('../src/cli/listing-publication-record.m
 const { generateWalletMnemonic } = await import('../src/cli/node-identity.mjs');
 const { acquireSellerStateLock, SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 const guard = await import('../src/kit-operation-guard.mjs');
+const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
 
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
 const binPath = fileURLToPath(new URL('../bin/dacs-seller.mjs', import.meta.url));
@@ -203,6 +204,8 @@ test('start refuses an unsupported runtime before any file opens', async (t) => 
 test('every startup failure logs only the closed diagnostic projection', async (t) => {
   const world = await purchaseWorld(t);
   const keyFile = join(world.dataDirectory, SELLER_KEY_FILE), reserved = join(world.dataDirectory, 'seller-wallet.sqlite');
+  const notPem = join(world.dataDirectory, '..', 'TEST-not-a-certificate.pem');
+  writeFileSync(notPem, 'TEST\n');
   const failures = [
     ['incomplete seller.json', () => rewriteConfig(world, withoutEnrollmentPin), { code: 'seller_config_incomplete', field: 'enrollmentAttestationKey' }],
     ['another data directory', () => rewriteConfig(world, (config) => ({ ...config, dataDirectory: `${config.dataDirectory}-other`, keyPath: join(`${config.dataDirectory}-other`, SELLER_KEY_FILE) })),
@@ -213,6 +216,8 @@ test('every startup failure logs only the closed diagnostic projection', async (
       { code: 'deployment_unqualified', detail: 'node_build_unverified' }],
     ['missing key', () => renameSync(keyFile, `${keyFile}.moved`), { code: 'seller_key_unavailable' }],
     ['wallet journal that no port opens', () => writeFileSync(reserved, ''), { code: 'seller_capability_unavailable', capability: 'walletSession' }],
+    ['certificate and key that are no pair', () => rewriteConfig(world, (config) => ({ ...config, listener: { mode: 'tls', host: '127.0.0.1', port: config.listener.port, certificatePath: notPem, privateKeyPath: notPem } })),
+      { code: 'listener_invalid' }],
   ];
   const restore = () => {
     writeConfig(world.dataDirectory, world.config);
@@ -234,6 +239,20 @@ test('every startup failure logs only the closed diagnostic projection', async (
     assert.ok(!stderr.includes(FIXTURE_MNEMONIC.split(' ')[0]) && !stderr.includes('PRIVATE KEY'), `${label}: no key material`);
     assert.deepEqual(listenerCounts(), counts, `${label}: start's signal handlers were removed`);
   }
+});
+
+test('a start on a port in use exits 1 with listener_unavailable and address-in-use, signs and sends nothing and releases the lock; a start on a free port then serves', async (t) => {
+  const world = await purchaseWorld(t, { config: listeningAt(await takenPort(t)) });
+  const effects = () => ({ signatures: world.signatures.length, broadcasts: world.node.broadcasts.length }), before = effects();
+  startEvidence.keepConfiguredPort = true;
+  let refused;
+  try { refused = await dispatchStart(t, world); } finally { startEvidence.keepConfiguredPort = false; }
+  assert.deepEqual(refused, { status: 1, stdout: '', stderr: '{"code":"listener_unavailable","reason":"address-in-use"}\n' });
+  assert.deepEqual(effects(), before, 'nothing was signed or sent');
+  assert.equal(existsSync(lockPath(world)), false, 'the state lock is released');
+  const run = await runStartOver(t, world);
+  assert.equal(await routeStatus(run.host, '/ready'), 200, 'the refused start left nothing that stops the next one');
+  assert.deepEqual(await run.stop(), { error: null });
 });
 
 test('a seller.json naming another data directory is refused before the lock is taken', async (t) => {
@@ -690,15 +709,14 @@ const paidWrites = (world, jobId) => {
 };
 // The records of `jobId`'s lane of seller effect signatures.
 const effectRecords = (world, jobId) => readdirSync(join(world.dataDirectory, 'effects', `job-${jobId}`)).length;
-const SETTLEMENT_COLLISION = { status: 200, body: { status: 'indeterminate', reason: 'settlement-collision' } };
 // How long a claim that found the settlement held is watched for an answer; one that binds without waiting is answered well inside it.
 const GATE_WAIT_MS = 2_000;
-// The settlement wait taken out of a package copy: a claim that finds the settlement held binds at once.
+// The settlement wait taken out of a package copy: a claim that finds the settlement held is answered at once.
 const WITHOUT_SETTLEMENT_WAIT = { file: 'src/dacs/signing-gate-bind.mjs', from: 'while (gates.has(settlementId)) await gates.get(settlementId);', to: '' };
 
 // Job 1 pays and the answer of its Deliverable submission is held, so job 1 keeps the settlement's signing gate past its final
 // signing check; job 2, bound to the same Agreement terms, then pays with job 1's transfer. Then one restart.
-async function settlementCollision(t, { changes = [] } = {}) {
+async function sharedTransfer(t, { changes = [] } = {}) {
   const world = await startChildWorld(t), { kit } = packageCopy(t, { endpoint: world.https.endpoint, changes });
   const [first, second] = CHILD_JOBS, child = runStartChild(world, { kit, hold: 'delivery' });
   const { jobs, states: [firstJob] } = await committedJobs(world, child, CHILD_JOBS);
@@ -715,15 +733,16 @@ async function settlementCollision(t, { changes = [] } = {}) {
   assert.deepEqual(paidWrites(world, second), { evidence: 0, deliverable: 0 }, 'no evidence or delivery for job 2 while job 1 holds the gate');
   child.signal('SIGUSR2');
   await paying;
-  assert.deepEqual(await contesting, SETTLEMENT_COLLISION, 'once the gate opened, job 2\'s claim bound and found the collision');
+  const refused = { status: 200, body: refusedForAnotherOrder(first) };
+  assert.deepEqual(await contesting, refused, 'once the gate opened, job 2\'s claim is refused');
   child.signal('SIGTERM');
   assert.deepEqual(await child.exited, EXITED_CLEANLY);
 
   const next = runStartChild(world, { kit });
   jobs.moveTo(await next.host());
-  assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), SETTLEMENT_COLLISION, 'after restart the collision is kept: job 2 has no credit');
+  assert.deepEqual(await jobs.pay(second, { txHash: firstJob.txHash }), refused, 'after restart job 2 is still refused');
   const repeated = await jobs.pay(first, { txHash: firstJob.txHash });
-  assert.deepEqual([repeated.status, repeated.body.error], [503, 'seller_effect_pending'], 'job 1\'s retry is held out, not delivered again');
+  assert.deepEqual([repeated.status, repeated.body.status], [200, 'payment-evidenced'], `job 1 reads its delivery: ${JSON.stringify(repeated.body)}`);
   assert.deepEqual([paidWrites(world, first), paidWrites(world, second)], [{ evidence: 1, deliverable: 1 }, { evidence: 0, deliverable: 0 }],
     'the settlement has one evidence record and one delivery, both job 1\'s');
   assert.equal(effectRecords(world, second), secondRecords, 'job 2 signed no evidence');
@@ -731,11 +750,11 @@ async function settlementCollision(t, { changes = [] } = {}) {
   assert.deepEqual(await next.exited, EXITED_CLEANLY);
 }
 
-test('a second admissible job binding the same settlement while the first job\'s delivery signing gate is closing waits atomically, and after restart the collision is kept with no second credit, evidence or delivery', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
+test('another job claiming the same settlement while the first job\'s delivery signing gate is closing waits and is refused, also after a restart, with no second credit, evidence or delivery; the first job keeps its delivery', { timeout: START_DRAIN_DEADLINE_MS * 5 }, async (t) => {
   await Promise.all([
-    settlementCollision(t),
-    // Without the settlement wait, job 2's claim binds while job 1 holds the gate, and this row fails.
-    assert.rejects(settlementCollision(t, { changes: [WITHOUT_SETTLEMENT_WAIT] }), { message: /^job 2's claim waits while job 1 holds the signing gate/ }),
+    sharedTransfer(t),
+    // Without the settlement wait, job 2's claim is answered while job 1 holds the gate, and this row fails.
+    assert.rejects(sharedTransfer(t, { changes: [WITHOUT_SETTLEMENT_WAIT] }), { message: /^job 2's claim waits while job 1 holds the signing gate/ }),
   ]);
 });
 

@@ -6,6 +6,7 @@ import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
+import { operationOf } from './retained-create-recovery.mjs';
 import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
 
 /**
@@ -120,8 +121,9 @@ async function resumeOnce(anchor, request, registers) {
 // CREATEs of the job and the caller's current authorization. Resolves what those checks read.
 async function admittedState(anchor, { logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash, expectedDeliveryBinding }, action) {
   const retained = await resumableRow(anchor, logicalAddress, artifactKind);
-  const operation = { operationId: anchor.keyFor(logicalAddress), lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
+  const operation = { operationId: operationOf(anchor.keyFor(logicalAddress), retained.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner) };
   const hash = await anchor.retainedHash(retained.input, retained), projection = hash ? await anchor.publicProjection(hash) : null;
+  if (hash === undefined) refuse('not_resumable', 'the wallet kept no signed bytes of the retained CREATE; nothing was sent');
   if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) refuse('indeterminate', 'the retained CREATE has no unique authenticated signed projection; nothing was sent');
   if (projection.content.from !== anchor.owner || canonicalize(anchor.createBinding(projection)) !== canonicalize(anchor.createBinding(retained.transaction))
     || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
@@ -141,8 +143,9 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
 
 // The new approval of the recorded request, asked with no lock held, as an ahead ask of the resumed operation. Resolves its
 // hold; an ask that ended undecided refuses approval_ask_expired or operation_closed, and any other answer approval_required.
+// The ask ends with the caller's authorization. In a payment claim it waits for no turn: only this order can send these bytes.
 async function approveRecordedAhead(anchor, { scope, recorded }, currentAuthorization) {
-  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization },
+  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization, askWindowMs: () => Infinity },
     () => anchor.approveRecorded(recorded, { preReleased: true }));
   if (approval) return approval;
   const ended = answer?.error?.code === OPERATOR_CLOSING ? ASK_ENDINGS[answer.error.detail] : undefined;
@@ -182,7 +185,7 @@ async function sendRetained(anchor, { explicit, currentAuthorization, awaitInclu
     // the node accepted the reopened broadcast.
     const resume = { operationId: scope.operationId, ...(action ? { requestHash: explicit.requestHash } : { retainedHash: scope.hash }), acknowledged: reopenAccepted(scope.hash) };
     const paid = action ? { debitOs: signedContentDebitOs(projection.content, recorded) } : {};
-    reopened = await anchor.runCreate({ operationId: scope.operationId, lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: hold, resume, ...paid }, ({ guardedSigner }) => {
+    reopened = await anchor.runCreate({ ...operationOf(anchor.keyFor(retained.input.logicalAddress), retained.supersedes), lane: anchor.lane, operationClass: 'job-resume', currentAuthorization, approvalRef: hold, resume, ...paid }, ({ guardedSigner }) => {
       attempted = true;
       registers();
       const capability = anchor.withheldReopen.register({ ...scope, operationClass: 'job-resume', currentAuthorization });
@@ -278,7 +281,7 @@ export async function withheldCreatesOf(anchor, { jobId }) {
     if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
     const hash = await anchor.retainedHash(row.input, row), projection = hash ? await anchor.publicProjection(hash) : null;
     if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) continue;
-    const scope = { operationId: key, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
+    const scope = { operationId: operationOf(key, row.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
     if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
   }
   return found;

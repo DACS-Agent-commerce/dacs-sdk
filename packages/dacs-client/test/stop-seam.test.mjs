@@ -530,6 +530,7 @@ test('readback and read-only diagnostics run while stopped', async t => {
     readIssued: () => protocol.readIssued(operation),
     readIssuedPayment: () => protocol.readIssuedPayment(operation, HASH),
     observeReportedPayment: () => protocol.observeReportedPayment(HASH),
+    readClaimedCreate: () => protocol.readClaimedCreate(operation),
   };
   const otherTables = () => JSON.parse(c.w.rows()).filter(([name]) => !['operations', 'operation_events'].includes(name));
   const tablesBefore = otherTables(), eventsBefore = c.w.ops.history(operationId).length;
@@ -541,7 +542,7 @@ test('readback and read-only diagnostics run while stopped', async t => {
     reads[name] = stop.calls - before;
   }
   assert.deepEqual(reads, { status: 0, portalOperation: 1, portalEvidence: 0, verifyDeal: 1, planRunning: 0,
-    assertBuyerAccess: 0, supportsMode: 0, readIssued: 0, readIssuedPayment: 0, observeReportedPayment: 0 });
+    assertBuyerAccess: 0, supportsMode: 0, readIssued: 0, readIssuedPayment: 0, observeReportedPayment: 0, readClaimedCreate: 0 });
   const after = c.row();
   assert.equal(after.state.protocol.sellerSuspension.cause, 'writes_stopped');
   assert.deepEqual(withoutSuspension(after), withoutSuspension(operation));
@@ -627,7 +628,7 @@ const typeErrorOf = message => error => error instanceof TypeError && error.mess
 // Every member of the real objects the two purchase factories return, by kind. A member the table does not name fails.
 const MEMBER_TABLE = {
   protocol: {
-    passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
+    passive: ['assertBuyerAccess', 'assertSellerReceiptReservation', 'observeReportedPayment', 'readClaimedCreate', 'readIssued', 'readIssuedPayment', 'readRetainedNativePaymentLane', 'supportsMode'],
     active: ['agreementDelegation', 'cancelNativePayment', 'checkDelivery', 'countersign', 'countersignRequest', 'holdChainReadback', 'identityRequest',
       'nativeIntentsSupersededBy', 'nativePaymentClaimed', 'nativePaymentFailed', 'nativePaymentRefused', 'nativePaymentSuperseded', 'nativePaymentTermsCancelled',
       'planFlightsRunning', 'planRequest', 'planRunning', 'prepareTerms', 'readIssuedPaymentForHandoff', 'readNativePaymentLane', 'recheck', 'recheckCommitment', 'retireUnsentAgreementPlan', 'runningPlan', 'sessionBeginAccept',
@@ -667,7 +668,7 @@ function pendingPurchase(w, key) {
   return purchase;
 }
 
-// The fourteen passive members, each called on one purchase.
+// The fifteen passive members, each called on one purchase.
 const passiveCalls = (w, { operation, token }) => ({
   status: () => w.service.status(ACCOUNT_ID, operation.id, token),
   portalOperation: () => w.service.portalOperation(operation.id, token),
@@ -679,6 +680,7 @@ const passiveCalls = (w, { operation, token }) => ({
   readRetainedNativePaymentLane: () => w.protocol.readRetainedNativePaymentLane(operation, 'TEST-lane'),
   assertBuyerAccess: () => w.protocol.assertBuyerAccess(operation.terms.buyer.wallet, operation),
   supportsMode: () => w.protocol.supportsMode('TEST-mode'),
+  readClaimedCreate: () => w.protocol.readClaimedCreate(operation),
   readIssued: () => w.protocol.readIssued(operation),
   readIssuedPayment: () => w.protocol.readIssuedPayment(operation, HASH),
   observeReportedPayment: () => w.protocol.observeReportedPayment(HASH),
@@ -763,7 +765,7 @@ test('one table enumerates every method on the real objects returned by both pur
   assert.deepEqual(passiveEffects(w), [0, 0, 0, 0]);
 });
 
-test('a passiveOnly purchase composition keeps all fourteen passive members callable while held, stopped and with a failing binding; every active name is absent and calling it throws TypeError before any read or write; without admission both factories still throw admission_required with zero SQLite, journal and custody opens', async t => {
+test('a passiveOnly purchase composition keeps all fifteen passive members callable while held, stopped and with a failing binding; every active name is absent and calling it throws TypeError before any read or write; without admission both factories still throw admission_required with zero SQLite, journal and custody opens', async t => {
   const stop = { calls: 0 };
   const w = await compositionWorld(t, { passiveOnly: true, stopped: () => { stop.calls++; return true; } });
   t.after(() => setPurchaseAdmission('held'));
@@ -870,7 +872,7 @@ function chainReads(chainReadback, jobId) {
   };
 }
 
-test("with a supplied source capability, passiveOnly readIssued, readIssuedPayment, observeReportedPayment and chainReadback's readCommitment, readDeliverable and readDeliveryEvidence, held and after the hold lifts, change no journal record, send only read-only node calls, and take only the devnet/source-read lock; its row is gone after each return or throw, though meta.fence advances", async t => {
+test("with a supplied source capability, passiveOnly readClaimedCreate, readIssued, readIssuedPayment, observeReportedPayment and chainReadback's readCommitment, readDeliverable and readDeliveryEvidence, held and after the hold lifts, change no journal record, send only read-only node calls, and take only the devnet/source-read lock; its row is gone after each return or throw, though meta.fence advances", async t => {
   const j = lockListingJournal(t), native = passiveNativeWorld({ journal: j.journal });
   await native.seed();
   const w = await compositionWorld(t, { passiveOnly: true, native });
@@ -878,7 +880,7 @@ test("with a supplied source capability, passiveOnly readIssued, readIssuedPayme
   // The purchase's buyer is the payer of the transfer the source journal retains.
   const seeded = pendingPurchase(w, 'TEST-passive-source').operation;
   const operation = { ...seeded, terms: { ...seeded.terms, buyer: { ...seeded.terms.buyer, wallet: PAYER } } };
-  const readers = { readIssued: () => w.protocol.readIssued(operation), readIssuedPayment: () => w.protocol.readIssuedPayment(operation, NATIVE_HASH),
+  const readers = { readClaimedCreate: () => w.protocol.readClaimedCreate(operation), readIssued: () => w.protocol.readIssued(operation), readIssuedPayment: () => w.protocol.readIssuedPayment(operation, NATIVE_HASH),
     observeReportedPayment: () => w.protocol.observeReportedPayment(NATIVE_HASH), ...chainReads(w.protocol.chainReadback, operation.terms.protocol.jobId) };
   const records = await j.durable.entries(), fenceBefore = j.fence();
   j.locks.length = 0; native.calls.length = 0;

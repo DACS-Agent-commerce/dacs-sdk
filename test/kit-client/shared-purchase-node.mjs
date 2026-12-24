@@ -143,17 +143,9 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
-  // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce, a balance and the
-  // storage-program read with its provenance.
+  // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce and a balance.
   const own = (row) => {
-    if (row.body === null) {
-      const address = new URL(row.url).pathname.split('/storage-program/')[1];
-      const tx = [...node.applied.values()].find((entry) => entry.content.to === address && entry.content.data?.[0] === 'storageProgram');
-      if (!tx) return undefined;
-      const op = tx.content.data[1];
-      return reply({ success: true, data: op.data, owner: tx.content.from, programName: op.programName, storageAddress: address, metadata: op.metadata,
-        createdByTx: tx.hash, interactionTxs: [tx.hash] });
-    }
+    if (row.body === null) return undefined;
     const { message, data } = row.body.params[0];
     // A held hash reads as the scripted node reads a transaction it never applied, while it stays applied.
     if (message === 'getTransactionStatus' && heldInclusions.has(data?.hash)) return reply(ok({ state: 'unknown' }));

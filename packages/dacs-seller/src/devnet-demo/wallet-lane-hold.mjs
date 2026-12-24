@@ -1,0 +1,115 @@
+// Pure read-only rules for when a seller wallet is held by a retained write in its transport or artifact journal.
+// Shared by the artifact anchor's lane reconciliation and the read-only status/publish reports, with no I/O or writes.
+import { untriedReason } from './retained-create-recovery.mjs';
+
+const HASH = /^[0-9a-f]{64}$/;
+const broadcastRejected = (row) => row?.error === 'broadcast_rejected';
+const laneTuple = (tx) => JSON.stringify([tx?.content?.from, tx?.content?.nonce, tx?.content?.data?.[1]?.metadata?.logicalAddress]);
+
+/** Whether a transport row is a broadcast withheld at its last check before anything was sent. */
+export const isWithheldTransportRow = (row) => row?.stage === 'failed' && row.failure?.withheld === true;
+
+/** Whether a transport row records a failure whose execution on the chain is proven (confirmed block plus supersession or nonce fence). */
+export function isProvenOnChainFailure(row) {
+  if (row?.stage !== 'failed') return false;
+  const failure = row.failure;
+  if (!failure || typeof failure !== 'object' || failure.withheld === true) return false;
+  if (!Number.isSafeInteger(failure.blockNumber) || failure.blockNumber < 0) return false;
+  return HASH.test(failure.supersededByHash ?? '')
+    || (failure.supersededByHash === undefined && Number.isSafeInteger(failure.nonceFence) && failure.nonceFence >= 0);
+}
+
+/** Whether a transport row is a write that can never land: the chain proved that the transaction it names used its account number. */
+export const isReleasedRow = (row) => row?.stage === 'failed' && HASH.test(row.failure?.supersededByHash ?? '');
+
+/** Whether a transport row leaves the wallet free for the next write (observed on chain, or proven failed on chain). */
+export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row);
+
+/** Whether a `demo/wallet/...` row in the artifact journal blocks the next write in the wallet provider (`stage !== 'broadcast-accepted'`). */
+export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted';
+
+/** The superseded hashes and rejected/superseded lane tuples read from the artifact journal's rows. */
+export function artifactRowSuppression(walletRows) {
+  const superseded = new Map(walletRows.filter(([, row]) => HASH.test(row?.supersedes?.hash ?? '')).map(([, row]) => [row.supersedes.hash, row.supersedes.transaction]));
+  const rejected = new Set([...walletRows.filter(([, row]) => broadcastRejected(row)).map(([, row]) => laneTuple(row.transaction)), ...[...superseded.values()].map(laneTuple)]);
+  return {
+    superseded: new Set(superseded.keys()),
+    rejected: (row) => row?.included !== true && row?.stage !== 'observed' && row?.stage !== 'verified' && rejected.has(laneTuple(row?.signedTransaction ?? row?.transaction)),
+  };
+}
+
+/**
+ * The transport-journal rows that hold the wallet for `owner` (or any owner when omitted):
+ * - any wallet lane row (`isNativeWalletLaneKey(key)`) that is not free;
+ * - any non-superseded, non-rejected live source row (with `signedTransaction` or `hash`) that is not free.
+ * With `includeProvenOnChainFailure: true`, only `observed` rows are treated as free (matching reconcilePriorSourceLane).
+ */
+export function blockingSourceRows(sourceRows, walletRows, { owner, isNativeWalletLaneKey, includeProvenOnChainFailure = false } = {}) {
+  const { rejected } = artifactRowSuppression(walletRows);
+  const free = includeProvenOnChainFailure ? (row) => row?.stage === 'observed' : isFreeTransportRow;
+  const rows = [];
+  for (const [key, row] of sourceRows) {
+    if (row == null) continue;
+    if (isNativeWalletLaneKey?.(key)) {
+      if ((owner === undefined || row.signedTransaction?.content?.from === owner) && !free(row)) rows.push([key, row]);
+      continue;
+    }
+    if (!row.signedTransaction && !row.hash) continue;
+    if (owner !== undefined && row.signedTransaction?.content?.from !== owner) continue;
+    if (rejected(row) || free(row)) continue;
+    rows.push([key, row]);
+  }
+  return rows;
+}
+
+// Why the bytes of a blocking transport row hold the wallet.
+function sourceReasonOf(row, recovery) {
+  if (isWithheldTransportRow(row)) return 'withheld_before_send';
+  if (row.stage === 'failed') return 'not_sent_again';
+  if (recovery?.reason === 'failed_in_block') return 'failed_in_block';
+  if (row.signedTransaction?.content?.data?.[1]?.metadata?.artifactBinding === undefined) return untriedReason(recovery, 'not_sent_again');
+  return row.storageWriteTries === undefined ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
+}
+
+/**
+ * Pure held-write classification over `[key, value]` rows already read from the transport and artifact journals:
+ * `{ state: 'free' }`, or `{ state: 'held', write }` where `write` is `{ hash, kind, nonce, tries, lastTryAt, reason }`.
+ * Reports `held` in every case where reconcilePriorSourceLane, reconcilePriorWalletLane, the transport lane check, or
+ * sdk-provider's `demo/wallet/...` gate refuses the next write; a failed write whose execution on the chain is proven stays free.
+ */
+export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf = (hash) => `demo/recovery/${hash}` }) {
+  const blocking = blockingSourceRows(sourceRows, artifactRows, { isNativeWalletLaneKey });
+  if (blocking.length > 0) {
+    const [, row] = blocking.find(([key]) => isNativeWalletLaneKey?.(key)) ?? blocking[0];
+    const recovery = typeof row.hash === 'string' ? artifactRows.find(([key]) => key === recoveryKeyOf(row.hash))?.[1] : undefined;
+    return {
+      state: 'held',
+      write: {
+        hash: row.hash,
+        kind: row.signedTransaction?.content?.data?.[1]?.metadata?.artifactKind,
+        nonce: row.nonce ?? row.signedTransaction?.content?.nonce,
+        tries: row.storageWriteTries?.count,
+        lastTryAt: row.storageWriteTries?.lastAt,
+        reason: sourceReasonOf(row, recovery),
+      },
+    };
+  }
+  const walletEntry = artifactRows.find(([key, row]) => isBlockingWalletLaneRow(key, row));
+  if (walletEntry !== undefined) {
+    const [, walletRow] = walletEntry;
+    const sourceRow = typeof walletRow.hash === 'string' ? sourceRows.find(([, row]) => row?.hash === walletRow.hash)?.[1] : undefined;
+    const recovery = typeof walletRow.hash === 'string' ? artifactRows.find(([key]) => key === recoveryKeyOf(walletRow.hash))?.[1] : undefined;
+    return {
+      state: 'held',
+      write: {
+        hash: walletRow.hash,
+        kind: walletRow.signedTransaction?.content?.data?.[1]?.metadata?.artifactKind,
+        nonce: walletRow.nonce ?? walletRow.signedTransaction?.content?.nonce,
+        tries: sourceRow?.storageWriteTries?.count,
+        lastTryAt: sourceRow?.storageWriteTries?.lastAt,
+        reason: sourceRow ? (recovery?.reason ?? 'none') : 'stopped_before_send',
+      },
+    };
+  }
+  return { state: 'free' };
+}

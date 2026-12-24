@@ -116,7 +116,7 @@ async function doctor(): Promise<Readonly<DacsLiveDoctorReportV1>> {
   return runDacsLiveDoctorV1({
     phase: "post-start",
     scope: "start",
-    sdkVersion: "0.1.0-alpha.1",
+    sdkVersion: "0.1.0-alpha.2",
     standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
     profile: DACS_NODE_LIVE_PROFILE,
     now: () => NOW,
@@ -624,7 +624,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
         if (entry === undefined) {
           throw Object.assign(new Error("not found"), { response: { status: 404 } });
         }
-        const [hash, { payload }] = entry;
+        const [, { payload }] = entry;
         return {
           success: true,
           storageAddress: address,
@@ -632,9 +632,6 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
           programName: payload.programName,
           data: payload.data,
           metadata: payload.metadata,
-          createdByTx: hash,
-          lastModifiedByTx: hash,
-          interactionTxs: [hash],
         } as never;
       },
     );
@@ -770,7 +767,8 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { invoke } = await runs();
     await expect(invoke(await process(scenario, { deadlineMs: 60 })))
       .resolves.toMatchObject({ status: "reconciliation-required" });
-    expect(await journalStages(scenario)).toEqual(["write-1:prepared"]);
+    // A row is saved only once the write is signed, so this run leaves none.
+    expect(await journalStages(scenario)).toEqual([]);
     expect(scenario.state.signed).toEqual([]);
     scenario.land();
     await expect(invoke(await process(scenario)))

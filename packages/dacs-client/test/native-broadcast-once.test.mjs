@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { networkInfo } from './helpers/network-info.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDevnetAgreementTransport, createDevnetNativeTransport, DEVNET_NATIVE_BINDING_PATH } from '../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
@@ -42,7 +43,7 @@ function testNode() {
    else if(message==='getNetworkInfo')answer=ok(networkInfo());
    else if(message==='getNetworkParameters')answer=ok({networkFee:1,rpcFee:1,additionalFee:0});
    else if(message==='getTransactionStatus')answer=ok(node.status??(node.applied.has(data.hash)?{state:'included',blockNumber:1}:{state:'unknown'}));
-   else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx({...structuredClone(node.applied.get(data.hash)),status:'confirmed',blockNumber:1})):{result:400,response:'error',require_reply:false,extra:null};
+   else if(message==='getTxByHash')answer=node.applied.has(data.hash)?ok(node.view.tx(nodeTransactionAnswer(node.applied.get(data.hash),{blockNumber:1}))):{result:400,response:'error',require_reply:false,extra:null};
    else throw new Error(`unexpected TEST node read ${message}`);
    answer=node.tamper.read(answer);
   } else if(call.extra==='confirmTx'){node.confirms++;answer=node.tamper.confirm(ok({data:{valid:true,gas_operation:null,transaction:call.data}}),call.data.hash);}
@@ -151,6 +152,31 @@ test('an accepted native send is broadcast once; its lane stays readback-only ac
  // The observed transfer used nonce 1, so the same payload stops before signing.
  assert.equal((await w.send()).error.code,'stale_plan');
  assert.deepEqual(w.node.broadcasts,[hash]);assert.equal(w.count('sign'),1);
+});
+
+test('reading an older payment back, also after a restart, leaves the wallet on the newer one, which is not sent again',async t=>{
+ const w=await world(t),first=await w.send();
+ const readFirst=()=>w.wallet.request({method:'readNativeTransfer',params:[{hash:first.data.hash}]});
+ const {receipt}=(await readFirst()).data;
+ assert.equal(receipt.hash,first.data.hash);
+ const second=buildNativeTransferPayload({from:w.address,to:PAYEE,amountOs:'1500000000',nonce:2,timestamp:Date.now(),encoding:'os-string'});
+ const sendSecond=()=>w.wallet.request({method:'sendTransaction',params:[second]});
+ const sent=await sendSecond();
+ assert.equal(sent.success,true,JSON.stringify(sent));
+ const lane=await w.lane();
+ assert.equal(lane.hash,sent.data.hash);
+ assert.equal(lane.stage,'broadcast-accepted');
+ for(const restart of [false,true]){
+  if(restart)await w.restart();
+  assert.deepEqual((await readFirst()).data.receipt,receipt);
+  assert.deepEqual(await w.lane(),lane);
+  const again=await sendSecond();
+  assert.equal(again.error.code,'outcome_unknown',JSON.stringify(again));
+  assert.equal(again.data.hash,sent.data.hash);
+ }
+ assert.deepEqual(w.node.broadcasts,[first.data.hash,sent.data.hash]);
+ assert.equal(w.approvals.length,2);
+ assert.equal(w.count('sign'),2);
 });
 
 test('a native send keeps no reference block on its lane row, its result or its pending readback',async t=>{

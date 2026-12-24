@@ -13,7 +13,7 @@ const { sellerFlow } = await import('./helpers/stored-request-flows.mjs');
 const { readAnchorReservedWriteId, OperationError, createCoordinateStore } = await import('../src/index.mjs');
 const { buildAnchorWrite } = await import('../src/dacs/protocol-purchases.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
-const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
+const { createDemosSr2WalletBridge, registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
 
@@ -73,6 +73,7 @@ test('the anchor write record is unchanged when the wallet bridge is asked for t
     anchor: async () => { bridgeCalls.push({ call: 'anchor', seen: observe(flow.p.get()) }); return { status: 'indeterminate' }; },
     resume: async () => { bridgeCalls.push({ call: 'resume' }); return { status: 'indeterminate' }; },
   };
+  registerCreatePath(bridge, { anchor: bridge.anchor, observe: bridge.resume });
   let atStart;
   const outcome = await sellerFlow(t, 'agreement', (s, state) => {
     flow = s;

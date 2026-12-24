@@ -71,7 +71,7 @@ jobs:
 
   build-test:
     # The node 22 leg can run on the project's own one-job runners (label dacs-pool) for our own pull requests only
-    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 13 on a pull request),
+    # (one pool job per node 22 shard, plus build-test-main's node 22 job: 15 on a pull request),
     # when ALL of these hold:
     #   - the repository variable SDK_SELF_HOSTED is 'on';
     #   - the event is pull_request and the head branch is in this repository;
@@ -250,6 +250,9 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      - name: Test the rig profile and scripts
+        run: npm run rig:test
 
       - name: Build Node host kit
         run: npm run host:build

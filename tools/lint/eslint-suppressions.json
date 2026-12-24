@@ -767,7 +767,7 @@
   },
   "test/agent/runDurableFulfilment.test.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 6
+      "count": 3
     }
   },
   "test/agent/runFulfilment.test.ts": {
@@ -985,11 +985,6 @@
     }
   },
   "test/seller/x402Spine.test.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "test/substrate/anchor-and-wait.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     }

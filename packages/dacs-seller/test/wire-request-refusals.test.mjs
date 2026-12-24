@@ -1,10 +1,11 @@
 // Requests the wire refuses when it opens them, before any reservation or agent call: a signature or a buyer key outside
-// what an Ed25519 verifier may accept, a body that is not an object, and a payment body naming another job than the signed one.
+// what an Ed25519 verifier may accept, a body that is not an object, a payment body naming another job than the signed one,
+// and a proposal draft whose parties are malformed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
-import { CLAIM_PREFIX, continuingWorld, jobFor, proposeJob, world } from './helpers/wire-routes-world.mjs';
+import { CLAIM_PREFIX, SESSION, continuingWorld, jobFor, proposeJob, world } from './helpers/wire-routes-world.mjs';
 import { BAD_KEYS, IDENTITY_SIGNATURE, raisedS } from './helpers/ed25519-edge-cases.mjs';
 
 const header64 = (envelope) => Buffer.from(canonicalize(envelope)).toString('base64url');
@@ -62,5 +63,32 @@ test('a payment body naming another job than the signed one is refused peer_job_
   const w = await continuingWorld(t), calls = w.effects(), body = w.bodyFor(PATHS.payments);
   const refused = await w.post(PATHS.payments, { ...body, jobId: jobFor('another-job') }, { jobId: w.jobId, agreementHash: w.agreementHash });
   assert.deepEqual({ status: refused.status, error: refused.body.error }, { status: 409, error: 'peer_job_mismatch' });
+  assert.equal(w.effects(), calls, 'nothing reached the agent');
+});
+
+test('a proposal whose draft carries malformed parties is refused with a definite 4xx before any agent call, direct or delegated', async (t) => {
+  const w = await world(t), job = await proposeJob(w, 'malformed-parties');
+  const delegation = w.delegationFor({ jobId: job.jobId, expiresAt: job.deadline });
+  const plan = job.body.proposal.plan;
+  const malformed = (parties) => ({ ...job.body, proposal: { ...job.body.proposal, plan: { ...plan, draft: { ...plan.draft, parties } } } });
+  for (const [label, parties] of [['a null entry', [null]], ['a string', 'parties'], ['an object', {}]]) {
+    const body = malformed(parties);
+    const direct = await w.post(PATHS.proposals, body, { jobId: job.jobId, agreementHash: job.agreementHash });
+    assert.deepEqual(summary(direct), { status: 422, error: 'peer_proposal_invalid', signed: true }, `direct: ${label}`);
+    await w.verified(direct);
+    const delegated = await w.post(PATHS.proposals, body, { jobId: job.jobId, agreementHash: job.agreementHash, delegation, signer: SESSION });
+    assert.deepEqual(summary(delegated), { status: 409, error: 'peer_delegation_agreement_required', signed: true }, `delegated: ${label}`);
+    await w.verified(delegated);
+  }
+  assert.equal(w.effects(), 0, 'nothing reached the agent');
+  assert.deepEqual(w.rows(), { peer_effects: 0, peer_jobs: 0, kit_purchase_profiles: 0 }, 'nothing was reserved or kept');
+  // Once the job is held, a delegated proposal with malformed parties still fails validateBody with 422 rather than 503.
+  assert.equal((await job.post()).status, 200);
+  const calls = w.effects();
+  for (const [label, parties] of [['a null entry', [null]], ['a string', 'parties'], ['an object', {}]]) {
+    const delegated = await w.post(PATHS.proposals, malformed(parties), { jobId: job.jobId, agreementHash: job.agreementHash, delegation, signer: SESSION });
+    assert.deepEqual(summary(delegated), { status: 422, error: 'peer_proposal_invalid', signed: true }, `retained delegated: ${label}`);
+    await w.verified(delegated);
+  }
   assert.equal(w.effects(), calls, 'nothing reached the agent');
 });

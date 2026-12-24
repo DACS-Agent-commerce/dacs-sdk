@@ -11,6 +11,7 @@ import { T0, jsonResponse, ok, spyTransactionSignatures } from './helpers/seller
 import { EXECUTE_STAGES, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
 import { resumeSuspended } from './helpers/effect-boundary-fixture.mjs';
+import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary, effectPassRemainingMs } = await import('../src/dacs/effect-boundary.mjs');
@@ -121,7 +122,7 @@ async function createWorld(t, { onSigned } = {}) {
 const listingRequest = (w) => listingCreateRequest({ transport: w.real.transport, address: w.real.address, signer: w.world.signer, nonce: w.world.node.nonce + 1 });
 
 /**
- * Seeds a CREATE whose one resend is open: `runCreate` transmits the Listing CREATE once to a node that never applies it, and
+ * Seeds a CREATE whose resend is due: `runCreate` transmits the Listing CREATE once to a node that never applies it, and
  * the CREATE's control reads and effects are asserted. The node then also answers the recovery's numeric block-0 identity read.
  * Resolves the retained signed transaction.
  */
@@ -141,6 +142,7 @@ async function seedPendingCreate(w, runCreate) {
     return pending(row);
   };
   const retained = (await w.real.transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction);
+  await makeResendDue(w.real, retained[1].hash);
   return retained[1].signedTransaction;
 }
 
@@ -609,7 +611,8 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
   w.zero();
   refusedBeforeSignature('a stop', await runCreate(recoveryOp, work), work);
   stop = false;
-  // The stop suspended the recovery operation; an explicit resume clears it for the cases below.
+  // The stop suspended the recovery operation; an explicit resume clears it for the cases below. Each refused try was counted.
+  await makeResendDue(w.real, signedTransaction.hash);
   await resumeSuspended(createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now }), recoveryOp.operationId);
 
   const events = [];
@@ -624,6 +627,7 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
 
   approval = 1;
   w.world.node.reply = seeded;
+  await makeResendDue(w.real, signedTransaction.hash);
   await assertRecoveryControl(w, runCreate, signedTransaction);
 });
 

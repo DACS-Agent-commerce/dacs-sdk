@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "description": "TypeScript SDK for building DACS (Demos Agent Commerce Standards) agents — the reusable runtime for the Identify → Vet → Negotiate → Settle → Verify lifecycle.",
   "keywords": [
     "dacs",
@@ -84,6 +84,10 @@
       "types": "./dist/wire/index.d.ts",
       "import": "./dist/wire/index.js"
     },
+    "./rig": {
+      "types": "./dist/wire/rig.d.ts",
+      "import": "./dist/wire/rig.js"
+    },
     "./wire/node-endpoint": {
       "types": "./dist/wire/node-endpoint.d.ts",
       "import": "./dist/wire/node-endpoint.js"
@@ -160,6 +164,7 @@
     "release:dry-run": "node scripts/release-dry-run.mjs",
     "release:test:native": "DACS_RELEASE_NATIVE_INTEGRATION=1 node --test --test-concurrency=1 --test-name-pattern=\"native sqlite integration\" test/scripts/release-checks.test.mjs",
     "ci:test": "node --test test/scripts/ci-*.test.mjs",
+    "rig:test": "node --test test/rig/*.test.mjs",
     "release:test": "node --test --test-concurrency=1 test/scripts/release-*.test.mjs && vitest run test/scripts/release-identity.test.ts",
     "release:set:publish": "node scripts/publish-release-set.mjs",
     "acceptance:registry-container": "bash scripts/verify-registry-container-consumer.sh",

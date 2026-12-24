@@ -54,7 +54,7 @@ test("an existing exact version is skipped and the remaining packages publish in
   const result = publish(publisherFixture({ existing: { [CORE]: "same", [HOST]: "same" } }));
   assert.equal(result.status, 0, result.output);
   assert.deepEqual(result.publishedNames, [CLIENT, SELLER, GENERATOR]);
-  assert.match(result.output, /@kynesyslabs\/dacs@0\.1\.0-alpha\.1 already matches/);
+  assert.match(result.output, new RegExp(`@kynesyslabs/dacs@${PLANNED.replaceAll('.', '\\.')} already matches`));
 });
 
 test("a conflicting existing version of the last package refuses before the first publish", () => {
@@ -187,7 +187,7 @@ test("the strict release set refuses unless all five are releasable at the plann
   const cases = [
     [{ changes: { [CLIENT]: { private: true } } }, /@kynesyslabs\/dacs-client: private package is not releasable/],
     [{ changes: { [SELLER]: null } }, /@kynesyslabs\/dacs-seller: missing package manifest/],
-    [{ version: "0.1.0-alpha.0" }, /release versions differ: 0\.1\.0-alpha\.0 vs 0\.1\.0-alpha\.1/],
+    [{ version: "0.1.0-alpha.0" }, new RegExp(`release versions differ: 0\\.1\\.0-alpha\\.0 vs ${PLANNED.replaceAll('.', '\\.')}`)],
   ];
   for (const [options, pattern] of cases) {
     const run = releaseSet(releaseFixture(options), { strict: true });

@@ -759,7 +759,7 @@ async function sellerSigned(content) {
 test('the kit readback refuses a signed payment-evidence CREATE whose content lacks network or chain identity', async t => {
   const world = await ledgerWorld(t, { node: sourceBoundReplayNode() }), input = world.evidenceInput();
   assertSent(await world.anchor(input));
-  const applied = appliedCreate(world), withoutBoth = content => without(without(content, 'network'), 'chainIdentity');
+  const applied = appliedCreate(world), withoutBoth = content => without(without(content, 'network'), 'chainIdentity'), { reply } = world.node;
   for (const [label, content] of [['no network', without(applied.content, 'network')], ['no chain identity', without(applied.content, 'chainIdentity')],
     ['neither', withoutBoth(applied.content)]]) {
     const signed = await sellerSigned(content);
@@ -767,7 +767,9 @@ test('the kit readback refuses a signed payment-evidence CREATE whose content la
     // Executed as the live node serves it (both members omitted), and as signed.
     world.node.applied.set(signed.hash, { ...signed, content: withoutBoth(content) });
     await assert.rejects(sourceBoundRead(world, input, signed), { code: 'invalid' }, `${label}: executed without both`);
-    world.node.applied.set(signed.hash, structuredClone(signed));
+    world.node.reply = row => (row.body?.params[0].message === 'getTxByHash' ? new Response(JSON.stringify({ result: 200, response: { ...signed, status: 'confirmed', blockNumber: 1 } }),
+      { headers: { 'content-type': 'application/json' } }) : reply?.(row));
     await assert.rejects(sourceBoundRead(world, input, signed), { code: 'invalid', message: SOURCE_PIN_REFUSAL }, `${label}: executed as signed`);
+    world.node.reply = reply;
   }
 });

@@ -8,13 +8,13 @@ import '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld, transferContent } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, transferContent, NOW } = await import('../../packages/dacs-client/test/helpers/retained-native-lane-world.mjs');
 const { findIssuedNativeTransfer } = await import('../../packages/dacs-client/src/devnet-demo/issued-readback.mjs');
 const { nativeWalletLaneKey } = await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
 const { createEffectHistory } = await import('../../packages/dacs-client/src/wallet/effect-history.mjs');
 const { sha256Hex } = await import('@kynesyslabs/dacs');
 
-const A = 'a1'.repeat(32), B = 'b2'.repeat(32), OTHER_PAYER = `0x${'c3'.repeat(32)}`;
+const A = 'a1'.repeat(32), B = 'b2'.repeat(32), LATER = { timestamp: NOW + 1 }, OTHER_PAYER = `0x${'c3'.repeat(32)}`;
 const code = (expected) => (error) => error?.code === expected;
 const uncertain = code('payment_recovery_uncertain');
 const ofType = (w, p, type) => w.history(p).filter((event) => event.type === type);
@@ -187,11 +187,11 @@ test('competing recovery pointers keep the first attached hash', async (t) => {
   assert.equal(same.w.sends(), 0);
   // A report of B takes the pointer after the lookup found A and before A attaches.
   for (const mode of ['pending', 'executed']) {
-    const { w, p } = await issued(t, `TEST-competing-${mode}`);
+    const { w, p } = await issued(t, `TEST-competing-${mode}`), { hash: A } = w.signedTransfer(p), { hash: B, content } = w.signedTransfer(p, LATER);
     await w.sendRecorded(p, { hash: A });
     const journalRows = async () => (await w.durable.entries()).filter(([key]) => key === `devnet/native-transfer/${A}` || key === nativeWalletLaneKey(w.native.source.pins, w.wallet.address));
     const rowsOfA = await journalRows();
-    w.node.set(p, { hash: B, mode: 'pending' });
+    w.node.set(p, { hash: B, content, mode: 'pending' });
     const entries = w.counters.entries;
     const hold = w.holdEntries();
     const recheck = w.recheck(p);
@@ -200,7 +200,7 @@ test('competing recovery pointers keep the first attached hash', async (t) => {
     assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null, mode);
     assert.equal(w.operation(p).status, 'payment_handoff', mode);
     await w.reportPortal(p, B);
-    if (mode === 'executed') w.node.set(p, { hash: B, mode: 'executed' });
+    if (mode === 'executed') w.node.set(p, { hash: B, content, mode: 'executed' });
     hold.release();
     const { verification } = await recheck;
     assert.equal(verification.txHash, B, mode);
@@ -613,4 +613,24 @@ test('a wallet error with nothing issued does not free the wallet once the payme
   assert.equal((await w.reportWalletError(p)).operation.status, 'payment_handoff');
   const cancelled = await cancel(w, p);
   assert.deepEqual([cancelled.cancelled, cancelled.operation.status], [false, 'payment_uncertain']);
+  assert.equal(cancelled.message, `Not cancelled: nothing shows that this payment was never sent. ${p.operationId} is read back only (get_purchase_status, verify_deal); nothing is ever resent.`);
+});
+
+test('a retained transfer is finished by another one only when the node names the account that owns it', async (t) => {
+  const { w, p } = await issued(t, 'TEST-competing-owner'), { hash: A } = w.signedTransfer(p);
+  await w.sendRecorded(p, { hash: A });
+  // Each other transfer is signed with its true hash, whatever owner it names.
+  const finish = (owner) => {
+    const other = w.signedTransfer(p, { ...LATER, ...owner });
+    w.node.set(p, { hash: other.hash, content: other.content, mode: 'executed' });
+    return w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: A, consumedByHash: other.hash });
+  };
+  const row = () => w.durable.get(intentKeyOf(A)), before = await row();
+  for (const answer of [undefined, null, '', OTHER_PAYER]) {
+    await assert.rejects(finish({ from_ed25519_address: answer }), code('readback_unverified'), String(answer));
+    assert.deepEqual(await row(), before, String(answer));
+  }
+  assert.equal((await finish()).consumedByHash, w.signedTransfer(p, LATER).hash);
+  assert.equal((await row()).stage, 'failed');
+  assert.equal(w.sends(), 0);
 });

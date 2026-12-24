@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, finalization, mnemonicBytes, T0, world } from './helpers/tp1-node-fixture.mjs';
 import { gateWorld, inPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { createWorld, JOB_IDS, queuingFenceOwner } from './helpers/native-create-world.mjs';
+import { createWorld, JOB_IDS, NOW, queuingFenceOwner } from './helpers/native-create-world.mjs';
 import { BOUND_PIN_VERSION, writingBoundary } from './helpers/transport-boundary.mjs';
 import { installNoEgress } from './helpers/no-egress.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
@@ -49,14 +49,14 @@ function journalFile(t) {
 
 /**
  * A demo transport over a durable journal at `path` (opened with `mode`), with every node call's message listed in `calls`.
- * `wrap(journal)` is the journal the transport sees; `answer` and `owner` go to the world.
+ * `wrap(journal)` is the journal the transport sees; `answer`, `owner` and `now` go to the world.
  */
-function transportWorld(t, { path, mode = 'open', lockTimeoutMs = LOCK_TIMEOUT_MS, wrap = (journal) => journal, owner = queuingFenceOwner(), answer }) {
+function transportWorld(t, { path, mode = 'open', lockTimeoutMs = LOCK_TIMEOUT_MS, wrap = (journal) => journal, owner = queuingFenceOwner(), answer, now }) {
   const journal = openDurableWalletJournal({ path, mode, lockTimeoutMs });
   t.after(() => journal.close());
   const calls = [];
   const seen = wrap(journal);
-  const w = createWorld({ journal: seen, owner, answer, boundary: writingBoundary({ owner, journal: seen }), onNode: async (message) => { calls.push(message); } });
+  const w = createWorld({ journal: seen, owner, answer, now, boundary: writingBoundary({ owner, journal: seen }), onNode: async (message) => { calls.push(message); } });
   const scope = { owner: w.wallet.address, network: w.capability.pins.network, chainIdentity: w.capability.pins.chainIdentity };
   return { path, journal, calls, world: w, scope, lockRows: () => journal.inspectLocks().filter((lock) => lock.key === w.laneKey) };
 }
@@ -315,14 +315,15 @@ function countingLaneTakes(journal, laneKey) {
 
 test("inside the wallet nonce lane the transport's own confirmation, broadcast, readback and CREATE recovery of that wallet continue in the held lane: the same CREATE sequence makes one lane acquisition and no journal-reentrant inside it, and the same confirmations, broadcasts and lane records as outside any nonce lane", async (t) => {
   const run = async (insideLane) => {
-    let counting;
-    const lane = newTransportWorld(t, { wrap: (journal) => (counting = countingLaneTakes(journal, createWorld({ journal }).laneKey)) });
+    let counting, time = NOW;
+    const lane = newTransportWorld(t, { now: () => time, wrap: (journal) => (counting = countingLaneTakes(journal, createWorld({ journal }).laneKey)) });
     const create = await lane.world.makeCreate(JOB_IDS[0], 1);
     const sequence = async () => {
       const lease = await lane.world.lease();
       await lane.world.broadcast(lease, await lane.world.confirm(create), create.hash);
       const readback = await lane.world.readback(create.hash);
       await lane.world.release(lease).catch(() => {});
+      time += 10 * 60_000;
       const recovered = await lane.world.recover(create);
       return { readback, recovered };
     };

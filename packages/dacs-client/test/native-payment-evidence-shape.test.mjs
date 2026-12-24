@@ -13,7 +13,7 @@ import { createProtocolPurchases } from '../src/dacs/protocol-purchases.mjs';
 import { deliverableAddress, fixedPriceAgreementLogicalAddress } from '../src/dacs/purchase-protocol.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from '../src/dacs/seller-sr2-agreement-consumer.mjs';
 import { createSourceDemoSellerTransport } from '../src/dacs/source-demo-seller-transport.mjs';
-import { FIRST_OBSERVATION_MS, commitmentFixtureNode, PINS, signedCreate, writerFromSeed } from './helpers/commitment-fixture-node.mjs';
+import { FIRST_OBSERVATION_MS, commitmentFixtureNode, executedAnswer, PINS, signedCreate, writerFromSeed } from './helpers/commitment-fixture-node.mjs';
 import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
@@ -93,12 +93,12 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
     assert.equal(result.disposition, 'indeterminate', JSON.stringify(result));
     assert.equal(result.authenticated, undefined);
   };
-  const restoredTx = () => ({ ...structuredClone(created), status: 'confirmed', blockNumber: 7 });
+  const restoredTx = () => executedAnswer(created);
   const unsigned = { ...structuredClone(created), signature: { type: 'ed25519', data: `0x${'00'.repeat(64)}` } };
   const cases = [
     ['a signature that does not verify', () => { node.facts.tx.signature = unsigned.signature; }, unsigned],
     ['a hash that is not of the signed bytes', () => {}, { ...structuredClone(created), content: { ...structuredClone(created.content), amount: 1 } }],
-    ['an unrelated node transaction', () => { node.facts.tx = { ...signedCreate({ TEST: 'other' }, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' }), status: 'confirmed', blockNumber: 7 }; }],
+    ['an unrelated node transaction', () => { node.facts.tx = executedAnswer(signedCreate({ TEST: 'other' }, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' })); }],
     ['an unconfirmed block', () => { node.facts.block.status = 'pending'; }],
     ['a foreign error', () => { node.fail('getBlockByNumber', 500); }],
   ];

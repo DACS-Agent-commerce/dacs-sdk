@@ -49,7 +49,7 @@ export function stoppingListing(runCreate, { now = T0, sign = (bytes) => LISTING
   return { publish, draft, counts };
 }
 
-export const EFFECT_ANSWER = Object.freeze({ request: { path: PATHS.proposals, jobId: JOB_ID }, status: 200, text: '{"disposition":"complete"}' });
+export const EFFECT_ANSWER = Object.freeze({ request: { path: PATHS.proposals, jobId: JOB_ID }, status: 200, text: '{"disposition":"complete"}', assertUnexpired() {} });
 
 // Each seller inventory path of this composition over `pass` (`{ runCreate, effectBoundary, binding }`): `attempt()` runs the path once,
 // `signatures()` counts its cryptographic signer calls and `transmissions()` its wallet requests or POSTs.

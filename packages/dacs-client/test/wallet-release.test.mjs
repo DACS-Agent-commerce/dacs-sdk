@@ -10,9 +10,12 @@ import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { decideWalletRelease, purchaseShowsPayment } = await import('../src/devnet-demo/issued-readback.mjs');
+const { PAID_WRITE_FEE_CEILING_OS, paymentFeeCeilingOs } = await import('../src/index.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { SDK_GAS_OS, signedGasAndFeesOs } = await import('../src/wallet/signed-write-fees.mjs');
+const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
 const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
@@ -34,6 +37,7 @@ const laneOf = (w) => nativeWalletLaneKey(w.native.source.pins, w.wallet.address
 const isIntent = (key) => key.startsWith('devnet/native-transfer/');
 const statesOf = async (w) => (await createEffectHistory({ journal: w.durable }).readLane({ lane: laneOf(w) })).map((record) => record.state);
 const eventsOf = (w, p, type) => w.history(p).filter((event) => event.type === type);
+const usedByWallet = (w) => JSON.parse(w.table('wallet_nonce_consumptions')).map((row) => row.tx_hash);
 
 let purchases = 0;
 const nextKey = () => `TEST-next-${purchases++}`;
@@ -43,13 +47,27 @@ async function staysOpen(w, p, why) {
   assert.equal(w.operation(p).status, 'payment_uncertain', why);
   await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'), why);
 }
-// The purchase blocks the wallet until it is cancelled, and the next purchase is then handed out.
+// The purchase blocks the wallet until it is cancelled; the next purchase is then handed out, paid once and settled.
 async function canBeCancelled(w, p, why) {
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'), why);
   const ended = await cancel(w, p);
   assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled'], why);
   const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
   assert.equal(w.operation(next).status, 'payment_handoff', why);
+  const nextRequest = await signPayment(w, next), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+  try { await sendPayment(relay, nextRequest); } finally { await relay.transport.close(); }
+  assert.deepEqual([relay.confirms, relay.broadcasts], [[nextRequest.hash], [nextRequest.hash]], why);
+  w.node.set(next, { hash: nextRequest.hash, mode: 'executed', content: nextRequest.tx.content });
+  w.chainNonce = next.expectedNonce;
+  const settled = await w.reportPortal(next, nextRequest.hash);
+  assert.deepEqual([settled.operation.status, settled.verification.outcome], ['settled_verified', 'verified'], why);
+  assert.equal((await verifyDeal(w, next, nextRequest.hash)).verification.outcome, 'verified', why);
+  const nextCoords = w.coordinates.get(next.operationId);
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).verifiedAt], ['cancelled', null], why);
+  assert.deepEqual([w.operation(next).status, nextCoords.reportedTxHash, nextCoords.verifiedAt !== null], ['settled_verified', nextRequest.hash, true], why);
+  assert.equal(eventsOf(w, next, 'settled_verified').length, 1, why);
+  assert.deepEqual(usedByWallet(w), [nextRequest.hash], why);
+  assert.equal(w.sends(), 0, why);
 }
 
 // ---- the harmful order ----
@@ -443,8 +461,9 @@ test('a payment is not cancelled while another write of its payer is not read ba
   assert.equal((await cancel(w, p)).cancelled, true);
 });
 
-for (const [name, prepared, signed] of [['state the amount in whole DEM', 2, 2], ['state an amount nobody can read', '2500000000', 'TEST-amount']]) {
-  test(`signed bytes that ${name} count as the payment`, async (t) => {
+for (const [name, prepared, signed] of [['state the amount in whole DEM', 2, 2], ['state an amount nobody can read', '2500000000', 'TEST-amount'],
+  ['state the amount as a number, which names no unit', '2500000000', 2500000000]]) {
+  test(`signed bytes that ${name} keep the handoff open as a possible payment`, async (t) => {
     const { w, p } = await issued(t), coordinates = w.coordinates.get(p.operationId), { payload } = coordinates;
     const paying = (amount) => ({ ...payload.content, from: w.wallet.address, from_ed25519_address: w.wallet.address, amount, data: ['native', { nativeOperation: 'send', args: [payload.content.to, amount] }] });
     await w.recordPasses({ hash: OTHER, content: paying(signed) }, CONFIRMING);
@@ -509,6 +528,83 @@ test('a cancel that was kept in the journal but not in the purchase is finished 
   const { from, payload } = w.coordinates.get(p.operationId);
   assert.equal(await w.native.source.nativeTransferCancelled(from, payload), true);
   await canBeCancelled(w, p);
+});
+
+// ---- a cancel after a payment that cost all the fees it may ----
+
+const PRICE = { amount: '2.5', amountOs: '2500000000' };
+
+// A purchase stored without the Agreement mode, with its payment already handed to the wallet. The service makes no new one, and
+// only such a purchase is offered a release.
+async function storedHandoff(w) {
+  const { contentHash } = await w.verifier.verify({}), from = w.wallet.address, to = w.seller.address, { amountOs } = PRICE;
+  const terms = { buyer: { accountId: w.accountId, wallet: from }, seller: { claim: w.seller.claim, payee: to }, price: PRICE, network: 'testnet', rail: 'demos-native:DEM',
+    listing: { listingId: 'TEST-listing', version: 1, contentHash }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY } };
+  const { operation } = w.ops.createIdempotent({ accountId: w.accountId, kind: 'purchase', idempotencyKey: 'TEST-stored', request: {}, status: 'payment_handoff', terms, termsHash: 'd'.repeat(64),
+    expiresAt: new Date(NOW + 1_800_000).toISOString() });
+  w.chainNonce = 6;
+  w.coordinates.save({ operationId: operation.id, kind: 'dem-transfer', network: 'testnet', from, nonceFence: 6, expectedNonce: 7, target: to, amountOs,
+    payload: buildNativeTransferPayload({ from, to, amountOs, nonce: 7, timestamp: NOW, encoding: 'os-string' }) });
+  return { operationId: operation.id, token: w.ops.handoffTokenFor(operation.id) };
+}
+
+// The wallet signs the payment so that gas and fees cost exactly `costOs`, and sends it. Its answer to the page is lost.
+async function payAtCost(t, w, p, costOs) {
+  const signHex = t.mock.method(w.wallet, 'signHex');
+  const fee = { network_fee: String(costOs - SDK_GAS_OS), rpc_fee: '0', additional_fee: '0', rpc_address: null };
+  const request = await signPayment(w, p, { change: { transaction_fee: fee } }), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+  assert.equal(signedGasAndFeesOs(request.tx.content.transaction_fee), costOs);
+  await sendPayment(relay, request);
+  await relay.transport.close();
+  w.node.set(p, { hash: request.hash, mode: 'pending', content: request.tx.content });
+  await w.reportWalletError(p);
+  // What the wallet signed, what reached the node, and what the service itself sent.
+  const signatures = () => ({ payment: signHex.mock.calls.filter((call) => call.arguments[0] === request.hash).length, all: signHex.mock.callCount() });
+  const effects = () => ({ signatures: signatures(), confirms: [...relay.confirms], broadcasts: [...relay.broadcasts], serviceSends: w.sends() });
+  assert.deepEqual({ ...effects(), signatures: signatures().payment }, { signatures: 1, confirms: [request.hash], broadcasts: [request.hash], serviceSends: 0 });
+  return { request, effects };
+}
+
+test('a cancel release at the per-write limit is offered after a payment at the same limit', async (t) => {
+  const limitOs = BigInt(PAID_WRITE_FEE_CEILING_OS);
+  assert.equal(limitOs, 18_000_000_000n);
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION }), p = await storedHandoff(w);
+  const { request, effects } = await payAtCost(t, w, p, limitOs), sent = effects(), rows = w.rows();
+  assert.equal(w.operation(p).status, 'payment_handoff');
+  w.chain.getTransactionFees = async () => limitOs + 1n;
+  let answer = null;
+  await assert.rejects(cancel(w, p).then((given) => { answer = given; }), code('write-fee-cap'));
+  assert.equal(answer, null, 'one OS over the limit offers nothing');
+  assert.equal(w.rows(), rows, 'one OS over the limit leaves the purchase as it was');
+  assert.deepEqual(effects(), sent, 'one OS over the limit signs and sends nothing');
+  // The release costs the whole limit, as the payment did. Counted together they would be over it.
+  w.chain.getTransactionFees = async () => limitOs;
+  const { release, cancelled, operation } = await cancel(w, p);
+  assert.deepEqual([cancelled, operation.status], [false, 'payment_uncertain']);
+  assert.deepEqual([release.content.from, release.content.to], [w.wallet.address, w.wallet.address]);
+  assert.equal(release.content.nonce, request.tx.content.nonce, 'only one of the two transactions can land');
+  assert.deepEqual(effects(), sent, 'the offer itself signs and sends nothing');
+  // The payment is the one that lands: it settles its purchase, and no release is offered any more.
+  w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
+  w.chainNonce = request.tx.content.nonce;
+  assert.equal((await verifyDeal(w, p, request.hash)).operation.status, 'settled_verified');
+  await assert.rejects(cancel(w, p), code('invalid_state'));
+  assert.deepEqual(effects(), sent);
+});
+
+test('a sent Agreement payment that cost all the fees left is never offered a release and keeps the wallet held, also after a restart', async (t) => {
+  const { w, p } = await issued(t), limitOs = BigInt(paymentFeeCeilingOs(w.operation(p), PAID_WRITE_FEE_CEILING_OS));
+  const { effects } = await payAtCost(t, w, p, limitOs), sent = effects();
+  assert.equal(w.operation(p).status, 'payment_uncertain');
+  for (const restarted of [false, true]) {
+    if (restarted) await w.restart();
+    const answer = await cancel(w, p), why = `restarted: ${restarted}`;
+    assert.deepEqual([answer.cancelled, answer.release, answer.operation.status], [false, undefined, 'payment_uncertain'], why);
+    assert.match(answer.message, /^Not cancelled: the wallet had already started sending this payment/, why);
+    assert.match(w.service.status(w.accountId, p.operationId, p.token).next, /The payment is unresolved\. Retry is blocked/, why);
+    await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'), why);
+    assert.deepEqual(effects(), sent, why);
+  }
 });
 
 // ---- what the buyer is told ----

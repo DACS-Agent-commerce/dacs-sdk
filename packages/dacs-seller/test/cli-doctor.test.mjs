@@ -16,6 +16,7 @@ import { CEILING_OS, RECORD_ENDPOINT, RECORD_NOW_MS, countingSignatures, doctorN
 import { openLiveStore, storeJob } from './helpers/doctor-store-world.mjs';
 import { LISTING_ID, RPC_URL, SELLER_SEED, scriptedNode, signedListing, writeConfig } from './helpers/listing-publish-world.mjs';
 import { privateModule } from './helpers/private-module.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
 
 const { CERT_RENEWAL_MARGIN_DAYS, doctorExitCode, keyFailure, renderDoctorReport, runDoctor } = await import('../src/cli/doctor.mjs');
@@ -49,7 +50,7 @@ const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
 const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
-  'listing', 'readiness', 'served-certificate', 'signed-discovery'];
+  'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
 const SECRET_TEXT = /PRIVATE KEY|BEGIN CERTIFICATE|mnemonic|TEST mnemonic seed/;
@@ -112,6 +113,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
   assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
     'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
+    runtimeSupported(process.version) ? 'NOT-APPLICABLE-YET journals_not_initialized' : 'NOT-RUN runtime_unsupported',
     'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
   assert.equal(run.passed, false);
   assert.equal(doctorExitCode(run.passed), 1);
@@ -130,7 +132,7 @@ test('doctor passes every preflight check against the reviewed endpoint and buil
   assert.equal(run.check('balance').status, 'PASS');
   assert.equal(run.passed, runtimeSupported(process.version));
   if (run.passed) assert.equal(doctorExitCode(run.passed), 0);
-  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'served-certificate', 'signed-discovery'].includes(check.name)));
+  assert.ok(run.context.checks.filter((check) => check.status === 'NOT-APPLICABLE-YET').every((check) => ['tls', 'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'].includes(check.name)));
 });
 
 test('doctor reports the operation guard off as a failed check and exits 1', async (t) => {
@@ -277,6 +279,14 @@ test('doctor projects unverified, drift and timeout qualification failures disti
       const world = await doctorWorld(t, patch);
       const run = await doctor(world, { node: doctorNode(answers), nowMs: RECORD_NOW_MS });
       assert.equal(shown(run.check('node-qualification')), expected);
+    });
+  }
+  for (const [name, daysLeft, expected, evidence] of [['eight days before the record ends', 8, 'PASS', undefined],
+    ['seven days before the record ends', 7, 'PASS deployment_record_near_expiry', { daysLeft: 7 }], ['on the record\'s last day', 0, 'PASS deployment_record_near_expiry', { daysLeft: 0 }]]) {
+    await t.test(name, async (t) => {
+      const run = await doctor(await doctorWorld(t, { rpcUrl: RECORD_ENDPOINT }), { nowMs: DEPLOYMENT_OBSERVED_AT + (30 - daysLeft) * 86_400_000 });
+      const check = run.check('node-qualification');
+      assert.deepEqual([shown(check), check.evidence], [expected, evidence]);
     });
   }
   // A copy of the package's source and records whose node_modules links every dependency the checkout resolves (the package's
@@ -534,7 +544,7 @@ test('doctor refuses absent, symlinked, nonregular, oversized, unparsable, incom
       const run = await doctor(world, { node });
       assert.equal(shown(run.check('config')), expected);
       assert.equal(shown(run.check('seller-key')), 'PASS', 'the key check reads its fixed path');
-      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness'].map(() => 'NOT-RUN config_unavailable'));
+      assert.deepEqual([...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map((check) => shown(run.check(check))), [...NODE_CHECKS, 'tls', 'listing', 'readiness', 'wallet-journals'].map(() => 'NOT-RUN config_unavailable'));
       assert.deepEqual(node.calls, []);
     });
   }
@@ -646,7 +656,7 @@ test('doctor shows bounded cleanup, capacity and suspension results after TLS an
   assert.deepEqual(run.context.localReadinessCauses.map((item) => item.kind), ['cleanup', 'allocation', 'suspension']);
   assert.ok(Object.isFrozen(run.context.localReadinessCauses) && run.context.localReadinessCauses.every(Object.isFrozen));
   assert.doesNotMatch(run.output, STORED_TEXT);
-  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}served-certificate: /, 'the rows sit under the readiness line, before the running checks');
+  assert.match(run.output, /\nreadiness: [^\n]*\n(?: {2}item: [^\n]*\n){3}wallet-journals: [^\n]*\nserved-certificate: /, 'the rows sit under the readiness line, before the wallet journals and the running checks');
 });
 
 test('doctor reads transport reports before and after init with zero signatures, writes and locks', async (t) => {
@@ -770,12 +780,13 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
     await limited(over, 'cleanup');
   });
   const allocations = (count) => (live) => { for (let index = 1; index <= count; index += 1) admittedAllocation(live, index); };
+  const readCapacity = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
   await t.test('capacity rows', async (t) => {
     const full = await storeWorld(t, allocations(32));
-    assert.equal(readSellerCapacityReport(full.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }).allocations.length, 32);
+    assert.equal(readCapacity(full).allocations.length, 32);
     assert.equal(shown((await readinessAt(full)).check('readiness')), 'PASS');
     const over = await storeWorld(t, allocations(33));
-    assert.deepEqual(readSellerCapacityReport(over.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }), { status: 'report-limit', reason: null });
+    assert.deepEqual(readCapacity(over), { status: 'report-limit', reason: null });
     await limited(over, 'allocation');
   });
   await t.test('capacity bytes', async (t) => {
@@ -786,10 +797,9 @@ test('each readiness helper and the suspension projection refuse a thirty-third 
       live.admit(jobId);
       live.db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, 'TEST-allocation', 'live', 1, ?)").run(jobId, JSON.stringify({ slots: {} }));
     });
-    const read = (world) => { Date.now = () => RECORD_NOW_MS; try { return readSellerCapacityReport(world.dataDirectory, { maxRecords: DEFAULT_MAX_RECORDS }); } finally { Date.now = REAL_NOW; } };
-    assert.equal(read(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
+    assert.equal(readCapacity(await report(MAX_REPORT_BYTES - fixed)).status, 'ok');
     const over = await report(MAX_REPORT_BYTES - fixed + 1);
-    assert.equal(read(over).status, 'report-limit');
+    assert.equal(readCapacity(over).status, 'report-limit');
     await limited(over, 'allocation');
   });
   await t.test('suspension items', async (t) => {

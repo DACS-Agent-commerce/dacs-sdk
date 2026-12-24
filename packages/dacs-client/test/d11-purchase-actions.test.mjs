@@ -154,7 +154,7 @@ function settledWorld(t) {
   const chain = { network: 'testnet', pinnedIdentity: chainIdentity, rpcOrigin: 'https://rpc.invalid', evidenceMode: 'TEST-stub',
     networkIdentity: async () => ({ identity: chainIdentity, mode: 'public-chain-read' }),
     observeTransfer: async txHash => ({ status: 'included', payer: w.wallet, payee, amountOs: '1000000000', blockNumber: 10, txHash }),
-    getTransaction: async txHash => ({ hash: txHash, status: 'confirmed', blockNumber: 10, content: { from: w.wallet, nonce: 7 } }) };
+    getTransaction: async txHash => ({ hash: txHash, status: 'confirmed', blockNumber: 10, content: { from: w.wallet, from_ed25519_address: w.wallet, nonce: 7 } }) };
   const protocol = { ...createProtocolPurchases({ db: w.db, ops: w.ops, coordinates: w.coordinates, store: w.store,
     fetchImpl: async (...args) => { effects.push(args); throw new Error('TEST-no-network'); } }), available: true };
   const service = createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, store: w.store, chain, protocol,

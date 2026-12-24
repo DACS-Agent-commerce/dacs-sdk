@@ -49,7 +49,7 @@ const isEffectEvent = (event) => event === 'sign' || event === 'node:confirmTx' 
 test('the seller session host world starts with explicit receipt fee ceilings and the host refuses a world that omits them', async (t) => {
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const world = await createSellerSessionHostWorld(t, { readDeploymentEvidence });
-  assert.deepEqual(Object.keys(world).sort(), ['addReply', 'authorityCalibration', 'close', 'driver', 'holdAuthority', 'job', 'listing', 'node', 'payShared', 'port', 'renewBuyer',
+  assert.deepEqual(Object.keys(world).sort(), ['addReply', 'authorityCalibration', 'close', 'contestSettlement', 'driver', 'holdAuthority', 'job', 'listing', 'node', 'payShared', 'port', 'renewBuyer',
     'replaceJobOwner', 'replaceK1Revision', 'replaceSignedJobRevision', 'reservationCount', 'secondJob', 'settlementRow', 'signer', 'startAnother', 'stopHost', 'trace', 'url', 'withdrawBuyer']);
   assert.equal(isSellerWalletSession(world.port), true, 'the host was given the registered production port');
   const events = world.trace.events();
@@ -69,7 +69,7 @@ test('the seller session host world starts with explicit receipt fee ceilings an
   assert.deepEqual(trace.events(), [], 'the world\'s cleanup ran to its end and released the node');
 });
 
-test('over the real session a qualified publish passes the node gate and the one resend reaches its own check', async (t) => {
+test('over the real session a qualified publish passes the node gate and a resend that is due reaches its own check', async (t) => {
   const { world, listing } = await entryWorld(t);
   const evidence = await world.options.readDeploymentEvidence({});
   assert.deepEqual(Object.keys(evidence).sort(), EVIDENCE_KEYS, 'the shipped build evidence has the eight keys');

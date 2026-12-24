@@ -8,7 +8,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { world, purchase, PUBLIC_ENDPOINT, JOB } from './helpers/wire-client-fixture.mjs';
 import { committedPurchase } from './helpers/wire-committed-purchase.mjs';
 // Loaded once the fixture installed the admission hook: their static imports would otherwise load client modules before it.
-import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
+import { BUYER, COMMITMENT_ADDRESS, FIRST_OBSERVATION_MS, INACTIVE_DOMAIN, LISTING, commitmentFixtureNode, executedAnswer, PINS, retainedPurchase, SELLER, signedCreate, signedRecord } from './helpers/commitment-fixture-node.mjs';
 
 const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
 const { createCommitmentReceiptReader } = await import('../src/dacs/commitment-receipt-reader.mjs');
@@ -72,6 +72,13 @@ test('the production reader answers valid for the same offered receipt on two di
   assert.deepEqual(r.node.sites(), FULL_CHECK, 'the second call reads the chain again');
 });
 
+test('a receipt observed by a clock behind its block is valid', async () => {
+  const r = await readerWorld(), behind = r.offered.anchorReceipt.blockRef.timestamp - 600_000;
+  r.clock.now = behind;
+  assert.equal(await r.reader(altered(r.offered, (o) => { observedAt(o.anchorReceipt, behind); }), CHAIN), 'valid');
+  assert.deepEqual(r.node.sites(), FULL_CHECK);
+});
+
 test('regression coverage: invalid is continuation_commitment_invalid and indeterminate is commitment_unverified 503', async (t) => {
   const { validReceipt } = await import('./helpers/wire-client-fixture.mjs');
   const answering = (verdict) => Object.assign(async () => verdict, { chainIdentity: validReceipt.chainIdentity });
@@ -91,10 +98,8 @@ test('the reader\'s chainIdentity comes from the source capability; regression c
 test('each independently altered receipt time, block, native address, transaction reference, record hash, writer or chain is refused at its own direct reader or adapter check', async (t) => {
   const r = await readerWorld();
   const otherAddress = `stor-${'9'.repeat(40)}`, otherHash = 'c'.repeat(64);
-  const block = r.offered.anchorReceipt.blockRef;
   const cases = [
     ['a malformed receipt time', (o) => { o.anchorReceipt.observedAt = 'TEST-time'; }, []],
-    ['a receipt time before the containing block', (o) => { observedAt(o.anchorReceipt, block.timestamp - 1); }, FULL_CHECK],
     ['another block hash', (o) => { o.anchorReceipt.blockRef.id = 'b'.repeat(64); }, FULL_CHECK],
     ['another block height', (o) => { o.anchorReceipt.blockRef.height = '8'; }, FULL_CHECK],
     ['another native address', (o) => { o.nativeAddress = otherAddress; o.anchorReceipt.nativeAddress = otherAddress; o.anchorTxRef.address = otherAddress; }, []],
@@ -119,9 +124,9 @@ test('each independently altered receipt time, block, native address, transactio
   });
   await t.test('an executed transaction from another writer at the adapter', async () => {
     const forged = signedCreate(r.node.record, { writer: BUYER });
-    r.node.facts.tx = { ...forged, hash: r.node.projection.hash, status: 'confirmed', blockNumber: 7 };
+    r.node.facts.tx = executedAnswer({ ...forged, hash: r.node.projection.hash });
     r.node.trace.length = 0;
-    try { assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate'); } finally { r.node.facts.tx = { ...structuredClone(r.node.projection), status: 'confirmed', blockNumber: 7 }; }
+    try { assert.equal(await r.reader(r.offered, CHAIN), 'indeterminate'); } finally { r.node.facts.tx = executedAnswer(r.node.projection); }
     assert.deepEqual(r.node.sites(), ['storage', 'getTxByHash']);
   });
 });
@@ -260,13 +265,13 @@ test('an unrelated node transaction, invalid signature or hash, unconfirmed bloc
     artifact: offered.record, expectedWriter: SELLER.claim, artifactKind: 'FinalityCommitmentRecord', signedProjection: projection });
   const node = await commitmentFixtureNode({ record }), offered = await node.offer();
   await t.test('an unrelated transaction the node returns', async () => {
-    node.facts.tx = { ...signedCreate(await signedRecord({ createdAt: 9 })), status: 'confirmed', blockNumber: 7 };
-    try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
+    node.facts.tx = executedAnswer(signedCreate(await signedRecord({ createdAt: 9 })));
+    try { assert.deepEqual(await checkOf(node, offered), { verdict: 'indeterminate' }); } finally { node.facts.tx = executedAnswer(node.projection); }
   });
   await t.test('an invalid signature', async () => {
     const forged = { ...structuredClone(node.projection), signature: { type: 'ed25519', data: `0x${'00'.repeat(64)}` } };
-    node.facts.tx = { ...forged, status: 'confirmed', blockNumber: 7 };
-    try { assert.deepEqual(await checkOf(node, offered, forged), { verdict: 'indeterminate' }); } finally { node.facts.tx = { ...structuredClone(node.projection), status: 'confirmed', blockNumber: 7 }; }
+    node.facts.tx = executedAnswer(forged);
+    try { assert.deepEqual(await checkOf(node, offered, forged), { verdict: 'indeterminate' }); } finally { node.facts.tx = executedAnswer(node.projection); }
   });
   await t.test('a hash that is not of the signed bytes', async () => {
     const changed = { ...structuredClone(node.projection), content: { ...structuredClone(node.projection.content), amount: 1 } };

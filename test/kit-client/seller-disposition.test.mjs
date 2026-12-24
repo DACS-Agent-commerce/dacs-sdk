@@ -489,7 +489,7 @@ test('Policy mode: the first purchase has six CREATEs of five kinds and one paym
   assert.deepEqual(byRole(created.map((create) => checkpointOf(create, parties))), byRole(PURCHASE_CREATE_CHECKPOINTS['delivery-ready']));
   assert.deepEqual(paymentsSince(before, after), [run.outcome.paymentHash]);
   const payment = (await nodeRead(node, 'getTxByHash', { hash: run.outcome.paymentHash })).content;
-  assert.deepEqual([payment.type, payment.from, payment.to, payment.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), String(credit.priceOs)]);
+  assert.deepEqual([payment.type, payment.from, payment.to, payment.amount], ['native', buyerIdentity.address, addressForClaim(sellerClaim), Number(credit.priceOs)]);
 
   // The commitment's block time lies between the Agreement's generatedAt and now plus the allowed clock skew.
   const createOf = (kind) => created.find((create) => create.artifactKind === kind);

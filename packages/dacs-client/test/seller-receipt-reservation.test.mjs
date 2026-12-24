@@ -8,7 +8,8 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { receiptWorld, osText, EXACT_SUM_OS, PRICE_OS, PAY_FEE_OS, ANCHOR_FEE_OS, NETWORK_FEE_OS } from './helpers/seller-receipt-reservation-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
-const { assertWithinFeeCeiling } = await import('../src/public-admission.mjs');
+const { assertWithinFeeCeiling, paymentFeeAllowanceOs } = await import('../src/public-admission.mjs');
+const { registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { paymentFeeCeilingOs, OperationError, createProtocolPurchases, createSqlitePurchaseStore } = await import('../src/index.mjs');
 
 const REFUSED = 'seller_receipt_reservation_insufficient';
@@ -130,6 +131,7 @@ test('a network fee read that fails at the wallet guard leaves the guard unissue
   assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 0, signatures: 0 });
 });
 
+// Regression coverage: the seller receipt check that was there before the purchase total.
 test('a missing, malformed or differently bound seller receipt refuses before any payment request or signature', async (t) => {
   const wrongHash = 'e'.repeat(64);
   for (const [label, receipt, kept] of [
@@ -445,8 +447,8 @@ test('a restart after guard issuance never grants another payment', async (t) =>
   assert.deepEqual(paymentEffects(world), { payloads: 1, guards: 1, signatures: 1 });
 });
 
-test('the saved purchase gives the fee limit its payment handoff carries, before the handoff and after a restart', async (t) => {
-  for (const [charge, limit] of [[9n, '9000000000'], [2n, '16000000000'], [17n, '1000000000']]) {
+test('the payment handoff carries the fee limit that is left', async (t) => {
+  for (const [charge, limit, allowance] of [[9n, '9000000000', '8000000000'], [2n, '16000000000', '15000000000'], [17n, '1000000000', '0']]) {
     const world = await purchaseAt(t, charge * DEM, { fee: DEM });
     assert.equal(paymentFeeCeilingOs(world.get(), osText(CEILING)), limit);
     world.restart();
@@ -454,6 +456,7 @@ test('the saved purchase gives the fee limit its payment handoff carries, before
     const handoff = await assertPaid(world);
     assert.equal(handoff.paymentFeeCeilingOs, limit);
     assert.equal(paymentFeeCeilingOs(handoff.operation, osText(CEILING)), limit);
+    assert.equal(paymentFeeAllowanceOs(handoff.operation, osText(CEILING)), allowance);
   }
 });
 
@@ -492,13 +495,13 @@ test('the CREATE bridge reserves storage and the quoted payment before signing a
     let reads = 0, signatures = 0, sends = 0;
     const quoted = 7_500_000_000n;
     world.hooks.networkFee = async () => { reads++; return quoted; };
-    world.hooks.bridge = { async anchor(intent, limit) {
+    world.hooks.bridge = registerCreatePath({}, { async anchor(intent, _claim, limit) {
       assert.equal(intent.artifactKind, 'Agreement');
       if (quoted + increase > BigInt(limit)) return { status: 'rejected', code: 'write-fee-cap' };
       signatures++;
       sends++;
       return { status: 'native-read-visible' };
-    } };
+    } });
     const result = await world.commit();
     assert.equal(reads, 1);
     if (increase) {

@@ -145,7 +145,7 @@ function assertSigningInput(input) {
 }
 
 // The Listing seller.json describes, signed with the installed key custody, and its storage CREATE on the approved TP-1 chain,
-// hashed over its content and signed by the same key.
+// hashed over its content in the member order the kit's wallet signs and signed by the same key.
 async function signHeldListing(input) {
   assertSigningInput(input);
   const { dataDirectory, presentedAt, sessionNonce, listingVersion, notBefore, notAfter, expectedSizeBytes, createNonce, timestamp } = input;
@@ -169,10 +169,13 @@ async function signHeldListing(input) {
     const logicalAddress = logicalListingAddress(listing), programName = logicalToStorageProgramName(logicalAddress);
     const signedTransaction = buildStorageProgramCreatePayload({ from: address, storageAddress: deriveStorageAddress(address, programName, createNonce), programName,
       logicalAddress, signedListing: listing, nonce: createNonce, timestamp });
-    const { content } = signedTransaction;
-    Object.assign(content, { from_ed25519_address: address, network: record.network, chainIdentity: record.chainIdentity });
-    content.data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)),
+    const { type, from, to, data, nonce } = signedTransaction.content;
+    data[1].metadata = { logicalAddress, artifactKind: 'Listing', contentHash: contentHash(listing), envelopeHash: sha256Hex(canonicalize(listing)),
       networkBinding: { network: record.network, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion } };
+    const content = { amount: '0', chainIdentity: record.chainIdentity, data, from, from_ed25519_address: address, network: record.network, nonce, timestamp, to,
+      transaction_fee: { network_fee: '0', rpc_fee: '0', additional_fee: '0' }, type,
+      gcr_edits: [{ type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }], reference_block: 0 };
+    signedTransaction.content = content;
     signedTransaction.hash = sha256Hex(JSON.stringify(content));
     signedTransaction.signature = { type: 'ed25519', data: `0x${sign(signedTransaction.hash).toString('hex')}` };
     return { listing, signedTransaction, claim };

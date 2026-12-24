@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
@@ -56,8 +57,10 @@ const retainedReads={
 };
 async function signedFailureWorld(code='broadcast_rejected'){
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
- w.source.binding=async()=>({disposition:code==='broadcast_rejected'?'absent':'pending'});
+ w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
+ countTries(w.source);
+ const {use}=releaseUsedNumbers(w);
  w.controls.request=async request=>{
   const signedTransaction=await signSdkCreate(request.transaction),hash=signedTransaction.hash;
   await w.journal.put(`demo/wallet/${request.jobId}`,{stage:'broadcast-started',hash,signedTransaction});
@@ -66,26 +69,32 @@ async function signedFailureWorld(code='broadcast_rejected'){
  };
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
- return {...w,key,input:row.input,resends};
+ return {...w,use,key,input:row.input,resends};
 }
-for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once, never signed again, and stays rejected through ${method}, retries and reopened anchors`,async()=>{
+// The next write waits for the lost one, and is asked for at the next number once another transaction used the lost one's.
+async function nextWriteWaitsForRelease(w){
+ await assert.rejects(w.publish(w.open(),JOBS[1]),{code:'indeterminate',message:/requires readback \(pending\)/});
+ assert.equal(w.captured.length,1);
+ w.use(1);
+ assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
+ assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[1,2]);assert.equal(w.resends.length,1);
+}
+for(const [method,read] of Object.entries(retainedReads))test(`a rejected signed CREATE is sent again once until the next try is due, never signed again, and holds the next write through ${method}, retries and reopened anchors until its number is used`,async()=>{
  const w=await signedFailureWorld();
  for(let i=0;i<3;i++){
   const result=await read(w.open(),w.input);
-  assert.equal(result.status,'rejected');assert.match(result.reason,/broadcast_rejected/);assert.equal(result.noResend,true);
+  assert.equal(result.status,'indeterminate');assert.match(result.reason,/\(pending: /);assert.equal(result.noResend,true);
   assert.equal((await w.journal.get(w.key)).stage,'rejected');
  }
  assert.equal(w.captured.length,1);
  assert.deepEqual(w.resends,[(await w.sourceJournal.get(`source/${JOBS[0]}`)).signedTransaction]);
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
- assert.equal(w.captured.length,2);assert.equal(w.resends.length,1);
+ await nextWriteWaitsForRelease(w);
 });
-test('a rejection promoted by an older retained read can release its wallet lane',async()=>{
+test('a rejection promoted by an older retained read releases its wallet lane by the same proof',async()=>{
  const w=await signedFailureWorld(),row=await w.journal.get(w.key);
  await w.journal.put(w.key,{...row,stage:'issued',hash:(await w.sourceJournal.get(`source/${JOBS[0]}`)).hash});
- for(const read of Object.values(retainedReads))assert.equal((await read(w.open(),w.input)).status,'rejected');
- assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');
- assert.equal(w.captured.length,2);assert.equal(w.resends.length,1);
+ for(const read of Object.values(retainedReads))assert.equal((await read(w.open(),w.input)).status,'indeterminate');
+ await nextWriteWaitsForRelease(w);
 });
 for(const [method,read] of Object.entries(retainedReads))test(`an ambiguous signed CREATE remains fenced after ${method} and restart`,async()=>{
  const w=await signedFailureWorld('internal_error');
@@ -99,7 +108,7 @@ for(const method of ['read','readRetained'])test(`${method} with resend:false on
  for(let i=0;i<3;i++)assert.equal((await w.open()[method](w.input,{resend:false})).status,'indeterminate');
  assert.equal(w.resends.length,0);assert.equal(w.captured.length,1);assert.equal(await w.journal.get(`demo/recovery/${hash}`),null);
 });
-for(const method of ['read','readRetained'])test(`a passive ${method} does not use up the one authorized resend`,async()=>{
+for(const method of ['read','readRetained'])test(`a passive ${method} does not use up the authorized resend`,async()=>{
  const w=await signedFailureWorld('internal_error');
  await w.open()[method](w.input,{resend:false});assert.equal(w.resends.length,0);
  await w.open()[method](w.input,RESEND);await w.open()[method](w.input,RESEND);
@@ -114,8 +123,9 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'});
  let requested,finish,bindingCalls=0,resends=0;
  const inWallet=new Promise(resolve=>requested=resolve),answer=new Promise(resolve=>finish=resolve);
- w.source.binding=async()=>{bindingCalls++;return {disposition:'absent'};};
+ w.source.binding=async()=>{bindingCalls++;return {disposition:'pending'};};
  w.source.recoverStorageWrite=async()=>{resends++;};
+ const {use}=releaseUsedNumbers(w);
  w.controls.request=async request=>{
   const signedTransaction=structuredClone(request.transaction),hash=core.sha256Hex(JSON.stringify(signedTransaction.content));
   signedTransaction.hash=hash;signedTransaction.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(hash)).toString('hex')};
@@ -131,8 +141,9 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  await new Promise(resolve=>setImmediate(resolve));
  const callsWhilePending=bindingCalls;finish();
  await publication;const result=await observation;
- assert.equal(callsWhilePending,0);assert.equal(result.status,'rejected');assert.equal(resends,1);
+ assert.equal(callsWhilePending,0);assert.equal(result.status,'indeterminate');assert.equal(resends,1);
  assert.equal((await w.journal.get(key)).stage,'rejected');
+ use(1);
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'indeterminate');assert.equal(w.captured.length,2);
 });
 // The lane is held from the reservation scan until the intent is stored, and released while the operator decides; a writer that
@@ -163,6 +174,7 @@ test('retained readback never resends through an unqualified deployment; qualifi
  const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
+ countTries(w.source);
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
  const signedTransaction=await signSdkCreate(row.transaction);
@@ -176,7 +188,7 @@ test('retained readback never resends through an unqualified deployment; qualifi
  w.controls.qualify=qualified;
  assert.equal((await w.open().readRetained(retainedInput,RESEND)).status,'indeterminate');
  for(let i=0;i<3;i++)await w.open().readRetained(retainedInput,RESEND);
- assert.deepEqual(resends,[signedTransaction],'at most one resend, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
+ assert.deepEqual(resends,[signedTransaction],'one resend until the next try is due, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
 });
 
 test('RPC submission and absence envelopes require exact fields and matching transaction hashes',()=>{
@@ -221,21 +233,52 @@ test('a node that is not a staked validator answers a definite refusal, never an
 });
 test('a not-found lookup proves absence only once the node searched through the last block that could execute the write',()=>{
  const status={result:200,response:{state:'unknown'},require_reply:false,extra:''},R=100;
+ const currentStatus=(checkedThroughBlock)=>({result:404,response:{state:'unknown',checkedThroughBlock},extra:{reason:'not_found'},require_reply:false});
  const notFound=(extra)=>({result:404,response:null,require_reply:false,extra});
- assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+2}),R),true);
+ const txAbsent=notFound({reason:'not_found',checkedThroughBlock:R+2});
+ const olderTxAbsent={result:400,response:'error',require_reply:false,extra:null};
+ assert.equal(storageWriteAbsent(status,txAbsent,R),true);
  assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:R+50}),R),true);
- for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1])
+ assert.equal(storageWriteAbsent({...status,extra:null},txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+50),txAbsent,R),true);
+ assert.equal(storageWriteAbsent(currentStatus(R+2),olderTxAbsent,R),true);
+ for(const through of [R+1,R,0,-1,R+2.5,'102',null,Number.MAX_SAFE_INTEGER+1]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:through}),R),false,String(through));
- for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER])
+  assert.equal(storageWriteAbsent(currentStatus(through),txAbsent,R),false,`status:${String(through)}`);
+  assert.equal(storageWriteAbsent(currentStatus(through),olderTxAbsent,R),false,`older-tx-status:${String(through)}`);
+ }
+ for(const reference of [undefined,null,-1,1.5,'100',Number.MAX_SAFE_INTEGER]){
   assert.equal(storageWriteAbsent(status,notFound({reason:'not_found',checkedThroughBlock:Number.MAX_SAFE_INTEGER}),reference),false,String(reference));
+  assert.equal(storageWriteAbsent(currentStatus(Number.MAX_SAFE_INTEGER),txAbsent,reference),false,`status-ref:${String(reference)}`);
+ }
+ for(const badStatus of [
+  {...currentStatus(R+2),unexpected:true},
+  currentStatus(String(R+2)),
+  currentStatus(-1),
+  {...currentStatus(R+2),extra:{reason:'other'}},
+  {result:200,response:{state:'unknown',checkedThroughBlock:R+2},extra:'',require_reply:false},
+  {result:404,response:null,extra:{reason:'not_found'},require_reply:false},
+ ]){
+  assert.equal(storageWriteAbsent(badStatus,txAbsent,R),false,JSON.stringify(badStatus));
+  assert.equal(storageWriteAbsent(badStatus,olderTxAbsent,R),false,JSON.stringify(badStatus));
+ }
  for(const answer of [notFound({reason:'not_found'}),notFound({checkedThroughBlock:R+2}),notFound({reason:'not_found',checkedThroughBlock:R+2,extra:1}),notFound({reason:'missing',checkedThroughBlock:R+2}),
   notFound(null),{...notFound({reason:'not_found',checkedThroughBlock:R+2}),response:'error'},{...notFound({reason:'not_found',checkedThroughBlock:R+2}),result:400},
   {...notFound({reason:'not_found',checkedThroughBlock:R+2}),require_reply:true},{result:500,response:null,require_reply:false,extra:{reason:'lookup_failed',error:'TEST'}},
   {result:500,response:null,require_reply:false,extra:{reason:'not_found',checkedThroughBlock:R+2}}])
   assert.equal(storageWriteAbsent(status,answer,R),false,JSON.stringify(answer));
- assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},notFound({reason:'not_found',checkedThroughBlock:R+2}),R),false);
+ assert.equal(storageWriteAbsent({...status,response:{state:'pending'}},txAbsent,R),false);
  // The node 61b8e75 answer keeps its reading, with or without a kept reference block.
- for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,{result:400,response:'error',require_reply:false,extra:null},reference),true);
+ for(const reference of [R,undefined])assert.equal(storageWriteAbsent(status,olderTxAbsent,reference),true);
+ // A write absent across two current misses below R+2 and then confirmed on the third check is never marked absent.
+ const sequence=[
+  [currentStatus(R),notFound({reason:'not_found',checkedThroughBlock:R})],
+  [currentStatus(R+1),notFound({reason:'not_found',checkedThroughBlock:R+1})],
+  [{result:200,response:{state:'included',blockNumber:R+2},require_reply:false,extra:null},{result:200,response:{hash:'a'.repeat(64),status:'confirmed',blockNumber:R+2},require_reply:false,extra:null}],
+ ];
+ assert.deepEqual(sequence.map(([s,tx])=>storageWriteAbsent(s,tx,R)),[false,false,false]);
+ assert.equal(sequence[2][0].response.state,'included');
 });
 test('confirmation envelopes reject incomplete or malformed node signatures and confirmation projections',()=>{
  const response={data:{valid:true,reference_block:1,message:'ok',gas_operation:null,transaction:{}},signature:{type:'ed25519',data:'0x'+'a'.repeat(128)},rpc_public_key:{type:'ed25519',data:'0x'+'b'.repeat(64)}};
@@ -376,6 +419,28 @@ test('operator refusal is stable across publication and both read methods after 
  assert.equal(w.captured.length,1);
 });
 
+test('the Listing history counts the replacement and not the released CREATE',async()=>{
+ const {readListingCreateHistory}=await import('../src/cli/seller-composition.mjs');
+ const address=`0x${'a'.repeat(64)}`,logicalAddress='dacs1:listing:TEST-listing:1',lane='devnet/native-wallet/TEST';
+ const create=nonce=>{
+  const content={type:'storageProgram',from:address,nonce,data:['storageProgram',{operation:'CREATE_STORAGE_PROGRAM',metadata:{logicalAddress,artifactKind:'Listing'}}]};
+  return {hash:core.sha256Hex(JSON.stringify(content)),content};
+ };
+ const signed=(tx,operationId)=>{
+  const bytes=Buffer.from(JSON.stringify(tx)),record={operationId,lane,artifactHash:core.sha256Hex(bytes),bytes:bytes.toString('base64'),passId:'TEST-pass',state:'signed'};
+  return [`eb/${encodeURIComponent(lane)}/${record.artifactHash}/TEST-pass/signed`,record];
+ };
+ const lost=create(1),replacement=create(2),history=[signed(lost,'demo/artifact/TEST'),signed(replacement,`demo/replacement/${lost.hash}`)];
+ const kept=(tx,fields)=>[`devnet/native-transfer/${tx.hash}`,{hash:tx.hash,nonce:tx.content.nonce,signedTransaction:tx,...fields}];
+ const sent=kept(replacement,{stage:'broadcast-accepted',storageWriteSubmission:'accepted',storageWriteSubmissionProfile:'hash-or-validator-relay/v3'});
+ const releasedRow=kept(lost,{stage:'failed',failure:{supersededByHash:'b'.repeat(64),blockNumber:7}});
+ const read=rows=>readListingCreateHistory({transport:{journal:{entries:async()=>rows}},address,logicalAddress});
+ const found=await read([...history,releasedRow,sent,[lane,sent[1]]]);
+ assert.deepEqual([found.signed.tx,found.signed.operationId,found.records.length,found.submission],[replacement,`demo/replacement/${lost.hash}`,1,'accepted']);
+ assert.deepEqual(await read([history[0],releasedRow]),{signed:null,records:[],submission:null},'a released CREATE alone is no publication');
+ for(const failure of [undefined,{withheld:true}])await assert.rejects(read([...history,kept(lost,{stage:'failed',failure}),sent,[lane,sent[1]]]),{code:'listing_publication_unresolved',detail:'history-unavailable'},'two CREATEs of which none is released');
+});
+
 // A signed CREATE the node accepted but has not included: the seller's intent row holds no hash, and only the source journal
 // retains the exact signed bytes. `counts` and `resends` log every RPC effect signature and every recovery send.
 async function pendingAcceptedWorld(){
@@ -383,6 +448,7 @@ async function pendingAcceptedWorld(){
  const w=await anchorFixture({signRpc:async()=>{counts.rpcSignatures++;return 'rpc-auth';}});
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{counts.recoveries++;resends.push(structuredClone(signedTransaction));return {};};
+ countTries(w.source);
  w.controls.request=async request=>{
   const signedTransaction=await signSdkCreate(request.transaction);
   await w.sourceJournal.put(`source/${request.jobId}`,{stage:'signed',hash:signedTransaction.hash,signedTransaction});
@@ -470,7 +536,8 @@ test('native passive read and readRetained never recover a pending accepted CREA
  // A reopened anchor over the same journals reads the same way.
  assert.equal((await w.open().readRetained({...w.retainedInput,fresh:true},PASSIVE)).status,'indeterminate');
  noEffects(w);
- // The explicitly authorized control resends the retained bytes once, through the same journals.
+ // The explicitly authorized control resends the retained bytes once until the next try is due, through the same journals.
+ countTries(w.source);
  await w.journal.rows.delete(recoveryKey);
  const active=w.open();
  for(let reads=0;reads<2;reads++)await active.readRetained(w.retainedInput,{resend:true,authorizeResend:async()=>true});

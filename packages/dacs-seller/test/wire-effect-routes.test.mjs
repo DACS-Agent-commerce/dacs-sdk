@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import DatabaseSync from 'better-sqlite3';
 import { NO_EFFECT_ERRORS, SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
 import { NOW, testWallet } from './helpers/protocol-fixture.mjs';
-import { BUYER as WORLD_BUYER, DELIVERED, HELD, LISTING, answeredStatus, PIN as WORLD_PIN, SELLER as WORLD_SELLER, completions, continuingWorld, derive, identityBody, jobFor, operationOf, proposalFor, proposeJob, reconcilingWith, SESSION, vetRef, world as routeWorld } from './helpers/wire-routes-world.mjs';
+import { BUYER as WORLD_BUYER, DELIVERED, HELD, LISTING, answeredStatus, PIN as WORLD_PIN, SELLER as WORLD_SELLER, completions, continuingWorld, derive, identityBody, jobFor, operationOf, proposalFor, proposeJob, reconcilingWith, MAX_SIGNED_LIFETIME_MS, SESSION, vetRef, world as routeWorld } from './helpers/wire-routes-world.mjs';
 import { PAYMENT_TX, fixturePaymentWorld } from './helpers/wire-payment-fixture.mjs';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { canonicalize, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement, sha256Hex } from '@kynesyslabs/dacs';
@@ -16,6 +16,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, inspectWireOperation } from '@kynesysl
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerHttpHandler, endWireAttempt } from '../src/dacs/seller-http.mjs';
+import { refuseResume } from '../src/dacs/explicit-resume.mjs';
 import { SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { BUYER, JOB, JOB2, PIN, SELLER, T0, accountingFixture, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
@@ -482,6 +483,127 @@ for (const route of ['proposals', 'commitments', 'commitmentSignature', 'payment
   });
 }
 
+test('a payment accepted before its request expired is finished, stored and answered unsigned; a commitment stops at its next check', async t => {
+  for (const [route, entry] of [['payments', 'submitPayment'], ['commitments', 'commit']]) {
+    const w = await continuingWorld(t), paid = route === 'payments', run = w.agent[entry];
+    w.agent[entry] = async (body, { transport }) => {
+      lapse(w, MAX_SIGNED_LIFETIME_MS + 1);
+      transport.check();
+      return run(body);
+    };
+    const answer = await w.request(PATHS[route]);
+    assert.deepEqual([answer.status, answer.body.error, answer.signed], paid ? [408, 'peer_expired', false] : [503, 'operation_uncertain', true], route);
+    assert.equal(operationOf(w, w.jobId, PATHS[route]).state, paid ? 'completed' : 'pending', route);
+    w.agent[entry] = run;
+    const next = await w.request(PATHS[route]);
+    assert.deepEqual([next.status, next.body.error, next.signed], paid ? [200, undefined, true] : [503, 'seller_effect_pending', true], route);
+    assert.equal(paid ? w.agent.calls.payments : w.agent.calls.commits, paid ? 1 : 0, route);
+  }
+});
+
+// Runs one request signed now, whose life ends at the `at`th reading of the wire's clock, and sets the clock back afterwards; returns its
+// answer and whether it came to that.
+const expiringAtReading = async (w, path, at) => {
+  const signed = await w.buyerWire.signRequest(path, w.bodyFor(path), { jobId: w.jobId, agreementHash: w.agreementHash });
+  const { time: from } = w.state;
+  let time = from, readings = 0;
+  Object.defineProperty(w.state, 'time', { configurable: true, get: () => { if (++readings === at) time += MAX_SIGNED_LIFETIME_MS + 1; return time; } });
+  try { return { answer: await w.send(path, signed), expired: readings >= at }; } finally { Object.defineProperty(w.state, 'time', { configurable: true, writable: true, value: from }); }
+};
+test('a request that expires during its recovery is refused before its attempt is taken; after that a payment is recovered as live work and a commitment is not', async t => {
+  for (const route of ['payments', 'commitments']) {
+    const w = await continuingWorld(t), answers = { refused: [], taken: [] };
+    let live;
+    w.agent.reconcileTransport = async ({ transport }) => {
+      const claim = transport.claim();
+      ({ live } = claim);
+      claim.check();
+      if (live) await transport.settle({ disposition: 'progress', status: 200, value: HELD, settle: true, retry: true });
+    };
+    await leaveOpen(w, () => w.request(PATHS[route]));
+    lapse(w);
+    for (let at = 1; ; at++) {
+      live = undefined;
+      const { answer, expired } = await expiringAtReading(w, PATHS[route], at);
+      if (!expired) break;
+      const got = [answer.status, answer.body.error, answer.signed];
+      if (live === undefined) answers.refused.push(got); else answers.taken.push([live, ...got]);
+      if (live === false) break;
+    }
+    assert.ok(answers.refused.length > 0 && answers.taken.length > 0, route);
+    for (const got of answers.refused) assert.deepEqual(got, [408, 'peer_expired', true], route);
+    // The last readings are the check right before the key signs and those of the attempt's end: that payment answer is not sent either.
+    const taken = route === 'payments' ? [[true, 408, 'peer_expired', false]] : [[false, 503, 'operation_uncertain', true]];
+    assert.deepEqual([...new Set(answers.taken.map((got) => JSON.stringify(got)))], taken.map((got) => JSON.stringify(got)), route);
+  }
+});
+
+// Sends `request()` while `hold` keeps its answer's signature waiting, and lets the request's life end meanwhile. `hold.reached` settles once
+// the wait began. Returns the answer and the signatures the seller's key made for it.
+const outlivedWhileWaiting = async (w, hold, request) => {
+  const signatures = w.signing.calls, sent = request();
+  await hold.reached;
+  lapse(w, MAX_SIGNED_LIFETIME_MS + 1);
+  hold.release();
+  return { answer: await sent, signatures: w.signing.calls - signatures };
+};
+// Holds the answer fence as another job's CREATE does. The work before an answer's signature takes a few turns of the event loop.
+const holdFence = async (w) => {
+  const hold = {}, released = new Promise((resolve) => { hold.release = resolve; });
+  const op = { operationId: 'TEST-another-job', lane: 'job-TEST-another-job', kind: 'wire-request', paidWrite: false, debitOs: null, approvalRef: null, k1Rev: null, pinVersion: w.buyerWire.binding.profile.pinVersion };
+  await new Promise((held, failed) => { w.effectBoundary.withFence(op, () => { held(); return released; }).catch(failed); });
+  hold.reached = (async () => { for (let turn = 0; turn < 200; turn++) await new Promise(setImmediate); })();
+  return hold;
+};
+const outcomeOf = (answer) => [answer.status, answer.body.error, answer.signed];
+test('a payment answer whose request expires while another job holds the fence is not signed: its outcome is stored, and the buyer\'s next request gets it', async t => {
+  for (const attempt of ['first', 'recovered', 'repeated']) {
+    const w = await continuingWorld(t), pay = () => w.request(PATHS.payments);
+    if (attempt === 'recovered') {
+      await leaveOpen(w, pay);
+      lapse(w);
+      w.agent.reconcileTransport = async ({ transport }) => { transport.claim(); await transport.settle({ disposition: 'present', status: 200, value: DELIVERED, settle: true }); };
+    }
+    if (attempt === 'repeated') assert.equal((await pay()).status, 200);
+    let credits = 0;
+    w.agent.credit = () => { credits++; };
+    const { answer, signatures } = await outlivedWhileWaiting(w, await holdFence(w), pay);
+    assert.deepEqual([outcomeOf(answer), signatures], [[408, 'peer_expired', false], 0], attempt);
+    assert.equal(operationOf(w, w.jobId, PATHS.payments).state, 'completed', `${attempt}: the outcome is stored`);
+    assert.equal(credits, attempt === 'repeated' ? 0 : 1, `${attempt}: the credit was checked before the outcome was stored`);
+    const next = await pay();
+    assert.deepEqual([next.status, next.body, next.signed, w.agent.calls.payments], [200, DELIVERED, true, 1], `${attempt}: the next request reads it`);
+    await w.verified(next);
+  }
+});
+
+test('a payment refusal whose request expires while the read-only role\'s check waits is not signed, and its attempt ends as it does for a live request', async t => {
+  for (const [code, retained, state] of [['rail_unavailable', false, 'ended'], ['TEST_UNLISTED', true, 'pending']]) {
+    const w = await continuingWorld(t);
+    w.agent.retains = retained;
+    w.agent.submitPayment = async () => { throw new SellerAgentError(code, 'TEST', 503); };
+    const { signer } = w.handle.wire, hold = {};
+    hold.reached = new Promise((resolve) => { hold.reach = resolve; });
+    const released = new Promise((resolve) => { hold.release = resolve; });
+    const readOnlyAnswerSigner = async (scope) => {
+      const role = await signer.readOnlyAnswerSigner(scope);
+      return { claim: role.claim, sign: async (bytes) => { hold.reach(); await released; return role.sign(bytes); } };
+    };
+    await w.withWire({ signer: { ...signer, readOnlyAnswerSigner } }, async () => {
+      const { answer, signatures } = await outlivedWhileWaiting(w, hold, () => w.request(PATHS.payments));
+      assert.deepEqual([outcomeOf(answer), signatures], [[408, 'peer_expired', false], 0], code);
+    });
+    assert.equal(operationOf(w, w.jobId, PATHS.payments).state, state, code);
+  }
+});
+
+test('a commitment answer that waits for the fence past its request\'s life is signed and stored', async t => {
+  const w = await continuingWorld(t);
+  const { answer, signatures } = await outlivedWhileWaiting(w, await holdFence(w), () => w.request(PATHS.commitments));
+  assert.deepEqual([outcomeOf(answer), signatures], [[200, undefined, true], 1]);
+  assert.equal(operationOf(w, w.jobId, PATHS.commitments).state, 'completed');
+});
+
 test('a reconciliation answer maps to the attempt: present completes, no-effect and progress end null, anything else stays open', async t => {
   const reconciling = (disposition) => async ({ transport }) => {
     transport.claim();
@@ -556,6 +678,17 @@ test('every no-effect code and a plain Error on commitments and payments keep th
     assert.equal(next.body.error === 'seller_effect_pending', !listed || retained, 'a null end recovers at once; an open attempt, and one with retained payment work, is pending');
   }
 });
+
+for (const [cause, pending] of [['approval_ask_expired', false], ['operation_closed', false], ['approval_required', true], ['resume_in_progress', true]]) {
+  test(`a payment's resume refused with ${cause} ${pending ? 'stays open until its lease ends' : 'ends its attempt, and the next request recovers at once'}`, async t => {
+    const w = await continuingWorld(t);
+    w.agent.retains = true;
+    w.agent.submitPayment = async () => { throw refuseResume(Object.assign(new Error('TEST'), { code: cause })); };
+    const answered = await w.request(PATHS.payments);
+    assert.deepEqual({ status: answered.status, error: answered.body.error, cause: answered.body.cause }, { status: 503, error: 'seller_stopped', cause });
+    assert.equal((await w.request(PATHS.payments)).body.error === 'seller_effect_pending', pending);
+  });
+}
 
 test('an agent result the wire refuses as an outcome is not completed and answers signed 503 operation_uncertain; later recovery remains possible', async t => {
   const twoByte = { pad: 'é'.repeat(262144) };

@@ -133,8 +133,8 @@ function assertChildPublication(requests, node, stage5) {
   assert.equal(read.status, 200);
   const program = JSON.parse(read.response.toString('utf8'));
   assert.equal(canonicalize(program.data), canonicalize(stage5.listing));
-  assert.equal(program.createdByTx, hash);
   const tx = node.applied.get(hash);
+  assert.deepEqual([program.storageAddress, program.owner], [nativeAddress, tx.content.from]);
   assert.equal(tx.content.to, nativeAddress);
   assert.equal(tx.content.data[0], 'storageProgram');
   assert.equal(canonicalize(tx.content.data[1].data), canonicalize(stage5.listing));
@@ -171,7 +171,7 @@ test('before installed-copy preparation or spawn, the fixture handoff exposes th
   const program = await (await world.node.fetch(new URL(`/storage-program/${stage5.reference.nativeAddress}`, world.endpoint).href,
     { method: 'GET' })).json();
   assert.equal(canonicalize(program.data), canonicalize(stage5.listing), 'the node returns the exact retained Listing bytes');
-  assert.equal(program.createdByTx, stage5.reference.transactionRef.value);
+  assert.deepEqual([program.storageAddress, program.owner], [stage5.reference.nativeAddress, tx.content.from]);
   const receipt = await (await world.node.fetch(world.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash: stage5.reference.transactionRef.value } }] }) })).json();
   assert.equal(receipt.result, 200);
@@ -688,12 +688,12 @@ test('child publication assertions reject each mismatched request, receipt and C
   const hash = 'a'.repeat(64), nativeAddress = `stor-${'b'.repeat(40)}`;
   const listing = { title: 'retained listing' };
   const stage5 = { reference: { transactionRef: { value: hash }, nativeAddress }, listing };
-  const tx = { content: { to: nativeAddress, data: ['storageProgram', { data: listing }] } };
+  const owner = 'TEST-owner', tx = { content: { from: owner, to: nativeAddress, data: ['storageProgram', { data: listing }] } };
   const request = { method: 'nodeCall', params: [{ message: 'getTxByHash', data: { hash } }] };
   const response = { result: 200, response: { hash, status: 'confirmed', content: tx.content } };
   const requests = [
     { method: 'GET', path: `/storage-program/${nativeAddress}`, status: 200,
-      response: JSON.stringify({ data: listing, createdByTx: hash }) },
+      response: JSON.stringify({ storageAddress: nativeAddress, owner, data: listing }) },
     { method: 'POST', path: '/', body: JSON.stringify(request), status: 200, response: JSON.stringify(response) },
   ];
   assertChildPublication(requests, { applied: new Map([[hash, tx]]) }, stage5);
@@ -713,7 +713,8 @@ test('child publication assertions reject each mismatched request, receipt and C
     'CREATE Listing': (_r, _q, _p, create) => { create.content.data[1].data.title = 'other'; },
     'Listing HTTP status': (r) => { r[0].status = 500; },
     'Listing bytes': (_r, _q, _p, _create, program) => { program.data.title = 'other'; },
-    'Listing transaction': (_r, _q, _p, _create, program) => { program.createdByTx = 'c'.repeat(64); },
+    'Listing address': (_r, _q, _p, _create, program) => { program.storageAddress = 'other'; },
+    'Listing owner': (_r, _q, _p, _create, program) => { program.owner = 'other'; },
   };
   for (const [label, change] of Object.entries(cases)) await t.test(label, () => {
     const r = structuredClone(requests), q = structuredClone(request), p = structuredClone(response);

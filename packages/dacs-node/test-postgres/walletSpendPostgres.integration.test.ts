@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Pool, type PoolClient } from "pg";
 
 import {
+  payDemUnbegunHoldEvidenceHash,
   WALLET_SPEND_STATE_VERSION,
   type WalletSpendPolicyV1,
   type WalletSpendReservationV1,
@@ -239,6 +240,43 @@ async function tokenFile(): Promise<string> {
   return path;
 }
 
+/** Two clients of one wallet, each over its own service process, on the same new PostgreSQL lineage. */
+async function twoWalletClients(harness: PostgresHarness, seedByte: number) {
+  await harness.raw.query(DACS_WALLET_SPEND_POSTGRES_SCHEMA_V1);
+  const selected = policy();
+  const pin = continuity(seedByte);
+  await provisionDacsWalletSpendPostgresLineageV1(harness.pool, {
+    policy: selected,
+    operationId: randomUUID(),
+    continuity: pin,
+    newLineageEvidence: { sourceIdentity: "authenticated-new-postgres-test", evidenceHash: "f".repeat(64) },
+    authenticateEvidence: () => true,
+  });
+  const client = async (owner: string) => {
+    const handler = createDacsWalletSpendAuthorityServiceV2({
+      authenticate: (presented) => presented === TOKEN ? "buyer" : null,
+      resolveAuthority: (scope) => createDacsWalletSpendContinuityAuthorityV2({
+        policy: selected,
+        store: createDacsPostgresWalletSpendStateStoreV1({
+          pool: harness.pool, wallet: selected.wallet, chainId: selected.chainId, continuity: pin,
+          operation: () => ({ roleId: "buyer", operationId: scope.operationId, requestHash: scope.requestHash }),
+        }),
+        dependencies: {
+          readBalance: async () => "1000", authenticateRecovery: async () => true, owner, leaseDurationMs: 60_000,
+        },
+      }),
+      operations: createDacsPostgresWalletSpendRemoteOperationStoreV1(harness.pool),
+    });
+    return createDacsRemoteWalletSpendAuthorityV2({
+      policy: selected, endpoint: "http://127.0.0.1:18080/", tokenFilePath: await tokenFile(),
+      authorityId: pin.authorityId, epoch: pin.epoch, witnessVerificationKey: pin.verificationKey,
+      allowInsecureLoopback: true,
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => handler(new Request(input, init))) as typeof fetch,
+    });
+  };
+  return { early: await client("early-service"), late: await client("late-service") };
+}
+
 async function seedLegacyDatabase(
   harness: PostgresHarness,
   selected: WalletSpendPolicyV1,
@@ -461,6 +499,35 @@ describe("real PostgreSQL wallet spend authority", () => {
           { scope: "role:role-b", retained_operations: "1" },
         ],
       });
+    } finally {
+      await destroyHarness(harness);
+    }
+  });
+
+  it.each([
+    { first: "end", seedByte: 45 }, { first: "hold", seedByte: 46 }, { first: "at once", seedByte: 47 },
+  ])("holds a DEM order or ends it unpaid, never both: $first", async ({ first, seedByte }) => {
+    const harness = await createHarness();
+    try {
+      const { early, late } = await twoWalletClients(harness, seedByte);
+      const order: WalletSpendReservationV1 = { ...reservation("dem-order"), phase: "pay-dem" };
+      const unpaid = {
+        disposition: "not-invoked" as const, evidenceHash: payDemUnbegunHoldEvidenceHash(order.reservationId, "unpaid"),
+      };
+      const hold = () => early.reserve(order).then(({ status }) => status, () => "failed");
+      const end = () => late.reconcile(order, unpaid).catch(() => "refused");
+      const steps = first === "hold" ? [hold, end] : [end, hold];
+      if (first === "at once") await Promise.all(steps.map((step) => step()));
+      else for (const step of steps) await step();
+
+      const stored = await late.inspect();
+      const held = stored.activeEffects === 1;
+      if (first !== "at once") expect(held).toBe(first === "hold");
+      expect(stored).toMatchObject({ retainedReservations: 1 });
+      expect(await end()).toBe(held ? "refused" : "existing");
+      await expect(early.reserve(order)).resolves.toMatchObject(held
+        ? { status: "held", stage: "reserved" } : { status: "released", evidenceHash: unpaid.evidenceHash });
+      expect((await late.inspect()).revision).toBe(stored.revision);
     } finally {
       await destroyHarness(harness);
     }

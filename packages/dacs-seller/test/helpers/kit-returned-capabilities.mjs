@@ -49,6 +49,7 @@ import { createFixtureSettlement } from '../../src/dacs/fixture-settlement.mjs';
 import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentCreateMarkers } from '../../src/dacs/payment-create-markers.mjs';
+import { createPaymentAskTurns } from '../../src/dacs/payment-ask-turns.mjs';
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
@@ -62,12 +63,15 @@ import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs'
 import { createAcceptedContinuation, createContextOutcomeRevalidation, createContinuationCheck } from '../../src/dacs/seller-context-continuation.mjs';
 import { resumeContext } from '../../src/dacs/seller-context-recovery.mjs';
 import { completedContextOutcome, contextOperationView, createSellerContextRecords, createSellerContextRoute } from '../../src/dacs/seller-context-route.mjs';
+import { createRefusalDiagnostics } from '../../src/seller-diagnostics.mjs';
 import { createStopCheck } from '../../src/kill-switch.mjs';
 import { createHostReadiness } from '../../src/readiness.mjs';
 import { wireJournalState } from '../../src/journal-directory-state.mjs';
 import { createPublicRoutes } from '../../src/public-routes.mjs';
 import { createSellerEffectRoutes } from '../../src/dacs/seller-effect-routes.mjs';
 import { createCompletedOutcomeReader, createOrdinaryCompletionPort, createSellerAgentClient } from '../../src/dacs/seller-http.mjs';
+import { createOpenPaymentPass } from '../../src/dacs/seller-open-payments.mjs';
+import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
@@ -75,7 +79,7 @@ import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
-import { createDelegatedCommand } from '../../src/dacs/seller-delegated-command.mjs';
+import { createDelegatedCommand, keptPaymentCommands } from '../../src/dacs/seller-delegated-command.mjs';
 import { createDelegatedCommands } from '../../src/dacs/seller-delegated-commands.mjs';
 import { createSellerEndpointProof } from '../../src/dacs/seller-endpoint-proof.mjs';
 import { createContextCommandRows } from '../../src/dacs/seller-delegated-context.mjs';
@@ -96,6 +100,7 @@ import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
 import { createPrivateDirectory } from '../../src/private-directory.mjs';
 import { createInMemoryPartyVetStore, openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
 import { createPassiveListingReader } from '../../src/devnet-demo/passive-listing-reader.mjs';
+import { boundedArtifactReads } from '../../src/bounded-artifact-reads.mjs';
 import { createListingHistoryScanner } from '../../src/cli/listing-history-scan.mjs';
 import { buildSessionCapabilities } from '../../src/cli/testnet-capabilities.mjs';
 import { createTestnetAdmission } from '../../src/cli/testnet-admission.mjs';
@@ -113,6 +118,7 @@ import { fixtureListing } from '../fixtures/listings.mjs';
 import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
+import { createWalletJournalRoom } from '../../src/devnet-demo/wallet-journal-room.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
 import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
 import { loadKeyFile } from '../../src/seller-key.mjs';
@@ -183,6 +189,10 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-http.mjs#createSellerAgentClient', () => createSellerAgentClient({ url: 'http://127.0.0.1:1', commitOnSignature: true })],
     ['src/dacs/seller-http.mjs#createSellerHttpHandler', (w) => w.context.handler],
+    ['src/dacs/seller-payment-dispatch.mjs#createPaymentDispatch', () => createPaymentDispatch({ agent: {}, now: () => 0, trackWork: (start) => start(), runRoute: async () => {}, send: async () => {}, uncertain: {} })],
+    ['src/dacs/seller-open-payments.mjs#createOpenPaymentPass', () => createOpenPaymentPass({ agent: {}, wire: {}, commands: {}, finishAccepted: async () => {}, trackWork: (start) => start() })],
+    ['src/bounded-artifact-reads.mjs#boundedArtifactReads', () => boundedArtifactReads({}, { signal: new AbortController().signal, timeoutMs: 1 })],
+    ['src/dacs/seller-delegated-command.mjs#keptPaymentCommands', () => keptPaymentCommands({ db: {} })],
     ['src/dacs/seller-http.mjs#createCompletedOutcomeReader', (w) => createCompletedOutcomeReader({ journal: w.context.wire.journal, seller: seller.claim })],
     ['src/dacs/seller-http.mjs#createOrdinaryCompletionPort', (w) => createOrdinaryCompletionPort({ journal: w.context.wire.journal, store: w.context.store, capacity: w.context.capacity })],
     ['src/dacs/answer-signers.mjs#createAnswerSigners', () => createAnswerSigners({ roles: { ...signer, readOnlyAnswerSigner: readOnlyRoleOf(signer) }, effectBoundary: testEffectBoundary().effectBoundary,
@@ -193,9 +203,10 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-context-route.mjs#createWireSellerContextRoute', (w) => w.context.route],
     ['src/dacs/seller-context-route.mjs#createSellerContextRoute', (w) => createSellerContextRoute({ listing: w.context.listing, assertBuyerAccess: async () => true })],
     ['src/dacs/seller-context-route.mjs#createSellerContextRecords', (w) => createSellerContextRecords({ listing: w.context.listing, admission: () => null, contextOutcome: () => null })],
+    ['src/seller-diagnostics.mjs#createRefusalDiagnostics', () => createRefusalDiagnostics(new Set(), () => 0)],
     ['src/kill-switch.mjs#createStopCheck', () => createStopCheck('/TEST-missing-data-directory')],
     ['src/readiness.mjs#createHostReadiness', () => createHostReadiness(Object.fromEntries(['draining', 'kill_present', 'journal_unavailable', 'kit_admission_cleanup_pending',
-      'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],
+      'kit_journal_accounting_mismatch', 'kit_capacity_drain', 'deployment_record_ending', 'kit_operation_guard_off'].map((cause) => [cause, () => false])))],
     ['src/journal-directory-state.mjs#wireJournalState', () => {
       const journalDirectory = directory();
       return wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: () => 0 }));
@@ -310,6 +321,7 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal', () => onClose(createSignedCreateJournal({ ...journalOptions(directory(), 'creates.sqlite'), table: 'inventory_creates' }))],
     ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
+    ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],
@@ -378,6 +390,8 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner', () => storageWriteRpcSigner(signer, seller.claim)],
     ['src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery', () => createRetainedCreateRecovery({ journal: never('journal'), sourceCapability: {}, runCreate: never('runCreate'),
       stopped: never('stopped'), qualify: never('qualify'), signRpc: never('signRpc'), claim: seller.claim, keyFor: never('keyFor'), projectionAuthentic: never('projectionAuthentic'), lane: 'TEST-lane' })],
+    ['src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom', () => createWalletJournalRoom({ transportJournal: { usage: never('usage') },
+      artifactJournal: { usage: never('usage') }, dataDirectory: '/never', artifactKinds: [] })],
     ['src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule', () => createWriteExclusionRule({ hash: 'a'.repeat(64), nonce: 1, readRpc: never('readRpc'), readAccountNonce: never('readAccountNonce') })],
     ['src/util/immutable-readbacks.mjs#createImmutableReadbacks', () => createImmutableReadbacks()],
     ['src/host.mjs#startSellerHost', (w) => w.host],

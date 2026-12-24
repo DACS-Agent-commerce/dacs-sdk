@@ -81,6 +81,8 @@ const mintScopeProblem = (scope) => !exactKeys(scope, MINT_SCOPE_KEYS) || !isCla
  *   the command gate. The capability must be unexpired and of the live session's generation, `route` one of its routes, and the
  *   delegation the one stored at bootstrap, naming the session's key. `scope` is `{ buyer, seller, listingPin, contextScopeHash,
  *   agreementHash, allowedRoutes, identityPresentationHash, endpoint }`. `now` is not read: the handle's clock decides.
+ * - `requirePaymentReadback(input)` -> the same: the gate of a payment lookup, which starts nothing. It makes every check of the
+ *   command gate but one: the capability and its delegation may have expired. Any other route is a conflict.
  * - `readIdentityPresentation({ jobId, capabilityDigest, lease })` -> `{ presentationBytes, presentationHash, nonce, expiresAt }`: a
  *   copy of the presentation bytes an unexpired capability of the live generation stores.
  * - `bindDelegatedAgreement({ jobId, capabilityDigest, agreementHash, expectedGeneration, lease })` -> `{ agreementHash, generation }`:
@@ -186,7 +188,7 @@ export function sellerCapabilityStore(internals) {
   const assertUnexpired = (row) => { const time = now(); if (row.expiresAt <= time || row.delegation_expires_at <= time) capabilityExpired(); };
   const presentationIntact = (row) => sha256Hex(row.presentationBytes) === row.scope.identityPresentationHash && presentationNonce(row.presentationBytes) === row.nonce;
 
-  const requireDelegatedCapability = (input) => {
+  const gate = (input, { ended }) => {
     if (!exactKeys(input, GATE_KEYS)) requestInvalid();
     const { capability, delegation, requestId, route, bodyHash, lease } = input;
     if (typeof capability !== 'string' || !BEARER.test(capability) || !isRequestId(requestId) || typeof route !== 'string' || !isHash(bodyHash)
@@ -196,7 +198,7 @@ export function sellerCapabilityStore(internals) {
       tx.assertLease(lease);
       const row = capabilityRow(delegatedDigest(Buffer.from(capability, 'utf8'))), { scope } = row, session = tx.readSession(row.jobId);
       if (!liveGeneration(session, row)) conflict();
-      assertUnexpired(row);
+      if (!ended) assertUnexpired(row);
       // The delegation hash already binds the parties, job, Listing pin and session key; each is still compared with the session's.
       if (!scope.allowedRoutes.includes(route) || delegationHash !== row.delegationHash || payload.expiresAt !== row.delegation_expires_at || payload.buyer !== scope.buyer
         || payload.seller !== scope.seller || payload.jobId !== row.jobId || canonicalize(payload.listingPin) !== canonicalize(scope.listingPin)
@@ -207,6 +209,8 @@ export function sellerCapabilityStore(internals) {
         identityPresentationHash: scope.identityPresentationHash, endpoint: row.endpoint } });
     });
   };
+  const requireDelegatedCapability = (input) => gate(input, { ended: false });
+  const requirePaymentReadback = (input) => (input?.route === DACS_SELLER_HTTP_PATHS.payments ? gate(input, { ended: true }) : conflict());
 
   const readIdentityPresentation = (input) => {
     if (!exactKeys(input, ['jobId', 'capabilityDigest', 'lease']) || !isCanonicalJobId(input.jobId) || !isLeaseToken(input.lease)) requestInvalid();
@@ -246,5 +250,5 @@ export function sellerCapabilityStore(internals) {
     });
   };
 
-  return Object.freeze({ mintCapability, requireDelegatedCapability, readIdentityPresentation, bindDelegatedAgreement, readBootstrapDelegation });
+  return Object.freeze({ mintCapability, requireDelegatedCapability, requirePaymentReadback, readIdentityPresentation, bindDelegatedAgreement, readBootstrapDelegation });
 }

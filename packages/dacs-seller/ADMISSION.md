@@ -75,7 +75,8 @@ stored outcome, is answered with that outcome before the nonce check: it never r
 later request with another binding starts no effect: if no earlier check refuses it, the journal refuses it with
 peer_operation_mismatch (409). A request with a fresh nonce under the operation's binding that passes those checks
 while the operation's latest attempt is still live (its lease has not run out) gets seller_effect_pending (503) before
-it is charged: it leaves no reservation row, unit or nonce key. Effect-to-job records protect pending
+it is charged: it leaves no reservation row, unit or nonce key. A delegated payment command for the running payment's own
+transaction and payer is answered payment_in_progress (200) at that point, charged no more than the refusal. Effect-to-job records protect pending
 reads too. Completed and uncertain effects keep their bindings. Empty job bindings can be reclaimed on a successful
 reservation at capacity; owners remain. Reconciliation can make retained work eligible for retirement. Deleting the journal is not a
 supported recovery procedure. Accounted holds release their active slots through store retirement once all associated

@@ -4,7 +4,7 @@
 // the same connection to the approved chain. It keeps no answer between calls, signs and sends nothing, and turns no
 // refusal into an empty list. It loads no seller module and no native module.
 import { randomBytes } from 'node:crypto';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '../util/network-selection.mjs';
 import { createNodeAuthorityCapability, createNodeObserver, createNodeTransportOwner, fetchBoundedNodeJson, listsWithin } from '../wallet/node-wallet-session.mjs';
 import { parseTrustedNodePin, pinValid, verifyEnrollmentAnswer } from './enrollment-proof.mjs';
 import { OperationError } from '../client-errors.mjs';
@@ -103,10 +103,9 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   parseTrustedNodePin(trustedNode);
   if (!isNonEmptyString(claim)) throw refusal('enrollment_invalid', 'the seller claim is not a nonempty string');
   if (!pinValid(listingPin)) throw refusal('enrollment_invalid', 'the Listing pin is not {listingId, version, contentHash}');
-  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
-  let observer, capability;
+  const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl, chainIdentity: networkIdentityRecord().chainIdentity });
+  let capability;
   try {
-    observer = createNodeObserver({ owner, clock });
     capability = createNodeAuthorityCapability({ owner, claim: () => claim });
   } catch (error) {
     owner.close();
@@ -131,9 +130,9 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   }
 
   // The observed connection is the owner's, on the approved chain, and unchanged since `before`.
-  async function observeConnection(signal, before = null) {
+  async function observeConnection(observer, signal, before = null) {
     const observation = await observer.observe({ signal });
-    if (observation.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
+    if (observation.chainIdentity !== networkIdentityRecord().chainIdentity || observation.local.connectionId !== owner.currentLocal().connectionId ||
       (before !== null && (observation.provenance !== before.provenance || observation.chainIdentity !== before.chainIdentity))) {
       throw refusal('enrollment_connection_changed', 'the node connection or chain changed');
     }
@@ -158,14 +157,16 @@ export function openVerifiedEnrollmentReader({ endpoint, transportAuthority, fet
   }
 
   async function readVerified(participantClaim, signal) {
-    const before = await atStage('first chain observation', chainReadCode, () => observeConnection(signal));
+    // One observer for each call: it keeps the blocks it first read, so one odd answer must not refuse later calls.
+    const observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
+    const before = await atStage('first chain observation', chainReadCode, () => observeConnection(observer, signal));
     const request = { sellerClaim: claim, participantClaim, listingPin, nonce: randomBytes(NONCE_BYTES).toString('hex') };
     const answer = await atStage('enrollment read', bridgeCode, () => readAnswer(request, signal));
     const signedBlock = signedBlockOf(answer);
     let observedBlock = UNREAD_BLOCK;
     if (signedBlock !== null) {
       observedBlock = await atStage('selected-block read', chainReadCode, () => readBlock(signedBlock.height, signal));
-      await atStage('second chain observation', chainReadCode, () => observeConnection(signal, before));
+      await atStage('second chain observation', chainReadCode, () => observeConnection(observer, signal, before));
     }
     return atStage('verification', () => 'enrollment_invalid', () => {
       signal.throwIfAborted();

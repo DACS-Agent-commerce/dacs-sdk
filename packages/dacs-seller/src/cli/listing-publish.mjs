@@ -2,11 +2,13 @@
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
 // signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
 // rerun resumes at the first missing stage from the stored bytes, and once the Listing signature is stored it first reads the
-// Listing CREATE's dispatch history (listing-create-history.mjs): it reads back only when a send may have reached the node, sends
-// the retained CREATE once when nothing may have reached it or after a usable confirmation, and refuses otherwise. It never signs
-// or sends a second CREATE. With a stored stage 5 it reads the Listing back and reports it; with no stage and the Listing
-// already on chain it adopts it. After the report it posts the unsigned Directory hint (directory-hint.mjs) when seller.json
-// names a Directory, and reports the hint's outcome without changing the command's.
+// Listing CREATE's dispatch history (listing-create-history.mjs): when a send may have reached the node it reads back, and a
+// CREATE the node does not have goes out again as the same signed bytes once it is due; it sends the retained CREATE when nothing
+// may have reached the node or after a usable confirmation, and refuses otherwise. It signs a second CREATE only for a first one
+// that can never land, because another transaction used its account number, and only with a new approval. With a stored
+// stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
+// it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
+// without changing the command's.
 import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -36,6 +38,12 @@ const NEW_LISTING_VALIDITY_MS = 30 * 24 * 3600_000;
 // A seller's discovery document names at most this many Listing pins.
 const MAX_RETAINED_LISTING_PINS = 32;
 const STOP_SIGNALS = ['SIGINT', 'SIGTERM'];
+// The details of listing_publication_unresolved after which this Listing's CREATE was not sent and no later run sends it, and what
+// the command then prints.
+const NOT_SENT_DETAILS = new Set(['not-sent', 'confirmation-unknown', 'confirmation-not-usable']);
+const NOT_SENT_TEXT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
+const NOT_SENT_HELD_TEXT = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
+const NOT_SENT_UNKNOWN_TEXT = 'This Listing was not sent, and no later run sends it. Whether a retained write still holds the wallet could not be read; run dacs-seller status before publishing a new listingId.\n';
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -82,7 +90,7 @@ async function assertPinCapacity(dataDirectory) {
 }
 
 // Adopts the highest version of the seller's complete on-chain history: its seller and terms must be the config's, and a fresh
-// authenticated readback yields the reference that stage 5 keeps. A history with no version is a new Listing: a full set of
+// authenticated readback yields the reference and the signed CREATE that stage 5 keeps. A history with no version is a new Listing: a full set of
 // pins refuses it, and otherwise it is published at the next version. Returns the published stage 5 after the stage barrier.
 async function adoptOrPublishListing(run) {
   const { dataDirectory, config, claim, reader } = run, { listingId } = config.listing;
@@ -96,9 +104,9 @@ async function adoptOrPublishListing(run) {
   }
   const { listing, logicalAddress } = highest;
   if (!sameTerms(listing, config, claim)) throw listingRefusal('listing_already_published');
-  const { reference, receipt } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
+  const { reference, receipt, signedProjection } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
   const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
-    listingVersion: listing.listingVersion, reference, signedProjection: null, contentHash: contentHash(listing), observedAt: receipt.observedAt });
+    listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
   await syncListingStages(dataDirectory, listingId);
   return published;
 }
@@ -137,31 +145,50 @@ async function publicationEvidence({ railAuthority, readDeploymentEvidence, read
 // The signed CREATE `tx` in the public form `{ hash, content, signature }` a readback compares.
 const publicProjection = ({ hash, content, signature }) => ({ hash, content, signature });
 
-// Reads the Listing back for a retained CREATE whose send may have reached the node. Throws listing_publication_unresolved
-// (`broadcast-not-accepted` when the node's answer to the send did not prove acceptance) with the readback's refusal as cause.
-async function readBackRetained({ reader }, { listing, logicalAddress, history }) {
-  try {
-    return await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: publicProjection(history.signed.tx) });
-  } catch (cause) {
-    throw listingRefusal('listing_publication_unresolved', { cause, ...(history.submission === 'not-accepted' ? { detail: 'broadcast-not-accepted' } : {}) });
+// What a failed step ends with: the stop, once the command was asked to stop, otherwise `refusal`.
+function stopOr(error, refusal) {
+  if (error?.code === 'seller_stopped') return error;
+  return stopRequested() ? new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED, error) : refusal;
+}
+
+// Reads the Listing back for a retained CREATE whose send may have reached the node. When the node has nothing at the CREATE's
+// address, the wallet reads its kept CREATE back itself and sends the same bytes again if they are due; it signs nothing. Throws
+// listing_publication_unresolved (`broadcast-not-accepted` when the node's answer to the send did not prove acceptance) with the
+// refusal as cause, which names the time of the next try, detail `not-sent` when the wallet holds no send of the CREATE, or
+// seller_stopped. Resolves null when that read proved that the CREATE can never land, so the Listing may be published again.
+async function readBackRetained({ reader, dataDirectory }, effects, { listing, logicalAddress, history }) {
+  const unresolved = (cause) => listingRefusal('listing_publication_unresolved', { cause, ...(history.submission === 'not-accepted' ? { detail: 'broadcast-not-accepted' } : {}) });
+  const readBack = () => authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: publicProjection(history.signed.tx) });
+  try { return await readBack(); } catch (cause) {
+    if (cause?.cause?.observation !== 'native-address-miss') throw unresolved(cause);
   }
+  try {
+    earlyPublicationRunning(dataDirectory);
+    const { status, reason } = await effects.sendAgainIfDue(logicalAddress);
+    if ((await effects.readCreateHistory(logicalAddress)).signed === null) return null;
+    if (status !== 'present') {
+      if (!await effects.keptForSend(history.signed.tx.hash)) throw listingRefusal('listing_publication_unresolved', { detail: 'not-sent', cause: new Error(reason) });
+      throw new Error(reason);
+    }
+    return await readBack();
+  } catch (error) { throw stopOr(error, error?.detail === 'not-sent' ? error : unresolved(error)); }
 }
 
 // Follows the retained CREATE history of `listing` to an authenticated readback: one explicit send when the history allows it,
-// then the history again decides. Resolves the readback; throws listing_publication_unresolved or listing_publication_held. A
+// then the history again decides. Resolves readBackRetained's answer; throws listing_publication_unresolved or listing_publication_held. A
 // CREATE the client held right after its signature, with nothing after that held pass, is sent through the client's signed-held
 // grant; any other history holding a held signature stays held with detail `outcome_unknown`.
 async function settleRetainedCreate(run, effects, { listing, logicalAddress, history }) {
   const choice = retainedCreateAction(history);
   if (choice.code !== undefined) throw listingRefusal(choice.code, { detail: choice.detail });
-  if (choice.action === 'readback') return readBackRetained(run, { listing, logicalAddress, history });
+  if (choice.action === 'readback') return readBackRetained(run, effects, { listing, logicalAddress, history });
   let sendFailure = null;
   try {
     earlyPublicationRunning(run.dataDirectory);
     await (choice.signedHeld === true ? effects.dispatchRetained(history, { signedHeldListingCreate: true }) : effects.dispatchRetained(history));
   } catch (error) { sendFailure = error; }
   const after = await effects.readCreateHistory(logicalAddress);
-  if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, { listing, logicalAddress, history: after });
+  if (after.signed !== null && retainedCreateAction(after).action === 'readback') return readBackRetained(run, effects, { listing, logicalAddress, history: after });
   if (sendFailure?.eligibility === 'unavailable') throw listingRefusal('listing_publication_unresolved', { detail: 'history-unavailable', cause: sendFailure });
   throw listingRefusal('listing_publication_held', { detail: sendFailure?.code ?? 'outcome_unknown', cause: sendFailure ?? undefined });
 }
@@ -189,15 +216,16 @@ async function publishStoredStages(run, effects) {
     const history = await effects.readCreateHistory(logicalAddress);
     if (history.signed !== null || history.records.length > 0) {
       const readback = await settleRetainedCreate(run, effects, { listing, logicalAddress, history });
-      return { listing, logicalAddress, readback };
+      if (readback !== null) return { listing, logicalAddress, readback };
     }
   }
   earlyPublicationRunning(dataDirectory);
   let published;
   try { published = await effects.publisher(draft); } catch (error) {
-    // The core reports a refused CREATE as an indeterminate publication; once the command was asked to stop, the stop is the cause.
-    if (stopRequested() && error?.code !== 'seller_stopped') throw new WireError('seller_stopped', 503, LISTING_COMMAND_STOPPED, error);
-    throw error;
+    // The core reports a refused CREATE, as while an earlier write holds the wallet, as an indeterminate publication. No room in the
+    // wallet journals is reported as itself, and once the command was asked to stop, the stop is the cause.
+    if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
+    throw stopOr(error, error?.name === 'SubstrateError' && error.code === undefined ? listingRefusal('listing_publication_unresolved', { cause: error }) : error);
   }
   return { listing: published.listing, logicalAddress: published.logicalAddress, readback: published.readback };
 }
@@ -211,6 +239,10 @@ async function resumePublication(run, version, { railAuthority, readDeploymentEv
     version, historyScanner: run.scanOwnedListings, railAuthority, readDeploymentEvidence, connection: run.connection, reader: run.reader });
   let fields;
   try { fields = await publishStoredStages(run, effects); } catch (error) {
+    if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
+      const held = await effects.heldWrite().catch(() => null);
+      run.onNotSentWallet?.(held?.state === 'free' ? 'free' : held?.state === 'held' ? 'held' : 'unknown');
+    }
     await effects.close().catch(() => {});
     throw error;
   }
@@ -280,9 +312,12 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
  * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
- * (detail history-unavailable, broadcast-not-accepted, confirmation-unknown or confirmation-not-usable),
- * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped,
- * listing_durability_failed and eb_history_unavailable.
+ * (detail history-unavailable, broadcast-not-accepted, not-sent, confirmation-unknown or confirmation-not-usable; the last three
+ * after it wrote to `stdout` that the Listing was not sent and either needs a new listingId when the wallet is free, that the
+ * wallet stays held by the unsent write when a retained write still blocks the next write, or that whether a retained write
+ * still holds the wallet could not be read when the check failed),
+ * listing_publication_held{cause, outcome_unknown or retained-signature}, seller_stopped, seller_wallet_journal_full (nothing was
+ * signed for the CREATE; a rerun asks again), seller_not_ready, listing_durability_failed and eb_history_unavailable.
  */
 export async function runListingPublish({ dataDirectory, stdout, identity, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence = null,
   fetchImpl = globalThis.fetch, historyScanner = null }) {
@@ -294,7 +329,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   const connection = sellerNodeConnection(config, { fetchImpl });
   for (const signal of STOP_SIGNALS) process.on(signal, requestStop);
-  let lock = null, reader = null, published, claim;
+  let lock = null, reader = null, published, claim, notSentWallet = 'unknown';
   try {
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
@@ -302,7 +337,12 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
-      connection, reader, scanOwnedListings });
+      connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
+  } catch (error) {
+    if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
+      stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
+    }
+    throw error;
   } finally {
     // A close that throws skips the release: the lock stays until this process exits.
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }

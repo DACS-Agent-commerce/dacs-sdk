@@ -6,6 +6,9 @@
 const SIGNATURE_DOMAIN_TAG = 'demos-tx:v1';
 const height = (v) => Number.isSafeInteger(v) && v >= 0;
 
+/** What a signature in the domain form puts before the transaction hash for the chain id `chainId`. */
+export const signatureDomainPrefix = (chainId) => `${SIGNATURE_DOMAIN_TAG}:${chainId}:`;
+
 /**
  * Reads the signature domain of the node behind `nodeCall` (the caller's bounded
  * node reader, called as `nodeCall('getNetworkInfo', {})`) and returns what the
@@ -31,5 +34,5 @@ export async function readTransactionSignaturePrefix(nodeCall, inclusionHeight) 
   if (typeof fork?.activated !== 'boolean') return null;
   if (!fork.activated) return '';
   if (!height(info.chainId) || !height(fork.activationHeight) || !height(inclusionHeight)) return null;
-  return inclusionHeight < fork.activationHeight ? '' : `${SIGNATURE_DOMAIN_TAG}:${info.chainId}:`;
+  return inclusionHeight < fork.activationHeight ? '' : signatureDomainPrefix(info.chainId);
 }

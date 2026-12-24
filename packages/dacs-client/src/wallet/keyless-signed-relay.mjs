@@ -59,9 +59,10 @@ function assertNotStopped(stopped) {
  * `readback`, each with exactly its own members; `binding(request)` takes only a `readback`, which also runs while purchase actions are held.
  * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters`, `getLastBlockNumber` or `getAddressNonce` node call, and `rpc(body, headers,
  * {currentAuthorization})` one `confirmTx` or `broadcastTx`; the transport sends it only when `stopped()` answers `false` and
- * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation may have reached the node unanswered
- * reject `eb_readback_required`, also after a restart: read them back and sign new ones. `close()` drains calls in flight; later calls reject
- * `transport_closed`.
+ * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation outcome is unknown, or that another
+ * operation already confirmed, reject `eb_readback_required`, also after a restart. `binding` readback only reads an issued broadcast and
+ * rejects `not_issued` for a confirmation alone; to try again when no broadcast was issued, have the wallet sign new bytes. `close()` drains
+ * calls in flight; later calls reject `transport_closed`.
  *
  * Rejects at construction with TypeError(admission_required | admission_input_untrusted | keyless_relay_options_invalid |
  * keyless_relay_fee_ceiling_invalid | keyless_relay_stop_invalid | keyless_relay_owner_invalid | keyless_relay_journal_invalid) and

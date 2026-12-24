@@ -4,8 +4,10 @@
 // A keystore send without a valid permit is refused before anything is signed or sent. Internal: `node-wallet-session.mjs` binds it.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
+import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
+import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
 
 const PAID_JSON_MAX_DEPTH = 64;
@@ -86,6 +88,14 @@ const approvalContent = (callback, feeCeilingOs, referenceBlock) => ({ ...callba
 // Canonical text, or null for a value that is not bounded plain JSON: such a value never equals an approved copy.
 const canonicalOrNull = value => { try { return strictPaidJson(value); } catch { return null; } };
 const refusalEnvelope = error => ({ success: false, data: null, error: { code: error.code, message: error.message } });
+// Refuses a native DEM send whose amount settlement could not read, before anything about it is approved, signed or recorded. Other
+// transactions, and a send whose two amounts are readable but do not agree, are left to the wallet provider's own checks.
+function refuseUnreadableSend(transaction) {
+  const content = transaction?.content, send = content?.type === 'native' && content.data?.[0] === 'native' ? content.data[1] : undefined;
+  if (send?.nativeOperation === 'send' && readNativeSendAmount(content.amount, send.args?.[1]).status === 'unreadable') {
+    fail('transfer_unreadable', 'this form of DEM amount is not supported: a payment names its amount in OS as decimal text; nothing was signed or sent');
+  }
+}
 
 /**
  * createPaidApproval({session, transport, transactionTransport, relayOrigin, feeCeilingOs, projectPaidWrite, EmbeddedWalletError}) binds the keystore
@@ -97,13 +107,13 @@ const refusalEnvelope = error => ({ success: false, data: null, error: { code: e
  * provider request. `preparePaidWrite(request, {feeCeilingOs})` resolves `{content, signedContent, prepared}`: the deeply frozen approval request
  * `{method, address, purpose, content}` (the planner's content plus `feeCeilingOs` and `referenceBlock`) and Demos-finalized `transaction.content`, and an opaque frozen
  * handle. It rejects, before any node read: invalid_params (options, a request that is not bounded plain JSON, a method other than `sendTransaction`),
- * fee_ceiling_above_session, locked; then outcome_unknown for an unfinished retained native or anchor lane, the transport's or journal's own refusal,
+ * fee_ceiling_above_session, transfer_unreadable (a native send whose amount is not decimal OS text), locked; then outcome_unknown for an unfinished retained native or anchor lane, the transport's or journal's own refusal,
  * upstream_unavailable, and the planner's refusals. It never signs, authenticates, confirms, broadcasts or writes a journal record.
  * `authorizePaidWrite(prepared, approvedContent)` resolves an opaque frozen one-use permit when `prepared` is this view's handle and `approvedContent`
  * is its complete `content`; it rejects EmbeddedWalletError(paid_approval_mismatch) for another view's or session's handle or other content, and
  * (paid_approval_used) once a height recheck has started. A changed height refuses with paid_approval_stale. `request(request, {paidApproval: permit})` sends a `sendTransaction` only with this
  * view's authorized permit for exactly the prepared request, and answers the closed envelope otherwise, before the provider is entered:
- * paid_approval_required (no permit or an unknown one), paid_approval_used, paid_approval_mismatch (another view, another request), invalid_params
+ * transfer_unreadable, paid_approval_required (no permit or an unknown one), paid_approval_used, paid_approval_mismatch (another view, another request), invalid_params
  * (another option member, a request that is not bounded plain JSON). An entered request spends the permit, whatever its outcome. Other methods pass to `send`.
  *
  * The provider calls `approvalCheck(callback)` where it would ask the host to approve a write: inside an entered request it returns true after it
@@ -111,12 +121,14 @@ const refusalEnvelope = error => ({ success: false, data: null, error: { code: e
  * throws EmbeddedWalletError(paid_approval_mismatch | paid_approval_used | paid_approval_required for a `sendTransaction` with no entered request).
  * `signedContentCheck(content, debit)` runs synchronously before the inner transaction signature: it returns `debit` plus the approved pass ceiling as
  * `requiredCeilingOs` when `content` is exactly the prepared Demos content and the callback consumed this request's permit, and throws
- * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, or (paid_approval_required) outside an entered request.
+ * EmbeddedWalletError(paid_approval_mismatch, the cause kept) otherwise, (paid_approval_used) for a CREATE `closeKeyCall` closed, or
+ * (paid_approval_required) outside an entered request. `keyCallStarts(content)` runs in the same synchronous run, right before the key.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, projectPaidWrite, EmbeddedWalletError }) {
   // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
   // A record moves prepared → authorized → inFlight → consumed, and never back; `permits` maps each minted permit to its record.
   const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
+  const calls = { called: new Set(), closed: new Set() };
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
@@ -124,6 +136,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (requestLimit !== undefined && requestLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
     const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
+    refuseUnreadableSend(copy.params[0]);
     const address = session.getPublicAccount()?.address, transaction = copy.params[0];
     if (!address) fail('locked', 'the wallet is locked');
     const create = typeof transaction?.kind === 'string';
@@ -152,6 +165,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
+    recordKeyCalls(permit, calls);
     return permit;
   }
   // The checks before the provider is entered. A refusal here leaves the permit authorized for its own unchanged request.
@@ -171,7 +185,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   async function enter(viewToken, send, request, options) {
     if (request?.method !== 'sendTransaction') return send(request);
     let record;
-    try { record = admitEntry(viewToken, request, options); } catch (error) { return refusalEnvelope(error); }
+    try { refuseUnreadableSend(request.params?.[0]); record = admitEntry(viewToken, request, options); } catch (error) { return refusalEnvelope(error); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
     try { return await requestScope.run(record, () => send(JSON.parse(record.requestCanonical))); } finally { record.state = 'consumed'; }
@@ -179,9 +193,11 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   return Object.freeze({
     viewFor(anchorJournal, send) {
       const viewToken = Object.freeze({});
+      const authorizePaidWrite = (prepared, approvedContent) => authorize(viewToken, prepared, approvedContent);
+      recordKeyCalls(authorizePaidWrite, calls);
       return {
         preparePaidWrite: (request, options) => prepare(viewToken, anchorJournal, request, options),
-        authorizePaidWrite: (prepared, approvedContent) => authorize(viewToken, prepared, approvedContent),
+        authorizePaidWrite,
         request: (request, ...options) => enter(viewToken, send, request, options),
       };
     },
@@ -199,6 +215,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     signedContentCheck(content, debit) {
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
+      if (calls.closed.has(content.to)) throw refusePaid('paid_approval_used');
       if (record.state !== 'consumed') throw refusePaid('paid_approval_mismatch', new Error('the approval callback did not consume this request\'s permit'));
       let signedCanonical;
       try { signedCanonical = strictPaidJson(content); } catch (cause) { throw refusePaid('paid_approval_mismatch', cause); }
@@ -211,6 +228,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       return { ...debit, requiredCeilingOs: record.feeCeilingOs };
     },
+    keyCallStarts(content) { calls.called.add(content.to); },
   });
 }
 
@@ -218,6 +236,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
  * createRequestFeeLimit({EmbeddedWalletError}) checks one request's own gas and fee limit for a wallet without paid approvals. `viewFor(send)` returns
  * `{request, enforcesFeeCeiling}`: `request(request, {feeCeilingOs})` passes the request on under that limit, a positive decimal OS amount or undefined.
  * The limit bound to the request itself always holds: a missing option takes it, and a different one is answered `write-fee-cap` with nothing signed.
+ * A native send whose amount is not decimal OS text is answered `transfer_unreadable` before it is passed on.
  * `signedContentCheck(content, debit)` runs right before the signature and throws EmbeddedWalletError(write-fee-cap) for an unreadable or higher fee.
  */
 export function createRequestFeeLimit({ EmbeddedWalletError }) {
@@ -226,6 +245,9 @@ export function createRequestFeeLimit({ EmbeddedWalletError }) {
     viewFor: send => ({
       request(request, { feeCeilingOs } = {}) {
         if (feeCeilingOs !== undefined && (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs))) throw new TypeError('feeCeilingOs must be a positive decimal OS amount');
+        if (request?.method === 'sendTransaction') {
+          try { refuseUnreadableSend(request.params?.[0]); } catch (error) { return Promise.resolve(refusalEnvelope(error)); }
+        }
         const bound = requestFeeCeilingOf(request);
         if (bound !== undefined && feeCeilingOs !== undefined && feeCeilingOs !== bound) {
           return Promise.resolve({ success: false, error: { code: 'write-fee-cap', message: 'the limit given with this write is not the limit of its purchase; nothing was signed' } });

@@ -8,7 +8,7 @@ import { createPrivateKey, sign as signWithKey } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, api, finalization, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
   sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
@@ -21,6 +21,21 @@ const { enrollment } = await import('./kit-wallet-session.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 
 export { createSellerWalletSession };
+
+/** Return the job context for a session CREATE. */
+export const jobCreate = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
+/** Time allowed for a session test pass. */
+export const PASS_WINDOW_MS = 10_000;
+/** A pass of `session` over `fence`, opened as the host's effect boundary opens one. */
+export const passOver = (session, fence) => session.effectPass({ fence, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() {}, finalStop() {}, synchronousChecks: [],
+  feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
+
+/** Sends `request` through `wallet` in one pass of `session` on a fence the session leased. */
+export async function inSessionPass(session, wallet, request) {
+  const lease = await session.acquireConnectionFence();
+  try { return await session.runInEffectPass(passOver(session, lease), () => wallet.request(request)); } finally { lease.release(); }
+}
+
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const MANUAL_MAX_TOTAL_OS = '50000000000';
 /** The approval ledger file the world's manual approval writes, in the world's directory. */
@@ -109,11 +124,12 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
  * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
  * throws TypeError while a trace hold or stop is armed.
+ * `acquireLock(directory)` takes the first lock, in place of the seller's own, for a test of two processes on one directory.
  * `t.after` closes the world's current stages and releases its current lock.
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null } = {}) {
+  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null, acquireLock = acquireSellerStateLock } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
   if (manualOperator !== null) {
@@ -157,7 +173,7 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
   };
   await openPort(world.options);
   if (nodeScript) node.reply = nodeScript;
-  const lock = await acquireSellerStateLock(directory);
+  const lock = await acquireLock(directory);
   // Cleanup reads the world's current stages and lock, which a restart replaces.
   t.after(async () => { setPurchaseAdmission('held'); try { await world.stages.close(); } finally { world.lock.release(); } });
   world.lock = lock;

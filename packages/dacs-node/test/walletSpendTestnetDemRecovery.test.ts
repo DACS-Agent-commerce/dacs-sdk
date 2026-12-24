@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   captureWalletSpendPolicyV1,
+  payDemUnbegunHoldEvidenceHash,
   type WalletSpendRecoveryObservationV1,
   type WalletSpendReservationV1,
   type WalletSpendStateV1,
@@ -415,6 +416,96 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
     expect(subject.reports).toEqual([{
       status: "hold-needs-operator", reasonCode: HELD, reservationId: hold.reservationId,
     }]);
+  });
+
+  describe("a hold whose payment was never begun", () => {
+    const hold = demHold();
+    const neverBegun = (end: "retake" | "unpaid") => ({
+      disposition: "not-invoked" as const,
+      evidenceHash: payDemUnbegunHoldEvidenceHash(hold.reservationId, end),
+    });
+    const reservedRow = { ...plannedRow(hold), stage: "reserved" as const, demPreparation: "unsigned" as const };
+    const endedRow = (evidenceHash: string) => ({ ...reservedRow, stage: "released" as const, evidenceHash });
+
+    it.each(["retake", "unpaid"] as const)("may end with the %s evidence, without a chain read", async (end) => {
+      for (const stored of [reservedRow, endedRow(neverBegun("retake").evidenceHash)]) {
+        const subject = await world(stateOf(stored));
+        await expect(subject.rule.check(hold, neverBegun(end)))
+          .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-never-begun" });
+        expect(subject.calls).toEqual([]);
+        expect(subject.reports).toEqual([]);
+      }
+    });
+
+    it.each(["signing", "checkpoint"] as const)("may end as unpaid at %s while it is only reserved", async (demPreparation) => {
+      const subject = await world(stateOf({ ...reservedRow, demPreparation }));
+      await expect(subject.rule.check(hold, neverBegun("unpaid")))
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-never-begun" });
+      expect([subject.calls, subject.reports]).toEqual([[], []]);
+    });
+
+    it.each([
+      { name: "whose payment has begun", stored: { ...reservedRow, stage: "effect-pending" as const }, claim: neverBegun("unpaid") },
+      { name: "whose payment has begun after its checkpoint", stored: { ...reservedRow, stage: "effect-pending" as const, demPreparation: "checkpoint" as const }, claim: neverBegun("unpaid") },
+      { name: "claimed again after its checkpoint", stored: { ...reservedRow, demPreparation: "checkpoint" as const }, claim: neverBegun("retake") },
+      { name: "claimed again after signing", stored: { ...reservedRow, demPreparation: "signing" as const }, claim: neverBegun("retake") },
+      { name: "that is settled", stored: { ...row(hold, CONFIRMED_HASH), demPreparation: "unsigned" as const }, claim: neverBegun("unpaid") },
+      { name: "that ended another way", stored: endedRow(PREPARED_HASH), claim: neverBegun("unpaid") },
+      { name: "claimed with other evidence", stored: reservedRow, claim: { ...neverBegun("unpaid"), evidenceHash: PREPARED_HASH } },
+      { name: "claimed absent", stored: reservedRow, claim: { ...neverBegun("unpaid"), disposition: "terminal-absent" as const } },
+    ])("stays when it is one $name", async ({ stored, claim }) => {
+      const subject = await world(stateOf(stored));
+      await expect(subject.rule.check(hold, claim)).resolves.toEqual({ accepted: false, reasonCode: HELD });
+    });
+
+    const unrecordedRow: Omit<typeof reservedRow, "demPreparation"> & { demPreparation?: "unsigned" } = { ...reservedRow };
+    delete unrecordedRow.demPreparation;
+    it.each([
+      { name: "reserved", stored: unrecordedRow },
+      { name: "released for another try", stored: { ...unrecordedRow, stage: "released" as const, evidenceHash: neverBegun("retake").evidenceHash } },
+      { name: "released as unpaid", stored: { ...unrecordedRow, stage: "released" as const, evidenceHash: neverBegun("unpaid").evidenceHash } },
+    ])("stays, and is named to the operator once, when it is $name and its preparation is not recorded", async ({ stored }) => {
+      const subject = await world(stateOf(stored));
+      for (const end of ["retake", "unpaid"] as const) {
+        await expect(subject.rule.check(hold, neverBegun(end))).resolves.toEqual({ accepted: false, reasonCode: HELD });
+        await expect(subject.rule.authenticateRecovery(hold, neverBegun(end))).resolves.toBe(false);
+      }
+      expect(subject.calls).toEqual([]);
+      expect(subject.reports).toEqual([{
+        status: "hold-needs-operator", reasonCode: HELD, reservationId: hold.reservationId,
+      }]);
+    });
+
+    it("settles by its payment while its preparation is not recorded", async () => {
+      const subject = await world(stateOf(unrecordedRow));
+      await expect(subject.rule.check(hold, settled()))
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-paid" });
+    });
+
+    it("may end unpaid, and in no other way, when no hold is stored for it", async () => {
+      const missing = await world(stateOf());
+      await expect(missing.rule.check(hold, neverBegun("unpaid")))
+        .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-dem-never-held" });
+      for (const claim of [
+        neverBegun("retake"), { ...neverBegun("unpaid"), disposition: "terminal-absent" as const },
+        { ...neverBegun("unpaid"), evidenceHash: PREPARED_HASH },
+      ]) {
+        await expect(missing.rule.check(hold, claim))
+          .resolves.toEqual({ accepted: false, reasonCode: "wallet-spend-dem-hold-missing" });
+      }
+      expect([missing.calls, missing.reports]).toEqual([[], []]);
+    });
+
+    it("stays when its record cannot be read", async () => {
+      const unreadable = createDacsWalletSpendTestnetDemRecoveryV1({
+        policy: POLICY,
+        reader: { observeTransfer: async () => { throw new Error("expected no chain read"); } },
+        readState: async () => { throw new Error("disk error"); },
+        evidenceStore: { claim: async () => true },
+        report: () => undefined,
+      });
+      await expect(unreadable.authenticateRecovery(hold, neverBegun("unpaid"))).resolves.toBe(false);
+    });
   });
 
   it("settles a hold whose payment is found after a refused absence claim", async () => {

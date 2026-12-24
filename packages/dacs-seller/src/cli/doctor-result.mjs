@@ -1,11 +1,13 @@
-// What `doctor`'s checks share: the result record each returns and the report renders, and the certificate renewal margin
-// that both the local and the served certificate checks apply.
+// What `doctor`'s checks share: the result record each returns and the report renders, the certificate renewal margin that both
+// the local and the served certificate checks apply, and the notice given before the deployment record ends.
 
 /** Days before a certificate's end at which doctor fails it as near expiry: 30 days left fails, 31 passes. */
 export const CERT_RENEWAL_MARGIN_DAYS = 30;
+/** Days before the deployment record's end from which doctor says so: 7 days left warns, 8 does not. */
+export const RECORD_NOTICE_DAYS = 7;
 const DAY_MS = 86_400_000;
 
-/** The whole days from `nowMs` to `validToMs`, rounded down; negative once the certificate has ended. */
+/** The whole days from `nowMs` to `validToMs`, rounded down; negative once that end has passed. */
 export const certificateDaysLeft = (validToMs, nowMs) => Math.floor((validToMs - nowMs) / DAY_MS);
 
 /**

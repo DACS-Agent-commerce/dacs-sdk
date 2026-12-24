@@ -1,9 +1,8 @@
 import { readFileSync } from "node:fs";
-import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, test, vi } from "vitest";
-
 import type {
   AnchorReceipt,
   BundlePartyRole,
@@ -14,27 +13,18 @@ import {
   ed25519Sign,
   ed25519Verify,
   privateKeyFromSeed,
-  publicKeyFromRaw,
   publicKeyFromSeed,
   rawPublicKey,
   signedBytes,
 } from "../../src/crypto/index.js";
 import {
-  runFulfilmentCore,
-  sellerFulfilmentId,
-  type SellerDeliveredArtifact,
   type SellerDeliverableSpec,
-  type SellerFulfilmentAgreement,
   type SellerFulfilmentDeps,
-  type SellerFulfilmentListing,
-  type SellerFulfilmentRequest,
   type SellerFulfilmentResult,
-  type SellerFulfilmentSessionRecord,
-  type SellerPayloadAttestationRecord,
   type SignedSellerDeliveryEvidence,
 } from "../../src/agent/runFulfilmentCore.js";
+import { deliveryBlockIsInOrder } from "../../src/agent/deliveryBlockOrder.js";
 import { signFulfilmentVetRecords } from "../fixtures/fulfilmentVetRecords.js";
-import { verifySettlementEvidence } from "../../src/agent/verifySettlementEvidence.js";
 import {
   advanceDeliveryFinalisation,
   getDeliveryFinalisationStatus,
@@ -46,8 +36,6 @@ import {
   sellerFulfilmentCheckpointKey,
   verifyDurableSellerTerminalResult,
   type DurableSellerFulfilmentDeps,
-  type SellerEffectFence,
-  type SellerFinalSessionReceiptResult,
   type SellerFulfilmentDurability,
 } from "../../src/agent/runDurableFulfilmentCore.js";
 import {
@@ -66,65 +54,29 @@ import { createInMemoryFencedSessionStore, type FencedSessionStoreV2 } from "../
 import { createFsFencedSessionStore } from "../../src/agent/fencedSessionStoreFs.js";
 import type {
   SellerFulfilmentHandoff,
-  SellerFulfilmentReceiptStore,
   SellerPaymentAuthorization,
-  SellerPaymentEvidenceInput,
-  SellerReceiptClaim,
 } from "../../src/seller/paymentIntake.js";
-import { sellerFulfilmentCandidateHash } from "../../src/seller/paymentIntake.js";
 import {
   SELLER_FULFILMENT_VET_MODES,
-  sellerFulfilmentAuditSourceHash,
-  type SellerFulfilmentAuditSourceV1,
   type SellerFulfilmentVetMode,
 } from "../../src/seller/fulfilmentAuditSource.js";
-
-const NOW = 1_780_000_000_000;
-const SELLER = "did:demos:seller";
-const BUYER = "did:demos:buyer";
-const ORCHESTRATOR = "did:demos:orchestrator";
-const SELLER_SEED = new Uint8Array(32).fill(17);
-const ROTATED_SELLER_SEED = new Uint8Array(32).fill(23);
-const H = {
-  agreement: "a".repeat(64),
-  commitment: "b".repeat(64),
-  listing: "c".repeat(64),
-  buyerBundle: "d".repeat(64),
-  sellerBundle: "e".repeat(64),
-  paymentTx: "f".repeat(64),
-  attestation: "1".repeat(64),
-};
-const BUYER_REQUIREMENT = {
-  requirementVersion: "1" as const,
-  required: [{ scheme: "did", verificationRequired: true }],
-};
-const COMMITMENT_ADDRESS = "dacs3:commit:01J8ME0SXKQ4T9V2RC5HJ6WX7D";
-const AUDIT_SOURCE_COMMITMENT_SEPARATOR =
-  "dacs-x-seller-fulfilment-audit-source:v1:";
-
-function anchorReceipt(
-  logicalAddress: string,
-  hash: string,
-  state: AnchorReceipt["state"] = "included",
-): AnchorReceipt {
-  return {
-    receiptVersion: "1",
-    substrate: "test-sr2",
-    finalityProfile: "test-final",
-    logicalAddress,
-    nativeAddress: `native:${logicalAddress}`,
-    contentHash: hash,
-    transactionRef: { kind: "test", value: `tx:${hash}` },
-    writer: SELLER,
-    state,
-    observationDisposition: "established",
-    observedAt: NOW,
-    ...(state === "included" || state === "finalized"
-      ? { blockRef: { id: `block:${hash}`, height: "100", timestamp: NOW } }
-      : {}),
-    evidence: { kind: "test-proof", value: `proof:${hash}` },
-  };
-}
+import {
+  NOW,
+  SELLER,
+  BUYER,
+  ORCHESTRATOR,
+  SELLER_SEED,
+  ROTATED_SELLER_SEED,
+  H,
+  anchorReceipt,
+  paymentAuthorization,
+  demPaymentAuthorization,
+  fixture,
+  singularSignatureHash,
+  withoutFence,
+  durableHarness,
+  type DurableHarness,
+} from "../helpers/durableFulfilmentHarness.js";
 
 const TERMINAL_ROLES = ["buyer", "seller", "orchestrator"] as const;
 const TERMINAL_CLAIMS: Record<BundlePartyRole, string> = {
@@ -324,727 +276,6 @@ async function publishFailedTerminalBundle(
       `failed-session terminal publication stopped at ${outcome.stage}: ${outcome.reason}`,
     );
   }
-}
-
-function paymentAuthorization(): SellerPaymentAuthorization {
-  const evidenceInput: SellerPaymentEvidenceInput = {
-    evidenceVersion: "1",
-    jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-    phase: "pay-x402",
-    paymentTxRefs: [{
-      kind: "x402",
-      httpResource: "https://seller.example/pay",
-      paymentReceiptHash: "9".repeat(64),
-      settlementTxHash: H.paymentTx,
-      chainId: 8453,
-      protocolVersion: "2",
-    }],
-    observedAt: NOW - 2_000,
-    outcome: "success",
-    paymentAmount: { amount: "10", currency: "USDC" },
-    settlementFinality: {
-      model: "block-depth",
-      finalityBlocks: 12,
-      finalityObservedAt: NOW - 2_000,
-    },
-  };
-  return {
-    jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-    phaseIndex: 1,
-    agreementHash: H.agreement,
-    listingRef: { listingId: "listing-17", version: 4, contentHash: H.listing },
-    railId: "x402-test",
-    railRegistryVersion: 7,
-    commitment: {
-      ref: COMMITMENT_ADDRESS,
-      contentHash: H.commitment,
-      finalizedAt: NOW - 3_000,
-      signer: SELLER,
-    },
-    settlementIdentity: {
-      kind: "evm",
-      chainId: 8453,
-      txHash: H.paymentTx,
-      logIndex: 0,
-      includedAt: NOW - 2_500,
-    },
-    settlementId: `evm:8453:${H.paymentTx}:0`,
-    evidenceInput,
-    evidenceHash: sha256Hex(canonicalize(evidenceInput)),
-    payoutBindingTier: 1,
-    sessionBinding: "established",
-  };
-}
-
-function receiptClaim(authorization = paymentAuthorization()): SellerReceiptClaim {
-  return {
-    settlementId: authorization.settlementId,
-    jobId: authorization.jobId,
-    phaseIndex: authorization.phaseIndex,
-    observedAt: authorization.evidenceInput.observedAt,
-    evidenceHash: authorization.evidenceHash,
-    authorization,
-  };
-}
-
-interface ControlledStore extends SellerFulfilmentReceiptStore {
-  consumed: boolean;
-  claimValue: SellerReceiptClaim;
-  handoffValue?: SellerFulfilmentHandoff;
-}
-
-function controlledStore(
-  claimValue = receiptClaim(),
-  initiallyConsumed = false,
-): ControlledStore {
-  return {
-    consumed: initiallyConsumed,
-    claimValue,
-    async claim(input) {
-      return { status: "claimed", permitId: "permit-17", claim: input };
-    },
-    async inspectPermit(permitId) {
-      if (permitId !== "permit-17") return { status: "invalid" };
-      if (!this.consumed) {
-        return { status: "available", claim: structuredClone(this.claimValue) };
-      }
-      if (!this.handoffValue) throw new Error("consumed fixture lacks handoff");
-      return {
-        status: "already-consumed",
-        claim: structuredClone(this.claimValue),
-        handoff: structuredClone(this.handoffValue),
-      };
-    },
-    async consumePermit(permitId, handoff) {
-      if (permitId !== "permit-17") return { status: "invalid" };
-      if (this.consumed) {
-        if (!this.handoffValue) throw new Error("consumed fixture lacks handoff");
-        return {
-          status: "already-consumed",
-          claim: structuredClone(this.claimValue),
-          handoff: structuredClone(this.handoffValue),
-        };
-      }
-      this.handoffValue = structuredClone(handoff);
-      this.consumed = true;
-      return {
-        status: "consumed",
-        claim: structuredClone(this.claimValue),
-        handoff: structuredClone(this.handoffValue),
-      };
-    },
-  };
-}
-
-function payloadAttestationRecord(
-  spec: Extract<SellerDeliverableSpec, { kind: "attested-payload" }>,
-  bytes: Uint8Array,
-): SellerPayloadAttestationRecord {
-  const methodHash = sha256Hex(canonicalize(spec.verificationMethod!));
-  return {
-    payloadAttestationVersion: "1",
-    jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-    agreementHash: H.agreement,
-    deliverableSpecHash: sha256Hex(canonicalize(spec)),
-    payloadFormat: spec.payloadFormat,
-    payloadContentHash: sha256Hex(bytes),
-    verificationMethod: spec.verificationMethod!.kind,
-    verificationMethodHash: methodHash,
-    attempt: 0,
-    decision: "pass",
-    reason: "method proof verified",
-    methodEvidenceRef: {
-      anchor: { kind: "https", locator: "https://proof.example/evidence" },
-      contentHash: H.attestation,
-    },
-    verifiedAt: NOW - 500,
-    signature: { algorithm: "ed25519", signer: SELLER, value: "c2ln" },
-  };
-}
-
-function defaultArtifact(spec: SellerDeliverableSpec): SellerDeliveredArtifact {
-  if (spec.kind === "entitlement") {
-    const record = {
-      entitlementVersion: "1",
-      jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-      grantee: BUYER,
-      grantor: SELLER,
-      startsAt: NOW - 1_000,
-      endsAt: NOW - 1_000 + spec.durationSec * 1_000,
-      scope: { service: "analysis", tier: "pro", quotas: { calls: 100 } },
-      serviceEndpoint: "https://seller.example/use",
-      renewable: spec.renewable,
-      renewalSeq: 0,
-      signature: { algorithm: "ed25519" as const, signer: SELLER, value: "c2ln" },
-    };
-    return {
-      kind: "deliver-entitlement",
-      cleartextPayload: record,
-      anchoredValue: structuredClone(record),
-    };
-  }
-  if (spec.kind === "attested-payload") {
-    const bytes = Uint8Array.from(Buffer.from('{"result":"attested"}', "utf8"));
-    const record = payloadAttestationRecord(spec, bytes);
-    const methodHash = sha256Hex(canonicalize(spec.verificationMethod!));
-    return {
-      kind: "deliver-attested-payload",
-      cleartextBytes: bytes,
-      anchoredValue: bytes.slice(),
-      attestationRef: {
-        anchor: {
-          kind: "storage-program",
-          locator: `dacs4:payload-attestation:01J8ME0SXKQ4T9V2RC5HJ6WX7D:${methodHash}:0`,
-        },
-        contentHash: contentHash(record as unknown as Record<string, unknown>),
-      },
-    };
-  }
-  const payload = { answer: 42 };
-  const access = spec.accessModel === "buyer-only"
-    ? { model: "buyer-only" as const, allowed: ["demos-address-buyer"] }
-    : spec.accessModel === "encrypt-to-buyer"
-      ? {
-          model: "encrypt-to-buyer" as const,
-          encryptionRecipient: "demos-encryption-key-buyer",
-        }
-      : { model: "public" as const };
-  return {
-    kind: "deliver-storage-program",
-    cleartextPayload: payload,
-    anchoredValue: structuredClone(payload),
-    access,
-  };
-}
-
-function handoffArtifactHash(artifact: SellerDeliveredArtifact): string {
-  if (artifact.kind !== "deliver-attested-payload") {
-    return sha256Hex(canonicalize(artifact));
-  }
-  const cleartextBytes = artifact.cleartextBytes!;
-  const anchoredValue = artifact.anchoredValue as Uint8Array;
-  return sha256Hex(canonicalize({
-    kind: artifact.kind,
-    cleartextBytes: {
-      length: cleartextBytes.byteLength,
-      sha256: sha256Hex(cleartextBytes),
-    },
-    anchoredValue: {
-      length: anchoredValue.byteLength,
-      sha256: sha256Hex(anchoredValue),
-    },
-    attestationRef: artifact.attestationRef,
-  }));
-}
-
-interface Fixture {
-  authorization: SellerPaymentAuthorization;
-  claim: SellerReceiptClaim;
-  store: ControlledStore;
-  agreement: SellerFulfilmentAgreement;
-  listing: SellerFulfilmentListing;
-  session: SellerFulfilmentSessionRecord;
-  auditSource: SellerFulfilmentAuditSourceV1;
-  artifact: SellerDeliveredArtifact;
-  request: SellerFulfilmentRequest;
-  deps: SellerFulfilmentDeps;
-}
-
-function fixture(
-  spec: SellerDeliverableSpec = { kind: "storage-program", accessModel: "public" },
-  initiallyConsumed = false,
-): Fixture {
-  const authorization = paymentAuthorization();
-  const phase = spec.kind === "storage-program"
-    ? "deliver-storage-program"
-    : spec.kind === "entitlement"
-      ? "deliver-entitlement"
-      : "deliver-attested-payload";
-  if (spec.kind === "attested-payload") {
-    authorization.payloadVerificationProducerAdmission = {
-      operation: "produce",
-      disposition: "supported",
-      listingRef: structuredClone(authorization.listingRef),
-      verificationMethodKind: spec.verificationMethod!.kind,
-      verificationMethodHash: sha256Hex(canonicalize(spec.verificationMethod!)),
-      deliverableSpecHash: sha256Hex(canonicalize(spec)),
-      admittedAt: authorization.commitment.finalizedAt,
-    };
-  }
-  const claim = receiptClaim(authorization);
-  const store = controlledStore(claim, false);
-  const buyerVetRef = {
-    anchor: {
-      kind: "storage-program" as const,
-      locator: "dacs2:composite:01J8ME0SXKQ4T9V2RC5HJ6WX7D:did%3Ademos%3Abuyer",
-    },
-    contentHash: "2".repeat(64),
-  };
-  const sellerVetRef = {
-    anchor: {
-      kind: "storage-program" as const,
-      locator: "dacs2:composite:01J8ME0SXKQ4T9V2RC5HJ6WX7D:did%3Ademos%3Aseller",
-    },
-    contentHash: "3".repeat(64),
-  };
-  const commitmentRef = {
-    anchor: { kind: "storage-program" as const, locator: COMMITMENT_ADDRESS },
-    contentHash: H.commitment,
-  };
-  const listing: SellerFulfilmentListing = {
-    pin: { ...authorization.listingRef },
-    sellerPrimaryClaim: SELLER,
-    buyerRequirement: structuredClone(BUYER_REQUIREMENT),
-    pipeline: [
-      { kind: "commit-payee-bound-agreement" },
-      { kind: "pay-x402", parameters: { rail: authorization.railId } },
-      { kind: phase },
-    ],
-    deliverable: spec,
-  };
-  const agreement: SellerFulfilmentAgreement = {
-    artifactKind: "payee-bound",
-    ref: "agreement:01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-    contentHash: H.agreement,
-    jobId: authorization.jobId,
-    listingPin: { ...authorization.listingRef },
-    buyer: {
-      primaryClaim: BUYER,
-      bundleHash: H.buyerBundle,
-      vetRecordRef: structuredClone(buyerVetRef),
-      storageAddress: "demos-address-buyer",
-      encryptionKey: "demos-encryption-key-buyer",
-    },
-    seller: {
-      primaryClaim: SELLER,
-      bundleHash: H.sellerBundle,
-      vetRecordRef: structuredClone(sellerVetRef),
-    },
-    deliverableRef: {
-      deliverableType: spec.kind,
-      hash: sha256Hex(canonicalize(spec)),
-      ...(spec.kind === "storage-program" && spec.schemaUrl ? { schemaUrl: spec.schemaUrl } : {}),
-    },
-    commitment: {
-      status: "finalized",
-      ref: COMMITMENT_ADDRESS,
-      agreementHash: H.agreement,
-      recordContentHash: H.commitment,
-      finalizedAt: NOW - 3_000,
-      signer: SELLER,
-    },
-  };
-  const paymentRef = {
-    anchor: {
-      kind: "storage-program" as const,
-      locator: `dacs4:payment:${authorization.jobId}:${authorization.railId}:1`,
-    },
-    contentHash: authorization.evidenceHash,
-  };
-  const session: SellerFulfilmentSessionRecord = {
-    recordVersion: "1",
-    jobId: authorization.jobId,
-    state: "settle-pending",
-    listingRef: { ...authorization.listingRef },
-    parties: [
-      {
-        role: "buyer",
-        bundleHash: H.buyerBundle,
-        primaryClaim: BUYER,
-        vetRecordRef: structuredClone(buyerVetRef),
-      },
-      {
-        role: "seller",
-        bundleHash: H.sellerBundle,
-        primaryClaim: SELLER,
-        vetRecordRef: structuredClone(sellerVetRef),
-      },
-      { role: "orchestrator", bundleHash: H.sellerBundle, primaryClaim: SELLER },
-    ],
-    pipeline: structuredClone(listing.pipeline),
-    phaseResults: [
-      {
-        index: 0,
-        step: structuredClone(listing.pipeline[0]!),
-        invokedAt: NOW - 4_000,
-        result: {
-          ok: true,
-          txRefs: [{
-            kind: "storage-program",
-            address: "stor-commitment-01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-            writeTxHash: "5".repeat(64),
-          }],
-          contextDelta: {},
-          attestationRef: structuredClone(commitmentRef),
-        },
-        contextDelta: {},
-      },
-      {
-        index: 1,
-        step: structuredClone(listing.pipeline[1]!),
-        invokedAt: NOW - 2_100,
-        result: {
-          ok: true,
-          txRefs: structuredClone(authorization.evidenceInput.paymentTxRefs),
-          contextDelta: {},
-          attestationRef: paymentRef,
-        },
-        contextDelta: {},
-      },
-    ],
-    startedAt: NOW - 10_000,
-    lastUpdatedAt: NOW - 2_000,
-    recipeRegistryVersion: 3,
-    railRegistryVersion: authorization.railRegistryVersion,
-  };
-  const commitmentAnchorReceipt = anchorReceipt(
-    COMMITMENT_ADDRESS,
-    H.commitment,
-    "finalized",
-  );
-  commitmentAnchorReceipt.blockRef!.timestamp = authorization.commitment.finalizedAt;
-  const commitmentContext = {
-    "commit-payee-bound-agreement": {
-      agreementHash: authorization.agreementHash,
-      anchorTxRef: structuredClone(session.phaseResults[0]!.result.txRefs![0]!),
-      anchorReceipt: commitmentAnchorReceipt,
-      committedAt: authorization.commitment.finalizedAt,
-    },
-  };
-  session.phaseResults[0]!.result.contextDelta = structuredClone(commitmentContext);
-  session.phaseResults[0]!.contextDelta = structuredClone(commitmentContext);
-  const auditSource: SellerFulfilmentAuditSourceV1 = {
-    sourceVersion: "1",
-    session: structuredClone(session),
-    artifacts: {
-      agreementCommitment: structuredClone(commitmentRef),
-      vetRecords: [structuredClone(buyerVetRef), structuredClone(sellerVetRef)],
-      vetRequirements: [
-        {
-          vetRecordRef: structuredClone(buyerVetRef),
-          evaluatedParty: BUYER,
-          requirement: structuredClone(BUYER_REQUIREMENT),
-          verifier: SELLER,
-          freshness: [{
-            ref: {
-              anchor: {
-                kind: "storage-program",
-                locator: "dacs2:01J8ME0SXKQ4T9V2RC5HJ6WX7D:did:demos%3Abuyer:v1",
-              },
-              contentHash: "4".repeat(64),
-              recipeVersion: 1,
-            },
-            sourceJobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7D",
-            scheme: "did",
-            identifier: "demos:buyer",
-            method: "self-signed",
-            requirement: structuredClone(BUYER_REQUIREMENT.required[0]!),
-          }],
-          dealSpecific: [],
-        },
-        {
-          vetRecordRef: structuredClone(sellerVetRef),
-          evaluatedParty: SELLER,
-          requirement: { requirementVersion: "1", required: [] },
-          verifier: BUYER,
-          freshness: [],
-          dealSpecific: [],
-        },
-      ],
-      settlementEvidence: [structuredClone(paymentRef)],
-    },
-    provenanceProfile: "dacs-sdk-operational-v1",
-  };
-  const artifact = defaultArtifact(spec);
-  const preparedPayloadRecord = spec.kind === "attested-payload" && artifact.cleartextBytes
-    ? payloadAttestationRecord(spec, artifact.cleartextBytes)
-    : undefined;
-  const logicalAddress = phase === "deliver-entitlement"
-    ? "dacs4:entitlement:01J8ME0SXKQ4T9V2RC5HJ6WX7D:0"
-    : "dacs4:deliverable:01J8ME0SXKQ4T9V2RC5HJ6WX7D";
-  if (initiallyConsumed) {
-    const fulfilmentId = sellerFulfilmentId({
-      jobId: authorization.jobId,
-      paymentPhaseIndex: authorization.phaseIndex,
-      deliveryPhaseIndex: 2,
-      settlementId: authorization.settlementId,
-      agreementHash: authorization.agreementHash,
-      paymentEvidenceHash: authorization.evidenceHash,
-    });
-    const authorizationHash = sha256Hex(canonicalize(authorization));
-    const auditSourceHash = sellerFulfilmentAuditSourceHash(auditSource);
-    const candidate: SellerFulfilmentHandoff["candidate"] = {
-      status: "prepared",
-      validatedAt: NOW,
-      artifactHash: handoffArtifactHash(artifact),
-      delivery: {
-        artifact: structuredClone(artifact),
-        ...(preparedPayloadRecord
-          ? { payloadAttestationRecord: structuredClone(preparedPayloadRecord) }
-          : {}),
-      },
-    };
-    const unsignedCommitment = {
-      commitmentVersion: "1" as const,
-      fulfilmentId,
-      jobId: authorization.jobId,
-      agreementRef: agreement.ref,
-      agreementHash: authorization.agreementHash,
-      commitmentRef: agreement.commitment.ref,
-      authorizationHash,
-      paymentPhaseIndex: authorization.phaseIndex,
-      deliveryPhaseIndex: 2,
-      phase: phase as SellerFulfilmentHandoff["phase"],
-      logicalAddress,
-      deliverableSpecHash: sha256Hex(canonicalize(spec)),
-      auditSourceHash,
-      candidateHash: sellerFulfilmentCandidateHash(candidate),
-      deliveryInvokedAt: session.lastUpdatedAt,
-    };
-    store.consumed = true;
-    store.handoffValue = {
-      handoffVersion: "2",
-      fulfilmentId,
-      jobId: authorization.jobId,
-      agreementRef: agreement.ref,
-      agreementHash: authorization.agreementHash,
-      commitmentRef: agreement.commitment.ref,
-      authorizationHash,
-      settlementId: authorization.settlementId,
-      paymentEvidenceHash: authorization.evidenceHash,
-      paymentPhaseIndex: authorization.phaseIndex,
-      deliveryPhaseIndex: 2,
-      phase,
-      logicalAddress,
-      deliverableSpecHash: sha256Hex(canonicalize(spec)),
-      agreementViewHash: sha256Hex(canonicalize(agreement)),
-      validationFloorAt: Math.max(
-        agreement.commitment.finalizedAt,
-        authorization.evidenceInput.observedAt,
-        session.lastUpdatedAt,
-      ),
-      deliveryInvokedAt: session.lastUpdatedAt,
-      evidenceAuthority: { primaryClaim: SELLER, algorithm: "ed25519" },
-      auditSource: structuredClone(auditSource),
-      auditSourceHash,
-      auditSourceCommitment: {
-        ...unsignedCommitment,
-        signature: {
-          algorithm: "ed25519",
-          signer: SELLER,
-          value: Buffer.from(ed25519Sign(
-            signedBytes(
-              AUDIT_SOURCE_COMMITMENT_SEPARATOR,
-              contentHash(unsignedCommitment as unknown as Record<string, unknown>),
-            ),
-            privateKeyFromSeed(SELLER_SEED),
-          )).toString("base64url"),
-        },
-      },
-      candidate,
-    };
-  }
-  const anchoredHash = phase === "deliver-attested-payload"
-    ? sha256Hex(artifact.cleartextBytes!)
-    : phase === "deliver-entitlement"
-      ? contentHash(artifact.cleartextPayload as Record<string, unknown>)
-      : sha256Hex(canonicalize(artifact.anchoredValue));
-  let reconciliationCount = 0;
-  let anchoredEvidence: unknown;
-  const request: SellerFulfilmentRequest = {
-    agreementRef: agreement.ref,
-    agreementHash: agreement.contentHash,
-    commitmentRef: agreement.commitment.ref,
-    deliveryPhaseIndex: 2,
-    paymentPermitId: "permit-17",
-    ...(authorization.payloadVerificationProducerAdmission
-      ? {
-          payloadVerificationProducerAdmission: structuredClone(
-            authorization.payloadVerificationProducerAdmission,
-          ),
-        }
-      : {}),
-  };
-  const deps: SellerFulfilmentDeps = {
-    receiptStore: store,
-    auditSourceProfile: "v2",
-    resolveAgreement: async () => ({ status: "verified", value: agreement }),
-    resolveListing: async () => ({ status: "verified", value: listing }),
-    resolveAuditSource: async () => ({
-      status: "verified",
-      value: { ...structuredClone(auditSource), session: structuredClone(session) },
-    }),
-    prepareDelivery: async () => ({
-      status: "prepared",
-      delivery: {
-        artifact,
-        ...(preparedPayloadRecord
-          ? { payloadAttestationRecord: preparedPayloadRecord }
-          : {}),
-      },
-    }),
-    submitDelivery: async () => ({ status: "accepted", reconciliationId: "delivery:01J8ME0SXKQ4T9V2RC5HJ6WX7D:1" }),
-    reconcileDelivery: vi.fn(async () => {
-      reconciliationCount += 1;
-      return reconciliationCount === 1 && !initiallyConsumed
-        ? { status: "absent" as const, reason: "authoritative absence" }
-        : {
-            status: "complete" as const,
-            reconciliationId: "delivery:01J8ME0SXKQ4T9V2RC5HJ6WX7D:1",
-            observedAt: NOW,
-          };
-    }),
-    resolveDelivery: async () => ({
-      status: "verified",
-      value: { artifact, anchorReceipt: anchorReceipt(logicalAddress, anchoredHash) },
-    }),
-    verifyAnchorReceipt: async () => ({ disposition: "valid" }),
-    verifyDeliverySchema: async () => ({ disposition: "valid" }),
-    verifyEncryptedDelivery: async () => ({ disposition: "valid" }),
-    resolvePayloadAttestation: async () => {
-      if (spec.kind !== "attested-payload" || !artifact.cleartextBytes) {
-        return { status: "rejected", reason: "not an attested payload" };
-      }
-      const record = payloadAttestationRecord(spec, artifact.cleartextBytes);
-      const ref = artifact.attestationRef!;
-      return {
-        status: "verified",
-        value: {
-          record,
-          anchorReceipt: anchorReceipt(ref.anchor.locator, contentHash(record)),
-        },
-      };
-    },
-    resolvePayloadVerificationCapability: async () => ({ disposition: "supported" }),
-    anchorPayloadAttestation: async ({ ref, recordHash }) => ({
-      status: "anchored",
-      ref: structuredClone(ref),
-      anchorReceipt: anchorReceipt(ref.anchor.locator, recordHash),
-    }),
-    verifyPayloadAttestationSignature: async () => ({ disposition: "valid" }),
-    verifyPayloadMethodProof: async () => ({ disposition: "valid" }),
-    verifyEntitlementSignature: async () => ({ disposition: "valid" }),
-    evidenceSigner: {
-      algorithm: "ed25519",
-      signer: SELLER,
-      sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)),
-    },
-    auditSourceCommitmentSigner: {
-      algorithm: "ed25519",
-      signer: SELLER,
-      sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)),
-    },
-    verifyEvidenceSignature: async ({ signedBytes, signature, expectedSigner }) => {
-      if (signature.algorithm !== "ed25519" || signature.signer !== expectedSigner) {
-        return { disposition: "invalid", reason: "unexpected signer or algorithm" };
-      }
-      const signatureBytes = Uint8Array.from(Buffer.from(signature.value, "base64url"));
-      return ed25519Verify(
-        signedBytes,
-        signatureBytes,
-        publicKeyFromSeed(SELLER_SEED),
-      )
-        ? { disposition: "valid" }
-        : { disposition: "invalid", reason: "signature mismatch" };
-    },
-    verifyAuditSourceCommitmentSignature: async ({
-      signedBytes: commitmentBytes,
-      signature,
-      expectedSigner,
-    }) => {
-      if (signature.algorithm !== "ed25519" || signature.signer !== expectedSigner) {
-        return { disposition: "invalid", reason: "unexpected signer or algorithm" };
-      }
-      return ed25519Verify(
-        commitmentBytes,
-        Uint8Array.from(Buffer.from(signature.value, "base64url")),
-        publicKeyFromSeed(SELLER_SEED),
-      )
-        ? { disposition: "valid" }
-        : { disposition: "invalid", reason: "signature mismatch" };
-    },
-    anchorEvidence: async ({ evidence, evidenceHash }) => {
-      anchoredEvidence = structuredClone(evidence);
-      const locator = "dacs4:test-delivery-evidence:01J8ME0SXKQ4T9V2RC5HJ6WX7D";
-      return {
-        status: "anchored",
-        ref: { anchor: { kind: "storage-program", locator }, contentHash: evidenceHash },
-        anchorReceipt: anchorReceipt(locator, evidenceHash, "included"),
-      };
-    },
-    resolveEvidence: async () => anchoredEvidence === undefined
-      ? { status: "indeterminate", reason: "evidence is not readable" }
-      : { status: "verified", value: structuredClone(anchoredEvidence) },
-    nowMs: () => NOW,
-  };
-  return {
-    authorization,
-    claim,
-    store,
-    agreement,
-    listing,
-    session,
-    auditSource,
-    artifact,
-    request,
-    deps,
-  };
-}
-
-function singularSignatureHash(record: Record<string, unknown>): string {
-  return sha256Hex(canonicalize(Object.fromEntries(
-    Object.entries(record).filter(([key]) => key !== "signature"),
-  )));
-}
-
-function installPayloadRecord(
-  f: Fixture,
-  spec: Extract<SellerDeliverableSpec, { kind: "attested-payload" }>,
-  record: SellerPayloadAttestationRecord,
-): void {
-  if (!(f.artifact.cleartextBytes instanceof Uint8Array)) throw new Error("DPA fixture required");
-  const recordHash = singularSignatureHash(record as unknown as Record<string, unknown>);
-  const methodHash = sha256Hex(canonicalize(spec.verificationMethod!));
-  f.artifact.attestationRef = {
-    anchor: {
-      kind: "storage-program",
-      locator: `dacs4:payload-attestation:01J8ME0SXKQ4T9V2RC5HJ6WX7D:${methodHash}:${record.attempt}`,
-    },
-    contentHash: recordHash,
-  };
-  f.deps.prepareDelivery = async () => ({
-    status: "prepared",
-    delivery: {
-      artifact: f.artifact,
-      payloadAttestationRecord: record,
-    },
-  });
-  f.deps.anchorPayloadAttestation = async ({ ref, recordHash: anchoredHash }) => ({
-    status: "anchored",
-    ref: structuredClone(ref),
-    anchorReceipt: anchorReceipt(ref.anchor.locator, anchoredHash),
-  });
-  f.deps.resolvePayloadAttestation = async () => ({
-    status: "verified",
-    value: {
-      record: structuredClone(record),
-      anchorReceipt: anchorReceipt(f.artifact.attestationRef!.anchor.locator, recordHash),
-    },
-  });
-}
-
-type EffectName = "payload" | "delivery" | "evidence" | "final";
-
-interface DurableHarness {
-  fixture: Fixture;
-  deps: DurableSellerFulfilmentDeps;
-  durability: SellerFulfilmentDurability;
-  store: FencedSessionStoreV2;
-  counts: Record<EffectName, number>;
-  fences: Record<EffectName, SellerEffectFence[]>;
-  loseAfter: Set<EffectName>;
-  committed: Partial<Record<EffectName, unknown>>;
-  finalReceipt: { exact: string; bytes: Uint8Array };
 }
 
 type FencedStoreLoad = Awaited<ReturnType<FencedSessionStoreV2["load"]>>;
@@ -1285,6 +516,27 @@ const terminalTamperCases: Array<{
     },
   },
   {
+    // The evidence is signed over the read-back's time, so a saved read-back with another time is refused.
+    label: "coherently rehashed delivery-reconciliation time",
+    tamper(record) {
+      const checkpoints = record.checkpoints.filter(
+        (item) => item.key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2),
+      );
+      if (checkpoints.length === 0) throw new Error("delivery reconciliation missing");
+      for (const checkpoint of checkpoints) {
+        if (typeof checkpoint.data?.observation !== "string") {
+          throw new Error("delivery observation missing");
+        }
+        const observation = decodeDurableForTest(checkpoint.data.observation);
+        if (!isRecordForTest(observation)) throw new Error("delivery observation missing");
+        observation.observedAt = NOW + 1;
+        const encoded = encodeDurableForTest(observation);
+        checkpoint.data.observation = encoded;
+        checkpoint.data.observationHash = durableHashForTest(encoded);
+      }
+    },
+  },
+  {
     label: "deleted delivery-readback history",
     tamper(record) {
       record.checkpoints = record.checkpoints.filter(
@@ -1372,113 +624,6 @@ const terminalTamperCases: Array<{
     },
   },
 ];
-
-function withoutFence<T extends object>(input: T & { fence: SellerEffectFence }): T {
-  const { fence: _fence, ...rest } = input;
-  return rest as T;
-}
-
-function durableHarness(
-  spec: SellerDeliverableSpec = { kind: "storage-program", accessModel: "public" },
-  options: { initiallyConsumed?: boolean; store?: FencedSessionStoreV2; workerId?: string } = {},
-): DurableHarness {
-  const f = fixture(spec, options.initiallyConsumed ?? false);
-  const store = options.store ?? createInMemoryFencedSessionStore();
-  const counts: Record<EffectName, number> = {
-    payload: 0,
-    delivery: 0,
-    evidence: 0,
-    final: 0,
-  };
-  const fences: Record<EffectName, SellerEffectFence[]> = {
-    payload: [],
-    delivery: [],
-    evidence: [],
-    final: [],
-  };
-  const loseAfter = new Set<EffectName>();
-  const committed: Partial<Record<EffectName, unknown>> = {};
-  const finalReceipt = {
-    exact: "final-receipt:01J8ME0SXKQ4T9V2RC5HJ6WX7D:1",
-    bytes: Uint8Array.from([0, 1, 2, 253, 254, 255]),
-  };
-  const maybeLose = (name: EffectName): void => {
-    if (loseAfter.delete(name)) throw new Error(`${name} response lost after commit`);
-  };
-
-  const deps = {
-    ...f.deps,
-    submitDelivery: async (input) => {
-      counts.delivery += 1;
-      fences.delivery.push(structuredClone(input.fence));
-      const output = await f.deps.submitDelivery(withoutFence(input));
-      committed.delivery = structuredClone(output);
-      maybeLose("delivery");
-      return output;
-    },
-    ...(f.deps.anchorPayloadAttestation
-      ? {
-          anchorPayloadAttestation: async (input) => {
-            counts.payload += 1;
-            fences.payload.push(structuredClone(input.fence));
-            const output = await f.deps.anchorPayloadAttestation!(withoutFence(input));
-            committed.payload = structuredClone(output);
-            maybeLose("payload");
-            return output;
-          },
-        }
-      : {}),
-    anchorEvidence: async (input) => {
-      counts.evidence += 1;
-      fences.evidence.push(structuredClone(input.fence));
-      const output = await f.deps.anchorEvidence(withoutFence(input));
-      committed.evidence = structuredClone(output);
-      maybeLose("evidence");
-      return output;
-    },
-  } as DurableSellerFulfilmentDeps;
-
-  const durability: SellerFulfilmentDurability = {
-    store,
-    workerId: options.workerId ?? "worker-a",
-    leaseTtlMs: 60_000,
-    leaseNowMs: () => NOW,
-    reconcilePayloadAttestation: async () =>
-      committed.payload as Awaited<ReturnType<NonNullable<SellerFulfilmentDeps["anchorPayloadAttestation"]>>> ??
-        { status: "indeterminate", reason: "payload publication is not yet visible" },
-    reconcileDeliverySubmission: async () =>
-      committed.delivery as Awaited<ReturnType<SellerFulfilmentDeps["submitDelivery"]>> ??
-        { status: "indeterminate", reason: "delivery submission is not yet visible" },
-    reconcileEvidencePublication: async () =>
-      committed.evidence as Awaited<ReturnType<SellerFulfilmentDeps["anchorEvidence"]>> ??
-        { status: "indeterminate", reason: "evidence publication is not yet visible" },
-    publishFinalSessionReceipt: async (input) => {
-      counts.final += 1;
-      fences.final.push(structuredClone(input.fence));
-      const output: SellerFinalSessionReceiptResult = {
-        status: "recorded",
-        receipt: structuredClone(finalReceipt),
-      };
-      committed.final = structuredClone(output);
-      maybeLose("final");
-      return output;
-    },
-    reconcileFinalSessionReceipt: async () =>
-      committed.final as SellerFinalSessionReceiptResult ??
-        { status: "indeterminate", reason: "final receipt is not yet visible" },
-  };
-  return {
-    fixture: f,
-    deps,
-    durability,
-    store,
-    counts,
-    fences,
-    loseAfter,
-    committed,
-    finalReceipt,
-  };
-}
 
 describe("runDurableFulfilmentCore on repaired #120", () => {
   test.each(["required", "oneOf"] as const)("requires explicit presence opt-in for durable %s delivery on retry", async (placement) => {
@@ -2606,6 +1751,136 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     expect(recovered.decision).toBe("completed");
     expect(reconciliationCalls).toBe(3);
     expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+  });
+
+  describe("a delivery that names its block", () => {
+    const COMMITMENT_TIME = NOW - 3_000;
+    const PAYMENT_TIME = NOW - 2_000;
+    const PAYMENT_BLOCK = 110;
+    const DAY = 86_400_000;
+    const DELIVERY_TX = "delivery:01J8ME0SXKQ4T9V2RC5HJ6WX7D:1";
+    type Block = { blockNumber?: number; observedAt: number };
+
+    /** The commitment is in block 100 and the payment in block 110 of the same chain. The seller checks and sends at NOW. */
+    function blockHarness(
+      first: Block,
+      { later = first, reconciliationId = DELIVERY_TX, authorization = demPaymentAuthorization(PAYMENT_BLOCK) }: {
+        later?: Block; reconciliationId?: string; authorization?: SellerPaymentAuthorization;
+      } = {},
+    ) {
+      const h = durableHarness(undefined, { authorization });
+      const signed = vi.spyOn(h.deps.auditSourceCommitmentSigner!, "sign");
+      let reads = 0;
+      h.deps.reconcileDelivery = async () => {
+        reads += 1;
+        return reads === 1
+          ? { status: "absent", reason: "authoritative absence" }
+          : { status: "complete", reconciliationId, ...(reads === 2 ? first : later) };
+      };
+      const run = (workerId = "worker-a") =>
+        runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
+      return { h, run, signed };
+    }
+
+    test.each([
+      ["stamped 400 ms before the seller's check", { blockNumber: 111, observedAt: NOW - 400 }],
+      ["stamped a second before the seller's check", { blockNumber: 111, observedAt: NOW - 1_000 }],
+      ["stamped a minute before the seller's check", { blockNumber: 111, observedAt: NOW - 60_000 }],
+      ["stamped a day after the seller's clock", { blockNumber: 111, observedAt: NOW + DAY }],
+      ["with the payment block's time and a higher number", { blockNumber: 111, observedAt: PAYMENT_TIME }],
+      ["that is the payment's own block", { blockNumber: PAYMENT_BLOCK, observedAt: PAYMENT_TIME }],
+      ["stamped just before a payment on another chain", { blockNumber: 111, observedAt: PAYMENT_TIME - 1 }, paymentAuthorization()],
+      ["stamped a minute before a payment on another chain", { blockNumber: 111, observedAt: PAYMENT_TIME - 60_000 }, paymentAuthorization()],
+      ["right after the commitment's, paid on another chain", { blockNumber: 101, observedAt: COMMITMENT_TIME }, paymentAuthorization()],
+    ] as const)("is finished once from a block %s", async (_label, block, authorization?: SellerPaymentAuthorization) => {
+      const { h, run, signed } = blockHarness(block, { authorization });
+      const result = await run();
+      expect(result.decision).toBe("completed");
+      if (result.decision !== "completed") throw new Error("delivery did not complete");
+      expect(result.evidence.observedAt).toBe(block.observedAt);
+      expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+      expect(signed).toHaveBeenCalledTimes(1);
+      const session = await h.store.load("01J8ME0SXKQ4T9V2RC5HJ6WX7D");
+      if (session.status !== "ok") throw new Error("session missing");
+      const projected = await projectDurableSellerAuditPending({
+        record: session.record,
+        verifiedAgreement: h.fixture.agreement,
+        verifiedListing: h.fixture.listing,
+        expectedDeliveryWriter: { role: "seller", primaryClaim: SELLER },
+        verifyEvidenceSignature: h.deps.verifyEvidenceSignature,
+        verifyAuditSourceCommitmentSignature: h.deps.verifyAuditSourceCommitmentSignature,
+        verifyAnchorReceipt: h.deps.verifyAnchorReceipt,
+      });
+      expect(projected.session.lastUpdatedAt).toBe(Math.max(NOW, block.observedAt));
+      const replayed = await run("worker-b");
+      if (replayed.decision !== "completed") throw new Error("the replay did not complete");
+      expect(canonicalize(replayed.evidence)).toBe(canonicalize(result.evidence));
+      expect(replayed.evidenceRef).toEqual(result.evidenceRef);
+      expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+    });
+
+    test.each([
+      ["before the payment's, stamped later", { blockNumber: 109, observedAt: NOW }],
+      ["before the payment's, with the same time", { blockNumber: 109, observedAt: PAYMENT_TIME }],
+      ["before the commitment's, stamped later", { blockNumber: 99, observedAt: NOW }],
+      ["before the commitment's, with the same time", { blockNumber: 99, observedAt: COMMITMENT_TIME }],
+      // A payment on another chain has no number to compare, so only the commitment's block can refuse.
+      ["before the commitment's, stamped after a payment on another chain", { blockNumber: 99, observedAt: NOW }, paymentAuthorization()],
+      ["that is the commitment's own, stamped after a payment on another chain", { blockNumber: 100, observedAt: NOW }, paymentAuthorization()],
+    ] as const)("is refused from a block %s", async (_label, block, authorization?: SellerPaymentAuthorization) => {
+      const { h, run } = blockHarness(block, { authorization });
+      const result = await run();
+      expect(result).toMatchObject({ decision: "indeterminate", code: "delivery-block-order-invalid", safeToRetryDelivery: false });
+      expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 0, final: 0 });
+      const session = await h.store.load("01J8ME0SXKQ4T9V2RC5HJ6WX7D");
+      if (session.status !== "ok") throw new Error("session missing");
+      expect(session.record.checkpoints.some(({ key }) =>
+        key === sellerFulfilmentCheckpointKey.deliveryReconciliation(2))).toBe(false);
+    });
+
+    test.each([
+      ["in DEM", demPaymentAuthorization(PAYMENT_BLOCK)],
+      ["on another chain", paymentAuthorization()],
+    ] as const)("paid %s is refused when it is not the transaction the seller saved", async (_label, authorization) => {
+      const { h, run } = blockHarness({ blockNumber: 111, observedAt: NOW - 1_000 }, { reconciliationId: "another transaction", authorization });
+      expect((await run()).decision).toBe("indeterminate");
+      expect((await run("worker-b")).decision).toBe("indeterminate");
+      expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 0, final: 0 });
+    });
+
+    test.each([
+      ["finishes by the block times", PAYMENT_TIME + 1, "completed"],
+      ["still refuses an earlier block", PAYMENT_TIME - 1, "indeterminate"],
+    ] as const)("whose saved commitment and payment have no number %s", async (_label, observedAt, decision) => {
+      const { h, run } = blockHarness({ blockNumber: 1, observedAt }, { authorization: paymentAuthorization() });
+      for (const delta of [h.fixture.session.phaseResults[0]!.contextDelta, h.fixture.session.phaseResults[0]!.result.contextDelta!]) {
+        const { anchorReceipt } = delta["commit-payee-bound-agreement"] as { anchorReceipt: AnchorReceipt };
+        delete anchorReceipt.blockRef!.height;
+      }
+      expect((await run()).decision).toBe(decision);
+      expect(h.counts.delivery).toBe(1);
+    });
+
+    test("is ordered by the commitment step's own receipt, whatever another step holds", () => {
+      const commitmentStep = fixture().session.phaseResults[0]!;
+      const stray = structuredClone(commitmentStep.contextDelta);
+      (stray["commit-payee-bound-agreement"] as { anchorReceipt: AnchorReceipt }).anchorReceipt.blockRef!.height = "200";
+      const session = { phaseResults: [{ step: { kind: "negotiate-fixed-price" }, contextDelta: stray }, commitmentStep] };
+      const inOrder = (blockNumber: number) => deliveryBlockIsInOrder({ blockNumber, observedAt: NOW }, paymentAuthorization(), session);
+      expect(inOrder(111)).toBe(true);
+      expect(inOrder(100)).toBe(false);
+    });
+
+    test("held as clock-invalid without its number finishes with it and signs nothing again", async () => {
+      const { h, run, signed } = blockHarness(
+        { observedAt: NOW - 1_000 },
+        { later: { blockNumber: 111, observedAt: NOW - 1_000 } },
+      );
+      expect(await run()).toMatchObject({ decision: "indeterminate", code: "clock-invalid" });
+      expect((await run("worker-b")).decision).toBe("completed");
+      expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+      expect(signed).toHaveBeenCalledTimes(1);
+    });
   });
 
   test("recovers payload-publication response loss from exact raw-record readback", async () => {
@@ -6427,4 +5702,66 @@ describe("durable fulfilment TP-1 G3 orchestrator Vet mode", () => {
       expect(recovered.decision).toBe("completed");
       expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
     });
+});
+
+type SavedStop = "the read-back is saved" | "the evidence is signed" | "the purchase is complete";
+interface SavedDeliveryRow {
+  stop: SavedStop;
+  blockTime: number;
+  sellerClock: number;
+  files: Record<string, string>;
+  handoff: string;
+  committed: string;
+  published: string;
+}
+const SAVED_PAYMENT_BLOCK = 110;
+const SAVED_DELIVERY_TX = "delivery:01J8ME0SXKQ4T9V2RC5HJ6WX7D:1";
+
+// Rows saved by a version that kept the later of the block's time and the seller's check, without the block's number. Its own code wrote them.
+const savedDeliveryRows = JSON.parse(readFileSync(
+  new URL("../fixtures/saved-delivery-time-rows.json", import.meta.url), "utf8")) as SavedDeliveryRow[];
+
+describe("a delivery saved without its block's number, whose block is stamped before the seller's check", () => {
+  test.each(savedDeliveryRows.map((row) => [row.sellerClock - row.blockTime, row.stop, row] as const))(
+    "%i ms earlier: finishes once after a restart when %s", async (_early, stop, row) => {
+    const dir = await mkdtemp(join(tmpdir(), "dacs-saved-delivery-"));
+    try {
+      for (const [path, text] of Object.entries(row.files)) {
+        await mkdir(dirname(join(dir, path)), { recursive: true });
+        await writeFile(join(dir, path), text, { mode: 0o600 });
+      }
+      const h = durableHarness(undefined, {
+        store: await createFsFencedSessionStore({ dir }), authorization: demPaymentAuthorization(SAVED_PAYMENT_BLOCK),
+      });
+      h.fixture.store.consumed = true;
+      h.fixture.store.handoffValue = decodeDurableForTest(row.handoff) as SellerFulfilmentHandoff;
+      Object.assign(h.committed, decodeDurableForTest(row.committed));
+      h.deps.nowMs = () => row.sellerClock;
+      h.durability.leaseNowMs = () => row.sellerClock;
+      const reconcile = vi.fn(async () => ({
+        status: "complete" as const, reconciliationId: SAVED_DELIVERY_TX, blockNumber: SAVED_PAYMENT_BLOCK + 1, observedAt: row.blockTime,
+      }));
+      h.deps.reconcileDelivery = reconcile;
+      let published = decodeDurableForTest(row.published);
+      const anchor = h.deps.anchorEvidence;
+      h.deps.anchorEvidence = async (input) => { published = structuredClone(input.evidence); return anchor(input); };
+      h.deps.resolveEvidence = async () => ({ status: "verified", value: structuredClone(published) as SignedSellerDeliveryEvidence });
+      const sign = vi.spyOn(h.deps.evidenceSigner, "sign");
+      const run = (workerId: string) => runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
+
+      const first = await run("worker-after-restart");
+      const again = await run("worker-same-request-again");
+      if (first.decision !== "completed" || again.decision !== "completed") throw new Error(JSON.stringify([first, again]));
+      const signedNow = stop === "the read-back is saved" ? 1 : 0;
+      expect(first.evidence.observedAt).toBe(row.sellerClock);
+      if (signedNow === 0) expect(canonicalize(first.evidence)).toBe(canonicalize(decodeDurableForTest(row.published)));
+      expect(canonicalize(again.evidence)).toBe(canonicalize(first.evidence));
+      expect(again.evidenceRef).toEqual(first.evidenceRef);
+      expect(sign).toHaveBeenCalledTimes(signedNow);
+      expect(h.counts).toMatchObject({ payload: 0, delivery: 0, evidence: signedNow });
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

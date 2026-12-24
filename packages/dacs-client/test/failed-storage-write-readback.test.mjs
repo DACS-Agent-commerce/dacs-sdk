@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
-import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const BLOCK = 74004;
 const REFERENCE_BLOCK = 74001;
@@ -14,7 +15,7 @@ const CODE = 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE';
 const NODE_MESSAGE = 'Reference block expired. Expected: 74002 - 74003 got 74001';
 const reply = (response) => ({ result: 200, response, require_reply: false, extra: '' });
 const unavailable = () => ({ result: 400, response: 'error', require_reply: false, extra: null });
-const failedBody = (tx, overrides = {}) => ({ hash: tx.hash, blockNumber: BLOCK, status: 'failed', content: structuredClone(tx.content),
+const failedBody = (tx, overrides = {}) => nodeTransactionAnswer(tx, { blockNumber: BLOCK, status: 'failed',
   attrs: { code: CODE, message: NODE_MESSAGE, reference_block: REFERENCE_BLOCK }, ...overrides });
 
 /**
@@ -40,13 +41,14 @@ async function retainedCreate(world) {
   return tx;
 }
 
-/** The content of a native transfer of 5 by the world's wallet at `nonce`. */
-const transferContent = (world, nonce) => ({ type: 'native', from: world.wallet.address, to: `0x${'d'.repeat(64)}`, amount: 5, nonce, timestamp: 1_900_000_000_000,
-  data: ['native', { nativeOperation: 'send', args: [`0x${'d'.repeat(64)}`, 5] }] });
+/** The content of a native transfer of 5 OS by the world's wallet at `nonce`. */
+const transferContent = (world, nonce) => ({ type: 'native', from: world.wallet.address, to: `0x${'d'.repeat(64)}`, amount: '5', nonce, timestamp: 1_900_000_000_000,
+  data: ['native', { nativeOperation: 'send', args: [`0x${'d'.repeat(64)}`, '5'] }] });
 
 /** A retained native transfer by the world's wallet at nonce 3. */
 async function retainedTransfer(world) {
-  const tx = { hash: 'e'.repeat(64), content: transferContent(world, 3), signature: { type: 'ed25519', data: `0x${'33'.repeat(64)}` } };
+  const content = { ...transferContent(world, 3), transaction_fee: { network_fee: '0', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
+  const tx = { hash: 'e'.repeat(64), content, signature: { type: 'ed25519', data: `0x${'33'.repeat(64)}` } };
   await world.retain(tx, 'broadcast-accepted');
   return tx;
 }
@@ -64,9 +66,11 @@ test('a storage CREATE the node status calls failed reads back as failed, carrie
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(failedBody(tx));
   answers.getBlockByNumber = confirmedBlock(tx.hash);
+  // With its signed bytes in the history, the recovery gets as far as reading the node.
+  await world.retain(tx, 'broadcast-accepted', { signed: true });
   const before =await journal.get(`devnet/native-transfer/${tx.hash}`);
   assert.deepEqual(await world.readback(tx.hash), expectedFailure(tx));
-  assert.deepEqual(await world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true }, 'recovery reads the failed write and sends nothing');
+  assert.deepEqual(await world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'write_not_clearly_unknown' }, 'recovery reads the failed write and sends nothing');
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
   assert.deepEqual(await journal.get(`devnet/native-transfer/${tx.hash}`), before, 'the retained intent is kept as it was');
 });
@@ -86,7 +90,7 @@ test('a failed storage CREATE body whose content differs from the retained bytes
   const answers = {};
   const { world } = scriptedWorld(t, answers);
   const tx = await retainedCreate(world);
-  const content = structuredClone(tx.content);
+  const { content } = failedBody(tx);
   content.data[1].programName = `${content.data[1].programName}x`;
   answers.getTransactionStatus = () => reply({ state: 'included', blockNumber: BLOCK });
   answers.getTxByHash = () => reply(failedBody(tx, { content }));
@@ -119,8 +123,8 @@ test('a storage CREATE whose status is failed but whose body is pending stays pe
   const { world } = scriptedWorld(t, answers);
   const tx = await retainedCreate(world);
   answers.getTransactionStatus = () => reply({ state: 'failed' });
-  answers.getTxByHash = () => reply({ hash: tx.hash, status: 'pending', content: structuredClone(tx.content) });
-  assert.deepEqual(await world.readback(tx.hash), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null });
+  answers.getTxByHash = () => reply(nodeTransactionAnswer(tx, { status: 'pending' }));
+  assert.deepEqual(await world.readback(tx.hash), { disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null, tries: { count: 0, nextAt: 10 * 60_000 } });
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });
 
@@ -145,7 +149,7 @@ test('a storage CREATE included with no body is not read as failed', async (t) =
 });
 
 const STATUS_SHAPES = { 'failed status': { state: 'failed' }, 'included status': { state: 'included', blockNumber: BLOCK } };
-const pendingRead = (tx) => ({ disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null });
+const pendingRead = (tx, nextAt = 10 * 60_000) => ({ disposition: 'pending', hash: tx.hash, nonce: 1, noResend: true, referenceBlock: null, tries: { count: 0, nextAt } });
 
 for (const [shape, status] of Object.entries(STATUS_SHAPES)) {
   const named = (answers, tx) => { answers.getTransactionStatus = () => reply(status); answers.getTxByHash = () => reply(failedBody(tx)); };
@@ -222,8 +226,25 @@ test('a sent storage CREATE recorded as failed whose named block omits the hash 
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(failedBody(tx));
   answers.getBlockByNumber = confirmedBlock('c'.repeat(64));
-  assert.deepEqual(await world.readback(tx.hash), { ...pendingRead(tx), referenceBlock: REFERENCE_BLOCK });
+  assert.deepEqual(await world.readback(tx.hash), { ...pendingRead(tx, NOW + 10 * 60_000), referenceBlock: REFERENCE_BLOCK });
   assert.deepEqual(world.sent, { confirms: [tx.hash], broadcasts: [tx.hash] });
+});
+
+test('a failed storage CREATE whose block read fails returns nextAt: null when only the lane row is kept', async (t) => {
+  const answers = {};
+  const { world, journal } = scriptedWorld(t, answers);
+  const tx = await world.makeCreate(JOB_IDS[0], 1);
+  await world.retain(tx, 'broadcast-accepted');
+  const laneRow = await journal.get(world.laneKey);
+  const dir = mkdtempSync(join(tmpdir(), 'failed-storage-write-lane-only-'));
+  const laneOnly = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  t.after(() => { laneOnly.close(); rmSync(dir, { recursive: true, force: true }); });
+  await laneOnly.put(world.laneKey, laneRow);
+  const laneOnlyWorld = createWorld({ journal: laneOnly, answer: (message, call) => answers[message]?.(call) });
+  answers.getTransactionStatus = () => reply({ state: 'failed' });
+  answers.getTxByHash = () => reply(failedBody(tx));
+  answers.getBlockByNumber = confirmedBlock('c'.repeat(64));
+  assert.deepEqual(await laneOnlyWorld.readback(tx.hash), pendingRead(tx, null));
 });
 
 test('a failed storage CREATE body that names another hash is refused', async (t) => {

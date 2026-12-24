@@ -10,6 +10,9 @@ import {
   createEvidencePublisher, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError, resolveQualificationContext,
 } from "./produce-qualification-manifest.mjs";
 import { assertProductionMode } from "./qualification-mode-guard.mjs";
+// The plugin command loads only Node, the release command and the mode guard here.
+// It loads modules that need built output inside preflight, so usage works before a build.
+import { observedPluginCommand } from "./qualification-plugin.mjs";
 import { recordTestRunCommand } from "./qualification-record-test-run.mjs";
 import { twoProcessCommand } from "./qualification-two-process.mjs";
 
@@ -129,6 +132,7 @@ async function produceManifest(options, context) {
  * `run(options, context)` resolves the exit code 0, 1 or 2, or throws a refusal with a string `code`.
  */
 export const QUALIFICATION_COMMANDS = {
+  plugin: observedPluginCommand,
   "record-plugin-graph": {
     usage: "record-plugin-graph --evidence <dir> --plugin <http-mcp|stdio> --tree <dir> --provenance <file>",
     options: { required: ["evidence", "plugin", "tree", "provenance"], optional: [], repeatable: [] },
@@ -139,6 +143,13 @@ export const QUALIFICATION_COMMANDS = {
       + "--plugin-revision <name>=<40 hex> --plugin-revision <name>=<40 hex>",
     options: { required: ["evidence", "provenance", "receipts", "node-record", "plugin-revision"], optional: [], repeatable: ["plugin-revision"] },
     run: produceManifest,
+  },
+  "observe-test-run": {
+    usage: "observe-test-run --kind <r1|r2> --run-id <id> --evidence <dir> --provenance <file> --node-record <file> "
+      + "--receipts <dir> --plugin-revision http-mcp=<40 hex> --plugin-revision stdio=<40 hex>",
+    options: { required: ["kind", "run-id", "evidence", "provenance", "node-record", "receipts", "plugin-revision"],
+      optional: [], repeatable: ["plugin-revision"] },
+    run: async (options, context) => (await import("./qualification-observe-command.mjs")).observeTestRunCommand(options, context),
   },
   "record-test-run": recordTestRunCommand,
   "two-process": twoProcessCommand,

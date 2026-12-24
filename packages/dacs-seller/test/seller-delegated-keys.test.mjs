@@ -802,8 +802,9 @@ test('the release pass deletes reserved rows of every route older than the reten
 
 const ENDPOINT = 'https://seller.example.invalid/TEST', LONG_DELEGATION = NOW + 86_400_000;
 const EXPIRED = { code: 'seller_session_capability_expired' }, PRESENTATION = { code: 'seller_session_presentation_invalid' };
-const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readIdentityPresentation', 'requireDelegatedCapability'];
-const NINE_ROUTES = ['/dacs/v1/agreements/proposals', '/dacs/v1/agreements/state', '/dacs/v1/commitments', '/dacs/v1/payments', '/dacs/v1/bundles/request',
+const CAPABILITY_MEMBERS = ['bindDelegatedAgreement', 'mintCapability', 'readBootstrapDelegation', 'readIdentityPresentation', 'requireDelegatedCapability', 'requirePaymentReadback'];
+const PAYMENTS = '/dacs/v1/payments';
+const NINE_ROUTES = ['/dacs/v1/agreements/proposals', '/dacs/v1/agreements/state', '/dacs/v1/commitments', PAYMENTS, '/dacs/v1/bundles/request',
   '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/buyer-copy', '/dacs/v1/agreements/context/challenge', '/dacs/v1/agreements/context'];
 
 /** The wallet delegation of `job` to the session key of `claim`, expiring at `expiresAt`, with the fixed test signature. */
@@ -850,7 +851,7 @@ const cutOn = (w, table, event) => {
   return () => writeSql(w, 'DROP TRIGGER test_cut');
 };
 
-test('the capability store has exactly five members, sees no rows of another handle, and each member refuses a stale lease', async (t) => {
+test('the capability store has exactly six members, sees no rows of another handle, and each member refuses a stale lease', async (t) => {
   const first = await storeWorld(t), { job, boot, minted } = mintedJob(first);
   assert.ok(Object.isFrozen(first.capabilities));
   assert.deepEqual(Object.keys(first.capabilities).sort(), CAPABILITY_MEMBERS);
@@ -859,6 +860,7 @@ test('the capability store has exactly five members, sees no rows of another han
   assert.throws(() => other.capabilities.requireDelegatedCapability(gateInput(other, minted, boot)), CONFLICT, 'another handle does not know the capability');
   const w = await first.restart(), stale = first.lease, next = identityJob(w, 2);
   for (const work of [() => mint(w, { ...next.input, lease: stale }), () => w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot, { lease: stale })),
+    () => w.capabilities.requirePaymentReadback(gateInput(w, minted, boot, { route: PAYMENTS, lease: stale })),
     () => w.capabilities.readIdentityPresentation({ jobId: job.jobId, capabilityDigest: digestOf(w, minted), lease: stale }),
     () => w.capabilities.bindDelegatedAgreement(bindInput(w, job, minted, { lease: stale })),
     () => w.capabilities.readBootstrapDelegation({ jobId: job.jobId, nonce: boot.nonce, lease: stale })]) unchanged(w, work, STOPPED);
@@ -975,10 +977,12 @@ test('the command gate returns the eight-member scope of the capability, read ag
   assert.deepEqual(w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot)).scope, { ...expected, agreementHash: hashOf('agreement') });
 });
 
-test('the command gate refuses a wrong route, request ID, body hash, bearer, delegation, generation or session key with its own code, and writes and signs nothing', async (t) => {
+for (const [name, member, route] of [['command', 'requireDelegatedCapability', NINE_ROUTES[0]], ['payment lookup', 'requirePaymentReadback', PAYMENTS]]) test(`the ${name} gate refuses a wrong route, request ID, body hash, bearer, delegation, generation or session key with its own code, and writes and signs nothing`, async (t) => {
   const w = await storeWorld(t), { boot, minted } = mintedJob(w), { delegation } = boot, { payload } = delegation;
-  const gate = sellerCapabilityStore({ ...w.custody.internals, signDelegatedRequest: () => assert.fail('TEST the gate signs nothing') }).requireDelegatedCapability;
-  const call = (change = {}) => gate(gateInput(w, minted, boot, change));
+  const gate = sellerCapabilityStore({ ...w.custody.internals, signDelegatedRequest: () => assert.fail('TEST the gate signs nothing') })[member];
+  const call = (change = {}) => gate(gateInput(w, minted, boot, { route, ...change }));
+  // A lookup is asked after its capability and delegation have expired; what it refuses then is the same.
+  if (member === 'requirePaymentReadback') w.clock.time = Math.max(minted.expiresAt, payload.expiresAt) + 1;
   assert.equal(call({ delegation: { ...delegation, signature: SIGNATURE.toString('hex') } }).generation, 1, 'a hex signature hashes as its base64url form');
   const cases = [[{ route: IDENTITY }, CONFLICT], [{ route: '/dacs/v1/commitments/signature' }, CONFLICT], [{ requestId: 7 }, INVALID],
     [{ requestId: 'TEST id with spaces' }, INVALID], [{ bodyHash: hashOf('body').toUpperCase() }, INVALID], [{ capability: Buffer.alloc(32, 1).toString('base64url') }, CONFLICT],
@@ -1023,6 +1027,19 @@ test('the command gate and the Agreement bind refuse a capability once its own o
   assert.equal(w.capabilities.requireDelegatedCapability(gateInput(w, long.minted, long.boot)).generation, 1, 'a capability with a live delegation still answers');
   w.clock.time = long.minted.expiresAt + 1;
   refused(long);
+});
+
+test('the payment lookup gate admits an expired capability on the payments route only', async (t) => {
+  const w = await storeWorld(t), { job, boot, minted } = mintedJob(w);
+  const lookup = (route) => w.capabilities.requirePaymentReadback(gateInput(w, minted, boot, { route }));
+  const live = w.capabilities.requireDelegatedCapability(gateInput(w, minted, boot, { route: PAYMENTS })), before = tables(w);
+  for (const time of [w.clock.time, Math.max(minted.expiresAt, boot.delegation.payload.expiresAt) + 1]) {
+    w.clock.time = time;
+    assert.deepEqual(lookup(PAYMENTS), live);
+    for (const route of NINE_ROUTES.filter((other) => other !== PAYMENTS)) unchanged(w, () => lookup(route), CONFLICT);
+  }
+  assert.equal(live.jobId, job.jobId);
+  assert.deepEqual(tables(w), before, 'a lookup writes nothing');
 });
 
 test('an Agreement binds a capability once, a same-hash repeat returns the stored pair before and after a restart, and every other bind is refused', async (t) => {
