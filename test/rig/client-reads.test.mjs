@@ -25,6 +25,7 @@ import { readNodeAddressBalance } from '../../packages/dacs-client/src/wallet/no
 import { createNodeObserver } from '../../packages/dacs-client/src/wallet/node-observer.mjs';
 
 const quiet = { write() {} };
+const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
 function keyPair() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -497,7 +498,6 @@ test('chain reader and node-address-balance accept null and empty string extra o
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53574' });
   const addr = '0x' + 'ab'.repeat(32);
 
-  const jsonReply = body => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
 
   // Outside rig: getAddressNonce accepts both extra: null and extra: '' (and preserves public behavior).
   for (const extra of [null, '']) {
