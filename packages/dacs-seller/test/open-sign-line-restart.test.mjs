@@ -8,7 +8,7 @@ import fs, { readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
-import { COMPOSITION_JOURNAL, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, jsonResponse, ok, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
@@ -123,6 +123,52 @@ test('two seller processes started at once over a never-signed line end it once 
   const { signed, asked, ended } = signLines(files.directory);
   assert.deepEqual([signed.length, asked.length, ended.map(({ outcome, reason }) => reason ?? outcome)], [2, 1, ['never-signed', 'spent']]);
   assert.equal(JSON.parse(readFileSync(files.stateFile, 'utf8')).broadcasts.length, 1);
+});
+
+// How the confirmation request of a write ends: no answer, the node's refusal, a confirmation with another fee, or one the policy refuses.
+const CONFIRMATIONS = {
+  'whose answer is lost': () => { throw new Error('TEST the answer is lost'); },
+  'the node refuses': (transaction) => ({ valid: false, transaction }),
+  'answered with another fee': (transaction) => {
+    transaction.content.transaction_fee.network_fee = String(BigInt(transaction.content.transaction_fee.network_fee) + 1n);
+    return { valid: true, transaction };
+  },
+  'the policy refuses, as the order is paid meanwhile': async (transaction, seller) => {
+    await seller.pay(JOBS[0]);
+    return { valid: true, transaction };
+  },
+};
+for (const [answered, answer] of Object.entries(CONFIRMATIONS)) {
+  test(`a running seller keeps the asked line of a write after a confirmation request ${answered}, and signs nothing more on its number`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+    const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files);
+    replyTo(seller.node, 'confirmTx', async ({ body }) => jsonResponse(ok({ data: { message: 'TEST-answer', gas_operation: null, ...await answer(structuredClone(body.params[0].data), seller) } })));
+    assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
+    assert.deepEqual([signatures.length, seller.node.confirms.length, seller.sent()], [1, 1, []], 'signed once, given to the node to confirm once, never sent');
+    const [line] = openLines(files.directory);
+    assert.deepEqual([line?.walletAsked, signLines(files.directory).ended], [true, []], 'the line stays open');
+    seller.node.reply = null;
+    await writeKind(seller, 'commitment', JOBS[1]).catch(() => {});
+    await seller.agree(JOBS[0]);
+    await assert.rejects(seller.world.options.approve(line.request), { code: 'approval_refused', reason: 'sign-authorization-open' });
+    assert.deepEqual([signatures.length, openLines(files.directory).map(({ reservationId }) => reservationId), signLines(files.directory).ended], [1, [line.reservationId], []],
+      'no later write is signed on the number, and none of them ends the line');
+  });
+}
+
+for (const [what, options, signed] of [
+  ['whose key fails', { onInnerSign: ({ inTransaction }) => { if (inTransaction) throw new Error('TEST the key failed'); } }, 0],
+  ['whose signature fails its check', { onSigned: (transaction) => { transaction.hash = 'e'.repeat(64); } }, 1],
+]) test(`a running seller releases the asked line of a write ${what}, and signs the next write on the same number`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  let armed = true;
+  const { onSigned = () => {}, onInnerSign = () => {} } = options, files = sellerFiles(t);
+  const signatures = await spyTransactionSignatures(t.mock, (transaction) => (armed ? onSigned(transaction) : undefined), { onInnerSign: (call) => (armed ? onInnerSign(call) : undefined) });
+  const seller = await openSignLineWorld(t, files);
+  assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([signatures.length, seller.node.confirms.length, signLines(files.directory).asked.length], [signed, 0, 1], 'the key was asked, and nothing was given to the node');
+  assert.deepEqual(signLines(files.directory).ended.map(({ outcome, reason }) => [outcome, reason]), [['released', 'wallet-released']]);
+  armed = false;
+  assert.equal((await writeKind(seller, 'commitment', JOBS[1])).status, 'present');
+  assert.deepEqual(signLines(files.directory).signed.map(({ requestBytes }) => JSON.parse(requestBytes).content.nonce), [1, 1]);
 });
 
 test('the wallet-asked line is the ledger\'s last line when the key is called, and a write whose wallet-asked line cannot be saved is not signed and its sign line is released', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {

@@ -132,15 +132,16 @@ function decisionAnswer(attempt, failure) {
 // alone proves nothing. A shutdown that ended the approval answers the request with OPERATOR_CLOSING, which the caller keeps
 // askable. `signingCheck` asks the current request's check again at every gate phase before transmission, and then has the ledger
 // save each of the attempt's approved requests as asked of the key, with the account number and the reference block of the transaction
-// the gate names, right before the key signs; when that fails, nothing is signed.
+// the gate names, right before the key signs; when that fails, nothing is signed. Once a line is saved as asked, a confirmation request
+// that reaches the gate counts as sent too, since the node then has the signed bytes. A request ends only after its key and node calls.
 // Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
 // signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
 // the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
 function createApprovalAttempt(approve, diagnostics, stopped) {
   const scope = new AsyncLocalStorage();
-  const outcomeOf = (attempt, result) => !attempt.sent ? 'released'
+  const outcomeOf = (attempt, result) => !attempt.sent ? (attempt.left ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
-  const newAttempt = (authorize, mode = null) => ({ sent: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
+  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
@@ -180,10 +181,11 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       return ask(request);
     },
     signingCheck: ({ phase, nonce, referenceBlock }) => {
-      if (TRANSMISSION_STAGES.includes(phase)) return;
       const attempt = scope.getStore();
+      if (phase === 'confirmTx' && attempt?.asked) attempt.left = true;
+      if (TRANSMISSION_STAGES.includes(phase)) return;
       checkRequest(attempt, 'before it was signed');
-      for (const request of attempt?.approved ?? []) recordWalletAsk(request, { nonce, referenceBlock });
+      for (const request of attempt?.approved ?? []) if (recordWalletAsk(request, { nonce, referenceBlock })) attempt.asked = true;
     },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }
@@ -390,9 +392,9 @@ async function composeWallet(options, opened) {
  * approval: its `retained` member is the payment-evidence ledger, and its `confirm` is the confirmed-write policy in
  * `approvalMode` 'policy' (none in 'manual'). Every request of `walletFactory` runs as one approval attempt: the requests `approve`
  * accepts are settled in its ledger when the request ends, released if nothing was written to the transport journal or to the
- * journal selected for the factory as a broadcast-started record, spent if the transport proved inclusion or the node refused the
- * broadcast, and unknown (the hold stays) otherwise. Before the key signs an approved request, a ledger that keeps sign lines saves it
- * as asked (wallet-asks.mjs), in the same synchronous run; when it cannot, nothing is signed. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
+ * journal selected for the factory as a broadcast-started record and no line saved as asked had its confirmation requested, spent if the
+ * transport proved inclusion or the node refused the broadcast, and unknown (the hold stays) otherwise. Before the key signs an approved
+ * request, a ledger that keeps sign lines saves it as asked (wallet-asks.mjs), in the same synchronous run; when it cannot, nothing is signed. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
  * settlement failure's, goes to `diagnostics` only as `sellerDiagnostic(code)`, and whatever it opened is closed.
  * Each `walletFactory` view says `guardsSigning: true`. Its `request(input, { authorize })` asks `authorize()` (never awaited)
  * as the approval answer `true` returns, and again right before each transaction signature of that request; it is not asked

@@ -761,7 +761,7 @@ test('a failed sign-authorization write signs nothing and decides the write agai
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 1);
 });
 
-test('a confirmation that differs from the approved request releases it and broadcasts nothing', async (t) => {
+test('a confirmation that differs from the approved request keeps its sign line held and broadcasts nothing', async (t) => {
   const world = await purchaseWorld(t), started = await world.start();
   const job = await started.buyer.agree(started.buyer.newJobId()), logicalAddress = finalityCommitmentAddress(job.jobId);
   // The node confirms the commitment CREATE with one more OS of network fee than the request the operator approved.
@@ -775,8 +775,8 @@ test('a confirmation that differs from the approved request releases it and broa
   };
   assert.equal((await started.buyer.commit(job.jobId)).status, 503);
   const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId), sign = lines.find((line) => line.format === SIGN_FORMAT);
-  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'asked', 'released:wallet-released']);
-  assert.equal(lines.at(-1).reservationId, sign.reservationId, 'the release names the sign authority');
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'asked']);
+  assert.equal(lines.at(-1).reservationId, sign.reservationId, 'the asked line names the sign authority, which nothing ends');
   assert.equal(world.node.confirms.filter((tx) => addressOf(tx) === logicalAddress).length, 1, 'the node was asked to confirm once');
   assert.equal(broadcastsAt(world, logicalAddress).length, 0, 'nothing was broadcast');
 });

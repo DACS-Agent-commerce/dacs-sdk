@@ -842,7 +842,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     return 'signed';
   });
   // The confirmation gate: the node's executed CREATE of exactly this request within the operator maximum, its own
-  // open sign line, and purchase authority reread before the confirmation line. A refusal releases the reservation.
+  // open sign line, and purchase authority reread before the confirmation line. A refusal releases the reservation, unless its key was
+  // asked: the node was given the signed bytes to confirm, so that line stays held.
   const confirm=(request,validity)=>locked(async()=>{
     const record=records.get(request),ids=record?.reservation;
     if(!ids)return false;
@@ -860,6 +861,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       syncContextLedger(evidencePath);
       return true;
     }
+    if(checks.reason&&row.walletAsked)return false;
     if(checks.reason){completeReservation(request,record,row,'released',checks.reason==='confirmation-mismatch'?checks.reason:'confirmation-refused');return false;}
     appendConfirmation(record.bytes,copy,ids,validity,checks,record);
     return true;
@@ -983,8 +985,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     assertSettlementOutcome(outcome);
     if(outcome==='unknown')return;
     return fly(serializedPolicy(evidencePath,async()=>{
-      const record=records.get(request);
-      if(record?.reservation)completeReservation(request,record,await openSignLine(record),outcome,reason);
+      const record=records.get(request),row=record?.reservation?await openSignLine(record):null;
+      // The next write's approval proves nothing about an earlier one whose key was asked.
+      if(row?.walletAsked&&reason==='replaced')return;
+      if(row)completeReservation(request,record,row,outcome,reason);
       else if(record&&outcome==='released')await endRecord(request,record,reason);
     }));
   };

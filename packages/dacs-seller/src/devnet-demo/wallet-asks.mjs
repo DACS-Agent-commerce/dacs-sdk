@@ -27,19 +27,20 @@ export function linkSignLine(request, reservationId, save) {
 /**
  * Saves the wallet-asked line of `request`, once, when a sign line is linked to it. `signing` is the account number and the reference
  * block of the transaction the key is asked for, which the line names. Synchronous, so nothing runs between the saved line and the
- * key. Throws when the line cannot be saved, or names another transaction: the key must then not be called.
+ * key. Returns whether the line is saved. Throws when it cannot be saved, or names another transaction: the key must then not be called.
  */
 export function recordWalletAsk(request, signing = {}) {
   const ask = asks.get(request);
   if (ask?.named && (signing.nonce !== ask.named.nonce || signing.referenceBlock !== ask.named.referenceBlock)) {
     throw new Error('the wallet-asked line of this request names another transaction; nothing was signed');
   }
-  if (!ask?.save) return;
+  if (!ask?.save) return ask?.named !== undefined;
   const { save } = ask;
   // A save that failed may have left its line, so it is never tried twice.
   ask.save = refuseSecondSave;
   ask.named = save(signing);
   ask.save = null;
+  return true;
 }
 
 /** Whether this process wrote the sign line `reservationId` for an announced request. */
