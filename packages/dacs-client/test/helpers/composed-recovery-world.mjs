@@ -415,7 +415,7 @@ async function sellerArtifactAnchor(world) {
   const anchors = await anchorFixture({ writer: { claim: seller.claim, sign: seller.signBytes }, now: world.clock, artifactKinds: SELLER_ARTIFACT_KINDS,
     signRpc: async () => 'TEST rpc authentication', pins: { network: CHAIN_NETWORK, chainIdentity: WORLD_CHAIN_IDENTITY } });
   anchors.source.transportBinding = chain.capability.transportBinding;
-  anchors.source.readRpc = async () => envelope(await chain.nonceOf(seller.address));
+  anchors.source.readRpc = async (_path, body) => envelope(body.params[0].message === 'getNetworkInfo' ? await chain.networkInfo() : await chain.nonceOf(seller.address));
   anchors.source.binding = async ({ hash }) => ({ disposition: chain.included(hash) ? 'included' : 'absent' });
   anchors.source.observeBinding = async () => anchors.source.transportBinding;
   anchors.source.recoverStorageWrite = async ({ signedTransaction, signRpc }) => { await signRpc(); await chain.submit(signedTransaction); };
