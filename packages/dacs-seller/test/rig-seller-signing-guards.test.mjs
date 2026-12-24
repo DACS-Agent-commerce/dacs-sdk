@@ -37,6 +37,8 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/d
 import { createExactOperatorApproval, parsePolicyLedger, policyRefusal, SELLER_POLICY_DEFAULTS } from '../src/devnet-demo/operator-approval.mjs';
 import { address as policyAddress, agreementHash, artifactAuthority, buyer as policyBuyer, JOBS, pin, requestFor, seller as policySeller, transportBinding } from './helpers/d5-policy-fixtures.mjs';
 import { appendApprovalLedgerLine } from '../src/devnet-demo/approval-ledger-append.mjs';
+import { createAnchorProjectionChecker } from '../src/devnet-demo/artifact-projection-check.mjs';
+import { makeProfile } from '../../../scripts/rig/make-profile.mjs';
 
 function makeEd25519Identity() {
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
@@ -120,6 +122,29 @@ test('a node answer that does not say whether the signature domain is active is 
   };
   refusesUndecided(1);
   await withRigProfile(node.options.out, async (rig) => refusesUndecided(rig.signatureChainId), silentStderr());
+});
+
+test('a bare signature in the first 50 blocks of the chain-bound form is undecided under a profile and never accepted, as without one', async (t) => {
+  const node = await fakeNode(t, {}, { generate: false });
+  node.info.forks.signatureDomain.activationHeight = 100;
+  await makeProfile(node.options);
+  const seller = makeEd25519Identity(), content = { from: seller.address }, hash = sha256Hex(JSON.stringify(content));
+  const signedOver = (message) => ({ content, hash, signature: { type: 'ed25519', data: seller.signHex(message) } });
+  const bare = signedOver(hash), bound = signedOver(`demos-tx:v1:7:${hash}`);
+  const info = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 100 } } };
+  const verdicts = async () => {
+    const { verifyReceiptProjection } = createAnchorProjectionChecker({ owner: seller.address, readNetworkInfo: async () => info, readsNode: true });
+    const verdict = (projection, height, own) => verifyReceiptProjection({ projection, ...own, receipt: { transactionRef: { value: hash }, blockRef: { height: String(height) } } });
+    for (const height of [100, 101, 150]) {
+      assert.equal(await verdict(bare, height), 'indeterminate', `bare at ${height}`);
+      assert.equal(await verdict(bound, height), 'valid', `chain-bound at ${height}`);
+    }
+    assert.equal(await verdict(bare, 151), 'invalid');
+    assert.equal(await verdict(bound, 99), 'invalid');
+    return verdict(bare, 110, { ownProjection: bare, ownRow: { signatureDomain: { activated: false, chainId: null } } });
+  };
+  assert.equal(await verdicts(), 'valid', 'without a profile the own row names the bare form it was signed in');
+  await withRigProfile(node.options.out, async () => assert.equal(await verdicts(), 'indeterminate', 'a profile accepts no bare form'), silentStderr());
 });
 
 test('payment evidence wallet journal refuses sign and broadcast on profile switch, closed scope, or node drift, then finishes once', async (t) => {

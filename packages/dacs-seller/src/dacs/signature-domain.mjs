@@ -129,10 +129,9 @@ export function hasSignatureDomainActivationHeight(domain) {
 /**
  * True when `domain` is an active verified domain with a positive `activationHeight` and `blockNumber`
  * falls within `[activationHeight, activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS]`.
- * Never true under a selected profile, where only the chain-bound form counts.
  */
 export function inSignatureDomainPoolGrace(domain, blockNumber) {
-  return !activeRig() && readFromNode.has(domain) && domain.chainId !== null && safeCount(domain.activationHeight) && domain.activationHeight > 0
+  return readFromNode.has(domain) && domain.chainId !== null && safeCount(domain.activationHeight) && domain.activationHeight > 0
     && safeCount(blockNumber) && blockNumber >= domain.activationHeight && blockNumber <= domain.activationHeight + SIGNATURE_DOMAIN_POOL_GRACE_BLOCKS;
 }
 

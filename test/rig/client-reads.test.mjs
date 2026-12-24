@@ -18,7 +18,7 @@ import { createSellerHttpsConnector } from '../../packages/dacs-client/src/dacs/
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-client/src/dacs/commit-on-signature.mjs';
 import { SUPPORTED_PIPELINE } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { retainedAnswerProblem } from '../../packages/dacs-client/src/dacs/seller-session-lifecycle.mjs';
-import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
 import { createListingVerifier } from '../../packages/dacs-client/src/dacs/verification.mjs';
 import { openBuyerEnrollment } from '../../packages/dacs-client/src/host/buyer-enrollment.mjs';
 import { parseTrustedNodePin } from '../../packages/dacs-client/src/host/enrollment-proof.mjs';
@@ -676,7 +676,9 @@ test('a retained seller answer is judged in the form the node named, and a rig p
   assert.equal(retainedAnswerProblem(ofRig, { domain: active }), null);
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
     assert.equal(retainedAnswerProblem(ofRig, { domain: active }), null);
-    assert.match(retainedAnswerProblem(bare, { domain: active }), unauthorized);
+    // The bare hash in one of the first blocks of the chain-bound form is left undecided, as without a profile.
+    assert.match(retainedAnswerProblem(bare, { domain: active }), /cannot be decided from here \(activation window\)/);
+    assert.deepEqual([0, 1, 51, 52].map(block => inSignatureDomainPoolGrace(active, block)), [false, true, true, false]);
     // The bare-hash form and a domain that starts at another block are not the profile's: both answers are refused.
     for (const domain of [BARE_HASH_DOMAIN, otherStart]) {
       for (const kept of [ofRig, bare]) assert.match(retainedAnswerProblem(kept, { domain }), unauthorized);
