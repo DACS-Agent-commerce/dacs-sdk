@@ -4,7 +4,9 @@
 // orders callers.
 //
 // `signCreate` reserves the signer for the evidence's logical address and then acts on the stored record:
-//   signed bytes, same input      the stored bytes come back with no new signature and no write.
+//   signed bytes, same input      the stored bytes come back with no new signature and no write, while the node takes their signature
+//                                 form. In an earlier form they first need the proof below that they can never be executed; until
+//                                 then the call is refused `signer_lane_busy`, and with it a fresh claim follows.
 //   signed bytes, other input     `signer_lane_busy`. Signed bytes end only on the chain's proof: they executed, or they can never
 //                                 be executed (storage-write-fate.mjs). For another address, `signCreate` first reads the chain for
 //                                 those bytes and ends their reservation on either proof.
@@ -530,15 +532,15 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       await reservations.consume(held, observation, { approvalEnded: true });
     }
   }
-  // Returns once the chain proves the execution of exactly the retained bytes, after the reservation holding them, if any, ended;
-  // throws the cause otherwise.
-  async function endIfExecuted(asked, signal) {
+  // Returns once the chain proves the execution of exactly the retained bytes, after the reservation holding them, if any, ended (with
+  // `keepExecuted` it stays); throws the cause otherwise.
+  async function endIfExecuted(asked, signal, keepExecuted) {
     signal.throwIfAborted();
     const retained = await retainedFor(asked), held = await reservationHolding(retained), tx = parseKept(retained, held);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
     await verifyExecution(tx, signal, held === null ? null : reservationDomain(held));
     signal.throwIfAborted();
-    if (held !== null) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
+    if (held !== null && !keepExecuted) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
   }
   // Returns the proof that the retained bytes can never be executed, after the reservation holding them, if any, ended; throws the
   // missing part otherwise. The reservation is read before the chain, so one changed meanwhile, by a send for example, is kept.
@@ -551,9 +553,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // Ends the reservation on an execution or on the proof that there can be none, and returns that state; throws the cause otherwise.
   // Only a chain that shows no execution of the bytes is asked for that proof. Without it the first cause's code is thrown, with both causes.
-  async function endOnProof(asked, signal) {
+  async function endOnProof(asked, signal, { keepExecuted = false } = {}) {
     try {
-      await endIfExecuted(asked, signal);
+      await endIfExecuted(asked, signal, keepExecuted);
       return { state: 'applied' };
     } catch (cause) {
       if (![NOT_EXECUTED, READBACK_UNVERIFIED].includes(cause?.code)) throw cause;
@@ -571,14 +573,29 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     }
   }
 
-  // Signed bytes of another address hold the signer until the chain proves they executed or never can. The chain is read here, before
-  // the signer's lock is taken; `reserve` then refuses `signer_lane_busy` unless their reservation ended.
+  // Whether the node still takes the signature form of the held bytes. Bytes signed with the chain id stay in the last form.
+  async function inPresentForm(held, signal) {
+    if (reservationDomain(held).activated) return true;
+    await observer.observe({ signal });
+    return !signatureDomainLatch.observe(await nodeRead('getNetworkInfo', {}, signal)).activated;
+  }
+  // Signed bytes hold the signer until the chain proves they executed or never can. The chain is read here, before the signer's lock is
+  // taken; `reserve` then refuses `signer_lane_busy` for another address unless their reservation ended. Their own address gets them back
+  // while the node takes their form. In an earlier form they need the same proof, and without it that address is refused the same way;
+  // executed ones keep their reservation, so nothing is signed for their address again.
   async function freeSignerOnProof(logicalAddress, signal) {
-    const { active } = (await reservations.current(signer)) ?? {};
-    if (active?.signed == null || active.operationKey === logicalAddress) return;
-    const pendingCause = await endOnProof({ txHash: active.signed.txHash }, signal).then(() => undefined, cause => cause);
+    const held = await reservations.current(signer), active = held?.active;
+    if (active?.signed == null) return;
+    const own = active.operationKey === logicalAddress;
+    try {
+      if (own && await inPresentForm(held, signal)) return;
+      await endOnProof({ txHash: active.signed.txHash }, signal, { keepExecuted: own });
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (own) throw refuse('signer_lane_busy', cause);
+      return cause;
+    }
     signal.throwIfAborted();
-    return pendingCause;
   }
   // Claims the signer for the input: `{answer}` (its stored bytes) or `{reservation, nonce}`. A stored request without bytes is
   // uncertain, or busy while this adapter's own ahead approval for it is in progress.

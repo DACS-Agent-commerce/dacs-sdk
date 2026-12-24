@@ -184,7 +184,7 @@ test('a write signed before the switch of the signature form is held, closed and
   assert.deepEqual([await r.state(), formOf(r.kept), await savedForm(r.wallet)], [PENDING, BARE, BARE]);
   assert.equal((await r.wallet.reservation()).active.signed.closed.block.number, CLOSE_AT, 'the kept bytes are read, so they can be closed');
   r.chain.head = OVER - 1;
-  assert.deepEqual([await r.state(), await outcome(r.sign('a')), await outcome(r.sign('b')), r.counts()], [PENDING, r.kept.txHash, 'signer_lane_busy', { signatures: 1, sends: 1 }]);
+  assert.deepEqual([await r.state(), await outcome(r.sign('a')), await outcome(r.sign('b')), r.counts()], [PENDING, 'signer_lane_busy', 'signer_lane_busy', { signatures: 1, sends: 1 }]);
   r.chain.head = OVER;
   assert.deepEqual([await r.state(), await r.state()], [NEVER, NEVER], 'with its reservation and without it');
   r.chain.onBroadcast = () => {};
@@ -193,12 +193,45 @@ test('a write signed before the switch of the signature form is held, closed and
   assert.deepEqual([await outcome(r.wallet.adapter.broadcast(next)), await r.state(next), await r.state(next)], ['accepted', { state: 'applied' }, { state: 'applied' }]);
 });
 
-test('a write is signed and saved in the form read for its plan when the switch comes during its approval, and the same request then returns the same bytes', async () => {
+test('a write is signed and saved in the form read for its plan when the switch comes during its approval, and the same request then waits for the proof that it is over', async () => {
   const chain = evidenceChain({ head: REFERENCE }), wallet = evidenceAdapter({ chain });
   wallet.approval.script.push(() => { chain.activationHeight = REFERENCE; });
   const kept = await wallet.adapter.signCreate(evidenceOf('a'));
   assert.deepEqual([chain.activationHeight, formOf(kept), await savedForm(wallet)], [REFERENCE, BARE, BARE]);
-  assert.deepEqual([await wallet.adapter.signCreate(evidenceOf('a')), wallet.signatures], [kept, 1]);
+  assert.deepEqual([await outcome(wallet.adapter.signCreate(evidenceOf('a'))), wallet.signatures, (await wallet.reservation()).active.signed.txHash], ['signer_lane_busy', 1, kept.txHash]);
+});
+
+test('bytes signed before the switch and never sent are closed and proven over for their own order, also after a restart, and only then is one signed in the new form', async () => {
+  const chain = evidenceChain({ head: REFERENCE }), journal = memoryJournal(), first = evidenceAdapter({ chain, journal }), kept = await first.adapter.signCreate(evidenceOf('a'));
+  assert.deepEqual([await first.adapter.signCreate(evidenceOf('a')), first.signatures], [kept, 1], 'before the switch the same bytes come back');
+  chain.activationHeight = REFERENCE + 1;
+  const wallet = evidenceAdapter({ chain, journal, approval: first.approval }), ask = () => outcome(wallet.adapter.signCreate(evidenceOf('a')));
+  for (const [head, closed] of [[CLOSE_AT - 1, undefined], [CLOSE_AT, CLOSE_AT], [OVER - 1, CLOSE_AT]]) {
+    chain.head = head;
+    assert.deepEqual([await ask(), (await closedMark(wallet))?.block.number, wallet.signatures, settlements(wallet, 'released')], ['signer_lane_busy', closed, 0, 0], `block ${head}`);
+  }
+  chain.head = OVER;
+  const next = await wallet.adapter.signCreate(evidenceOf('a'));
+  assert.deepEqual([next.nonce, next.txHash === kept.txHash, formOf(next), wallet.signatures, chain.broadcasts.length], [kept.nonce, false, CHAIN_BOUND, 1, 0]);
+  assert.deepEqual(await wallet.adapter.signCreate(evidenceOf('a')), next, 'bytes in the present form come back');
+  assert.deepEqual([await outcome(wallet.adapter.broadcast(next)), await wallet.adapter.readTransactionState(next)], ['accepted', { state: 'applied' }]);
+  assert.deepEqual(chain.programs(evidenceOf('a').logicalAddress), [next.txHash]);
+});
+
+test('an order whose bytes from before the switch were executed gets those bytes back and nothing is signed for it again', async () => {
+  const r = await signedOnce();
+  r.chain.activationHeight = REFERENCE + 1;
+  assert.deepEqual([await r.sign('a'), await r.sign('a'), r.counts()], [r.kept, r.kept, { signatures: 1, sends: 1 }]);
+  assert.deepEqual([(await r.sign('b')).nonce, settlements(r.wallet, 'spent')], [r.kept.nonce + 1, 1], 'another order goes on at the next number');
+});
+
+test('an order whose bytes are kept over the bare hash waits while the present form cannot be read, and then gets the same bytes back', async () => {
+  const r = await signedOnce({ before: dropped }), refused = { result: 500, response: null };
+  r.chain.head = OVER;
+  r.chain.reply = message => (message === 'getNetworkInfo' ? refused : undefined);
+  assert.deepEqual([await outcome(r.sign('a')), await closedMark(r.wallet), r.counts()], ['signer_lane_busy', undefined, { signatures: 1, sends: 1 }]);
+  r.chain.reply = () => {};
+  assert.deepEqual(await r.sign('a'), r.kept);
 });
 
 for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, true], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
