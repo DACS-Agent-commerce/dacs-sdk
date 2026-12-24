@@ -6,12 +6,12 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "vitest";
 
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 import {
   TESTNET_AUTHORITY_ID,
   TESTNET_EPOCH,
   TESTNET_SEED_HEX,
   TESTNET_TOKEN,
-  freePort,
   generatedProject,
   policyFileText,
   portRefused,
@@ -78,7 +78,7 @@ beforeAll(async () => {
     scripts: Record<string, string>;
   }).scripts;
   stub = await startChainStub(5_000_000n);
-  port = await freePort();
+  port = (await holdPorts()).reserved;
   const secrets = join(root, "secrets");
   await mkdir(secrets, { mode: 0o700 });
   await writeModeFile(join(secrets, "authority-token"), TESTNET_TOKEN);

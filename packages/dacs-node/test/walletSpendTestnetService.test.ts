@@ -20,6 +20,7 @@ import {
   startDacsWalletSpendTestnetAuthorityV1,
   type DacsWalletSpendTestnetAuthorityV1,
 } from "../src/walletSpendTestnetService.js";
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 import {
   CONFIRMED_AMOUNT,
   CONFIRMED_FEE,
@@ -542,14 +543,6 @@ describe("testnet wallet-spend authority service", () => {
 
     const absentDem: WalletSpendRecoveryObservationV1 = { disposition: "terminal-absent", evidenceHash: CONFIRMED_HASH };
 
-    async function freePort(): Promise<number> {
-      const server = createServer();
-      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-      const { port } = server.address() as AddressInfo;
-      await new Promise((resolve) => server.close(resolve));
-      return port;
-    }
-
     it("serves inspect for the DEM lane and for both lanes on one address", async () => {
       await approvedNode();
       const demOnly = await startDem(await withDemLane());
@@ -629,7 +622,8 @@ describe("testnet wallet-spend authority service", () => {
     it("refuses to start the DEM lane against any network but the approved testnet", async () => {
       const chain = await chainStub(defaultChain(FIRST_FINAL_TIME));
       const otherNetwork = await demosNodeStub(recordedDemosState("ab".repeat(32)));
-      const port = await freePort();
+      // No program can listen on this port: a start that got past its refusal would reject with listen-failed instead.
+      const { closed: port } = await holdPorts();
       for (const [target, reasonCode] of [
         [otherNetwork.url, "wallet-spend-testnet-authority-demos-network-mismatch"],
         [await closedPortUrl(), "wallet-spend-testnet-authority-demos-node-unavailable"],
@@ -647,7 +641,7 @@ describe("testnet wallet-spend authority service", () => {
     it("refuses to start when the DEM lane's witness is damaged and leaves the port closed", async () => {
       const chain = await chainStub(defaultChain(FIRST_FINAL_TIME));
       await approvedNode();
-      const port = await freePort();
+      const { reserved: port } = await holdPorts();
       const settings = await withDemLane(chain);
       const environment = { ...settings.environment, DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}` };
       await (await startDacsWalletSpendTestnetAuthorityV1({ environment })).stop();

@@ -15,6 +15,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { createDacsWalletSpendEvmReaderV1 } from "../src/walletSpendEvmReader.js";
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 
 const WALLET = `0x${"5e".repeat(20)}`;
 const ASSET = `0x${"03".repeat(20)}`;
@@ -182,11 +183,8 @@ describe("wallet-spend EVM reader", () => {
     await expect(reader(mainnet.url).assertChain())
       .rejects.toThrow("wallet-spend-testnet-authority-rpc-chain-mismatch");
 
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = (server.address() as AddressInfo).port;
-    await new Promise((resolve) => server.close(resolve));
-    const error: unknown = await reader(`http://127.0.0.1:${port}/`).assertChain()
+    const { closed } = await holdPorts();
+    const error: unknown = await reader(`http://127.0.0.1:${closed}/`).assertChain()
       .then(() => undefined, (reason: unknown) => reason);
     expect(error).toMatchObject({ message: "wallet-spend-testnet-authority-rpc-unavailable" });
     expect((error as Error).cause).toMatchObject({ message: "wallet-spend-evm-rpc-unavailable" });
@@ -263,10 +261,7 @@ describe("wallet-spend EVM reader", () => {
   });
 
   it("names a refused connection apart from a bad answer", async () => {
-    const server = createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/secret-path-key`;
-    await new Promise((resolve) => server.close(resolve));
+    const url = `http://127.0.0.1:${(await holdPorts()).closed}/secret-path-key`;
     const error: unknown = await reader(url).readBalance(balanceInput)
       .then(() => undefined, (reason: unknown) => reason);
     expect(error).toMatchObject({ message: "wallet-spend-evm-rpc-unavailable" });

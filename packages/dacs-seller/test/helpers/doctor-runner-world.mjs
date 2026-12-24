@@ -68,17 +68,17 @@ export function discoveryDocument(listing, { now = RUNNER_NOW_MS, ready = true, 
 }
 
 /**
- * Starts a loopback HTTPS seller with a fresh certificate for SELLER_HOST valid `days` days, closed after the test. `respond(request,
- * response)` answers each request. Returns `{ port, ca, paths, close() }`: `paths` lists each request's path; `close()` stops it
- * and ends its open connections, as a stopped seller.
+ * Starts a loopback HTTPS seller with a fresh certificate for SELLER_HOST valid `days` days on `port` (one the system chooses when
+ * omitted), closed after the test. `respond(request, response)` answers each request. Returns `{ port, ca, paths, close() }`:
+ * `paths` lists each request's path; `close()` stops it and ends its open connections, as a stopped seller.
  */
-export async function startHttpsSeller(t, { days = 400, respond }) {
+export async function startHttpsSeller(t, { days = 400, port = 0, respond }) {
   const { cert, key } = servedCertificate(t, { days });
   const open = new Set(), paths = [];
   const server = https.createServer({ cert, key }, (request, response) => { paths.push(request.url); respond(request, response); });
   server.on('connection', (socket) => { open.add(socket); socket.on('error', () => {}); socket.once('close', () => open.delete(socket)); });
   server.on('tlsClientError', () => {});
-  await new Promise((resolve) => server.listen(0, LOOPBACK, resolve));
+  await new Promise((resolve) => server.listen(port, LOOPBACK, resolve));
   const close = () => new Promise((resolve) => { for (const socket of open) socket.destroy(); server.close(() => resolve()); });
   t.after(() => (server.listening ? close() : undefined));
   return { port: server.address().port, ca: cert, paths, close };

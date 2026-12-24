@@ -3,8 +3,8 @@
 // inside the work directory. Nothing it adds is shipped; its transcript lists every added line.
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
 import { join } from 'node:path';
+import { holdPorts } from '../../../../test/helpers/held-ports.mjs';
 
 // The line `caddy run` logs once its configuration is loaded and served.
 const READY_MESSAGE = 'serving initial configuration';
@@ -12,14 +12,8 @@ const START_TIMEOUT_MS = 30_000;
 const MAX_LOG_BYTES = 256 * 1024;
 const SITE_BLOCK_OPENING = /^\S.*\{\s*$/;
 
-/** A loopback port nothing listens on now: one the kernel gave a server that is closed again. */
-export async function freePort() {
-  const server = createServer();
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
+/** A loopback port nothing listens on now, held for a program this process gives the number to (holdPorts). */
+export const freePort = async () => (await holdPorts()).reserved;
 
 // `caddyfile` after a global options block of `global` and the two port lines, with `site` first in its first site block.
 function withTestLines(caddyfile, { global, site }, ports) {
