@@ -82,10 +82,11 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     add('directory-detail-hash-matches-summary', detailHash === summary.contentHash, detailHash === summary.contentHash ? undefined : 'directory detail differs from its own summary');
     add('directory-coordinates-match', detail.listingId === listingId && detail.listingVersion === version && detail.seller?.identity?.presentedBy === seller);
 
+    const rig = activeRig();
     // Transactable implies contentHash(chain bytes) === detailHash, so the key
-    // names the exact verified bytes at this locator.
+    // names the exact verified bytes at this locator within the active network.
     const cacheable=cacheImmutable&&Boolean(purchaseId);
-    const cacheKey={purchaseId,locator:summary.anchor.locator,contentHash:detailHash,scope:{seller,listingId,version}};
+    const cacheKey={purchaseId,locator:summary.anchor.locator,contentHash:detailHash,scope:{seller,listingId,version,networkProfile:rig?.hash??'tp1'}};
     let readback=cacheable&&!fresh?immutable.get(cacheKey):null;
     const reused=Boolean(readback);
     try {
@@ -108,7 +109,6 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const { observedAt, fresh: catalogFresh } = checkCatalogObservation(summary.catalogObservedAt, checkedAt);
     add('catalog-observation-fresh', catalogFresh, catalogFresh ? undefined : 'catalog observation older than 24h, in the future or missing; revocation absence cannot be established');
     const surfaces = [{ kind: 'catalog', status: summary.status, readStatus: 'ok', ...(observedAt !== undefined ? { catalogObservedAt: observedAt } : {}), ...(summary.revocation ? { binding: summary.revocation } : {}) }];
-    const rig = activeRig();
     const loadRailResolution = rig
       ? (await readsApprovedChain(chain, rig.chain.genesisHash) ? rigRailResolution(rig) : undefined)
       : (await readsApprovedChain(chain, TP1_APPROVED_IDENTITY_RECORD.chainIdentity) ? purchaseRailResolution(DEM_RAIL_RECORD) : undefined);

@@ -417,6 +417,7 @@ export function createDemosNetworkBinder({ expected: input, reader, fallback = n
       const deadline = performance.now() + timeoutMs;
       if (saved !== undefined) persisted(saved, { allowExpired: recovery });
       const connection = await context(deadline);
+      endpoint(expected.endpoint, 'transport_mismatch', expected.chainIdentity);
       const rig = activeRig();
       if (rig) {
         const { value } = await readChainIdentity(connection, deadline);

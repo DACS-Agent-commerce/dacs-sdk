@@ -7,7 +7,7 @@ import { canonicalize } from "../canonical/jcs.js";
 import { contentHash, sha256Hex } from "../canonical/hash.js";
 import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
-import { activeRig, rigScope, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
+import { activeRig, rigScope, selectedRig, type RigFile, type Signature, type RigProfile } from "../internal/rig-context.js";
 import { assertPrivateChain, DENIED_SIGNATURE_CHAIN_IDS } from "./rig-deny.js";
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from "./profile.js";
 
@@ -287,12 +287,14 @@ export function withRigRecovery<T>(
   return select(load(path, true, pins), run, stderr);
 }
 
-/** Enforce write eligibility and current qualification age for the active rig scope; no-op under TP-1. Throws {@link RigProfileError}. */
-export function assertRigWrite(): void {
-  const rig = activeRig();
-  if (!rig) return;
+function assertWritable(rig: RigProfile): void {
   check(!rig.readOnly, "read_only");
   checkAge(rig.deployment.payload.observedAt, Date.now(), false);
+}
+
+/** Enforce write eligibility, open scope, and current qualification age for the active rig scope; no-op under TP-1. Throws {@link RigProfileError}. */
+export function assertRigWrite(): void {
+  selectedRig()?.assertWrite();
 }
 
 function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>, stderr: { write(text: string): unknown }): Promise<T> {
@@ -304,7 +306,7 @@ function select<T>(rig: RigProfile, run: (profile: RigProfile) => T | Promise<T>
   const assertOpenWrite = () => {
     own();
     check(!closed, "profile_mismatch");
-    assertRigWrite();
+    assertWritable(rig);
   };
   const selection = Object.freeze({
     profile: rig,

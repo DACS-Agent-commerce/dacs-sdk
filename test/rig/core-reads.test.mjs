@@ -12,6 +12,7 @@ import * as wire from '@kynesyslabs/dacs/wire';
 import { canonicalNodeEndpoint, TP1_APPROVED_CHAIN_IDENTITY } from '@kynesyslabs/dacs/wire/node-endpoint';
 import {
   RigProfileError,
+  assertRigWrite,
   readEvidence,
   rigRail,
   stampEvidence,
@@ -376,8 +377,9 @@ test('payDemObserver enforces rig status reply form and committed inclusion unde
 test('scope write fencing refuses late unawaited writes and awaits tracked in-flight writes before settling', async t => {
   const rig = await makeRigFixture(t);
 
-  // 1. Unawaited work attempting assertWrite after withRigProfile settles is refused.
+  // 1. Unawaited work attempting assertWrite or assertRigWrite after withRigProfile settles is refused.
   let lateWrite;
+  let lateExportedWrite;
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, () => {
     const sel = wire.selectedRig();
     lateWrite = new Promise((resolve, reject) => {
@@ -386,8 +388,15 @@ test('scope write fencing refuses late unawaited writes and awaits tracked in-fl
         catch (err) { reject(err); }
       }, 15);
     });
+    lateExportedWrite = new Promise((resolve, reject) => {
+      setTimeout(() => {
+        try { assertRigWrite(); resolve('wrote'); }
+        catch (err) { reject(err); }
+      }, 15);
+    });
   }, quiet));
   await assert.rejects(lateWrite, err => err instanceof RigProfileError && err.reason === 'profile_mismatch');
+  await assert.rejects(lateExportedWrite, err => err instanceof RigProfileError && err.reason === 'profile_mismatch');
 
   // 2. Tracked write started inside run without await delays settlement until done.
   let finished = false;

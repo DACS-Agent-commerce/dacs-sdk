@@ -225,7 +225,25 @@ test('bidirectional isolation across enrollment, approved pins, chain-identity-r
   const projReply = { result: 200, response: { number: 0, hash: rig.genesisHash }, require_reply: false, extra: '' };
   assert.equal(rigGenesisProjection(0, projReply), undefined);
 
+  // A binder constructed outside a rig scope with a public HTTPS endpoint cannot bind inside a rig scope.
+  const prebuiltPublicBinder = createDemosNetworkBinder({
+    expected: {
+      network: 'demos-testnet',
+      chainIdentity: rig.genesisHash,
+      pinVersion: 'rig/' + rig.hash,
+      endpoint: 'https://node2.demos.sh/',
+      transportAuthority: 'tls',
+    },
+    now: () => 1_750_000_000_000,
+    reader: {
+      getContext: async () => ({ network: 'demos-testnet', endpoint: 'https://node2.demos.sh/', transportAuthority: 'tls', connectionId: 'pub-c1' }),
+      getChainIdentity: async () => { throw new Error('should not query public node inside rig'); },
+      getBlockByNumber: async () => { throw new Error('should not query public node inside rig'); },
+    },
+  });
+
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
+    await assert.rejects(prebuiltPublicBinder.bind(), { code: 'transport_mismatch' });
     // Inside rig: rigGenesisProjection works for numeric 0 only, and binder verifies live rig identity.
     assert.deepEqual(rigGenesisProjection(0, projReply), { number: 0, hash: rig.genesisHash });
     assert.equal(rigGenesisProjection(1, projReply), undefined);
@@ -258,6 +276,15 @@ test('bidirectional isolation across enrollment, approved pins, chain-identity-r
     });
     assert.equal((await makeRigBinder().bind()).chainIdentity, rig.genesisHash);
     await assert.rejects(makeRigBinder(rig.signatureChainId + 1).bind(), { code: 'identity_mismatch' });
+
+    // A chain reader aimed at a public RPC is refused inside a rig scope even if built beforehand.
+    const publicChain = createDemosChainReader({
+      rpcUrl: 'https://node2.demos.sh/',
+      network: 'testnet',
+      fetchImpl: async () => { throw new Error('should not fetch public RPC inside rig'); },
+    });
+    await assert.rejects(publicChain.getAddressNonce('0x' + 'ab'.repeat(32)), { kind: 'invalid' });
+    await assert.rejects(publicChain.readStorageProgram('stor-' + 'a'.repeat(40)), { kind: 'invalid' });
 
     // Enrollment pin: TP-1 pin refused; wrong attestation key refused; matching rig key + genesis accepted.
     assert.throws(() => parseTrustedNodePin({ chainIdentity: TP1_APPROVED_CHAIN_IDENTITY, publicKey: rig.enrollmentKey }), { code: 'enrollment_unverified' });

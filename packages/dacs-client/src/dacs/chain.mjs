@@ -141,13 +141,23 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   const loopback = LOOPBACK_HOSTS.has(new URL(base).hostname);
   let simulated = false;
 
+  const assertRigRpcOrigin = () => {
+    const rig = selectedDirectoryPolicy?.();
+    if (rig && !rig.rpcOrigins.includes(base)) {
+      throw new OutboundError('invalid', 'chain RPC origin not in rig profile');
+    }
+    return rig;
+  };
+
   const observingFetch = async (input, init) => {
+    assertRigRpcOrigin();
     const response = await fetchImpl(input, { ...init, redirect: 'manual', credentials: 'omit' });
     if (response.headers.get(SIMULATION_HEADER)) simulated = true;
     return response;
   };
 
   function nodePayload(message, data, fetcher = observingFetch, signal, maxBytes = NODE_CALL_MAX_BYTES) {
+    assertRigRpcOrigin();
     return fetchBoundedJson(base, {
       fetchImpl: fetcher,
       signal,
@@ -210,6 +220,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   async function readStorageProgram(locator) {
+    assertRigRpcOrigin();
     if (!LOCATOR.test(locator)) throw new OutboundError('invalid', 'storage program locator is malformed');
     let body;
     try {
