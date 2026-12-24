@@ -1120,7 +1120,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
   }
   // Admits an effect command. A payment that finds the purchase's saved commands full is told as paid and open, never as failed.
+  // Another ask of a commitment is admitted only while the seller still takes new commands under the session.
   function admitEffect(pipe, route, payload, options) {
+    if (options !== undefined && route !== DACS_SELLER_HTTP_PATHS.payments) pipe.failures.unsent(() => {
+      if (sessionEnded(pipe.holder.get().state.protocol)) throw approvalError('session_key_expired');
+    });
     try { return admitCommand(pipe, route, payload, options); } catch (error) {
       if (route !== DACS_SELLER_HTTP_PATHS.payments || error?.code !== 'seller_request_limit') throw error;
       throw new OperationError(error.code, paidAndOpen(error.message), undefined, { cause: error });
@@ -1201,11 +1205,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // added, is saved with `patch`. Nothing is sent.
   function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {} } = {}) {
     return failures.unsent(() => {
-      const p = holder.get().state.protocol;
-      if (sessionEnded(p)) throw approvalError('session_key_expired');
-      const requestId = randomUUID(), body = delegatedCommandBody(p, requestId, route, payload, agreementHash);
+      const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
       room(body);
-      const entry = { ...pendingHandoffEntry(p, body), ...members };
+      const entry = { ...pendingHandoffEntry(holder.get().state.protocol, body), ...members };
       requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
       holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
       return requestId;
