@@ -430,3 +430,30 @@ test('scope write fencing refuses late unawaited writes and awaits tracked in-fl
   assert.deepEqual(stamped.networkProfile, { kind: 'rig', hash: rig.hash });
   assert.throws(() => readEvidence(stamped), { message: 'network_profile_mismatch' });
 });
+
+test('a remembered network refuses another profile, a lost or later one, and writes in a closed or read-only scope', async t => {
+  const rigA = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53561', seller: 'http://127.0.0.1:8791' });
+  const rigB = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53562', seller: 'http://127.0.0.1:8792' });
+  const other = { code: 'network_profile_mismatch', message: 'network_profile_mismatch' };
+  const refuses = guard => { assert.throws(guard.assertSame, other); assert.throws(guard.assertWrite, other); };
+  const publicGuard = wire.rememberNetwork();
+  publicGuard.assertSame();
+  publicGuard.assertWrite();
+  let guardA, late;
+  await withOperator(rigA.operatorKey, () => withRigProfile(rigA.path, () => {
+    guardA = wire.rememberNetwork();
+    guardA.assertSame();
+    guardA.assertWrite();
+    refuses(publicGuard);
+    late = new Promise(resolve => { setTimeout(resolve, 15); }).then(() => { guardA.assertSame(); guardA.assertWrite(); });
+    late.catch(() => {});
+  }, quiet));
+  await assert.rejects(late, error => error instanceof RigProfileError && error.reason === 'profile_mismatch', 'the scope has settled');
+  refuses(guardA);
+  await withOperator(rigB.operatorKey, () => withRigProfile(rigB.path, () => refuses(guardA), quiet));
+  await withOperator(rigA.operatorKey, () => withRigRecovery(rigA.path, () => {
+    guardA.assertSame();
+    assert.throws(guardA.assertWrite, error => error instanceof RigProfileError && error.reason === 'read_only');
+  }, quiet));
+  publicGuard.assertWrite();
+});
