@@ -109,6 +109,18 @@ The ordinary wire entry point `@kynesyslabs/dacs/wire` exports only the read-onl
 
 All profile verification failures throw `RigProfileError` with `code === "rig_profile_invalid"` and a stable `reason`, without attaching filesystem, key, or parser error details.
 
+## Seller package (@kynesyslabs/dacs-seller)
+
+The seller CLI and package follow the active rig profile when a shop's `seller.json` includes `networkProfile: { "kind": "rig", "file": "<absolute normalized path>" }`.
+When `networkProfile` is absent, the seller stays on the public TP-1 network and produces the same signed messages and saved record bytes.
+
+- CLI scope selection: read-only commands (`status`, `backup`, `doctor`, and `approvals list`) run inside `withRigRecovery`, which allows inspecting shops whose profile has aged past 30 days and refuses writes; mutating commands (`init`, `listing publish`, `start`, `session-key`, and `approvals approve`, `decline`, and `abort`) run inside `withRigProfile`.
+- Scope isolation: a shop configured with `networkProfile` is refused outside that profile's scope, and a shop without `networkProfile` is refused inside any rig scope.
+- Endpoints, identity, and qualification: RPC URLs, seller public origins, directory origins, policy origins, deployment records, and enrollment trust pins follow the active profile instead of the TP-1 pins. Under a rig profile, `getNetworkInfo` accepts replies up to 320 bytes (256 bytes unselected), and node build, commit, dirty-state, or chain-id drift is refused before signing.
+- Signing, sending, and runtime guards: transaction signing binds to the active profile's `signatureChainId` (refusing bare-hash signing, chain id `1`, inactive domain forks, and wrong activation heights), `getAddressNonce` accepts `extra: ""` in addition to `extra: null`, and signing, sending, journal, receipt, and operator-approval boundaries re-check the active network before each action.
+- Network-stamped seller records: the kit data-format marker, listing publication stages, effect history, operation suspensions, operator approval ledger, issuance journal binding and ledger headers, transport store config, durable state envelopes, payment-evidence journal metadata (`network_profile`), party vet store metadata (`network_profile`), testnet admission log, and backup manifest and summary carry the active rig stamp and refuse records from the public network or a different profile without modifying them.
+- The purchase driver does not yet follow the rig profile.
+
 ## Running the rig tests
 
 After building the SDK, run:
