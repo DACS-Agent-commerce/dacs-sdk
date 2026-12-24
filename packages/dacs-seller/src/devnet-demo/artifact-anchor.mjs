@@ -262,7 +262,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const refusalProof=(kind,address,retainedHash,observedHash=null)=>reportNativeRefusal({kind,address,retainedHash,observedHash});
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
   const snapshot=async()=>publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());
-  const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned';
+  const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {

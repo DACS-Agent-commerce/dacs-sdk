@@ -18,7 +18,7 @@ import { listingDraft, listingPublisher, publishListing } from './helpers/seller
 import { listingResumeWorld, settled } from './helpers/seller-withheld-world.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
-const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { isDeadRefusedCreate, isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
 const { resumeDevnetDemoListingPublication } = await import('../src/devnet-demo/listing.mjs');
 const { dispatchRetainedListingCreate, readListingCreateHistory } = await import('../src/cli/seller-composition.mjs');
@@ -661,4 +661,24 @@ test('a superseded wallet row whose readback is pending stays held with zero app
   assert.deepEqual([w.approvals() - beforeApprovals, w.effects()[0] - beforeEffects[0], w.effects()[1] - beforeEffects[1]], [0, 0, 0]);
   assert.equal((await w.held()).state, 'held');
   assert.equal((await walletRow())?.stage, 'broadcast-started');
+});
+
+test('read and readRetained never answer nothing signed when a replacement was signed before a crash or its history cannot be read', { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
+  const { directory, stateFile } = await crashAt(t, 'signed');
+  const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } });
+  const before = [w.approvals(), ...w.effects()];
+  for (const [name, call] of [['read', () => w.world.port.artifactAnchor.read(w.listing)], ['readRetained', () => w.world.port.artifactAnchor.readRetained(w.listing)]]) {
+    const answer = await call();
+    assert.equal(isProvenUnsignedAbsence(answer), false, `${name}: signed replacement must not read as proven unsigned`);
+    assert.equal(answer.status, 'indeterminate', `${name}: ${answer.reason}`);
+  }
+  assert.deepEqual([w.approvals(), ...w.effects()], before, 'reads ask, sign and send nothing');
+
+  // Corrupt the replacement's signing history entry: both reads reject indeterminate rather than answering unsigned.
+  const entries = await w.world.session.transport.journal.entries();
+  const [badKey, badRow] = entries.find(([key, row]) => key.startsWith('eb/') && row?.state === 'signed' && String(row.operationId).startsWith('demo/replacement/'));
+  await w.world.session.transport.journal.put(badKey, { ...badRow, state: 'signeD' });
+  for (const [name, call] of [['read', () => w.world.port.artifactAnchor.read(w.listing)], ['readRetained', () => w.world.port.artifactAnchor.readRetained(w.listing)]]) {
+    await assert.rejects(call(), { code: 'indeterminate', message: /^it is unknown whether this replacement was signed/ }, name);
+  }
 });
