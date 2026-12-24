@@ -7,6 +7,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
 import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
+import { matchesRigDomain, rememberNetwork } from '../util/network-selection.mjs';
 import { recordKeyCalls } from './key-calls.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
 
@@ -128,9 +129,11 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
   // A record moves prepared → authorized → inFlight → consumed, and never back; `permits` maps each minted permit to its record.
   const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
+  const network = rememberNetwork();
   const calls = { called: new Set(), closed: new Set() };
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
   async function prepare(viewToken, anchorJournal, request, options) {
+    network.assertWrite();
     const feeCeilingOs = passCeilingOf(options, sessionCeilingOs);
     const requestLimit = requestFeeCeilingOf(request);
     if (requestLimit !== undefined && requestLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
@@ -144,7 +147,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const binding = await transport.observeBinding();
     const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
     const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
-    const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
+    const postFork = (await nodeValue(transport, 'getNetworkInfo', {}, value => matchesRigDomain(value) && typeof value?.forks?.osDenomination?.activated === 'boolean')).forks.osDenomination.activated;
     // The SDK reads the head again at signing. A changed height invalidates this exact approval.
     const referenceBlock = await readHead(transport);
     const projection = await projectPaidWrite({ request: copy, transaction, address, binding, fee, postFork, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
@@ -155,6 +158,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     return Object.freeze({ content: frozenCopy(callbackCanonical), signedContent: frozenCopy(signedCanonical), prepared });
   }
   async function authorize(viewToken, prepared, approvedContent) {
+    network.assertWrite();
     const record = preparedRecords.get(prepared);
     if (record?.viewToken !== viewToken) throw refusePaid('paid_approval_mismatch');
     if (record.state !== 'prepared') throw refusePaid('paid_approval_used');
@@ -162,6 +166,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     // Retire the handle before yielding. Concurrent approvals cannot mint a second permit.
     record.state = 'consumed';
     if (await readHead(transport) !== record.referenceBlock) throw refusePaid('paid_approval_stale');
+    network.assertWrite();
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
@@ -170,6 +175,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   }
   // The checks before the provider is entered. A refusal here leaves the permit authorized for its own unchanged request.
   function admitEntry(viewToken, request, options) {
+    network.assertWrite();
     if (options.length === 0 || options[0] === undefined) throw refusePaid('paid_approval_required');
     const [option] = options;
     if (options.length !== 1 || option === null || typeof option !== 'object' || Reflect.ownKeys(option).length !== 1 || !Object.hasOwn(option, 'paidApproval')) {
@@ -202,6 +208,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       };
     },
     approvalCheck(callback) {
+      network.assertWrite();
       const record = requestScope.getStore();
       if (!record) {
         if (callback?.method === 'sendTransaction') throw refusePaid('paid_approval_required');
@@ -213,6 +220,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       return true;
     },
     signedContentCheck(content, debit) {
+      network.assertWrite();
       const record = requestScope.getStore();
       if (!record) throw refusePaid('paid_approval_required');
       if (calls.closed.has(content.to)) throw refusePaid('paid_approval_used');
@@ -240,13 +248,13 @@ export function createPaidApproval({ session, transport, transactionTransport, r
  * `signedContentCheck(content, debit)` runs right before the signature and throws EmbeddedWalletError(write-fee-cap) for an unreadable or higher fee.
  */
 export function createRequestFeeLimit({ EmbeddedWalletError }) {
-  const requestLimit = new AsyncLocalStorage();
+  const requestLimit = new AsyncLocalStorage(), network = rememberNetwork();
   return Object.freeze({
     viewFor: send => ({
       request(request, { feeCeilingOs } = {}) {
         if (feeCeilingOs !== undefined && (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs))) throw new TypeError('feeCeilingOs must be a positive decimal OS amount');
         if (request?.method === 'sendTransaction') {
-          try { refuseUnreadableSend(request.params?.[0]); } catch (error) { return Promise.resolve(refusalEnvelope(error)); }
+          try { network.assertWrite(); refuseUnreadableSend(request.params?.[0]); } catch (error) { return Promise.resolve(refusalEnvelope(error)); }
         }
         const bound = requestFeeCeilingOf(request);
         if (bound !== undefined && feeCeilingOs !== undefined && feeCeilingOs !== bound) {
@@ -257,6 +265,7 @@ export function createRequestFeeLimit({ EmbeddedWalletError }) {
       enforcesFeeCeiling: true,
     }),
     signedContentCheck(content, debit) {
+      network.assertWrite();
       const limit = requestLimit.getStore(), fees = limit === undefined ? 0n : signedGasAndFeesOs(content.transaction_fee);
       if (fees === null || (limit !== undefined && fees > BigInt(limit))) throw new EmbeddedWalletError('write-fee-cap', 'the finalized gas and fees are above the limit of this write; nothing was signed');
       return debit;

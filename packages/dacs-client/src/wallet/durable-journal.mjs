@@ -27,6 +27,7 @@ import { dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
 import { registerDurableJournal } from './journal-identity.mjs';
+import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 
 export const DURABLE_WALLET_JOURNAL_FORMAT = 'dacs-durable-wallet-journal';
 export const DURABLE_WALLET_JOURNAL_VERSION = 1;
@@ -87,9 +88,9 @@ const digestOf = (journalId, key, text) => sha256(`${DURABLE_WALLET_JOURNAL_FORM
 // changed, moved or removed row fails closed instead of reading as absent.
 // The same scan totals the eb/ history namespace (historyRecords and
 // historyBytes); the native namespace is the verified total minus those.
-function readMeta(db, journalId) {
+function readMeta(db, journalId, expectedStamp = networkStamp()) {
   const m = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((r) => [r.key, r.value]));
-  if (m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
+  if (m.network_profile !== expectedStamp || m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
   const totals = db.prepare("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes, coalesce(max(seq), 0) AS seq, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN 1 ELSE 0 END), 0) AS history_n, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN bytes ELSE 0 END), 0) AS history_bytes FROM records").get();
   if (String(totals.n) !== m.records || String(totals.bytes) !== m.total_bytes || totals.seq >= Number(m.next_seq)) fail('journal-integrity', 'journal record totals changed outside this journal');
   m.historyRecords = Number(totals.history_n);
@@ -102,8 +103,8 @@ function decodeRow(journalId, row) {
 }
 
 // What every row takes, beside the limits: `describe(key, value)` picks what the caller needs of a row's value.
-function readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe) {
-  readMeta(db, journalId);
+function readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, expectedStamp = networkStamp()) {
+  readMeta(db, journalId, expectedStamp);
   const rows = db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all()
     .map((row) => Object.freeze({ key: row.key, bytes: row.bytes, history: row.key.startsWith('eb/'), facts: describe(row.key, decodeRow(journalId, row)) }));
   return Object.freeze({ maxRecords, maxValueBytes, maxTotalBytes, rows: Object.freeze(rows) });
@@ -139,6 +140,8 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   maxRecords = DEFAULT_LIMITS.maxRecords, maxKeyBytes = 512, maxValueBytes = DEFAULT_LIMITS.maxValueBytes, maxTotalBytes = DEFAULT_LIMITS.maxTotalBytes, identity = OS_IDENTITY } = {}) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.startsWith('file:')) fail('journal-invalid', 'an explicit absolute caller-owned database path is required');
   if (mode !== 'create' && mode !== 'open') fail('journal-invalid', "mode must be explicitly 'create' or 'open'");
+  const guard = rememberNetwork(), rigSelection = selectedRig(), expectedStamp = networkStamp(), readOnly = activeRig()?.readOnly === true;
+  if (mode === 'create') guard.assertWrite();
   if (expectedJournalId !== undefined && (typeof expectedJournalId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedJournalId))) fail('journal-invalid', 'expected journal id is malformed');
   bounded('lockTimeoutMs', lockTimeoutMs, 0, 60_000); bounded('pollMs', pollMs, 5, 1000); bounded('busyTimeoutMs', busyTimeoutMs, 0, 10_000);
   bounded('maxRecords', maxRecords, 1, 1_000_000); bounded('maxKeyBytes', maxKeyBytes, 16, 4096);
@@ -148,16 +151,20 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   if (mode === 'open' && !present) fail('journal-absent', 'the durable journal is absent; it is not recreated');
   if (typeof identity?.runningStart !== 'function' || typeof identity.now !== 'function') fail('journal-invalid', 'identity readings must provide runningStart and now');
   const directory = dirname(path);
-  try { takeLease(directory); } catch (error) {
-    throw error instanceof HolderLeaseError ? new DurableWalletJournalError('journal-lease-unavailable', 'the process lease for this journal directory is unavailable; nothing was opened', { cause: error }) : translate(error);
+  if (!readOnly) {
+    try { takeLease(directory); } catch (error) {
+      throw error instanceof HolderLeaseError ? new DurableWalletJournalError('journal-lease-unavailable', 'the process lease for this journal directory is unavailable; nothing was opened', { cause: error }) : translate(error);
+    }
   }
 
   let db;
   try {
-    db = new DatabaseSync(path);
+    const immutable = readOnly && !existsSync(`${path}-wal`);
+    const location = immutable ? `${pathToFileURL(path).href}?immutable=1` : path;
+    db = readOnly ? new DatabaseSync(location, { readOnly: true }) : new DatabaseSync(location);
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-    if (db.prepare('PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
-    db.exec('PRAGMA synchronous = FULL');
+    if (!immutable && db.prepare(readOnly ? 'PRAGMA journal_mode' : 'PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
+    if (!readOnly) db.exec('PRAGMA synchronous = FULL');
     if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') fail('journal-integrity', 'the journal database failed its integrity check');
   } catch (error) { try { db?.close(); } catch { /* already failed */ } throw translate(error); }
 
@@ -172,19 +179,20 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   let journalId;
   try {
-    journalId = tx('BEGIN IMMEDIATE', () => {
+    journalId = tx(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE', () => {
       if (mode === 'create') {
         if (db.prepare("SELECT count(*) AS n FROM sqlite_schema").get().n !== 0) fail('journal-exists', 'create found an existing schema');
         for (const statement of SCHEMA) db.exec(statement);
         const id = randomBytes(16).toString('hex');
         const insert = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
         for (const [k, v] of [['format', DURABLE_WALLET_JOURNAL_FORMAT], ['version', String(DURABLE_WALLET_JOURNAL_VERSION)], ['journal_id', id], ['records', '0'], ['total_bytes', '0'], ['next_seq', '1'], ['fence', '0']]) insert.run(k, v);
+        if (expectedStamp !== undefined) insert.run('network_profile', expectedStamp);
         return id;
       }
       let rows;
       try { rows = db.prepare('SELECT key, value FROM meta').all(); } catch (error) { fail('journal-integrity', 'the journal schema is absent or changed', { cause: error }); }
       const meta = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-      if (meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
+      if (meta.network_profile !== expectedStamp || meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
       if (expectedJournalId !== undefined && meta.journal_id !== expectedJournalId) fail('journal-integrity', 'the journal identity differs from the expected journal');
       return meta.journal_id;
     });
@@ -201,10 +209,11 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return key;
   };
 
-  const meta = () => readMeta(db, journalId);
+  const meta = () => readMeta(db, journalId, expectedStamp);
   const decode = (row) => decodeRow(journalId, row);
 
   async function get(key) {
+    guard.assertSame();
     checkKey(key);
     return tx('BEGIN', () => {
       meta();
@@ -214,6 +223,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   }
 
   async function entries() {
+    guard.assertSame();
     return tx('BEGIN', () => {
       meta();
       return db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all().map((row) => [row.key, decode(row)]);
@@ -226,10 +236,11 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // While the file is unchanged the last answer is returned again for the same `describe`.
   let lastUsage = null;
   function usage(describe) {
+    guard.assertSame();
     return tx('BEGIN', () => {
       const version = `${db.prepare('PRAGMA data_version').get().data_version}/${db.prepare('SELECT total_changes() AS n').get().n}`;
       if (lastUsage?.version !== version || lastUsage.describe !== describe) {
-        lastUsage = { version, describe, answer: readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe) };
+        lastUsage = { version, describe, answer: readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, expectedStamp) };
       }
       return lastUsage.answer;
     });
@@ -262,14 +273,17 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // A key locked by another holder may not be written; a holder whose lock
   // row was removed is fenced. The check and write are one IMMEDIATE commit.
   async function put(key, value) {
+    guard.assertWrite();
     checkKey(key);
     const { text, bytes } = checkedRecord(value);
     const mine = held.getStore()?.get(key);
-    tx('BEGIN IMMEDIATE', () => {
-      const m = meta();
-      const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
-      if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
-      writeRecord(m, key, text, bytes);
+    return trackNetworkWrite(guard, rigSelection, async () => {
+      tx('BEGIN IMMEDIATE', () => {
+        const m = meta();
+        const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
+        if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
+        writeRecord(m, key, text, bytes);
+      });
     });
   }
 
@@ -279,19 +293,22 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // lane is not held, or its lock was removed or taken by another holder,
   // journal-key-exists (nothing is overwritten) and journal-capacity.
   async function appendUnderLock(laneKey, key, value) {
+    guard.assertWrite();
     checkKey(laneKey); checkKey(key);
     const { text, bytes } = checkedRecord(value);
     const mine = held.getStore()?.get(laneKey);
     const mineAtKey = held.getStore()?.get(key);
-    tx('BEGIN IMMEDIATE', () => {
-      const m = meta();
-      if (!mine || db.prepare('SELECT token FROM locks WHERE key = ?').get(laneKey)?.token !== mine) fail('journal-fenced', 'this context does not own the wallet lane lock; nothing was written');
-      // As `put`: a key another holder locks is not written (a key this context
-      // locks itself, such as the lane, passes with its own token).
-      const keyLock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
-      if (keyLock && keyLock.token !== mineAtKey) fail('journal-fenced', 'another holder owns this key; nothing was written');
-      if (db.prepare('SELECT 1 FROM records WHERE key = ?').get(key)) fail('journal-key-exists', 'the record already exists and is never overwritten; nothing was written');
-      writeRecord(m, key, text, bytes);
+    return trackNetworkWrite(guard, rigSelection, async () => {
+      tx('BEGIN IMMEDIATE', () => {
+        const m = meta();
+        if (!mine || db.prepare('SELECT token FROM locks WHERE key = ?').get(laneKey)?.token !== mine) fail('journal-fenced', 'this context does not own the wallet lane lock; nothing was written');
+        // As `put`: a key another holder locks is not written (a key this context
+        // locks itself, such as the lane, passes with its own token).
+        const keyLock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
+        if (keyLock && keyLock.token !== mineAtKey) fail('journal-fenced', 'another holder owns this key; nothing was written');
+        if (db.prepare('SELECT 1 FROM records WHERE key = ?').get(key)) fail('journal-key-exists', 'the record already exists and is never overwritten; nothing was written');
+        writeRecord(m, key, text, bytes);
+      });
     });
   }
 
@@ -302,6 +319,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     && db.prepare('DELETE FROM locks WHERE key = ? AND token = ? AND instance = ? AND fence = ?').run(key, lock.token, lock.instance, lock.fence).changes === 1;
 
   async function withWalletLock(key, work) {
+    guard.assertWrite();
     checkKey(key);
     if (typeof work !== 'function') fail('journal-invalid', 'lock work must be a function');
     const outer = held.getStore() ?? new Map();
@@ -357,6 +375,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // reused lane's own owner or the newly acquired one. Options that are not an
   // object refuse journal-invalid. `work` must not take the same lane again.
   async function withOwnedOrAcquiredLane(laneKey, work, options = {}) {
+    guard.assertWrite();
     checkKey(laneKey);
     if (typeof work !== 'function') fail('journal-invalid', 'lock work must be a function');
     if (typeof options !== 'object' || options === null) fail('journal-invalid', 'lane options must be an object');
@@ -373,6 +392,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // Each lock row with its holder class (holder-incarnation.mjs): only 'exited'
   // is reclaimed on acquisition; the rest stay busy until released explicitly.
   function inspectLocks() {
+    guard.assertSame();
     return tx('BEGIN', () => db.prepare('SELECT key, instance, pid, fence, acquired_at FROM locks ORDER BY fence').all()
       .map((r) => ({ key: r.key, instance: r.instance, pid: r.pid, fence: r.fence, acquiredAt: r.acquired_at, thisInstance: r.instance === instance, holder: holderOf(r) })));
   }
@@ -383,6 +403,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   // records are untouched, so an issued or unknown lane stage still refuses
   // every new payload.
   function releaseAbandonedLock({ key, instance: holder, fence } = {}) {
+    guard.assertWrite();
     checkKey(key);
     if (holder === instance) fail('journal-lock-live', 'this live journal instance owns the lock');
     return tx('BEGIN IMMEDIATE', () => {

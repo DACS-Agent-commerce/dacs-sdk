@@ -10,6 +10,7 @@ import { OperationError } from '../client-errors.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { registryOfWireWrapper } from '../dacs/keyless-brands.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
+import { rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { operationMetadata } from './effect-history.mjs';
 import { notSentRefusal, wasNotSent } from './not-sent-refusal.mjs';
 
@@ -231,6 +232,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
   requireSources({ binding, currentLocal, stopped, history, fence, clock });
   if (typeof assertLocalEffectAdmission !== 'function') throw new TypeError('assertLocalEffectAdmission must be a function');
   const operations = new AsyncLocalStorage();
+  const network = rememberNetwork(), rigSelection = selectedRig();
   // The history key of a signed record includes the artifact hash, so the store cannot
   // tell two different signatures of one operation apart. Signing is queued per
   // operation and lane: a later call reads the earlier one's record before it signs.
@@ -300,6 +302,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
 
   // Admission, stop, fee and binding: refuse early. They authorize nothing on their own.
   async function precheck(read, operation) {
+    network.assertWrite();
     assertPurchaseActionsAdmitted();
     await checkStop(read);
     checkFee(operation);
@@ -315,6 +318,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
 
   // The synchronous half, run right before the effect: nothing may await between the two. The host's local admission is last.
   function gate(frame, operation) {
+    network.assertWrite();
     assertPurchaseActionsAdmitted();
     if (keylessRegistry) checkStopNow();
     checkFee(operation);
@@ -390,7 +394,7 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
 
   async function persist(record) {
     let result;
-    try { result = await history.append(record); } catch (cause) {
+    try { result = await trackNetworkWrite(network, rigSelection, () => history.append(record)); } catch (cause) {
       throw cause?.code === 'eb_persist_failed' ? cause : refusal('eb_persist_failed', cause);
     }
     if (result?.status !== 'appended') throw refusal('eb_persist_failed', refusal('eb_history_conflict'));
@@ -410,10 +414,11 @@ export function createEffectBoundary({ binding, currentLocal, stopped, feeCeilin
       await persist({ ...operation, passId, state: heldState, cause: failureCode(cause) }).catch(() => {});
       throw cause;
     }
-    return effect();
+    return trackNetworkWrite(network, rigSelection, () => effect());
   }
 
   async function readOperation(operation) {
+    network.assertSame();
     try { return await history.readOperation(operation); } catch (cause) {
       throw cause?.code === 'eb_history_unavailable' ? cause : refusal('eb_history_unavailable', cause);
     }

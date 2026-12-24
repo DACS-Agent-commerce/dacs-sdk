@@ -1,3 +1,5 @@
+import { activeRig, selectedTransactionMessage } from '../util/network-selection.mjs';
+
 const SIGNATURE_DOMAIN = Buffer.from('demos-tx:v1:');
 const CHAIN_ID_FIELD = /^[0-9]+:$/;
 const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
@@ -5,6 +7,7 @@ const TRANSACTION_HASH_SHAPE = /^(?:demos-tx:v1:[0-9]+:)?[0-9a-f]{64}$/i;
 // Whether `message` is what demosdk signs for a transaction with this hash: the bare hash, or, once the
 // node's signatureDomain fork is active, `demos-tx:v1:<decimal chain id>:<hash>`.
 export function signsTransactionHash(message, hash) {
+  if (activeRig()) return Buffer.from(message).equals(Buffer.from(selectedTransactionMessage(hash)));
   const signed = Buffer.from(message), hashBytes = Buffer.from(hash, 'utf8');
   if (signed.equals(hashBytes)) return true;
   const hashStart = signed.length - hashBytes.length;

@@ -12,11 +12,19 @@ The following core and client read paths use the active rig profile's pins inste
 They look the profile up on every call. The node observer and the Directory client keep the network they were made for and refuse under any other.
 
 - Core wire and validation: `selectedNodeEndpoint`, `bindTp1Profile` and `assertTp1Binding` (bindings are scoped to the profile that created them), `isPublicEndpoint` and `isListingPublicEndpoint` (exact `sellerOrigins` matching), `selectedDirectoryPolicy` in `@kynesyslabs/dacs/listing/read-only`, `observePayDemTransferCore` (status envelope and committed inclusion checks), and network-stamped storage reads and writes in the wire request journal and filesystem seller receipt store.
-- Client read paths: `util/network-selection`, `util/node-read-envelope`, `wallet/chain-identity-read`, `wallet/node-observer`, `wallet/approved-record-pins`, `wallet/node-address-balance`, `dacs/network-binding`, `dacs/verification`, `dacs/chain`, `dacs/directory`, `dacs/seller-http`, `dacs/seller-https-connector`, `dacs/commit-on-signature`, `dacs/seller-session-lifecycle`, `host/enrollment-proof`, `host/buyer-enrollment`, `host/verified-enrollment-reader`, and `listing/read-only-verifier`.
+- Client read paths: `util/network-selection`, `util/node-read-envelope`, `wallet/chain-identity-read`, `wallet/node-observer`, `wallet/approved-record-pins`, `wallet/authority-reader`, `wallet/node-address-balance`, `dacs/network-binding`, `dacs/verification`, `dacs/chain`, `dacs/directory`, `dacs/seller-http`, `dacs/seller-https-connector`, `dacs/commit-on-signature`, `dacs/seller-session-lifecycle`, `host/enrollment-proof`, `host/buyer-enrollment`, `host/verified-enrollment-reader`, and `listing/read-only-verifier`.
+- Client wallet and stores: `wallet/devnet-native-transport`, `wallet/node-wallet-session`, `wallet/node-signing-inputs`, `wallet/effect-boundary`, `wallet/paid-approval`, `wallet/payload-helpers`, `wallet/durable-journal`, `wallet/signer-reservation`, `wallet/node-payment-evidence-adapter`, `public/portal/embedded-wallet/sdk-provider`, `util/sqlite-purchase-admission`, `dacs/transaction-signature-domain`, `dacs/demos-sr2-adapter`, and `devnet-demo/operator-approval`.
 
-The authority reader (`wallet/authority-reader`) refuses every private node for now: the wallet session's read capability doesn't admit `getChainIdentity` yet.
+The wallet parts keep the network they were made for and refuse under any other:
 
-Transaction building, signing, broadcasting, wallet write transports (`devnet-native-transport`, `node-wallet-session`, `sdk-provider`, `durable-journal`, `paid-approval`, `node-payment-evidence-adapter`, `rails/payDem`), the seller package (`@kynesyslabs/dacs-seller`), and purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
+- Directly before each signature and each send they check the profile again, and that the node still reports its chain and signature domain. A signature covers `demos-tx:v1:<signatureChainId>:<hash>`.
+- `withRigProfile` waits for a write or send that was started inside it, also when the caller did not await it. One started after the scope has closed is refused.
+- Saved records carry the network's stamp. A record of another network is refused, and so is a record without a stamp.
+- A purchase database is stamped with `stampSqlitePurchaseDatabase` before its first purchase, in a table of its own.
+- Under `withRigRecovery` journals open read-only, and nothing is signed, sent or saved.
+- A node's confirmation may carry an `attrs` field. It is checked and left out of the comparison with the signed bytes, only under a profile.
+
+Core `rails/payDem`, the seller package (`@kynesyslabs/dacs-seller`), and purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
 
 Nothing enables rig mode by default.
 There is no environment switch, default profile path, hostname rule, or node reply that turns it on.
