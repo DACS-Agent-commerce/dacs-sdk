@@ -4,6 +4,8 @@ const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const DEFAULT_PAGE_SIZE = 50;
 const DEFAULT_MAX_PAGES = 8;
+/** The most programs besides an own one that a complete lookup may list. */
+const MAX_OTHERS = 32;
 
 export type OwnedStorageProgramInvalidReason =
   | "malformed-known-address"
@@ -20,11 +22,15 @@ export type OwnedStorageProgramIndeterminateReason =
   | "program-read-failed"
   | "program-unreadable";
 
+/**
+ * `complete` is true only when the list ended, the owner of every program it named was read (whatever name its row gave)
+ * and at most 32 of them are not the own one. Only a complete answer may end a wallet hold or allow a CREATE.
+ */
 export type OwnedStorageProgramResolution<
   TProgram extends Record<string, unknown> = Record<string, unknown>,
 > =
-  | { status: "present"; program: TProgram; source: "known" | "index" }
-  | { status: "absent" }
+  | { status: "present"; program: TProgram; source: "known" | "index"; complete: boolean }
+  | { status: "absent"; complete: boolean }
   | { status: "multiple-owned"; addresses: [string, string] }
   | { status: "invalid"; reason: OwnedStorageProgramInvalidReason; address: string }
   | {
@@ -113,7 +119,8 @@ function inspectProgram(
  * owned programs, preserves a known owned record across index or foreign-read
  * failures (ending only on caller cancellation or a second owned record), and
  * reports `absent` only when the list completes cleanly and every candidate has
- * a readable other owner.
+ * a readable other owner. A row that gives another name is not a candidate and
+ * is not read, so it leaves the answer incomplete.
  */
 export async function resolveOwnedStorageProgram(
   options: ResolveOwnedStorageProgramOptions,
@@ -159,6 +166,14 @@ export async function resolveOwnedStorageProgram(
   }
 
   const owned: Array<{ address: string; program: Record<string, unknown> }> = [];
+  // Every address the list named, and every address whose owner was read.
+  const listed = new Set<string>();
+  const ownerRead = new Set<string>();
+  let listEnded = false;
+  const isComplete = (): boolean =>
+    listEnded &&
+    [...listed].every((address) => ownerRead.has(address)) &&
+    [...listed].filter((address) => address !== owned[0]?.address).length <= MAX_OTHERS;
   const state: {
     knownFailure: { reason: "program-read-failed" | "program-unreadable"; address: string; cause?: unknown } | null;
     listFailure: { reason: OwnedStorageProgramIndeterminateReason; cause?: unknown } | null;
@@ -192,6 +207,7 @@ export async function resolveOwnedStorageProgram(
       onFailure({ reason: "program-unreadable", address });
       return "failed";
     }
+    ownerRead.add(address);
     if (inspected.kind === "foreign") return "ok";
     if (inspected.kind === "invalid") {
       state.invalidOwn = { status: "invalid", reason: inspected.reason, address };
@@ -219,7 +235,6 @@ export async function resolveOwnedStorageProgram(
   const runListAndIndexPhase = async (): Promise<void> => {
     const indexed: string[] = [];
     const indexedSet = new Set<string>();
-    let complete = false;
 
     for (let page = 0; page < maxPages; page += 1) {
       checkCancelled();
@@ -248,6 +263,7 @@ export async function resolveOwnedStorageProgram(
           badRow = true;
           break;
         }
+        listed.add(row.storageAddress);
         if (
           row.programName === programName &&
           !knownSet.has(row.storageAddress) &&
@@ -263,12 +279,12 @@ export async function resolveOwnedStorageProgram(
         break;
       }
       if (rows.length < pageSize) {
-        complete = true;
+        listEnded = true;
         break;
       }
     }
 
-    if (!complete && state.listFailure === null) {
+    if (!listEnded && state.listFailure === null) {
       state.listFailure = { reason: "list-pagination-limit" };
     }
     if (state.listFailure !== null) return;
@@ -296,6 +312,7 @@ export async function resolveOwnedStorageProgram(
       status: "present",
       program: owned[0]!.program,
       source: knownSet.has(owned[0]!.address) ? "known" : "index",
+      complete: isComplete(),
     };
   }
   if (state.listFailure !== null) {
@@ -321,5 +338,5 @@ export async function resolveOwnedStorageProgram(
       ...(state.knownFailure.cause !== undefined ? { cause: state.knownFailure.cause } : {}),
     };
   }
-  return { status: "absent" };
+  return { status: "absent", complete: isComplete() };
 }

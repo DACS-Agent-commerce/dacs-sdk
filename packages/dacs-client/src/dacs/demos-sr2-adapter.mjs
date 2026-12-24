@@ -40,6 +40,7 @@ const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
 const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
 export const DENIED_UNSIGNED = 'denied-unsigned';
+const NOT_PROVEN_ABSENT = 'the name index does not prove the program absent';
 const NATIVE_ADDRESS = /^stor-[0-9a-f]{40}$/;
 const EXACT_OWNER = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
@@ -293,6 +294,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (outcome.status === 'present') return outcome.program;
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
+      // `planWrite` plans a CREATE on this answer, so a listed program that was not read, or more than 32 of them, leaves it undecided.
+      if (!outcome.complete) reject('indeterminate', NOT_PROVEN_ABSENT);
       return null;
     }
     if (outcome.status === 'multiple-owned') reject('indeterminate', 'multiple programs belong to this logical address and writer');
@@ -716,7 +719,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // handoff; `refusedInCall` says that the call which issued it saw the refusal. Under the writer's lane lock it requires: the exact retained plan
   // at `handoff-issued` with no adopted authorization, the caller's proof that
   // no signed wallet record exists for it (read inside this lock), an exact
-  // name index without a program of this owner, and an account nonce that has not
+  // name index of at most 32 programs, each read and none of this owner, and an account nonce that has not
   // consumed the plan's nonce (a later plan reuses that nonce, so the two can
   // never both apply). Any
   // other state, or any unavailable observation, rejects and stays fenced. The
@@ -741,17 +744,18 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         readListPage: async (offset, limit) => {
           const rows = await nodeCall('searchStoragePrograms', { query: current.programName, options: { exactMatch: true, limit, offset } });
           if (Array.isArray(rows) && rows.some((row) => object(row) && row.storageAddress === current.nativeAddress)) {
-            reject('indeterminate', 'the name index does not prove the program absent');
+            reject('indeterminate', NOT_PROVEN_ABSENT);
           }
           return rows;
         },
         readProgram: rawNativeRead,
       });
-      if (lookup.status !== 'absent') {
-        const unproven = 'the name index does not prove the program absent', sourceError = demosSr2LookupCause(lookup.cause);
+      // The hold ends only when every listed program was read, at most 32 are listed and none is this owner's.
+      if (lookup.status !== 'absent' || !lookup.complete) {
+        const sourceError = demosSr2LookupCause(lookup.cause);
         // A failed source read stays marked as one, with the error it threw.
-        if (sourceError !== undefined) lookupFailure('indeterminate', unproven, sourceError);
-        reject('indeterminate', unproven, { cause: lookup.cause });
+        if (sourceError !== undefined) lookupFailure('indeterminate', NOT_PROVEN_ABSENT, sourceError);
+        reject('indeterminate', NOT_PROVEN_ABSENT, { cause: lookup.cause });
       }
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');

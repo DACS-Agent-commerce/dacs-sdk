@@ -230,6 +230,16 @@ test('foreign programs with readable other owner are skipped regardless of data,
   }
 });
 
+test('a name-index miss needs every listed program read: a row with another name leaves the read undecided', async () => {
+  for (const [label, names, miss] of [['32 rows of the name', Array(32).fill(null), true], ['a row with another name', [null, 'another-name'], false]]) {
+    const f = createSellerNodeWorld({ includeOwnInList: false, ownPresent: false });
+    addManyForeign(f, names.length);
+    f.world.rows.forEach((row, index) => { row.programName = names[index] ?? row.programName; });
+    await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim }),
+      (error) => error?.code === 'indeterminate' && error.observation === (miss ? 'name-index-miss' : undefined), label);
+  }
+});
+
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
   const cases = [
     ['malformed row', () => [{ storageAddress: 'bad-address', programName: 42 }]],

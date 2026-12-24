@@ -79,7 +79,7 @@ describe("resolveOwnedStorageProgram", () => {
         readListPage: c.readListPage,
         readProgram: c.readProgram,
       });
-      expect(result, c.label).toEqual({ status: "present", program: ownProgram(ownAddr), source: "known" });
+      expect(result, c.label).toEqual({ status: "present", program: ownProgram(ownAddr), source: "known", complete: false });
       if (c.label === "list throws") {
         expect(order).toEqual([`program:${ownAddr}`, "list"]);
       }
@@ -107,7 +107,7 @@ describe("resolveOwnedStorageProgram", () => {
         sizeChecked.push(p.storageAddress as string);
       },
     });
-    expect(result).toEqual({ status: "absent" });
+    expect(result).toEqual({ status: "absent", complete: true });
     expect(sizeChecked).toEqual([]);
   });
 
@@ -160,7 +160,36 @@ describe("resolveOwnedStorageProgram", () => {
         return ownProgram(ownAddr);
       },
     });
-    expect(result).toEqual({ status: "present", program: ownProgram(ownAddr), source: "index" });
+    expect(result).toEqual({ status: "present", program: ownProgram(ownAddr), source: "index", complete: false });
+  });
+
+  it("is complete only when the list ended, every listed program was read and at most 32 of them are others", async () => {
+    const ownAddr = addr(900);
+    const others = (count: number) => Array.from({ length: count }, (_, i) => row(addr(i + 1)));
+    const lookup = (rows: unknown[], options: { own?: boolean; known?: boolean; failing?: string } = {}) =>
+      resolveOwnedStorageProgram({
+        logicalAddress: LOGICAL,
+        programName: NAME,
+        expectedOwner: OWNER,
+        knownAddresses: options.known ? [ownAddr] : [],
+        readListPage: async (offset) => (offset === 0 ? rows : []),
+        readProgram: async (a) => {
+          if (a === options.failing) throw new Error("500");
+          return ownProgram(a, a === ownAddr && options.own ? {} : { owner: OTHER });
+        },
+      });
+    const present = (source: string, complete: boolean) => ({ status: "present", program: ownProgram(ownAddr), source, complete });
+
+    expect(await lookup(others(32)), "32 others").toEqual({ status: "absent", complete: true });
+    expect(await lookup(others(33)), "33 others").toEqual({ status: "absent", complete: false });
+    expect(await lookup([...others(4), row(addr(5), "another-name")]), "a row with another name").toEqual({ status: "absent", complete: false });
+    expect(await lookup(others(5), { failing: addr(3) }), "one unread among 5").toMatchObject({ status: "indeterminate", address: addr(3) });
+
+    expect(await lookup([...others(32), row(ownAddr)], { own: true }), "own and 32 others").toEqual(present("index", true));
+    expect(await lookup(others(32), { own: true, known: true }), "known own and 32 others").toEqual(present("known", true));
+    expect(await lookup(others(33), { own: true, known: true }), "known own and 33 others").toEqual(present("known", false));
+    expect(await lookup([row(addr(1), "another-name")], { own: true, known: true }), "known own and another name").toEqual(present("known", false));
+    expect(await lookup([row(ownAddr, "another-name")], { own: true, known: true }), "known own listed under another name").toEqual(present("known", true));
   });
 
   it("refuses two owned programs with and without a known address, and never skips an invalid own program", async () => {

@@ -378,6 +378,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (outcome.status === 'present') return outcome.program;
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
+      // A `name-index-miss` lets a caller write, so a listed program that was not read is no miss.
+      if (!outcome.complete) reject('indeterminate', 'the name index does not prove the program absent');
       return null;
     }
     if (outcome.status === 'multiple-owned') reject('indeterminate', 'multiple programs belong to this logical address and writer');
