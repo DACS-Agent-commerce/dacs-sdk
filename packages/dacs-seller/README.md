@@ -2207,14 +2207,19 @@ proof is complete the approval stays open:
 
 While such an approval holds the number, a new purchase is refused at its first request with
 `503 operation_uncertain`: no chain write is signed for it, and it gets no Agreement and no payment request. The
-host then closes that order: its cleanup reads the seller's own journals, and ends once they show that nothing was
-signed or saved for it. A row whose journals cannot be read, or that has such a record, stays and keeps its units
-and its slot, but holds back no other order (see [Readiness](#readiness)). A row an earlier run left is read the
-same way at the next start. The buyer who asks for the closed order again gets a signed, final `409`
-(`context_job_closed`, or `context_admission_closed` for the same presentation) and starts a new order; the closed
-one never starts again. An order whose commitment is already on the chain can still be paid. Its payment is
-answered `held`, and it is recorded and delivered from the same transfer when the buyer asks again after the
-number is free.
+host then closes that order: its cleanup reads the seller's own journals and `seller-approvals.jsonl`, and ends once
+they show that nothing was signed or saved for it. A row whose journals or approval file cannot be read, that has such
+a record, or for which the file names an approval, stays and keeps its units and its slot, but holds back no other
+order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
+any write: keep the file with the rest of the data directory. A row an earlier run left is read the same way at the
+next start. The buyer who asks for the closed order again gets a signed, final `409` (`context_job_closed`, or
+`context_admission_closed` for the same presentation) and starts a new order; the closed one never starts again. In a
+host with delegated sessions, a new session request for the closed order gets the same `409 context_job_closed`
+without a signature. An order whose commitment is already on the chain can still be paid. Its payment is answered
+`held`, and it is recorded and delivered from the same transfer when the buyer asks again after the number is free.
+
+In manual approval mode only a signed write that is saved holds the wallet's number: your yes alone does not, so after
+a stop between the two another order can be approved and signed at the same number, and the chain runs at most one.
 
 ### A write the node lost
 
