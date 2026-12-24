@@ -119,7 +119,7 @@ function requestHeaders(headers, path) {
 
 function checkCall(options) {
   const { origin, path, method, headers, body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit } = options ?? {};
-  if (!isPublicEndpoint(origin)) throw new SellerHttpsConnectorError('admit', 'address', 'origin is not a public https endpoint');
+  if (!isPublicEndpoint(origin)) throw new SellerHttpsConnectorError('admit', 'address', activeRig() ? 'origin is not a seller origin of the selected profile' : 'origin is not a public https endpoint');
   const route = findDacsSellerHttpRoute(method, path);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');

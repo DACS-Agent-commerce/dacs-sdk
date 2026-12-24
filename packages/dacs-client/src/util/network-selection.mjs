@@ -34,7 +34,8 @@ export function trackNetworkWrite(guard, selection, write) {
   selection.assertWrite();
   const pending = Promise.resolve(write());
   selection.trackWrite(() => pending).catch(() => {});
-  return pending;
+  // A promise of its own: tracking handles only `pending`, so an error nobody awaits is still reported.
+  return pending.then((value) => value);
 }
 
 /** Validate a Demos node RPC endpoint under the active rig profile, or TP-1 when unselected. */
