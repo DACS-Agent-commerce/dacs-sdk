@@ -2963,7 +2963,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       throw error;
     }
-    if (createReadbackDue(operation)) return createClaim.readBackClosed(operation);
+    // Once the approval is withdrawn, a claimed CREATE is only read back: the open purchase asks its seller nothing more and goes no
+    // further. Any saved withdrawn_at but NULL counts, as for the approval reader.
+    const withdrawn = operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchorClaimed === true
+      && db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(operation.id).withdrawn_at !== null;
+    if (createReadbackDue(operation, withdrawn)) return createClaim.readBackClosed(operation, withdrawn);
+    if (withdrawn) return operation;
     // A sent resume of a withheld delegated payment is read back before a recheck that names no suspension, and the suspension it
     // stands for is written back before anything else runs.
     const holder = { get: () => operation, set: (row) => { operation = row; } };

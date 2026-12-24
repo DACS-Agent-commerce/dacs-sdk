@@ -297,6 +297,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const insertApproval = db.prepare(`INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`);
   const approvalFor = db.prepare('SELECT * FROM approvals WHERE operation_id = ?');
+  const withdrawnAt = db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?');
   const limits = config.purchaseLimits ?? PURCHASE_LIMITS;
   // Another transaction at a purchase's nonce slot proves its payment can never land only where the bound network counts one
   // nonce for every key of the account; set it only when that holds there. Cancel, verify_deal's mismatch and alternate-key supersession, and verifyDealPassive's unused verdict all rely on it.
@@ -945,8 +946,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // A closed purchase continues nothing, but the Agreement CREATE it claimed may still need its one readback.
     if (!continuesProtocol(operation)) return protocol?.available && createReadbackDue(operation) ? { ...result, operation: await protocol.recheck(operation, coordinates.get(operation.id)) } : result;
     const stored = ops.get(operation.accountId, operation.id);
-    // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain.
-    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())) return { ...result, operation: stored };
+    // A suspended purchase whose sent resume has no answer goes on to the protocol, which reads that resume back from the chain. So does
+    // a withdrawn one whose claimed Agreement CREATE is not read back yet; that read resumes nothing.
+    if (stored?.state?.protocol?.sellerSuspension && !resumeSuspensionId && !resumeReadbackDue(stored, now())
+      && !createReadbackDue(stored, withdrawnAt.get(stored.id).withdrawn_at !== null)) return { ...result, operation: stored };
     try { hostStop.assert(); } catch (refusal) {
       if (resumeSuspensionId) throw refusal;
       suspendPurchase(stored, refusal);
