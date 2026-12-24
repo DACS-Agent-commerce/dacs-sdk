@@ -19,6 +19,7 @@ import { createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-lis
 import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
 import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE } from '../src/cli/config.mjs';
 import { main } from '../src/cli/main.mjs';
+import { retainedCreateAction } from '../src/cli/listing-create-history.mjs';
 
 function makeTempDir(t) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-rig-rec-')));
@@ -266,4 +267,24 @@ test('read-only CLI commands (status, backup, doctor, approvals list) leave the 
   assert.deepEqual(manifest.networkProfile, { kind: 'rig', hash: node.hash });
   const stdoutSummary = JSON.parse(backupStd.text().trim());
   assert.deepEqual(stdoutSummary.networkProfile, { kind: 'rig', hash: node.hash });
+});
+
+test('a retained Listing confirmation with node attributes is usable only under the profile and only for the same bytes', async (t) => {
+  const node = await fakeNode(t);
+  const content = { reference_block: 7, transaction_fee: { network_fee: '1', rpc_fee: '1', additional_fee: '0' } };
+  const tx = { hash: 'a'.repeat(64), content, signature: { type: 'ed25519', data: 'TEST-signature' } };
+  const action = (transaction) => retainedCreateAction({ signed: { tx }, records: [
+    { state: 'signed', passId: 'p1' }, { state: 'confirm-started', passId: 'p1' },
+    { state: 'confirm-acknowledged', passId: 'p1', gasOperation: null,
+      confirmation: { result: 200, response: { data: { valid: true, reference_block: 7, gas_operation: null, transaction } } } },
+  ] });
+  const attrs = { reference_block: 7, total_fee: '2' };
+  const unusable = { code: 'listing_publication_unresolved', detail: 'confirmation-not-usable' };
+  assert.deepEqual(action(tx), { action: 'dispatch' });
+  assert.deepEqual(action({ ...tx, attrs }), unusable);
+  await withRigProfile(node.options.out, async () => {
+    assert.deepEqual(action({ ...tx, attrs }), { action: 'dispatch' });
+    assert.deepEqual(action({ ...tx, hash: 'e'.repeat(64), attrs }), unusable);
+    assert.deepEqual(action({ ...tx, attrs: { ...attrs, total_fee: '3' } }), unusable);
+  }, silentStderr());
 });

@@ -24,7 +24,7 @@ The wallet parts keep the network they were made for and refuse under any other:
 - Under `withRigRecovery` journals open read-only, and nothing is signed, sent or saved.
 - A node's confirmation may carry an `attrs` field. It is checked and left out of the comparison with the signed bytes, only under a profile.
 
-Core `rails/payDem`, the seller package (`@kynesyslabs/dacs-seller`), and purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
+Core `rails/payDem` and the purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
 
 Nothing enables rig mode by default.
 There is no environment switch, default profile path, hostname rule, or node reply that turns it on.
