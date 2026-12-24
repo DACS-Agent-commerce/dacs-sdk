@@ -4,12 +4,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { contentHash } from '@kynesyslabs/dacs';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/index.mjs';
-import { prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
+import { OS_IDENTITY } from '../../packages/dacs-client/src/wallet/holder-incarnation.mjs';
+import { NOW, prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
 import { STEPS, complete, editSaved, finishAgreement, firstProgram, heldBeforeReboot, journalProcess, openProgram, payAndFinish, requestOf, run, snapshotOf, writesOf } from './restart-steps.mjs';
 
 const SCOPE = 'approval_scope_changed', DEADLINE = 'approval_deadline_changed', REVISION = 'approval_revision_changed', RENEWAL = 'approval_renewal_required';
@@ -26,13 +28,15 @@ async function halfway(t) {
   return { setup, purchase, presentationSignature };
 }
 
-/** Throws unless the next seller step in `world` is refused with `code`, with nothing signed, sent or saved. */
+/** Throws unless the next seller step in `world` is refused with `code`, with nothing signed, sent or saved. Returns the caught error. */
 async function assertRefused({ setup: { node }, purchase }, world, code) {
   const before = savedOperation(world, purchase.operationId), sent = node.broadcasts.length;
-  await assert.rejects(STEPS[NEXT](world, purchase), { code });
+  let caught;
+  await assert.rejects(STEPS[NEXT](world, purchase), (error) => { caught = error; return error?.code === code; });
   assert.deepEqual(delegatedAsks(world), [], 'the seller was asked for nothing');
   assert.deepEqual([world.approver.seen.length, node.broadcasts.length], [0, sent], 'nothing was signed or sent on the chain');
   assert.deepEqual(snapshotOf(world, purchase), before.state.protocol.sessionBegin.approvalSnapshot, 'the saved approval is unchanged');
+  return caught;
 }
 
 // Changes saved terms the way a consistent row has them: with their own hash.
@@ -67,7 +71,7 @@ function serveAt(t, node, endpoint) {
 
 test('a restart refuses each approved value that differs, another wallet, another journal and another network, and goes on once they match', async (t) => {
   const run = await halfway(t), { setup, purchase, presentationSignature } = run, { fixture, paths } = setup;
-  const refusedWith = async (t, code, changes, files = setup) => { const world = await openProgram(t, files, changes); await assertRefused(run, world, code); await world.close(); };
+  const refusedWith = async (t, code, changes, files = setup) => { const world = await openProgram(t, files, changes); const error = await assertRefused(run, world, code); await world.close(); return error; };
   for (const [name, [edit, code]] of Object.entries(APPROVED_VALUES)) {
     await t.test(name, async (t) => { const restore = editSaved(setup, purchase, edit); try { await refusedWith(t, code); } finally { restore(); } });
   }
@@ -75,7 +79,17 @@ test('a restart refuses each approved value that differs, another wallet, anothe
     await t.test(`fees: ${name}`, (t) => refusedWith(t, SCOPE, { protocolFor: (options) => createProtocolPurchases({ ...options, ...change(options) }) }));
   }
   for (const field of ['valuesDigest', 'holder', 'recoveryDigest']) {
-    await t.test(`a purchase saved without ${field}`, async (t) => { const restore = editSaved(setup, purchase, ({ snapshot }) => { delete snapshot[field]; }); try { await refusedWith(t, SCOPE); } finally { restore(); } });
+    await t.test(`a purchase saved without ${field}`, async (t) => {
+      const restore = editSaved(setup, purchase, ({ snapshot }) => { delete snapshot[field]; });
+      try {
+        const error = await refusedWith(t, SCOPE);
+        if (field !== 'recoveryDigest') {
+          assert.match(error.message, /cannot go on after a restart/i);
+          assert.match(error.message, /nothing was sent by this request/i);
+          assert.doesNotMatch(error.message, /paid|payment/i);
+        }
+      } finally { restore(); }
+    });
   }
   await t.test('another wallet', async (t) => {
     const phrase = entropyToMnemonic(new Uint8Array(32).fill(5), wordlist), { claim } = await deriveWalletIdentity(phrase);
@@ -101,6 +115,7 @@ test('a restart refuses each approved value that differs, another wallet, anothe
     serveAt(t, setup.node, endpoint);
     await refusedWith(t, SCOPE, { buyerRpcEndpoint: endpoint });
   });
+  await t.test('another transport authority', (t) => refusedWith(t, SCOPE, { transportAuthority: 'TEST-another-buyer-owner' }));
   await t.test('everything as approved', async (t) => { await STEPS[NEXT](await openProgram(t, setup), purchase); });
 });
 
@@ -196,4 +211,158 @@ test('a program that needs a fresh approval keeps an Agreement the seller commit
   await world.service.approve({ ...requestOf(purchase), challengeId, signature: signAsBuyer(world, message) });
   await finishAgreement(world, purchase);
   await payAndFinish(world, purchase, node);
+});
+
+const challengeRow = ({ paths }, challengeId) => {
+  const db = new DatabaseSync(paths.dbPath);
+  try { return db.prepare('SELECT consumed_at FROM challenges WHERE id = ?').get(challengeId); } finally { db.close(); }
+};
+const challengeCount = ({ paths }) => {
+  const db = new DatabaseSync(paths.dbPath);
+  try { return db.prepare('SELECT count(*) AS n FROM challenges').get().n; } finally { db.close(); }
+};
+
+test('another process namespace and a clock behind the saved time both require approval renewal', async (t) => {
+  const run = await halfway(t), { setup, purchase } = run;
+  for (const kind of ['other-namespace', 'clock-behind']) {
+    await t.test(kind, async (t) => {
+      const { holder, kill } = await journalProcess(t, setup);
+      await kill();
+      const edited = kind === 'other-namespace'
+        ? { ...holder, instance: holder.instance.replace(/:(\d+)\.([^.]+)\.(\d+)$/, (_, ns, boot, start) => `:${BigInt(ns) + 1n}.${boot}.${start}`) }
+        : { ...holder, acquiredAt: new Date(Date.now() + 60_000).toISOString() };
+      if (kind === 'other-namespace') assert.notEqual(edited.instance, holder.instance);
+      const restore = editSaved(setup, purchase, ({ snapshot }) => { snapshot.holder = edited; });
+      try {
+        const world = await openProgram(t, setup);
+        await assertRefused(run, world, RENEWAL);
+        await world.close();
+      } finally { restore(); }
+    });
+  }
+});
+
+test('approve refuses without consuming the renewal challenge when nothing needs renewal inside the transaction', async (t) => {
+  const run = await halfway(t), { setup, purchase } = run;
+  const { holder, kill } = await journalProcess(t, setup);
+  await kill();
+  const acquiredAt = new Date(NOW + 10_000).toISOString();
+  editSaved(setup, purchase, ({ snapshot }) => { snapshot.holder = { ...holder, acquiredAt }; });
+  let reads = 0, advanceOnSecond = false;
+  const journalIdentity = { ...OS_IDENTITY, now: () => (advanceOnSecond && ++reads >= 2 ? NOW + 20_000 : NOW) };
+  const world = await openProgram(t, setup, { journalIdentity });
+  const before = snapshotOf(world, purchase);
+  const { challengeId, message } = await world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });
+  const signature = signAsBuyer(world, message);
+  advanceOnSecond = true;
+  await assert.rejects(world.service.approve({ ...requestOf(purchase), challengeId, signature }), { code: 'invalid_state' });
+  assert.equal(challengeRow(setup, challengeId).consumed_at, null, 'the renewal challenge was not consumed');
+  assert.deepEqual(snapshotOf(world, purchase), before, 'the saved holder did not change');
+  advanceOnSecond = false;
+  const renewed = await world.service.approve({ ...requestOf(purchase), challengeId, signature });
+  assert.deepEqual([renewed.payload, renewed.operation.status], [null, 'agreement_pending']);
+  assert.notEqual(challengeRow(setup, challengeId).consumed_at, null);
+});
+
+test('issueApprovalChallenge and approve refuse renewal when the seller session ended or saved deadlines or purchase id mismatch', async (t) => {
+  const run = await halfway(t), { setup, purchase } = run;
+  await heldBeforeReboot(t, setup, purchase);
+  const shortSession = NOW + 60_000;
+  const ask = (world) => world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });
+  const answer = (world, challenge) => world.service.approve({ ...requestOf(purchase), challengeId: challenge.challengeId, signature: signAsBuyer(world, challenge.message) });
+
+  await t.test('expired seller session when challenge is made and when approval is stored', async (t) => {
+    const restore = editSaved(setup, purchase, ({ state, snapshot }) => { state.protocol.sessionBegin.scope.expiresAt = shortSession; snapshot.expiresAt = shortSession; });
+    let clock = NOW;
+    const world = await openProgram(t, setup, { now: () => clock });
+    try {
+      const challenge = await ask(world);
+      clock = shortSession;
+      await assert.rejects(ask(world), { code: 'session_key_expired' });
+      await assert.rejects(answer(world, challenge), { code: 'session_key_expired' });
+      assert.equal(challengeRow(setup, challenge.challengeId).consumed_at, null);
+    } finally { await world.close(); restore(); }
+  });
+
+  await t.test('seller session expires during issueApprovalChallenge await', async (t) => {
+    const restore = editSaved(setup, purchase, ({ state, snapshot }) => { state.protocol.sessionBegin.scope.expiresAt = shortSession; snapshot.expiresAt = shortSession; });
+    let clock = NOW;
+    const world = await openProgram(t, setup, {
+      now: () => clock,
+      chainFor: (composition) => {
+        const chain = composition.transport.chainReader();
+        return { ...chain, networkIdentity: async (...args) => { const result = await chain.networkIdentity(...args); clock = shortSession; return result; } };
+      },
+    });
+    try {
+      const before = challengeCount(setup);
+      await assert.rejects(ask(world), { code: 'session_key_expired' });
+      assert.equal(challengeCount(setup), before, 'no challenge was stored');
+    } finally { await world.close(); restore(); }
+  });
+
+  for (const [name, [edit, code]] of [
+    ['current deadline', APPROVED_VALUES['current deadline']],
+    ['original deadline', APPROVED_VALUES['original deadline']],
+    ['session end', APPROVED_VALUES['session end']],
+    ['purchase', APPROVED_VALUES.purchase],
+  ]) {
+    await t.test(`mismatched ${name}`, async (t) => {
+      const world = await openProgram(t, setup);
+      const challenge = await ask(world);
+      const restore = editSaved(setup, purchase, edit);
+      try {
+        await assert.rejects(ask(world), { code });
+        await assert.rejects(answer(world, challenge), { code });
+        assert.equal(challengeRow(setup, challenge.challengeId).consumed_at, null);
+      } finally { restore(); await world.close(); }
+    });
+  }
+});
+
+test('agreementBeginAccept checks the holder and binding before the first seller request', async (t) => {
+  await t.test('first begin of a new purchase with no delegation or payment approval yet works as before', async (t) => {
+    const setup = await firstProgram(t), purchase = await prepareCompletedPurchase(setup.world);
+    await STEPS['begin proof asked'](setup.world, purchase);
+    assert.equal(snapshotOf(setup.world, purchase).signedRev, null);
+    assert.equal(setup.world.service.status(purchase.accountId, purchase.operationId, purchase.token).approval, null);
+    await STEPS['seller session begun'](setup.world, purchase);
+    assert.ok(savedOperation(setup.world, purchase.operationId).state.protocol.sessionBegin.claim);
+    assert.deepEqual(sellerRoutesOf(sellerRequestsOf(setup.world)), ['begin']);
+  });
+
+  await t.test('begin with no saved approval snapshot refuses approval_missing as before', async (t) => {
+    const setup = await firstProgram(t), purchase = await prepareCompletedPurchase(setup.world);
+    await STEPS['begin proof asked'](setup.world, purchase);
+    editSaved(setup, purchase, ({ state }) => { delete state.protocol.sessionBegin.approvalSnapshot; });
+    await assert.rejects(STEPS['seller session begun'](setup.world, purchase), { code: 'approval_missing' });
+    assert.deepEqual(sellerRequestsOf(setup.world), []);
+  });
+
+  await t.test('while an earlier program may still run, a second one sends nothing at begin', async (t) => {
+    const setup = await firstProgram(t), purchase = await prepareCompletedPurchase(setup.world);
+    await STEPS['begin proof asked'](setup.world, purchase);
+    const before = snapshotOf(setup.world, purchase);
+    const second = await openProgram(t, setup);
+    await assert.rejects(STEPS['seller session begun'](second, purchase), { code: SCOPE });
+    assert.deepEqual(sellerRequestsOf(second), [], 'the second program sent nothing to the seller');
+    assert.equal(savedOperation(second, purchase.operationId).state.protocol.sessionBegin.claim, undefined);
+    assert.deepEqual(snapshotOf(second, purchase), before);
+    await STEPS['seller session begun'](setup.world, purchase);
+    assert.ok(savedOperation(setup.world, purchase.operationId).state.protocol.sessionBegin.claim);
+  });
+
+  await t.test('unproven holder at begin requires renewal, then proceeds', async (t) => {
+    const setup = await firstProgram(t), purchase = await prepareCompletedPurchase(setup.world);
+    await STEPS['begin proof asked'](setup.world, purchase);
+    await setup.world.close();
+    await heldBeforeReboot(t, setup, purchase);
+    const second = await openProgram(t, setup);
+    await assert.rejects(STEPS['seller session begun'](second, purchase), { code: RENEWAL });
+    assert.deepEqual(sellerRequestsOf(second), [], 'nothing sent before renewal');
+    const { challengeId, message } = await second.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address });
+    await second.service.approve({ ...requestOf(purchase), challengeId, signature: signAsBuyer(second, message) });
+    await STEPS['seller session begun'](second, purchase);
+    assert.ok(savedOperation(second, purchase.operationId).state.protocol.sessionBegin.claim);
+  });
 });

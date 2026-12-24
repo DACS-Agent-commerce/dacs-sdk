@@ -596,7 +596,7 @@ const guardedConnector = (fetchSeller) => ({ async send({ prepareTransmit, befor
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
-  const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
+  const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, transportAuthority = BUYER_TRANSPORT_AUTHORITY, journalIdentity, sellerRequestTimeoutMs, onClose, sellerAccess,
     chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases, guardedSeller = false } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
@@ -606,9 +606,9 @@ export async function openCompletedBuyerWorld(options) {
   try {
     const db = openDatabase(dbPath);
     register('database', () => db.close());
-    const journal = openDurableWalletJournal({ path: journalPath, mode: existsSync(journalPath) ? 'open' : 'create' });
+    const journal = openDurableWalletJournal({ path: journalPath, mode: existsSync(journalPath) ? 'open' : 'create', ...(journalIdentity ? { identity: journalIdentity } : {}) });
     register('journal', () => journal.close());
-    const owner = createNodeTransportOwner({ endpoint: buyerRpcEndpoint ?? node.endpoint, transportAuthority: BUYER_TRANSPORT_AUTHORITY,
+    const owner = createNodeTransportOwner({ endpoint: buyerRpcEndpoint ?? node.endpoint, transportAuthority,
       chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ...(buyerRpcEndpoint ? {} : { fetchImpl: node.fetch }) });
     let evidenceSource = null;
     register('host', async () => { try { await evidenceSource?.close(); } finally { owner.close(); } });

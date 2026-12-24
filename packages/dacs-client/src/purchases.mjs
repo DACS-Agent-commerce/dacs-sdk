@@ -671,7 +671,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertAgreementPaymentHeld(operation);
     assertNativeAgreement(operation);
     // A renewal is the fresh approval a program needs to go on before the seller committed. It opens no payment.
-    const renewal = approvalRenewalOf(protocol, operation), open = renewal ? 'agreement_pending' : 'awaiting_approval';
+    let renewal = approvalRenewalOf(protocol, operation);
+    const open = renewal ? 'agreement_pending' : 'awaiting_approval';
     if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
     assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
@@ -702,6 +703,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // The reads above can take a while: an approval that ended meanwhile is not asked for.
     operation = portalOperation(operationId, token);
     if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (renewal) {
+      renewal = approvalRenewalOf(protocol, operation);
+      if (!renewal) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
+    }
     assertPurchaseOpen();
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: { ...approvalBinding(operation), ...renewal } });
   }
