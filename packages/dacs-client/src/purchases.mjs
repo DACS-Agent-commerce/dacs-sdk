@@ -46,7 +46,7 @@ import { OutboundError } from './util/http.mjs';
 import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
-import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
+import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, approvalRenewalOf, createSellerRequestRecords } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
@@ -670,7 +670,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     let operation = portalOperation(operationId, token);
     assertAgreementPaymentHeld(operation);
     assertNativeAgreement(operation);
-    if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    // A renewal is the fresh approval a program needs to go on before the seller committed. It opens no payment.
+    const renewal = approvalRenewalOf(protocol, operation), open = renewal ? 'agreement_pending' : 'awaiting_approval';
+    if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
     assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
     // Preflight: never ask for a signature on terms the listing no longer
@@ -696,12 +698,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // handoff gate below re-reads fresh before any payment. With
     // DACS_READBACK_CACHE=1 its Agreement read re-checks the current program
     // state but reuses this purchase's authenticated transaction and block.
-    await protocolGate(operation, 'pre-approval');
+    if (!renewal) await protocolGate(operation, 'pre-approval');
     // The reads above can take a while: an approval that ended meanwhile is not asked for.
     operation = portalOperation(operationId, token);
-    if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     assertPurchaseOpen();
-    return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: approvalBinding(operation) });
+    return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: { ...approvalBinding(operation), ...renewal } });
   }
 
   const protocolUnavailable = () => new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was signed or sent');
@@ -721,14 +723,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const operation = portalOperation(operationId, token);
     assertAgreementPaymentHeld(operation);
     assertNativeAgreement(operation);
-    if (operation.status !== 'awaiting_approval') throw new OperationError('invalid_state', `purchase is ${operation.status}`);
-    const expected = { ...approvalBinding(operation), address: operation.terms.buyer.wallet };
+    const renewal = approvalRenewalOf(protocol, operation);
+    if (operation.status !== 'awaiting_approval' && !renewal) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
+    const expected = { ...approvalBinding(operation), ...renewal, address: operation.terms.buyer.wallet };
     transaction(db, () => {
       assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
       const consumed = challenges.verifyAndConsume({ challengeId, purpose: PURPOSES.APPROVE_PURCHASE, expectedBinding: expected, signature, consumedBy: operation.id });
+      if (renewal) return void approvalRenewalOf(protocol, operation, consumed.challengeId);
       insertApproval.run(newId('apv'), operation.id, consumed.challengeId, consumed.address, operation.termsHash, signature, new Date(now()).toISOString());
       ops.transition(operation.id, 'awaiting_approval', 'approved', { data: { signer: consumed.address, challengeId: consumed.challengeId } });
     });
+    if (renewal) return { operation: portalOperation(operationId, token), payload: null };
     return prepareHandoff({ operationId, token });
   }
 
