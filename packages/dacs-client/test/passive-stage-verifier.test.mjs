@@ -350,6 +350,158 @@ test('a read failure, an abort and a changed retained row cannot produce a decis
   }
 });
 
+test('a per-call timeoutMs bounds only its own payment read, refuses malformed values with zero reads and yields to signal', async (t) => {
+  admitted(t);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const track = (promise) => { let done = false; promise.finally(() => { done = true; }); return async () => { await flush(); return done; }; };
+
+  // Scripted observePassiveTransfer: each call records its signal and waits on its own resolver.
+  const scriptedWorld = async () => {
+    const w = await paidWorld(t);
+    const tx = transfer(w.world, w.operation);
+    const reads = decisiveReads(w.world, [tx]);
+    const calls = [], waiters = [];
+    const notify = () => { while (waiters.length && calls.length >= waiters[0].count) waiters.shift().resolve(); };
+    w.world.chain.observePassiveTransfer = (_hash, options) => {
+      let resolve;
+      const promise = new Promise((res) => { resolve = res; });
+      calls.push({ signal: options?.signal, resolve: () => resolve(tx.observation) });
+      notify();
+      return promise;
+    };
+    const awaitCalls = (count, pending) => {
+      if (calls.length >= count) return Promise.resolve();
+      const reached = new Promise((resolve) => { waiters.push({ count, resolve }); });
+      return Promise.race([reached, ...pending.map((p) => p.then((value) => { throw new Error(`call settled before reaching chain read: ${JSON.stringify(value)}`); }))]);
+    };
+    return { ...w, reads, calls, awaitCalls };
+  };
+
+  await t.test('malformed timeoutMs values and accessors are refused with zero chain reads', async () => {
+    const { world, operation, request } = await paidWorld(t);
+    const { counts } = decisiveReads(world, [transfer(world, operation)]);
+    const { service } = world;
+    const badValues = [0, -0, -1, -100, 0.5, 1.5, 59999.9, '1000', '60000', '', 60001, 120000, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, null, true, false, {}, [1000], 1000n];
+    for (const timeoutMs of badValues) {
+      await assert.rejects(service.verifyDealPassive({ ...request, timeoutMs }), typeError('passive_request_invalid'), `service ${String(timeoutMs)}`);
+      await assert.rejects(verifyDealPassive({ service, ...request, timeoutMs }), typeError('passive_request_invalid'), `root ${String(timeoutMs)}`);
+    }
+    let getterCalls = 0;
+    const accessors = [
+      ['own getter', (base) => ({ ...base, get timeoutMs() { getterCalls++; return 5000; } })],
+      ['own non-enumerable getter', (base) => Object.defineProperty({ ...base }, 'timeoutMs', { get() { getterCalls++; return 5000; }, enumerable: false })],
+      ['own non-enumerable data', (base) => Object.defineProperty({ ...base }, 'timeoutMs', { value: 5000, enumerable: false })],
+      ['own setter', (base) => ({ ...base, set timeoutMs(_) {} })],
+      ['inherited getter', (base) => Object.assign(Object.create({ get timeoutMs() { getterCalls++; return 5000; } }), base)],
+      ['inherited data', (base) => Object.assign(Object.create({ timeoutMs: 5000 }), base)],
+    ];
+    for (const [label, build] of accessors) {
+      await assert.rejects(service.verifyDealPassive(build(request)), typeError('passive_request_invalid'), `service ${label}`);
+      await assert.rejects(verifyDealPassive(build({ service, ...request })), typeError('passive_request_invalid'), `root ${label}`);
+    }
+    assert.equal(getterCalls, 0, 'refused timeoutMs accessors are never invoked');
+    assert.deepEqual(counts, NO_READS, 'refused timeoutMs makes zero chain reads');
+    for (const timeoutMs of [1, 60000, undefined]) {
+      assert.deepEqual(await verifyDealPassive({ service, ...request, timeoutMs }), verified(operation), `valid ${String(timeoutMs)}`);
+    }
+  });
+
+  await t.test('a shorter timeoutMs ends at its own limit and starts no further node call', async (st) => {
+    const w = await scriptedWorld();
+    const beforeRows = w.world.rows();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const answer = w.ask({ timeoutMs: 500 });
+    const done = track(answer);
+    await w.awaitCalls(1, [answer]);
+    st.mock.timers.tick(499);
+    assert.equal(await done(), false, 'still waiting before shorter timeoutMs');
+    assert.equal(w.calls[0].signal.aborted, false);
+    st.mock.timers.tick(1);
+    assert.equal(await done(), true, 'ends at shorter timeoutMs');
+    assert.deepEqual(await answer, unavailable(w.operation), 'ends at shorter timeoutMs');
+    assert.equal(w.calls[0].signal.aborted, true);
+    assert.equal(w.world.rows(), beforeRows);
+    w.calls[0].resolve();
+    await flush();
+    assert.equal(w.reads.counts.getTransaction, 0, 'no further node call starts after shorter deadline');
+  });
+
+  await t.test('a longer timeoutMs waits past the service limit and the next call without it ends at the service limit', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const longer = verifyDealPassive({ service: w.world.service, ...w.request, timeoutMs: 60000 });
+    const longerDone = track(longer);
+    await w.awaitCalls(1, [longer]);
+    st.mock.timers.tick(8000);
+    assert.equal(await longerDone(), false, 'longer timeoutMs still waits past service chainReadTimeoutMs');
+    assert.equal(w.calls[0].signal.aborted, false);
+    st.mock.timers.tick(51999);
+    assert.equal(await longerDone(), false, 'longer timeoutMs still waits at 59,999 ms');
+    w.calls[0].resolve();
+    assert.deepEqual(await longer, verified(w.operation), 'longer call verifies after service limit');
+
+    const longExpiry = w.ask({ timeoutMs: 60000 });
+    const longExpiryDone = track(longExpiry);
+    await w.awaitCalls(2, [longExpiry]);
+    st.mock.timers.tick(59999);
+    assert.equal(await longExpiryDone(), false, '60,000 ms call still waits at 59,999 ms');
+    st.mock.timers.tick(1);
+    assert.equal(await longExpiryDone(), true, '60,000 ms call ends at 60,000 ms');
+    assert.deepEqual(await longExpiry, unavailable(w.operation), '60,000 ms call ends at 60,000 ms');
+    assert.equal(w.calls[1].signal.aborted, true);
+
+    const nextDefault = w.ask();
+    const nextDone = track(nextDefault);
+    await w.awaitCalls(3, [nextDefault]);
+    st.mock.timers.tick(7999);
+    assert.equal(await nextDone(), false, 'next call without timeoutMs still waits at 7,999 ms');
+    st.mock.timers.tick(1);
+    assert.equal(await nextDone(), true, 'next call without timeoutMs ends at service limit');
+    assert.deepEqual(await nextDefault, unavailable(w.operation), 'next call without timeoutMs ends at service limit');
+    assert.equal(w.calls[2].signal.aborted, true);
+  });
+
+  await t.test('concurrent calls on the same service keep their own limits', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const concurrentLong = w.ask({ timeoutMs: 60000 });
+    const concurrentDefault = w.ask();
+    const concurrentShort = w.ask({ timeoutMs: 500 });
+    const longDone = track(concurrentLong), defDone = track(concurrentDefault), shortDone = track(concurrentShort);
+    await w.awaitCalls(3, [concurrentLong, concurrentDefault, concurrentShort]);
+    const [callLong, callDef, callShort] = w.calls;
+    st.mock.timers.tick(500);
+    assert.deepEqual([await shortDone(), await defDone(), await longDone()], [true, false, false]);
+    assert.deepEqual(await concurrentShort, unavailable(w.operation), 'concurrent short call ends at 500 ms');
+    assert.deepEqual([callShort.signal.aborted, callDef.signal.aborted, callLong.signal.aborted], [true, false, false]);
+    st.mock.timers.tick(7500);
+    assert.equal(await defDone(), true, 'concurrent default call ends at 8,000 ms');
+    assert.deepEqual(await concurrentDefault, unavailable(w.operation), 'concurrent default call ends at 8,000 ms');
+    assert.deepEqual([callDef.signal.aborted, callLong.signal.aborted], [true, false]);
+    assert.equal(await longDone(), false, 'concurrent long call still waits past 8,000 ms');
+    callLong.resolve();
+    assert.deepEqual(await concurrentLong, verified(w.operation), 'concurrent long call still verifies');
+  });
+
+  await t.test('the caller signal ends a long call at once and starts no further node call', async (st) => {
+    const w = await scriptedWorld();
+    st.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const signalled = w.ask({ timeoutMs: 60000, signal: controller.signal });
+    const sigDone = track(signalled);
+    await w.awaitCalls(1, [signalled]);
+    st.mock.timers.tick(10000);
+    assert.equal(await sigDone(), false, 'signalled long call still waits past service limit');
+    controller.abort(new Error('TEST-caller-abort'));
+    assert.equal(await sigDone(), true, 'caller signal ends long call at once');
+    assert.deepEqual(await signalled, unavailable(w.operation), 'caller signal ends long call at once');
+    assert.equal(w.calls[0].signal.aborted, true);
+    w.calls[0].resolve();
+    await flush();
+    assert.equal(w.reads.counts.getTransaction, 0, 'no further node call starts after caller abort');
+  });
+});
+
 test('a provider that mimics the local account answers is refused for a package-created service', async (t) => {
   admitted(t);
   let provider = 'mimic';
