@@ -25,6 +25,7 @@ import { closeKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
+import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -43,11 +44,11 @@ const fail = (code, message, options) => { throw new DemosSr2BridgeError(code, m
  * The `anchor` and `resume` refusal codes that mean no wallet handoff was issued for the plan, so nothing was handed
  * to the wallet, signed or sent. A caller may drop a retained intent on one of them and anchor afresh later.
  */
-export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued']);
+export const PAID_WRITE_NOT_ISSUED_CODES = Object.freeze(['paid-write-callback-required', 'paid-write-limit-unsupported', 'paid-write-permit-required', 'handoff-not-issued', OS_DENOMINATION_REQUIRED]);
 
 // The wallet answers that mean it refused this write before its key was called. Only they start the proof that frees the wallet; every
 // other code, a missing answer and a thrown error leave the handoff issued.
-const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected']);
+const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_mismatch', 'user_rejected', OS_DENOMINATION_REQUIRED]);
 
 // The locked CREATE path of each bridge built here, by the bridge object itself. The purchase service takes a first CREATE only
 // through this path, so a bridge that would ignore the purchase's claim is never asked. Not reachable from the package's exports.
@@ -362,6 +363,11 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (feeCeilingOs !== undefined && !keepsFeeLimit()) {
       fail('paid-write-limit-unsupported', 'this wallet does not say it keeps the fee limit of a purchase write; nothing was issued');
     }
+    await requireOsDenominationActive(async () => {
+      const answer = await sourceCapability.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+      if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the node did not report the OS denomination fork as active; nothing was issued');
+      return answer.response;
+    }, { errorFactory: (message, cause) => new DemosSr2BridgeError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? undefined : { cause }) });
     const limited = { feeCeilingOs, refused: false };
     if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
     let handoff, permit, answer;

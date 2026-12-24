@@ -1311,8 +1311,7 @@ function broadcastTaken(answer, hash) {
     stillCurrent(started);
     const c = signed?.content;
     const postFork = true;
-    assertCanonicalOsSignedContent(c);
-    if (!nativeFinalDebit(c, plan, debit, address, true)
+    if (!hasCanonicalOsSignedContent(c) || !nativeFinalDebit(c, plan, debit, address, true)
       || typeof signed.hash !== 'string' || !HASH.test(signed.hash) || signed.signature?.type !== 'ed25519') {
       throw new EmbeddedWalletError('payload_mismatch', 'the signed transaction differs from what was approved; nothing was sent');
     }
@@ -1379,8 +1378,7 @@ function broadcastTaken(answer, hash) {
       try { signed = await demos.sign(structuredClone(plan.transaction), { nonce: plan.nonce, finalContent }); }
       catch (error) { stillCurrent(started); throw signFailure(error, 'the SDK could not sign the anchor; nothing was sent'); }
       stillCurrent(started);
-      assertCanonicalOsSignedContent(signed?.content);
-      if (demos.rpc_url !== transport.rpcUrl || !anchorContentMatches(signed?.content, plan, debit, address, true) || !await anchorSignatureMatches(signed, address, approvedDomain)) {
+      if (demos.rpc_url !== transport.rpcUrl || !hasCanonicalOsSignedContent(signed?.content) || !anchorContentMatches(signed?.content, plan, debit, address, true) || !await anchorSignatureMatches(signed, address, approvedDomain)) {
         throw new EmbeddedWalletError('payload_mismatch', 'the signed anchor differs from the approved scope, CREATE, network or debit; nothing was sent');
       }
       const validity = await confirmed(() => demos.confirm(signed), started);

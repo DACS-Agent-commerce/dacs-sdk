@@ -416,6 +416,7 @@ export const WEIGHTS = {
     "test/authority-reader.test.mjs": 1,
     "test/bound-terms-mismatch.test.mjs": 1,
     "test/bounded-json-causes.test.mjs": 1,
+    "test/bridge-os-denomination.test.mjs": 15,
     "test/buyer-chain-indeterminate.test.mjs": 1,
     "test/buyer-enrollment.test.mjs": 1,
     "test/buyer-host-approval.test.mjs": 13,
