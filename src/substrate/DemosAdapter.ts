@@ -33,6 +33,7 @@ import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.
 import { AnchorWaitError } from "./AnchorWaitError.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
+import { DEMOS_OS_PER_DEM, demosOsDenominationActivated, readDemosRecordFunds } from "./demosRecordBalance.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
@@ -190,8 +191,6 @@ function sameDemosWallet(left: unknown, right: unknown): boolean {
       left.toLowerCase() === right.toLowerCase();
 }
 
-const DEMOS_OS_PER_DEM = 1_000_000_000n;
-
 function demosConfirmedFeeComponentOs(
   value: unknown,
   postFork: boolean,
@@ -236,13 +235,6 @@ function demosConfirmedValidityFeeOs(
   return isRecord(data.transaction) && isRecord(data.transaction.content)
     ? demosConfirmedTransactionFeeOs(data.transaction.content.transaction_fee, postFork)
     : undefined;
-}
-
-function demosOsDenominationActivated(value: unknown): boolean | undefined {
-  return isRecord(value) && isRecord(value.forks) &&
-      isRecord(value.forks.osDenomination) &&
-      typeof value.forks.osDenomination.activated === "boolean"
-    ? value.forks.osDenomination.activated : undefined;
 }
 
 function demosTransferAmountOs(
@@ -1223,6 +1215,38 @@ export class DemosAdapter implements SubstrateAdapter {
       );
     }
     return confirmedFeeOs;
+  }
+
+  /**
+   * Refuse a record the wallet cannot pay for, before it is signed. A signed
+   * record that the node then refuses would hold the wallet for good.
+   */
+  private async assertBalanceCoversRecord(
+    ctx: AnchorContext,
+    data: Record<string, unknown>,
+  ): Promise<void> {
+    const refusal = (why: string, cause?: unknown) => this.fail(
+      ctx,
+      "prepare-failed",
+      `Demos record ${ctx.receipt.name} was not signed and nothing was sent: ${why}`,
+      cause,
+    );
+    let funds: Awaited<ReturnType<typeof readDemosRecordFunds>>;
+    try {
+      funds = await this.waitFor(
+        ctx,
+        () => readDemosRecordFunds(this.#requireDemos(), data),
+        "wallet balance check",
+      );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      throw refusal("the wallet's balance could not be compared with the record's fees", error);
+    }
+    if (funds.balanceOs < funds.costOs) {
+      throw refusal(
+        `the wallet holds ${funds.balanceOs} OS and the record costs ${funds.costOs} OS; add DEM and write it again`,
+      );
+    }
   }
 
   /**
@@ -3402,6 +3426,7 @@ export class DemosAdapter implements SubstrateAdapter {
         "owner-bound storage lookup",
       );
       ctx.receipt.address = prepared.address;
+      await this.assertBalanceCoversRecord(ctx, data);
       const lease = this.activeWriteLease;
       if (!lease) throw new DacsError("Demos write journal lease is missing");
       const preparedRecord: DemosWriteJournalRecord = {
@@ -4155,6 +4180,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
 
       // Absent → CREATE ONLY. Never call the update-capable anchor() path here.
+      await this.assertBalanceCoversRecord(ctx, data);
       const nonce = await this.waitFor(
         ctx,
         this.nextAnchorNonce(key),

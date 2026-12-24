@@ -26,6 +26,7 @@ import {
   rawPublicKey,
 } from "../../src/crypto/index.js";
 import { DEMOS_CCI_RESPONSE_LIMITS } from "../../src/identity/index.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
 const RPC = "https://node2.demos.sh";
 const searchReply = (response: unknown) =>
@@ -876,6 +877,7 @@ describe("DemosAdapter", () => {
       state: "included",
       blockNumber: 42,
     } as never);
+    fundDemosWallet(adapter.raw);
     vi.spyOn(adapter.raw, "getTxByHash").mockResolvedValue({
       status: "confirmed",
       hash: "tx-create",
@@ -1009,6 +1011,7 @@ describe("DemosAdapter", () => {
         state: "included",
         blockNumber: 42,
       } as never);
+      fundDemosWallet(adapter.raw);
       vi.spyOn(adapter.raw, "getTxByHash").mockResolvedValue({
         status: "confirmed",
         hash: "tx-winner",

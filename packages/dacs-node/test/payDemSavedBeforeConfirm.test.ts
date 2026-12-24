@@ -207,12 +207,14 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connectWallet = async () => WALLET;
     readonly getAddress = () => WALLET;
     readonly getNetworkInfo = async () => ({ forks: { osDenomination: { activated: true } } });
+    readonly getAddressInfo = async () => ({ balance: 1_000_000_000_000n });
     readonly getAddressNonce = async () => this.process.node.accountNonce();
     readonly getTxByHash = async (hash: string) => this.process.node.record(hash);
     readonly getBlockByNumber = async () => this.process.node.block();
     readonly waitForNonce = async () => undefined;
     readonly nodeCall = async (message: string, data?: { hash: string }) => {
       if (message === "getAddressNonce") return this.process.node.accountNonce();
+      if (message === "getNetworkParameters") return { networkFee: 1, rpcFee: 1 };
       if (message !== "getTransactionStatus") return BLOCK;
       if (this.process.node.broadcasts > 0) await this.process.halt("after the broadcast");
       return this.process.node.status(data!.hash);

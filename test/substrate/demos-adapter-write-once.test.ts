@@ -11,6 +11,7 @@ import {
   type DemosWriteJournal,
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
 const WALLET = `0x${"ab".repeat(32)}`;
 const BROADCAST = "execute:broadcastTx";
@@ -180,6 +181,7 @@ async function makeAdapter(rpc: string) {
   );
   raw.nodeCall = vi.fn(async () => ({ state: "pending" }));
   raw.getTxByHash = vi.fn(async () => null);
+  fundDemosWallet(raw);
   return { adapter, puts };
 }
 

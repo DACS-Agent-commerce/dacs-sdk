@@ -24,6 +24,7 @@ const WALLET = `0x${"ab".repeat(32)}`;
 const PAYEE = "cd".repeat(32);
 const KEY = { chainIdentity: "test-chain", wallet: WALLET };
 const BLOCK = 42;
+const OS_PER_DEM = 1_000_000_000n;
 const WAIT = { timeoutMs: 1_000, pollMs: 1 };
 
 interface SignedWrite {
@@ -59,6 +60,12 @@ function fakeNode() {
     /** Nonces used by something other than the writes of these tests. */
     foreignNonces: 0,
     confirmAnswer: confirmed,
+    /** What the node answers about the wallet's balance, its unit and the fees. */
+    funds: {
+      account: async (): Promise<unknown> => ({ balance: 1_000n * OS_PER_DEM }),
+      network: async (): Promise<unknown> => ({ forks: { osDenomination: { activated: true } } }),
+      parameters: async (): Promise<unknown> => ({ networkFee: 1, rpcFee: 1 }),
+    },
     execute(hash: string, content: SignedWrite["content"]) {
       chain.set(hash, content);
     },
@@ -223,10 +230,12 @@ async function startProcess(world: World, stop?: Stop, maximumFeeOs?: bigint) {
   raw.connect = async () => undefined;
   raw.getAddress = () => WALLET;
   raw.getAddressNonce = async () => node.accountNonce();
-  raw.getNetworkInfo = async () => ({ forks: { osDenomination: { activated: true } } });
+  raw.getAddressInfo = async () => node.funds.account();
+  raw.getNetworkInfo = async () => node.funds.network();
   raw.nodeCall = async (message: string, data?: { hash: string }) =>
     message === "getTransactionStatus" ? node.status(data!.hash)
-      : message === "getAddressNonce" ? node.accountNonce() : BLOCK;
+      : message === "getAddressNonce" ? node.accountNonce()
+        : message === "getNetworkParameters" ? node.funds.parameters() : BLOCK;
   raw.getTxByHash = async (hash: string) => node.row(hash);
   raw.getBlockByNumber = async (number: number) => node.block(number);
   raw.storagePrograms.read = async (address: string) => node.program(address);
@@ -527,6 +536,133 @@ describe("checks that come before the save", () => {
     raw.storagePrograms.sign = sign;
     await write(first.adapter, "record-two");
     expect(world.node.broadcasts).toBe(1);
+  });
+});
+
+describe.each(WRITES)("$kind record write and the wallet's balance", ({ write }) => {
+  /** Storage of a small record, gas, network fee and RPC fee at 1 DEM each. */
+  const COST = 4n * OS_PER_DEM;
+
+  /** The node plainly refuses to confirm a write that its wallet cannot pay for. */
+  function giveBalance(world: World, balance: bigint) {
+    world.node.funds.account = async () => ({ balance });
+    world.node.confirmAnswer = balance >= COST ? confirmed : async (signed) => ({
+      response: { data: { valid: false, message: "balance", transaction: { hash: signed.hash } } },
+    });
+  }
+
+  async function expectNothingSigned(world: World) {
+    expect(world.node.signed).toEqual([]);
+    expect(world.node).toMatchObject({ confirms: 0, broadcasts: 0 });
+    expect(await world.rows()).toEqual([]);
+  }
+
+  it("is refused before it is signed when the balance is too low, and is made after a top-up", async () => {
+    const world = await openWorld();
+    giveBalance(world, COST - 1n);
+    const first = await startProcess(world);
+    for (const { adapter } of [first, await startProcess(world)]) {
+      const error = await refusal(write(adapter, "record-one"));
+      expect(error.message).toMatch(/was not signed and nothing was sent/);
+      expect(error.message).toMatch(new RegExp(`holds ${COST - 1n} OS and the record costs ${COST} OS`));
+      expect(error).toMatchObject({ code: "prepare-failed", receipt: { state: "not-broadcast" } });
+      expect(error.receipt.txRef).toBeUndefined();
+      await expectNothingSigned(world);
+    }
+    // The wallet is not held: a payment may start.
+    await first.startPayment();
+
+    giveBalance(world, COST);
+    await write(first.adapter, "record-one");
+    expect(await stages(world)).toEqual([["record-one", "tx-1", "native-visible"]]);
+  });
+
+  it.each<{ missing: string; funds: Partial<World["node"]["funds"]> }>([
+    { missing: "a failed balance read", funds: { account: async () => { throw new Error("no answer"); } } },
+    { missing: "no account", funds: { account: async () => null } },
+    { missing: "an account without a balance", funds: { account: async () => ({}) } },
+    { missing: "a balance that is not a whole amount", funds: { account: async () => ({ balance: "many" }) } },
+    { missing: "a negative balance", funds: { account: async () => ({ balance: -1n }) } },
+    { missing: "no unit of the balance", funds: { network: async () => ({ forks: {} }) } },
+    { missing: "a failed fee read", funds: { parameters: async () => { throw new Error("no answer"); } } },
+    { missing: "no RPC fee", funds: { parameters: async () => ({ networkFee: 1 }) } },
+    { missing: "a network fee that is not a whole amount", funds: { parameters: async () => ({ networkFee: 0.5, rpcFee: 1 }) } },
+    { missing: "a negative RPC fee", funds: { parameters: async () => ({ networkFee: 1, rpcFee: -1 }) } },
+  ])("is refused before it is signed on $missing, and is made once the node answers", async ({ funds }) => {
+    const world = await openWorld();
+    const readable = { ...world.node.funds };
+    Object.assign(world.node.funds, funds);
+    const { adapter } = await startProcess(world);
+    const error = await refusal(write(adapter, "record-one"));
+    expect(error.code).toBe("prepare-failed");
+    expect(error.message).toMatch(/was not signed and nothing was sent: the wallet's balance could not be compared/);
+    await expectNothingSigned(world);
+
+    Object.assign(world.node.funds, readable);
+    await write(adapter, "record-one");
+    expect(world.node.signed).toHaveLength(1);
+  });
+
+  it("ends at its time limit with nothing signed when the balance read gets no answer", async () => {
+    const world = await openWorld();
+    world.node.funds.account = () => new Promise(() => undefined);
+    const { adapter } = await startProcess(world);
+    const error = await refusal(write(adapter, "record-one"));
+    expect(error).toMatchObject({ code: "timeout", receipt: { state: "not-broadcast" } });
+    expect(error.message).toMatch(/wallet balance check/);
+    await expectNothingSigned(world);
+  });
+
+  it("counts a balance in DEM on a network that does not count in OS", async () => {
+    const world = await openWorld();
+    world.node.funds.network = async () => ({ forks: { osDenomination: { activated: false } } });
+    giveBalance(world, 3n);
+    const { adapter } = await startProcess(world);
+    expect((await refusal(write(adapter, "record-one"))).message)
+      .toMatch(new RegExp(`holds ${3n * OS_PER_DEM} OS and the record costs ${COST} OS`));
+    await expectNothingSigned(world);
+
+    world.node.funds.account = async () => ({ balance: 4n });
+    world.node.confirmAnswer = confirmed;
+    await write(adapter, "record-one");
+    expect(world.node.signed).toHaveLength(1);
+  });
+});
+
+describe("the cost of a record", () => {
+  /** A record whose JSON has `bytes` bytes, with a character that takes more than one. */
+  const record = (bytes: number) => {
+    const frame = Buffer.byteLength(JSON.stringify({ text: "é" }), "utf8");
+    return { text: `é${"x".repeat(bytes - frame)}` };
+  };
+
+  it.each([
+    { bytes: 10_240, networkFee: 0, rpcFee: 0, dem: 2n },
+    { bytes: 10_241, networkFee: 0, rpcFee: 0, dem: 3n },
+    { bytes: 20_481, networkFee: 3, rpcFee: 2, dem: 9n },
+  ])("is $dem DEM for $bytes bytes with fees of $networkFee and $rpcFee DEM", async ({ bytes, networkFee, rpcFee, dem }) => {
+    const data = record(bytes);
+    expect(Buffer.byteLength(JSON.stringify(data), "utf8")).toBe(bytes);
+    const world = await openWorld();
+    world.node.funds.parameters = async () => ({ networkFee, rpcFee });
+    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM - 1n });
+    const { adapter } = await startProcess(world);
+    expect((await refusal(adapter.anchorWriteOnce("record-one", data, WAIT))).message)
+      .toMatch(new RegExp(`the record costs ${dem * OS_PER_DEM} OS`));
+    expect(world.node.signed).toEqual([]);
+
+    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM });
+    await adapter.anchorWriteOnce("record-one", data, WAIT);
+    expect(world.node.signed).toHaveLength(1);
+  });
+
+  it("is not asked for an immutable record that the wallet has already written", async () => {
+    const world = await openWorld();
+    const { adapter } = await startProcess(world);
+    await adapter.anchorWriteOnce("record-one", { value: 1 }, WAIT);
+    world.node.funds.account = async () => ({ balance: 0n });
+    await expect(adapter.anchorWriteOnce("record-one", { value: 1 }, WAIT)).resolves.toMatchObject({ txRef: "tx-1" });
+    expect(world.node.signed).toHaveLength(1);
   });
 });
 

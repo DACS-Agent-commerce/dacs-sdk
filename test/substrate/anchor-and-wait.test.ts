@@ -19,6 +19,7 @@ import {
   sha256Hex,
 } from "../../src/canonical/index.js";
 
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 import { nodeTransactionAnswer, unprovedReferenceBlocks } from "../helpers/node-transaction-answer.mjs";
 
 const WALLET = `0x${"ab".repeat(32)}`;
@@ -271,6 +272,7 @@ async function makeAdapter(options?: {
     },
     validation_data: { signatures: ["validator-test-signature"] },
   }));
+  fundDemosWallet(raw);
   await adapter.connect();
 
   return {
@@ -633,7 +635,8 @@ describe("DemosAdapter.anchorAndWait", () => {
     const { privateKey, publicKey } = generateKeyPairSync("ed25519");
     const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
     const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
-    raw.getNetworkInfo = vi.fn(async () => ({ chainId: 1, forks: { signatureDomain: { activated: false, activationHeight: null } } }));
+    raw.getNetworkInfo = vi.fn(async () => ({ chainId: 1, forks: {
+      osDenomination: { activated: true }, signatureDomain: { activated: false, activationHeight: null } } }));
     const signed = { hash: "", content: {} as Record<string, unknown>, signature: {} as unknown };
     raw.storagePrograms.sign.mockImplementation(async (payload: Record<string, unknown>, options: { nonce: number }) => {
       const content = {
