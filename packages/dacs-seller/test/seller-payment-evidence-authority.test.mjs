@@ -59,7 +59,7 @@ async function assertFinishedOnce(world, job, txHash, lapsed) {
   assert.equal((await world.work(job)).anchorError ?? null, null);
 }
 
-test('withdrawn authority prevents the next wallet signature or broadcast', { timeout: 4 * ROW_TIMEOUT_MS }, async (t) => {
+test('withdrawn authority prevents the next wallet signature or broadcast', { timeout: 5 * ROW_TIMEOUT_MS }, async (t) => {
   let reach;
   await t.test('the authorized claim signs and sends its evidence once', async (t) => {
     const world = await paymentEvidenceHostWorld(t);
@@ -117,6 +117,21 @@ test('withdrawn authority prevents the next wallet signature or broadcast', { ti
     assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 });
     assert.deepEqual(world.evidenceRows(job.jobId), kept);
     assert.equal((await world.work(job)).anchorError.code, 'outcome_unknown');
+  });
+
+  await t.test('a contest of the settlement while the send pass holds its read before broadcastTx', async (t) => {
+    const world = await paymentEvidenceHostWorld(t);
+    const [job] = world.jobs, txHash = await job.pay();
+    const hold = world.holdNext(evidenceCut('broadcast', txHash)), claim = job.claimOnWire(txHash, { lapse: false });
+    await hold.reached;
+    const kept = world.evidenceRows(job.jobId), atHold = world.counts(job.jobId);
+    world.contestSettlement(job.jobId);
+    hold.release();
+    const answer = await bounded(claim, 'the job\'s answer');
+    assert.deepEqual(world.counts(job.jobId), { ...atHold, confirms: 1, broadcasts: 0, resends: 0 }, 'no signature of either kind after the hold, and nothing sent');
+    assert.notEqual(answer.body.status, 'payment-evidenced');
+    assert.deepEqual(world.evidenceRows(job.jobId), kept, 'the kept row and its hash are unchanged');
+    assert.equal(world.deliveries(job.jobId), 0);
   });
 });
 
