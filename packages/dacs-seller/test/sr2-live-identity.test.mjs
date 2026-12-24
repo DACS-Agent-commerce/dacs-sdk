@@ -153,7 +153,7 @@ const chainBound = (chainId) => Object.assign((hash) => `demos-tx:v1:${chainId}:
 const UNREADABLE_ANSWERS = [null, {}, activeFork(null), activeFork(-1), activeFork(2 ** 53), activeFork('7'), activeFork(7, null)];
 const refused = (error) => error?.code === 'invalid' && /exact writer authorization/.test(error.message);
 
-const INACTIVE_FORK = { forks: { osDenomination: { activated: true } } };
+const INACTIVE_FORK = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } };
 
 // Each lane judges the same signed CREATE while the node answers `networkInfo`. `messageOf` is what the CREATE's signature covers.
 // A receipt can only be made while the node's answer accepts its signature, so the creation lane makes its receipt under the answer that
