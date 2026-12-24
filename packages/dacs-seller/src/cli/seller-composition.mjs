@@ -415,8 +415,8 @@ const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listi
 function sizeMismatchError(listing) {
   const missing = listing.offering.deliverable.expectedSizeBytes === undefined;
   const error = new OperationError('listing_expected_size_mismatch', missing
-    ? 'the published Listing declares no expectedSizeBytes; publish a new Listing version with the current report size'
-    : 'the published Listing expectedSizeBytes differs from the configured service report size; publish a new Listing version');
+    ? 'the published Listing declares no expectedSizeBytes; publish with a new listingId'
+    : 'the published Listing expectedSizeBytes differs from the configured service report size; publish with a new listingId');
   if (missing) error.detail = 'missing-size';
   return error;
 }

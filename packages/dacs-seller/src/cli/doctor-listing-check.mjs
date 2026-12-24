@@ -51,18 +51,18 @@ async function listingTermsFailure(config, sellerClaim, listing) {
   try { fromListing = listingTermsFromListing(listing); } catch { return failedCheck(LISTING, 'listing_terms_differ', 'listing_terms_unrecognized'); }
   let nonSizeFromConfig;
   try { nonSizeFromConfig = listingTermsFromConfig(config, sellerClaim, listing.listingVersion); } catch {
-    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-with-new-listing-id' });
   }
   const differing = differingListingTerms(fromListing, nonSizeFromConfig).sort();
   if (differing.length > 0 && differing[0] !== 'expectedSizeBytes') return failedCheck(LISTING, 'listing_terms_differ', differing.join(','));
-  if (fromListing.expectedSizeBytes === undefined) return failedCheck(LISTING, 'listing_expected_size_mismatch', 'missing-size', { hint: 'publish-new-version' });
+  if (fromListing.expectedSizeBytes === undefined) return failedCheck(LISTING, 'listing_expected_size_mismatch', 'missing-size', { hint: 'publish-with-new-listing-id' });
   let expectedSizeBytes;
   try { expectedSizeBytes = await resolveServiceReportSize(config, sellerClaim, listing.listingVersion, { allowUnloadedFallback: true }); } catch (error) {
     if (error?.code === 'service_report_size_required') return failedCheck(LISTING, 'service_report_size_required', 'service.expectedSizeBytes');
     if (error?.code === 'service_report_size_mismatch') return failedCheck(LISTING, 'service_report_size_mismatch', 'service.expectedSizeBytes', error.details);
-    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+    return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-with-new-listing-id' });
   }
-  if (fromListing.expectedSizeBytes !== expectedSizeBytes) return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-new-version' });
+  if (fromListing.expectedSizeBytes !== expectedSizeBytes) return failedCheck(LISTING, 'listing_expected_size_mismatch', undefined, { hint: 'publish-with-new-listing-id' });
   return null;
 }
 

@@ -173,8 +173,8 @@ stops before signing and asks for the optional `service.expectedSizeBytes` membe
 
 A published Listing with a missing or mismatched size fails `doctor` and `start` with
 `listing_expected_size_mismatch` and is never changed or republished automatically.
-Publish a new Listing version with the current report size, check it with `doctor`,
-and use its pin for purchases.
+`listing publish` does not replace a published Listing: publish with a new
+`listingId`, check it with `doctor`, and use its pin for purchases.
 
 8. Publish the Listing. For the key of step 5, `listing publish` finds its
 Listing on testnet, checks that its terms are those of `seller.json`, reads it

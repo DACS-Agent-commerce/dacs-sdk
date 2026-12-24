@@ -1029,13 +1029,13 @@ test('doctor fails a confirmed Listing with a missing or mismatched report size 
   const missingSize = await runnerWorld(t, { listing: { alter(draft) { delete draft.offering.deliverable.expectedSizeBytes; } } });
   const missingRun = await listingRun(missingSize);
   assert.equal(shown(missingRun.check('listing')), 'FAIL listing_expected_size_mismatch{missing-size}');
-  assert.match(missingRun.output, /hint=publish-new-version/);
+  assert.match(missingRun.output, /hint=publish-with-new-listing-id/);
   assert.equal(doctorExitCode(missingRun.passed), 1);
 
   const wrongSize = await runnerWorld(t, { listing: { alter(draft) { draft.offering.deliverable.expectedSizeBytes = 1024; } } });
   const wrongRun = await listingRun(wrongSize);
   assert.equal(shown(wrongRun.check('listing')), 'FAIL listing_expected_size_mismatch');
-  assert.match(wrongRun.output, /hint=publish-new-version/);
+  assert.match(wrongRun.output, /hint=publish-with-new-listing-id/);
   assert.equal(doctorExitCode(wrongRun.passed), 1);
 
   const changedText = await runnerWorld(t, { origin: 'local-stages' });
