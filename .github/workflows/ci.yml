@@ -251,6 +251,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Test the rig profile and scripts
+        run: npm run rig:test
+
       - name: Build Node host kit
         run: npm run host:build
 
