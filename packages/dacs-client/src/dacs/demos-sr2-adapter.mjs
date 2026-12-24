@@ -236,7 +236,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     {
       let binding;
       try{binding=await sourceCapability.observeBinding(signal === undefined ? undefined : { signal, timeoutMs });}
-      catch(error){lookupFailure('indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`,error);}
+      catch(error){lookupFailure(signal?.aborted?'source-read-timeout':'indeterminate',`source-bound chain identity observation unavailable: ${error?.code??'transport'}`,error);}
       const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
       if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
         ||typeof binding.connectionId!=='string'||!binding.connectionId||!object(binding.source)||!integer(binding.observedAt)||!integer(binding.expiresAt)||binding.expiresAt<=binding.observedAt) reject('indeterminate','source-bound chain identity observation is malformed');
