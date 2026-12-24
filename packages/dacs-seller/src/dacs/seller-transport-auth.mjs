@@ -4,7 +4,8 @@ import { constants, closeSync, lstatSync, openSync, realpathSync } from 'node:fs
 import { dirname, isAbsolute } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, createFixedPriceAgreementSigningPlan, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProfile, wireOperationBinding } from '@kynesyslabs/dacs/wire';
+import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProfile, rememberNetwork, wireOperationBinding } from '@kynesyslabs/dacs/wire';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
@@ -208,12 +209,19 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const directory = lstatSync(parent);
   if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) !== 0 ||
       directory.uid !== process.getuid?.() || realpathSync(parent) !== parent) throw new Error('transport store needs a private, real host-local directory');
+  assertRigWrite();
   try {
     closeSync(openSync(path, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600));
   } catch (error) { if (error.code !== 'EEXIST') throw error; }
   const file = lstatSync(path);
   if (!file.isFile() || file.isSymbolicLink() || (file.mode & 0o077) !== 0 || file.uid !== process.getuid?.()) throw new Error('transport store file must be private and regular');
   const db = new DatabaseSync(path);
+  try {
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_meta'").get()) {
+      const existingConfig = db.prepare("SELECT value FROM peer_meta WHERE key = 'config'").get();
+      if (existingConfig) readEvidence(JSON.parse(existingConfig.value));
+    }
+  } catch (error) { db.close(); throw error; }
   db.exec('PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1000');
   db.exec(`CREATE TABLE IF NOT EXISTS peer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS peer_jobs (job TEXT PRIMARY KEY, context TEXT NOT NULL);
@@ -544,13 +552,15 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     now, limits: { maxRecords, maxJobs, maxContextRecords, maxNoncesPerBuyerPerWindow },
     contextRecords: contextRecords ?? (() => admissionCounts().contextRecords),
   });
+  const network = rememberNetwork();
   const store = {
     reservationAccounting,
     challenges,
     // A marker alone is insufficient while any transport source still holds the job.
     jobSlotReleased: jobId => reservationLedger.jobRetiredWithin(jobId) && !reservationLedger.jobHeldWithin(jobId),
     bind({ seller, listingPin }) {
-      const config = canonicalize({ storeVersion: STORE_VERSION, seller, listingPin });
+      network.assertWrite();
+      const config = canonicalize(stampEvidence({ storeVersion: STORE_VERSION, seller, listingPin }));
       transaction(() => {
         const stored = get('SELECT value FROM peer_meta WHERE key = ?', 'config');
         if (stored && stored.value !== config) throw new Error('transport store belongs to another seller, Listing or schema');

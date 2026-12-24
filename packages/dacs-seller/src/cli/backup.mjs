@@ -5,6 +5,7 @@
 // output directory 0700 and synced, before MANIFEST.json is renamed into place; the output and its parent are synced after.
 // MANIFEST.json is the completion marker: a directory without it is incomplete, and nothing here ever removes or rewrites it.
 import { createHash, randomBytes } from 'node:crypto';
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 import { constants, chmod, lstat, mkdir, open, opendir, realpath, rename } from 'node:fs/promises';
 import { dirname, isAbsolute, join, sep } from 'node:path';
 import Database from 'better-sqlite3';
@@ -285,7 +286,7 @@ async function publishManifest(run, manifest) {
   const temporary = `${final}.${randomBytes(8).toString('hex')}.tmp`;
   const handle = await at('manifest', () => open(temporary, NEW_FILE, PRIVATE_FILE_MODE));
   try {
-    await at('manifest', () => handle.writeFile(`${JSON.stringify(manifest)}\n`));
+    await at('manifest', () => handle.writeFile(`${JSON.stringify(stampEvidence(manifest))}\n`));
     await settleFile(handle);
   } finally { await at('manifest', () => handle.close()); }
   await assertMode(temporary, (stat) => stat.isFile(), PRIVATE_FILE_MODE);
@@ -340,6 +341,6 @@ export async function runBackup({ dataDirectory, output, stdout }) {
   }
   try { lock.release(); } catch (error) { throw uncertain({ step: 'lock-release', cause: causeOf(error) }); }
   try {
-    await writeLine(stdout, `${JSON.stringify({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary })}\n`);
+    await writeLine(stdout, `${JSON.stringify(stampEvidence({ format: BACKUP_MANIFEST_FORMAT, manifest: BACKUP_MANIFEST_FILE, ...summary }))}\n`);
   } catch (error) { throw uncertain({ step: 'response', cause: causeOf(error) }); }
 }

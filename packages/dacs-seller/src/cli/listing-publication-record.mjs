@@ -3,6 +3,7 @@
 // signature); stage 5 keeps the published Listing's exact signed bytes, its logical address, its signed CREATE and that CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
+import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress } from '../dacs/listing.mjs';
@@ -101,7 +102,7 @@ async function readStage(dataDirectory, listingId, stage) {
     throw listingRefusal('seller_data_directory_unavailable', { cause });
   }
   try {
-    const record = validateListingStageRecord(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES }));
+    const record = validateListingStageRecord(readEvidence(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES })));
     if (record.stage !== stage || record.listingId !== listingId) throw new TypeError(`${STAGE_FILES[stage]} holds another stage or Listing`);
     return Object.freeze(record);
   } catch (cause) { throw disagree(cause); }
@@ -154,6 +155,7 @@ export async function readListingPublication(dataDirectory, listingId) {
  * it is), and `listing_durability_failed` (with the cause) when a directory, the file or a sync fails.
  */
 export async function publishListingStage(dataDirectory, listingId, stage, fields) {
+  assertRigWrite();
   const record = { format: STAGE_FORMAT, stage, listingId, ...fields };
   try { validateListingStageRecord(record); } catch (cause) { throw disagree(cause); }
   const directory = stagesDirectory(dataDirectory, listingId);
@@ -161,7 +163,7 @@ export async function publishListingStage(dataDirectory, listingId, stage, field
   try {
     await initHistory(join(dataDirectory, LISTING_DIRECTORY));
     await initHistory(directory);
-    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(record)}\n`);
+    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(stampEvidence(record))}\n`);
   } catch (cause) { throw listingRefusal('listing_durability_failed', { cause }); }
   if (published) return Object.freeze(record);
   const stored = await readStage(dataDirectory, listingId, stage);

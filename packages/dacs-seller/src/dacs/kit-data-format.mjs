@@ -3,12 +3,13 @@
 // the current one, so state from an older kit format is refused and never migrated.
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { DURABLE_SYNC, publishFileExclusive } from '../devnet-demo/durable-file.mjs';
 
 /** The data-directory format this kit reads and writes. */
 export const KIT_DATA_FORMAT = 'dacs-kit-data/tp1-1';
 const MARKER_FILE = 'kit-format.json';
-const MARKER_TEXT = `${JSON.stringify({ format: KIT_DATA_FORMAT })}\n`;
+const markerText = () => `${JSON.stringify(stampEvidence({ format: KIT_DATA_FORMAT }))}\n`;
 const MAX_MARKER_BYTES = 256;
 const STATE_ENTRIES = Object.freeze(['seller', 'transport', 'wire-journal']);
 const FORMAT_REFUSED = 'kit_store_format_unsupported';
@@ -37,7 +38,7 @@ async function readMarker(directory) {
 
 function isCurrentMarker(text) {
   try {
-    const marker = JSON.parse(text);
+    const marker = readEvidence(JSON.parse(text));
     return marker !== null && typeof marker === 'object' && !Array.isArray(marker) && Object.keys(marker).length === 1 && marker.format === KIT_DATA_FORMAT;
   } catch { return false; }
 }
@@ -59,5 +60,6 @@ export async function assertKitDataFormat(dataDirectory, sync = DURABLE_SYNC) {
   for (const entry of STATE_ENTRIES) {
     if (await statOrNull(dataDirectory, entry) !== null) throw refuse('missing-marker', `${entry}/ exists without ${MARKER_FILE}: this directory is from an older kit format`);
   }
-  if (!await publishFileExclusive(join(dataDirectory, MARKER_FILE), MARKER_TEXT, sync)) throw refuse('unknown-format', `${MARKER_FILE} appeared while it was being written`);
+  assertRigWrite();
+  if (!await publishFileExclusive(join(dataDirectory, MARKER_FILE), markerText(), sync)) throw refuse('unknown-format', `${MARKER_FILE} appeared while it was being written`);
 }
