@@ -21,7 +21,7 @@ export function openDoctorNode({ rpcUrl, sellerClaim, fetchImpl = globalThis.fet
   const owner = createNodeTransportOwner({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl, chainIdentity: CHAIN_IDENTITY });
   try {
     const { connectionAuthority } = createConnectionAuthorityReader({ owner, claim: () => sellerClaim });
-    const nodeObserver = createNodeObserver({ owner });
+    const nodeObserver = createNodeObserver({ owner, reviewedNodeReplies: true });
     const observer = Object.freeze({
       provenance: nodeObserver.provenance,
       observe: async (options) => { owner.currentLocal(); return nodeObserver.observe(options); },
