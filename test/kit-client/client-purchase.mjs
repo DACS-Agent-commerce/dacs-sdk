@@ -42,6 +42,8 @@ import { readOnlyBoundary } from '../../packages/dacs-client/test/helpers/read-o
 import { requestBoundary } from '../../packages/dacs-client/test/helpers/request-boundary.mjs';
 import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-endpoint-proof.mjs';
 import { withSeller } from '../../packages/dacs-client/test/helpers/seller-stand-in.mjs';
+import { SellerHttpsConnectorError } from '../../packages/dacs-client/src/dacs/seller-https-connector.mjs';
+import { connectorFromFetch } from '../../packages/dacs-client/test/helpers/seller-https-rig.mjs';
 import { forwardDiscovery } from '../../packages/dacs-client/test/helpers/discovery-connector-loader.mjs';
 import { bindFixture, createAuthorityFixture } from '../../packages/dacs-client/test/fixtures/tp1-authority-reader.mjs';
 import { NOW, buyer, seller, RECEIPT_FEE_CEILINGS } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
@@ -573,6 +575,13 @@ function recordingSeller({ reach, node, address, requests }) {
   };
 }
 
+// The stand-in connector with the two checks the real one runs right before the first byte of a request. It has no deadline: the
+// seller answers in this process, however slow the disk is.
+const guardedConnector = (fetchSeller) => ({ async send({ prepareTransmit, beforeTransmit, ...request }) {
+  try { await prepareTransmit?.(); beforeTransmit?.(); } catch (cause) { throw new SellerHttpsConnectorError('prepare', 'other', 'the request was refused before its first byte', cause); }
+  return connectorFromFetch(fetchSeller).send({ ...request, deadlineMs: undefined });
+} });
+
 /**
  * Opens the completed buyer world over `dbPath`, `journalPath` and `buyerEventsPath` (three absolute paths): the SQLite database, the
  * wallet journal, the buyer's node transport owner (over `node.fetch`, or the process's own fetch for `buyerRpcEndpoint`, an https root)
@@ -581,13 +590,14 @@ function recordingSeller({ reach, node, address, requests }) {
  * each object's name once its close ran; `chainFor(composition)` replaces the chain reader. A world without `node` reaches its seller
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
  * Seller commands use the purchase's saved session capability and wallet delegation, including when its files are reopened.
+ * With `guardedSeller: true` each seller request passes the client's own checks right before its first byte, as over the real connector.
  * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, sellerRequestTimeoutMs, onClose, sellerAccess,
-    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases } = options;
+    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases, guardedSeller = false } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
@@ -651,7 +661,7 @@ export async function openCompletedBuyerWorld(options) {
     // signer refuses the read with that world's own error, as its first seller request would.
     const discovery = forwardDiscovery({ after: (close) => opened.push({ name: 'discovery', close }) }, proof === null ? refuse(NO_SELLER_SIGNER) : reachSellerHost({ node, sellerAccess, fixture }));
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
-    const protocol = withSeller(fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
+    const protocol = withSeller(guardedSeller ? guardedConnector(fetchSeller) : fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
       dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: composition.transport, sellerTransport: built.transport, nativePaymentEvidence,
         demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: ROUTE_CONTEXT_AUTHORITY, binding }),
@@ -696,17 +706,22 @@ function paymentFacts(world, accountId, operationId) {
 /** The wallet-text signature the buyer gives for `text` (`0x` and hex), by the world's own buyer key. Throws `TypeError('the world is closed')` after close. */
 export const signAsBuyer = (world, text) => signedText(privateOf(world).signer, text);
 
+/** Prepares one purchase of the fixture Listing in the Agreement mode. Resolves `{ operationId, token, accountId, jobId, address }`. */
+export async function prepareCompletedPurchase(world, idempotencyKey = PURCHASE_KEY) {
+  const { accountId, address, fixture } = privateOf(world);
+  const { operation } = await world.service.prepare({ accountId, listingId: fixture.listing.listingId, version: fixture.listing.listingVersion, seller: fixture.sellerClaim,
+    idempotencyKey, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
+  return { operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), accountId, jobId: operation.terms.protocol.jobId, address };
+}
+
 /**
  * The first purchase steps through the public entries: prepare, the delegated session start (begin, delegation, identity and the
  * context commands), and the plan. `onPrepared({ operationId, token })`, when given, is called right after prepare. Resolves `{ operationId, token,
  * accountId, jobId, agreementHash, planned }`; throws the first step's refusal.
  */
-export async function beginCompletedPurchase(world, { onPrepared, idempotencyKey = PURCHASE_KEY } = {}) {
-  const own = privateOf(world);
-  const { service, ops } = world, { address, fixture } = own;
-  const { operation } = await service.prepare({ accountId: own.accountId, listingId: fixture.listing.listingId, version: fixture.listing.listingVersion, seller: fixture.sellerClaim,
-    idempotencyKey, walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
-  const operationId = operation.id, token = ops.handoffTokenFor(operationId), request = { operationId, token };
+export async function beginCompletedPurchase(world, { onPrepared, idempotencyKey } = {}) {
+  const { operationId, token, accountId, jobId, address } = await prepareCompletedPurchase(world, idempotencyKey);
+  const { service } = world, request = { operationId, token };
   onPrepared?.({ operationId, token });
   const begin = await service.agreementBeginRequest({ ...request, address });
   await service.agreementBeginAccept({ ...request, buyerProofSignature: signAsBuyer(world, begin.message) });
@@ -715,7 +730,7 @@ export async function beginCompletedPurchase(world, { onPrepared, idempotencyKey
   await service.agreementIdentityAccept({ ...request, presentationSignature: signAsBuyer(world, presentation.message) });
   await service.agreementContextAccept(request);
   const planned = await service.agreementPlan({ ...request, signature: signAsBuyer(world, presentation.message) });
-  return { operationId, token, accountId: own.accountId, jobId: operation.terms.protocol.jobId, agreementHash: planned.operation.state.protocol.planned.plan.agreementHash, planned };
+  return { operationId, token, accountId, jobId, agreementHash: planned.operation.state.protocol.planned.plan.agreementHash, planned };
 }
 
 /** Signs and submits the planned Agreement of `purchase` (what `beginCompletedPurchase` resolved); the approver grants exactly its CREATE. */
