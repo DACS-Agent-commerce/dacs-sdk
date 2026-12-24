@@ -245,7 +245,8 @@ test('artifact-anchor verifyReceipt gives the caller the reason for an undecided
     const verdict = await anchor.verifyReceipt({ logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', receipt, signedProjection, fresh: true }, { onIndeterminate: (error) => reasons.push([error.code, error.message]) });
     return [verdict, reasons];
   };
-  const inWindow = await receiptAt(signedProjection, 120), { blockRef: _blockRef, ...withoutBlock } = inWindow;
+  const inWindow = await receiptAt(signedProjection, 120), withoutBlock = { ...inWindow };
+  delete withoutBlock.blockRef;
 
   info = activeInfo(1337, 100);
   assert.deepEqual(await check(inWindow), ['indeterminate', [['indeterminate', 'the signature in a block of the activation window cannot be decided from here']]]);
