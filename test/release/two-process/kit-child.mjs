@@ -36,6 +36,7 @@ async function startKit({ dataDirectory, seller, launch, railAuthority, seamUrl,
     readDeploymentEvidence: admission.readDeploymentEvidence, enrollmentSourceFactory: createSellerEnrollmentSource });
   const buildCapabilities = async lease => {
     const capabilities = await factory(lease);
+    await globalThis.twoProcess.composed();
     return { ...capabilities, publishSignedCreates: true, afterFinalize: async hook => {
       const members = await capabilities.afterFinalize(hook);
       const published = (await readListingPublication(hook.lease.dataDirectory, seller.listing.listingId)).find(record => record.stage === PUBLISHED_STAGE);

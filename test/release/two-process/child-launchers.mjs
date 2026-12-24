@@ -15,6 +15,7 @@ import { packages } from "../../../scripts/release-checks.mjs";
 import { runReleaseCommand } from "../../../scripts/release-command.mjs";
 import { createLoopbackTestTlsMaterial } from "../../../packages/dacs-client/test/helpers/loopback-test-tls.mjs";
 import { openScriptedApprovalChannel } from "../../../packages/dacs-client/test/helpers/scripted-approval-channel.mjs";
+import { connector } from "./fixture-loader.mjs";
 import { startFixtureNode } from "./fixture-node.mjs";
 import { createWallet, prepareBuyer, prepareSeller, SELLER_ORIGIN } from "./parties.mjs";
 import { caseSignal, controlDirectory, installedDirectory, registerProcess, retainEvidence } from "./records.mjs";
@@ -75,7 +76,7 @@ export function editedConsumer(directory, edits) {
 
 /** The loopback listener both children report to. A barrier answers only after `release`. */
 async function openControl(jobs) {
-  const token = randomBytes(32).toString("hex"), barriers = new Map(), deliveries = [], challenges = [];
+  const token = randomBytes(32).toString("hex"), barriers = new Map(), deliveries = [], challenges = [], refusals = [];
   const slot = name => barriers.get(name) ?? barriers.set(name, { reached: Promise.withResolvers(), released: Promise.withResolvers() }).get(name);
   const server = createServer(async (request, response) => {
     let text = "";
@@ -85,6 +86,7 @@ async function openControl(jobs) {
     if (name === "job") jobs.add(value);
     else if (name === "delivery") deliveries.push(value);
     else if (name === "challenge") challenges.push(value);
+    else if (name === "refused") refusals.push(value);
     else if (name === "barrier") {
       slot(value.name).reached.resolve(value.state);
       await slot(value.name).released.promise;
@@ -92,7 +94,7 @@ async function openControl(jobs) {
     response.end();
   });
   await new Promise((done, refuse) => server.once("error", refuse).listen(0, "127.0.0.1", done));
-  return { address: { url: "http://127.0.0.1:" + server.address().port + "/", token }, port: server.address().port, deliveries, challenges,
+  return { address: { url: "http://127.0.0.1:" + server.address().port + "/", token }, port: server.address().port, deliveries, challenges, refusals,
     reached: name => slot(name).reached.promise, release: name => slot(name).released.resolve(),
     close: () => new Promise(done => { for (const { released } of barriers.values()) released.resolve(); server.close(done); server.closeAllConnections(); }) };
 }
@@ -153,10 +155,10 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
     let kit, launches = 0;
 
     function preload(name, options, lines = []) {
-      const path = join(directory, name + "-" + ++launches + ".mjs"), signerFile = path + ".signer";
+      const path = join(directory, name + "-" + ++launches + ".mjs"), signerFile = path + ".signer", requestFile = path + ".request";
       writeFileSync(path, ["import { install } from " + JSON.stringify(new URL("fixture-loader.mjs", import.meta.url).href) + ";", ...lines,
-        "install(" + JSON.stringify({ ...options, control: control.address, signerFile, groups: controlDirectory }) + ");"].join("\n"), { mode: 0o600, flag: "wx" });
-      return { path, signerFile };
+        "install(" + JSON.stringify({ ...options, control: control.address, signerFile, requestFile, groups: controlDirectory }) + ");"].join("\n"), { mode: 0o600, flag: "wx" });
+      return { path, signerFile, requestFile };
     }
     /** Wraps one started process. `kill` ends its whole group and waits until it is gone. */
     function track(name, signerFile, begin) {
@@ -177,11 +179,12 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
         if (late) throw Error("child_did_not_exit:" + name);
         return child.finished;
       };
-      /** The wallet's own signature count: null when the counter never reported. */
+      /** The wallet's own count of signed transactions and of all signatures: null when the counter never reported. */
       child.signer = () => {
         if (!existsSync(signerFile)) return null;
         const lines = readFileSync(signerFile, "utf8").trim().split("\n");
-        return lines[0] !== "ready" ? null : { loads: lines.filter(line => line === "load").length, signatures: lines.filter(line => line.startsWith("sign")).length };
+        const count = (...names) => lines.filter(line => names.includes(line)).length;
+        return lines[0] !== "ready" ? null : { loads: count("load"), transactions: count("sign"), signatures: count("sign", "signMessage") };
       };
       children.push(Object.assign(child, { kill: () => end("SIGKILL"), stop: () => end("SIGTERM"), reach: barrier => within(control.reached(barrier), barrier, child) }));
       return child;
@@ -190,11 +193,11 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
       env, node, parties, jobs, control, dataDirectory, buyerStore: buyer.durableStoreDir, input: buyer.input, buyerConfig: buyer.configPath, kitInput, directory, passphraseFd, channel, describe, asked,
       sellerAsked: holds.asked, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, history: async () => node.history(),
       /** Starts the seller and waits until it listens. With `listen: false` it returns at once. `config` replaces members of its input. */
-      async startKit({ holdDelivery = false, listen = true, guard = "testnet-tp1", seam = true, trust = true, config = {} } = {}) {
+      async startKit({ holdDelivery = false, pauseAt, listen = true, guard = "testnet-tp1", seam = true, trust = true, config = {} } = {}) {
         const kitConfig = join(directory, "kit-" + (launches + 1) + ".json");
         writeFileSync(kitConfig, JSON.stringify({ ...kitInput, ...config }), { mode: 0o600, flag: "wx" });
         const guardUrl = pathToFileURL(join(sellerRoot, "src/kit-operation-guard.mjs")).href;
-        const { path, signerFile } = preload("kit", { holdDelivery }, [
+        const { path, signerFile } = preload("kit", { holdDelivery, pauseAt }, [
           "import { engageFixtureDeploymentSeam } from " + JSON.stringify(helper("fixture-deployment-seam.mjs")) + ";",
           "import { registerKitGuardFixture } from " + JSON.stringify(helper("kit-guard-fixture-register.mjs")) + ";",
           ...seam ? ["engageFixtureDeploymentSeam({ kit: " + JSON.stringify(sellerRoot) + " });"] : [],
@@ -209,12 +212,16 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
         return kit = child;
       },
       /** Starts the installed driver on the buyer's one store, passphrase descriptor and approval channel. */
-      startClient({ holdDelivery = false, pauseAt, input = buyer.input, trust = true, passphrase = passphraseFd } = {}) {
-        const { path, signerFile } = preload("client", { sellerOrigin: SELLER_ORIGIN, kitUrl: kit?.report.url, holdDelivery, pauseAt });
-        return track("client", signerFile, start => runDriverChild({ nodeBinary: process.execPath, driverPath: join(clientCwd, driver), configPath: buyer.configPath, input,
+      startClient({ holdDelivery = false, pauseAt, connectionChange, input = buyer.input, trust = true, passphrase = passphraseFd } = {}) {
+        const { path, signerFile, requestFile } = preload("client", { sellerOrigin: SELLER_ORIGIN, kitUrl: kit?.report.url, holdDelivery, pauseAt, connectionChange });
+        const child = track("client", signerFile, start => runDriverChild({ nodeBinary: process.execPath, driverPath: join(clientCwd, driver), configPath: buyer.configPath, input,
           passphraseFd: passphrase, approvalChannel: channel, cwd: clientCwd, env: envOf(trust), seconds: CHILD_SECONDS, start: start(path) }));
+        return Object.assign(child, { lastRequest: () => JSON.parse(readFileSync(requestFile, "utf8")) });
       },
       runClient: options => h.startClient(options).finished,
+      /** Delivers a request a client has sent once more to the seller that runs now, byte for byte. */
+      deliverAgain: request => connector({ sellerOrigin: SELLER_ORIGIN, kitUrl: kit.report.url, control: async () => {} }, Error)
+        .send({ ...request, deadlineMs: BARRIER_WAIT_MS, maxResponseBytes: 1 << 20, maxResponseHeaderBytes: 1 << 16 }),
       /** Reads the published Listing with the release tools' reader. `changes` replaces members of its input. */
       async readListing(changes = {}) {
         const { listingId, endpoint } = buyer.input.listing, input = { listingId, publicOrigin: endpoint, pinnedIdentity: buyer.input.pinnedIdentity, ...changes };

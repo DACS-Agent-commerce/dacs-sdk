@@ -26,6 +26,15 @@ export const FULL_CASES = Object.freeze({ "two-process.test.mjs": Object.freeze(
   "run-records": "every record says fixture, only a run with every case is full, and a missing, skipped, failed or contradicting file, case, result or cleanup fails the run",
   "run-deadline": "the runner stops a stalled case at the whole-run deadline and not a millisecond earlier, publishes only failed records after its cleanup, and a runner without that stop is caught from outside",
   "frozen-graphs": "install graphs taken from a candidate's own receipts match, and one changed graph is refused before anything starts",
+}), "two-process-cuts.test.mjs": Object.freeze({
+  "commitment-cut": "a seller stopped after its commitment executed starts again on its own files and commits nothing twice when the same request arrives again; it refuses to start while its last holder may still run or without the journal of its writes",
+  "agreement-answer-cuts": "a buyer stopped after its Agreement executed, and again with the seller's delivery answer in hand, completes the purchase with every effect once; it does no work while the last holder of its journal may still run",
+  "payment-delivery-cuts": "a buyer stopped after its payment executed and a seller stopped with its delivery answer unsent complete the purchase with one payment, and the seller gives the stored answer again",
+  "dispatch-cut": "a buyer stopped before its payment left only reads after each restart and pays nothing",
+  "unknown-payment": "a payment whose outcome the node does not tell stays pending over two restarts, is never sent again, and nothing is delivered for it",
+  "chain-flip": "each side refuses a node that answers another chain identity before it opens its wallet or signs, and the seller does so before it listens",
+  "connection-change-held": "a payment whose connection changes right after its signature is held and never sent",
+  "connection-change-fenced": "a change of the connection waits for the fence of a signed payment, which is sent once, and the restarted buyer completes the purchase",
 }) });
 /** The cases a Node version other than the release's own registers. */
 export const IMPORT_CASES = Object.freeze(["fresh-install"]);
