@@ -98,6 +98,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/fixture-settlement.mjs': { effect: {  }, pure: ['createFixtureSettlement'] },
   'src/dacs/host-ownership.mjs': { effect: {}, pure: ['createHostOwnership', 'hostStartUnsettled'] },
   'src/dacs/host-start-options.mjs': { effect: {}, pure: ['admitCapabilityNames', 'admitFinalizedCapabilities', 'admitStartOptions', 'connectionIdentityObserver', 'newOrdersUntilOption', 'productionPaymentPairOptionError'] },
+  'src/dacs/inline-delivery.mjs': { effect: {}, pure: ['inlineDeliverySizeProblem'] },
   'src/dacs/host-stages.mjs': { effect: {}, pure: ['openSellerStages'] },
   'src/dacs/kit-data-format.mjs': { effect: {  }, pure: ['assertKitDataFormat', 'kitFormatRefusal'] },
   'src/dacs/listing.mjs': { effect: {  }, pure: ['assertListingFitsStorage', 'attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle', 'canonicalize', 'contentHash', 'identityBundleAtSignedSize', 'isReportableTitle', 'listingSigningMessage', 'logicalListingAddress', 'normalizeDemAmount', 'purchaseSupport', 'signedListingBytes', 'utf8', 'validateListing', 'verifyComponent'] },

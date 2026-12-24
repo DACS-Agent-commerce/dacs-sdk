@@ -34,8 +34,8 @@ export function presentationFor(presenter, nonce, at) {
 }
 
 // `admissionStopped` is the stop check of the world's admission transaction (never stopped by default); the route's own is `state.stop`.
-export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, admissionStopped = () => false } = {}) {
-  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles });
+export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
+  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles, expectedSizeBytes });
   const { state, calls, agent, buyer, seller, other } = w;
   const now = () => state.time;
   state.mono = 0;
@@ -210,10 +210,10 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
    * A fresh host on this world's store and journal files, as after a restart: this host's store and journal are closed, its in-memory work is
    * gone, and the new world starts at this one's wall clock with a new store generation.
    */
-  const restartHost = async ({ admissionStopped: nextStopped } = {}) => {
+  const restartHost = async ({ admissionStopped: nextStopped, expectedSizeBytes: nextSize = expectedSizeBytes } = {}) => {
     w.store.close();
     journal.close?.();
-    const next = await contextWireWorld(t, { requireDelegation, storeOptions, resume: { directory: w.directory, generation: state.generation }, admissionStopped: nextStopped });
+    const next = await contextWireWorld(t, { requireDelegation, storeOptions, resume: { directory: w.directory, generation: state.generation }, expectedSizeBytes: nextSize, admissionStopped: nextStopped });
     next.state.time = state.time;
     return next;
   };

@@ -8,13 +8,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { causeOf } from './helpers/refusal-body.mjs';
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, admitPreAgreementRequest, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { sellerContextChallengeScope, SellerTransportError, sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from '../src/dacs/agreement-context-consumer.mjs';
 import { createDemDeliveryContext, demDeliveryContextHost, resolveDemDeliverySellerContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
 import { DEM_RAIL, purchaseSupport } from '../src/dacs/listing.mjs';
 import { createContextAttempt } from '../src/dacs/seller-context-attempt.mjs';
 import { createSellerContextRecords } from '../src/dacs/seller-context-route.mjs';
-import { SellerTransportError, sellerContextScopeHash } from '../src/dacs/seller-transport-auth.mjs';
+import { openWireRequest } from '../src/dacs/seller-wire-requests.mjs';
 import { createDevnetDemoAgreementContextProvider } from '../src/devnet-demo/agreement-context.mjs';
 import * as guard from '../src/kit-operation-guard.mjs';
 import { SellerAgentError, createSellerAgent } from '../src/dacs/seller-agent.mjs';
@@ -374,6 +375,65 @@ const refusedWith = async (w, options, expected) => {
   assert.deepEqual(summary(answer), expected);
   return { request, answer };
 };
+
+const EXPECTED_SIZE_REASON = 'unsupported Listing: inline storage delivery requires expectedSizeBytes equal to 209 or between 214 and 16384';
+
+// Seeds an already-accepted presentation and admission row on `w` (as an earlier run before the early size check could leave).
+async function seedAcceptedContext(w, request, { complete = false } = {}) {
+  const challengeScopeHash = sellerContextScopeHash(sellerContextChallengeScope(request.scope));
+  const presentationHash = sha256Hex(canonicalize(request.bundle));
+  const attempt = w.challenges().attempt({ path: 'context', nonce: request.nonce, jobId: request.scope.jobId, buyer: request.scope.buyer, challengeScopeHash, presentationHash });
+  assert.equal(attempt.kind, 'owner');
+  const admittedSession = await w.agent.admitSessionPresentation({ jobId: request.scope.jobId, bundle: request.bundle, nonce: request.nonce });
+  await w.admission.begin({ jobId: request.scope.jobId, buyer: request.scope.buyer, seller: w.seller.claim, listingPin: w.pin,
+    contextScopeHash: sellerContextScopeHash(request.scope), nonce: request.nonce, presentationHash, owner: attempt.owner,
+    sellerBundlePresentedBy: w.seller.claim, delegationExpiresAt: null, purchaseProfile: w.wire.binding.profile,
+    accepted: { buyerBundleText: canonicalize(request.bundle), buyerBundleHash: identityBundleHash(request.bundle), admission: admittedSession,
+      firstAdmission: { challengeExpiresAt: w.challengeOf(request.nonce).expiresAt, generatedAt: request.scope.generatedAt, checkedAt: T0 } } });
+  if (!complete) return null;
+  const rawBody = Buffer.from(request.text, 'utf8');
+  const opened = await openWireRequest(w.wire, request.header, () => {});
+  const admitted = await admitPreAgreementRequest(opened, { route: 'context', binding: w.wire.binding, local: w.wire.local(),
+    purchaseProfile: w.wire.tuple(request.scope.jobId), seller: w.seller.claim, listingPin: w.pin, method: 'POST',
+    path: DACS_SELLER_HTTP_PATHS.context, rawBody, now: T0, requireDelegation: w.wire.requireDelegation, ready: true, requestJournal: w.wire.journal,
+    retained: { jobId: request.scope.jobId, agreementHash: sellerContextScopeHash(request.scope), buyer: request.scope.buyer, seller: w.seller.claim, accepted: true } });
+  const capability = await w.admission.reserveContext(request.scope.jobId, (jobLease) => w.coordinator.reserveCoordinated({
+    checked: admitted, payload: opened.payload, route: opened.payload.path, operationId: wireOperationId(opened.payload),
+    paymentTx: null, keepProfile: w.wire.binding.profile, retainedWork: false }, { jobLease }));
+  const answer = w.presentAnswer(request.body);
+  const outcome = { status: 200, text: JSON.stringify(answer) };
+  await w.admission.jobEffectMutex(request.scope.jobId).run((jobLease) => capability.complete(outcome, { jobLease }));
+  return outcome;
+}
+
+test('unusable inline delivery sizes refuse at context before consuming the challenge or starting any Vet write, while completed answers still replay and unfinished accepted attempts start no new Vet', async (t) => {
+  for (const [label, expectedSizeBytes] of [['no size', undefined], ['too small', 208], ['impossible size', 210], ['too large', 16385]]) {
+    const w = await contextWireWorld(t, { expectedSizeBytes });
+    const { request, answer } = await refusedWith(w, {}, [409, 'unsupported_inline_delivery']);
+    assert.equal(answer.body.message, EXPECTED_SIZE_REASON, label);
+    assertConsumedNothing(w, request.nonce);
+    assert.deepEqual([w.counts.vetWrites, w.counts.resolves, w.counts.agreementSignatures], [0, 0, 0], label);
+  }
+  // A context answer already completed before the check still replays unchanged via passive readback.
+  const completedWorld = await contextWireWorld(t, { expectedSizeBytes: undefined });
+  const completedRequest = await completedWorld.startContext();
+  const storedOutcome = await seedAcceptedContext(completedWorld, completedRequest, { complete: true });
+  const replay = await completedWorld.post(completedRequest);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.text, storedOutcome.text);
+  assert.equal(completedWorld.counts.readbacks, 1);
+  assert.deepEqual([completedWorld.counts.vetWrites, completedWorld.counts.resolves], [0, 0]);
+  // An accepted attempt that did not finish starts no new Vet write and leaves its row for the sweep.
+  const unfinishedWorld = await contextWireWorld(t, { expectedSizeBytes: undefined });
+  const unfinishedRequest = await unfinishedWorld.startContext();
+  await seedAcceptedContext(unfinishedWorld, unfinishedRequest, { complete: false });
+  assert.equal(unfinishedWorld.rowOf().state, 'admitted');
+  const retried = await unfinishedWorld.post(unfinishedRequest);
+  assert.deepEqual(summary(retried), [409, 'unsupported_inline_delivery']);
+  assert.equal(retried.body.message, EXPECTED_SIZE_REASON);
+  assert.deepEqual([unfinishedWorld.counts.vetWrites, unfinishedWorld.counts.resolves, unfinishedWorld.counts.resumables], [0, 0, 0]);
+  assert.equal(unfinishedWorld.rowOf().state, 'admitted');
+});
 
 test('one first admission makes exactly one validation, one hold, one counted start, two Vet writes and one completed outcome, and leaves no open hold', async (t) => {
   const w = await contextWireWorld(t), request = await w.startContext();
