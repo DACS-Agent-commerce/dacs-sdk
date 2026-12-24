@@ -12,7 +12,8 @@ import { createSignerReservations } from '../../src/wallet/signer-reservation.mj
 const { network, chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
 const ENDPOINT = 'https://node.test/', NETWORK_FEE = 1, RPC_FEE = 1, OS_PER_DEM = 1_000_000_000n;
 const key = createPrivateKey({ key: Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.alloc(32, 21)]), format: 'der', type: 'pkcs8' });
-const signText = text => `0x${sign(null, Buffer.from(text), key).toString('hex')}`;
+/** The wallet's ed25519 signature over `text`, as 0x hex. */
+export const signText = text => `0x${sign(null, Buffer.from(text), key).toString('hex')}`;
 const digest = text => createHash('sha256').update(text).digest('hex');
 
 /** The trusted pins of the scripted chain, and the wallet's address and claim on it. */
@@ -27,7 +28,7 @@ export const logicalAddressOf = transaction => transaction.content.data[1].metad
 
 /** The shared rule-enforcing test chain configured for this wallet's address and fee schedule. */
 export function evidenceChain({ head = 100, rule = 'new', room10 = rule !== 'old', notFoundMode = '400', expiredMode = 'fail' } = {}) {
-  return createReferenceBlockNode({ head, rule, room10, notFoundMode, expiredMode, networkFee: NETWORK_FEE, rpcFee: RPC_FEE, address });
+  return createReferenceBlockNode({ head, rule, room10, notFoundMode, expiredMode, networkFee: NETWORK_FEE, rpcFee: RPC_FEE, address, signHex: signText });
 }
 
 /** A journal in memory with the durable journal's interface; every value is stored as a copy. */

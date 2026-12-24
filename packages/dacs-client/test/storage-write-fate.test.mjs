@@ -38,7 +38,7 @@ function node(change = {}) {
     if (message === 'getBlockByNumber') blocksRead.push(data.blockNumber);
     return state.replies[message]?.(data) ?? answers[message](data);
   };
-  return { state, asked, blocksRead, reads: { call, connection: async () => next(state.connections), transactionAt: async () => state.history, failedMatches: () => state.failedMatches,
+  return { state, asked, blocksRead, reads: { call, connection: async () => next(state.connections), transactionAt: async () => state.history, failedMatches: () => state.failedMatches, provenContent: async transaction => transaction.content,
     ...(state.qualifiedBuild !== undefined ? { qualifiedBuild: state.qualifiedBuild } : {}) } };
 }
 const prove = ({ reads }, change = {}) => proveNeverExecuted({ hash: HASH, nonce: NONCE, create: CREATE, closingBlock: CLOSING_BLOCK, address: ADDRESS, pins: PINS, reads, signal: new AbortController().signal, ...change });

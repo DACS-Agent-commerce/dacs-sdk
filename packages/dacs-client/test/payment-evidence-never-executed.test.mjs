@@ -12,7 +12,8 @@ import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { JOB_IDS } from './helpers/native-create-world.mjs';
-import { address, causeText, evidenceAdapter, evidenceChain, evidenceOf, memoryJournal, pins } from './helpers/evidence-write-chain.mjs';
+import { address, causeText, evidenceAdapter, evidenceChain, evidenceOf, memoryJournal, pins, signText } from './helpers/evidence-write-chain.mjs';
+import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // Signed at block 100: eligible to close at block 111 (11 blocks past signing), and proven never-executed at 127 (16 blocks past closing).
 const REFERENCE = 100, CLOSE_AT = 111, OVER = 127;
@@ -131,6 +132,42 @@ test('a write whose number another transaction used is over at once, names that 
   r.chain.reply = () => {};
   assert.deepEqual(await r.state(), { state: 'never-executed', numberUsedBy: other, sameLogicalAddress: false });
   assert.deepEqual([(await r.wallet.reservation()).floor, (await r.sign('a')).nonce], [r.kept.nonce + 1, r.kept.nonce + 1]);
+});
+
+/** What the node shows for another transaction at the number of the held write, by name, that does not prove who used the number. */
+const UNPROVEN = {
+  'a hash that its content does not have': tx => ({ ...tx, hash: 'b'.repeat(64), signature: { type: 'ed25519', data: signText('b'.repeat(64)) } }),
+  'a signature the wallet did not make': tx => ({ ...tx, signature: { type: 'ed25519', data: `0x${'7'.repeat(128)}` } }),
+  'a true transaction shown with another recipient': tx => ({ ...tx, content: { ...tx.content, to: `0x${'6'.repeat(64)}` } }),
+  'a true transaction of the next number shown at this one': ({ content }) => {
+    const tx = signedTransaction({ ...content, nonce: content.nonce + 1 }, signText);
+    return { ...tx, content };
+  },
+};
+/** Puts a payment of the wallet at the number of the held write into the next block, shown as `shown` makes it, and returns its hash. */
+function numberUsed({ chain, kept }, shown = tx => tx) {
+  const tx = shown(signedTransaction(nativePaymentContent({ from: address, to: `0x${'5'.repeat(64)}`, amount: '1', nonce: kept.nonce, timestamp: 1_793_102_400_000 }), signText));
+  chain.later();
+  chain.number = kept.nonce;
+  chain.record(tx, 'confirmed');
+  return tx.hash;
+}
+for (const [title, shown] of Object.entries(UNPROVEN)) {
+  test(`a number used by ${title} proves nothing: the write stays held and nothing is signed`, async () => {
+    const r = await signedOnce({ before: dropped });
+    numberUsed(r, shown);
+    r.chain.head = OVER;
+    assert.deepEqual(await r.state(), PENDING);
+    assert.match(causeText(r.wallet.causes.at(-1)), /the content of the other transaction is not proven/);
+    assert.equal(await outcome(r.sign('b')), 'signer_lane_busy');
+    assert.deepEqual([(await r.wallet.reservation()).active.signed.txHash, r.counts(), settlements(r.wallet, 'released')], [r.kept.txHash, { signatures: 1, sends: 1 }, 0]);
+  });
+}
+
+test('a number used by a payment the wallet truly signed ends the write, and the next one is signed at the next number', async () => {
+  const r = await signedOnce({ before: dropped }), other = numberUsed(r);
+  assert.deepEqual(await r.state(), { state: 'never-executed', numberUsedBy: other, sameLogicalAddress: false });
+  assert.deepEqual([(await r.wallet.reservation()).active, (await r.sign('b')).nonce, settlements(r.wallet, 'released')], [null, r.kept.nonce + 1, 1]);
 });
 
 /** The account number the signed transaction `hash` is proven to have used by its own content and signature, or null. */

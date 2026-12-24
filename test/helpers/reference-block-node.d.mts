@@ -8,6 +8,7 @@ export interface ReferenceBlockNodeOptions {
   networkFee?: number;
   rpcFee?: number;
   address?: string;
+  signHex?: (text: string) => string;
 }
 
 export interface MakeBlockResult {

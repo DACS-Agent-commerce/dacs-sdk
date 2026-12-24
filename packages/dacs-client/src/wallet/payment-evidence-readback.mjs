@@ -10,6 +10,7 @@ import { rpcEnvelope, storageWriteIdentityMatches } from '../devnet-demo/storage
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { hasKeys } from './payload-helpers.mjs';
 import { FATE_UNPROVEN, includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
+import { provenUsedNumberContent } from './used-number-proof.mjs';
 
 /** The chain answers that it has not seen the hash. */
 export const NOT_EXECUTED = 'transaction_not_executed';
@@ -126,6 +127,12 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     connection: async () => (await owner.getContext()).connectionId,
     transactionAt: (nonce, signal) => chainReader.findTransferAtNonce(signer, nonce, { ...NUMBER_SEARCH, signal }),
     failedMatches: record => failedMatches(record, tx),
+    provenContent: (transaction, hash, blockNumber, signal) => provenUsedNumberContent({ transaction, hash, address: signer, pins, rows: [], blockNumber,
+      readNetworkInfo: async () => {
+        const info = await nodeRead('getNetworkInfo', {}, signal);
+        signatureDomainLatch.observe(info);
+        return info;
+      } }),
     ...(typeof readQualifiedBuild === 'function' ? { qualifiedBuild: signal => readQualifiedBuild({ signal }) } : {}),
   });
   // Whether the node shows a confirmed-block failed record of these exact signed bytes.

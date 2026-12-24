@@ -11,7 +11,7 @@
 // nothing) or dropped (`expiredMode`), and at most one transaction executes per account number. Supports both 400 and 404 not-found forms.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { nodeStorageAnswer, nodeTransactionAnswer } from './node-transaction-answer.mjs';
+import { nativePaymentContent, nodeStorageAnswer, nodeTransactionAnswer, signedTransaction } from './node-transaction-answer.mjs';
 
 const RECORDED_OLD_NETWORK_INFO = JSON.parse(
   readFileSync(new URL('../../packages/dacs-seller/test/fixtures/testnet-network-info.json', import.meta.url), 'utf8'),
@@ -34,7 +34,8 @@ const logicalAddressOf = (transaction) => transaction?.content?.data?.[1]?.metad
  * - `expiredMode`: `'fail'` (list expired writes as failed up to `5 * ROOM` blocks) or `'drop'` (drop expired writes), default `'fail'`;
  * - `failedState`: status state reported for a failed record (`'failed'` or `'included'`), default `'failed'`;
  * - `networkFee`, `rpcFee`: whole-DEM fees answered by `getNetworkParameters` (default 1 each);
- * - `address`: default wallet address for `spend()` and single-account `number` access.
+ * - `address`: default wallet address for `spend()` and single-account `number` access;
+ * - `signHex`: signs a text with the ed25519 key of `address` and returns 0x hex; `spend()` needs it.
  */
 export function createReferenceBlockNode({
   head = 100,
@@ -46,6 +47,7 @@ export function createReferenceBlockNode({
   networkFee = 1,
   rpcFee = 1,
   address = `0x${'0'.repeat(64)}`,
+  signHex = () => { throw new Error('TEST-spend() needs signHex'); },
 } = {}) {
   const records = new Map();
   const sent = new Map();
@@ -164,29 +166,17 @@ export function createReferenceBlockNode({
       setNonceOf(sender, transaction.content.nonce);
       chain.record(transaction, 'confirmed', chain.head);
     },
+    /**
+     * Forges one block with another transaction of `address`, truly signed with `signHex`, and returns its hash: a native payment at
+     * the next account number, with the members of `content` in place of its own.
+     */
     spend(content = {}) {
-      const sender = String(content.from ?? defaultAccount).toLowerCase();
-      const nextNonce = nonceOf(sender) + 1;
+      const nextNonce = nonceOf(defaultAccount) + 1;
       chain.head += 1;
       if (epoch > 0) blockEpochs.set(chain.head, epoch);
-      setNonceOf(sender, nextNonce);
-      const transaction = {
-        hash: digest(`TEST-other-${sender}-${nextNonce}`),
-        signature: field('7', 64),
-        content: {
-          type: 'native',
-          from: sender,
-          from_ed25519_address: sender,
-          to: `0x${'5'.repeat(64)}`,
-          amount: 1,
-          nonce: nextNonce,
-          timestamp: chain.head,
-          transaction_fee: {},
-          data: ['native', {}],
-          gcr_edits: [{ type: 'nonce', operation: 'add', account: sender, amount: 1, isRollback: false }],
-          ...content,
-        },
-      };
+      setNonceOf(defaultAccount, nextNonce);
+      const payment = nativePaymentContent({ from: defaultAccount, to: `0x${'5'.repeat(64)}`, amount: '1', nonce: nextNonce, timestamp: chain.head });
+      const transaction = signedTransaction({ ...payment, ...content }, signHex);
       chain.record(transaction, 'confirmed', chain.head);
       return transaction.hash;
     },

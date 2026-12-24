@@ -7,7 +7,9 @@
 // ways a CREATE ends:
 //   used      the transaction that used it is looked up in the account's
 //             history and then proven by its status, body and block
-//             (`numberUsedBy`). The node executes one transaction per number,
+//             (`numberUsedBy`). Its content counts only as the caller proved
+//             it: rebuilt to exactly its hash and signed by the account in the
+//             form of its block. The node executes one transaction per number,
 //             so the CREATE is over. A history that does not show the
 //             transaction, or that shows the CREATE itself, is no proof.
 //   unused    after the caller marks the signed bytes closed under the signer
@@ -104,7 +106,13 @@ export interface StorageWriteFateReads {
   connection(): Promise<unknown>;
   transactionAt(nonce: number, signal: AbortSignal): Promise<StorageWriteTransactionAtResult | null | undefined>;
   failedMatches(record: Record<string, unknown>): boolean;
-  qualifiedBuild?: (signal: AbortSignal) => Promise<StorageWriteQualifiedBuild | null | undefined>;
+  /**
+   * The signed content of the transaction `hash` in block `blockNumber`, proven from the node's `getTxByHash` answer `transaction`:
+   * rebuilt to exactly that hash and signed by the account in the signature form of that block. Null when it is not proven. Without
+   * this read no used account number is proven.
+   */
+  provenContent?: (transaction: Record<string, unknown>, hash: string, blockNumber: number, signal: AbortSignal) => Promise<Record<string, unknown> | null>;
+  qualifiedBuild?:(signal: AbortSignal) => Promise<StorageWriteQualifiedBuild | null | undefined>;
 }
 
 export interface StorageWriteClosingBlock {
@@ -361,10 +369,14 @@ export async function proveNeverExecuted({
     }
     const status = await answered("getTransactionStatus", { hash: found.hash });
     const body = await answered("getTxByHash", { hash: found.hash });
+    if (!isRecord(status) || !isNonNegativeBlockNumber(status.blockNumber) || !isRecord(body)) {
+      throw unproven("the other transaction is not shown to have used the number");
+    }
+    const content = await reads.provenContent?.(body, found.hash, status.blockNumber, signal);
+    signal.throwIfAborted();
+    if (!isRecord(content)) throw unproven("the content of the other transaction is not proven");
     if (
-      !usedAccountNumber({ hash: found.hash, status, body, address, nonce, pins }) ||
-      !isRecord(status) ||
-      !isNonNegativeBlockNumber(status.blockNumber) ||
+      !usedAccountNumber({ hash: found.hash, status, body: { ...body, content }, address, nonce, pins }) ||
       !includedInBlock(
         await answered("getBlockByNumber", { blockNumber: status.blockNumber }),
         found.hash,
@@ -374,7 +386,6 @@ export async function proveNeverExecuted({
       throw unproven("the other transaction is not shown to have used the number");
     }
     await assertOver(status.blockNumber);
-    const content = isRecord(body) ? body.content : undefined;
     return {
       numberUsedBy: found.hash,
       sameLogicalAddress: writesSameLogicalAddress(content, create),

@@ -51,6 +51,10 @@ function scriptedNode(overrides: Record<string, unknown> = {}) {
     failedMatches: true,
     qualifiedBuild: undefined as ((signal: AbortSignal) => Promise<{ commit: string; connectionGeneration: unknown } | null | undefined>) | undefined,
     replies: {} as Record<string, (data: Record<string, unknown>) => unknown>,
+    // What the caller proves of the other transaction; by default the content the node shows.
+    proven: ((transaction) => transaction.content as Record<string, unknown>) as
+      | ((transaction: Record<string, unknown>) => Record<string, unknown> | null)
+      | undefined,
     other: {
       status: { state: "included", blockNumber: 104 },
       body: {
@@ -92,13 +96,25 @@ function scriptedNode(overrides: Record<string, unknown> = {}) {
     asked.push(message);
     return state.replies[message]?.(data) ?? answers[message]!(data);
   };
+  const { proven } = state;
+  const provenFor: unknown[][] = [];
   return {
     asked,
+    provenFor,
+    other: state.other,
     reads: {
       call,
       connection: async () => next(state.connections),
       transactionAt: async () => state.history,
       failedMatches: () => state.failedMatches,
+      ...(proven !== undefined
+        ? {
+            provenContent: async (transaction: Record<string, unknown>, hash: string, blockNumber: number) => {
+              provenFor.push([transaction.hash, hash, blockNumber]);
+              return proven(transaction);
+            },
+          }
+        : {}),
       ...(state.qualifiedBuild !== undefined ? { qualifiedBuild: state.qualifiedBuild } : {}),
     },
   };
@@ -220,6 +236,50 @@ describe("shared storage-write fate proof module", () => {
       sameLogicalAddress: false,
     });
     expect(node.asked).not.toContain("getNetworkInfo");
+  });
+
+  it("takes the content of the transaction that used the number only as the caller proved it", async () => {
+    const { other } = scriptedNode();
+    const { content } = other.body;
+    const used = (proven: unknown, shown: Record<string, unknown> = {}) =>
+      scriptedNode({
+        numbers: [NONCE],
+        history: { status: "found", hash: OTHER },
+        listed: { 104: [OTHER] },
+        other: { ...other, body: { ...other.body, content: { ...content, ...shown } } },
+        proven,
+      });
+    const prove = (node: ReturnType<typeof scriptedNode>) =>
+      substrate.proveNeverExecuted({
+        hash: HASH,
+        nonce: NONCE,
+        create: CREATE,
+        closingBlock: null,
+        address: ADDRESS,
+        pins: PINS,
+        reads: node.reads,
+        signal: new AbortController().signal,
+      });
+
+    // The answer alone would show the number used; without the caller's proof of its content it proves nothing.
+    for (const unproved of [undefined, () => null]) {
+      await expect(prove(used(unproved))).rejects.toMatchObject({
+        code: substrate.FATE_UNPROVEN,
+        cause: { message: "the content of the other transaction is not proven" },
+      });
+    }
+    for (const proven of [{ nonce: String(NONCE + 1) }, { from: `0x${"9".repeat(64)}` }, { gcr_edits: [] }]) {
+      await expect(prove(used(() => ({ ...content, ...proven })))).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+
+    // What the transaction is for is read from the proven content, not from the answer.
+    const node = used(() => ({ ...content, type: "storageProgram", to: CREATE.storageAddress, data: ["storageProgram", { programName: "TEST-other" }] }));
+    await expect(prove(node)).resolves.toEqual({ numberUsedBy: OTHER, sameLogicalAddress: true });
+    expect(node.provenFor).toEqual([[OTHER, OTHER, 104]]);
+    await expect(prove(used(() => content, { nonce: "77", type: "storageProgram", data: [] }))).resolves.toEqual({
+      numberUsedBy: OTHER,
+      sameLogicalAddress: false,
+    });
   });
 
   it("validates RPC envelopes, nonces, and searched-through absence via the shared reply helpers", () => {

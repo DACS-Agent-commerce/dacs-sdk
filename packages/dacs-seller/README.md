@@ -2234,8 +2234,8 @@ the full proof the wallet stays held and `reason` says why; no command skips the
 
 A payment record is replaced more often. The chain accepts a signed write only for a few blocks. Once it has
 passed them and a margin, the seller reads those blocks. If the record was not carried out and its account
-number is still unused, or if another transaction used that number, the seller signs the record again on the
-order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
+number is still unused, or if another transaction that the wallet provably signed used that number, the seller
+signs the record again on the order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
 free for other orders. A refusal by the node or the time that passed is no proof: without a clear answer from
 the chain the record stays held. A record is signed again at most three times. After that, the payment answer
 has `anchorError.code: "payment_evidence_person_required"`, and nothing more is signed for that order: check
