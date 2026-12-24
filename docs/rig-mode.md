@@ -7,7 +7,13 @@ It says nothing about the deployed TP-1 build, its operators, its stewards, main
 ## Current scope
 
 The SDK generates, verifies, and binds a signed version 4 rig profile to an async scope through `@kynesyslabs/dacs/rig`.
-Network reads, client wallet operations, seller commands, and purchase drivers do not read the rig scope and continue to use the approved TP-1 pins.
+
+The following core and client read paths resolve the active rig profile on every call and use its pins instead of TP-1:
+
+- Core wire and validation: `selectedNodeEndpoint`, `bindTp1Profile` and `assertTp1Binding` (bindings are scoped to the profile that created them), `isPublicEndpoint` and `isListingPublicEndpoint` (exact `sellerOrigins` matching), `selectedInclusionCheck` and `selectedDirectoryPolicy` in `@kynesyslabs/dacs/listing/read-only`, `observePayDemTransferCore` (status envelope and committed inclusion checks), and network-stamped storage reads and writes in the wire request journal and filesystem seller receipt store.
+- Client read paths: `util/network-selection`, `util/node-read-envelope`, `wallet/chain-identity-read`, `wallet/node-observer`, `wallet/approved-record-pins`, `wallet/authority-reader`, `wallet/node-address-balance`, `dacs/network-binding`, `dacs/verification`, `dacs/chain`, `dacs/directory`, `dacs/seller-http`, `dacs/seller-https-connector`, `dacs/commit-on-signature`, `dacs/seller-session-lifecycle`, `host/enrollment-proof`, `host/buyer-enrollment`, `host/verified-enrollment-reader`, and `listing/read-only-verifier`.
+
+Transaction building, signing, broadcasting, wallet write transports (`devnet-native-transport`, `node-wallet-session`, `sdk-provider`, `durable-journal`, `paid-approval`, `node-payment-evidence-adapter`, `rails/payDem`), the seller package (`@kynesyslabs/dacs-seller`), and purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
 
 Nothing enables rig mode by default.
 There is no environment switch, default profile path, hostname rule, or node reply that turns it on.
@@ -89,8 +95,8 @@ Import the explicit selector from `@kynesyslabs/dacs/rig`:
 
 - `parseRigProfile(bytes, now, operator)` verifies canonical JSON bytes (at most 64 KiB, strict UTF-8, no BOM, JCS-canonical), v4 structure, operator signature, chain rules, origins, deployer build attestation, freshness (not in the future and at most 30 days old), rail steward signature, and distinct keys. It returns a deeply frozen `RigProfile` without entering a scope.
 - `loadRigProfile(path, pins?)` reads an absolute non-symlink regular file, verifies it against `DACS_RIG_OPERATOR_PUBLIC_KEY`, and optionally checks independent `RigProfilePins` (`hash` and a fresh `getNetworkInfo` signature domain and activation height).
-- `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Once `run` has settled, code outside has no scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. Work that `run` starts and does not await keeps the scope after `run` has settled, so await everything `run` starts. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
-- `withRigRecovery(path, run, stderr?, pins?)` enters a read-only scope that retains every check except the 30-day maximum age. Calling `assertRigWrite()` inside recovery mode throws `read_only`.
+- `withRigProfile(path, run, stderr?, pins?)` verifies the profile, writes a warning line with its SHA-256 digest to `stderr`, and runs `run` inside an isolated `AsyncLocalStorage` scope. Once `run` has settled, code outside has no scope; concurrent scopes do not see each other; async tasks started inside inherit their parent scope. When `run` settles, the scope closes for new writes (late unawaited saves are refused) and waits for any tracked in-flight store write to finish before resolving. Nesting a different profile throws `profile_mismatch`, and entering write mode inside recovery mode throws `read_only`.
+- `withRigRecovery(path, run, stderr?, pins?)` enters a read-only scope that retains every check except the 30-day maximum age. Read-only inspection of the wire request journal and filesystem seller receipt store verifies network stamps without writing; write operations and `assertRigWrite()` throw `read_only`.
 - `stampEvidence(record)`, `readEvidence(record)`, and `networkStamp()` separate local records by network. Outside a rig scope, records stay unstamped and any `networkProfile` field is refused. Inside a rig scope, records carry `{ kind: "rig", hash }` and records from TP-1 or a different profile hash are refused with `network_profile_mismatch`.
 
 The ordinary wire entry point `@kynesyslabs/dacs/wire` exports only the read-only `selectedRig()` lookup and never exposes the scope writer.
