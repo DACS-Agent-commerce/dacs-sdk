@@ -17,7 +17,7 @@ import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { fetchBoundedJson } from '../util/http.mjs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
-import { assertNoCallerSignatureDomain, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
+import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
 import { STORAGE_HISTORY_PAGE_BYTES, findStorageCreateHash } from './storage-create-history.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
@@ -159,6 +159,9 @@ export function demosSr2TxRef(receipt) {
  * node's own `getNetworkInfo` answer, read on each authentication: the bare hash while
  * the signature-domain fork is inactive, `demos-tx:v1:<chain id>:<hash>` once it is
  * active. An answer that cannot be read is `indeterminate` and authenticates nothing.
+ * A read or receipt check given `isKept` with its `signedProjection` (resolves whether the
+ * writer's own wallet journal keeps exactly those bytes) reads kept bytes signed over the
+ * bare hash in that form, whatever block lists them.
  *
  * With a `sourceCapability` the adapter is live. It then takes its chain identity from `binding`, the `bindTp1Profile` binding the
  * host holds, and needs `observeIdentity({ signal, timeoutMs })`, the host's connection decision on the chain identity: it resolves
@@ -405,7 +408,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     ? canonicalize(recorded) === canonicalize(sourceCapability.transportBinding)
     : sameSharedTuple(recorded, sourceCapability.transportBinding);
 
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection) {
+  // `isKept` (optional) tells whether the writer's own wallet journal keeps exactly the given `signedProjection`.
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -435,10 +439,17 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!object(signed) || !object(signed.content) || tx.hash !== txHash || !object(c) || signed.hash !== txHash
       || sha256Hex(JSON.stringify(signed.content)) !== txHash || signed.signature?.type !== 'ed25519' || !object(tx.signature) || canonicalize(tx.signature) !== canonicalize(signed.signature)
       || signed.content.from !== owner || c.from !== owner || c.from_ed25519_address !== owner) reject('invalid', 'transaction lacks the exact writer authorization');
-    if (!verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain, blockNumber: tx.blockNumber })) {
-      // A signature over the hash alone in a block of the activation window says nothing for or against the CREATE.
-      if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && verifyDemosSignature({ address: owner, message: txHash, signature: tx.signature.data })) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
-      reject('invalid', 'transaction lacks the exact writer authorization');
+    // The signature is read in the form of the including block. Bytes the writer's own journal keeps, signed over the hash alone, are read
+    // in that one form in any block.
+    const signedIn = (form, blockNumber) => verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain: form, blockNumber });
+    let signedMessage = transactionSignatureMessage(domain, txHash, tx.blockNumber);
+    if (!signedIn(domain, tx.blockNumber)) {
+      if (projected && signedIn(BARE_HASH_DOMAIN) && await isKept?.()) signedMessage = transactionSignatureMessage(BARE_HASH_DOMAIN, txHash);
+      else {
+        // Of any other CREATE, a signature over the hash alone in a block of the activation window says nothing for or against it.
+        if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && verifyDemosSignature({ address: owner, message: txHash, signature: tx.signature.data })) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');
+        reject('invalid', 'transaction lacks the exact writer authorization');
+      }
     }
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
@@ -448,7 +459,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
     const served = sourceBoundStorageComparison({ network: expectedNetwork, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected });
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx, content: served,
-      signedMessage: () => transactionSignatureMessage(domain, txHash, tx.blockNumber) });
+      signedMessage: () => signedMessage });
     if (comparison === null) rejectUnprovenBlock('executed transaction names two reference blocks');
     const signedForSource = !expectedNetwork || (signed.content.network === expectedNetwork && signed.content.chainIdentity === expectedIdentity);
     if (signedForSource && signed.content.reference_block !== undefined && !demosTransactionContentMatches(signed.content, comparison, txHash)
@@ -516,7 +527,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return signed;
   }
 
-  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, nativeAddress } = {}) {
+  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress } = {}) {
     network.assertSame();
     let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
@@ -534,7 +545,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const expectedHash = currentProjection !== undefined ? currentProjection?.hash
         : saved?.authorizationProfile === 'embedded-storage-anchor-create' ? saved.authorizationMessage
         : native.createdByTx;
-      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection);
+      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept);
     };
     let authenticated = null;
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
@@ -593,7 +604,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * or its answer does not prove the signed reference block; never throws.
    * `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection }, { onIndeterminate } = {}) {
+  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept }, { onIndeterminate } = {}) {
     try {
       return await boundedRead(async () => {
         const hash = receiptContentHash === undefined ? artifactContentHash(artifact, artifactKind) : receiptContentHash;
@@ -602,7 +613,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
         const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
+        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {

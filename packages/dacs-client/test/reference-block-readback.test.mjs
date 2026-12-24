@@ -142,16 +142,21 @@ test('a payment with the right hash and a signature its sender did not make stay
   }
 });
 
-test('the signature of a payment covers what the node\'s signature domain says for its block', async (t) => {
+/** The recorded payment as a new sender signs it: its content and hash, and its signature over the hash alone, with chain id 1 and with another one. */
+function paymentOfNewSender() {
   const sender = testSender(), { content } = signedPayment(), from = content.from;
   Object.assign(content, { from: sender.address, from_ed25519_address: sender.address });
   for (const edit of content.gcr_edits) if (edit.account === from) edit.account = sender.address;
-  const hash = sha(JSON.stringify(content)), block = recorded.reads.getTxByHash.blockNumber;
-  const forms = { hash: sender.sign(hash), domain: sender.sign(`demos-tx:v1:1:${hash}`), 'another chain': sender.sign(`demos-tx:v1:2:${hash}`) };
+  const hash = sha(JSON.stringify(content));
+  return { hash, content, forms: { hash: sender.sign(hash), domain: sender.sign(`demos-tx:v1:1:${hash}`), 'another chain': sender.sign(`demos-tx:v1:2:${hash}`) } };
+}
+
+test('the signature of a payment covers what the node\'s signature domain says for its block, or the hash alone when the wallet signed it so', async (t) => {
+  const { hash, content, forms } = paymentOfNewSender(), block = recorded.reads.getTxByHash.blockNumber;
   const inactive = { activated: false, activationHeight: null }, from_ = (activationHeight) => ({ activated: true, activationHeight });
-  for (const [name, signatureDomain, chainId, accepted] of [
-    ['inactive', inactive, 1, 'hash'], ['active from this block', from_(block), 1, 'domain'], ['active from a later block', from_(block + 1), 1, 'hash'],
-    ['active without a height', from_(null), 1, null], ['active without a chain id', from_(block), undefined, null], ['not reported', undefined, 1, null],
+  for (const [name, signatureDomain, chainId, ...accepted] of [
+    ['inactive', inactive, 1, 'hash'], ['active from this block', from_(block), 1, 'domain', 'hash'], ['active from a later block', from_(block + 1), 1, 'hash'],
+    ['active without a height', from_(null), 1], ['active without a chain id', from_(block), undefined], ['not reported', undefined, 1],
   ]) {
     for (const [form, signature] of Object.entries(forms)) {
       const signed = { hash, content, signature }, reads = structuredClone(recorded.reads);
@@ -159,11 +164,48 @@ test('the signature of a payment covers what the node\'s signature domain says f
       reads.getBlockByNumber.content.ordered_transactions = [hash];
       Object.assign(reads.getNetworkInfo, { chainId, forks: { ...reads.getNetworkInfo.forks, signatureDomain } });
       const world = await paidWorld(t, signed, reads);
-      if (form === accepted) assert.equal((await world.readback()).disposition, 'included', `${name}, signed over the ${form} form`);
+      if (accepted.includes(form)) assert.equal((await world.readback()).disposition, 'included', `${name}, signed over the ${form} form`);
       else await staysUnverified(world, `${name}, signed over the ${form} form`);
     }
   }
 });
+
+// The chain-bound form is active from block A. Blocks A to A+50 can still hold a payment signed over the hash alone.
+for (const [name, past] of [['A-1', -1], ['A', 0], ['A+49', 49], ['A+50', 50], ['A+51', 51]]) {
+  test(`a retained payment signed over the hash alone is read in that form in block ${name}, by every reader`, async (t) => {
+    const { hash, content, forms } = paymentOfNewSender(), block = recorded.reads.getTxByHash.blockNumber, signatureDomain = { activated: true, activationHeight: block - past };
+    const worldOf = async (signature) => {
+      const signed = { hash, content, signature }, reads = structuredClone(recorded.reads);
+      reads.getTxByHash = nodeTransactionAnswer(signed, { blockNumber: block });
+      reads.getBlockByNumber.content.ordered_transactions = [hash];
+      Object.assign(reads.getNetworkInfo, { chainId: 1, forks: { ...reads.getNetworkInfo.forks, signatureDomain } });
+      const world = await paidWorld(t, signed, reads);
+      return { ...world, signed, passive: () => world.capability.chainReader().observePassiveTransfer(hash) };
+    };
+    const bare = await worldOf(forms.hash);
+    assert.equal(Object.hasOwn(bare.reads.getTxByHash.content, 'reference_block'), false, 'the node returns the reference block beside the content');
+    assert.equal((await bare.passive()).status, 'included');
+    assert.equal((await bare.readback()).disposition, 'included');
+    assert.equal(await bare.pending(), null, 'the wallet is free again');
+    const purchased = await worldOf(forms.hash), purchase = sentPurchase(t, purchased, purchased.signed);
+    assert.equal(await purchase.verify(), 'verified');
+    const failed = await worldOf(forms.hash);
+    failed.reads.getTxByHash = { ...failed.reads.getTxByHash, status: 'failed' };
+    assert.deepEqual(await failed.readback(), { disposition: 'failed', hash, nonce: content.nonce, noResend: true, resolved: false });
+    for (const world of [bare, purchased, failed]) assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'nothing is signed or sent again');
+
+    // Only the retained bytes name the form. A signature of the same key in another form, in the node's answer alone, proves nothing.
+    const otherForm = await worldOf(forms.hash);
+    otherForm.reads.getTxByHash.signature = forms['another chain'];
+    await staysUnverified(otherForm, 'served over another chain id');
+    const bound = await worldOf(forms.domain);
+    if (past < 0) return staysUnverified(bound, 'signed in the chain-bound form, in a block before A');
+    bound.reads.getTxByHash.signature = forms.hash;
+    await staysUnverified(bound, 'signed in the chain-bound form, served over the hash alone');
+    bound.reads.getTxByHash.signature = forms.domain;
+    assert.equal((await bound.readback()).disposition, 'included', 'signed in the chain-bound form');
+  });
+}
 
 test('a payment stays retained when the signature domain cannot be read', async (t) => {
   const world = await paidWorld(t, signedPayment()), before = await world.row();

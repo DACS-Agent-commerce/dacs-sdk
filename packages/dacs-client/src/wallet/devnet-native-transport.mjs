@@ -1161,26 +1161,28 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return JSON.stringify(a) === JSON.stringify(b) && b.every((k) => executedMatches(actual[k],expected[k],hash,[...path,k]));
   }
   // The answer's content for these comparisons. A reference block the node returns in `attrs`, beside the content, is put
-  // in only when the transaction hash and the retained sender's signature prove that value was signed. A payment's signature
-  // is read in the form of its block, a storage write's in the one form of `kept`, its retained signed bytes, in any block. Under a
-  // selected profile the bare hash is no form.
-  const keptMessage=async({hash,content,signature})=>{
-    if(!activeRig() && verifyDemosSignature({address:content.from,message:hash,signature:signature?.data})) return hash;
+  // in only when the transaction hash and the retained sender's signature prove that value was signed. `kept` is the retained signed
+  // transaction: its signature is read in the one form the wallet made it in, whatever block lists it. A payment's form is also read
+  // from the node: without a clear answer nothing is proved. Under a selected profile the bare hash is no form.
+  const signedBare=({hash,content,signature})=>!activeRig() && verifyDemosSignature({address:content.from,message:hash,signature:signature?.data});
+  const keptMessage=async(kept)=>{
+    if(signedBare(kept)) return kept.hash;
     const chainId=(await node('getNetworkInfo',{}))?.chainId;
-    return Number.isSafeInteger(chainId) && chainId>=0 ? `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${hash}` : null;
+    return Number.isSafeInteger(chainId) && chainId>=0 ? `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${kept.hash}` : null;
   };
-  const comparedContent=(tx,content,expected,hash,read=node,kept=null)=>withSignedReferenceBlock({ hash,sender:expected.from,
-    signedContent:expected,content,transaction:tx,signedMessage:async()=>{
-      if(kept!==null) return keptMessage(kept);
+  const comparedContent=(tx,content,kept,hash,read=node)=>withSignedReferenceBlock({ hash,sender:kept.content.from,
+    signedContent:kept.content,content,transaction:tx,signedMessage:async()=>{
+      if(kept.content.type==='storageProgram') return keptMessage(kept);
       const prefix=await readTransactionSignaturePrefix(read,tx.blockNumber);
-      return prefix===null?null:prefix+hash;
+      if(prefix===null) return null;
+      return signedBare(kept)?hash:prefix+hash;
     } });
-  const nativeExecutionMatches=async(tx,expected,hash,read=node)=>executedMatches(await comparedContent(tx,tx.content,expected,hash,read),expected,hash);
+  const nativeExecutionMatches=async(tx,kept,hash,read=node)=>executedMatches(await comparedContent(tx,tx.content,kept,hash,read),kept.content,hash);
   // Whether the node's body of the retained payment `hash` is of its signed bytes, whatever status it has. A read only: nothing is stored.
   const retainedBodyMatches=(issued,hash,signal)=>sourceRead(signal,async()=>{
     await makeBinder(false,signal).recover(issued.networkBinding);
     const read=(message,data)=>node(message,data,{signal}), tx=await read('getTxByHash',{hash});
-    return tx?.hash===hash && nativeExecutionMatches(tx,issued.signedTransaction.content,hash,read);
+    return tx?.hash===hash && nativeExecutionMatches(tx,issued.signedTransaction,hash,read);
   });
   async function storageExecutionMatches(tx,kept,hash,binding){
     const actual=tx.content,expected=kept.content;
@@ -1194,14 +1196,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // same active admission. Partial omission and every other difference stay
     // visible to the SDK matcher; retained and fetched bytes are untouched.
     const comparison=!hasNetwork&&!hasChainIdentity?{...actual,network:expected.network,chainIdentity:expected.chainIdentity}:actual;
-    const compared=await comparedContent(tx,comparison,expected,hash,node,kept);
+    const compared=await comparedContent(tx,comparison,kept,hash);
     return compared!==null&&demosTransactionContentMatches(expected,compared,hash);
   }
   async function inclusionReceipt(address,hash,r,binding,status,body) {
     const tx=body === undefined ? await node('getTxByHash',{ hash }) : body, block=await node('getBlockByNumber',{ blockNumber:status.blockNumber });
     const create=r.signedTransaction.content.type==='storageProgram';
     const included=tx?.hash===hash&&tx.status==='confirmed'&&tx.blockNumber===status.blockNumber&&includedInBlock(block,hash,status.blockNumber);
-    if (!included || !(await (create?storageExecutionMatches(tx,r.signedTransaction,hash,binding):nativeExecutionMatches(tx,r.signedTransaction.content,hash)))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
+    if (!included || !(await (create?storageExecutionMatches(tx,r.signedTransaction,hash,binding):nativeExecutionMatches(tx,r.signedTransaction,hash)))) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
     if(create){
       const c=r.signedTransaction.content,op=c.data[1];
       const native=await fetchBoundedJson(`${new URL(pinned.endpoint).origin}/storage-program/${c.to}`,{fetchImpl,timeoutMs,maxBytes:1024*1024,expectedOrigin:new URL(pinned.endpoint).origin});
@@ -1333,7 +1335,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const tx=reused?null:await node('getTxByHash',{hash});
         if(storageWrite && tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
-          if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction.content,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
+          if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
           let resolved=r.stage==='failed';
           if(failedNonceFence!==undefined){
             if(!Number.isSafeInteger(failedNonceFence) || failedNonceFence<0 || r.nonce!==failedNonceFence+1)fail('invalid_params','the failed transfer must match the saved nonce fence');
@@ -1836,7 +1838,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       await (retained ? binder.recover(issued.networkBinding) : binder.bind());
       // The core reads body and block together; the fence is held until both settle.
       const observation=await observePayDemTransferCore(hash,client).finally(()=>Promise.allSettled(reads));
-      if(retained && observation.status==='included') compared=await comparedContent(body,body?.content,issued.signedTransaction.content,hash,read);
+      if(retained && observation.status==='included') compared=await comparedContent(body,body?.content,issued.signedTransaction,hash,read);
       signal.throwIfAborted();
       if(!sameContext(await context(),c)) fail('connection_changed','the connection changed during passive observation');
       return observation;

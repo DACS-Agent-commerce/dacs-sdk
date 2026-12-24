@@ -2,10 +2,11 @@
 // DACS-Agent-commerce/frontend 15fdf23: the whole file. Changed here:
 // checkNativePaymentEvidence checks the shape of the seller-signed artifact
 // before it reads any field, and readEvidence asks its own journal reader only
-// when the projection it was given does not hold the signed bytes.
+// when the projection it was given does not hold the signed bytes, or is signed
+// over the hash alone in a block that takes the chain-bound form.
 // Consumed, opt-in SOURCE/loopback capability. SDK intake's bft-final field
 // describes the fixture node's included view, NOT independent consensus.
-import { contentHash, createPayDemSellerObserver, paymentEvidenceAddress, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, createPayDemSellerObserver, paymentEvidenceAddress, sha256Hex, verifySettlementEvidence } from '@kynesyslabs/dacs';
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from '@kynesyslabs/dacs/rails';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_REPLY_BYTES } from './demos-sr2-adapter.mjs';
 import { agreementTerms, ed25519Deps } from './purchase-protocol.mjs';
@@ -117,6 +118,11 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
   const memory = createInMemoryDemosSr2Journal();
   const adapter = createDemosSr2Adapter({ rpcUrl: rpc.href, sourceCapability, binding, observeIdentity, now, fetchImpl: fixtureFetch, signatureChainId,
     journal: { ...memory, put: async () => { throw new Error('native evidence reader cannot write'); } } });
+  async function journalKeeps(projection, scope, answerProjectionOnly) {
+    if (!readSignedProjection || answerProjectionOnly) return false;
+    const signed = await readSignedProjection(scope);
+    return Boolean(signed) && canonicalize(signed) === canonicalize(projection);
+  }
   const capability = Object.freeze({ source: NATIVE_PAYMENT_EVIDENCE, rpcOrigin: rpc.origin,
     observeDemosTransfer: observer.observeDemosTransfer,
     anchorEvidence,
@@ -138,16 +144,21 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         const projection = retainedProjection ?? signedProjection;
         if (answerProjectionOnly && !projection) return { disposition: 'indeterminate', nativeReadStatus: 'public-projection-missing', reason: 'original-public-signed-create-projection-unavailable' };
         if (projection && !boundedProjection(projection)) return { disposition: 'indeterminate', nativeReadStatus: 'public-projection-malformed', reason: 'signed-create-projection-not-a-bounded-plain-object' };
-        const record = await adapter.read(address, { expectedWriter: writer, expectedArtifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
+        // Whether the seller's journal keeps exactly these bytes. The adapter asks only when they are signed over the hash alone and the
+        // including block takes another form; the journal is read at most once. Bytes that only came with an answer never count as kept.
+        let kept = retainedProjection ? Promise.resolve(true) : undefined;
+        const isKept = () => (kept ??= journalKeeps(projection, { jobId: agreement.jobId, logicalAddress: address, writer }, answerProjectionOnly));
+        const proof = projection ? { signedProjection: projection, isKept } : {};
+        const record = await adapter.read(address, { expectedWriter: writer, expectedArtifactKind: 'SettlementEvidence', ...proof });
         const incomplete = nativeEvidenceReadOutcome(record);
         if (incomplete) return answerProjectionOnly && incomplete.disposition === 'absent' ? { ...incomplete, disposition: 'indeterminate' } : incomplete;
         // answerProjectionOnly: the bytes it was given have now authenticated on
         // chain, so a rejection from here on is about what they read back.
         const decided = (result) => answerProjectionOnly && result.disposition === 'rejected' ? { ...result, authenticated: true } : result;
-        const validity = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
+        const validity = await adapter.verifyReceipt({ receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...proof });
         if (validity !== 'valid') return { disposition: 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` };
         // The check answers `invalid` for a receipt that differs and for a block that does not confirm it yet, so the reason names both.
-        if(retainedReceipt!==undefined){const retainedValidity=await adapter.verifyReceipt({receipt:retainedReceipt,logicalAddress:address,artifact:record.artifact,expectedWriter:writer,artifactKind:'SettlementEvidence',...(projection?{signedProjection:projection}:{})});if(retainedValidity!=='valid')return{disposition:'indeterminate',reason:'native-retained-receipt-'+(retainedValidity==='invalid'?'unconfirmed-or-different':retainedValidity)};}
+        if(retainedReceipt!==undefined){const retainedValidity=await adapter.verifyReceipt({receipt:retainedReceipt,logicalAddress:address,artifact:record.artifact,expectedWriter:writer,artifactKind:'SettlementEvidence',...proof});if(retainedValidity!=='valid')return{disposition:'indeterminate',reason:'native-retained-receipt-'+(retainedValidity==='invalid'?'unconfirmed-or-different':retainedValidity)};}
         const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, writer, txHash, blockNumber });
         if (check.decision !== 'pass') return decided({ disposition: 'rejected', reason: check.reasons.join('; ') });
         const observed = await observer.observeDemosTransfer(txHash);
