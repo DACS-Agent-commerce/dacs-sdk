@@ -48,10 +48,11 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  const stop={requested:false},{effectBoundary,dataDirectory:effectsDirectory}=testEffectBoundary({stopped:()=>stop.requested});
  const signingNow=()=>({effectSigner:config.signer,integritySigner:integrityRoleOf(config.signer),readOnlyAnswerSigner:readOnlyRoleOf(config.signer),effectBoundary});
  const fixtureDeliverable=({agreement,settlementId})=>{
-  const value={jobId:agreement.jobId,agreementHash:core.contentHash(agreement),settlementId,body:''};
+  const value={jobId:agreement.jobId,agreementHash:core.contentHash(agreement),settlementId};
   if(typeof expectedSizeBytes==='number'){
-   const pad=expectedSizeBytes-Buffer.byteLength(canonicalize(value),'utf8');
-   if(pad>0)value.body='a'.repeat(pad);
+   const extra=expectedSizeBytes-Buffer.byteLength(canonicalize(value),'utf8');
+   if(extra===5)value['']=0;
+   else if(extra>=6)value['']='a'.repeat(extra-6);
   }
   return value;
  };

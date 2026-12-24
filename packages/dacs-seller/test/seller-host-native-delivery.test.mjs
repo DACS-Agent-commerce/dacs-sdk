@@ -1394,8 +1394,10 @@ test('a Deliverable the producer does not bind to this job, Agreement and settle
   const changes = { 'another job': { jobId: '01J8N4YV7YVYQ4DB7M8T'+String(++jobSequence).padStart(6,'0') }, 'another Agreement': { agreementHash: core.sha256Hex('TEST another Agreement') },
     'another settlement': { settlementId: core.sha256Hex('TEST another settlement') } };
   for (const [label, change] of Object.entries(changes)) {
-    const w = await world(t, { deliverableProducer: report(change) });
+    let unbound = false;
+    const w = await world(t, { deliverableProducer: (input) => report(unbound ? change : {})(input) });
     const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
+    unbound = true;
     const answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', `${label}: ${shown(answer)}`);
     assert.equal(answer.delivery?.status, 'held', `${label}: ${shown(answer.delivery)}`);
