@@ -12,7 +12,8 @@ import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 import { makeEnrollment } from '../../scripts/rig/make-enrollment.mjs';
 import { fakeNode, operatorPin } from './fake-node.mjs';
 
-const execFileAsync = promisify(execFile);
+// Without Node's own warnings (its proxy notice, for example), stderr holds only what the script says.
+const execFileAsync = (file, args, options = {}) => promisify(execFile)(file, args, { ...options, env: { ...(options.env ?? process.env), NODE_NO_WARNINGS: '1' } });
 const makeProfileScript = fileURLToPath(new URL('../../scripts/rig/make-profile.mjs', import.meta.url));
 const makeEnrollmentScript = fileURLToPath(new URL('../../scripts/rig/make-enrollment.mjs', import.meta.url));
 
