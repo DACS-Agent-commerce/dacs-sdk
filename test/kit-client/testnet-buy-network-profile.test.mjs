@@ -118,9 +118,26 @@ test('an enrolled seller counts only on the network its entry names, by chain an
   const wrongChain = await read('chain', { ...profile.rig.record, chainIdentity: OTHER_CHAIN });
   assert.equal(await profile.on(own), 1);
   assert.equal(await publicTestnet.on(shared), 1);
-  for (const [network, entry] of [[profile, foreign], [profile, shared], [profile, wrongChain], [publicTestnet, own], [publicTestnet, foreign], [publicTestnet, wrongChain]]) {
-    await assert.rejects(network.on(entry), withCode('seller_enrollment_invalid'));
+  for (const entry of [foreign, shared, wrongChain]) await assert.rejects(profile.on(entry), withCode('seller_enrollment_invalid'));
+  for (const entry of [own, foreign, wrongChain]) assert.equal(await publicTestnet.on(entry), 0);
+});
+
+test('a file that also lists a private seller still enrolls the public one, and only without a profile', async (t) => {
+  const { profile, publicTestnet } = await networks(t), file = join(await folder(t), 'mixed.json');
+  const [open] = enrollmentFor(TP1_APPROVED_IDENTITY_RECORD).entries, [hidden] = enrollmentFor(profile.rig.record).entries;
+  const claim = `did:demos:agent:${'d'.repeat(64)}`, write = (entries) => writeFile(file, JSON.stringify({ entries }), { mode: 0o600 });
+  for (const entries of [[open, { ...hidden, claim }], [{ ...hidden, claim }, open]]) {
+    await write(entries);
+    const enrollment = await publicTestnet.on(() => readSellerEnrollment({ file }));
+    for (const network of [publicTestnet, profile]) await network.on(() => {
+      assert.deepEqual(enrollment.entriesFor(SELLER.claim), [open]);
+      assert.deepEqual(enrollment.entriesFor(claim), []);
+    });
+    await assert.rejects(profile.on(() => readSellerEnrollment({ file })), withCode('seller_enrollment_invalid'));
   }
+  // One claim on both networks is still a claim named twice.
+  await write([open, hidden]);
+  await assert.rejects(publicTestnet.on(() => readSellerEnrollment({ file })), withCode('seller_enrollment_invalid'));
 });
 
 test('the purchase database is stamped before its tables exist, and another network neither writes nor reads it', async (t) => {

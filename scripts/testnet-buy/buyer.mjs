@@ -142,9 +142,7 @@ function enrollmentEntry(entry, refuse) {
   if (parseDemosAgentClaimReference(claim)?.canonicalIdentity !== claim) throw refuse('claim must be a canonical did:demos:agent claim');
   if (!isTp1WireProfile(profile)) throw refuse('profile must be a TP-1 wire profile');
   const rig = activeRig();
-  if (rig ? profile.chainIdentity !== rig.record.chainIdentity || profile.pinVersion !== rig.record.pinVersion : profile.pinVersion.startsWith('rig/')) {
-    throw refuse('profile must name the selected network');
-  }
+  if (rig && (profile.chainIdentity !== rig.record.chainIdentity || profile.pinVersion !== rig.record.pinVersion)) throw refuse('profile must name the selected network');
   if (canonicalize(modules) !== canonicalize(TESTNET_PROFILE_TP1.tuple)) throw refuse('modules must be the TP-1 module tuple');
   if (typeof evidence !== 'string' || evidence === '') throw refuse('evidence must be a nonempty string');
   if (typeof revoked !== 'boolean') throw refuse('revoked must be true or false');
@@ -155,12 +153,12 @@ function enrollmentEntry(entry, refuse) {
  * readSellerEnrollment({ file, fsOps }) reads the owner-approved seller enrollment file: one owner-only regular file of at
  * most 65,536 bytes holding `{ entries: [{ claim, profile, modules, evidence, revoked }] }`, at most one entry per claim.
  * Resolves `{ entriesFor(claim) }`, which returns the claim's entry in a list, or `[]` for an unenrolled or revoked claim.
- * Rejects Error `seller_enrollment_invalid` for an absent, linked, permissive, oversized, malformed or duplicate file, and for an
- * entry of another network: under a rig profile any other chain or pin, without one a pin that names a rig profile.
+ * Rejects Error `seller_enrollment_invalid` for an absent, linked, permissive, oversized, malformed or duplicate file, and under a
+ * rig profile for an entry of any other chain or pin. Without one, an entry whose pin names a rig profile counts as unenrolled.
  */
 export async function readSellerEnrollment({ file, fsOps = nodeFs }) {
   const refuse = (why, options) => refusal('seller_enrollment_invalid', `the seller enrollment file ${why}`, options);
-  const bytes = await readOwnerOnlyFile(fsOps, file, ENROLLMENT_MAX_BYTES, refuse);
+  const rig = activeRig(), bytes = await readOwnerOnlyFile(fsOps, file, ENROLLMENT_MAX_BYTES, refuse);
   let document;
   try { document = JSON.parse(bytes.toString('utf8')); } catch (cause) { throw refuse('is not JSON', { cause }); }
   if (!hasExactKeys(document, ['entries']) || !Array.isArray(document.entries)) throw refuse('must be an object with one entries list');
@@ -169,7 +167,8 @@ export async function readSellerEnrollment({ file, fsOps = nodeFs }) {
     if (byClaim.has(entry.claim)) throw refuse('names a claim twice');
     byClaim.set(entry.claim, entry);
   }
-  return Object.freeze({ entriesFor: (claim) => { const entry = byClaim.get(claim); return entry && !entry.revoked ? [entry] : []; } });
+  const enrolled = new Map([...byClaim].filter(([, entry]) => !entry.revoked && (rig || !entry.profile.pinVersion.startsWith('rig/'))));
+  return Object.freeze({ entriesFor: (claim) => (enrolled.has(claim) ? [enrolled.get(claim)] : []) });
 }
 
 // The seller, public endpoint and Listing pin of a transactable verified Listing that matches the selector, or null.
