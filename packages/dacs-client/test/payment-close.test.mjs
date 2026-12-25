@@ -13,6 +13,7 @@ import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
@@ -775,13 +776,13 @@ test('a number that was used while the cancel ran is judged as used and keeps th
 
 test('the reader is asked again in the transaction that ends the purchase: any answer but the same one writes nothing', async (t) => {
   for (const [name, last] of [['signed', () => 'signed'], ['unknown', () => 'unknown'], ['a promise', () => Promise.reject(new Error('TEST-late'))], ['a throw', () => { throw new Error('TEST-late'); }]]) {
-    const world = await overtaken(t), { w, p, relay } = world, unsigned = relay.read, inTransaction = [];
+    const world = await overtaken(t), { w, p, relay } = world, unsigned = relay.read, transactionOpen = [];
     noted(p.expectedNonce)(world); // the first read of the used number is saved before the end is tried
     const before = await stateOf(w);
     let asks = 0;
-    relay.read = () => { asks += 1; inTransaction.push(w.db.isTransaction); return asks === 1 ? 'unsigned' : last(); };
+    relay.read = () => { asks += 1; transactionOpen.push(inTransaction(w.db)); return asks === 1 ? 'unsigned' : last(); };
     await staysHeld(w, p, name);
-    assert.deepEqual([asks, inTransaction, await stateOf(w)], [2, [false, true], before], name);
+    assert.deepEqual([asks, transactionOpen, await stateOf(w)], [2, [false, true], before], name);
     relay.read = unsigned;
     await endsNow(world, name);
   }
