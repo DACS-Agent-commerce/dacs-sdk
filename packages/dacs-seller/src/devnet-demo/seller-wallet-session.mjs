@@ -24,6 +24,7 @@ import { createNeverSignedProof } from './never-signed-line.mjs';
 import { createNodeChainReaders } from './node-chain-readers.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { createSellerNodeWallet } from './seller-node-wallet.mjs';
+import { keepVetCleanupReads, keptVetCleanupReads } from './vet-cleanup-read.mjs';
 
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
@@ -233,6 +234,8 @@ export function createSellerWalletSession(options) {
   };
   const artifactAnchor = Object.freeze({ source: ARTIFACT_SOURCE, authority: publications.demoArtifactPublication.authority, writer: signer.claim, vetMode: VET_MODE,
     ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, async (...args) => boundAnchor()[name](...args)])) });
+  // The bound anchor's reads for the host's Vet cleanup, under the same checks as the handle's methods and never a member of it.
+  keepVetCleanupReads(artifactAnchor, () => keptVetCleanupReads(boundAnchor()));
 
   // The publications the wallet build gets: each one whose authority is the binding's own TP1- label carries one token admitted
   // for that binding instead. Any other label stays as it is, so a TP1- label of another record is refused by the build.
