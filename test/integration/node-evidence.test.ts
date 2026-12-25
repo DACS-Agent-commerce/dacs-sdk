@@ -61,6 +61,7 @@ interface ForbiddenCounts {
   credentialRead: number;
   fetch: number;
   socketConnect: number;
+  unlisted: number;
 }
 
 interface SavedNode {
@@ -428,6 +429,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     credentialRead: 0,
     fetch: 0,
     socketConnect: 0,
+    unlisted: 0,
   };
   const count = (name: string): void => {
     calls.set(name, (calls.get(name) ?? 0) + 1);
@@ -438,6 +440,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     throw new GuardError(`forbidden call: ${name}`);
   };
   const refuseUnlisted = (name: string): never => {
+    forbidden.unlisted += 1;
     throw new GuardError(`unlisted saved call: ${name}`);
   };
 
@@ -728,6 +731,7 @@ describe("node evidence comparison", () => {
           credentialRead: 0,
           fetch: 0,
           socketConnect: 0,
+          unlisted: 0,
         });
         expect(digestSaved(answers)).toBe(before);
       } finally {
@@ -789,11 +793,15 @@ describe("node evidence comparison", () => {
   });
 
   it("asks only for the answers that a case lists", async () => {
+    const before = digestSaved(CASES[0]!);
     const node = await savedNode(CASES[0]!);
     try {
       await expect(node.adapter.raw.getBlockByNumber(999))
         .rejects.toThrow("unlisted saved call: getBlockByNumber");
       expect(node.calls.get("getBlockByNumber")).toBe(1);
+      expect(node.forbidden.unlisted).toBe(1);
+      expect(() => assertZeroForbidden(node, before, CASES[0]!))
+        .toThrow("forbidden call count above zero: unlisted=1");
     } finally {
       node.restore();
     }
