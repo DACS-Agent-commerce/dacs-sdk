@@ -165,7 +165,7 @@ export function classifyNodeRequest({ method, url, body = '', credentialAddresse
   const asksForCredential = (text) => credentialAddresses.length > 0
     ? credentialAddresses.some((addr) => text.includes(addr))
     : STORAGE_ADDR.test(text);
-  let parsedBody = null;
+  let parsedBody;
   try { parsedBody = body ? JSON.parse(body) : null; } catch { parsedBody = null; }
   const rpcCall = parsedBody?.params?.[0]?.message ?? parsedBody?.params?.[0]?.extra ?? parsedBody?.method ?? null;
   if (upper === 'POST' && rpcCall === 'getStorageProof' && asksForCredential(body)) return 'credential-proof';
