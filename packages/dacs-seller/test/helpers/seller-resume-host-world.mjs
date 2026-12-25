@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, finalityCommitmentAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, jsonResponse, ok, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { buyer } from './protocol-fixture.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
@@ -340,6 +340,9 @@ export async function forkResumeChild(t, mode, { files, stateFile, reportFile },
   const [code, signal] = await once(child, 'exit');
   return { code, signal, stderr, report: existsSync(reportFile) ? JSON.parse(readFileSync(reportFile, 'utf8')) : null };
 }
+
+/** Answers the host of `r` started last with `chain.head` as the node's last block. */
+export const answerLastBlock = (r, chain) => r.world.addReply((row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : undefined));
 
 /** A canonical job id ending in the six-digit `suffix`. */
 export const resumeJob = (suffix) => `${JOB_STEM}${String(suffix).padStart(6, '0')}`;

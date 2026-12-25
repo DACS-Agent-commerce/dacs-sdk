@@ -306,8 +306,10 @@ test('origin matching inside a profile is exact: rejects public, unlisted privat
       rpcOrigins: ['http://127.0.0.1:53550'],
       chainIdentity: rig.genesisHash,
     });
-    assert.equal(wire.selectedRig().committedInclusion({ state: 'included', blockNumber: 5, resultCommittedInBlock: 6 }, 5), true);
-    assert.equal(wire.selectedRig().committedInclusion({ state: 'included', blockNumber: 4, resultCommittedInBlock: 5 }, 4), false);
+    const included = (blockNumber, height) => wire.selectedRig().committedInclusion({ state: 'included', blockNumber, resultCommittedInBlock: blockNumber + 1, ...height }, blockNumber);
+    assert.equal(included(5, { checkedThroughBlock: 6 }), true);
+    assert.equal(included(4, { checkedThroughBlock: 6 }), false);
+    for (const height of [{}, { checkedThroughBlock: 5 }, { checkedThroughBlock: null }, { checkedThroughBlock: '6' }]) assert.equal(included(5, height), false, JSON.stringify(height));
   }, quiet));
 });
 

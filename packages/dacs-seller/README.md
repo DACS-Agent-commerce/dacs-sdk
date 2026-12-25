@@ -186,7 +186,8 @@ logs an operator diagnostic once per failure state so the module can be correcte
 open order delivered. A commitment that was signed but provably never sent is checked
 again before a buyer's explicit resume sends it: while the report is wrong the resume is
 refused (`seller_stopped`, cause `deliverable_unavailable`) and not used up, so the buyer
-can ask again once the module is corrected.
+can ask again once the module is corrected. The same holds while the seller cannot read
+whether that commitment was withheld.
 The module must therefore have no side effects: it saves no order, uses up no licence
 and makes no network call. It returns its text synchronously, and the same text each
 time it is called for the same purchase. A module whose size changes between commitment
@@ -908,10 +909,12 @@ these causes holds:
 - `draining`: `drain()` or `close()` has begun.
 - `kill_present`: `<dataDirectory>/KILL` exists, or the host cannot inspect it.
 - `journal_unavailable`: the wire journal's directory is gone, replaced or unreadable.
-- `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a compensation, a hold release or policy call
-  still pending, or a cause a sweep recorded. A step that is still running under its job lease does not count. This
+- `kit_admission_cleanup_pending`: a context row has unfinished cleanup: a hold release or policy call still pending, or
+  a cause a sweep recorded. A step that is still running under its job lease does not count. This
   holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
-  release of its hold.
+  release of its hold. A compensating row does not count unless its policy call is pending: it holds back only its own
+  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order.
+  `doctor` reports such a row under this name.
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
   records of one more order. `doctor` shows which journal is short.
@@ -1426,13 +1429,15 @@ must send the public `Host`, or it is answered 421.
   decided from here: the transaction is neither accepted nor refused for good.
   After that block a bare-hash signature is refused, and so is any other
   message in any block (a kept CREATE the node already executed is
-  not checked again against the present answer). A kept bare-hash CREATE that
-  the node has not executed, absent or still pending in its queue, and which the
-  node proves not executed through block `activationHeight` + 50 of an active
-  fork, can no longer be executed:
-  the journal supersedes it, and the next signature may use the same nonce. One
-  not proved that far stays refused as another evidence
-  (`wallet_journal_conflict`) and is not sent again. The journal reads the
+  not checked again against the present answer). The readback of the payment
+  evidence reads the seller's own CREATE in the form it was signed in: when
+  this journal keeps exactly the bytes that are read back and they are signed
+  over the bare hash, they are accepted in whatever block lists them. A kept bare-hash CREATE from
+  before the fork activated is not over because of the fork. It stays held in
+  the form it was signed in (`wallet_journal_conflict`), is not sent again, and
+  nothing is signed in its place until the chain proves that it can never be
+  executed (`never-executed`, below); its replacement is signed in the form the
+  node then uses and counts among the three. The journal reads the
   answer through `readNetworkInfo({ signal })` on every call (like the other
   wallet reads it is given `readTimeoutMs`, and its reader limits the size of
   the reply); a read that fails,
@@ -1518,10 +1523,18 @@ must send the public `Host`, or it is answered 421.
   `{ state: 'absent', checkedThroughBlock }` from a complete authenticated
   transaction index, including failed transactions, on the same chain.
   `checkedThroughBlock` must be at least the nonce snapshot's `blockHeight`.
-  A bare nonce or an unfenced absence never authorizes supersession. A pending
-  CREATE may carry the same proof, `{ state: 'pending', checkedThroughBlock }`;
-  it does not release the CREATE, it only lets a bare-hash CREATE be replaced
-  once the signature-domain fork is active.
+  A bare nonce or an unfenced absence never authorizes supersession, and
+  neither does any absence while the CREATE's own nonce is not reached.
+  A reader that proves from the chain that the kept CREATE can never be executed
+  answers `{ state: 'never-executed', numberUsedBy, sameLogicalAddress }`, as the
+  production wallet session's reader does. `numberUsedBy` is null while the
+  CREATE's account number is unused, otherwise the hash of the transaction that
+  used it. The journal then supersedes the CREATE, and the next anchor signs the
+  same evidence as `signCreate`'s next `attempt`, at the same number while it is
+  unused. A record is signed again at most three times; then the journal refuses
+  with `payment_evidence_person_required`. It signs nothing when the other
+  transaction writes the same address (`sameLogicalAddress`). If the chain
+  executed a superseded CREATE after all, that one is the record again.
   The journal keeps the signed CREATE and its nonce in its SQLite file (a
   private 0600 file) before it broadcasts it, and keeps at most one live signed
   CREATE per address. Its `readSignedProjection({ logicalAddress })` answers
@@ -1540,8 +1553,15 @@ must send the public `Host`, or it is answered 421.
   authenticated index proves non-execution through that snapshot height, the
   journal marks it superseded (and keeps it). It then answers `unsigned`, and the next anchor signs the same evidence
   anew, with a higher nonce. A read that fails, times out (`readTimeoutMs`,
-  10 s by default) or answers anything else never supersedes it. Timeouts and malformed
-  replies stay held. A complete name/native-address miss can ask only the
+  10 s by default; the production wallet session gives 45 s, because its proof
+  that a CREATE can never be executed makes about 30 node reads in one call) or
+  answers anything else never supersedes it. In one payment claim an account
+  number is proven once for every CREATE signed with it, and again right before
+  a new signature. The proofs of superseded CREATEs share 4/3 of `readTimeoutMs`
+  per claim, except the newest one's while none is live, and at most half of
+  that before the operator is asked; beyond it nothing is signed, the claim
+  answers `held` and spends no attempt.
+  Timeouts and malformed replies stay held. A complete name/native-address miss can ask only the
   retained owning journal; the miss alone never authorizes a send.
 
   SR-2 readback and the core Demos write-evidence checks support only the
@@ -2200,6 +2220,93 @@ Otherwise the operator answers with `dacs-seller approvals`. A stop leaves a wai
 undecided, with nothing signed, and the next start asks again. A paid order's write that is not
 answered in time is also left undecided, and the buyer's next claim asks again.
 
+A yes to a paid order's write can come too late: another write took its wallet number, or a limit was
+reached while you decided. That yes is not used, now or later. Nothing is signed, the order stays
+open, and a later claim asks you again with the new wallet number and price. A yes waives one limit,
+so while a second limit has no room you are not asked. Each time, the seller prints one line to
+stderr, `seller-policy-held-write not signed for now: {"reason":...}`:
+
+- `sign-authorization-open`: another write has the wallet number.
+- `hourly-write-limit` or `hourly-dem-limit`: the write waits until the hour has room.
+- `job-write-limit`: the order has used its six writes. When the write is also above
+  `sellerApproval.maxWriteTotalOs`, it waits until you raise that limit.
+
+Your no is final.
+
+An approved write keeps its wallet number until the ledger shows how it ended. When the seller stops
+between an approval and the signature, the next start frees that number, as `never-signed`, once it
+has proven that nothing was signed: the ledger has no line saying the key was asked, and the wallet's
+whole history holds no signature of that operation or at that number. Otherwise the approval stays
+open, no other write uses the number, and the start prints one line to stderr,
+`seller-policy-sign-line stays open: ... {"reason":...}`:
+
+- `signature-recorded`: the key was not asked for this approval, but the wallet's history holds a signature
+  of its operation, or of another write at its number, that may still run. When it is of this operation, the
+  approval ends once the chain shows the write. When it is of another write, the approval stays open.
+- `wallet-asked`, `chain-unproven` or `number-used`: the key was asked to sign, so the write may be
+  signed. If the wallet has sent it, it ends only once the chain shows the write. If not, see below. A
+  running seller keeps such an approval open too, once it has asked the node to confirm the signed write.
+- `history-unreadable`: the wallet's history could not be read or judged. Stop the seller, keep the
+  data directory as it is and find out why before you start it again.
+- `operation-unnamed`: the approval does not say which operation it was for, so nothing can be proven.
+- `seller-lock-not-held`: the approvals are not in the data directory this seller has locked.
+- `clock-before-line`: this computer's clock shows a time before the approval. If the clock is wrong now,
+  correct it. If it was ahead when the approval was written, leave it: the approval is checked again once
+  the clock has passed that time.
+- `ledger-unwritable`: the end of the approval is proven, or a block of its proof was read, and the ledger
+  could not be written, for example on a full disk. The seller still starts, and saves it at a later check.
+
+When the seller stopped after the key was asked and before the signature was saved, a signed write may
+exist that nobody can look up. When the node was asked to confirm a signed write that was then not sent,
+the node has it. The approval then ends only when the chain proves that nothing signed for it can run.
+Before the key is called, the ledger names the write's account number and the block its transaction
+refers to. The chain accepts a signed write only for a few blocks after that one. Once they have passed,
+the seller reads the last block and saves it. It then needs every block of the same span and a margin
+after the saved one, the account number still unused, and a node whose build it knows. That is at least
+27 blocks in all. A signature that another write saved at the same number does not stop this;
+when it refers to a later block, the count starts there. The printed line names the entry, the order and
+the account number, and says how many blocks must still pass. A second line,
+`seller-policy-sign-line ended`, says when the number is free (`never-executed`). Nothing is signed for
+that entry by itself: a new write is approved as usual.
+
+Every write that the policy decides has such a ledger line before its key is called; without it nothing is
+signed. Three writes have none:
+
+- A Listing, also in policy mode, and every write in manual mode. The ledger keeps only the operator's
+  answer for them. It holds no account number for them, and does not check whether an open approval
+  holds theirs. The chain runs at most one write per number.
+- A payment evidence write. In policy mode its approval holds the account number, but the ledger does not
+  say that its key was asked: its own journal, `payment-evidence-journal.sqlite`, keeps what was signed
+  and sent.
+
+There is no timer. The seller checks at each start and when another write needs the number. Until the
+proof is complete the approval stays open:
+
+- `wallet-asked`: blocks must still pass. An approval whose ledger line names no block, as earlier
+  versions wrote it, cannot be proven over and stays open.
+- `chain-unproven`: a read failed, the node's build is not known, or the chain no longer shows the saved
+  block. The line says what is missing.
+- `number-used`: a transaction used the account number, and it is not proven which one. Once it is
+  proven, the approval ends: as `never-executed` when it is another write of this wallet, or as spent when
+  it is exactly the approved write. Ending as spent this way frees nothing: the write is on the chain, its
+  number stays used, and it still counts towards the limits.
+
+While such an approval holds the number, a new purchase is refused at its first request with
+`503 operation_uncertain`: no chain write is signed for it, and it gets no Agreement and no payment request. The
+host then closes that order: its cleanup reads the seller's own journals and `seller-approvals.jsonl`, and ends once
+they show that nothing was signed or saved for it. A row whose journals or approval file cannot be read, that has such
+a record, or for which the file names an approval, stays and keeps its units and its slot, but holds back no other
+order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
+any write: keep the file with the rest of the data directory. A row an earlier run left is read the same way at the
+next start. The buyer who asks for the closed order again gets a signed, final `409` (`context_job_closed`, or
+`context_admission_closed` for the same presentation) and starts a new order; the closed one never starts again. In a
+host with delegated sessions, a new session request for the closed order gets the same `409 context_job_closed`
+without a signature. An order whose commitment is already on the chain can still be paid. Its payment is answered
+`held`, and it is recorded and delivered from the same transfer when the buyer asks again after the number is free.
+
+In manual approval mode only a signed write that is saved holds the wallet's number: your yes alone does not, so after
+a stop between the two another order can be approved and signed at the same number, and the chain runs at most one.
+
 ### A write the node lost
 
 A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one
@@ -2212,8 +2319,8 @@ next request, the next write, or `dacs-seller listing publish`. The first try ma
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
 Each try asks the node again first. The node must clearly not know the write, the write's account number
 must be the next one, and the node must confirm the same bytes at the same fee. Otherwise nothing is
-sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: it is sent again
-at most once.
+sent. A stop or a crash during a try costs one gap. Payment evidence has its own rule: the same bytes are
+sent again at most once, and a record that can never land is replaced (below).
 
 If another transaction of the wallet used the write's account number, the write can never land and is not
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
@@ -2227,6 +2334,15 @@ it is signed in. The seller saves this first; then the wallet is free. The recor
 at a new account number and with a new approval: an order's record on the order's next request, a Listing
 only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
 the wallet stays held and `reason` says why; no command skips the proof.
+
+A payment record is replaced more often. The chain accepts a signed write only for a few blocks. Once it has
+passed them and a margin, the seller reads those blocks. If the record was not carried out and its account
+number is still unused, or if another transaction that the wallet provably signed used that number, the seller
+signs the record again on the order's next request, with a new approval. The order still gets one record and one delivery, and the wallet is
+free for other orders. A refusal by the node or the time that passed is no proof: without a clear answer from
+the chain the record stays held. A record is signed again at most three times. After that, the payment answer
+has `anchorError.code: "payment_evidence_person_required"`, and nothing more is signed for that order: check
+the seller's node and wallet, then decide about the order.
 
 A stop can end a replacement on its way out. Stopped before its signature, it is never signed: the wallet is
 free, and a Listing needs a new `listingId`. Stopped after its signed bytes were saved and before they were

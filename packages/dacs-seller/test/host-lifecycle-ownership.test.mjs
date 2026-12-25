@@ -1887,14 +1887,14 @@ test('a context request whose provider applied its write and parks cooperatively
     return [answer.status, answer.signed, answer.body.error];
   };
   assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'the startup sweep applies no second effect and releases nothing it cannot prove');
-  // The host reads its authority from the job's own row, which the aborted request ended, so the same signed request is refused (the base's answer).
-  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'the same signed request, resent before the wire lease lapsed, is refused');
+  // The aborted request ended the job's own row, so its buyer gets the signed, final refusal of a closed admission.
+  assert.deepEqual(await resend(), [409, true, 'context_admission_closed'], 'the same signed request, resent before the wire lease lapsed, is refused');
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'the first sweep after the restart');
   w.f.advance(WIRE_LEASE_MS);
   await restarted.sweep();
   assert.deepEqual([w.applied.length, w.state(), w.rows()], [1, 'compensating', [{ state: 'new' }]], 'a sweep once the wire lease has lapsed keeps the hold and applies no second effect');
-  assert.deepEqual(await resend(), [500, false, 'tp1_participant_profile_mismatch'], 'and so is the same signed request resent after it lapsed');
+  assert.deepEqual(await resend(), [408, true, 'peer_expired'], 'and so is the same signed request resent after it lapsed, by then past its own signed lifetime');
   assert.deepEqual([w.applied.length, w.state()], [1, 'compensating'], 'neither resend applied a second effect');
 });
 

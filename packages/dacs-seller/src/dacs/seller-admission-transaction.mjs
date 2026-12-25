@@ -149,8 +149,8 @@ function contextOutcomeClass(row, outcome) {
  * TypeError while a begin is live or a sweep runs, and a periodic one leaves a live begin's intent alone. Direct admissions are fenced after
  * five minutes from acceptance; only fresh no-effect evidence permits abort and release. `cleanupPending()` is true while a row is
  * compensating, or holds a pending release, a pending policy call or a cleanup cause. `readinessCleanupPending()`, the host readiness's read,
- * is the same except that a running row whose job lease is held does not count for its cause alone. `fitsNewPurchase()` is whether a new purchase's whole
- * allotment fits, after the slot retirement admission runs first. `admissionRecord(jobId)` is the frozen read-only projection, or null.
+ * counts neither a compensating row nor a running row whose job lease is held, unless its release or policy call is pending.
+ * `fitsNewPurchase()` is whether a new purchase's whole allotment fits, after the slot retirement admission runs first. `admissionRecord(jobId)` is the frozen read-only projection, or null.
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
 export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
@@ -665,12 +665,15 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     return db.prepare(`SELECT jobId, state, rev FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
       .some((row) => !ownedByLiveBegin(row));
   }
-  // The host's readiness reads this instead: a running step under its held job lease is not unfinished cleanup for its cause alone
-  // (the sweep's lease wait records one), while a pending release or policy call on it, or the cause once the lease ends, still is.
+  // The host's readiness reads this instead: what holds back other orders. A compensating row holds back only its own: it keeps its
+  // allocation, so its units and slots still count in every capacity check until its proof ends it. Neither does a running step under its
+  // held job lease for its cause alone (the sweep's lease wait records one). A pending release or policy call on either, or the
+  // running row's cause once the lease ends, still holds back every order.
   function readinessCleanupPending() {
+    const ownOrderOnly = (row) => row.state === 'compensating' || (row.state === 'running' && heldJobs.has(row.jobId));
     return db.prepare(`SELECT jobId, state, rev, json_extract(record, '$.cleanup.releasePending') AS releasePending, json_extract(record, '$.cleanup.holdCall') AS holdCall
       FROM kit_context_admissions WHERE ${admissionCleanupRead()}`).all()
-      .some((row) => !ownedByLiveBegin(row) && !(row.state === 'running' && heldJobs.has(row.jobId) && row.releasePending !== 1 && row.holdCall !== 'pending'));
+      .some((row) => !ownedByLiveBegin(row) && !(ownOrderOnly(row) && row.releasePending !== 1 && row.holdCall !== 'pending'));
   }
   // Whether a new purchase's whole allotment fits now. When it does not as the store stands, and no transaction is open, the slot
   // retirement admission runs first is run here too, so the answer agrees with what admission would decide.

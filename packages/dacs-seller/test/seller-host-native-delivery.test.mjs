@@ -82,8 +82,10 @@ function demosNode(now = () => NOW) {
   const txs = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), creates = [];
   // The name index for a program: `indexDown` does not answer, `indexEmpty`
   // answers no rows, `beforeSearch` runs before it answers. `searches` lists them.
+  // `programDown` does not answer the read of a program at its address; `programGone` (by name) answers as a chain without that
+  // program does: no program at its address and no row for its name.
   // `block` changes the node's answer to a block read; `answeredHash` names the transaction whose record answers a transaction read.
-  const faults = { indexDown: () => false, indexEmpty: () => false, beforeSearch: async () => {}, block: (block) => block, answeredHash: (hash) => hash }, searches = [];
+  const faults = { indexDown: () => false, indexEmpty: () => false, programDown: () => false, programGone: () => false, beforeSearch: async () => {}, block: (block) => block, answeredHash: (hash) => hash }, searches = [];
   // Block time (s): 2 s after the previous block and never before the fixture
   // clock when the transaction lands. A block stamped behind it
   // would predate what the host observed before sending the transaction (the
@@ -107,7 +109,7 @@ function demosNode(now = () => NOW) {
       case 'getNetworkInfo': return clone(faults.networkInfo ?? INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': { const tx = txs.get(String(data.hash).toLowerCase()); return tx ? { state: 'included', blockNumber: tx.blockNumber } : { state: 'not-found' }; }
       case 'getTxByHash': return clone(txs.get(faults.answeredHash(String(data.hash).toLowerCase())) ?? null);
-      case 'searchStoragePrograms': return faults.indexEmpty(data.query) ? []
+      case 'searchStoragePrograms': return faults.indexEmpty(data.query) || faults.programGone(data.query) ? []
         : [...programs.values()].filter((p) => p.programName === data.query).map(({ storageAddress, programName }) => ({ storageAddress, programName }));
       default: return undefined;
     }
@@ -116,7 +118,8 @@ function demosNode(now = () => NOW) {
   const fetchImpl = async (url, init = {}) => {
     const { pathname } = new URL(url);
     const program = /^\/storage-program\/(stor-[0-9a-f]{40})$/.exec(pathname);
-    if ((init.method ?? 'GET') === 'GET' && program) return programs.has(program[1]) ? answer(200, clone(programs.get(program[1]))) : answer(404, { success: false });
+    if ((init.method ?? 'GET') === 'GET' && program && faults.programDown(program[1])) return answer(503, { error: 'TEST program read unavailable' });
+    if ((init.method ?? 'GET') === 'GET' && program) return programs.has(program[1]) && !faults.programGone(programs.get(program[1]).programName) ? answer(200, clone(programs.get(program[1]))) : answer(404, { success: false });
     if (init.method === 'POST' && pathname === '/') {
       const call = JSON.parse(init.body).params[0];
       if (call.message === 'searchStoragePrograms') {
@@ -873,13 +876,13 @@ test('an indeterminate readback sends nothing: the anchor is sent again only on 
   assert.equal(w.createsAt(address), 1);
 });
 
-test('a confirmed anchor is not sent again when the name index later reads it absent', async (t) => {
+test('a confirmed anchor is not sent again when the node later shows no program of it', async (t) => {
   const w = await world(t);
   const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
   assert.equal((await p.claim(tx)).status, 'payment-evidenced');
-  w.node.faults.indexEmpty = (programName) => programName === core.logicalToStorageProgramName(address);
+  w.node.faults.programGone = (programName) => programName === core.logicalToStorageProgramName(address);
   await p.claim(tx);
-  w.node.faults.indexEmpty = () => false;
+  w.node.faults.programGone = () => false;
   assert.equal((await p.claim(tx)).status, 'payment-evidenced');
   assert.deepEqual(w.effects.signCreate, [address]);
   assert.equal(w.effects.broadcast.length, 1);
@@ -894,24 +897,24 @@ test('a confirmed anchor is not sent again when the name index later reads it ab
 // answer was lost) and does not read back yet is waited for: the journal
 // broadcasts the same signed bytes again and nothing is signed anew.
 for (const [label, fault] of [['an anchor the wallet sent', undefined], ['an anchor whose answer was lost after the write', 'lost']]) {
-  test(`${label} is not sent again while the name index lags: one CREATE (DACS-4 PC-7(b) write-once)`, async (t) => {
+  test(`${label} is not sent again while the node shows no program of it: one CREATE (DACS-4 PC-7(b) write-once)`, async (t) => {
     const w = await world(t);
     const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p), name = core.logicalToStorageProgramName(address);
-    w.node.faults.indexEmpty = (programName) => programName === name;
+    w.node.faults.programGone = (programName) => programName === name;
     if (fault) w.faults.broadcast.push(fault);
     for (const claim of [1, 2, 3]) {
       const held = await p.claim(tx);
-      assert.ok(['held','payment-evidenced'].includes(held.status),shown(held));
-      if(held.status==='held')assert.equal(held.readback,'indeterminate');else assertDeliveryStage(held,w);
-      if(held.status==='held')assert.equal(held.anchorOutcome,fault?'unknown':'sent');
+      assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], shown(held));
+      if (!fault) assert.equal(held.anchorOutcome, 'sent');
+      else if (claim === 1) assert.match(held.anchorError.message, /broadcast answer lost/, 'the lost answer is named');
     }
     await w.restart();
-    assert.ok(['held','payment-evidenced'].includes((await p.claim(tx)).status),'restart preserves the one CREATE');
+    assert.equal((await p.claim(tx)).status, 'held', 'restart preserves the one CREATE');
     assert.deepEqual(w.effects.signCreate, [address], 'the wallet is asked to sign once');
     assert.equal(new Set(w.effects.broadcast).size, 1, 'every broadcast is the same signed bytes');
     assert.equal(w.createsAt(address), 1, 'one CREATE at the payment address');
-    // The index catches up: the one CREATE reads back and the order goes on.
-    w.node.faults.indexEmpty = () => false;
+    // The node catches up: the one CREATE reads back and the order goes on.
+    w.node.faults.programGone = () => false;
     const answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', shown(answer));
     assertDeliveryStage(answer,w);
@@ -1373,16 +1376,20 @@ test('settlement credit is checked again right before the anchor is sent: a cont
 
 // Another tool holding the seller's key landed its own CREATE at the payment
 // address, of seller-signed evidence naming another transfer, in place of the
-// journal's: it reads back, but not as this payment's evidence.
+// journal's: the program at the address was not created by the CREATE the
+// seller's journal keeps, so it is not this payment's evidence.
 test('a readback that is not this payment\'s evidence is refused before delivery', async (t) => {
   const w = await world(t);
   const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
   w.faults.broadcast.push('other');
   const answer = await p.claim(tx);
-  assert.equal(answer.status, 'rejected', shown(answer));
-  assert.equal(answer.reason, 'native-payment-evidence-scope-mismatch');
+  assert.equal(answer.status, 'held', shown(answer));
+  assert.deepEqual([answer.reason, answer.nativeReadCode], ['native creation provenance names another transaction', 'invalid']);
   assert.equal(answer.delivery, undefined, 'no delivery is attempted');
-  assert.equal((await p.claim(tx)).status, 'rejected');
+  assert.equal((await p.claim(tx)).status, 'held');
+  await w.restart();
+  const again = await p.claim(tx);
+  assert.deepEqual([again.status, again.delivery], ['held', undefined], shown(again));
   assert.deepEqual(w.effects.signCreate, [address], 'a CREATE that is present is never sent again');
   assert.equal(w.effects.broadcast.length, 1);
 });
@@ -2614,13 +2621,40 @@ test('a supersession decision lost before the agent checkpoint replays after res
 test('a commitment readback outage holds the first payment claim before dispatch and recovers', async (t) => {
   const w = await world(t), p = await w.purchase(), tx = p.pay();
   let outage = 1;
-  w.node.faults.indexDown = () => outage-- > 0;
+  w.node.faults.programDown = () => outage-- > 0;
   const held = await p.claim(tx);
+  assert.equal(outage, 0, 'the commitment was asked for once');
   assert.deepEqual(held, { error: 'seller_unavailable', status: undefined, causeCode: 'client-sign' });
   assert.equal(w.effects.signCreate.length, 0);
   await w.restart();
   const answer = await p.claim(tx);
   assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
+  assert.equal(w.createsAt(paymentAddress(p)), 1);
+});
+
+test('a commitment the chain no longer has holds a payment claim: no evidence is signed and nothing is delivered until it is back', async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay(), name = core.logicalToStorageProgramName(`dacs3:commit:${p.jobId}`);
+  w.node.faults.programGone = (programName) => programName === name;
+  for (const restart of [false, true]) {
+    if (restart) await w.restart();
+    const answer = await p.claim(tx);
+    assert.equal(answer.error, 'seller_unavailable', shown(answer));
+    assert.deepEqual([w.effects.signCreate, w.effects.broadcast.length, w.effects.deliverySubmit], [[], 0, []], 'nothing is signed, sent or delivered');
+  }
+  w.node.faults.programGone = () => false;
+  assert.equal((await p.claim(tx)).status, 'payment-evidenced');
+  assert.equal(w.createsAt(paymentAddress(p)), 1);
+});
+
+// The commitment is read at the address the seller's own records name and authenticated there. The name index is asked after it, only for
+// a second program of the same owner, and a search that does not answer takes nothing from a record that was authenticated.
+test('a name index that does not answer holds no payment claim whose commitment reads back at its known address', async (t) => {
+  const w = await world(t), p = await w.purchase(), tx = p.pay(), name = core.logicalToStorageProgramName(`dacs3:commit:${p.jobId}`);
+  let refused = 0;
+  w.node.faults.indexDown = (programName) => programName === name && (refused += 1) > 0;
+  const answer = await p.claim(tx);
+  assert.ok(refused > 0, 'the search for the commitment was refused');
+  assert.equal(answer.status, 'payment-evidenced', shown(answer));
   assert.equal(w.createsAt(paymentAddress(p)), 1);
 });
 
@@ -3754,7 +3788,7 @@ test('an unreadable signing journal holds only until its original owner recovers
 for(const projectionReader of [false,true])for(const code of ['SQLITE_BUSY','SQLITE_IOERR','resolver-timeout'])test(`rejected signing and ${code} projection read recover through the same owner, consumer reader=${projectionReader}`,async t=>{
  const w=await world(t,{projectionReader}),p=await w.purchase(),tx=p.pay(),address=paymentAddress(p);w.faults.signCreate.push('throw');
  const prepare=DatabaseSync.prototype.prepare;
- DatabaseSync.prototype.prepare=function(sql,...args){if(sql==='SELECT signed_transaction FROM evidence_creates WHERE logical_address = ? AND superseded_at IS NULL'&&w.effects.signCreate.length>0)throw Object.assign(new Error('TEST temporary projection storage failure'),{code});return prepare.call(this,sql,...args);};
+ DatabaseSync.prototype.prepare=function(sql,...args){if(sql==='SELECT tx_hash, nonce, signed_transaction FROM evidence_creates WHERE logical_address = ? AND superseded_at IS NULL'&&w.effects.signCreate.length>0)throw Object.assign(new Error('TEST temporary projection storage failure'),{code});return prepare.call(this,sql,...args);};
  let first;try{first=await p.claim(tx);}finally{DatabaseSync.prototype.prepare=prepare;}
  assert.equal(first.status,'held',shown(first));assert.equal(first.nativeReadCode,code);assert.equal(w.effects.signCreate.length,1);assert.equal(w.createsAt(address),0);
  w.restartWallet();await w.restart();const done=await p.claim(tx);assert.equal(done.status,'payment-evidenced',shown(done));assertDeliveryStage(done,w);

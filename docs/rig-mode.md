@@ -20,7 +20,7 @@ The wallet parts keep the network they were made for and refuse under any other:
 - Directly before each signature and each send they check the profile again, and that the node still reports its chain and signature domain. A signature covers `demos-tx:v1:<signatureChainId>:<hash>`.
 - `withRigProfile` waits until every write or send that was started inside it has ended, also when the caller did not await it. The scope closes when `run` settles: a write or send started after that is refused, and one that is still under way is refused at its next step. If the stage of a send was saved by then, its wallet stays held although nothing was sent. Await every send inside `run`.
 - Saved records carry the network's stamp. A record of another network is refused, and so is a record without a stamp.
-- A purchase database is stamped with `stampSqlitePurchaseDatabase` before its first purchase, in a table of its own.
+- A file-backed purchase store is refused under a profile, with `purchase_store_profile_mismatch`.
 - Under `withRigRecovery` journals open read-only, and nothing is signed, sent or saved.
 - A node's confirmation may carry an `attrs` field. It is checked and left out of the comparison with the signed bytes, only under a profile.
 

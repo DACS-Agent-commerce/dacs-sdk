@@ -52,6 +52,7 @@ import { createNativePaymentEvidenceConsumer } from '../../src/dacs/native-payme
 import { createPaymentCreateMarkers } from '../../src/dacs/payment-create-markers.mjs';
 import { createPaymentAskTurns } from '../../src/dacs/payment-ask-turns.mjs';
 import { createPaymentEvidencePass } from '../../src/dacs/payment-evidence-pass.mjs';
+import { createReplacements } from '../../src/dacs/payment-evidence-replacements.mjs';
 import { createPaymentEvidenceWalletJournal, createSignedCreateJournal, paymentEvidenceWalletJournalOf } from '../../src/dacs/payment-evidence-wallet-journal.mjs';
 import { takeLease } from '../../src/dacs/process-lease.mjs';
 import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/approval-hold.mjs';
@@ -96,6 +97,7 @@ import { createConnectionAuthorityReader } from '../../src/devnet-demo/connectio
 import { openDoctorNode } from '../../src/devnet-demo/doctor-node.mjs';
 import { createNodeAuthorityReader } from '../../src/devnet-demo/seller-wallet-session.mjs';
 import { createNodeChainReaders, createReadOnlyDemosSr2Journal } from '../../src/devnet-demo/node-chain-readers.mjs';
+import { createNeverSignedProof } from '../../src/devnet-demo/never-signed-line.mjs';
 import { composeSellerApproval, createExactOperatorApproval, createSellerContextAdmission } from '../../src/devnet-demo/operator-approval.mjs';
 import { lateWriteWatchOpen } from '../../src/devnet-demo/late-write-watch.mjs';
 import { createPrivateDirectory } from '../../src/private-directory.mjs';
@@ -323,6 +325,7 @@ export function capabilityBuilders(t) {
       return paymentEvidenceWalletJournalOf(journal.anchorEvidence);
     }],
     ['src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal', () => onClose(createSignedCreateJournal({ ...journalOptions(directory(), 'creates.sqlite'), table: 'inventory_creates' }))],
+    ['src/dacs/payment-evidence-replacements.mjs#createReplacements', () => createReplacements({ db: onClose(new Database(':memory:')), table: 'evidence_creates', now: () => 0, readState: never('readState') })],
     ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
@@ -357,6 +360,8 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/native-delivery.mjs#createDevnetDemoDeliveryCapability', (w) => w.delivery],
     ['src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: seller.claim })],
     ['src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer', () => createDevnetPurchasedReportProducer({ producer: seller.claim, produce: async () => ({}) })],
+    ['src/devnet-demo/never-signed-line.mjs#createNeverSignedProof', () => createNeverSignedProof({ journal: { entries: never('entries') }, pins: TP1_APPROVED_IDENTITY_RECORD,
+      address: 'TEST-address', stateLock: { path: '/never', held: never('held') } })],
     ['src/devnet-demo/operator-approval.mjs#composeSellerApproval', (w) => composeSellerApproval({ mode: 'policy', policy: w.approval, manual: async () => true })],
     ['src/devnet-demo/operator-approval.mjs#createExactOperatorApproval', (w) => w.approval],
     ['src/devnet-demo/operator-approval.mjs#createSellerContextAdmission', () => createSellerContextAdmission({ evidencePath: join(directory(), 'approvals.jsonl'), sellerApproval: POLICY })],

@@ -689,6 +689,25 @@ test('a signed CREATE kept unsent is not sent once the approval waits have ended
   }
 });
 
+test('the session\'s payment-evidence journal gives a readback time for all of its node reads: when two of them take 6 s each, the executed CREATE is read back as applied and is not sent again', async (t) => {
+  const world = await walletSessionWorld(t);
+  const { session } = await world.finalize();
+  const { status, txHash } = await ensureOver(session), before = transmissions(world.node);
+  assert.equal(status, 'submitted');
+  // The client's own read deadlines are computed from performance.now(); held still, only the mocked timers move time.
+  const frozenNow = performance.now();
+  const heldClock = t.mock.method(performance, 'now', () => frozenNow);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => { mock.timers.reset(); heldClock.mock.restore(); });
+  world.node.reply = (row) => (['getTransactionStatus', 'getTxByHash'].includes(row.body?.params[0].message) ? new Promise((resolve) => { setTimeout(resolve, 6_000); }) : undefined);
+  let outcome = null, waitedMs = 0;
+  ensureOver(session).then((value) => { outcome = value; }, (error) => { outcome = error; });
+  for (; outcome === null && waitedMs < 120_000; waitedMs += 1_000) { await flush(); mock.timers.tick(1_000); }
+  assert.deepEqual(outcome, { status: 'applied', txHash });
+  assert.ok(waitedMs > 10_000, `the two reads took ${waitedMs} ms together`);
+  assert.equal(transmissions(world.node), before, 'nothing more was confirmed or broadcast');
+});
+
 // A CREATE through `session`'s walletFactory in one pass whose steps record their order in `order`; resolves the wallet's answer.
 async function orderedCreate(world, session, order) {
   const wallet = session.walletFactory({ anchorJournal: session.artifactJournal });

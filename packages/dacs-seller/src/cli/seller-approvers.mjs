@@ -3,8 +3,8 @@
 // checks every write against the finalized session's network binding, which exists only once the host has finalized the wallet
 // session this cell was given. So every member that authorizes a write refuses until bindSourceBinding installs that binding.
 // The members a restart's recovery calls while the wallet is built (retained open and settle, revocationGeneration), the
-// read-only approvedCreateRequests and reconcile (which only completes approvals the chain shows included) read the ledger by exact
-// bytes or id and never read the binding: they are forwarded from the start.
+// read-only approvedCreateRequests and reconcile (which only completes approvals the chain shows included, and releases a sign line
+// the wallet proves was never signed) read the ledger by exact bytes or id and never read the binding: they are forwarded from the start.
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';

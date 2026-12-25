@@ -621,7 +621,7 @@ test('a rig profile publishes no artifact while the node names another signature
   }, silentStderr());
 });
 
-test('policy approval takes a signature chain id only under the profile that names it', async (t) => {
+test('policy approval refuses a request that names a signature chain id, also under the profile that has it', async (t) => {
   const node = await fakeNode(t);
   // An otherwise approvable commitment write on `chainIdentity`, with the extra request members a selected network may add.
   const refusalOf = (chainIdentity, extra = {}) => {
@@ -642,8 +642,8 @@ test('policy approval takes a signature chain id only under the profile that nam
 
   await withRigProfile(node.options.out, async (rig) => {
     assert.equal(rig.signatureChainId, chainId);
-    assert.equal(await refusalOf(rig.chain.genesisHash, { signatureChainId: chainId }), null);
-    for (const signatureChainId of [1, chainId + 1, String(chainId), null, undefined]) {
+    assert.equal(await refusalOf(rig.chain.genesisHash), null, 'under the profile the plain request is approved');
+    for (const signatureChainId of [chainId, 1, chainId + 1, String(chainId), null, undefined]) {
       assert.equal(await refusalOf(rig.chain.genesisHash, { signatureChainId }), 'request-shape', `under the profile, ${signatureChainId}`);
     }
   }, silentStderr());

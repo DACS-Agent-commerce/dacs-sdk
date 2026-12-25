@@ -70,6 +70,9 @@ export function confirmationTransaction(data) {
   return rig || (tx !== null && typeof tx === 'object' && !Array.isArray(tx) && !Object.hasOwn(tx, 'attrs')) ? tx : null;
 }
 
+/** Whether the node took the broadcast write `hash` into its pool, by the node's whole `answer`; false for every other answer, whose outcome is unknown. */
+export { broadcastTaken } from './payload-helpers.mjs';
+
 /** Makes the context of a job pass for `effectPass({..., context})`; see `pass-context.mjs`. */
 export { passContext } from './pass-context.mjs';
 /** The key-free Agreement relay view and pure public Agreement profile; see `keyless-agreement-transport.mjs`. */
@@ -323,7 +326,7 @@ const executeStageOf = body => {
  * for the current pass. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
  * SDK preparation, awaits `qualify`, the pass's refreshAuthority and its finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
  * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
- * `inner()`. Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
+ * `inner()`. A synchronous check takes `{phase}`, and at the signature also the `nonce` and `referenceBlock` of the transaction the key is asked for (`signing`, read in this same run, in which `checkContent` then compares the whole content with the message). Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
  * the transport record that stage withheld, and every other refusal keeps the unknown record. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
  * entry's) refuses that case `effect_pass_required`.
  * A pass may carry a `context` made by `passContext`: `runInEffectPass` runs its work in that context, which is where the native transport reads the
@@ -375,13 +378,13 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     await run(pass.finalStop, 'stop_check_timeout');
     return generation;
   }
-  function admitSynchronously(pass, generation, { phase, checkContent }) {
+  function admitSynchronously(pass, generation, { phase, signing, checkContent }) {
     network.assertWrite();
     if (!purchaseActionsAdmitted()) throw notAdmittedError();
     const local = owner.currentLocal();
     if (canonicalize(local) !== canonicalize(expectedLocal) || (qualify && generation !== local.connectionId)) fail('tp1_local_binding_changed');
     if (pass && !liveFence(pass.fence)) fail('effect_pass_invalid');
-    for (const check of pass?.synchronousChecks ?? []) assertSynchronousCheck(check({ phase }));
+    for (const check of pass?.synchronousChecks ?? []) assertSynchronousCheck(check({ phase, ...signing?.() }));
     if (pass) assertCurrentAuthorization(pass.context);
     const debit = checkContent?.();
     // An approved paid write names its pass ceiling; any other pass ceiling, higher or lower, is refused.
@@ -413,7 +416,7 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
     const scope = signScope.getStore();
     if (!scope) { gate.admitWrite(); gate.admitLocal(); return inner.sign(algorithm, message); }
     const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message, refuseForm), { hash: scope.transaction.hash, message }); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
+    return gate.pass({ phase: 'sign', signing: () => ({ nonce: scope.transaction?.content?.nonce, referenceBlock: scope.transaction?.content?.reference_block }), checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;
@@ -690,15 +693,15 @@ async function composeStages({ owner, journal, key, identityRecord, listings, pu
 // `requirePass` is set only by the keystore entry's composition; no option reaches it.
 async function buildNodeComposition(options, seller, requirePass = false) {
   const key = options?.key, network = rememberNetwork();
-  let keyCopy, transport, session, sellerAddress, evidenceDemos, paidApproval;
+  let keyCopy, transport, session, sellerAddress, evidenceDemos, paidApproval, paymentEvidenceAdapter = null;
   try {
-    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() },
+    const { owner, journal, approve, approveConfirmedWrite, publications, qualify, readQualifiedBuild, stateOwnership, paymentEvidenceApproval, stopped, feeCeilingOs, clock = { now: () => Date.now() },
       assertLocalEffectAdmission = () => {} } = checkConstruction(options).options;
     const admission = { ...options.admission };
     if (seller && approveConfirmedWrite !== null && typeof approveConfirmedWrite !== 'function') throw new TypeError('approveConfirmedWrite must be a function or an explicit null');
     if (!(key instanceof Uint8Array)) fail('invalid_mnemonic');
     keyCopy = Uint8Array.from(key);
-    if (qualify !== undefined && (!seller || typeof qualify !== 'function')) fail('invalid_params');
+    if ((qualify !== undefined && (!seller || typeof qualify !== 'function')) || (readQualifiedBuild !== undefined && (!seller || typeof readQualifiedBuild !== 'function'))) fail('invalid_params');
     if (seller && typeof stateOwnership?.held !== 'function') fail('state_ownership_required');
     if (seller && !PAYMENT_EVIDENCE_APPROVAL_MEMBERS.every(name => typeof paymentEvidenceApproval?.[name] === 'function')) fail('invalid_params');
     const { Demos, validateMnemonic } = await loadNodeDemos();
@@ -734,7 +737,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
         deliveryPublication: { ...deliveryPublication, authority: deliveryAuthority } });
     } else if (seller) {
       transport = createDevnetDemoTransport({ ...transportOptions, settlementPublication: publications?.settlementPublication, deliveryPublication: publications?.deliveryPublication,
-        demoArtifactPublication: publications?.demoArtifactPublication,
+        demoArtifactPublication: publications?.demoArtifactPublication, readReservedWrite: reserved => paymentEvidenceAdapter.readTransactionState(reserved),
         ...(approveConfirmedWrite === null ? {} : { approveConfirmedWrite: routeConfirmedWrite(approveConfirmedWrite, () => sellerAddress) }) });
     } else transport = createDevnetAgreementTransport(transportOptions);
     const transactionTransport = activeRig()
@@ -773,9 +776,9 @@ async function buildNodeComposition(options, seller, requirePass = false) {
       evidenceDemos = new NodeDemos();
       await evidenceDemos.connectWallet(normalizeMnemonic(mnemonic), { algorithm: 'ed25519' });
     }
-    const paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
+    paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
       demos: evidenceDemos, observer, journal, pins: expected, transportBinding: transport.transportBinding, clock, rpcUrl: transactionTransport.rpcUrl, isWalletLocked: () => session.isLocked(),
-      owner, fetchImpl, stamps, stopped, recordCause })) : null;
+      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild })) : null;
     const wallet = walletFactory();
     network.assertSame();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,

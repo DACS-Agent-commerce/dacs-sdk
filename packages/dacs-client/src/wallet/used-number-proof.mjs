@@ -32,9 +32,10 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * A kept row whose bytes do not have the hash, or that names another network or chain identity or none, proves nothing and
  * refuses the answer, however the transaction is signed. A transaction whose `from` is another
  * signing key always needs the wallet's signature. `held` is the signed held write, `{ hash, signature }`. `blockNumber` is the
- * height of the confirmed block the caller read and found `hash` in, never a height the answer names. `readNetworkInfo`
- * reads the node's `getNetworkInfo`; it is called at most once, after that block was read and only for a transaction the journal
- * does not keep, and its errors propagate. Whether the transaction used an account number is for the caller to read from the content.
+ * height of the block that includes `hash`; the content counts only while the caller also finds `hash` in that confirmed block.
+ * `readNetworkInfo` reads the node's `getNetworkInfo`; it is called at most once, after the node named that block and only for a
+ * transaction the journal does not keep, and its errors propagate. Whether the transaction used an account number is for the caller
+ * to read from the content.
  */
 export async function provenUsedNumberContent({ transaction, hash, blockNumber, held, address, pins: { network, chainIdentity }, rows, readNetworkInfo }) {
   const content = rebuildDemosSignedTransaction({ hash, transaction, network, chainIdentity })?.content;

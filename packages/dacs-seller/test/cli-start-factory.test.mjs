@@ -769,8 +769,9 @@ test('the listener options carry seller.json\'s publicOrigin, and a tls listener
   await assert.rejects(listenerOptions(tls), { name: 'TypeError', message: /over its 65536-byte limit/ });
 });
 
-// The approval ledger's sign-authorization and attempt-outcome line formats; every other line is an approval evidence line.
+// The approval ledger's sign-authorization, wallet-asked and attempt-outcome line formats; every other line is an approval evidence line.
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
+const ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const requestOf = (line) => (typeof line.requestBytes === 'string' ? JSON.parse(line.requestBytes) : null);
 const deliverableAddress = (jobId) => `dacs4:deliverable:${jobId}`;
@@ -778,10 +779,11 @@ const addressOf = (tx) => tx.content?.data?.[1]?.metadata?.logicalAddress;
 const broadcastsAt = (world, logicalAddress) => world.node.broadcasts.filter((tx) => addressOf(tx) === logicalAddress);
 const accessAnswer = (check) => { try { check(); return 'accepted'; } catch (error) { return error.code; } };
 
-// What one ledger line records: a policy decision (`refused:<reason>` or `confirmed`), a manual answer, a sign authorization, or
-// an attempt's outcome (`<outcome>:<reason>`).
+// What one ledger line records: a policy decision (`refused:<reason>` or `confirmed`), a manual answer, a sign authorization, the
+// wallet about to be asked for the signature (`asked`), or an attempt's outcome (`<outcome>:<reason>`).
 function ledgerStep(line) {
   if (line.format === SIGN_FORMAT) return 'sign';
+  if (line.format === ASKED_FORMAT) return 'asked';
   if (line.format === ATTEMPT_FORMAT) return line.reason ? `${line.outcome}:${line.reason}` : line.outcome;
   if (line.approvalMode !== 'policy') return `manual:${line.decision}`;
   return line.decision === 'approved' ? 'confirmed' : `refused:${line.policyReason}`;
@@ -831,7 +833,9 @@ test('a policy-approved write within the limits signs once, with its ledger rese
   const addresses = { SettlementEvidence: paid.body.evidenceAddress, Deliverable: deliverableAddress(job.jobId) };
   for (const [kind, logicalAddress] of Object.entries(addresses)) {
     const lines = writeLines(world, kind, job.jobId), [sign] = lines.filter((line) => line.format === SIGN_FORMAT);
-    assert.deepEqual(lines.map(ledgerStep).slice(0, 2), ['sign', 'confirmed'], `${kind}: the policy approved it with no hold`);
+    // A payment evidence authorization is a retained one, which the wallet's own reservation accounts for: it has no `asked` line.
+    const steps = kind === 'Deliverable' ? ['sign', 'asked', 'confirmed'] : ['sign', 'confirmed'];
+    assert.deepEqual(lines.map(ledgerStep).slice(0, steps.length), steps, `${kind}: the policy approved it with no hold`);
     assert.equal(lines.filter((line) => line.format === SIGN_FORMAT).length, 1, `${kind}: one sign authority`);
     assert.ok(lines.every((line) => line.attemptId === undefined), `${kind}: no held attempt`);
     assert.ok(BigInt(sign.totalOs) <= BigInt(SELLER_POLICY_DEFAULTS.maxWriteTotalOs), `${kind}: within the per-write ceiling`);
@@ -850,10 +854,11 @@ test('a policy-held pre-payment write goes to the composed manual approver under
   const approved = await started.buyer.agree(started.buyer.newJobId());
   assert.equal((await started.buyer.commit(approved.jobId)).body.status, 'committed');
   const lines = writeLines(world, 'FinalityCommitmentRecord', approved.jobId), [hold] = lines;
-  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'confirmed', 'spent']);
-  assert.ok(lines.every((line) => line.attemptId === hold.attemptId), 'every line names the hold\'s attemptId');
-  const [, , sign, confirmed, spent] = lines;
-  assert.deepEqual([confirmed.reservationId, spent.reservationId], [sign.reservationId, sign.reservationId], 'the confirmation and completion name the sign authority');
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'asked', 'confirmed', 'spent']);
+  const [, , sign, asked, confirmed, spent] = lines;
+  assert.ok(lines.every((line) => line === asked || line.attemptId === hold.attemptId), 'every line but the wallet-asked one names the hold\'s attemptId');
+  assert.deepEqual([asked.reservationId, confirmed.reservationId, spent.reservationId], [sign.reservationId, sign.reservationId, sign.reservationId],
+    'the wallet-asked line, the confirmation and the completion name the sign authority');
   assert.deepEqual(world.manual.asked.filter((shown) => shown.request.content.artifactKind === 'FinalityCommitmentRecord').map((shown) => shown.approvalHash), [hold.approvalHash],
     'the manual approver was asked once, for the held bytes');
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(approved.jobId)).length, 1, 'signed and sent once');
@@ -882,16 +887,17 @@ test('a failed sign-authorization write signs nothing and decides the write agai
   assert.equal((await started.buyer.commit(job.jobId)).body.status, 'committed', 'the new hold is approved and committed');
   const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId);
   assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'released:sign-authorization-failed',
-    'refused:cancellation-unknown', 'manual:approved', 'sign', 'confirmed', 'spent']);
-  const [first, second] = [lines[0].attemptId, lines[3].attemptId];
+    'refused:cancellation-unknown', 'manual:approved', 'sign', 'asked', 'confirmed', 'spent']);
+  const [first, second] = [lines[0].attemptId, lines[3].attemptId], [sign, asked] = lines.slice(5);
   assert.notEqual(first, second, 'the write is decided again under a new hold');
-  assert.ok(lines.slice(0, 3).every((line) => line.attemptId === first) && lines.slice(3).every((line) => line.attemptId === second));
+  assert.ok(lines.slice(0, 3).every((line) => line.attemptId === first) && lines.slice(3).every((line) => line === asked || line.attemptId === second));
+  assert.equal(asked.reservationId, sign.reservationId, 'the wallet-asked line names the new hold\'s sign authority');
   assert.equal(world.manual.asked.filter((shown) => shown.request.content.artifactKind === 'FinalityCommitmentRecord').length, 2, 'the new hold is asked again');
   assert.equal(world.signatures.length, signatures + 1, 'only the new hold\'s authority signed');
   assert.equal(broadcastsAt(world, finalityCommitmentAddress(job.jobId)).length, 1);
 });
 
-test('a confirmation that differs from the approved request releases it and broadcasts nothing', async (t) => {
+test('a confirmation that differs from the approved request keeps its sign line held and broadcasts nothing', async (t) => {
   const world = await purchaseWorld(t), started = await world.start();
   const job = await started.buyer.agree(started.buyer.newJobId()), logicalAddress = finalityCommitmentAddress(job.jobId);
   // The node confirms the commitment CREATE with one more OS of network fee than the request the operator approved.
@@ -905,8 +911,8 @@ test('a confirmation that differs from the approved request releases it and broa
   };
   assert.equal((await started.buyer.commit(job.jobId)).status, 503);
   const lines = writeLines(world, 'FinalityCommitmentRecord', job.jobId), sign = lines.find((line) => line.format === SIGN_FORMAT);
-  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'released:wallet-released']);
-  assert.equal(lines.at(-1).reservationId, sign.reservationId, 'the release names the sign authority');
+  assert.deepEqual(lines.map(ledgerStep), ['refused:cancellation-unknown', 'manual:approved', 'sign', 'asked']);
+  assert.equal(lines.at(-1).reservationId, sign.reservationId, 'the asked line names the sign authority, which nothing ends');
   assert.equal(world.node.confirms.filter((tx) => addressOf(tx) === logicalAddress).length, 1, 'the node was asked to confirm once');
   assert.equal(broadcastsAt(world, logicalAddress).length, 0, 'nothing was broadcast');
 });
@@ -1190,7 +1196,7 @@ test('before binding only retained open and settle use exact ledger state, all a
   } });
   assert.ok(sessionBuilds.some((call) => call.args[0].walletSession === started.walletSession), 'the start reached finalize and its hook');
   const { job } = await paidJob(started);
-  assert.deepEqual(writeLines(world, 'Deliverable', job.jobId).map(ledgerStep).slice(0, 2), ['sign', 'confirmed'], 'the bound policy approves a write');
+  assert.deepEqual(writeLines(world, 'Deliverable', job.jobId).map(ledgerStep).slice(0, 3), ['sign', 'asked', 'confirmed'], 'the bound policy approves a write');
   const signLine = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
   const held = { ledgerId: signLine.reservationId, requestText: signLine.requestBytes };
   assert.deepEqual(await cell.retained.open(held.requestText), held, 'open finds the payment evidence authorization by its exact bytes');

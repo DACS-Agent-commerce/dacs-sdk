@@ -118,9 +118,9 @@ test('payment-evidence adapter recognizes pre-activation bare-signed CREATE read
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied', 'pre-activation block 99 still applied after reservation consumed');
 });
 
-// The activation window runs from the activation height 100 to 150, both included.
-for (const [blockNum, cause] of [[100, 'readback_unverified'], [150, 'readback_unverified'], [151, 'retained_transaction_invalid']]) {
-  test(`payment-evidence adapter keeps the reservation of a bare-signed CREATE included at block ${blockNum} of a fork active from block 100`, async (t) => {
+// The activation window runs from the activation height 100 to 150, both included. The kept bytes are read in the form saved with them.
+for (const blockNum of [100, 150, 151]) {
+  test(`payment-evidence adapter ends the reservation of its own bare-signed CREATE included at block ${blockNum} of a fork active from block 100`, async (t) => {
     let info = inactiveInfo();
     const w = await replayWorld(t);
     setNodeNetworkInfo(w, () => info, { blockNumber: () => blockNum });
@@ -130,15 +130,14 @@ for (const [blockNum, cause] of [[100, 'readback_unverified'], [150, 'readback_u
 
     info = activeInfo(1337, 100);
     const state = await w.adapter.readTransactionState(signed);
-    assert.equal(state.state, 'pending');
-    assert.equal(w.session.internalCauseOf(state).code, cause);
-    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash, 'the reservation still holds the signed bytes');
+    assert.equal(state.state, 'applied');
+    assert.equal((await recordOf(w)).active, null, 'the execution ended the reservation');
     assert.equal(w.innerSigns.length, signs, 'nothing is signed again');
     assert.equal(w.node.broadcasts.length, 1, 'nothing is sent again');
   });
 }
 
-test('payment-evidence adapter leaves a consumed bare-signed CREATE pending when its block is in the activation window', async (t) => {
+test('payment-evidence adapter still reads its own consumed bare-signed CREATE as applied when its block is in the activation window', async (t) => {
   let info = inactiveInfo();
   const w = await replayWorld(t);
   setNodeNetworkInfo(w, () => info, { blockNumber: () => 120 });
@@ -148,9 +147,7 @@ test('payment-evidence adapter leaves a consumed bare-signed CREATE pending when
   assert.equal((await recordOf(w)).active, null);
 
   info = activeInfo(1337, 100);
-  const state = await w.adapter.readTransactionState(signed);
-  assert.equal(state.state, 'pending');
-  assert.equal(w.session.internalCauseOf(state).code, 'readback_unverified');
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
 });
 
 test('payment-evidence adapter refuses before signing when getNetworkInfo fails or lacks signatureDomain, then proceeds when node recovers', async (t) => {

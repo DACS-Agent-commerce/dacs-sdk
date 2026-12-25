@@ -153,7 +153,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     state.freshPass = passes.get(openedRequest) ?? null;
     passes.delete(openedRequest);
     // The answer signer reads the job's parties from the request's bootstrap scope, as the route did.
-    const scope = wire.bootstrap?.enter(opened.header);
+    const scope = wire.bootstrap?.enter(opened.header, opened.path);
     try { return await auth.sign(openedRequest, status, text); } finally { scope?.end(); }
   };
 

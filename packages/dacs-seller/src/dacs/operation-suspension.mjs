@@ -44,7 +44,8 @@ const laneOf = (operationId) => { if (isOperationId(operationId)) return sha256H
 // `suspended` record it clears, which carries the mark when the mark cleared it. A record of another operation than the lane's is a foreign entry.
 function parseSuspensionRecord(text, seq, lane, previous) {
   let record;
-  try { record = readEvidence(JSON.parse(text)); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = JSON.parse(text); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} is not valid JSON`, cause); }
+  try { record = readEvidence(record); } catch (cause) { throw unavailable(`suspension record ${seq} of lane ${lane} belongs to another network profile`, cause); }
   const valid = record !== null && typeof record === 'object' && `${canonicalize(stampEvidence(record))}\n` === text && Object.hasOwn(MEMBERS, record.state)
     && MEMBERS[record.state].includes(Object.keys(record).sort().join()) && record.seq === seq && record.lane === lane && isOperationId(record.operationId) && [undefined, true].includes(record.unsigned) && (record.state === 'suspended'
       ? SUSPENSION_CAUSES.includes(record.cause) && SUSPENSION_BOUNDARIES.includes(record.boundary) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0

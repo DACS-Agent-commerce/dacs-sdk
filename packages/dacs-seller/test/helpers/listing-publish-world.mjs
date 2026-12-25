@@ -112,7 +112,7 @@ export const SCAN_PAGE_LIMIT = 51;
 /**
  * A scripted TP-1 node holding `published` (or nothing when it is null). `calls` lists each read (`GET <path>` or the nodeCall
  * message); `gate`, when set, is awaited before each answer. The history scan's prefix search (exactMatch false, limit 51)
- * answers `scanRows` when set, else the held CREATE's rows. `answer(message, { url, init, call })`, when set, may return a
+ * answers `scanRows` when set, else the held CREATE's rows; an exact search answers only the rows of that name, as the node does. `answer(message, { url, init, call })`, when set, may return a
  * Response that replaces the scripted one. A message neither reader sends fails the read.
  */
 export function scriptedNode(published) {
@@ -135,7 +135,7 @@ export function scriptedNode(published) {
     if (prefixSearch && call.data.options.limit !== SCAN_PAGE_LIMIT) throw new Error(`TEST-unscripted-scan-limit:${call.data.options.limit}`);
     if (message === 'getTransactionHistory') return reply(nodeHistoryPage(call.data.address === held?.native.owner ? held.history : [], call.data));
     const answers = { getTxByHash: held?.tx ?? null, getTransactionStatus: nodeInclusionAnswer(held?.tx),
-      searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : held?.rows ?? [],
+      searchStoragePrograms: prefixSearch ? node.scanRows ?? held?.rows ?? [] : (held?.rows ?? []).filter((row) => row.programName === call.data?.query),
       getNetworkInfo: held?.networkInfo ?? null, getChainIdentity: { chainId: null, genesisHash: RECORD.chainIdentity, genesisDataHash: sha256Hex('TEST genesis data') } };
     if (!Object.hasOwn(answers, message)) throw new Error(`TEST-unscripted-node-read:${message}`);
     return reply(answers[message]);
