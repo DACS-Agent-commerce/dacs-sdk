@@ -1,7 +1,7 @@
 // Resolve the active rig profile on every call so concurrent async scopes never
 // share pins or permissions. Outside a rig scope every lookup yields TP-1 defaults.
 import * as wire from '@kynesyslabs/dacs/wire';
-import { networkStamp, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { matchesNetworkStamp, networkStamp, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 
 /** Return the active rig selection for the current async context, or undefined when unselected. */
 export const selectedRig = () => wire.selectedRig();
@@ -9,7 +9,7 @@ export const selectedRig = () => wire.selectedRig();
 /** Remember the network selected now (active rig profile or unselected public testnet). */
 export const rememberNetwork = () => wire.rememberNetwork();
 
-export { networkStamp, readEvidence, stampEvidence };
+export { matchesNetworkStamp, networkStamp, readEvidence, stampEvidence };
 
 /** Return the active verified rig profile, or undefined when unselected. */
 export const activeRig = () => selectedRig()?.profile;

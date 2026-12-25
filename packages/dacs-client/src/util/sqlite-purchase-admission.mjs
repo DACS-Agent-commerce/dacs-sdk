@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { OperationError } from '../client-errors.mjs';
-import { activeRig, networkStamp, selectedRig } from './network-selection.mjs';
+import { activeRig, matchesNetworkStamp, networkStamp, selectedRig } from './network-selection.mjs';
 import { isSqliteHandleRetired } from './sqlite-write-lease.mjs';
 
 const require = createRequire(import.meta.url);
@@ -39,7 +39,7 @@ export function stampSqlitePurchaseDatabase(db) {
   if (stamp === undefined) return;
   selectedRig().assertWrite();
   const stored = storedNetwork(db);
-  if (stored === stamp) return;
+  if (matchesNetworkStamp(stored)) return;
   const used = metadataStatement(db, "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'operations'").get()
     && metadataStatement(db, 'SELECT 1 FROM main.operations LIMIT 1').get();
   if (stored !== undefined || used) throw new OperationError('purchase_store_profile_mismatch', 'the purchase store belongs to another network profile');
@@ -66,7 +66,7 @@ export function checkSqlitePurchaseDatabase(db) {
     throw new OperationError('purchase_store_unsupported_journal_mode', 'purchase transactions require a rollback and crash-safe journal mode');
   }
   if (main.file) {
-    if (storedNetwork(db) !== networkStamp()) {
+    if (!matchesNetworkStamp(storedNetwork(db))) {
       throw new OperationError('purchase_store_profile_mismatch', 'the purchase store belongs to another network profile');
     }
     if (activeRig()?.readOnly !== true) {

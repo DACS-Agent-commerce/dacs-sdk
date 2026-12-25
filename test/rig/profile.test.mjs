@@ -16,6 +16,7 @@ import {
   assertPrivateChain,
   assertRigWrite,
   loadRigProfile,
+  matchesNetworkStamp,
   matchesRigProfile,
   networkIdentityDigests,
   networkIdentityRecord,
@@ -29,6 +30,7 @@ import {
   withRigProfile,
   withRigRecovery,
 } from '@kynesyslabs/dacs/rig';
+import { acceptedMarks, refusedMarks } from './network-marks.mjs';
 
 const { TP1_APPROVED_IDENTITY_RECORD: tp1, TP1_APPROVED_IDENTITY_RECORD_DIGESTS: tp1Digests, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES: fixtureChains } = wire;
 const DAY_MS = 86_400_000;
@@ -821,7 +823,7 @@ test('evidence stamping and reading keep TP-1 and distinct rig profiles strictly
 
   let stampedA;
   await withRigProfile(fileA, () => {
-    assert.equal(networkStamp(), canonicalize({ kind: 'rig', hash: a.hash }));
+    assert.equal(networkStamp(), `{"kind":"rig","hash":"${a.hash}"}`);
     stampedA = stampEvidence(plain);
     assert.deepEqual(stampedA, { ...plain, networkProfile: { kind: 'rig', hash: a.hash } });
     assert.deepEqual(readEvidence(stampedA), plain);
@@ -838,6 +840,36 @@ test('evidence stamping and reading keep TP-1 and distinct rig profiles strictly
   assert.throws(() => readEvidence(stampedA), /network_profile_mismatch/);
   await withRigProfile(fileB, () => {
     assert.throws(() => readEvidence(stampedA), /network_profile_mismatch/);
+  }, quiet);
+});
+
+test('a stored mark is accepted in either member order under its own profile, and only a missing one without a profile', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-mark-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const operator = keyPair(), files = [join(dir, 'a.json'), join(dir, 'b.json')];
+  const [a, b] = files.map(() => buildProfile({ operator, observedAt: Date.now() - 1000 }));
+  await writeFile(files[0], a.bytes, { mode: 0o600 });
+  await writeFile(files[1], b.bytes, { mode: 0o600 });
+  setOperatorEnv(t, operator.b64);
+  const [first, second] = acceptedMarks(a.hash);
+
+  assert.equal(matchesNetworkStamp(undefined), true);
+  for (const stored of [null, '', first, second]) assert.equal(matchesNetworkStamp(stored), false, `without a profile: ${stored}`);
+
+  const rigA = await withRigProfile(files[0], rig => {
+    assert.deepEqual([matchesNetworkStamp(first), matchesNetworkStamp(second)], [true, true]);
+    for (const [what, stored] of refusedMarks(a.hash)) assert.equal(matchesNetworkStamp(stored), false, what);
+    for (const stored of [undefined, null, 1, true, [first], Buffer.from(first), new String(first), { kind: 'rig', hash: a.hash }]) {
+      assert.equal(matchesNetworkStamp(stored), false, `no string: ${typeof stored}`);
+    }
+    return rig;
+  }, quiet);
+
+  // A profile the caller kept decides instead of the active one.
+  await withRigProfile(files[1], () => {
+    assert.deepEqual([first, second].map(stored => matchesNetworkStamp(stored)), [false, false]);
+    assert.deepEqual([first, second].map(stored => matchesNetworkStamp(stored, rigA)), [true, true]);
+    assert.equal(matchesNetworkStamp(networkStamp(), rigA), false);
   }, quiet);
 });
 

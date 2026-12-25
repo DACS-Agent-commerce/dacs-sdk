@@ -19,7 +19,7 @@
 // Errors carry the durable journal's codes (journal-capacity, journal-busy,
 // journal-integrity, journal-invalid). No key or secret is ever stored.
 import DatabaseSync from 'better-sqlite3';
-import { assertRigWrite, networkStamp } from '@kynesyslabs/dacs/rig';
+import { assertRigWrite, matchesNetworkStamp, networkStamp } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, fsyncSync, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, rmSync } from 'node:fs';
@@ -227,8 +227,8 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
       }
       let meta;
       try { meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((row) => [row.key, row.value])); } catch (error) { fail('journal-integrity', 'the party Vet store schema is absent or changed', { cause: error }); }
-      const stamp = networkStamp(), expectedKeys = stamp ? 'format,network_profile,store_id,totals,version' : 'format,store_id,totals,version';
-      if (Object.keys(meta).sort().join() !== expectedKeys || meta.format !== PARTY_VET_STORE_FORMAT || meta.network_profile !== stamp || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      const expectedKeys = networkStamp() ? 'format,network_profile,store_id,totals,version' : 'format,store_id,totals,version';
+      if (Object.keys(meta).sort().join() !== expectedKeys || meta.format !== PARTY_VET_STORE_FORMAT || !matchesNetworkStamp(meta.network_profile) || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
       return meta.store_id;
     });
   } catch (error) { try { db?.close(); } catch { /* already failed */ } closed = true; throw translate(error); }

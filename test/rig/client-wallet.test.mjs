@@ -14,6 +14,7 @@ import { openDurableWalletJournal, readDurableWalletJournalUsage } from '@kynesy
 import { createExactOperatorApproval, parsePolicyLedger } from '../../packages/dacs-client/src/devnet-demo/operator-approval.mjs';
 import { PURCHASE_STATE_SCHEMA } from '../../packages/dacs-client/src/purchase-state-schema.mjs';
 import { BARE_HASH_DOMAIN, readTransactionSignaturePrefix, signatureDomainFromNetworkInfo } from '../../packages/dacs-client/src/dacs/transaction-signature-domain.mjs';
+import { createSqlitePurchaseStore } from '../../packages/dacs-client/src/seams/purchase-store-not-wired.mjs';
 import { checkSqlitePurchaseDatabase, checkSqlitePurchaseInput } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
 import { signsTransactionHash } from '../../packages/dacs-client/src/wallet/node-signing-inputs.mjs';
 import { createSignerReservations } from '../../packages/dacs-client/src/wallet/signer-reservation.mjs';
@@ -21,6 +22,7 @@ import { agreementProfileFor } from '../../packages/dacs-client/src/wallet/devne
 import { createSdkWalletSession } from '../../packages/dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { nodeBroadcastAnswer } from '../helpers/node-transaction-answer.mjs';
 import { fakeNode } from './fake-node.mjs';
+import { acceptedMarks, refusedMarks } from './network-marks.mjs';
 
 const quiet = { write() {} };
 const RELAY_ORIGIN = 'https://node-wallet.invalid';
@@ -898,6 +900,136 @@ test('the purchase stamp leaves a host table named meta alone and never relabels
   checkSqlitePurchaseDatabase(publicDb);
   assert.throws(() => checkSqlitePurchaseDatabase(rigDb), { code: 'purchase_store_profile_mismatch' });
   for (const db of [publicDb, rigDb]) assert.deepEqual({ ...db.prepare('SELECT * FROM meta').get() }, { id: 7, body: null });
+});
+
+test('a wallet journal works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
+  const node = await fakeNode(t);
+  const dir = mkdtempSync(join(tmpdir(), 'dacs-rig-journal-mark-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'journal.sqlite'), integrity = { code: 'journal-integrity' };
+  const rows = () => readDurableWalletJournalUsage({ path, describe: () => null }).rows.length;
+  const open = () => openDurableWalletJournal({ path, mode: 'open' });
+  const withFile = (work) => { const db = new DatabaseSync(path); try { return work(db); } finally { db.close(); } };
+  const mark = () => withFile((db) => db.prepare("SELECT value FROM meta WHERE key = 'network_profile'").get()?.value);
+  const setMark = (text) => withFile((db) => db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('network_profile', ?)").run(text));
+
+  await withRigProfile(node.options.out, async (rig) => {
+    const [first, second] = acceptedMarks(rig.hash);
+    const created = openDurableWalletJournal({ path, mode: 'create' });
+    await created.put('k/0', { v: 0 });
+    created.close();
+    assert.equal(mark(), first);
+
+    for (const [index, text] of [first, second].entries()) {
+      setMark(text);
+      const journal = open(), key = `k/${index + 1}`;
+      try {
+        assert.deepEqual(await journal.get('k/0'), { v: 0 });
+        await journal.put(key, { v: index });
+        assert.equal(await journal.withWalletLock('lane', async () => 'held'), 'held');
+        assert.deepEqual((await journal.entries()).at(-1), [key, { v: index }]);
+        assert.equal(journal.usage(() => null).rows.length, index + 2);
+      } finally { journal.close(); }
+      assert.equal(rows(), index + 2);
+      assert.equal(mark(), text);
+    }
+
+    // An open journal reads the mark again at each use.
+    const journal = open();
+    try {
+      for (const [what, text] of refusedMarks(rig.hash)) {
+        setMark(text);
+        assert.throws(open, integrity, what);
+        assert.throws(rows, integrity, what);
+        await assert.rejects(journal.get('k/0'), integrity, what);
+        await assert.rejects(journal.put('k/0', { v: 9 }), integrity, what);
+        assert.throws(() => journal.usage(() => null), integrity, what);
+        assert.equal(mark(), text, what);
+      }
+      withFile((db) => db.exec("DELETE FROM meta WHERE key = 'network_profile'"));
+      assert.throws(open, integrity);
+      assert.throws(rows, integrity);
+      await assert.rejects(journal.get('k/0'), integrity);
+      setMark(second);
+      assert.deepEqual(await journal.get('k/0'), { v: 0 });
+    } finally { journal.close(); }
+  }, quiet);
+
+  // A journal opened with the second text stays with its own network when another one, or none, is selected.
+  const other = await fakeNode(t), elsewhere = { code: 'network_profile_mismatch' };
+  const held = await withRigProfile(node.options.out, async () => open(), quiet);
+  try {
+    const use = async () => {
+      await assert.rejects(held.get('k/0'), elsewhere);
+      await assert.rejects(held.put('k/0', { v: 9 }), elsewhere);
+      assert.throws(() => held.usage(() => null), elsewhere);
+    };
+    await withRigProfile(other.options.out, use, quiet);
+    await use();
+    await withRigProfile(node.options.out, async () => assert.deepEqual(await held.get('k/0'), { v: 0 }), quiet);
+  } finally { held.close(); }
+
+  // Without a profile either text is refused, and a journal without a mark opens.
+  assert.throws(open, integrity);
+  assert.throws(rows, integrity);
+  withFile((db) => db.exec("DELETE FROM meta WHERE key = 'network_profile'"));
+  open().close();
+  assert.equal(rows(), 3);
+});
+
+test('a purchase store works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
+  const node = await fakeNode(t);
+  const { stampSqlitePurchaseDatabase } = await import('../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'dacs-rig-purchase-mark-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'purchases.sqlite'), mismatch = { code: 'purchase_store_profile_mismatch' };
+  const store = createSqlitePurchaseStore();
+  const open = () => { const db = new DatabaseSync(path); db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;'); return db; };
+  const mark = (db) => db.prepare('SELECT stamp FROM dacs_purchase_network').get()?.stamp;
+  const setMark = (db, value) => db.prepare('UPDATE dacs_purchase_network SET stamp = ?').run(value);
+
+  await withRigProfile(node.options.out, async (rig) => {
+    const [first, second] = acceptedMarks(rig.hash);
+    let db = open();
+    t.after(() => db.close());
+    db.exec(PURCHASE_STATE_SCHEMA);
+    db.exec('CREATE TABLE notes (text TEXT)');
+    assert.throws(() => checkSqlitePurchaseDatabase(db), mismatch);
+    stampSqlitePurchaseDatabase(db);
+    assert.equal(mark(db), first);
+
+    for (const text of [first, second]) {
+      setMark(db, text);
+      db.close();
+      db = open();
+      stampSqlitePurchaseDatabase(db);
+      store.transaction(db, () => { db.prepare('INSERT INTO notes VALUES (?)').run(text); });
+      assert.equal(db.prepare('SELECT text FROM notes ORDER BY rowid DESC').get().text, text);
+      assert.equal(mark(db), text);
+    }
+
+    const noText = [null, 7, Buffer.from(first)].map((value) => ['a value that is no text', value]);
+    for (const [what, value] of [...refusedMarks(rig.hash), ...noText]) {
+      setMark(db, value);
+      const before = mark(db);
+      assert.throws(() => checkSqlitePurchaseDatabase(db), mismatch, what);
+      assert.throws(() => stampSqlitePurchaseDatabase(db), mismatch, what);
+      assert.throws(() => store.transaction(db, () => assert.fail('the callback ran')), mismatch, what);
+      assert.deepEqual(mark(db), before, what);
+    }
+    setMark(db, second);
+  }, quiet);
+
+  // Without a profile either text and an empty mark are refused, and a store without a mark works.
+  const db = open();
+  t.after(() => db.close());
+  for (const change of ['SELECT 1', 'UPDATE dacs_purchase_network SET stamp = NULL', 'DELETE FROM dacs_purchase_network']) {
+    db.exec(change);
+    assert.throws(() => checkSqlitePurchaseDatabase(db), mismatch, change);
+  }
+  db.exec('DROP TABLE dacs_purchase_network');
+  checkSqlitePurchaseDatabase(db);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM notes').get().n, 2);
 });
 
 test('withRigRecovery reads journal, purchase store, and approval ledger without creating files or allowing writes, signs, or sends', async (t) => {

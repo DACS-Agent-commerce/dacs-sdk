@@ -27,7 +27,7 @@ import { dirname, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
 import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
-import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
+import { matchesNetworkStamp, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 
 export const DURABLE_WALLET_JOURNAL_FORMAT = 'dacs-durable-wallet-journal';
 export const DURABLE_WALLET_JOURNAL_VERSION = 1;
@@ -90,9 +90,10 @@ const digestOf = (journalId, key, text) => sha256(`${DURABLE_WALLET_JOURNAL_FORM
 // changed, moved or removed row fails closed instead of reading as absent.
 // The same scan totals the eb/ history namespace (historyRecords and
 // historyBytes); the native namespace is the verified total minus those.
-function readMeta(db, journalId, expectedStamp = networkStamp()) {
+// `rig` is the profile the journal was opened under; without one the active profile decides.
+function readMeta(db, journalId, rig) {
   const m = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((r) => [r.key, r.value]));
-  if (m.network_profile !== expectedStamp || m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
+  if (!matchesNetworkStamp(m.network_profile, rig) || m.format !== DURABLE_WALLET_JOURNAL_FORMAT || m.journal_id !== journalId) fail('journal-integrity', 'the journal identity changed');
   const totals = db.prepare("SELECT count(*) AS n, coalesce(sum(bytes), 0) AS bytes, coalesce(max(seq), 0) AS seq, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN 1 ELSE 0 END), 0) AS history_n, coalesce(sum(CASE WHEN substr(key, 1, 3) = 'eb/' THEN bytes ELSE 0 END), 0) AS history_bytes FROM records").get();
   if (String(totals.n) !== m.records || String(totals.bytes) !== m.total_bytes || totals.seq >= Number(m.next_seq)) fail('journal-integrity', 'journal record totals changed outside this journal');
   m.historyRecords = Number(totals.history_n);
@@ -105,8 +106,8 @@ function decodeRow(journalId, row) {
 }
 
 // What every row takes, beside the limits: `describe(key, value)` picks what the caller needs of a row's value.
-function readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, expectedStamp = networkStamp()) {
-  readMeta(db, journalId, expectedStamp);
+function readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, rig) {
+  readMeta(db, journalId, rig);
   const rows = db.prepare('SELECT key, value, digest, bytes FROM records ORDER BY seq').all()
     .map((row) => Object.freeze({ key: row.key, bytes: row.bytes, history: row.key.startsWith('eb/'), facts: describe(row.key, decodeRow(journalId, row)) }));
   return Object.freeze({ maxRecords, maxValueBytes, maxTotalBytes, rows: Object.freeze(rows) });
@@ -142,7 +143,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   maxRecords = DEFAULT_LIMITS.maxRecords, maxKeyBytes = 512, maxValueBytes = DEFAULT_LIMITS.maxValueBytes, maxTotalBytes = DEFAULT_LIMITS.maxTotalBytes, identity = OS_IDENTITY } = {}) {
   if (typeof path !== 'string' || !isAbsolute(path) || path.includes('\0') || path.startsWith('file:')) fail('journal-invalid', 'an explicit absolute caller-owned database path is required');
   if (mode !== 'create' && mode !== 'open') fail('journal-invalid', "mode must be explicitly 'create' or 'open'");
-  const guard = rememberNetwork(), rigSelection = selectedRig(), expectedStamp = networkStamp(), readOnly = activeRig()?.readOnly === true;
+  const guard = rememberNetwork(), rigSelection = selectedRig(), rig = rigSelection?.profile, readOnly = rig?.readOnly === true;
   if (mode === 'create') guard.assertWrite();
   if (expectedJournalId !== undefined && (typeof expectedJournalId !== 'string' || !/^[a-f0-9]{32}$/.test(expectedJournalId))) fail('journal-invalid', 'expected journal id is malformed');
   bounded('lockTimeoutMs', lockTimeoutMs, 0, 60_000); bounded('pollMs', pollMs, 5, 1000); bounded('busyTimeoutMs', busyTimeoutMs, 0, 10_000);
@@ -188,13 +189,13 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
         const id = randomBytes(16).toString('hex');
         const insert = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
         for (const [k, v] of [['format', DURABLE_WALLET_JOURNAL_FORMAT], ['version', String(DURABLE_WALLET_JOURNAL_VERSION)], ['journal_id', id], ['records', '0'], ['total_bytes', '0'], ['next_seq', '1'], ['fence', '0']]) insert.run(k, v);
-        if (expectedStamp !== undefined) insert.run('network_profile', expectedStamp);
+        if (rig) insert.run('network_profile', networkStamp());
         return id;
       }
       let rows;
       try { rows = db.prepare('SELECT key, value FROM meta').all(); } catch (error) { fail('journal-integrity', 'the journal schema is absent or changed', { cause: error }); }
       const meta = Object.fromEntries(rows.map((r) => [r.key, r.value]));
-      if (meta.network_profile !== expectedStamp || meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
+      if (!matchesNetworkStamp(meta.network_profile, rig) || meta.format !== DURABLE_WALLET_JOURNAL_FORMAT || meta.version !== String(DURABLE_WALLET_JOURNAL_VERSION) || !/^[a-f0-9]{32}$/.test(meta.journal_id ?? '')) fail('journal-integrity', 'the journal format, version or identity is not recognized');
       if (expectedJournalId !== undefined && meta.journal_id !== expectedJournalId) fail('journal-integrity', 'the journal identity differs from the expected journal');
       return meta.journal_id;
     });
@@ -211,7 +212,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return key;
   };
 
-  const meta = () => readMeta(db, journalId, expectedStamp);
+  const meta = () => readMeta(db, journalId, rig);
   const decode = (row) => decodeRow(journalId, row);
 
   async function get(key) {
@@ -242,7 +243,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return tx('BEGIN', () => {
       const version = `${db.prepare('PRAGMA data_version').get().data_version}/${db.prepare('SELECT total_changes() AS n').get().n}`;
       if (lastUsage?.version !== version || lastUsage.describe !== describe) {
-        lastUsage = { version, describe, answer: readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, expectedStamp) };
+        lastUsage = { version, describe, answer: readUsage(db, journalId, { maxRecords, maxValueBytes, maxTotalBytes }, describe, rig) };
       }
       return lastUsage.answer;
     });

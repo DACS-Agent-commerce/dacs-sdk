@@ -144,7 +144,7 @@ import { dirname, isAbsolute } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
+import { activeRig, matchesNetworkStamp, networkStamp } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
@@ -394,7 +394,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       }).immediate();
       journalId = db.prepare("SELECT value FROM journal_meta WHERE key = 'journal-id'").get().value;
     }
-    if (db.prepare("SELECT value FROM journal_meta WHERE key = 'network_profile'").get()?.value !== networkStamp()) throw Object.assign(new TypeError('wallet journal network profile mismatch'), { code: 'network_profile_mismatch' });
+    if (!matchesNetworkStamp(db.prepare("SELECT value FROM journal_meta WHERE key = 'network_profile'").get()?.value)) throw Object.assign(new TypeError('wallet journal network profile mismatch'), { code: 'network_profile_mismatch' });
     const own = db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ?").get(table);
     const foreign = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB '*_creates' AND name <> ?").get(table);
     if (!own || foreign) throw new TypeError('the wallet journal file was made for another kind of journal; it is not read');

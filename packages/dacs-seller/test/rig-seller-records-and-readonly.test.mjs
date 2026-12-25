@@ -6,7 +6,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import Database from 'better-sqlite3';
+import { contentHash } from '@kynesyslabs/dacs';
 import { withRigProfile, withRigRecovery } from '@kynesyslabs/dacs/rig';
+import { acceptedMarks, refusedMarks } from '../../../test/rig/network-marks.mjs';
+import { SDK_WALLET_ADDRESS, sdkSignedCreate, signMessageAsTestWallet } from './helpers/payment-evidence-wallet-sdk.mjs';
 import { fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
 import { assertKitDataFormat } from '../src/dacs/kit-data-format.mjs';
 import { createEffectHistory } from '../src/dacs/effect-history.mjs';
@@ -355,4 +358,99 @@ test('an open party Vet store is not changed after its profile ended, and stays 
   const node = await fakeNode(t), { store, after } = await partyVetStoreOf(t, node);
   await assert.rejects(after(async () => store.update('job', () => ({ checkpoint: 'changed' }))), { code: 'rig_profile_invalid' });
   assert.deepEqual(await after(async () => store.read('job')), { checkpoint: 'planned' });
+});
+
+// Reads and replaces the network mark in the metadata table `meta` of the SQLite file at `path`, as another program would.
+function savedMark(path, meta) {
+  const withFile = (work) => { const db = new Database(path); try { return work(db); } finally { db.close(); } };
+  return {
+    read: () => withFile((db) => db.prepare(`SELECT value FROM ${meta} WHERE key = 'network_profile'`).get()?.value),
+    write: (value) => withFile((db) => db.prepare(`INSERT OR REPLACE INTO ${meta} (key, value) VALUES ('network_profile', ?)`).run(value)),
+    remove: () => withFile((db) => db.prepare(`DELETE FROM ${meta} WHERE key = 'network_profile'`).run()),
+  };
+}
+
+test('a party Vet store works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
+  const node = await fakeNode(t), { path, store } = await partyVetStoreOf(t, node), integrity = { code: 'journal-integrity' };
+  store.close();
+  const mark = savedMark(path, 'meta'), open = () => openPartyVetStore({ path, mode: 'open' });
+  await withRigProfile(node.options.out, async (rig) => {
+    const [first, second] = acceptedMarks(rig.hash);
+    assert.equal(mark.read(), first);
+    let checkpoint = 'planned';
+    for (const text of [first, second]) {
+      mark.write(text);
+      const opened = open();
+      try {
+        assert.deepEqual(await opened.read('job'), { checkpoint });
+        checkpoint = text;
+        await opened.update('job', () => ({ checkpoint }));
+        assert.deepEqual(await opened.read('job'), { checkpoint });
+      } finally { opened.close(); }
+      assert.equal(mark.read(), text);
+    }
+    for (const [what, text] of refusedMarks(rig.hash)) {
+      mark.write(text);
+      assert.throws(open, integrity, what);
+      assert.equal(mark.read(), text, what);
+    }
+    mark.remove();
+    assert.throws(open, integrity, 'no mark under a profile');
+    mark.write(second);
+  }, silentStderr());
+  assert.throws(open, integrity, 'a mark without a profile');
+  mark.remove();
+  open().close();
+});
+
+test('a payment-evidence journal works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
+  const node = await fakeNode(t), path = join(makeTempDir(t), 'pe.sqlite'), mismatch = { code: 'network_profile_mismatch' };
+  const mark = savedMark(path, 'journal_meta');
+  const inputFor = (jobId) => {
+    const artifact = { evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success' };
+    return { logicalAddress: `dacs4:evidence:${jobId}:demos-native:DEM:1`, artifact, writer: `did:demos:agent:${SDK_WALLET_ADDRESS.slice(2)}`,
+      artifactKind: 'SettlementEvidence', jobId, receiptContentHash: contentHash(artifact) };
+  };
+  // Each opening signs at the nonce after `nonce`, as a wallet does whose earlier writes the chain has executed.
+  const openAt = (nonce, rig) => createPaymentEvidenceWalletJournal({
+    path, broadcast: async () => ({ accepted: true }),
+    signCreate: async (input) => {
+      const { hash, content } = await sdkSignedCreate(input, { nonce: nonce + 1, timestamp: 1700000000000,
+        prepare: (create) => Object.assign(create, { network: 'demos-testnet', chainIdentity: rig.chain.genesisHash }) });
+      const signature = await signMessageAsTestWallet(`demos-tx:v1:${rig.signatureChainId}:${hash}`);
+      return { signedTransaction: JSON.stringify({ hash, content, signature }), txHash: hash, nonce: nonce + 1 };
+    },
+    readAccountNonce: async () => ({ nonce, blockHeight: 2 }),
+    readTransactionState: async () => ({ state: 'absent', checkedThroughBlock: 2 }),
+    readNetworkInfo: async () => ({ ...node.info, forks: { ...node.info.forks, osDenomination: { activated: true } } }),
+  });
+
+  await withRigProfile(node.options.out, async (rig) => {
+    const [first, second] = acceptedMarks(rig.hash);
+    openAt(0, rig).close();
+    assert.equal(mark.read(), first);
+    const kept = [];
+    for (const [nonce, text] of [first, second].entries()) {
+      mark.write(text);
+      const journal = openAt(nonce, rig), input = inputFor(`job-mark-${nonce}`);
+      try {
+        const { status, txHash } = await journal.anchorEvidence(input);
+        assert.equal(status, 'submitted');
+        kept.push([input.logicalAddress, txHash]);
+        for (const [logicalAddress, hash] of kept) assert.equal((await journal.readSignedProjection({ logicalAddress })).hash, hash);
+      } finally { journal.close(); }
+      assert.equal(mark.read(), text);
+    }
+    for (const [what, value] of [...refusedMarks(rig.hash), ['bytes instead of text', Buffer.from(first)]]) {
+      mark.write(value);
+      assert.throws(() => openAt(2, rig), mismatch, what);
+      assert.deepEqual(mark.read(), value, what);
+    }
+    mark.remove();
+    assert.throws(() => openAt(2, rig), mismatch, 'no mark under a profile');
+    mark.write(second);
+  }, silentStderr());
+  assert.throws(() => openAt(2), mismatch, 'a mark without a profile');
+  mark.remove();
+  openAt(2).close();
 });

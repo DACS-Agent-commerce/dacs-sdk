@@ -353,10 +353,23 @@ export const networkIdentityDigests = () => {
   return rig ? [rig.recordDigest] : TP1_APPROVED_IDENTITY_RECORD_DIGESTS;
 };
 
-/** Return the canonical JSON network stamp for the active rig profile, or undefined under TP-1. */
+/**
+ * Return the text a local store keeps as the mark of the active rig profile, or undefined under TP-1.
+ * The text is only stored and compared; it is not canonical JSON, and nothing signs or hashes it.
+ */
 export const networkStamp = (): string | undefined => {
   const rig = activeRig();
-  return rig ? canonicalize(rig.stamp) : undefined;
+  return rig ? `{"kind":"rig","hash":"${rig.hash}"}` : undefined;
 };
+
+/**
+ * Return whether `stored` is the mark of `rig`, by default the active rig profile. Exactly two texts are: the one
+ * {@link networkStamp} returns and the same two members in the other order. Without a profile only a missing mark
+ * (undefined) is accepted.
+ */
+export function matchesNetworkStamp(stored: unknown, rig = activeRig()): boolean {
+  if (!rig) return stored === undefined;
+  return stored === `{"kind":"rig","hash":"${rig.hash}"}` || stored === `{"hash":"${rig.hash}","kind":"rig"}`;
+}
 
 export { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
