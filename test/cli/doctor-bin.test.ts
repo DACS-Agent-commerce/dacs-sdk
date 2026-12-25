@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { chmodSync, existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { isMainModule, parseDoctorArgs, runCli } from "../../src/bin/dacs.js";
@@ -134,7 +134,7 @@ describe("dacs bin", () => {
     const builtBin = join(process.cwd(), "dist", "bin", "dacs.js");
     expect(existsSync(builtBin)).toBe(true);
     const result = spawnSync(
-      "node",
+      process.execPath,
       [builtBin, "doctor", "--offline", "--json", "--wallet-secret-file", "-"],
       {
         encoding: "utf8",
@@ -152,7 +152,7 @@ describe("dacs bin", () => {
     const builtBin = join(process.cwd(), "dist", "bin", "dacs.js");
     expect(existsSync(builtBin)).toBe(true);
     const result = spawnSync(
-      "node",
+      process.execPath,
       [builtBin, "doctor", "--offline", "--json", "--rpc-file", "-"],
       {
         encoding: "utf8",
@@ -359,6 +359,10 @@ describe("dacs bin", () => {
       symlinkSync(builtBin, link);
       const result = spawnSync(link, ["doctor", "--offline", "--json"], {
         encoding: "utf8",
+        env: {
+          ...process.env,
+          PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`,
+        },
       });
 
       expect(result.status).toBe(5);

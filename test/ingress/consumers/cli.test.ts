@@ -343,19 +343,16 @@ describe("root CLI profile checks", () => {
       "utf8",
     );
     const revMatch = /standardRevision:\s*'([0-9a-f]{40})'/.exec(sessionSource);
-    const versionsMatch = /documentVersions:\s*Object\.freeze\((\{[^}]+\})\)/.exec(sessionSource);
+    const versionsImportMatch = /import\s*\{[^}]*\bPHASE1_MODULE_VERSIONS\b[^}]*\}\s*from\s*'@kynesyslabs\/dacs\/ingress\/v1'/.exec(sessionSource);
+    const versionsRefMatch = /documentVersions:\s*PHASE1_MODULE_VERSIONS\b/.exec(sessionSource);
 
     expect(profileJson.standardRevision).toBe(DACS_STANDARD_PIN);
     expect(TP1_BASE_REVISION).toBe(DACS_STANDARD_PIN);
     expect(revMatch?.[1]).toBe(DACS_STANDARD_PIN);
     expect(profileJson.documentVersions).toEqual(TESTNET_PROFILE_TP1.tuple);
     expect(profileJson.documentVersions).toEqual(PHASE1_MODULE_VERSIONS);
-    expect(versionsMatch?.[1]).toContain("CORE: '0.3'");
-    expect(versionsMatch?.[1]).toContain("'DACS-1': '0.7'");
-    expect(versionsMatch?.[1]).toContain("'DACS-2': '0.6'");
-    expect(versionsMatch?.[1]).toContain("'DACS-3': '0.5'");
-    expect(versionsMatch?.[1]).toContain("'DACS-4': '0.8'");
-    expect(versionsMatch?.[1]).toContain("'DACS-5': '0.5'");
+    expect(versionsImportMatch).not.toBeNull();
+    expect(versionsRefMatch).not.toBeNull();
     expect(TP1_APPROVED_IDENTITY_RECORD.chainIdentity).toMatch(/^[0-9a-f]{64}$/);
   });
 
