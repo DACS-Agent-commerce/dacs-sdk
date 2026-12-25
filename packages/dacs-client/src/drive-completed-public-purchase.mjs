@@ -1,5 +1,7 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
+import { refusedWithoutResult, routeEntries } from './dacs/delegated-commands.mjs';
 import { walletLane } from './wallet/wallet-lane.mjs';
 import { deepFreeze } from './util/deep-freeze.mjs';
 import { usesAgreementContext, OFFLINE_AGREEMENT_MODE } from './dacs/protocol-purchases.mjs';
@@ -186,6 +188,45 @@ async function submit(session) {
   return { operation: answer.operation, refs };
 }
 
+const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
+const lastAttempt = ({ state: { protocol: { attempts = [] } } }) => canonicalize([attempts.length, attempts.at(-1) ?? null]);
+
+// Tells why the recheck of `before` left the purchase, now `operation`, without the seller's commitment. Only an answer the purchase
+// saved as the seller's signed one is told as the seller's, by its status and code; any other is unread or unclear, never a refusal.
+function commitmentMissing(before, operation) {
+  const { id, state: { protocol } } = operation, purchase = 'purchase ' + id, last = protocol.attempts?.at(-1);
+  if (protocol.sellerSuspension) refuse('invalid_state', purchase + ' is suspended, so its seller is asked nothing until it is resumed by name', last);
+  if (lastAttempt(before) === lastAttempt(operation)) {
+    refuse('commitment_unverified', 'this run asked the seller of ' + purchase + ' nothing; if its approval was withdrawn, it goes no further', last);
+  }
+  const end = Math.min(protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability.expiresAt);
+  if (Date.parse(last?.at) >= end) {
+    refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended, so the current purchase approval does not authorize another seller request', last);
+  }
+  const again = when => '; run again ' + when + '; its seller session ends at ' + new Date(end).toISOString();
+  const [latest] = last?.step === 'commitment' ? routeEntries(protocol, DACS_SELLER_HTTP_PATHS.commitments) : [];
+  const answer = latest?.[1].refusal;
+  if (answer) {
+    const told = purchase + ' still has no seller commitment; the seller last answered ' + answer.status + (ERROR_CODE.test(answer.error) ? ' ' + answer.error : '');
+    if (!refusedWithoutResult(DACS_SELLER_HTTP_PATHS.commitments, answer)) refuse('commitment_required', told + ', which is final', last);
+    // An expired request is asked under a new ID at once; for a request the seller still holds, five minutes have to pass.
+    refuse('commitment_required', told + again(answer.status === 408 ? 'now' : 'after five minutes'), last);
+  }
+  refuse('commitment_unverified', 'the seller commitment of ' + purchase + ' could not be read: the answer is missing or unclear, which is not a refusal by the seller' + again('after five minutes'), last);
+}
+
+// The Agreement is on the chain and only the seller's commitment is missing. A recheck asks for it with what is saved: it
+// plans, signs and writes nothing for the buyer. The purchase goes on only from the state it saved, not from the recheck's answer.
+async function awaitCommitment({ service, auth, current }) {
+  const refs = vetRefs(current.state.protocol);
+  await service.protocolRecheck(auth);
+  const operation = await service.portalOperation(auth.operationId, auth.token);
+  if (operation.status === 'agreement_pending') commitmentMissing(current, operation);
+  if (operation.status !== 'awaiting_approval') refuse('invalid_state', 'purchase is ' + operation.status);
+  receipt(operation.state.protocol);
+  return { operation, refs };
+}
+
 async function offer({ service, auth, address, input }, operation) {
   const { status, state } = operation;
   if (READBACK.includes(status)) return null;
@@ -233,6 +274,7 @@ async function settle(session, operation) {
   if (operation.status === 'settled_verified') return { result: await verify() };
   const handoff = await offer(session, operation);
   if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
+  if (handoff?.refused === 'session_key_expired') refuse(handoff.refused, 'the time with the seller of purchase ' + operation.id + ' has run out, so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
   const sent = handoff?.payload ? await send(session, handoff) : null;
   const result = await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;
@@ -298,7 +340,9 @@ function completed(operation, paymentTxHash, refs) {
  */
 export async function driveCompletedPublicPurchase(input) {
   const session = await start(input);
-  const { operation, refs } = session.current.status === 'agreement_pending' ? await submit(session) : { operation: session.current };
+  const { status, state } = session.current;
+  const { operation, refs } = status !== 'agreement_pending' ? { operation: session.current }
+    : await (state.protocol.stage === 'agreement-anchored' ? awaitCommitment(session) : submit(session));
   const { result, sent } = await settle(session, operation);
   return completed(result.operation, await paymentHash(session, result, sent), refs);
 }

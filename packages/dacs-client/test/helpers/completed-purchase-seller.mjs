@@ -57,10 +57,14 @@ async function makeListing(signer, produce, now, version = 1) {
   return signComponentArtifact(draft, ARTIFACT_SEPARATORS.Listing, { signer: signer.claim, algorithm: 'ed25519', sign: signer.sign });
 }
 
-async function openAnchor({ source, reader, node, register, now, events }) {
+async function openAnchor({ source, reader, node, register, now, events, kept }) {
   const anchors = await anchorFixture({ writer: { claim: seller.claim, sign: seller.signBytes }, now, vetMode,
     artifactKinds: [commitmentKind, vetKind, 'Deliverable', evidenceKind], pins: source.pins, transportBinding: source.transportBinding });
-  for (const name of ['journal', 'sourceJournal']) register(name, () => anchors[name].rows.clear());
+  for (const name of ['journal', 'sourceJournal']) {
+    for (const [key, row] of kept.rows?.[name] ?? []) anchors[name].rows.set(key, row);
+    register(name, () => anchors[name].rows.clear());
+  }
+  kept.copyRows = () => Object.fromEntries(['journal', 'sourceJournal'].map(name => [name, structuredClone([...anchors[name].rows])]));
   anchors.controls.reader = reader;
   anchors.source.readRpc = async (_path, body) => ({ result: 200, response: body.params[0].message === 'getNetworkInfo' ? networkInfo() : node.accountNonce(seller.address), require_reply: false, extra: null });
   anchors.source.binding = async ({ hash }) => ({ disposition: node.applied.has(hash) ? 'included' : 'absent' });
@@ -68,10 +72,12 @@ async function openAnchor({ source, reader, node, register, now, events }) {
   anchors.controls.request = async ({ transaction }) => {
     const signed = await signSdkCreate(transaction, { writer: seller, postFork: true });
     const kind = signed.content.data[1].metadata.artifactKind;
+    events.creates.push(kind);
     if (events.fault === 'publish' || (events.fault === 'delivery' && kind === 'Deliverable')) throw Error('publication refused');
     await anchors.sourceJournal.put('source/' + signed.hash, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
     node.receive(JSON.stringify(signed));
     events.published.push(kind);
+    if (kind === commitmentKind) events.reach?.('during');
     return { success: true, data: { hash: signed.hash, writeProof: { disposition: 'included' } } };
   };
   return anchors.open();
@@ -103,9 +109,9 @@ function paymentJournal({ lease, now, node, source, events }) {
     readNetworkInfo: readInactiveForkNetworkInfo });
 }
 
-function contexts({ signer, listing, artifactAnchor, now, events }) {
-  const admission = createSessionAdmissionFixture({ buyer, seller: signer, now });
-  const retained = new Map();
+function contexts({ signer, listing, artifactAnchor, now, events, kept }) {
+  const admission = kept.admission ??= createSessionAdmissionFixture({ buyer, seller: signer, now });
+  const retained = kept.retained ??= new Map();
   const parties = [['buyer', buyer.claim, listing.buyerRequirement], ['seller', seller.claim, SELLER_REQUIREMENT]];
   const demDeliveryContext = createDemDeliveryContext({ authority, vetMode, ...HOST_CONTEXT_CALLBACKS,
     async recoverBuyer({ scope, buyerIdentityBundle }) {
@@ -159,10 +165,11 @@ function contexts({ signer, listing, artifactAnchor, now, events }) {
   return { demDeliveryContext, sessionAdmission, buyerAccess };
 }
 
-function agreementReader(node, reader) {
+function agreementReader(node, reader, events) {
   return { source: authority, async readAgreement({ logicalAddress }) {
     const signedProjection = [...node.applied.values()].find(tx => tx.content.data?.[1]?.metadata?.logicalAddress === logicalAddress);
     if (!signedProjection) return { disposition: 'absent' };
+    events.reach?.('before');
     const read = await reader.read(logicalAddress, { expectedWriter: buyer.claim, expectedArtifactKind: 'Agreement', signedProjection });
     assert.equal(read.status, 'present');
     return { disposition: 'present', artifact: read.artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: contentHash(read.artifact) },
@@ -171,9 +178,13 @@ function agreementReader(node, reader) {
   } };
 }
 
-/** Builds the seller under its host lease. Each opened resource closes on startup failure too. */
+/**
+ * Builds the seller under its host lease. Each opened resource closes on startup failure too. `kept` holds what outlives one host in
+ * memory here and on disk at a real seller; `kept.copyRows()` copies the wallet journals, and a host built with `kept.rows` starts from them.
+ */
 export async function createCompletedSellerPorts({ t, node, binding, observeIdentity, now, version = 1,
-  events = { calls: [], signatures: [], paths: [], received: [], permits: [], attempts: 0, published: [] } }) {
+  events = { calls: [], signatures: [], paths: [], received: [], permits: [], attempts: 0, published: [], creates: [] } }) {
+  const kept = {};
   const encryptionKey = new Uint8Array(32).fill(7);
   t.after(() => encryptionKey.fill(0));
   const signer = { claim: seller.claim, sign: seller.signBytes };
@@ -198,7 +209,7 @@ export async function createCompletedSellerPorts({ t, node, binding, observeIden
     const source = readSource({ node, now, journal, register });
     const options = { rpcUrl: source.pins.endpoint, sourceCapability: source, binding, observeIdentity, fetchImpl: node.fetch, now };
     const reader = createDemosSr2Adapter({ ...options, journal: createInMemoryDemosSr2Journal() });
-    const artifactAnchor = await openAnchor({ source, reader, node, register, now, events });
+    const artifactAnchor = await openAnchor({ source, reader, node, register, now, events, kept });
     const payment = paymentJournal({ lease, now, node, source, events });
     register('payment', () => payment.close());
     resources.payment = payment;
@@ -209,13 +220,13 @@ export async function createCompletedSellerPorts({ t, node, binding, observeIden
       logicalAddress: anchorReceipt.logicalAddress, artifact: record, artifactKind: commitmentKind, receipt: anchorReceipt,
       signedProjection: await artifactAnchor.retainedSignedCreate({ logicalAddress: anchorReceipt.logicalAddress, artifactKind: commitmentKind })
     }), { chainIdentity: node.chainIdentity });
-    return { signer, listing, now, receiptFeeCeilings, railAuthority: railSteward().railAuthority(),
+    return { signer, listing, now, receiptFeeCeilings, railAuthority: (kept.rail ??= railSteward()).railAuthority(),
       walletSession: port.walletSession, participantImplementations: enrollment([buyer.claim, seller.claim]),
-      artifactAnchor, agreementAnchor: agreementReader(node, reader), readCommitmentReceipt, nativePaymentEvidence,
-      reconcilePaymentEvidence: payment.reconcilePaymentEvidence, ...contexts({ signer, listing, artifactAnchor, now, events }),
+      artifactAnchor, agreementAnchor: agreementReader(node, reader, events), readCommitmentReceipt, nativePaymentEvidence,
+      reconcilePaymentEvidence: payment.reconcilePaymentEvidence, ...contexts({ signer, listing, artifactAnchor, now, events, kept }),
       deliverableProducer, deliverySchemaVerifier: null, deliveryEvidenceEnabled: true,
       nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority, anchor: resources.anchor, deliveryEvidenceEnabled: true }),
       publishSignedCreates: events.fault !== 'noProjection', listener: proxyListener() };
   }
-  return { buildCapabilities, events, resources };
+  return { buildCapabilities, events, resources, kept };
 }

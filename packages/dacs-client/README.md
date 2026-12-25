@@ -892,6 +892,11 @@ The seller keeps the session key. Each payment needs a permit for that request.
 A declined permit raises paid_send_not_authorized and leaves the handoff pending.
 Repeating the call for the same account, wallet and Listing authenticates the saved operation and resumes
 from saved signatures and answers. Once a payment has been offered, repeats use readback only.
+While the Agreement is on the chain and the seller's commitment is missing, a repeat only asks for it again;
+commitment_required, or commitment_unverified for an unread or unclear answer, says when to run again and when
+the seller session ends. A final refusal, a suspended purchase and a run that asked the seller nothing say so
+instead. Once the seller session has ended, it raises session_key_expired: it renews nothing, asks for no
+approval and hands out no payment, and the purchase can be cancelled.
 An unknown payment raises payment_unresolved. The driver checks the verified payment against a fresh
 chain observation and requires verified delivery. A mismatch raises payment_unverified and a missing
 Deliverable raises deliverable_unverified. A later call can check again without another payment.
