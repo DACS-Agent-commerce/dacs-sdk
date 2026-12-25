@@ -7,10 +7,10 @@ import { RawJsonAdmissionError } from "../../../src/canonical/rawJson.js";
 import { SchemaError } from "../../../src/internal/schema.js";
 import { TP1_APPROVED_CHAIN_IDENTITY } from "../../../src/wire/node-endpoint.js";
 import {
-  count, coverage, EVENTS, readCatalog, readRun, shows, type Catalog, type Counted, type Run,
+  count, COUNTS, coverage, EVENTS, readCatalog, readRun, shows, type Catalog, type Counted, type Run,
 } from "./trace.js";
 
-// Coordinator fixes this digest after approving the proposal.
+// Pinned digest of the listed case identifiers and required runs.
 const PINNED_CASES_SHA256 = "e95ad2af6e41e5b9df13250237045a57c039133737bbd5aff424228d05e71d7f";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -257,6 +257,54 @@ describe("acceptance catalog (real list)", () => {
       result: "passed",
       why: "as expected",
     });
+  });
+
+  it("keeps credential-proof as a project rule for the six proof cases", () => {
+    const rule = REAL_CATALOG.rules.find((r) => r.id === "credential-proof");
+    expect(rule).toEqual({
+      id: "credential-proof",
+      text: "The proof behind a credential must cover that credential, on this chain, at one recent state signed by the current validators, and the reader checks it itself. A missing proof, or only a node's signature, is never a pass.",
+      setBy: "project",
+    });
+    for (const id of [
+      "proof-without-approval-bytes",
+      "node-signature-without-proof",
+      "proof-older-than-allowed-age",
+      "proof-from-another-chain",
+      "proof-mixes-two-states",
+      "proof-from-outdated-validator-set",
+    ]) {
+      expect(REAL_CATALOG.cases.find((c) => c.id === id)?.rule).toBe("credential-proof");
+    }
+  });
+
+  it("requires counted group numbers for an approval-page fixture run", () => {
+    const entry = REAL_CATALOG.cases.find((c) => c.id === "payment-transfer-checked-against-text")!;
+    const run = readRun(enc(baseRun({
+      case: entry.id,
+      kind: "fixture",
+      by: "browser-checks",
+      on: { build: BUILD_A, host: "node 22, linux", standIns: ["fixtures"] },
+      watched: [],
+      judged: { result: "passed", why: "as expected" },
+    })));
+    expect(shows(REAL_CATALOG, entry, run)).toEqual({
+      result: "unknown",
+      why: "other signature by buyer: not watched",
+    });
+  });
+
+  it("keeps the counted numbers of purchase, own-list and approval-page", () => {
+    const allEleven = (["buyer", "seller"] as const).flatMap((by) =>
+      COUNTS.map((item) => ({ count: item, by })),
+    );
+    expect(REAL_CATALOG.groups.find((g) => g.id === "purchase")?.counted).toEqual(allEleven);
+    expect(REAL_CATALOG.groups.find((g) => g.id === "own-list")?.counted).toEqual(allEleven);
+    expect(REAL_CATALOG.groups.find((g) => g.id === "approval-page")?.counted).toEqual([
+      { count: "other signature", by: "buyer" },
+      { count: "write", by: "buyer" },
+      { count: "payment", by: "buyer" },
+    ]);
   });
 
   it("counts its totals from the list", () => {
@@ -711,9 +759,12 @@ describe("one run", () => {
     expect(shows(twoExpected, entry, run).result).toBe("failed");
   });
 
-  it("requires counted group numbers for installed runs but not fixture runs of the same case", () => {
+  it("requires counted group numbers for installed runs but not fixture runs of the same credentials case", () => {
     const data = smallCatalogData();
-    const cases = data.cases as { id: string; needs: { kind: string; by: string }[] }[];
+    const groups = data.groups as { id: string; about: string; counted: { count: Counted; by: "buyer" | "seller" }[] }[];
+    groups.push({ id: "credentials", about: "Credentials group.", counted: [{ count: "payment", by: "seller" }] });
+    const cases = data.cases as { id: string; group: string; needs: { kind: string; by: string }[] }[];
+    cases[0]!.group = "credentials";
     cases[0]!.needs = [{ kind: "fixture", by: "owner-a" }, { kind: "installed", by: "owner-a" }];
     const mixed = readCatalog(enc(data));
     const entry = mixed.cases.find((c) => c.id === "c-buy")!;
@@ -762,6 +813,14 @@ describe("all runs", () => {
       watched: [...watchAll("buyer"), ...watchAll("seller")],
       ...overrides,
     })));
+
+  it("requires counted group numbers for live runs", () => {
+    const entry = cat.cases.find((c) => c.id === "c-buy")!;
+    expect(shows(cat, entry, makeBuy("live", { watched: [] }))).toEqual({
+      result: "unknown",
+      why: "payment by seller: not watched",
+    });
+  });
 
   it("never shows a fixture run as a live or installed one", () => {
     const cov = coverage(cat, [makeBuy("fixture")], [BUILD_A]);

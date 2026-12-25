@@ -44,7 +44,7 @@ const catalogSchema = object({
   rules: array(object({
     id, text, setBy: oneOf(["project", "standard", "project, differs from the standard"]), section: optional(text),
   })),
-  /** `counted`: the numbers that must be known before a case of this group can pass. */
+  /** `counted`: the numbers that must be known before a case of this group can pass (skipped for fixture runs in `own-list` and `credentials`). */
   groups: array(object({ id, about: text, counted: array(object({ count: oneOf(COUNTS), by: oneOf(PARTIES) })) })),
   cases: array(object({
     id, group: id, rule: id, state: oneOf(STATES), waitsFor: optional(text), about: optional(text), file: optional(text),
@@ -227,7 +227,9 @@ export function shows(catalog: Catalog, entry: Case, run: Run): Shown {
     return { result: "unknown", why: "not judged" };
   }
   const group = catalog.groups.find((g) => g.id === entry.group);
-  const groupCounts = run.kind !== "fixture" ? (group?.counted ?? []) : [];
+  const skipGroupCounts =
+    run.kind === "fixture" && (entry.group === "own-list" || entry.group === "credentials");
+  const groupCounts = skipGroupCounts ? [] : (group?.counted ?? []);
   for (const req of [...expected, ...groupCounts]) {
     const c = count(run, req.count, req.by);
     if (!c.known) return { result: "unknown", why: `${req.count} by ${req.by}: ${c.why}` };
