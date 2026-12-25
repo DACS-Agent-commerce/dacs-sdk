@@ -43,7 +43,14 @@ async function check(members: Record<string, unknown>, artifact: Record<string, 
     resolveAttestationRef: async () => artifact,
     resolvePublicKey: async () => new Uint8Array(32),
     verify: () => true,
-    verifyCompositeRecord: async (record) => ({ status: "valid", record }),
+    verifyCompositeRecord: async (record) => ({
+      status: "valid",
+      record,
+      freshness: [],
+      dealSpecific: [],
+      freshnessRecipes: [],
+      dealSpecificRecipes: [],
+    }),
   };
   let result: Awaited<ReturnType<typeof verifyBundleCore>> | undefined;
   const read = await charactersNormalizedUntilSettled(async () => {
