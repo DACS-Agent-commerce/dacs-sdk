@@ -243,7 +243,6 @@ export function compareRun(
       };
       for (const side of ["buyer", "seller"] as const) {
         const { unbounded, mayMiss } = sideData[side];
-        if (!vetWatchedWhole(run, side)) mayMiss.add("vet record");
         if (uncertainFirstVetRefs(run, job.job, side).size > 0) {
           mayMiss.add("vet record");
           if (count(run, "vet record", side, job.job).known) {

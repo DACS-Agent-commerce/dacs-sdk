@@ -1109,10 +1109,20 @@ describe("ordered trace comparator", () => {
   }
 
   it("contains every buyer status and seller payment intake reason read from source files", () => {
+    const readBuyerStatuses = (block: string): string[] =>
+      [...block.matchAll(/^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_]+))\s*:/gm)].map((m) => (m[1] ?? m[2] ?? m[3])!);
+    const readDirectRejects = (src: string): string[] =>
+      [...new Set([...src.matchAll(/reject\(\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*\)/g)].map((m) => (m[1] ?? m[2])!))];
+
+    expect(readBuyerStatuses('  "quoted_status": \'a\',\n  \'single_2\': \'b\',\n  plain_3: \'c\','))
+      .toEqual(["quoted_status", "single_2", "plain_3"]);
+    expect(readDirectRejects('reject("one")\nreject(\n  "two-line"\n)\nreject(\n  \'single-two-line\',\n)'))
+      .toEqual(["one", "two-line", "single-two-line"]);
+
     const purchasesSrc = readFileSync(new URL("../../../packages/dacs-client/src/purchases.mjs", import.meta.url), "utf8");
     const helpBlock = purchasesSrc.match(/export const PURCHASE_STATUS_HELP = \{([\s\S]*?)\n\};/)?.[1];
     expect(helpBlock).toBeDefined();
-    const buyerStatuses = [...helpBlock!.matchAll(/^\s*([a-z_]+):/gm)].map((m) => m[1]!);
+    const buyerStatuses = readBuyerStatuses(helpBlock!);
     expect(buyerStatuses.length).toBe(14);
     const knownStatuses = new Set([...PAID_STATUSES, ...UNPAID_ENDED_STATUSES, ...OTHER_KNOWN_STATUSES]);
     expect(buyerStatuses.filter((s) => !knownStatuses.has(s))).toEqual([]);
@@ -1122,7 +1132,7 @@ describe("ordered trace comparator", () => {
     }
 
     const intakeSrc = readFileSync(new URL("../../../src/seller/paymentIntake.ts", import.meta.url), "utf8");
-    const directRejects = [...new Set([...intakeSrc.matchAll(/reject\("([^"]+)"\)/g)].map((m) => m[1]!))];
+    const directRejects = readDirectRejects(intakeSrc);
     expect(directRejects.length).toBe(30);
     const listingReasons = [...new Set([...intakeSrc.matchAll(/return "(phase-[^"]+)"/g)].map((m) => m[1]!))];
     const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
@@ -1368,5 +1378,172 @@ describe("ordered trace comparator", () => {
         expect([out.result, out.first?.kind], `${end} ${cause}`).toEqual(["unknown", "cause-unknown"]);
       }
     }
+  });
+
+  it("accepts all 22 plain-buyer courses where the seller challenges before answering", () => {
+    const statusByEnd: Record<string, string> = {
+      bought: "bought", "delivery due": "payment-evidenced", held: "open", closed: "closed", "not started": "not-started", open: "open",
+    };
+    const causeByWhy: Record<string, string> = {
+      "a check failed": "check-failed", "a check was unclear": "check-unclear", "the version match ended": "version-mismatch",
+      "an answer was refused": "answer-refused", "the time is over": "deadline-expired", "the check was interrupted": "check-interrupted",
+      "undecided records": "undecided-records", "another buyer was first": "another-buyer-first", "a required credential ended": "credential-ended",
+      "the buyer cancelled": "cancelled",
+    };
+    const allWatch = EVENTS.flatMap((event) => [
+      { event, by: "buyer" as const, how: "whole" as const },
+      { event, by: "seller" as const, how: "whole" as const },
+    ]);
+    const targets: readonly [string, string][] = [
+      ["vet-receipt-from-wrong-writer", "without own receipt"],
+      ["vet-receipt-from-wrong-writer", "with own receipt"],
+      ["crash-after-nonce-used-up", "about the buyer"],
+      ["control-signed-with-another-key", "about the buyer"],
+      ["control-without-signature-or-key", "about the buyer"],
+      ["control-with-malformed-key", "about the buyer"],
+      ["control-key-written-as-key-claim", "about the buyer"],
+      ["failed-vet-is-written-too", "about the buyer"],
+      ["right-signer-wrong-writer", "without own receipt"],
+      ["right-signer-wrong-writer", "with own receipt"],
+      ["requirements-swapped", "first"],
+      ["presenter-is-not-the-subject", "about the buyer"],
+      ["presentation-expired", "about the buyer"],
+      ["claim-present-but-not-qualified", "about the buyer"],
+      ["one-side-passes-other-fails", "about the buyer"],
+      ["other-record-unreadable", "until the deadline"],
+      ["other-record-unreadable", "readable again"],
+      ["two-passes-at-deadline", "exactly at"],
+      ["two-passes-at-deadline", "one tick after"],
+      ["version-matched-but-one-vet-fails", "about the buyer"],
+      ["failed-vet-frees-the-place", "first"],
+      ["one-unclear-record", "about the buyer"],
+    ];
+    for (const [cid, jid] of targets) {
+      const cat = purchaseCatalog([cid]);
+      const expCase = real.cases.find((c) => c.case === cid)!;
+      const seen: Run["seen"][number][] = [];
+      const answers: Run["answers"][number][] = [];
+      for (const job of expCase.jobs) {
+        const isTarget = job.job === jid;
+        const steps = spread(real.parts, job.courses[isTarget && job.courses.length === 5 ? 1 : 0]!);
+        const from = job.before ? play(spread(real.parts, job.before)).state : undefined;
+        const played = play(steps, from);
+        const writeLeft = new Map<string, number>();
+        const payLeft = new Map<string, number>();
+        for (const s of played.seen) {
+          if (s.event === "committed write") writeLeft.set(s.by, (writeLeft.get(s.by) ?? 0) + 1);
+          if (s.event === "committed payment") payLeft.set(s.by, (payLeft.get(s.by) ?? 0) + 1);
+        }
+        const jobEvents: Run["seen"][number][] = [];
+        for (const s of played.seen) {
+          if (s.event.startsWith("committed ")) continue;
+          const item: Record<string, unknown> = { event: s.event, by: s.by, job: job.job, happened: "yes" };
+          if (s.event === "vet record") item.ref = sha256Hex(`${job.job}:${s.by}:${s.ref ?? "first"}`);
+          if (s.event === "write" || s.event === "payment") {
+            const map = s.event === "write" ? writeLeft : payLeft;
+            const left = map.get(s.by) ?? 0;
+            if (left > 0) { item.committed = "yes"; item.comparedWith = CMP_HASH; map.set(s.by, left - 1); }
+            else item.committed = "no";
+          }
+          jobEvents.push(item as Run["seen"][number]);
+        }
+        if (steps.some((st) => st === "1 starts again" || st === "2 starts again")) jobEvents.push({ event: "restart", by: "buyer", job: job.job, happened: "yes" });
+        if (steps.some((st) => st === "the seller starts again")) jobEvents.push({ event: "restart", by: "seller", job: job.job, happened: "yes" });
+        if (isTarget) {
+          const chalIdx = jobEvents.findIndex((e) => e.by === "seller" && e.event === "challenge");
+          const sigIdx = jobEvents.findIndex((e) => e.by === "seller" && e.event === "other signature");
+          const [chalEv] = jobEvents.splice(chalIdx, 1);
+          jobEvents.splice(sigIdx, 0, chalEv!);
+        }
+        seen.push(...jobEvents);
+        const cause = job.why ? causeByWhy[job.why] : undefined;
+        answers.push({ job: job.job, by: "buyer", status: statusByEnd[job.end]!, ...(cause ? { cause } : {}) });
+      }
+      const out = compareRun(cat, real, makeRun(cat, { case: cid, watched: allWatch, seen, answers }));
+      expect(out.result, `${cid} / ${jid}`).toBe("passed");
+    }
+  });
+
+  it("requires every matching watch entry to be whole", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+
+    // Mixed whole and in-part watch on buyer payment disables cross-side pair 3 failure without reordering either side.
+    const delEarly = goodSeen("first");
+    const delIdx = delEarly.findIndex((e) => e.by === "seller" && e.event === "delivery");
+    const [delEv] = delEarly.splice(delIdx, 1);
+    const payIdx = delEarly.findIndex((e) => e.by === "buyer" && e.event === "payment");
+    delEarly.splice(payIdx, 0, delEv!);
+    const mixedPayWatch = [...fullWatch(), { event: "payment" as const, by: "buyer" as const, how: "in part" as const }];
+    const payOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", watched: mixedPayWatch, seen: delEarly, answers }));
+    expect(payOut.result).toBe("unknown");
+    expect(payOut.all.some((d) => d.kind === "order-between-sides" && d.expected === "buyer payment")).toBe(false);
+
+    // Mixed whole and in-part watch on buyer vet record keeps a re-ordered copy out of order-mismatch.
+    const vetLate = goodSeen("first");
+    const vetIdx = vetLate.findIndex((e) => e.by === "buyer" && e.event === "vet record");
+    const [vetEv] = vetLate.splice(vetIdx, 1);
+    vetLate.push(vetEv!);
+    const mixedVetWatch = [...fullWatch(), { event: "vet record" as const, by: "buyer" as const, how: "in part" as const }];
+    const vetOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", watched: mixedVetWatch, seen: vetLate, answers }));
+    expect(vetOut.result).toBe("unknown");
+    expect(vetOut.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+
+    // Mixed whole and in-part watch on buyer prompt prevents a count-mismatch failure.
+    const fewerPrompts = goodSeen().filter((_, i) => i !== 0);
+    const mixedPromptWatch = [...fullWatch(), { event: "prompt" as const, by: "buyer" as const, how: "in part" as const }];
+    const promptOut = compareRun(catalog, expected, makeRun(catalog, { watched: mixedPromptWatch, seen: fewerPrompts }));
+    expect(promptOut.result).toBe("unknown");
+    expect(promptOut.all.some((d) => d.kind === "count-mismatch")).toBe(false);
+  });
+
+  it("handles records and earlier events without a job name as uncertain", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node", "restart-before-read"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const restartCase = real.cases.find((c) => c.case === "restart-before-read")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase, restartCase],
+    }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+
+    // Earlier buyer challenge without a job skips cross-side pair 4 failure.
+    const challengeLate = goodSeen("first");
+    const bChalIdx = challengeLate.findIndex((e) => e.by === "buyer" && e.event === "challenge");
+    const [bChal] = challengeLate.splice(bChalIdx, 1);
+    const sSigIdx = challengeLate.findIndex((e) => e.by === "seller" && e.event === "other signature");
+    challengeLate.splice(sSigIdx + 1, 0, bChal!);
+    challengeLate.unshift({ event: "challenge", by: "buyer", happened: "yes" });
+    const chalOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: challengeLate, answers }));
+    expect(chalOut.all.some((d) => d.kind === "order-between-sides" && d.expected === "buyer challenge")).toBe(false);
+
+    // Earlier vet record without a job marks the ref uncertain instead of failing order-mismatch or record-used-twice.
+    const vetReordered = goodSeen("first");
+    const vetIdx = vetReordered.findIndex((e) => e.by === "buyer" && e.event === "vet record");
+    const [vetEv] = vetReordered.splice(vetIdx, 1);
+    vetReordered.push(vetEv!);
+    vetReordered.unshift({ event: "vet record", by: "buyer", happened: "yes", ref: VET_REF_BUYER });
+    const vetOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: vetReordered, answers }));
+    expect(vetOut.result).toBe("unknown");
+    expect(vetOut.all.some((d) => d.kind === "order-mismatch" || d.kind === "record-used-twice")).toBe(false);
+
+    // Later vet record without a job does not trigger cross-job record-used-twice.
+    const vetAfterNoJob = [...goodSeen("first"), { event: "vet record" as const, by: "buyer" as const, happened: "yes" as const, ref: VET_REF_BUYER }];
+    const reuseOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: vetAfterNoJob, answers }));
+    expect(reuseOut.all.some((d) => d.kind === "record-used-twice")).toBe(false);
+
+    // Restart without a job lowers missing-restart to unknown.
+    const watchAll = EVENTS.flatMap((event) => [
+      { event, by: "buyer" as const, how: "whole" as const },
+      { event, by: "seller" as const, how: "whole" as const },
+    ]);
+    const restartNoJob = compareRun(cat, exp, makeRun(cat, {
+      case: "restart-before-read",
+      watched: watchAll,
+      seen: [...goodSeen("first"), { event: "restart", by: "buyer", happened: "yes" }],
+      answers,
+    }));
+    expect([restartNoJob.result, restartNoJob.first?.kind]).toEqual(["unknown", "missing-restart"]);
   });
 });
