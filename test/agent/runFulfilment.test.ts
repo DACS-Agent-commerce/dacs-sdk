@@ -3441,6 +3441,75 @@ describe("runFulfilmentCore", () => {
     });
   });
 
+  test.each<{
+    name: string;
+    spec?: SellerDeliverableSpec;
+    code: string;
+    label: string;
+    install: (f: Fixture, use: (bytes: Uint8Array) => void) => void;
+  }>([
+    {
+      name: "entitlement verifier",
+      spec: { kind: "entitlement", durationSec: 3_600, renewable: true },
+      code: "delivery-preparation-indeterminate",
+      label: "dacs-entitlement:v1:",
+      install: (f, use) => {
+        f.deps.verifyEntitlementSignature = async (input) => {
+          use(input.signedBytes);
+          return { disposition: "valid" };
+        };
+      },
+    },
+    {
+      name: "payload signature verifier",
+      spec: {
+        kind: "attested-payload",
+        payloadFormat: "application/json",
+        verificationMethod: { kind: "self-signed" },
+      },
+      code: "delivery-preparation-indeterminate",
+      label: "dacs-payload-attestation:v1:",
+      install: (f, use) => {
+        f.deps.verifyPayloadAttestationSignature = async (input) => {
+          use(input.signedBytes);
+          return { disposition: "valid" };
+        };
+      },
+    },
+    {
+      name: "audit-source signer",
+      code: "audit-source-commitment-indeterminate",
+      label: AUDIT_SOURCE_COMMITMENT_SEPARATOR,
+      install: (f, use) => {
+        const { sign } = f.deps.auditSourceCommitmentSigner;
+        f.deps.auditSourceCommitmentSigner.sign = async (bytes, context) => {
+          const signature = await sign(bytes, context);
+          use(bytes);
+          return signature;
+        };
+      },
+    },
+  ])("lets the $name read its signed bytes and refuses when it overwrites them", async ({ name, spec, code, label, install }) => {
+    const reading = fixture(spec);
+    const seen: string[] = [];
+    install(reading, (bytes) => { seen.push(Buffer.from(bytes).toString("utf8")); });
+    expect(await runFulfilmentCore(reading.request, reading.deps)).toMatchObject({ decision: "completed" });
+    expect(seen[0]).toMatch(new RegExp(`^${label}[0-9a-f]{64}$`));
+    expect(reading.store.consumed).toBe(true);
+
+    const writing = fixture(spec);
+    install(writing, (bytes) => { bytes.fill(0); });
+    writing.deps.submitDelivery = vi.fn(writing.deps.submitDelivery);
+    expect(await runFulfilmentCore(writing.request, writing.deps)).toMatchObject({
+      decision: "indeterminate",
+      code,
+      reasons: [`${name} mutated its exact inputs`],
+      safeToRetryDelivery: true,
+    });
+    expect(writing.store.consumed).toBe(false);
+    expect(writing.deps.submitDelivery).not.toHaveBeenCalled();
+  });
+
   test("requires exact independent evidence read-back and coherent optional signer metadata", async () => {
     const unavailable = fixture();
     unavailable.deps.resolveEvidence = async () => ({

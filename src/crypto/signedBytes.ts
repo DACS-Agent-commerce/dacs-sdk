@@ -65,7 +65,12 @@ export function isCompositeSeparator(
   return COMPOSITE_SET.has(sep);
 }
 
-/** `signed_bytes := separator (UTF-8) || artifact_hash (ASCII hex)`, per §B.7. */
+/**
+ * `signed_bytes := separator (UTF-8) || artifact_hash (ASCII hex)`, per §B.7.
+ * Throws a `TypeError` when one of the two is not a text.
+ */
 export function signedBytes(separator: string, artifactHash: string): Uint8Array {
-  return new TextEncoder().encode(separator + artifactHash);
+  // String's own valueOf takes only a text and throws the TypeError for every other type.
+  const text = String.prototype.valueOf.call(separator) + String.prototype.valueOf.call(artifactHash);
+  return new TextEncoder().encode(text);
 }
