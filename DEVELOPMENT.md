@@ -50,6 +50,7 @@ src/
   discovery/         Listing binding resolution and indexes
   filesystem/        private-permission file store helper
   identity/          Demos CCI identity records and claims
+  ingress/           checks of incoming data: shared types and refusal words
   negotiate/         RFQ channel messages and admission
   rails/             settlement rails: x402 (buyer and seller paywall), evm-erc20, pay-dem,
                      pay-d402, AP2 (with Stripe), Solana SPL, alternative payment,
