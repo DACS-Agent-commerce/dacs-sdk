@@ -29,10 +29,22 @@ function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function stableKey(value, seen = new Set()) {
+const typedArrayProto = Object.getPrototypeOf(Uint8Array.prototype);
+const getByteBuffer = Object.getOwnPropertyDescriptor(typedArrayProto, "buffer").get;
+const getByteOffset = Object.getOwnPropertyDescriptor(typedArrayProto, "byteOffset").get;
+const getByteLength = Object.getOwnPropertyDescriptor(typedArrayProto, "byteLength").get;
+
+function ownDataDescriptor(obj, key) {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc || !desc.enumerable || !("value" in desc)) return null;
+  return desc;
+}
+
+function stableKey(value, seen = new Set(), depth = 0) {
+  if (depth > 256) return null;
   if (value === null) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "string") return JSON.stringify(value);
+  if (typeof value === "string") return value.isWellFormed() ? JSON.stringify(value) : null;
   if (typeof value === "number") return Number.isFinite(value) ? (Object.is(value, -0) ? "-0" : String(value)) : null;
   if (typeof value !== "object") return null;
   if (types.isProxy(value)) return null;
@@ -40,10 +52,14 @@ function stableKey(value, seen = new Set()) {
   seen.add(value);
   try {
     if (Array.isArray(value)) {
+      if (Object.getOwnPropertySymbols(value).length > 0) return null;
+      const names = Object.getOwnPropertyNames(value);
+      if (names.length !== value.length + 1) return null;
       const parts = [];
       for (let i = 0; i < value.length; i += 1) {
-        if (!(i in value)) return null;
-        const part = stableKey(value[i], seen);
+        const desc = ownDataDescriptor(value, i);
+        if (desc === null) return null;
+        const part = stableKey(desc.value, seen, depth + 1);
         if (part === null) return null;
         parts.push(part);
       }
@@ -52,10 +68,12 @@ function stableKey(value, seen = new Set()) {
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return null;
     if (Object.getOwnPropertySymbols(value).length > 0) return null;
-    const keys = Object.keys(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    const keys = Object.getOwnPropertyNames(value).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const parts = [];
     for (const k of keys) {
-      const part = stableKey(value[k], seen);
+      const desc = ownDataDescriptor(value, k);
+      if (desc === null) return null;
+      const part = stableKey(desc.value, seen, depth + 1);
       if (part === null) return null;
       parts.push(JSON.stringify(k) + ":" + part);
     }
@@ -66,24 +84,34 @@ function stableKey(value, seen = new Set()) {
 }
 
 function inputLookupKey(input) {
-  if (types.isProxy(input)) return null;
-  if (input instanceof Uint8Array) {
-    if (Object.prototype.toString.call(input) !== "[object Uint8Array]") return null;
-    return "raw:" + Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString("hex");
-  }
-  if (input !== null && typeof input === "object" && !Array.isArray(input)) {
-    const proto = Object.getPrototypeOf(input);
-    if ((proto === Object.prototype || proto === null) && Object.getOwnPropertySymbols(input).length === 0) {
-      const keys = Object.keys(input);
-      if (keys.length === 1 && keys[0] === "rawHex" && typeof input.rawHex === "string") {
-        return "raw:" + input.rawHex.toLowerCase();
-      }
-      if (keys.length === 1 && keys[0] === "rawUtf8Text" && typeof input.rawUtf8Text === "string") {
-        return "raw:" + Buffer.from(input.rawUtf8Text, "utf8").toString("hex");
+  try {
+    if (types.isProxy(input)) return null;
+    if (types.isUint8Array(input)) {
+      const proto = Object.getPrototypeOf(input);
+      if (proto !== Uint8Array.prototype && proto !== Buffer.prototype) return null;
+      return "raw:" + Buffer.from(getByteBuffer.call(input), getByteOffset.call(input), getByteLength.call(input)).toString("hex");
+    }
+    if (input !== null && typeof input === "object" && !Array.isArray(input)) {
+      const proto = Object.getPrototypeOf(input);
+      if ((proto === Object.prototype || proto === null) && Object.getOwnPropertySymbols(input).length === 0) {
+        const keys = Object.getOwnPropertyNames(input);
+        if (keys.length === 1) {
+          const desc = ownDataDescriptor(input, keys[0]);
+          if (desc === null) return null;
+          if (keys[0] === "rawHex" && typeof desc.value === "string") {
+            return "raw:" + desc.value.toLowerCase();
+          }
+          if (keys[0] === "rawUtf8Text" && typeof desc.value === "string") {
+            if (!desc.value.isWellFormed()) return null;
+            return "raw:" + Buffer.from(desc.value, "utf8").toString("hex");
+          }
+        }
       }
     }
+    return stableKey(input);
+  } catch {
+    return null;
   }
-  return stableKey(input);
 }
 
 function refusal(code, cause, next) {
