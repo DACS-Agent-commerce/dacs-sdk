@@ -3,6 +3,7 @@ import type { BundleRequirement } from "../../../artifacts/types.js";
 import { sha256Hex } from "../../../canonical/hash.js";
 import { canonicalize } from "../../../canonical/jcs.js";
 import { deepFreeze } from "../../../internal/deepFreeze.js";
+import { isRecord } from "../../../internal/isRecord.js";
 import { PHASE1_POLICY, type ProfilePolicy } from "../profile/policy.js";
 import { refusalsOf, type RefusalWords } from "./refusals.js";
 import type { Result } from "./types.js";
@@ -62,7 +63,21 @@ export function approvedPolicy(local: LocalPolicy): Result<LocalPolicy> { return
 
 /** The same question against a given list. Used by unit tests; never exported from the package. */
 export function policyIn(approved: readonly string[], local: LocalPolicy): Result<LocalPolicy> {
-  if (Object.values(local.policy).includes(null)) return policyRefusal("POLICY-NOT-APPROVED");
-  if (!approved.includes(local.digest)) return policyRefusal("POLICY-NOT-APPROVED");
+  if (!isRecord(local)) return policyRefusal("POLICY-NOT-APPROVED");
+  const policy = local.policy;
+  const digest = local.digest;
+  if (!isRecord(policy) || typeof digest !== "string") return policyRefusal("POLICY-NOT-APPROVED");
+  let canonical: string;
+  try {
+    canonical = canonicalize(policy);
+  } catch {
+    return policyRefusal("POLICY-NOT-APPROVED");
+  }
+  const computed = sha256Hex(canonical);
+  if (computed !== digest) return policyRefusal("POLICY-NOT-APPROVED");
+  if (Object.values(JSON.parse(canonical) as Record<string, unknown>).includes(null)) {
+    return policyRefusal("POLICY-NOT-APPROVED");
+  }
+  if (!approved.includes(computed)) return policyRefusal("POLICY-NOT-APPROVED");
   return { ok: true, value: local };
 }

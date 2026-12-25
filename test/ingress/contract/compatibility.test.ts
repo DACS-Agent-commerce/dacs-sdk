@@ -160,6 +160,47 @@ describe("compatibility", () => {
     }
   });
 
+  it("recomputes the digest from the record before consulting the approved list", () => {
+    const complete = mustAccept([COMPLETE]);
+    const notApproved = policyError("POLICY-NOT-APPROVED", "unsupported", "stop");
+    let approvedRead = false;
+    const watchingApproved = {
+      includes(value: string) {
+        approvedRead = true;
+        return value === complete.digest;
+      },
+    } as unknown as readonly string[];
+
+    const otherRecord: LocalPolicy = {
+      policy: { ...COMPLETE, maxClockError: 6_000 },
+      digest: complete.digest,
+    };
+    expect(policyIn(watchingApproved, otherRecord)).toStrictEqual(notApproved);
+    expect(approvedRead).toBe(false);
+
+    const emptyRecord: LocalPolicy = { policy: {} as Policy, digest: complete.digest };
+    expect(policyIn(watchingApproved, emptyRecord)).toStrictEqual(notApproved);
+    expect(approvedRead).toBe(false);
+
+    const mutablePolicy = { ...COMPLETE };
+    const mutated = mustAccept([mutablePolicy]);
+    mutablePolicy.maxClockError = 6_000;
+    expect(policyIn(watchingApproved, mutated)).toStrictEqual(notApproved);
+    expect(approvedRead).toBe(false);
+
+    const uppercaseDigest: LocalPolicy = { policy: COMPLETE, digest: complete.digest.toUpperCase() };
+    expect(policyIn(watchingApproved, uppercaseDigest)).toStrictEqual(notApproved);
+    expect(approvedRead).toBe(false);
+
+    expect(policyIn(watchingApproved, { policy: null as unknown as Policy, digest: complete.digest })).toStrictEqual(
+      notApproved,
+    );
+    expect(approvedRead).toBe(false);
+
+    expect(policyIn(watchingApproved, complete)).toStrictEqual({ ok: true, value: complete });
+    expect(approvedRead).toBe(true);
+  });
+
   it("approves no policy record while the profile revision is not chosen", () => {
     if (PHASE1_PROFILE_REVISION.startsWith("PLACEHOLDER-")) {
       expect(APPROVED_POLICY_DIGESTS).toEqual([]);
