@@ -152,9 +152,9 @@ for (const [point, hold] of Object.entries(HOLDS)) {
   });
 }
 
-test('a payment sent after the session ended is refused and starts nothing', async (t) => {
-  const w = await expiryWorld(t), before = [w.effects(), w.counts.journalRows, w.counts.delegatedSignatures];
-  w.advance(SESSION_MS);
+test('a payment made after the session ended is refused and starts nothing', async (t) => {
+  // The session and the buyer's approval end together here, and the buyer pays only then.
+  const w = await expiryWorld(t, { beforeTransfer: (world) => world.advance(SESSION_MS) }), before = [w.effects(), w.counts.journalRows, w.counts.delegatedSignatures];
   const answer = await w.pay('late');
   assert.deepEqual([answer.status, answer.peerHeader], [408, null], answer.text);
   assert.deepEqual([w.effects(), w.counts.journalRows, w.counts.delegatedSignatures], before);
@@ -220,7 +220,8 @@ test('after the session ended the buyer reads its stored receipt back, also from
   const w = await expiryWorld(t);
   await assertReceipt(w, await w.pay('first'));
   w.advance(SESSION_MS);
-  assertUnsigned(await w.pay('first'), 408, 'seller_session_capability_expired', 'the command itself is refused now');
+  const late = await w.pay('first');
+  assert.deepEqual([late.status, late.peerHeader, late.derivedHeader, late.json.result.answer.delivery?.status], [200, null, null, 'delivered'], 'the command itself gets the finished payment, without the session key');
   const before = lookupState(w);
   await assertReceipt(w, await lookUp(w, 'first'), 'after the session:');
   await w.restart();

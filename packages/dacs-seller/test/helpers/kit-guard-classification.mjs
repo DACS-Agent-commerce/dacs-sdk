@@ -63,6 +63,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/testnet-admission.mjs': { effect: { createTestnetAdmission: ['createTestnetAdmission'] }, pure: [] },
   'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
+  'src/dacs/admission-buyer-reader.mjs': { effect: {}, pure: ['admissionBuyerReader'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
   'src/dacs/agent-effect-signer.mjs': { effect: {}, pure: ['agentEffectOperation', 'createAgentEffectSigner'] },
   // Constructing it signs nothing; its answers are signed only through the roles it is given: the effect role inside a pass of the
@@ -310,7 +311,7 @@ const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'
 const DELIVERABLE_JOURNAL = { role: [], effect: { submitAuthorized: ['guardedCreate'], resume: ['guardedCreate'] },
   pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] };
 const LEDGER_LOCAL = ['accept', 'acceptWithin', 'attempt', 'closeLostValidations', 'importAccepted', 'jobBinding', 'recordFailed', 'recordFailedWithin', 'retained', 'retainedForSession'];
-const AGENT_EFFECTS = ['agreementState', 'bundleRequest', 'commit', 'commitOnSignature', 'countersign', 'receiveProposal', 'reconcileTransport', 'resume', 'submitDelegatedPayment', 'submitPayment'];
+const AGENT_EFFECTS = ['agreementState', 'bundleRequest', 'commit', 'commitOnSignature', 'countersign', 'receiveProposal', 'reconcileTransport', 'resume', 'submitDelegatedPayment', 'submitLatePayment', 'submitPayment'];
 const EFFECT_ROUTE_PATHS = ['/dacs/v1/agreements/proposals', '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/request', '/dacs/v1/commitments', '/dacs/v1/commitments/signature', '/dacs/v1/payments'];
 const PARTY_VET_STORE = { role: [], effect: {}, pure: ['close', 'entries', 'read', 'update', 'usage'] };
 // The read-only connection pair: the client's authority capability (no sign or send) and its connection reader.

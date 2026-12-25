@@ -43,7 +43,7 @@ async function refusedRun(w, code, message, inputs = w.inputs) {
   assert.deepEqual(w.events.calls.slice(calls), RECHECK);
 }
 
-const ENDS = String.raw`; a payment is possible before \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
+const ENDS = String.raw`; the seller can be asked and a payment started until \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
 const UNREAD = told('could not be read: the answer is missing or unclear, which is not a refusal by the seller; run again after five minutes');
 
 test("a purchase whose seller stopped at its commitment goes on after restarts with one Agreement, one commitment and one payment", async t => {
@@ -146,6 +146,7 @@ test("the message of a recheck names the seller's last answer by its code and sa
     p.sessionCommandCapability.expiresAt = capability;
     p.attempts.at(-1).at = new Date(time).toISOString();
   };
+  const TOO_SHORT = /too little time is left for a payment of .* Nothing was paid$/;
   const permitted = (until, time) => p => { at(end, end, time)(p); p.sessionDelegation.payload.expiresAt = until; };
   for (const [name, code, message, edit] of [
     ['an expired request', 'commitment_required', told('the seller last answered 408 peer_expired; run again now'), answered(408, 'peer_expired')],
@@ -156,13 +157,15 @@ test("the message of a recheck names the seller's last answer by its code and sa
     ['no saved attempt', 'commitment_unverified', UNREAD, p => { p.attempts = []; }],
     ['the end of the session scope', 'session_key_expired', /has ended/, at(end, end + 1, end)],
     ['the end of the session capability', 'session_key_expired', /has ended/, at(end + 1, end, end)],
-    ['one minute before both ends', 'session_key_expired', /has ended for a payment: .* Nothing was paid$/, at(end, end, end - 60000)],
-    ['just more than one minute before both ends', 'commitment_required', told('run again now'), at(end, end, end - 60001)],
-    ['six minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 360000)],
-    ['just more than six minutes before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 360001)],
-    ['five minutes before the end of the wallet permission', 'session_key_expired', /has ended for a payment: .* Nothing was paid$/, permitted(end, end - 300000)],
-    ['ten minutes before the end of the wallet permission', 'commitment_required', told('run again now'), permitted(end, end - 600000)],
-    ['just more than ten minutes before it', 'commitment_required', new RegExp('run again after five minutes; a payment is possible before ' + new Date(end - 300000).toISOString() + '$'), permitted(end, end - 600001)],
+    ['just less than seven minutes before both ends', 'payment_time_too_short', TOO_SHORT, at(end, end, end - 419999)],
+    ['seven minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 420000)],
+    ['twelve minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 720000)],
+    ['just more than twelve minutes before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 720001)],
+    ['five minutes before the end of the session key alone', 'commitment_required', told('run again now'), at(end + 480000, end, end - 300000)],
+    ['just more than five minutes before it', 'commitment_required', new RegExp('run again after five minutes; the seller can be asked and a payment started until ' + new Date(end).toISOString() + '$'), at(end + 480000, end, end - 300001)],
+    ['just less than seven minutes before the end of the wallet permission', 'payment_time_too_short', TOO_SHORT, permitted(end - 60000, end - 479999)],
+    ['twelve minutes before the end of the wallet permission', 'commitment_required', told('run again now'), permitted(end - 60000, end - 780000)],
+    ['just more than twelve minutes before it', 'commitment_required', new RegExp('run again after five minutes; the seller can be asked and a payment started until ' + new Date(end - 480000).toISOString() + '$'), permitted(end - 60000, end - 780001)],
     ['the end of the purchase approval', 'session_key_expired', /has ended, so/, p => { at(end + 1, end + 1, end)(p); p.sessionBegin.approvalSnapshot.currentDeadline = end; }],
     ['a suspended purchase', 'invalid_state', /is suspended, so its seller is asked nothing until it is resumed by name$/, p => { p.sellerSuspension = { id: 'TEST' }; }],
   ]) await t.test(name, async () => {
@@ -181,23 +184,23 @@ test("the message of a recheck names the seller's last answer by its code and sa
   });
 });
 
-test("a purchase that has one minute of its seller session left before its payment is handed out pays nothing though its approval is valid, and frees the wallet", async t => {
+test("a purchase that has less than seven minutes of its approval left before its payment is handed out pays nothing and frees the wallet", async t => {
   for (const [name, method, buyerMessages] of [['before the approval is asked for', 'issueApprovalChallenge', 4], ['while the approval is given', 'approve', 5]]) await t.test(name, async row => {
     const w = await openWorld(row), ask = w.inputs.purchaseService[method];
-    const inputs = w.replace(method, async (...args) => { w.advanceTime(method === 'approve' ? 1 : CAPABILITY_MS - 60000); return ask(...args); });
+    const inputs = w.replace(method, async (...args) => { w.advanceTime(method === 'approve' ? 1 : APPROVAL_MS - 419999); return ask(...args); });
     if (method === 'approve') {
       const challenge = w.inputs.purchaseService.issueApprovalChallenge;
-      inputs.purchaseService.issueApprovalChallenge = async (...args) => { w.advanceTime(CAPABILITY_MS - 60001); return challenge(...args); };
+      inputs.purchaseService.issueApprovalChallenge = async (...args) => { w.advanceTime(APPROVAL_MS - 420000); return challenge(...args); };
     }
-    await assert.rejects(drive(inputs), { code: 'session_key_expired' });
+    await assert.rejects(drive(inputs), { code: 'payment_time_too_short' });
     const ended = { agreements: 1, commitments: 1, payments: 0, sellerCommitments: 1, buyerMessages, buyerWrites: 1, paymentAttempts: 0 };
     assert.deepEqual(effects(w), ended);
     await w.reopen();
-    await assert.rejects(drive(w.inputs), { code: 'session_key_expired' });
+    await assert.rejects(drive(w.inputs), { code: 'payment_time_too_short' });
     assert.deepEqual(effects(w), ended);
     const { id, status, expiresAt, state } = w.operation(), { accountId, purchaseService } = w.inputs;
     assert.equal(status, method === 'approve' ? 'approved' : 'awaiting_approval');
-    assert.ok(Date.parse(expiresAt) > state.protocol.sessionCommandCapability.expiresAt, 'the approval is still valid');
+    assert.ok(Date.parse(expiresAt) - state.protocol.sessionCommandCapability.expiresAt > 420000, 'the session key ended first and the approval is still valid');
     assert.equal(w.db.prepare('SELECT count(*) AS n FROM write_coordinates').get().n, 0, 'no payment is held');
     assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true);
     await w.nextListing();
@@ -206,10 +209,10 @@ test("a purchase that has one minute of its seller session left before its payme
   });
 });
 
-test("a payment that was handed out goes on in the last minute of the seller session, and after its end the wallet is not asked and the buyer is told not to pay again", async t => {
-  for (const [name, wait, payments] of [['in the last minute', 1, 1], ['at the end', 60001, 0]]) await t.test(name, async row => {
+test("a payment that was handed out goes on in the last minute of the approval, after the session key has ended, and after its end the wallet is not asked and the buyer is told not to pay again", async t => {
+  for (const [name, wait, payments] of [['in the last minute', 360001, 1], ['at the end', 420000, 0]]) await t.test(name, async row => {
     const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
-    const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(CAPABILITY_MS - 60001); return challenge(...args); }),
+    const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(APPROVAL_MS - 420000); return challenge(...args); }),
       authorizePaidSend: async (request, ...rest) => { if (request.params[0].content.type === 'native') w.advanceTime(wait); return authorize(request, ...rest); } };
     if (payments) await drive(inputs);
     else {

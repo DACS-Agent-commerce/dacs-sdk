@@ -35,7 +35,7 @@ export function purchaseCommitment(operation) {
 export const sellerCommitmentWitness = (commitment) => createHash('sha256').update(canonicalize(commitment)).digest('hex');
 
 const held = () => new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
-const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed and nothing was signed or sent`, undefined, options);
+const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed. This payment was already handed out and may have been sent: do not pay again`, undefined, options);
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const NUMERIC_TEXT = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 const text = (value) => typeof value === 'string' && value.length > 0;

@@ -111,7 +111,7 @@ const paymentCommand = (w, p, requestId, payload) => routeCommand(w, p, requestI
 const stateCommand = (w, p, requestId) => routeCommand(w, p, requestId, STATE, { transportIdentity: w.stored(p.id).state.protocol.agreementTransportIdentity });
 
 // The held attempt's reason when the seller answered with a classified suspension or another unauthenticated outcome.
-const UNAVAILABLE = 'seller agent response is unavailable or unauthenticated; the operation outcome may be unknown';
+const UNAVAILABLE = 'paid, delivery not confirmed yet; do not pay again (seller agent response is unavailable or unauthenticated; the operation outcome may be unknown)';
 /** The last evidence-step event of purchase `p`: a held row's code or cause is kept in its data. */
 const heldEvent = (w, p) => w.events(p.id).filter(({ type }) => type === 'protocol_native-evidence').at(-1);
 const deliverablesOn = (w) => w.native.node.applied.filter((entry) => entry.artifactKind === 'Deliverable');
@@ -435,24 +435,26 @@ function assertPaidResume(w, p) {
 
 /**
  * The buyer's act on purchase `p`, suspended under `id`, once the chain showed the Deliverable of its resume whose answer was lost. It
- * asks for the seller's stored result with one ordinary command under a new ID (`lookup`: with a read-only lookup, saving no command).
- * It never sends the resume again, and the seller sends nothing more: the buyer holds that result and is no longer suspended.
+ * asks for the seller's stored result with one ordinary command under a new ID (`ended`: with a read-only lookup, and as that result is
+ * still held, with a report of the same command, saving no new one). It never sends the resume again, and the seller sends nothing
+ * more: the buyer holds that result and is no longer suspended.
  */
-async function assertReceiptByAct(w, p, id, { lookup = false } = {}) {
+async function assertReceiptByAct(w, p, id, { ended = false } = {}) {
   const [[resumeId]] = resumeEntries(w, p), payments = () => w.commandSends(PAYMENTS), before = payments().length, scoped = scopeHeadersSent(w).filter(Boolean).length;
   const entriesOf = () => routeEntries(w.stored(p.id).state.protocol, PAYMENTS), known = entriesOf().map(([requestId]) => requestId), approvals = w.approval.prepared.length;
   await act(p, id);
   const added = entriesOf().filter(([requestId]) => !known.includes(requestId)), asked = payments().slice(before).map(({ requestId }) => requestId);
-  if (lookup) assert.deepEqual([asked, added, w.sent(COMMANDS).at(-1).headers[LOOKUP_HEADER]], [[resumeId], [], '1'], 'the act only looked the resume up');
+  const lookups = w.sent(COMMANDS).slice(-2).map(({ headers }) => headers[LOOKUP_HEADER]);
+  if (ended) assert.deepEqual([asked, added, lookups], [[resumeId, resumeId], [], ['1', undefined]], 'the act looked the resume up and reported its payment once');
   else assert.deepEqual([asked, added.map(([, entry]) => [entry.reaskOf, entry.resumeOf, entry.stage])], [added.map(([requestId]) => requestId), [[resumeId, undefined, 'answered']]], 'the act asked once, under a new ID');
   assert.equal(scopeHeadersSent(w).filter(Boolean).length, scoped, 'the resume was not sent again');
   const { status, state: { protocol } } = w.stored(p.id), head = protocol.delegatedCommandHandoffs[resumeId];
   assert.deepEqual([status, protocol.nativeEvidence.nativeReadback, protocol.sellerSuspension, head.stage, head.answer, head.resumeReadback],
     ['settled_verified', 'present', undefined, 'pending', undefined, 'included']);
   assert.deepEqual([deliverablesOn(w).length, w.approval.prepared.length], [1, approvals], 'the seller asked for no send and sent nothing more');
-  // An ordinary command makes the seller read its Deliverable back; a lookup only repeats the resume's stored result, which names it held.
+  // Either way the seller read its Deliverable back.
   // The wallet of this world publishes no signed Deliverable, so the buyer's own last read stays open here (paid-receipt-recovery has it).
-  assert.equal(protocol.nativeEvidence.delivery, lookup ? 'held' : 'delivery-ready');
+  assert.equal(protocol.nativeEvidence.delivery, 'delivery-ready');
   await p.call('protocolRecheck');
   assert.deepEqual([w.stored(p.id).status, suspensionOf(w, p), deliverablesOn(w).length], ['settled_verified', undefined, 1], 'nothing suspends the purchase again');
 }
@@ -682,12 +684,12 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     await assertReceiptByAct(w, p, id);
   });
 
-  await t.test('after the window the act on a broadcast resume whose answer was lost only looks the seller\'s stored result up', async (t) => {
+  await t.test('after the window the act on a broadcast resume whose answer was lost looks the seller\'s stored result up and reports the payment once more, and nothing else is sent', async (t) => {
     const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     w.gate(PAYMENTS, 'lose-answer');
     await act(p, id);
     closeWindow(w, p);
-    await assertReceiptByAct(w, p, id, { lookup: true });
+    await assertReceiptByAct(w, p, id, { ended: true });
   });
 
   await t.test('after a stop before the answer save, a recheck reads the broadcast resume back once its mark has passed', async (t) => {

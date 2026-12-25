@@ -76,7 +76,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
       immutable.delete(ttlKey);
       // The payment gate carries the reader's authentication mark. An
       // unmarked failure cannot lower an already verified delivery.
-      throw Object.assign(new OperationError('agreement_unverified', 'fresh native Agreement/projection readback did not verify; no payment is issued'),
+      throw Object.assign(new OperationError('agreement_unverified', 'fresh native Agreement/projection readback did not verify'),
         { readbackDisposition: result.disposition === 'present' || (result.disposition === 'rejected' && result.authenticated === true) ? 'rejected' : 'indeterminate',
           readbackAuthenticated: result.disposition === 'present' || result.authenticated === true });
     }

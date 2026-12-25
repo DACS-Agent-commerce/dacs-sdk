@@ -1,0 +1,224 @@
+// What a buyer sends and believes when it reports a payment after its session ended, and what still stops that report. The seller is the
+// real host; a test changes only the answer on its way back, or the buyer's own approval record.
+import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+import assert from 'node:assert/strict';
+import { readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+
+const { askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
+const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+
+const PROOF = 'x-dacs-session-answer', PEER = 'x-dacs-seller-peer', PAID_AND_OPEN = /^paid, delivery not confirmed yet; do not pay again \(/;
+// The payment commands the seller's endpoint received, in order: whether each was a lookup, and its exact bytes.
+const reports = (b) => b.sent(COMMANDS).map(({ headers, body }) => ({ lookup: headers['x-dacs-replay-only'] === '1', text: body.toString('utf8') })).filter(({ text }) => JSON.parse(text).body.route === PAYMENTS);
+// The seller's answer to the next report, after the lookup before it, reaches the buyer as `change(answer)`.
+const changeReport = (b, change) => b.changeNext(PAYMENTS, (lookup) => { b.changeNext(PAYMENTS, change); return lookup; });
+const lastAttempt = (b, p) => protocolOf(b, p).attempts.at(-1);
+const lastCode = (b, p) => b.events(p.id).filter(({ type }) => type === 'protocol_native-evidence').at(-1).data.code;
+function assertPaidAndOpen(b, p, label) {
+  const { next, layers } = viewOf(b, p);
+  assert.match(next, PAID_AND_OPEN, label);
+  assert.equal(layers.service, 'not-confirmed', label);
+}
+
+test('a late report looks up the saved command and sends it again as it is, and a new command is saved only when there is none', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, text = savedReport(b);
+  w.minute(31);
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+  assert.deepEqual(reports(b).slice(0, 3), [{ lookup: false, text }, { lookup: true, text }, { lookup: false, text }]);
+  assert.deepEqual([reports(b).every((sent) => sent.text === text), entriesOn(b, p).length], [true, 1]);
+  // The buyer stopped after it saw its payment on the chain and before it saved a command for it.
+  const second = await w.purchaseAgain();
+  w.minute(40);
+  await b.handOff(second);
+  b.failWrites(({ event }) => event === 'protocol_seller_command_saved');
+  const txHash = b.buyerPays(second), before = reports(b).length;
+  await outcomeOf(() => second.call('reportWalletResult', { txHash }));
+  b.failWrites(null);
+  assert.deepEqual([b.stored(second.id).status, entriesOn(b, second).length, reports(b).length], ['settled_verified', 0, before]);
+  w.minute(62);
+  await recheck(b, second);
+  assert.deepEqual([protocolOf(b, second).stage, effectsOf(b, second).deliverable, entriesOn(b, second).length, reports(b)[before].lookup], ['delivered', 1, 1, false]);
+});
+
+const without = (record, key) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
+test('a late answer is used only under the seller\'s own proof over the exact command and answer, and an answer in time never carries that proof', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, { sellerKey, buyerKey } = b.native;
+  w.minute(31);
+  const proved = (answer, { request = {}, proof = {}, key = sellerKey } = {}) => {
+    const signed = without(JSON.parse(answer.headers[PROOF]), 'signature'), outer = JSON.parse(answer.body);
+    const body = Buffer.from(canonicalize({ ...outer, request: { ...outer.request, ...request } })), next = { ...signed, bodyHash: sha256Hex(body), ...proof };
+    return { ...answer, body, headers: { ...answer.headers, [PROOF]: canonicalize({ ...next, signature: Buffer.from(key.signBytes(Buffer.from(`dacs-session-answer:v1:${canonicalize(next)}`))).toString('base64url') }) } };
+  };
+  const other = 'ab'.repeat(32), entries = canonicalize(entriesOn(b, p));
+  for (const [label, change] of [
+    ['no proof', ({ status, body, headers }) => ({ status, body, headers: without(headers, PROOF) })],
+    ['a proof of another key', (answer) => proved(answer, { key: buyerKey })],
+    ['a proof over other request bytes', (answer) => proved(answer, { proof: { requestHash: other } })],
+    ['a proof over other answer bytes', (answer) => ({ ...answer, body: Buffer.from(canonicalize({ ...JSON.parse(answer.body), extra: 1 })) })],
+    ['a valid proof with another job', (answer) => proved(answer, { request: { jobId: '01J8N4YV7YVYQ4DB7M8T4C0099' } })],
+    ['a valid proof with another route', (answer) => proved(answer, { request: { route: DACS_SELLER_HTTP_PATHS.commitments } })],
+    ['a valid proof with another request ID', (answer) => proved(answer, { request: { requestId: '00000000-0000-4000-8000-000000000099' } })],
+    ['a valid proof with another body hash', (answer) => proved(answer, { request: { bodyHash: other } })],
+  ]) {
+    let changed = 0;
+    changeReport(b, (answer) => { changed++; return change(answer); });
+    await recheck(b, p);
+    assert.deepEqual([changed, protocolOf(b, p).stage, protocolOf(b, p).delivery ?? null, canonicalize(entriesOn(b, p))], [1, 'payment-observed', null, entries], label);
+    assertPaidAndOpen(b, p, label);
+  }
+  // The proof stands for the seller's signature only on a late report: a lookup that comes back with it is no answer.
+  const finished = await askToEnd(b, savedReport(b)), { status, text, proof } = finished, before = reports(b).length;
+  assertLateDelivery(finished);
+  b.changeNext(PAYMENTS, () => ({ status, headers: { 'content-type': 'application/json', [PROOF]: proof }, body: Buffer.from(text) }));
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+  assert.deepEqual(reports(b).slice(before, before + 2).map(({ lookup }) => lookup), [true, false]);
+  const second = await w.purchaseAgain(), from = b.relayed(PAYMENTS).length;
+  w.minute(33);
+  await b.handOff(second);
+  await second.call('reportWalletResult', { txHash: b.buyerPays(second) });
+  const inTime = b.relayed(PAYMENTS).slice(from);
+  assert.ok(inTime.length > 0 && inTime.every(({ host: { headers } }) => typeof headers[PEER] === 'string' && headers[PROOF] === undefined), 'signed by the session key and by nothing else');
+});
+
+test('a paid order whose seller gives no usable answer reads as paid and not confirmed, whatever the reason', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, { script } = b.native.node;
+  assertPaidAndOpen(b, p, 'the report was lost');
+  const unanswered = {
+    'nothing arrives': () => b.gate(PAYMENTS, 'lose-request'),
+    'the answer is lost': () => changeReport(b, (answer) => { b.gate(PAYMENTS, null); throw new Error(`TEST the answer ${answer.status} is lost`); }),
+    'the seller refuses': () => { script.transferRead = () => null; },
+    'the delivery comes without its signed CREATE': () => { script.transferRead = null; changeReport(b, ({ status }) => ({ status, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') })); },
+  };
+  for (const at of [31, 90]) {
+    w.minute(at);
+    for (const [label, arrange] of Object.entries(unanswered)) {
+      arrange();
+      await recheck(b, p);
+      script.transferRead = null;
+      assertPaidAndOpen(b, p, `${label}, at minute ${at}`);
+      assert.match(lastAttempt(b, p).reason, PAID_AND_OPEN, `${label}, at minute ${at}`);
+    }
+    b.restart();
+    assertPaidAndOpen(b, p, 'after a buyer restart');
+  }
+  const { transfer } = protocolOf(b, p), { includedAt, ...undated } = transfer;
+  assert.ok(Number.isSafeInteger(includedAt));
+  b.seedProtocol(p.id, { transfer: undated });
+  assertPaidAndOpen(b, p, 'a transfer saved without the time of its block');
+});
+
+test('a withdrawn or changed approval and a stopped host still hold a late report, and nothing is sent', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, sends = () => b.commandSends().length;
+  const otherPair = (answer) => { const signedDelegation = { ...answer.signedDelegation, signature: 'different' }; return { ...answer, signedDelegation, rev: sha256Hex(canonicalize(signedDelegation)) }; };
+  w.minute(31);
+  for (const [change, code] of [[() => ({ current: false, code: 'approval_withdrawn' }), 'approval_withdrawn'], [() => ({ current: false, code: 'approval_terminal' }), 'approval_terminal'],
+    [(answer) => ({ ...answer, buyer: 'other' }), 'approval_scope_changed'], [otherPair, 'approval_revision_changed'],
+    [(answer) => ({ ...answer, currentDeadline: answer.currentDeadline + 1 }), 'approval_deadline_changed']]) {
+    const before = sends();
+    b.control.change = (_method, _id, answer) => change(answer);
+    await recheck(b, p);
+    assert.deepEqual([sends(), lastCode(b, p)], [before, code]);
+    assertPaidAndOpen(b, p, code);
+  }
+  b.control.change = null;
+  b.setStopped(true);
+  const before = sends();
+  await outcomeOf(() => p.call('protocolRecheck'));
+  assert.deepEqual([sends(), effectsOf(b, p).deliverable], [before, 0], 'a stopped host');
+});
+
+test('a request of another kind does not leave once the approval has ended, also for a paid purchase', async (t) => {
+  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
+  w.minute(3);
+  await b.handOff(p);
+  b.approval.script.push('refuse');
+  await outcomeOf(() => p.call('reportWalletResult', { txHash: b.buyerPays(p) }));
+  const { sellerSuspension } = protocolOf(b, p), before = b.commandSends().length;
+  w.minute(9);
+  // The buyer resumes the withheld payment, which first asks for the seller's state; the approval ends before that request is written.
+  let ended = 0;
+  b.beforeConnect(() => { ended++; w.minute(31); });
+  await outcomeOf(() => p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id }));
+  assert.deepEqual([ended, b.commandSends().slice(before)], [1, []]);
+});
+
+test('a payment that is not verified on the chain opens nothing after the end', async (t) => {
+  const w = await committedPurchase(t), { b, p } = w, { script } = b.native.node, sends = () => b.commandSends(PAYMENTS).length;
+  w.minute(20);
+  await b.handOff(p);
+  const txHash = b.buyerPays(p);
+  for (const [label, read] of [['the node does not answer', () => { throw new Error('TEST the node cannot be reached'); }], ['the node does not know it', () => null], ['it failed on the chain', (_hash, record) => record && { ...record, status: 'failed' }]]) {
+    script.transferRead = read;
+    await outcomeOf(() => p.call('reportWalletResult', { txHash }));
+    if (b.now() < w.start + 31 * 60_000) w.minute(31);
+    await outcomeOf(() => p.call('protocolRecheck'));
+    assert.notEqual(b.stored(p.id).status, 'settled_verified', label);
+    assert.equal(sends(), 0, label);
+  }
+});
+
+test('a paid report passes the end only with both the verified status and the saved transfer', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, row = b.stored(p.id), { transfer } = protocolOf(b, p);
+  // The lookup asks for no work and is not held.
+  const sent = () => reports(b).filter(({ lookup }) => !lookup).length, before = sent();
+  w.minute(31);
+  b.seedProtocol(p.id, { transfer: null });
+  await recheck(b, p);
+  assert.deepEqual([sent(), lastCode(b, p)], [before, 'session_key_expired'], 'no saved transfer');
+  b.seedProtocol(p.id, { transfer });
+  // The stored purchase loses its verified status after the report is saved for sending and before its first byte leaves.
+  const store = (status) => b.writeStore('UPDATE operations SET status = ? WHERE id = ?', status, p.id);
+  let changed = 0;
+  b.beforeConnect(() => b.beforeConnect(() => { changed++; store('payment_uncertain'); }));
+  await outcomeOf(() => p.call('protocolRecheck'));
+  assert.deepEqual([changed, sent()], [1, before], 'the stored purchase is not verified');
+  store(row.status);
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+});
+
+for (const [when, sellerBehind] of [['before the session ended', false], ['after the buyer\'s end of the session and before the seller\'s', true]]) {
+  test(`a payment whose command the seller answered with a stored 409 peer_request_replayed ${when} is reported late and delivered once`, async (t) => {
+    const w = await committedPurchase(t, { world: { ownClocks: true } }), { b, p, minute } = w, { sessionCommandCapability, sessionBegin } = protocolOf(b, p);
+    const end = (Math.min(sessionCommandCapability.expiresAt, sessionBegin.scope.expiresAt) - w.start) / 60_000;
+    minute(end - 8);
+    await b.handOff(p);
+    minute(end - 0.5);
+    const txHash = b.buyerPays(p);
+    minute(end - 0.2);
+    if (sellerBehind) b.setSellerBehind(10_000);
+    // The seller stops at its first transaction read after it reserved the request, and starts again.
+    const { native } = b, taken = () => readdirSync(join(native.dataDirectory, 'wire-journal')).filter((name) => name.startsWith('k-')).length;
+    const kill = join(native.dataDirectory, 'KILL'), held = b.holdNext(PAYMENTS), known = taken();
+    held.reached.then(() => {
+      native.node.script.onRead = () => { if (taken() === known) return; native.node.script.onRead = null; writeFileSync(kill, ''); };
+      held.release();
+    });
+    await outcomeOf(() => p.call('reportWalletResult', { txHash }));
+    rmSync(kill);
+    await native.restart();
+    const from = b.relayed(PAYMENTS).length;
+    if (!sellerBehind) {
+      const [[firstId]] = entriesOn(b, p, PAYMENTS), key = sessionRequestKey(firstId), { sellerRequests } = protocolOf(b, p);
+      b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [key]: { ...sellerRequests[key], clearAttempts: sellerRequests[key].attempts - 1 } } });
+      await outcomeOf(() => p.call('protocolRecheck'));
+    }
+    minute(end + 0.05);
+    await outcomeOf(() => p.call('protocolRecheck'));
+    assert.ok(b.relayed(PAYMENTS).slice(from).some((answer) => described(answer) === 'signed 409 peer_request_replayed'), 'the seller answered the command with its stored 409');
+    if (sellerBehind) b.setSellerBehind(0);
+    minute(end + 1);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    const { evidenceSigned, deliverable } = effectsOf(b, p);
+    assert.deepEqual([protocolOf(b, p).stage, buyerTransfers(b), evidenceSigned, deliverable], ['delivered', 1, 1, 1]);
+  });
+}

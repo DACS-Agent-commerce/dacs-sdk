@@ -310,7 +310,7 @@ test('the buyer access answers only for the opened wallet and never asynchronous
   assert.equal(buyerAccess.assertWallet(address), undefined);
   const closed = error => {
     operationError('buyer_access_closed')(error);
-    assert.equal(error.message, 'this buyer accepts only its own opened wallet; nothing was signed or sent');
+    assert.equal(error.message, 'this buyer accepts only its own opened wallet; this step signed and sent nothing');
     assert.equal(error.details, undefined);
     return true;
   };

@@ -52,17 +52,9 @@ function setPaymentDeadline(world, deadlineMs) {
 }
 
 // Opens a buyer with its own stop latch so follow-up calls (prepareHandoff, cancel, prepare) can run after a refused run.
-async function openWithSeparateLatch(world, { onPlan, onSubmit } = {}) {
+async function openWithSeparateLatch(world, { onSubmit } = {}) {
   world.options.latch = createRunLatch();
   const buyer = await world.open();
-  if (onPlan) {
-    const origPlan = buyer.service.agreementPlan;
-    buyer.service.agreementPlan = async (input) => {
-      const answer = await origPlan(input);
-      onPlan(answer);
-      return answer;
-    };
-  }
   if (onSubmit) {
     const origSubmit = buyer.service.agreementSubmit;
     buyer.service.agreementSubmit = async (input) => {
@@ -76,8 +68,8 @@ async function openWithSeparateLatch(world, { onPlan, onSubmit } = {}) {
 }
 
 // Advances the shared wall clock right before the buyer dispatches its commit command (once the buyer's Agreement CREATE
-// is applied on chain), and optionally advances again inside the seller's commit while it reads the buyer's Agreement.
-function scheduleCommitClock(world, { beforeCommitMs, duringCommitMs = null }) {
+// is applied on chain) and calls `onCommit`, and optionally advances again inside the seller's commit while it reads the buyer's Agreement.
+function scheduleCommitClock(world, { beforeCommitMs, duringCommitMs = null, onCommit = () => {} }) {
   const agreementTx = () => [...world.node.applied.values()].find(isAgreement);
   const baseFetch = world.options.fetchImpl;
   let beforeDone = false;
@@ -86,6 +78,7 @@ function scheduleCommitClock(world, { beforeCommitMs, duringCommitMs = null }) {
     if (!beforeDone && origin === world.config.publicOrigin && pathname === '/dacs/v1/sessions/commands' && agreementTx()) {
       beforeDone = true;
       world.wall.offsetMs = beforeCommitMs;
+      onCommit();
     }
     return baseFetch(url, init);
   };
@@ -125,10 +118,10 @@ test('a commitment accepted by the seller after the purchase payment time produc
   await t.test('control: a commitment accepted before the payment time completes through handoff, signature and delivery', async (t) => {
     const world = await createPaidWorld(t, { seams });
     stampBlocks(world);
-    // The seller session ends with the payment time, and a payment is taken only while more than one minute of it is left.
-    const lastPaidMs = 59_000, lateLimitMs = lastPaidMs + 60_001;
-    scheduleCommitClock(world, { beforeCommitMs: lastPaidMs });
-    await openWithSeparateLatch(world, { onPlan: () => setPaymentDeadline(world, T0 + lateLimitMs) });
+    // A payment starts only while at least seven minutes are left before the payment time.
+    const lastPaidMs = 59_000, lateLimitMs = lastPaidMs + 420_000;
+    scheduleCommitClock(world, { beforeCommitMs: lastPaidMs, onCommit: () => setPaymentDeadline(world, T0 + lateLimitMs) });
+    await openWithSeparateLatch(world);
     const { record } = await world.run();
     assertPaidResult(world, record);
     assert.equal(world.nativeSignatures.length, 1);
@@ -137,10 +130,9 @@ test('a commitment accepted by the seller after the purchase payment time produc
   await t.test('accepted at the saved payment time: held after commit, refused before approval and handoff, and ends expired unpaid', async (t) => {
     const world = await createPaidWorld(t, { seams });
     stampBlocks(world);
-    scheduleCommitClock(world, { beforeCommitMs: limitOffsetMs - 1_000, duringCommitMs: limitOffsetMs });
+    scheduleCommitClock(world, { beforeCommitMs: limitOffsetMs - 1_000, duringCommitMs: limitOffsetMs, onCommit: () => setPaymentDeadline(world, T0 + limitOffsetMs) });
     let afterCommit = null;
     const buyer = await openWithSeparateLatch(world, {
-      onPlan: () => setPaymentDeadline(world, T0 + limitOffsetMs),
       onSubmit: ({ operation }) => { afterCommit = operation; },
     });
     const { record } = await world.run();
@@ -165,10 +157,10 @@ test('a commitment accepted by the seller after the purchase payment time produc
   });
 });
 
-test('a commitment accepted by the seller after the seller session payment margin leaves the purchase held until cancel ends it unpaid', async (t) => {
+test('a commitment accepted by the seller with too little time left to pay leaves the purchase held until cancel ends it unpaid', async (t) => {
   const world = await createPaidWorld(t, { seams });
   stampBlocks(world);
-  // The buyer's delegation ends at T0 + 840_000 with a 300_000 ms payment safety margin (cutoff T0 + 540_000), and the seller's session at
+  // The buyer's delegation ends at T0 + 840_000 and a payment needs 420_000 ms before it (cutoff T0 + 420_000), and the seller's session at
   // T0 + 600_000. At T0 + 570_000 the seller still accepts the commit while the approval link (900_000 ms) and payment window (1_800_000 ms) remain open.
   const commitOffsetMs = 570_000;
   scheduleCommitClock(world, { beforeCommitMs: commitOffsetMs });
@@ -187,7 +179,7 @@ test('a commitment accepted by the seller after the seller session payment margi
 
   const refused = record.steps.find(({ step }) => step === 'payment-approval');
   assert.equal(refused?.outcome, 'refused', JSON.stringify(record.steps));
-  assert.equal(refused?.code, 'seller_delegation_expiring', JSON.stringify(record.steps));
+  assert.equal(refused?.code, 'payment_time_too_short', JSON.stringify(record.steps));
   assertNoPaymentSideEffects(world, id);
 
   assert.equal(readTables(world.options.stateDir, id).operation.status, 'awaiting_approval', 'purchase remains held before cancel');

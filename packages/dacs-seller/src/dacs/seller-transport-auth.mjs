@@ -191,16 +191,19 @@ export function retainedReservationRead({ nonceWindowMs, nowMs }) {
  * `retainsUnfinishedWork({ jobId, path })` is synchronous and says whether the seller keeps work a retry
  * on that route must finish; an operation that ended without a stored answer lets its job retire only when
  * it answers false, so never when it throws or is not given.
+ * `keepsPurchase(jobId)` is synchronous and says whether a retired job keeps its purchase details, which its own late payment report
+ * still needs; one that throws keeps them. The job gives its place back either way.
  * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
-  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, delegatedKeys = false }) {
+  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
   if (typeof wireOperationView !== 'function' || typeof retainsUnfinishedWork !== 'function') throw new Error('wire operation and unfinished work readers must be functions');
+  if (typeof keepsPurchase !== 'function') throw new Error('the reader of kept purchases must be a function');
   if (!uint(maxContextRecords) || maxContextRecords === 0) throw new Error('positive context capacity required');
   if (typeof delegatedKeys !== 'boolean') throw new TypeError('delegatedKeys must be boolean');
   if (![maxNoncesPerBuyerPerWindow, nonceWindowMs].every(n => uint(n) && n > 0)) throw new Error('positive nonce limits required');
@@ -479,6 +482,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     }
     return rows;
   }
+  const dropPurchase = (job) => {
+    try { if (keepsPurchase(job) !== false) return; } catch { return; }
+    run('DELETE FROM kit_purchase_profiles WHERE job = ?', job);
+  };
   function retireSlotsWithin(time, jobId, plan) {
     if (!db.inTransaction) throw new TypeError('slot retirement needs the store transaction');
     if (!uint(time)) fail('peer_clock_invalid', 503); if (jobId !== undefined) requireJobId(jobId);
@@ -498,7 +505,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           (admissions() && get('SELECT 1 FROM peer_context_admissions WHERE job = ? AND admitted_at > ?', job, time - CHALLENGE_RATE_WINDOW_MS)) || !terminalForReclamation(job)) continue;
       run('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?, 1, 1) ON CONFLICT(job) DO UPDATE SET job_retired = 1, context_retired = 1', job);
       run('UPDATE kit_job_owners SET closed = 1 WHERE job = ?', job);
-      if (!get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) run('DELETE FROM kit_purchase_profiles WHERE job = ?', job);
+      if (!get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) dropPurchase(job);
     }
     const contexts = (plan?.contexts ?? reclaimableContexts(time, plan?.capacity ? undefined : Number.MAX_SAFE_INTEGER)).filter(row => jobId === undefined || row.job === jobId);
     const freed = new Set(contexts.filter(row => reservationLedger.jobHeldWithin(row.job) && !get('SELECT 1 FROM peer_jobs WHERE job = ?', row.job)).map(row => row.job));
@@ -513,7 +520,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       job, closed, contextRetired, canonicalize({ buyer: owner.buyer, seller: owner.seller, listingPin: JSON.parse(owner.pin) }));
     }
     for (const job of jobs) {
-      run('DELETE FROM kit_purchase_profiles WHERE job = ?', job); run('DELETE FROM peer_jobs WHERE job = ?', job);
+      dropPurchase(job); run('DELETE FROM peer_jobs WHERE job = ?', job);
     }
   }
   function reserveAdmissionWithin(input, time) {

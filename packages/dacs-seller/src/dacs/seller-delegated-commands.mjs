@@ -19,6 +19,12 @@ export const SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH = 8192;
 export const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
 const DERIVED_REQUEST_HEADER = 'x-dacs-derived-request';
 const ANSWER_KEYS = ['status', 'text', 'derivedHeader', 'peerHeader'];
+const SESSION_ANSWER_HEADER = 'x-dacs-session-answer';
+// The answer of a late payment report, which no session key signed a request for: it carries the seller's session proof alone.
+const LATE_ANSWER_KEYS = ['status', 'text', 'sessionAnswer'];
+const isLateAnswer = (result) => exactKeys(result, LATE_ANSWER_KEYS) && result.status === 200 && typeof result.text === 'string'
+  && Buffer.byteLength(result.text) <= DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes
+  && typeof result.sessionAnswer === 'string' && result.sessionAnswer.length <= DACS_SELLER_HTTP_LIMITS.maxHeaderLength;
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
 const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
@@ -60,7 +66,8 @@ function writableAnswer(result, freshPass) {
  * unsigned answer `{ status, text, creditOk, pass }`, `assertAnswerable(res, request)` is a co-signature pass's recheck, `write(res,
  * status, headers, text)` writes an answer and `refuseUnsigned(res, error)` writes a refusal. `command` is null (every command is
  * refused) or `command(ctx)`, resolving with `{ status, text, derivedHeader, peerHeader }` and, on a replayed answer that carries the
- * Agreement co-signature, `answerPass`. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
+ * Agreement co-signature, `answerPass`; for a payment reported after its session ended it resolves with `{ status, text, sessionAnswer }`,
+ * written with that proof and neither of the two headers. `handlers` maps delegated Base paths to `handler(ctx) -> { status, text }`. Returns a frozen
  * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, { explicitResumeScope, replayOnly }) }`: the first refuses
  * a Base path unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
@@ -182,7 +189,8 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   // Writes `result` once: directly, or inside the co-signature pass it carries (a replay's `answerPass`, or the fresh answer's pass
   // its signature took). A pass that refuses, or resolves without writing, gets only its refusal written.
   const writeAnswer = async (res, result, state) => {
-    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', [DACS_SELLER_HTTP_HEADER]: result.peerHeader, [DERIVED_REQUEST_HEADER]: result.derivedHeader };
+    const proof = isLateAnswer(result) ? { [SESSION_ANSWER_HEADER]: result.sessionAnswer } : { [DACS_SELLER_HTTP_HEADER]: result.peerHeader, [DERIVED_REQUEST_HEADER]: result.derivedHeader };
+    const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', ...proof };
     const pass = result.answerPass ?? state.freshPass;
     if (pass === null) return write(res, result.status, headers, result.text);
     let written = false;
@@ -208,7 +216,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     } catch (error) {
       return await refuseUnsigned(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }
-    if (!writableAnswer(result, state.freshPass)) return res.destroy();
+    if (!isLateAnswer(result) && !writableAnswer(result, state.freshPass)) return res.destroy();
     return await writeAnswer(res, result, state);
   };
 

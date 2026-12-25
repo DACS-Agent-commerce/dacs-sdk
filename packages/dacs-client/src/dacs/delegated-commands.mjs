@@ -167,8 +167,13 @@ export async function runOrAskAgain({ requestId, run, refusalOf, sentBefore, adm
   return run(admitAgain(requestId));
 }
 
-/** What the buyer is told while its payment has no final answer; `why` says what the last ask came to. */
-export const paidAndOpen = (why) => `paid, delivery not confirmed yet; do not pay again (${why})`;
+const PAID_HELD = 'paid; the payment has arrived and the seller is checking it (its block came at or after the end of this approval, so a person at the seller releases the delivery; send no second payment, keep the transaction hash and ask the seller)';
+/**
+ * The text of a paid purchase, protocol state `p`, whose delivery is not confirmed: that it is open, with `why`, or, when the block the
+ * buyer read lies at or after the end its wallet signed, that it has arrived and waits for a person at the seller.
+ */
+export const paidText = (p, why = 'the seller has not confirmed the delivery; ask again later') =>
+  (Number.isSafeInteger(p.transfer?.includedAt) && p.transfer.includedAt >= p.sessionDelegation?.payload?.expiresAt ? PAID_HELD : `paid, delivery not confirmed yet; do not pay again (${why})`);
 
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
 // The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
@@ -215,12 +220,12 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
 /**
  * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
  * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
- * seller_command_answer_invalid. A payment refused without a result is thrown with the buyer's own message, that the order is still open.
+ * seller_command_answer_invalid.
  */
 export function savedAnswer(entry) {
   if (entry.refusal) {
-    const { status, error, message } = entry.refusal, open = entry.route === DACS_SELLER_HTTP_PATHS.payments && refusedWithoutResult(entry.route, entry.refusal);
-    throw new OperationError(error, open ? paidAndOpen(`the seller answered ${status} ${error}; a later check asks it again about the same payment`) : message, { status });
+    const { status, error, message } = entry.refusal;
+    throw new OperationError(error, message, { status });
   }
   return withSignedCreates(entry.answer.result.answer);
 }

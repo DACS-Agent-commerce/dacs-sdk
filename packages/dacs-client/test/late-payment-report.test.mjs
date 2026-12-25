@@ -1,0 +1,188 @@
+// What a real seller host does with a payment report that arrives after the session ended: it takes the payment only when the chain shows
+// that it was made for this order before the approval's end, and otherwise answers one refusal and changes nothing.
+import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
+
+const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, payloadOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
+  traceOf } = await import('./helpers/paid-access-world.mjs');
+const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
+const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
+
+const OTHER = `0x${'ee'.repeat(32)}`;
+const withPayment = (report, change) => altered(report, ({ body: { payload } }) => Object.assign(payload, change));
+// One more transfer like the one purchase `p` handed to its wallet, with `change`; its hash.
+const transferLike = (b, p, change = {}) => { const { from, target, amountOs } = b.coordinates(p.id); return b.native.node.pay({ from, to: target, amountOs, ...change }); };
+// Asserts that each case, `[label, report, during]`, gets the one refusal and leaves everything as it was.
+async function assertRefused(b, p, cases) {
+  for (const [label, report, during = (act) => act()] of cases) {
+    const before = await traceOf(b, p), answer = await during(() => ask(b, report));
+    assert.deepEqual(answer, REFUSED, label);
+    assertNoTrace(before, await traceOf(b, p), label);
+  }
+}
+
+test('every late report the seller does not take gets the same refusal and leaves no trace, and the order\'s own is then delivered once', async (t) => {
+  const block = { native: null }, stampedAt = (kind, now) => (kind === 'native' && block.native !== null ? block.native : now);
+  const { b, p, txHash, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { stampedAt } } }), own = savedReport(b), { script } = b.native.node;
+  minute(31);
+  const reads = (answer) => async (act) => { script.transferRead = answer; try { return await act(); } finally { script.transferRead = null; } };
+  const { amountOs } = b.coordinates(p.id), foreign = transferLike(b, p, { from: OTHER }), larger = transferLike(b, p, { amountOs: String(BigInt(amountOs) + 1n) }), elsewhere = transferLike(b, p, { to: OTHER });
+  block.native = Number.NaN;
+  const timeless = transferLike(b, p);
+  block.native = null;
+  await assertRefused(b, p, [
+    ['a payment of another buyer', withPayment(own, { txHash: foreign })],
+    ['a payment of another amount', withPayment(own, { txHash: larger })],
+    ['a payment to another seller', withPayment(own, { txHash: elsewhere })],
+    ['a payment in a block without a time', withPayment(own, { txHash: timeless })],
+    ['a payment the chain does not know', withPayment(own, { txHash: 'ab'.repeat(32) })],
+    ['a payment that failed on the chain', own, reads((_hash, record) => record && { ...record, status: 'failed' })],
+    ['a node that does not answer', own, reads(() => { throw new Error('TEST the node cannot be reached'); })],
+    ['another payer', withPayment(own, { payerPayingKey: b.native.sellerKey.claim })],
+    ['another job in the payment', withPayment(own, { jobId: '01J8N4YV7YVYQ4DB7M8T4C0099' })],
+    ['a delegation with a later end', altered(own, ({ delegation }) => { delegation.payload.expiresAt += 60 * MINUTE; })],
+  ]);
+  // A chain read that ended after its report was given up claims nothing.
+  const before = await traceOf(b, p);
+  await assert.rejects(b.host.agent().submitLatePayment({ ...payloadOf(own), includedBefore: protocolOf(b, p).sessionDelegation.payload.expiresAt, claimable: () => false }), { code: 'late_payment_read_timeout' });
+  assertNoTrace(before, await traceOf(b, p), 'a given-up read');
+  const { transfers } = effectsOf(b, p);
+  assertLateDelivery(await askToEnd(b, own));
+  assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, transfers });
+  assert.equal(b.host.agent().retainsPaymentClaim(p.jobId, { ...payloadOf(own), txHash }), true);
+});
+
+for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessionLifetimeMs: 24 * 60 * MINUTE }]]) test(`with a host that asks for a session until ${host}, a payment included one second before the approval ends is delivered, one at the end or after it is refused, and a request cannot move the end`, async (t) => {
+  const w = await committedPurchase(t, { world: { ...session, paidHost: { stampedAt: (_kind, now) => now } } }), { b, p } = w, end = protocolOf(b, p).sessionDelegation.payload.expiresAt;
+  assert.equal(end, Date.parse(b.stored(p.id).terms.approvalExpiresAt), 'the wallet signed the approval\'s end');
+  await loseReport(w, p, { approved: 20, paid: (end - w.start) / MINUTE - 1 / 60 });
+  assert.equal(protocolOf(b, p).transfer.includedAt, end - 1000);
+  const own = savedReport(b);
+  b.advanceBoth(end - b.now());
+  const atEnd = transferLike(b, p);
+  b.advanceBoth(1000);
+  const after = transferLike(b, p);
+  w.minute(31);
+  await assertRefused(b, p, [
+    ['at the end', withPayment(own, { txHash: atEnd })],
+    ['one second after the end', withPayment(own, { txHash: after })],
+    ['after the end, with another end in the request', withPayment(own, { txHash: after, includedBefore: end + 60 * MINUTE })],
+  ]);
+  assertLateDelivery(await askToEnd(b, withPayment(own, { includedBefore: 0 })), 'the request\'s own end is not read');
+  assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, transfers: 3 });
+});
+
+test('work saved for a payment included after the end stays for a person, and once a person finished it the buyer reads the delivery', async (t) => {
+  const block = { native: null }, w = await committedPurchase(t, { world: { paidHost: { stampedAt: (kind, now) => (kind === 'native' && block.native !== null ? block.native : now) } } }), { b, p } = w;
+  block.native = protocolOf(b, p).sessionDelegation.payload.expiresAt;
+  const { nodeAnswers, minute } = await recordPayment(w);
+  minute(31);
+  nodeAnswers();
+  const own = savedReport(b);
+  await assertRefused(b, p, [['saved work', own]]);
+  await b.host.restart();
+  await assertRefused(b, p, [['saved work after a restart', own]]);
+  await recheck(b, p);
+  assertHeldText(b, p, 'included after the end');
+  // The seller's operator takes the payment through the seller's own entry, which has no such limit.
+  const settled = await b.host.agent().submitPayment(payloadOf(own));
+  assert.equal(settled.delivery.status, 'delivered');
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+});
+
+test('a late report with another order\'s payment is refused, and that order keeps its credit and its one delivery', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p: first } = w, firstReport = savedReport(b), second = await w.purchaseAgain();
+  await loseReport(w, second, { approved: 10, paid: 11 });
+  const secondReport = savedReport(b), deliverables = () => [first, second].map((p) => effectsOf(b, p).deliverable);
+  w.minute(41);
+  assertLateDelivery(await askToEnd(b, firstReport), 'the first order');
+  const foreign = withPayment(secondReport, { txHash: w.txHash }), before = await traceOf(b, second);
+  await assertRefused(b, second, [['the first order\'s payment', foreign]]);
+  await assert.rejects(b.host.agent().submitLatePayment({ ...payloadOf(foreign), includedBefore: protocolOf(b, second).sessionDelegation.payload.expiresAt, claimable: () => true }), { code: 'late_payment_other_order' });
+  assertNoTrace(before, await traceOf(b, second), 'the first order\'s payment');
+  b.host.agent().assertSettlementCredit(first.jobId);
+  assert.deepEqual(deliverables(), [1, 0]);
+  assertLateDelivery(await askToEnd(b, firstReport), 'the first order, asked again');
+  assertLateDelivery(await askToEnd(b, secondReport), 'the second order, with its own payment');
+  assert.deepEqual([deliverables(), effectsOf(b, second).evidenceSent], [[1, 1], 2]);
+});
+
+// Two orders of one buyer at one price whose late reports both name the first order's payment. `names` says whose claim comes first: returns
+// the world with `[claimant, other]`, each `{ p, report }`.
+const ORDER_LOCKS = 'seller/seller-state.sqlite:seller_locks', PAYER_FIRST = 'the order the payment was made for claims first', OTHER_FIRST = 'the other order claims first';
+async function sharedPayment(t, names, options = {}) {
+  const w = await committedPurchase(t, options), { b, p } = w, second = await w.purchaseAgain();
+  const txHash = await loseReport(w, p, { approved: 8, paid: 9 }), report = savedReport(b);
+  await loseReport(w, second, { approved: 10, paid: 11 });
+  const orders = [{ p, report }, { p: second, report: withPayment(savedReport(b), { txHash }) }];
+  w.minute(41);
+  return { ...w, orders: names === PAYER_FIRST ? orders : orders.reverse() };
+}
+// The claimant keeps the shared payment and has its one delivery; the other order has nothing.
+function assertKept({ b, orders: [claimant, other] }) {
+  b.host.agent().assertSettlementCredit(claimant.p.jobId);
+  assert.deepEqual([claimant, other].map(({ p }) => effectsOf(b, p).deliverable), [1, 0]);
+  assert.deepEqual([claimant, other].map(({ p, report }) => b.host.agent().retainsPaymentClaim(p.jobId, payloadOf(report))), [true, false]);
+}
+
+for (const names of [PAYER_FIRST, OTHER_FIRST]) {
+  test(`two orders that report one payment at once, ${names}: the first claim keeps it for one delivery, and the other report writes nothing`, async (t) => {
+    // The real seconds a command waits for its payment do not end here, so each report is answered by its own work.
+    const { setTimeout } = globalThis;
+    t.mock.method(globalThis, 'setTimeout', (act, ms, ...rest) => (ms === PAYMENT_ANSWER_WAIT_MS ? setTimeout(act, 60 * MINUTE, ...rest).unref() : setTimeout(act, ms, ...rest)));
+    const w = await sharedPayment(t, names, { hold: true }), { b, orders: [claimant, other] } = w;
+    // Both reports have read the payment on the chain, and neither found it claimed.
+    const arrive = async ({ report }) => { const held = w.hold(), answer = ask(b, report); await held.reached; return { answer, release: held.release }; };
+    const first = await arrive(claimant), second = await arrive(other);
+    try {
+      first.release();
+      assertLateDelivery(await first.answer, 'the first claim');
+      // The waiting report holds its own order's lock; everything else must stay as it is.
+      const trace = async () => { const seen = await traceOf(b, other.p); delete seen.files[ORDER_LOCKS]; return seen; }, before = await trace();
+      second.release();
+      assert.deepEqual(await second.answer, REFUSED, 'the second claim');
+      assertNoTrace(before, await trace(), 'the second claim');
+    } finally { second.release(); }
+    assertKept(w);
+    await assertRefused(b, other.p, [['the other order, asked again', other.report]]);
+    assertLateDelivery(await ask(b, claimant.report), 'the first order, asked again');
+    assertKept(w);
+  });
+
+  test(`two orders that report one payment, ${names}, and the seller restarts between the claims: the saved claim keeps it for one delivery`, async (t) => {
+    const w = await sharedPayment(t, names), { b, orders: [claimant, other] } = w, { sellerKey } = b.native, { sign } = sellerKey;
+    // The claim is saved, and the process stops before it signs the evidence.
+    sellerKey.sign = (bytes) => { if (Buffer.from(bytes).toString('utf8').startsWith(ARTIFACT_SEPARATORS.SettlementEvidence)) throw new Error('TEST the process stops here'); return sign(bytes); };
+    assert.deepEqual(await ask(b, claimant.report), REFUSED, 'claimed and not finished');
+    sellerKey.sign = sign;
+    assert.deepEqual([claimant, other].map(({ p }) => b.host.agent().durableSessionOf(p.jobId).settlementBound), [true, false]);
+    await b.host.restart();
+    await assertRefused(b, other.p, [['the other order after the restart', other.report]]);
+    assertLateDelivery(await askToEnd(b, claimant.report), 'the claim goes on');
+    await assertRefused(b, other.p, [['the other order after the delivery', other.report]]);
+    assertKept(w);
+  });
+}
+
+test('a kept CREATE that was signed and never sent goes out once with its own bytes, and one that was withheld is not sent', async (t) => {
+  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w, sent = () => b.native.node.applied.filter(({ artifactKind }) => artifactKind === 'Deliverable').map(({ hash }) => hash);
+  w.minute(3);
+  await b.handOff(p);
+  b.approval.script.push('refuse');
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const own = savedReport(b), kept = await b.withheldScope(p.jobId);
+  assert.deepEqual([typeof kept?.hash, sent()], ['string', []], 'signed, kept and not sent');
+  await b.host.restart();
+  w.minute(31);
+  await assertRefused(b, p, [['a withheld CREATE', own]]);
+  assert.deepEqual(await b.withheldScope(p.jobId), kept);
+  b.markKilledBeforeSend(p.jobId);
+  const answer = await askToEnd(b, own);
+  assert.deepEqual([answer.status, answerOf(answer).delivery?.status], [200, 'held'], 'sent, and read back by the next report');
+  assert.deepEqual([sent(), await b.withheldScope(p.jobId)], [[kept.hash], null]);
+  for (let turn = 0; turn < 2; turn++) assert.equal(answerOf(await askToEnd(b, own)).delivery.status, 'delivery-ready');
+  assert.deepEqual(sent(), [kept.hash], 'sent once');
+});

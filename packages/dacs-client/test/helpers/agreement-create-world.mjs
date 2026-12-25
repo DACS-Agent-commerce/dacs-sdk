@@ -170,7 +170,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
           sellerAgreementProjection: 'public-signed-create', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerTransport: open.sellerTransport.declaration } };
       const scope = { jobId, buyer: buyer.claim, seller: seller.claim, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64), agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: now() + WINDOW_MS };
       const protocol = { stage: 'agreement-signing', signatures: { agreement: 'TEST-retained-signature' }, planned: { plan: { agreementHash }, draft: artifact, anchorAddress: `dacs3:agreement:${jobId}` },
-        listing: { seller: { publicEndpoint: SELLER_ENDPOINT } }, sessionDelegation: { payload: { sessionPublicKey: SESSION_KEY }, signature: 'TEST-delegation' },
+        listing: { seller: { publicEndpoint: SELLER_ENDPOINT } }, sessionDelegation: { payload: { sessionPublicKey: SESSION_KEY, expiresAt: now() + WINDOW_MS }, signature: 'TEST-delegation' },
         sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: now() + WINDOW_MS }, sessionBegin: { scope }, agreementBinding: { agreementHash } };
       const { operation } = open.ops.createIdempotent({ accountId, kind: 'purchase', idempotencyKey: jobId, request: { jobId }, status: 'agreement_pending', terms, termsHash: agreementHash, state: { protocol }, expiresAt, jobId });
       seedApproval(open.db, operation, offlineBinding, Date.now());

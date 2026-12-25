@@ -50,9 +50,9 @@ test("a paid buyer restart keeps the seller scope and never pays again", async t
     const before = w.snapshot();
     await w.reopen();
     if (mode !== 'active') await w.invalidate('retire');
-    if (mode === 'retired') await assert.rejects(drive(w.inputs), { code: 'deliverable_unverified' });
-    else assert.equal((await drive(w.inputs)).jobId, w.operation().terms.protocol.jobId);
-    w.checkResume(before, mode === 'retired' ? before.writes.length : 8);
+    // Without its session the buyer reports the payment late, and the seller does the rest once.
+    assert.equal((await drive(w.inputs)).jobId, w.operation().terms.protocol.jobId);
+    w.checkResume(before);
     assert.equal(w.counts().payments, 1);
     assert.equal(w.events.signatures.length, 5);
   }
