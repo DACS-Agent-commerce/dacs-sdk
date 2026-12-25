@@ -82,7 +82,7 @@ const isTransaction = (value) => isRecord(value) && isRecord(value.content);
 const samePins = (binding, pins) => binding?.network === pins.network && binding.chainIdentity === pins.chainIdentity && binding.pinVersion === pins.pinVersion;
 
 // The refusal of every reader below. `details` names what a caller acts on: `claimed`, a live claim, or `usedNonce`, a used payer nonce.
-const uncertainty = (operation) => (message, cause, details) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered from the journal: ${message}; nothing was written or sent`,
+const uncertainty = (operation) => (message, cause, details) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered from the journal: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`,
   { operationId: operation.id, ...details }, cause === undefined ? undefined : { cause });
 
 // The source's journal `rows`, with the payer's lane row and the intent rows that name this transfer.

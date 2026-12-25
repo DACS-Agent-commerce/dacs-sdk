@@ -211,8 +211,8 @@ test('from the end of the approval window no challenge is issued, a signature gi
   assert.equal(w.rows(), before, 'the read saved nothing');
   await assert.rejects(challengeFor(w, late), elapsed);
   assert.deepEqual([count(w, 'challenges'), w.operation(late).status], [0, 'expired']);
-  const open = await w.seedCommitted('TEST-open', { expiresAt: iso(NOW + 1) }), approval = await signedApproval(w, open);
-  t.mock.method(Date, 'now', () => NOW + 1);
+  const end = NOW + 7 * MINUTE, open = await w.seedCommitted('TEST-open', { expiresAt: iso(end) }), approval = await signedApproval(w, open);
+  t.mock.method(Date, 'now', () => end);
   await assert.rejects(w.service.approve(approval), elapsed);
   assert.deepEqual([count(w, 'approvals'), w.coordinates.get(open.operationId), w.operation(open).status, walletBlocked(w)], [0, null, 'expired', false]);
 });

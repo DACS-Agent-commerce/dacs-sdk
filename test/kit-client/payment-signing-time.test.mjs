@@ -151,7 +151,8 @@ test('crossing the saved payment time after the payment signature still confirms
 });
 
 test('payment signing refuses once the saved seller session has ended between prompt and key, and signs before it ends', async (t) => {
-  for (const [label, deltaMs, expectedCode] of [
+  for (const [label, deltaMs, expectedCode, end = 'session'] of [
+    ['after the end of the seller session key, before any end of the approval', 1, null, 'key'],
     ['control just before seller session end', -1, null],
     ['at seller session end', 0, 'session_key_expired'],
     ['past seller session end', 1, 'session_key_expired'],
@@ -164,9 +165,9 @@ test('payment signing refuses once the saved seller session has ended between pr
       onPaymentPrompt(world, () => {
         const row = readStatus(world.options.stateDir, world.prepared[0].id);
         const p = JSON.parse(row.state).protocol;
-        const sessionEnd = Math.min(p.sessionBegin.scope.expiresAt, p.sessionDelegation.payload.expiresAt, p.sessionCommandCapability.expiresAt);
-        assert.ok(sessionEnd < Date.parse(row.expires_at), 'seller session ends before payment window');
-        movedTo = (sessionEnd - T0) + deltaMs;
+        const sessionEnd = Math.min(p.sessionBegin.scope.expiresAt, p.sessionDelegation.payload.expiresAt), keyEnd = p.sessionCommandCapability.expiresAt;
+        assert.ok(keyEnd < sessionEnd && sessionEnd < Date.parse(row.expires_at), 'the key ends before the seller session, and that before the payment window');
+        movedTo = ((end === 'key' ? keyEnd : sessionEnd) - T0) + deltaMs;
         world.wall.offsetMs = movedTo;
       });
       const { record } = await world.run();

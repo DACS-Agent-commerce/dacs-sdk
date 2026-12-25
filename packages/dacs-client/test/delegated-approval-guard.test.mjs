@@ -98,7 +98,7 @@ test('a delegated begin reads the approval once per stop check', async t => {
 
 test('an expired, withdrawn or terminal approval stops begin before the first byte', async t => {
   let unsafe = false;
-  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 10000, makeService(options, factory) {
+  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 600_000, makeService(options, factory) {
     return factory({ ...options, now() {
       if (!unsafe) return options.now();
       unsafe = false;

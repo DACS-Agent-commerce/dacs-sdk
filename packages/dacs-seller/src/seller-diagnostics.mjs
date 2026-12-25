@@ -140,6 +140,8 @@ const WIRE_REFUSAL_CODES = [
 const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
   'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
   'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
+  'late_payment_after_end', 'late_payment_other_order', 'late_payment_unproven', 'late_payment_withheld', 'late_payment_read_timeout', 'late_payment_busy',
+  'seller_native_evidence_conflict', 'payment_readback_required', 'seller_state_busy', 'seller_stopped', 'session_scope_refused',
   'seller_endpoint_proof_unavailable', 'peer_reconciliation_conflict', 'response_closed', 'eb_send_in_flight',
   'tp1_authority_timeout', 'upstream_unavailable', 'transport_closed', 'transport_mismatch', 'connection_changed', 'connection_in_use', 'invalid-chain',
   'ENOENT', 'EACCES', 'EIO', 'ENOSPC', 'ETIMEDOUT', 'ECONNRESET', 'SQLITE_BUSY', 'SQLITE_FULL']);

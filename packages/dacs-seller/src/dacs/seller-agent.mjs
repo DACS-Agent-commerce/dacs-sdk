@@ -2238,13 +2238,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     error:(code,message,status=503)=>{throw new SellerAgentError(code,message,status);},
     unavailable:(cause)=>sourceUnavailable(typeof cause==='string'?cause:sourceCauseOf(cause))});
   const settlementOperations=Object.freeze(nativeProfile?{commit:()=>{},payment:submitNativePaymentEvidence}:{commit:()=>{},payment:fixtureSettlement.submitPayment});
-  async function submitPayment({jobId,txHash,payerPayingKey,nativePaymentEvidence:requestedEvidence}) {
+  // `late` is given only by latePayment: the check that a payment reported after its approval ended must pass before anything is claimed.
+  async function submitPayment({jobId,txHash,payerPayingKey,nativePaymentEvidence:requestedEvidence},{late}={}) {
     assertPaymentChain();
     const session=sessionFor(jobId);
     assertBuyer(session.buyerBundle.presentedBy,jobId);
     assertRailPin(session.railPin,'in-flight');
     if(requestedEvidence!=null&&requestedEvidence!==NATIVE_PAYMENT_EVIDENCE)throw new SellerAgentError('native_evidence_selector_invalid','unknown native payment selector',409);
-    if(requestedEvidence===NATIVE_PAYMENT_EVIDENCE||session.nativeEvidenceWork)return nativeProfile?settlementOperations.payment({session,jobId,txHash,payerPayingKey,requestedEvidence}):nativeUnavailable();
+    if(requestedEvidence===NATIVE_PAYMENT_EVIDENCE||session.nativeEvidenceWork)return nativeProfile?settlementOperations.payment({session,jobId,txHash,payerPayingKey,requestedEvidence,late}):nativeUnavailable();
     if(nativeProfile)throw new SellerAgentError('native_evidence_required','the native seller profile takes payment only as native payment evidence',409);
     return settlementOperations.payment({jobId,txHash,payerPayingKey});
   }
@@ -2545,11 +2546,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // reconciliation, and the order undeliverable. A durable checkpoint keeps throwing.
   // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
   // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
-  const observeForClaim = (jobId) => (afterPaymentObservation === null ? nativeEvidence.observeDemosTransfer : async (txHash) => {
+  // A late report's own check comes first, so a refused one reaches neither.
+  const observeForClaim = (jobId, late) => (afterPaymentObservation === null && late === undefined ? nativeEvidence.observeDemosTransfer : async (txHash) => {
     const observation = await nativeEvidence.observeDemosTransfer(txHash);
-    await afterPaymentObservation({ jobId, txHash, observation });
+    if (late !== undefined) assertLateClaim(jobId, txHash, observation?.includedAt, late);
+    await afterPaymentObservation?.({ jobId, txHash, observation });
     return observation;
   });
+  // The check of a late report, from the time of the block the node shows: the payment was included before the approval's end, it is no
+  // other order's, and the report is still waited for. Otherwise it names the reason in `late.refused` and throws.
+  function assertLateClaim(jobId, txHash, includedAt, late) {
+    const id = canonicalSellerSettlementId({ kind: 'demos', txHash });
+    late.refused = !Number.isSafeInteger(includedAt) ? 'late_payment_unproven' : includedAt >= late.includedBefore ? 'late_payment_after_end'
+      : durable.keptSettlementClaim(id) !== null && !hasSettlementCredit(id, jobId) ? 'late_payment_other_order' : late.claimable() ? null : 'late_payment_read_timeout';
+    if (late.refused !== null) throw new SellerAgentError(late.refused, 'the late payment report is not taken', 408);
+  }
   // Changes the operator's record of this order's payments to check (payments-to-check.mjs). The record decides nothing, so a change
   // that fails is reported and leaves the payment's answer as it is. The next ask that runs the payment makes the change again; an
   // order whose payment is already answered as evidenced runs it no more, so its record then stays until a person removes it.
@@ -2557,14 +2568,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     try { await change(join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY)); }
     catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
   }
-  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey }) {
+  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late }) {
     let step = 'commitment-readback';
     try {
       await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
-      const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId) });
-      if (intake.reason === AMOUNT_UNREADABLE) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
+      const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId, late) });
+      if (intake.reason === AMOUNT_UNREADABLE && late === undefined) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'rejected' ? refusedPayment(intake, hash, jobId) : { status: 'indeterminate', reason: intake.reason } };
       network.assertWrite();
@@ -2624,7 +2635,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     try{return await walletJournal.readSignedProjection({logicalAddress:work.address})!==null;}catch{return true;}
   }
 
-  async function submitNativePaymentEvidence({ session, jobId, txHash, payerPayingKey, requestedEvidence }) {
+  async function submitNativePaymentEvidence({ session, jobId, txHash, payerPayingKey, requestedEvidence, late }) {
     if (!nativeEvidence || requestedEvidence !== NATIVE_PAYMENT_EVIDENCE) throw new SellerAgentError('native_evidence_held', 'the explicit native evidence capability/terms are absent');
     if (!session.commitment || !session.agreementAnchor) throw new SellerAgentError('not_committed', 'native Agreement and seller commitment must be retained');
     const hash = paymentTxHash(txHash);
@@ -2642,7 +2653,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // Continue on its checkpoint so later wallet answers are persisted.
       work = session.nativeEvidenceWork;
     } else {
-      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey });
+      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late });
       if (!started.work) return started.answer;
       work = started.work;
     }
@@ -2840,6 +2851,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
     return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, work);
   }
+  // A payment that the buyer reports after its approval ended (seller-delegated-command.mjs): the ordinary payment entry, once the chain shows
+  // the transfer in a block before `includedBefore`, the end the buyer's wallet signed, and `claimable()`, asked last, still answers true.
+  // Work that a stopped seller saved goes on from where it is, with a kept CREATE that was never sent as its own bytes; finished work is only
+  // read back. A CREATE withheld by a stop or by its approval stays for a person. Rejects when the payment is not taken, with nothing of it saved.
+  async function latePayment({ includedBefore, claimable, ...payment }) {
+    const { jobId } = payment, late = { includedBefore, claimable, refused: null };
+    const refuseLate = (code) => { throw new SellerAgentError(code, 'the late payment report is not taken', 408); };
+    if (!durable || !nativeProfile) refuseLate('late_payment_unproven');
+    const scope = await retainedPaymentCreate(jobId);
+    if (scope !== null && deliverableJournal.withheldMarkerOf(retainedCreateQuery(jobId)) === 'withheld') refuseLate('late_payment_withheld');
+    const session = sessionFor(jobId), work = session.nativeEvidenceWork;
+    if (work && session.deliveryReady && (!drivesDeliveryEvidence(session) || session.deliveryEvidenceWork?.receipt)) {
+      if (!claimable()) refuseLate('late_payment_read_timeout');
+    } else if (work) {
+      await assertPaymentStillVerifies(session, work);
+      assertLateClaim(jobId, work.txHash, work.intake.settlementIdentity.includedAt, late);
+    }
+    const answer = await withPaymentResume({ jobId, scope }, () => submitPayment(payment, { late }));
+    if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
+    return answer;
+  }
   // An entry of the ordinary payment route or of the seller's own recovery, run under the direct admission of its job.
   const directEntry = (entry) => (input, options) => withDirectPaymentCreate({ jobId: input?.jobId }, () => entry(input, options));
 
@@ -2902,6 +2934,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     submitPayment: gated('submitPayment', directEntry(recoveryCall(submitPayment))),
     // A delegated session's payment command entry, inside the delegated admission its command made (withPaymentResume).
     submitDelegatedPayment: gated('submitDelegatedPayment', recoveryCall(delegatedPayment)),
+    // A payment reported after its approval ended (latePayment), under the job's lock and the same admission checks as any payment.
+    submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment)),
     withPaymentResume,
     retainedPaymentCreate,
     paymentWithheldNeverInvoked,

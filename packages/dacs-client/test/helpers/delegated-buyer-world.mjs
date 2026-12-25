@@ -6,6 +6,7 @@ import { fixtureApproval } from './approval-reader.mjs';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, contentHash, demosSignedTransactionProofHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { FIXTURE_RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
@@ -226,8 +227,9 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
  * native world `holder.native` names once it exists, signing with the seller key and binding `sourceBinding` as the host's own
  * Deliverable signer does. Each send approval is one manual decision of `approval`: a `'refuse'` script entry refuses it
  * (approval_required, nothing broadcast), a pending script function holds it, and otherwise it is given. Returns `withJournal(built)`,
- * which gives a host start the journal's delivery capability and resume, and `withheldScope(jobId)`, the journal's resume scope of
- * the job's withheld Deliverable CREATE, or null.
+ * which gives a host start the journal's delivery capability and resume, `withheldScope(jobId)`, the journal's resume scope of
+ * the job's withheld Deliverable CREATE, or null, and `markKilledBeforeSend(jobId)`, which puts that CREATE's marker back to
+ * `prepared`, as a seller leaves it that is killed after the CREATE was signed and before its send was decided.
  */
 function sendWallet(t, holder, approval, sourceBinding) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-send-control-')));
@@ -275,7 +277,14 @@ function sendWallet(t, holder, approval, sourceBinding) {
     return { ...built, deliveryEvidenceEnabled: false, nativeDemDelivery, resumeDeliverableCreate: journal.resume };
   };
   const withheldScope = (jobId) => journal.readWithheldCreateScope({ logicalAddress: `dacs4:deliverable:${jobId}`, jobId, expectedJournalId: journal.journalId });
-  return { withJournal, withheldScope };
+  const markKilledBeforeSend = (jobId) => {
+    const db = new DatabaseSync(join(dir, 'deliverable.sqlite'));
+    try {
+      const { changes } = db.prepare("UPDATE journal_meta SET value = replace(value, '\"withheld\"', '\"prepared\"') WHERE key = ? AND value LIKE '%\"withheld\"%'").run(`payment-create:dacs4:deliverable:${jobId}`);
+      if (changes !== 1) throw new Error('TEST the job has no withheld Deliverable CREATE');
+    } finally { db.close(); }
+  };
+  return { withJournal, withheldScope, markKilledBeforeSend };
 }
 
 /**
@@ -331,8 +340,8 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * host's delegated command rows, read only.
  * `sendControl` (paid worlds only: `true` or `{ capabilities(built) }`) signs and sends the host's Deliverable through a send wallet
  * whose send approvals the test decides: `approval` is a manual `recordingApproval` (push `'refuse'` on `approval.script` to refuse the
- * next send, or a pending function to hold it; an empty script gives it) and `withheldScope(jobId)` is the wallet journal's resume scope
- * of the job's withheld Deliverable CREATE, or null. `capabilities(built)` changes the host's capabilities after the send wallet's.
+ * next send, or a pending function to hold it; an empty script gives it), `withheldScope(jobId)` is the wallet journal's resume scope
+ * of the job's withheld Deliverable CREATE, or null, and `markKilledBeforeSend(jobId)` turns it into one of a seller killed before the send. `capabilities(built)` changes the host's capabilities after the send wallet's.
  * `fixtureReceipts` (default `paid`) marks both protocols' buyer chain readers with the fixture receipt read profile, again at each
  * `restart()`: the host writes its Deliverable through the seller's fixture adapter, whose receipts carry fixture labels where the
  * buyer's own read carries live ones. `fixtureReceipts: false` is the production composition, which rejects those receipts.
@@ -552,7 +561,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
     },
     // The real request records of purchase `id`, over its stored row on the current connection.
     requestRecords: (id) => createSellerRequestRecords({ db: current.db, ops: current.raw, transaction: createSqlitePurchaseStore().transaction, holder: { get: () => stored(id), set() {} }, now }),
-    ...(sendControl ? { approval, withheldScope: wallet.withheldScope } : {}),
+    ...(sendControl ? { approval, withheldScope: wallet.withheldScope, markKilledBeforeSend: wallet.markKilledBeforeSend } : {}),
     connector,
     records: (id) => Object.entries(stored(id).state.protocol.sellerRequests ?? {}).filter(([key]) => key.startsWith('session:')),
     storeCalls: () => ({ ...calls }),

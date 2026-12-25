@@ -70,16 +70,17 @@ import { createServer as createHttpsServer } from 'node:https';
 import { isIP } from 'node:net';
 import { join } from 'node:path';
 import { createSecureContext } from 'node:tls';
-import { SELLER_FULFILMENT_VET_MODES, canonicalize, isCanonicalJobId, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs';
+import { SELLER_FULFILMENT_VET_MODES, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, admitWireArtifact, isPublicEndpoint, completeWireEffect, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { createAbandonedPurchaseState } from './dacs/abandoned-purchase.mjs';
 import { createAccountingReconciler } from './dacs/accounting-reconciliation.mjs';
+import { admissionBuyerReader } from './dacs/admission-buyer-reader.mjs';
 import { commitOnSignatureConfig } from './dacs/commit-on-signature.mjs';
 import { createDiscoveryPublisher } from './discovery-document.mjs';
 import { createContextWorkRegistry } from './dacs/context-work-registry.mjs';
 import { deliverableJournalFor } from './dacs/deliverable-wallet-journal.mjs';
 import { demDeliveryContextHost, demDeliveryContextVetMode } from './dacs/dem-delivery-context-consumer.mjs';
-import { DemosClaimFormatError, addressForClaim } from './dacs/demos-claims.mjs';
+import { addressForClaim } from './dacs/demos-claims.mjs';
 import { createExplicitResume } from './dacs/explicit-resume.mjs';
 import { createHostOwnership, hostStartUnsettled } from './dacs/host-ownership.mjs';
 import { openSellerStages } from './dacs/host-stages.mjs';
@@ -108,7 +109,7 @@ import { createEffectCommandRows } from './dacs/seller-effect-rows.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerSessionStore } from './dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from './dacs/seller-delegated-sessions.mjs';
 import { createSellerEndpointProof } from './dacs/seller-endpoint-proof.mjs';
-import { SellerTransportError, createSellerTransportStore, pinValid, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
+import { SellerTransportError, createSellerTransportStore, sellerStoreInternals } from './dacs/seller-transport-auth.mjs';
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
@@ -172,27 +173,6 @@ const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.bu
     && await anchor.verifyReceipt({ logicalAddress: address, artifact: read.artifact, artifactKind, receipt: read.receipt, fresh: true }) === 'valid';
   return { address, kind: landed ? 'executed' : 'undetermined' };
 }));
-
-// The context states whose admission row names the job's buyer, beside a row settled with a successful context. A compensating row
-// keeps its hold and slot but names no buyer.
-const BUYER_NAMING_ADMISSION_STATES = Object.freeze(['admitted', 'running']);
-
-// The lease's admission buyer reader. It reads the job's current admission row on every call and answers the buyer's address only
-// for a row of this job, this seller and this exact Listing pin, admitted, running or settled with a successful context. Any other
-// row, no row, or a buyer that is not a well-formed claim answers null.
-function admissionBuyerReader({ admissionRecord, sellerClaim, sellerListingPin }) {
-  const pinText = canonicalize(sellerListingPin);
-  return (jobId) => {
-    const row = admissionRecord(jobId);
-    const namesBuyer = BUYER_NAMING_ADMISSION_STATES.includes(row?.state) || (row?.state === 'settled' && row.contextOutcome === 'success');
-    if (!namesBuyer || row.jobId !== jobId || !sameCanonicalClaimIdentity(row.seller, sellerClaim) || !pinValid(row.listingPin)
-      || canonicalize(row.listingPin) !== pinText) return null;
-    try { return addressForClaim(row.buyer); } catch (error) {
-      if (error instanceof DemosClaimFormatError) return null;
-      throw error;
-    }
-  };
-}
 
 // The session and capability stores register their tables under the host lease, which a host started under KILL or a stop request
 // does not hold, so each store over the custody's handle is made by `make()` for the first request that reaches it (a stopped host
@@ -469,7 +449,8 @@ export async function startSellerHost(options) {
     let abandonedPurchaseState = () => null;
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target), delegatedKeys: delegatedKey !== null });
+      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
+      keepsPurchase: (jobId) => agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
@@ -626,8 +607,13 @@ export async function startSellerHost(options) {
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
         admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
+      // An order that a late payment report finished gives its unspent units back, once.
+      const releaseUnits = (jobId) => sellerStoreInternals(store).transaction(() => {
+        const held = capacity.allocationWithin(jobId);
+        if (held?.state === 'live') capacity.releaseAllWithin({ allocationId: held.allocationId, allocationRev: held.rev });
+      });
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
-        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows });
+        sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows, trackWork: contextWork.track, releaseUnits });
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const hostClosing = () => closeCalled || phases.phase() === 'closed';

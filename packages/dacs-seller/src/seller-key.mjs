@@ -31,8 +31,10 @@ const SESSION_ANSWER = 'session-answer';
 const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', SESSION_ANSWER]);
 /** The domain of a session route answer's signing bytes: this text, then the canonical JSON of its ten signed members. */
 export const SESSION_ANSWER_DOMAIN = 'dacs-session-answer:v1:';
-// The three session routes whose answers the session-answer purpose signs, as the delegated session store records them.
-const SESSION_ANSWER_PATHS = Object.freeze(['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity']);
+// The three session routes whose answers the session-answer purpose signs, as the delegated session store records them, and the
+// commands route, where it signs a payment answer only (assertPaymentAnswer).
+const COMMANDS_PATH = '/dacs/v1/sessions/commands';
+const SESSION_ANSWER_PATHS = Object.freeze(['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', COMMANDS_PATH]);
 const SESSION_ANSWER_FIELDS = ['bodyHash', 'endpoint', 'expiresAt', 'issuedAt', 'path', 'requestHash', 'requestId', 'seller', 'status', 'version'];
 const SESSION_EVIDENCE_FIELDS = ['buyer', 'endpoint', 'expiresAt', 'issuedAt', 'jobId', 'path', 'requestBytes', 'requestId', 'status'];
 const JOURNAL_DOMAIN_BYTES = Buffer.from(SELLER_STATE_SIGNING_DOMAIN);
@@ -223,6 +225,17 @@ function admittedRequestId(requestBytes) {
   return request.requestId;
 }
 
+// The one answer signed for the commands path: status 200 and the payment answer to the payments command in the request bytes. It
+// names that command's request ID, route, job and body hash and nothing else of it, so the proof fits no other request or purpose.
+function assertPaymentAnswer({ requestBytes, jobId, status }, body) {
+  const fits = refusing((cause) => refusedRole('not-a-payment-answer', cause), () => {
+    const { requestId, bodyHash, body: { route, jobId: commandJob } } = JSON.parse(strictText(requestBytes)), { answer } = JSON.parse(body).result;
+    return status === 200 && route === DACS_SELLER_HTTP_PATHS.payments && commandJob === jobId && isPlainRecord(answer)
+      && body === canonicalize({ request: { requestId, route, jobId, bodyHash }, result: { answer } });
+  });
+  if (!fits) throw refusedRole('not-a-payment-answer');
+}
+
 // Returns the payload of `text` only when it is the canonical proof this seller owes for the caller's own admitted request,
 // stored answer, endpoint, path, status and proof window; a success needs the job and buyer, and a refusal a closed refusal body.
 function assertSessionAnswer({ claim, body, evidence }, text) {
@@ -242,6 +255,7 @@ function assertSessionAnswer({ claim, body, evidence }, text) {
   if (!success && !(Number.isInteger(status) && status >= 400 && status <= 599)) throw refusedRole('status');
   if ((evidence.jobId === null) !== (evidence.buyer === null) || (success && evidence.jobId === null)) throw refusedRole('job');
   if (!success) assertClosedRefusalBody(body);
+  if (path === COMMANDS_PATH) assertPaymentAnswer(evidence, body);
   return payload;
 }
 
@@ -390,7 +404,8 @@ function reportFailure(log, failure, loader) {
  * `readOnlyAnswerSigner` returns a Promise of `{ claim, sign(bytes) }` whose `sign` returns a Promise of the signature: await both.
  * A request may carry `live`, which the role calls right before it signs; a throw or any answer but `true` refuses `not-live`.
  * Purpose `session-answer` alone takes `evidence` `{ requestBytes, endpoint, path, requestId, jobId, buyer, status, issuedAt, expiresAt }`
- * and signs only `SESSION_ANSWER_DOMAIN` plus the canonical ten-member proof of exactly that request, answer body and window.
+ * and signs only `SESSION_ANSWER_DOMAIN` plus the canonical ten-member proof of exactly that request, answer body and window; for
+ * the commands path only when the request is a payments command and the body its payment answer.
  * Throws TypeError without the three functions, else SellerKeyError, whose fixed code and nonsecret details alone go to
  * `log`. The roles throw `seller_key_closed` after close() and `seller_key_role_refused` outside their purpose.
  */
