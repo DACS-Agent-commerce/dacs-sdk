@@ -11,6 +11,8 @@ export const ACTIVE_VALIDATOR_STATUS = "2";
 
 const MAX_CONTENT_BYTES = 65_536;
 const MAX_SIGNATURES = 256;
+const MAX_VALIDATOR_STATUS_LENGTH = 64;
+const MAX_VALIDATOR_STAKE_LENGTH = 128;
 const MAX_VALIDATOR_LISTS = EVIDENCE_HARD_LIMITS.maxRosterTransitions + 1;
 const HEX64 = /^[0-9a-f]{64}$/;
 const IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
@@ -181,10 +183,12 @@ function readValidatorLists(validatorLists: readonly unknown[]): ReadonlyMap<str
         throw new EvidenceStop("invalid", "input-malformed");
       }
       const identity = decodeIdentity(rawRow.identity);
-      if (identity === null || typeof rawRow.stake !== "string" || !DECIMAL.test(rawRow.stake)) {
+      if (identity === null || typeof rawRow.stake !== "string"
+          || rawRow.stake.length > MAX_VALIDATOR_STAKE_LENGTH || !DECIMAL.test(rawRow.stake)) {
         throw new EvidenceStop("invalid", "input-malformed");
       }
-      if (rawRow.status !== null && typeof rawRow.status !== "string") {
+      if (rawRow.status !== null
+          && (typeof rawRow.status !== "string" || rawRow.status.length > MAX_VALIDATOR_STATUS_LENGTH)) {
         throw new EvidenceStop("invalid", "input-malformed");
       }
       if (rawRow.validAt !== null && !isHeight(rawRow.validAt)) {

@@ -794,4 +794,64 @@ describe("evidence state verification", () => {
     expect(packetReads).toBe(1);
     expect(decision.verdict).toBe("absent");
   });
+
+  it("refuses oversized validator status and stake texts before any normalization", async () => {
+    const chain = buildSignedChain({ blockCount: 3 });
+    const withMutatedRow = (patch: Partial<{ status: string; stake: string }>) => {
+      const lists = structuredClone(chain.raw.validatorLists);
+      Object.assign(lists[0]![0]!, patch);
+      return { ...chain.raw, validatorLists: lists };
+    };
+    const countNormalize = async (fn: () => Promise<unknown> | unknown): Promise<{ calls: number; chars: number }> => {
+      const original = String.prototype.normalize;
+      let calls = 0;
+      let chars = 0;
+      const spy = vi.spyOn(String.prototype, "normalize").mockImplementation(function (this: string, form?: string) {
+        calls += 1;
+        chars += this.length;
+        return original.call(this, form);
+      });
+      try {
+        await fn();
+      } finally {
+        spy.mockRestore();
+      }
+      return { calls, chars };
+    };
+    const checkAllRoads = async (raw: ReturnType<typeof withMutatedRow>) => {
+      const checked = await checkedBlocks(raw, chain.trust);
+      const facts = stateFactsFromRaw(raw, chain.trust.signing);
+      const saved: KnownBlock[] = [];
+      const caught = await catchUp({
+        read: async () => ({ blocks: raw.blocks, validatorLists: raw.validatorLists, reachedTip: true }),
+        start: chain.trust,
+        save: async (block) => { saved.push(block); },
+      });
+      return { checked, facts, caught, saved };
+    };
+
+    const longStatus = `e${"\u0301".repeat(64)}`;
+    expect(longStatus.length).toBe(65);
+    const hugeStatus = `a${"\u0323\u0302".repeat(5_000)}`;
+    const longStake = "9".repeat(129);
+    for (const patch of [{ status: longStatus }, { status: hugeStatus }, { stake: longStake }]) {
+      const raw = withMutatedRow(patch);
+      let outcomes!: Awaited<ReturnType<typeof checkAllRoads>>;
+      const seen = await countNormalize(async () => {
+        outcomes = await checkAllRoads(raw);
+      });
+      expect(seen).toEqual({ calls: 0, chars: 0 });
+      expect(outcomes.checked).toEqual({ verdict: "invalid", reason: "input-malformed" });
+      expect(outcomes.facts).toEqual({ verdict: "invalid", reason: "input-malformed" });
+      expect(outcomes.caught.reachedTip).toBe(false);
+      expect(outcomes.caught.stopped).toEqual({ verdict: "invalid", reason: "input-malformed" });
+      expect(outcomes.saved).toEqual([]);
+    }
+
+    for (const patch of [{ status: "s".repeat(64) }, { stake: "9".repeat(128) }]) {
+      const raw = withMutatedRow(patch);
+      const seen = await countNormalize(() => checkedBlocks(raw, chain.trust));
+      expect(seen.calls).toBeGreaterThan(0);
+    }
+  });
 });
