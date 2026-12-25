@@ -217,10 +217,16 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
     if (isDomainRef(ref)) {
       hasDomain = true;
       const canonical = canonicalDomainOf(ref);
+      const claimMeta = isRecord(claim.metadata) ? claim.metadata : undefined;
+      const hasMetaEntry =
+        claimMeta !== undefined &&
+        Object.prototype.hasOwnProperty.call(claimMeta, "demosGcrDomain") &&
+        claimMeta.demosGcrDomain !== undefined;
       const rawMeta =
-        isRecord(claim.metadata) && isRecord(claim.metadata.demosGcrDomain)
-          ? claim.metadata.demosGcrDomain
+        hasMetaEntry && isRecord(claimMeta.demosGcrDomain)
+          ? claimMeta.demosGcrDomain
           : undefined;
+      const malformedMeta = hasMetaEntry && rawMeta === undefined;
       const noncanonicalSpelling = isNonCanonicalDomainSpelling(ref);
       if (canonical === null) {
         entries.push({
@@ -229,7 +235,7 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
           canonical: null,
           hasMetadata: rawMeta !== undefined,
           metadata: rawMeta,
-          metadataConflict: false,
+          metadataConflict: malformedMeta,
           noncanonicalSpelling: true,
         });
         continue;
@@ -242,7 +248,7 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
           canonical,
           hasMetadata: rawMeta !== undefined,
           metadata: rawMeta,
-          metadataConflict: false,
+          metadataConflict: malformedMeta,
           noncanonicalSpelling,
         };
         domainsByCanonical.set(canonical, entry);
@@ -251,7 +257,9 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
         if (noncanonicalSpelling) {
           existing.noncanonicalSpelling = true;
         }
-        if (rawMeta !== undefined) {
+        if (malformedMeta) {
+          existing.metadataConflict = true;
+        } else if (rawMeta !== undefined) {
           if (!existing.hasMetadata) {
             existing.hasMetadata = true;
             existing.metadata = rawMeta;

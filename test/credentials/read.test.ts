@@ -1768,4 +1768,311 @@ describe("readCredentials", () => {
       ),
     ).rejects.toThrow(TypeError);
   });
+
+  test("readListedSocialLinks handles missing, null, or empty usernames and falls back to userId", async () => {
+    const owner = makeKeypair();
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{ userId: "777", username: "" }],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice"]));
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{ userId: "777", username: null }],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice", "cci-web2:telegram:777"]));
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{ userId: 777 }],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice"]));
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{ userId: "777" }],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice", "cci-web2:telegram:777"]));
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{ handle: null, userId: "777" }],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice", "cci-web2:telegram:777"]));
+
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          web2: {
+            twitter: [{ username: "alice" }],
+            telegram: [{}],
+          },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice"]));
+
+    const wrongTypeAnswers: unknown[] = [
+      { result: 200, response: { web2: { telegram: [{ username: "", handle: 123 }] } } },
+      { result: 200, response: { web2: { telegram: [{ username: null, userId: 12.5 }] } } },
+      { result: 200, response: { web2: { telegram: [{ userId: true }] } } },
+      { result: 200, response: { web2: { telegram: [{ userId: {} }] } } },
+      { result: 200, response: { web2: { telegram: [{ handle: false }] } } },
+    ];
+    for (const raw of wrongTypeAnswers) {
+      expect(readListedSocialLinks(owner.hex, raw)).toBeNull();
+    }
+
+    const socialRead = await readCredentials(
+      {
+        jobId: "job-social-empty-username",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "cci-web2:twitter:alice" },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
+      },
+      defaultDeps({
+        listedLinks: async () => ({
+          result: 200,
+          response: {
+            web2: {
+              twitter: [{ username: "alice" }],
+              telegram: [{ userId: "777", username: "" }],
+            },
+          },
+        }),
+      }),
+    );
+    expect(socialRead.read.credentials[0]).toEqual({
+      standing: "claimed",
+      claim: "cci-web2:twitter:alice",
+      note: "listed",
+    });
+    expect(credentialWords(socialRead.read.credentials[0]!, "seller", LINK_AT + DAY_MS).words).toBe(
+      "Claimed only. The seller says this is its account. There is no check for it yet. One Demos node lists this account for the seller.",
+    );
+  });
+
+  test("rejects non-record demosGcrDomain metadata as a conflict before consulting a saved pass", async () => {
+    const owner = makeKeypair();
+    const signer = makeKeypair();
+    const goodMeta = domainMetadata("example.com", owner.hex);
+    const saved: SavedPass = {
+      checkedBy: CHECKER_DID,
+      claim: "domain:example.com",
+      method: "demos-gcr-domain",
+      recipeVersion: 1,
+      recipeSource: "in-code",
+      account: owner.hex,
+      data: goodMeta as unknown as Record<string, unknown>,
+      verifiedAt: LINK_AT,
+      validUntil: LINK_AT + 365 * DAY_MS,
+      fetchedAt: LINK_AT + DAY_MS,
+      readFor: "job-prev",
+      result: {
+        address: "dacs2:job-prev:domain:example.com:v1",
+        contentHash: "a".repeat(64),
+      },
+    };
+
+    // Baseline: the saved pass is usable for a clean single entry.
+    const clean = await readCredentials(
+      {
+        jobId: "job-nonrecord-clean",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: goodMeta } },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: "demos-gcr-domain",
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        acceptInCode: true,
+      },
+      defaultDeps({
+        savedPass: () => saved,
+        domainRecipe: liveRecipe(signer.hex),
+      }),
+    );
+    expect(clean.reused).toHaveLength(1);
+    expect((clean.read.credentials[0] as CheckedCredential).decision).toBe("pass");
+
+    const badValues: unknown[] = ["x", null, [], 7];
+    for (const badValue of badValues) {
+      for (const requiredDomainMethod of [null, "demos-gcr-domain"] as const) {
+        for (const [position, claims] of [
+          [
+            "first",
+            [
+              { ref: owner.did },
+              { ref: "domain:example.com", metadata: { demosGcrDomain: badValue } },
+              { ref: "domain:example.com", metadata: { demosGcrDomain: goodMeta } },
+            ],
+          ],
+          [
+            "second",
+            [
+              { ref: owner.did },
+              { ref: "domain:example.com", metadata: { demosGcrDomain: goodMeta } },
+              { ref: "domain:example.com", metadata: { demosGcrDomain: badValue } },
+            ],
+          ],
+        ] as const) {
+          let calls = 0;
+          const answer = await readCredentials(
+            {
+              jobId: `job-nonrecord-${position}-${String(badValue)}-${String(requiredDomainMethod)}`,
+              checkedBy: CHECKER_DID,
+              bundle: makeBundle(owner.did, [...claims]),
+              signedBy: owner.hex,
+              requiredDomainMethod,
+              limits: DEFAULT_LIMITS,
+              earlier: null,
+              evaluatedAt: LINK_AT + 2 * DAY_MS,
+              acceptInCode: true,
+            },
+            defaultDeps({
+              savedPass: () => saved,
+              domainRecipe: liveRecipe(signer.hex),
+              provenLink: async () => {
+                calls += 1;
+                return authenticatedResolution(owner, goodMeta);
+              },
+            }),
+          );
+          const label = `${position} ${JSON.stringify(badValue)} required=${String(requiredDomainMethod)}`;
+          expect(calls, label).toBe(0);
+          expect(answer.reused, label).toEqual([]);
+          expect(answer.drop, label).toEqual([]);
+          const cred = answer.read.credentials[0] as CheckedCredential;
+          expect(cred.decision, label).toBe("fail");
+          expect(cred.reason, label).toBe("claim-malformed");
+          expect(cred.controlled, label).toBe(false);
+        }
+      }
+    }
+  });
+
+  test("covers set-scope selection, uncarried presentedBy, prefixed own account, and outer-envelope mismatch", async () => {
+    const owner = makeKeypair();
+    const other = makeKeypair();
+    const goodMeta = domainMetadata("good.org", owner.hex);
+
+    // selectedClaim is ignored when evaluationScope is semantic-claim-set.
+    const setScope = await verifyDemosGcrDomainClaims(
+      {
+        claims: [
+          { ref: "domain:Bad.org" },
+          { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
+        ],
+      },
+      {
+        evaluationScope: "semantic-claim-set",
+        selectedClaim: "domain:good.org",
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated",
+          profile: "historical-domain-alias",
+          signingPublicKey: owner.hex,
+          contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => authenticatedResolution(owner, goodMeta),
+      },
+    );
+    expect(setScope.verdict).toBe("fail");
+    expect(setScope.diagnostic.code).toBe("current-domain-noncanonical");
+
+    // presentedBy naming a domain not carried by the bundle fails before resolution.
+    let resolveCalls = 0;
+    const uncarriedPresented = await verifyDemosGcrDomainClaims(
+      {
+        presentedBy: "domain:missing.org",
+        claims: [{ ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } }],
+      },
+      {
+        selectedClaim: "domain:good.org",
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated",
+          profile: "historical-domain-alias",
+          signingPublicKey: owner.hex,
+          contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => {
+          resolveCalls += 1;
+          return authenticatedResolution(owner, goodMeta);
+        },
+      },
+    );
+    expect(resolveCalls).toBe(0);
+    expect(uncarriedPresented.verdict).toBe("fail");
+    expect(uncarriedPresented.diagnostic.code).toBe("presented-by-mismatch");
+
+    // Own account written with a 0x prefix is accepted.
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        response: {
+          account: `0x${owner.hex.toUpperCase()}`,
+          web2: { twitter: [{ username: "alice" }] },
+        },
+      }),
+    ).toEqual(new Set(["cci-web2:twitter:alice"]));
+
+    // Another account named only on the outer envelope is rejected.
+    expect(
+      readListedSocialLinks(owner.hex, {
+        result: 200,
+        account: other.hex,
+        response: {
+          web2: { twitter: [{ username: "alice" }] },
+        },
+      }),
+    ).toBeNull();
+  });
 });

@@ -60,13 +60,20 @@ function hasBadEnvelope(object: Record<string, unknown>): boolean {
 function isValidSocialEntry(entry: unknown): boolean {
   if (typeof entry === "string") return entry.trim().length > 0;
   if (!isRecord(entry)) return false;
-  for (const key of ["username", "handle", "userId"] as const) {
-    if (hasOwn(entry, key) && entry[key] !== undefined) {
-      if (typeof entry[key] !== "string" || entry[key].trim().length === 0) return false;
-      return true;
+  for (const key of ["username", "handle"] as const) {
+    if (hasOwn(entry, key) && entry[key] !== undefined && entry[key] !== null) {
+      if (typeof entry[key] !== "string") return false;
     }
   }
-  return false;
+  if (hasOwn(entry, "userId") && entry.userId !== undefined && entry.userId !== null) {
+    if (
+      typeof entry.userId !== "string" &&
+      !(typeof entry.userId === "number" && Number.isSafeInteger(entry.userId))
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function unwrapValidatedIdentityPayload(
