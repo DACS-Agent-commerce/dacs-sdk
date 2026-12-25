@@ -2438,8 +2438,12 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("keeps polling an unknown write until the node has accepted its broadcast", async () => {
     const { adapter, raw } = await makeAdapter();
     const broadcast = deferred<unknown>();
+    let sentHash = "";
     const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
-    raw.tx.broadcast.mockReturnValue(broadcast.promise);
+    raw.tx.broadcast.mockImplementation((validity: any) => {
+      sentHash = validity.response.data.transaction.hash;
+      return broadcast.promise;
+    });
     raw.nodeCall.mockImplementation(async (message: string) =>
       message === "getAddressNonce" ? getAddressNonce
         : message === "getLastBlockNumber" ? getLastBlockNumber
@@ -2457,12 +2461,50 @@ describe("DemosAdapter.anchorAndWait", () => {
     await vi.waitFor(() =>
       expect(raw.getTxByHash.mock.calls.length).toBeGreaterThan(3));
     expect(settled).toBe(false);
-    broadcast.resolve(pendingWrite.broadcast);
+    broadcast.resolve(nodeBroadcastAnswer(sentHash));
 
     const error = asAnchorError(await operation);
     expect(error.code).toBe("demos-write-unresolved");
     expect(error.receipt).toMatchObject({ state: "accepted", lastObservedState: "unknown" });
     expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unknown write open when the node's broadcast answer does not name it", async () => {
+    const { adapter, raw } = await makeAdapter();
+    const rowOf = raw.getTxByHash.getMockImplementation()!;
+    const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
+    let included = false;
+    // The recorded answer has `result` 200 and no `extra`, so it proves no acceptance.
+    raw.tx.broadcast.mockResolvedValue(pendingWrite.broadcast);
+    raw.nodeCall.mockImplementation(async (message: string) =>
+      message === "getAddressNonce" ? getAddressNonce
+        : message === "getLastBlockNumber" ? getLastBlockNumber
+          : included ? { state: "included", blockNumber: 42 } : L.getTransactionStatus);
+    raw.getTxByHash.mockImplementation(async (hash: string) =>
+      included ? rowOf(hash) : L.getTxByHash);
+    const failureOf = async (name: string, value: number) => asAnchorError(
+      await adapter
+        .anchorAndWait(name, { value }, { completion: "included", timeoutMs: 60, pollMs: 2 })
+        .catch((caught: unknown) => caught),
+    );
+
+    try {
+      const error = await failureOf("unknown-unnamed", 1);
+      expect(error.code).toBe("timeout");
+      expect(error.receipt).toMatchObject({
+        state: "broadcast-unknown",
+        lastObservedState: "unknown",
+        txRef: expect.any(String),
+      });
+      expect(error.receipt.timings.acceptedAt).toBeUndefined();
+
+      // The write may still land, so the wallet signs and sends nothing else.
+      expect((await failureOf("after-unknown-unnamed", 2)).code).toBe("timeout");
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    } finally {
+      included = true;
+    }
   });
 
   it("refuses a late same-nonce write at confirm and keeps the wallet blocked", async () => {

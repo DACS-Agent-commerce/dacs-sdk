@@ -74,10 +74,10 @@ export async function checked(lines) {
   return checkDriverOutput(stdout(lines), { ceilingOs });
 }
 
-export async function assertCompletedPurchase(result, world, total = "3000000000") {
+export async function assertCompletedPurchase(result, world, total = "3000000000", options) {
   const { lines, exitCode, stderr } = result;
   assert.equal(exitCode, 0, stderr);
-  const observed = await world.observe();
+  const observed = await world.observe(options);
   const { jobId, agreementCreateTxHash, paymentTxHash } = observed;
   assert.ok(lines[0].operationId);
   assert.deepEqual(lines, [

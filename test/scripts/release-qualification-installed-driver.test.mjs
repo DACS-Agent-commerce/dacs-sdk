@@ -123,7 +123,7 @@ async function setup(t, options = {}) {
   return { ...world, directory, consumer, config, configure, store, secret, channel, asked, trace, run, direct, query, operation, node };
 }
 
-const completed = (result, total) => assertCompletedPurchase(result, results.get(result), total);
+const completed = (result, total, options) => assertCompletedPurchase(result, results.get(result), total, options);
 /** Runs a buyer that must fail. A wrong exit code names the changed setting and how the child ended. */
 const failedRun = async (w, setting) => {
   const answer = await w.run(), rows = w.trace();
@@ -862,11 +862,20 @@ caseTest("a stop after the Agreement write cannot publish another Agreement on r
   assert.equal(first.lines.at(-1)?.event, "stopped");
   assert.equal(w.checkpoint().agreements, 1);
   assert.equal(w.checkpoint().payments, 0);
-  const before = w.checkpoint();
+  const agreements = transactions => transactions.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === "Agreement").map(tx => tx.hash);
+  const [agreementHash] = agreements([...w.node.applied.values()]), sent = w.node.broadcasts.length, asked = w.asked().length;
+  assert.deepEqual(agreements(w.node.broadcasts), [agreementHash]);
+  const { state } = await w.operation();
+  // The restart reads the Agreement back and goes on with the same purchase. It asks only for the approval and the payment.
   const next = await w.run({}, first);
-  refusal(next, "invalid_state");
+  const { agreementCreateTxHash } = await completed(next);
   assert.equal(next.lines[0].operationId, first.lines[0].operationId);
-  assert.deepEqual(w.checkpoint(), before);
+  assert.equal(agreementCreateTxHash, agreementHash);
+  assert.deepEqual((await w.operation()).state.protocol.agreement.artifact, state.protocol.agreement.artifact);
+  assert.deepEqual(agreements(w.node.broadcasts), [agreementHash], "no Agreement is sent again");
+  assert.ok(w.node.broadcasts.length > sent);
+  assert.deepEqual(w.asked().slice(asked).map(q => q.method === "sign" ? /purpose: ([a-z-]+)/.exec(q.message)?.[1] : q.content?.action),
+    ["approve-purchase", "native DEM transfer"], "no Agreement is signed again");
 });
 
 caseTest("a closed approval channel before payment never permits a transfer", async t => {
@@ -898,7 +907,8 @@ caseTest("after a restart before payment, a payment check refuses expired or mal
   for (const [label, mode, expectedCode] of [
     ["in-time control after restart", "control", null],
     ["saved payment time elapsed after restart", "expired", "payment_window_elapsed"],
-    ["saved seller session ended after restart", "session-expired", "session_key_expired"],
+    ["saved end of the approved session elapsed after restart", "session-expired", "session_key_expired"],
+    ["saved seller session ended after restart", "seller-session-ended", "session_key_expired"],
     ["malformed saved time after restart", "malformed", "approval_unreadable"],
   ]) {
     await t.test(label, async t => {
@@ -918,6 +928,8 @@ caseTest("after a restart before payment, a payment check refuses expired or mal
               expiresAt = new Date(Date.now() - 1000).toISOString();
               terms.approvalExpiresAt = expiresAt;
             } else if (mode === "session-expired") {
+              state.protocol.sessionBegin.approvalSnapshot.expiresAt = Date.now() - 1000;
+            } else if (mode === "seller-session-ended") {
               state.protocol.sessionCommandCapability.expiresAt = Date.now() - 1000;
             } else if (mode === "malformed") {
               expiresAt = "not-a-date";
@@ -933,20 +945,29 @@ caseTest("after a restart before payment, a payment check refuses expired or mal
       assert.equal(w.checkpoint().agreements, 1);
       assert.equal(w.checkpoint().payments, 0);
       assert.equal((await w.operation()).status, "awaiting_approval");
+      const approvals = w.seller.events.calls.filter(name => ["issueApprovalChallenge", "approve"].includes(name));
+      assert.deepEqual(approvals, ["issueApprovalChallenge"], "the first run's challenge was declined");
       phase = "second";
       const second = await w.run({}, first);
       if (expectedCode === null) {
-        await completed(second);
+        await completed(second, undefined, { declinedApprovals: 1 });
         assert.equal(w.checkpoint().payments, 1);
       } else {
-        refusal(second, "payment_unresolved");
+        // An ended seller session is refused at the last read before the wallet is called, the other times inside the wallet.
+        refusal(second, mode === "seller-session-ended" ? "session_key_expired" : "payment_unresolved");
         assert.equal(w.checkpoint().payments, 0);
         assert.equal(w.checkpoint().appliedPayments, 0);
         const op = await w.operation();
         assert.equal(op.status, "payment_handoff");
         const events = await w.query("SELECT type, data FROM operation_events WHERE operation_id = '" + op.id + "' ORDER BY seq");
-        const notIssued = events.find(row => row.type === "handoff_not_issued");
+        const [type, other] = mode === "seller-session-ended" ? ["commitment_recheck_refused", "wallet_error"] : ["handoff_not_issued", "commitment_recheck_refused"];
+        const notIssued = events.find(row => row.type === type);
         assert.ok(notIssued, JSON.stringify(events));
+        assert.ok(!events.some(row => row.type === other), JSON.stringify(events));
+        if (mode === "seller-session-ended") {
+          assert.deepEqual(JSON.parse(notIssued.data), { stage: "wallet-native-lane-read", reason: expectedCode });
+          return;
+        }
         assert.equal(JSON.parse(notIssued.data).code, expectedCode);
       }
     });
