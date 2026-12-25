@@ -230,6 +230,7 @@ export function isQualificationObserverSource(source, { binding, currentLocal, o
 
 export { isTp1AuthorityToken, authorityLabel as capabilityAuthorityLabel }; // the token module's rule a capability constructor admits its authority by
 export { readNodeAddressBalance } from './node-address-balance.mjs';
+export { signedContentOf } from './used-number-proof.mjs';
 
 /** Returns the label string of a token, or a canonical `TP1-` or `TEST-` label unchanged. Throws authority_unbound for anything else. */
 export function authorityLabelOf(value) {

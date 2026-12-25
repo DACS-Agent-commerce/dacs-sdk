@@ -10,7 +10,8 @@ const EVIDENCE_ORDER = Object.fromEntries(EVIDENCE_MEMBERS.map((member) => [memb
 
 // The content the answer `transaction` shows, as it was signed, or undefined when it does not have `hash`. The rebuild tries the answer's own
 // member order, so the answer is also given in the order of a payment evidence, with nothing of it changed; the hash alone decides.
-function signedContentOf(hash, transaction, pins) {
+export function signedContentOf(hash, transaction, { network, chainIdentity }) {
+  const pins = { network, chainIdentity };
   const rebuild = (answer) => rebuildDemosSignedTransaction({ hash, transaction: answer, ...pins })?.content;
   return rebuild(transaction) ?? rebuild({ ...transaction, content: { ...EVIDENCE_ORDER, ...pins, ...transaction?.content } });
 }
