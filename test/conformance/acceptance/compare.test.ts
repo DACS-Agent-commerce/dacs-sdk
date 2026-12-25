@@ -848,6 +848,11 @@ describe("ordered trace comparator", () => {
     }
     expect(check({ job: "j1", by: "buyer", status: "closed", cause: "check-unclear" }).result).toBe("passed");
     expect(check({ job: "j1", by: "buyer", status: "closed", cause: "seller-check-unclear" }).result).toBe("passed");
+    // Unknown cause word is also rejected on a job that expects no reason.
+    const unexpectedCause = compareRun(catalog, expected, makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "bought", cause: "unexpected-reason" }],
+    }));
+    expect([unexpectedCause.result, unexpectedCause.first?.kind]).toEqual(["unknown", "cause-unknown"]);
   });
 
   it("holds runs that name an unknown stand-in", () => {
