@@ -277,7 +277,11 @@ describe("shared signing examples", () => {
   const accepted = rows.filter((row) => row.expected === "accepted");
   const sellerKey = publicKeyFromRaw(Buffer.from(actors()["actor-seller"]!.publicKeyHex, "hex"));
   const answer = ({ input }: Example): Result<SigningInput> => input.fixture === undefined
-    ? ask(input.rawUtf8Text ?? JSON.stringify("record" in input ? input.record : input.value), input.domain, input.recordType)
+    ? ask(
+      input.rawUtf8Text ?? JSON.stringify("record" in input ? input.record : "value" in input ? input.value : input),
+      input.domain,
+      input.recordType,
+    )
     : ask(JSON.stringify(recorded(input.fixture).listing), LISTING, "Listing");
 
   it("the accepted examples whose pair is on give the recorded hash, bytes and signature", () => {
@@ -338,6 +342,7 @@ describe("shared signing examples", () => {
       "presenter-listed-twice-signatures", "signed-by-another-key", "small-order-public-key", "wrong-separator",
     ].map((name) => `vet.presentation/${name}`);
     const unread: string[] = [];
+    const noSignatures: string[] = [];
     const failed: string[] = [];
     const presentations = examples("vet.presentation");
     for (const { id, input, word, want } of presentations) {
@@ -349,8 +354,16 @@ describe("shared signing examples", () => {
       }
       const { recordHash, bytes } = given(signingBytes(captured.value, PRESENTATION, "IdentityBundle"));
       if (want?.bundleHash) expect(recordHash, id).toBe(want.bundleHash);
-      const { signatures } = (captured.value.value as { presentation: { signatures: { ref: string; signature: string }[] } }).presentation;
-      const all = signatures.every(({ ref, signature }) => {
+      const { presentation } = captured.value.value as {
+        presentation: { kind: string; signatures?: { ref: string; signature: string }[]; aggregateSignature?: string };
+      };
+      if (!Array.isArray(presentation.signatures)) {
+        expect(presentation.kind, id).toBe("sr1-root");
+        expect(typeof presentation.aggregateSignature, id).toBe("string");
+        noSignatures.push(id);
+        continue;
+      }
+      const all = presentation.signatures.every(({ ref, signature }) => {
         try {
           return verifies(bytes, "ed25519", signature, keyOf(ref));
         } catch {
@@ -360,7 +373,9 @@ describe("shared signing examples", () => {
       if (!all) failed.push(id);
     }
     expect(unread).toEqual(["magnitude", "surrogate"].map((end) => `vet.presentation/member-without-canonical-form-${end}`));
+    expect(noSignatures).toEqual(["vet.presentation/unsupported-kind"]);
     expect(failed).toEqual(notVerified);
-    expect(presentations).toHaveLength(23);
+    // 23 earlier rows + vet.presentation/claim-unreadable
+    expect(presentations).toHaveLength(24);
   });
 });

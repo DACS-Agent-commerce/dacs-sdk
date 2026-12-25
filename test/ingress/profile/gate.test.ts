@@ -618,24 +618,32 @@ describe("profile gate", () => {
     expect([...seen].sort()).toStrictEqual([...profileWords].sort());
   });
 
-  it("matches all shared profile.* examples through one flat-envelope adapter", () => {
+  it("matches all shared profile.* examples directly", () => {
     const profileExamples = standIn.examples().filter((e) => e.rule.startsWith("profile."));
-    expect(profileExamples.length).toBe(29);
+    // 5 profile.act, 21 profile.job, 6 profile.local, 1 profile.parties, 9 profile.peer
+    expect(profileExamples.length).toBe(42);
 
     const wrapRaw = (raw: unknown): Captured => {
-      if (raw && typeof raw === "object" && "rawUtf8Text" in raw && typeof raw.rawUtf8Text === "string") {
-        const res = capture(enc(`{"payload":${raw.rawUtf8Text}}`));
-        if (!res.ok) throw new Error(`capture failed: ${res.error.code}`);
-        return res.value;
-      }
-      return captureJson({ payload: raw });
+      const text = raw && typeof raw === "object" && "rawUtf8Text" in raw && typeof raw.rawUtf8Text === "string"
+        ? raw.rawUtf8Text
+        : JSON.stringify(raw);
+      const res = capture(enc(text));
+      if (!res.ok) throw new Error(`capture failed: ${res.error.code}`);
+      return res.value;
     };
 
     const wrapSaved = (raw: unknown): SavedRequest | null | undefined => {
       if (raw === null || raw === undefined) return raw;
       const rec = raw as Record<string, unknown>;
-      const bytes = enc({ payload: rec });
-      return { bytes, hash: sha256Hex(bytes), policyDigest: String(rec.policyDigest) };
+      const rawBytes = rec.bytes;
+      const bytes = rawBytes && typeof rawBytes === "object" && "rawUtf8Text" in rawBytes && typeof rawBytes.rawUtf8Text === "string"
+        ? enc(rawBytes.rawUtf8Text)
+        : enc(rec);
+      return {
+        bytes,
+        hash: typeof rec.hash === "string" ? rec.hash : sha256Hex(bytes),
+        policyDigest: String(rec.policyDigest),
+      };
     };
 
     for (const ex of profileExamples) {
@@ -655,8 +663,16 @@ describe("profile gate", () => {
         expect(s.ok, ex.id).toBe(true);
         if (!s.ok) continue;
         const res = inp.call === "enable" ? profileGate.enable(s.value) : profileGate.allow(s.value, inp.act as JobAct);
-        expect(res.ok, ex.id).toBe(false);
-        if (!res.ok) expect(res.error.code, ex.id).toBe(ex.word);
+        if (ex.expected === "accepted") {
+          expect(res.ok, ex.id).toBe(true);
+        } else {
+          expect(res.ok, ex.id).toBe(false);
+          if (!res.ok) {
+            expect(res.error.code, ex.id).toBe(ex.word);
+            expect(res.error.cause, ex.id).toBe(ex.cause);
+            expect(res.error.next, ex.id).toBe(ex.next);
+          }
+        }
         continue;
       }
       const localObj = inp.local as { profile: Profile; policyDigest: unknown };
@@ -665,8 +681,8 @@ describe("profile gate", () => {
       const savedObj = inp.saved && typeof inp.saved === "object" ? (inp.saved as Record<string, unknown>) : undefined;
       const peerSource = peerObj && "rawUtf8Text" in peerObj ? (JSON.parse(peerObj.rawUtf8Text as string) as Record<string, unknown>) : peerObj;
       const admObj = inp.admission && typeof inp.admission === "object" ? (inp.admission as Record<string, unknown>) : undefined;
-      const role: JobRole = admObj?.role === "buyer" ? "seller" : "buyer";
-      const jobId = (peerSource?.jobId as string | undefined) ?? (savedObj?.jobId as string | undefined) ?? JOB_ID;
+      const role: JobRole = (inp.role as JobRole | undefined) ?? (admObj?.role === "buyer" ? "seller" : "buyer");
+      const jobId = (inp.jobId as string | undefined) ?? (peerSource?.jobId as string | undefined) ?? (savedObj?.jobId as string | undefined) ?? JOB_ID;
       const buyer = (inp.buyer as string | undefined) ?? (peerSource?.buyer as string | undefined) ?? (savedObj?.buyer as string | undefined) ?? BUYER;
       const seller = (inp.seller as string | undefined) ?? (peerSource?.seller as string | undefined) ?? (savedObj?.seller as string | undefined) ?? SELLER;
       const gateInput: ProfileGateInput = {
