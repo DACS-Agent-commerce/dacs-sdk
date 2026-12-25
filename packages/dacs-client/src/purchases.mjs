@@ -804,7 +804,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     } catch (error) {
       if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
       ops.record(operation.id, 'handoff_refused', { reason: error.code });
-      return { operation, payload: null, refused: error.code };
+      return { operation, payload: null, refused: error.code, ...(error.code === 'session_key_expired' ? { refusal: error.message } : {}) };
     }
     // The payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
     try {

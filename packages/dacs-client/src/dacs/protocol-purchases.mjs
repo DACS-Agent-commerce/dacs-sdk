@@ -183,6 +183,10 @@ const PAYMENT_CAN_LAND_STATUSES = new Set(['superseded', 'payment_failed']);
 // seller answers it from its journal even after expiry. See
 // docs/SELLER-SESSION-DELEGATION.md ("Safety margin").
 export const SELLER_DELEGATION_SAFETY_MARGIN_MS = 5 * 60 * 1000;
+// A payment is approved and handed to the wallet only while the seller session has more than this left, so that its report can still be a
+// command of the session. From handing a payment out to the seller having its report took at most 22 seconds in the measured purchases (own
+// network, December 2026). This is at least twice that, and never under a minute.
+export const PAYMENT_REPORT_MARGIN_MS = 60 * 1000;
 export const usesSellerSr2Commitment = (operation) => isOfflineWalletAgreement(operation) && operation.terms.protocol.sellerCommitment === DEVNET_NATIVE_COMMITMENT_MARKER;
 const sellerSr2CommitmentLimits = (operation) => ({
   agreementAnchor:'buyer native Agreement CREATE',commitmentAnchor:'seller native FinalityCommitmentRecord CREATE; one-node inclusion, not consensus finality',
@@ -1157,10 +1161,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       await new Promise((resolve) => { setTimeout(resolve, PAYMENT_PROGRESS_PAUSE_MS); });
     }
   }
-  // Whether the seller takes no new command under protocol state `p` any more: its capability, or the approval behind it, has ended.
-  function sessionEnded(p) {
+  // Whether the seller takes no new command under protocol state `p` any more, or will not in `aheadMs`: its capability, or the approval
+  // behind it, has ended.
+  function sessionEnded(p, aheadMs = 0) {
     const { originalDeadline, currentDeadline } = approvalBaseline(p);
-    return now() >= Math.min(p.sessionCommandCapability.expiresAt, p.sessionBegin.scope.expiresAt, originalDeadline, currentDeadline);
+    return now() + aheadMs >= Math.min(p.sessionCommandCapability.expiresAt, p.sessionBegin.scope.expiresAt, originalDeadline, currentDeadline);
   }
   // The payment's answer after the session has ended: the seller looks up what it stored for a command this buyer sent during the
   // session, newest first, and signs, sends and accepts nothing for it. A command the seller has no record of (its request was lost)
@@ -1643,11 +1648,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const why = `the seller session delegation expires at ${when}, less than ${SELLER_DELEGATION_SAFETY_MARGIN_MS / 60000} minutes from now, so ${step} would need a seller write it may not finish; nothing was signed or sent.`;
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
-  // The seller takes a payment's report only as a new command of its session, so a payment after the session's end is paid and not delivered.
+  // The seller takes a payment's report only as a new command of its session, so a payment reported after the session's end is paid and not delivered.
   function requireOpenSellerSession(operation) {
     const p = operation.state?.protocol;
-    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p))) return;
-    throw new OperationError('session_key_expired', 'the seller session of this purchase has ended, so the seller would take no report of its payment; nothing was signed or sent. Prepare a new purchase.');
+    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p, PAYMENT_REPORT_MARGIN_MS))) return;
+    throw new OperationError('session_key_expired', 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.');
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned, and a repeat or restart returns the saved bytes.

@@ -125,8 +125,10 @@ test('a commitment accepted by the seller after the purchase payment time produc
   await t.test('control: a commitment accepted before the payment time completes through handoff, signature and delivery', async (t) => {
     const world = await createPaidWorld(t, { seams });
     stampBlocks(world);
-    scheduleCommitClock(world, { beforeCommitMs: limitOffsetMs - 1_000 });
-    await openWithSeparateLatch(world, { onPlan: () => setPaymentDeadline(world, T0 + limitOffsetMs) });
+    // The seller session ends with the payment time, and a payment is taken only while more than one minute of it is left.
+    const lastPaidMs = 59_000, lateLimitMs = lastPaidMs + 60_001;
+    scheduleCommitClock(world, { beforeCommitMs: lastPaidMs });
+    await openWithSeparateLatch(world, { onPlan: () => setPaymentDeadline(world, T0 + lateLimitMs) });
     const { record } = await world.run();
     assertPaidResult(world, record);
     assert.equal(world.nativeSignatures.length, 1);
