@@ -14,6 +14,7 @@ const { checkPublishedListing } = await import('../src/cli/doctor-listing-check.
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
 const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { keptCreatesIn } = await import('../src/cli/held-write-report.mjs');
 const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { readTestnetListingAdmission } = await import('../src/devnet-demo/testnet-listing-admission.mjs');
@@ -115,4 +116,29 @@ test('listing publish and doctor check 11 count the seller\'s own Listing CREATE
   for (const height of [100, 120, 150]) { listAt(height); await both('PASS', `the kept CREATE in block ${height}`); }
   listAt(151);
   await both('invalid', 'the kept CREATE after the window');
+});
+
+test('the testnet Listing admission of a seller write counts the seller\'s own Listing CREATE signed over the hash alone by the seller\'s journals, in a block of the activation window only', async (t) => {
+  const wallet = await sellerWalletWorld(t), w = await adoptionWorld(t, wallet.wallet.sourceCapability.transportBinding), { dataDirectory, listing, node, published } = w;
+  await w.publish();
+  const stage5 = (await readListingPublication(dataDirectory, LISTING_ID)).at(-1), transport = registeredSource(wallet, { fixture: { fetchImpl: node.fetch } }), admissions = [];
+  published.networkInfo = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 100 } }, chainId: 1337 };
+  const admit = (height, keptBy) => {
+    published.tx.blockNumber = published.block.number = height;
+    return readTestnetListingAdmission({ jobId: JOB_ID, listingPin: listingPin(listing), approvalHash: 'a'.repeat(64), phase: 'sign-refusal', stage5, session: { transport },
+      binding: wallet.admission.binding, observeIdentity: productionObserveIdentity(wallet), signal: new AbortController().signal,
+      admissionLog: { append: async (admission) => { admissions.push(admission.observedBlockHeight); } }, keptBy });
+  };
+  const kept = keptCreatesIn(dataDirectory);
+  await assert.rejects(admit(120, kept), { code: 'indeterminate' }, 'no journal keeps the CREATE');
+  const { hash } = published.projection, input = { logicalAddress: published.logicalAddress, artifact: listing, artifactKind: 'Listing', writer: seller.claim };
+  const rows = [['TEST/source', { hash, signedTransaction: published.projection }], ['demo/artifact/TEST-listing', { stage: 'verified', hash, input }]];
+  for (const [index, row] of rows.entries()) {
+    const journal = openDurableWalletJournal({ path: join(dataDirectory, SELLER_ISSUANCE_JOURNALS[index]), mode: 'create' });
+    try { await journal.put(...row); } finally { await journal.close(); }
+  }
+  assert.equal((await admit(120, kept)).disposition, 'admitted');
+  await assert.rejects(admit(120), { code: 'indeterminate' }, 'a reader without the seller\'s journals');
+  await assert.rejects(admit(151, kept), { code: 'invalid' }, 'after the window');
+  assert.deepEqual(admissions, [120], 'a refused read records no admission');
 });
