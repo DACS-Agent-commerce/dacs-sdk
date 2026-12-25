@@ -1,0 +1,692 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { SIGNING_PAIRS } from "../../src/ingress/v1/signing/signing-bytes.js";
+// @ts-expect-error stand-in.mjs is a plain Node ESM test helper without a separate declaration file
+import * as rawStandIn from "./cases/v1/stand-in.mjs";
+import {
+  ALL_PRODUCERS,
+  MAX_RESULT_FILE_BYTES,
+  NO_CANONICAL_OUTPUT_CASES,
+  NO_CAUSE_CASES,
+  PHASE1_OFF_CASES,
+  PHASE1_OFF_CLAIM_CASES,
+  PHASE1_OFF_SIGNING_CASES,
+  PINNED_CONTRACT_SHA256,
+  PINNED_COUNTS,
+  PINNED_COVERAGE_SHA256,
+  PINNED_DIRECTORY_COMMIT,
+  PINNED_MANIFEST_SHA256,
+  PINNED_NON_INGRESS_RULES,
+  PRODUCER_SPEC,
+  RESULT_FILE_VERSION,
+  RESULT_RUN_ENV,
+  RESULTS_DIR_ENV,
+  RULE_COVERAGE_TABLE,
+  SDK_PRODUCERS,
+  UNSUPPORTED_CAUSE,
+  buildCoverageMap,
+  checkResultRows,
+  compareConsumerResults,
+  compareFixtureResults,
+  coverageDigest,
+  exampleHash,
+  readResultFile,
+  resultFilePath,
+  resultRun,
+  resultsDir,
+  verifyAuthority,
+  writeResultFile,
+  type ComparisonProblem,
+  type OracleExample,
+  type ProducerId,
+  type ResultFile,
+  type ResultRow,
+} from "./result-rows.mjs";
+
+const { examples: readRuleExamples, manifest: readManifest, rules: readRules } = rawStandIn as {
+  examples(rule?: string): readonly OracleExample[];
+  manifest(): { examplesSha256: string; contracts: Readonly<Record<string, string>> };
+  rules(): Readonly<Record<string, unknown>>;
+};
+
+const COMPARE_LIMIT_MS = 5_000;
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX_EVEN = /^(?:[0-9a-f]{2})+$/;
+const SECRET_MARKER = "secret-marker-f00dfeed";
+const NON_INGRESS_SET = new Set(PINNED_NON_INGRESS_RULES);
+const OFF_SET = new Set(PHASE1_OFF_CASES);
+
+const allRuleNames = (): string[] => Object.keys(readRules());
+const allSharedExamples = (): OracleExample[] => allRuleNames().flatMap((rule) => readRuleExamples(rule));
+
+function deriveCanonicalSha256(ex: OracleExample): string | null {
+  const w = ex.want;
+  if (!w || typeof w !== "object" || Array.isArray(w)) return null;
+  if (typeof w.canonicalSha256 === "string" && HEX64.test(w.canonicalSha256)) return w.canonicalSha256;
+  if (typeof w.canonicalUtf8Hex === "string" && HEX_EVEN.test(w.canonicalUtf8Hex)) {
+    return createHash("sha256").update(Buffer.from(w.canonicalUtf8Hex, "hex")).digest("hex");
+  }
+  if (typeof w.signedBytesHex === "string" && HEX_EVEN.test(w.signedBytesHex)) {
+    return createHash("sha256").update(Buffer.from(w.signedBytesHex, "hex")).digest("hex");
+  }
+  if (typeof w.recordHash === "string" && HEX64.test(w.recordHash)) return w.recordHash;
+  return null;
+}
+
+function buildValidRow(producer: ProducerId, ex: OracleExample): ResultRow {
+  const exSha = exampleHash(ex);
+  if (OFF_SET.has(ex.id)) {
+    return {
+      consumer: producer,
+      caseId: ex.id,
+      exampleSha256: exSha,
+      outcome: "unsupported",
+      cause: UNSUPPORTED_CAUSE,
+      canonicalSha256: null,
+      calls: [],
+    };
+  }
+  if (ex.expected === "refused") {
+    return {
+      consumer: producer,
+      caseId: ex.id,
+      exampleSha256: exSha,
+      outcome: "refused",
+      cause: (ex.cause ?? "invalid") as ResultRow["cause"],
+      canonicalSha256: null,
+      calls: [],
+    };
+  }
+  return {
+    consumer: producer,
+    caseId: ex.id,
+    exampleSha256: exSha,
+    outcome: "accepted",
+    cause: null,
+    canonicalSha256: Object.prototype.hasOwnProperty.call(NO_CANONICAL_OUTPUT_CASES, ex.id)
+      ? null
+      : deriveCanonicalSha256(ex),
+    calls: [],
+  };
+}
+
+function buildPassingFiles(includeDirectory: boolean): ResultFile[] {
+  const examples = allSharedExamples();
+  const byId = new Map(examples.map((e) => [e.id, e]));
+  const map = buildCoverageMap(examples);
+  const byProducer = new Map<ProducerId, string[]>(ALL_PRODUCERS.map((p) => [p, []]));
+  for (const [id, producers] of Object.entries(map)) {
+    for (const p of producers) byProducer.get(p)!.push(id);
+  }
+  const producers = includeDirectory ? ALL_PRODUCERS : SDK_PRODUCERS;
+  return producers.map((producer) => {
+    const spec = PRODUCER_SPEC[producer];
+    const ids = [...(byProducer.get(producer) ?? [])].sort();
+    const artifacts: Record<string, string> = spec.source === "external-repo"
+      ? { directoryCommit: PINNED_DIRECTORY_COMMIT }
+      : { [`fixture:${producer}`]: createHash("sha256").update(producer, "utf8").digest("hex") };
+    return {
+      formatVersion: RESULT_FILE_VERSION,
+      producer,
+      group: spec.group,
+      source: spec.source,
+      manifestSha256: PINNED_MANIFEST_SHA256,
+      contractSha256: spec.source === "external-repo" ? null : PINNED_CONTRACT_SHA256,
+      artifacts,
+      rows: ids.map((id) => buildValidRow(producer, byId.get(id)!)),
+    };
+  });
+}
+
+function cloneFiles(files: readonly ResultFile[]): ResultFile[] {
+  return structuredClone(files) as ResultFile[];
+}
+
+function findFile(files: ResultFile[], producer: ProducerId): ResultFile {
+  const hit = files.find((f) => f.producer === producer);
+  if (!hit) throw new Error(`missing fixture file for ${producer}`);
+  return hit;
+}
+
+function mutateRow(files: ResultFile[], producer: ProducerId, caseId: string, patch: Partial<ResultRow>): void {
+  const rows = findFile(files, producer).rows as ResultRow[];
+  const idx = rows.findIndex((r) => r.caseId === caseId);
+  if (idx < 0) throw new Error(`missing fixture row ${producer}:${caseId}`);
+  rows[idx] = { ...rows[idx]!, ...patch };
+}
+
+function mutateAllRunners(files: ResultFile[], caseId: string, patch: Partial<ResultRow>): ProducerId[] {
+  const touched: ProducerId[] = [];
+  for (const file of files) {
+    const rows = file.rows as ResultRow[];
+    const idx = rows.findIndex((r) => r.caseId === caseId);
+    if (idx >= 0) {
+      rows[idx] = { ...rows[idx]!, ...patch };
+      touched.push(file.producer);
+    }
+  }
+  if (touched.length < 2) throw new Error(`expected multiple runners for ${caseId}`);
+  return touched;
+}
+
+function independentCoverageDigest(examples: readonly OracleExample[]): string {
+  const map = buildCoverageMap(examples);
+  const sortCodeUnits = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const payload = {
+    nonIngressRules: [...new Set(PINNED_NON_INGRESS_RULES)].sort(sortCodeUnits),
+    phase1OffCases: [...new Set(PHASE1_OFF_CASES)].sort(sortCodeUnits),
+    noCanonicalOutputCases: Object.keys(NO_CANONICAL_OUTPUT_CASES)
+      .sort(sortCodeUnits)
+      .map((k) => [k, NO_CANONICAL_OUTPUT_CASES[k]]),
+    noCauseCases: Object.keys(NO_CAUSE_CASES)
+      .sort(sortCodeUnits)
+      .map((k) => [k, NO_CAUSE_CASES[k]]),
+    cases: Object.keys(map)
+      .sort(sortCodeUnits)
+      .map((id) => [id, [...new Set(map[id]!)].sort(sortCodeUnits)]),
+  };
+  return createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+}
+
+function hasProblem(problems: readonly ComparisonProblem[], code: ComparisonProblem["code"], producer?: string | null, caseId?: string | null): boolean {
+  return problems.some((p) => (
+    p.code === code &&
+    (producer === undefined || p.producer === producer) &&
+    (caseId === undefined || p.caseId === caseId)
+  ));
+}
+
+function makeTempDir(): string {
+  return mkdtempSync(join(tmpdir(), "dacs-xrun-"));
+}
+
+describe("cross-consumer result comparator", () => {
+  it("agrees across all producers on the shared examples and counts off-set kinds separately", () => {
+    const examples = allSharedExamples();
+    expect(independentCoverageDigest(examples)).toBe(PINNED_COVERAGE_SHA256);
+    expect(coverageDigest(buildCoverageMap(examples))).toBe(PINNED_COVERAGE_SHA256);
+
+    const fixtureFiles = buildPassingFiles(false);
+    const startFixture = performance.now();
+    const fixtureReport = compareFixtureResults(fixtureFiles);
+    const fixtureElapsed = performance.now() - startFixture;
+
+    expect(fixtureElapsed).toBeLessThan(COMPARE_LIMIT_MS);
+    expect(fixtureReport.ok).toBe(true);
+    expect(fixtureReport.problems).toEqual([]);
+    expect(fixtureReport.counts.totalExamples).toBe(PINNED_COUNTS.examples);
+    expect(fixtureReport.counts.ingressExamples).toBe(PINNED_COUNTS.ingressExamples);
+    expect(fixtureReport.counts.nonIngressExamples).toBe(PINNED_COUNTS.nonIngressExamples);
+    expect(fixtureReport.counts.unrun).toBe(0);
+    expect(fixtureReport.counts.mismatched).toBe(0);
+    expect(fixtureReport.counts.unsupported).toBe(PHASE1_OFF_CASES.length);
+    expect(PHASE1_OFF_SIGNING_CASES).toHaveLength(21);
+    expect(PHASE1_OFF_CLAIM_CASES).toHaveLength(4);
+    expect(PHASE1_OFF_CASES).toHaveLength(25);
+
+    const fullFiles = buildPassingFiles(true);
+    const fullReport = compareConsumerResults(fullFiles);
+    expect(fullReport.ok).toBe(true);
+    expect(fullReport.problems).toEqual([]);
+    expect(fullReport.producers.directory?.source).toBe("external-repo");
+    expect(fullReport.producers.directory?.artifacts.directoryCommit).toBe(PINNED_DIRECTORY_COMMIT);
+    expect(fullReport.counts.unsupported).toBe(25);
+
+    for (const id of ["sign.two-part/session-binding", "sign.two-part/auto-accept-instance"]) {
+      const ex = examples.find((e) => e.id === id);
+      expect(ex?.expected).toBe("accepted");
+      const row = fullReport.table.find((r) => r.caseId === id);
+      expect(row?.expectedOutcome).toBe("unsupported");
+      expect(row?.outcome).toBe("unsupported");
+    }
+
+    const pairKeys = new Set(SIGNING_PAIRS.map((p) => `${p.recordType}|${p.domain}`));
+    const offSigningSet = new Set(PHASE1_OFF_SIGNING_CASES);
+    for (const ex of examples.filter((e) => e.rule === "sign.pair" || e.rule === "sign.two-part")) {
+      const rt = ex.input.recordType;
+      const dom = ex.input.domain;
+      if (typeof rt === "string" && typeof dom === "string") {
+        expect(pairKeys.has(`${rt}|${dom}`), ex.id).toBe(!offSigningSet.has(ex.id));
+      }
+    }
+    expect(offSigningSet.has("sign.pair/verifyresult")).toBe(false);
+    expect(offSigningSet.has("sign.pair/recipe")).toBe(false);
+    expect(offSigningSet.has("sign.unknown-pair/table-row")).toBe(false);
+
+    const map = buildCoverageMap(examples);
+    const acceptedJsonObject = examples.find((e) => e.id === "bytes.raw/unknown-and-proto-kept");
+    expect(acceptedJsonObject).toBeDefined();
+    expect(map["bytes.raw/unknown-and-proto-kept"]).toContain("directory-client");
+    expect(map["bytes.raw/duplicate-member-escaped"]).toContain("directory-hint");
+  });
+
+  it("refuses every wrong-file case including shared wrong answers and unknown text without echoing it", () => {
+    const examples = allSharedExamples();
+    const coverageMap = buildCoverageMap(examples);
+    const base = buildPassingFiles(true);
+    const byId = new Map(examples.map((e) => [e.id, e]));
+    const cases: readonly {
+      readonly name: string;
+      readonly run: (files: ResultFile[]) => unknown[];
+      readonly check: (problems: readonly ComparisonProblem[], report: ReturnType<typeof compareConsumerResults>) => void;
+    }[] = [
+      {
+        name: "single consumer outcome flip",
+        run: (files) => {
+          mutateRow(files, "browser", "bytes.raw/duplicate-member-escaped", { outcome: "accepted", cause: null, canonicalSha256: null });
+          return files;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", "browser", "bytes.raw/duplicate-member-escaped")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/duplicate-member-escaped")).toBe(true);
+        },
+      },
+      {
+        name: "all consumers wrong on outcome alike",
+        run: (files) => {
+          mutateAllRunners(files, "bytes.raw/duplicate-member-escaped", { outcome: "accepted", cause: null, canonicalSha256: null });
+          return files;
+        },
+        check: (problems, report) => {
+          const runners = coverageMap["bytes.raw/duplicate-member-escaped"]!;
+          for (const p of runners) expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", p, "bytes.raw/duplicate-member-escaped")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/duplicate-member-escaped")).toBe(false);
+          expect(report.table.find((r) => r.caseId === "bytes.raw/duplicate-member-escaped")?.outcome).toBe("mismatch");
+        },
+      },
+      {
+        name: "all consumers wrong on refusal cause alike",
+        run: (files) => {
+          mutateAllRunners(files, "bytes.raw/duplicate-member-escaped", { cause: "conflict" });
+          return files;
+        },
+        check: (problems) => {
+          const runners = coverageMap["bytes.raw/duplicate-member-escaped"]!;
+          for (const p of runners) expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", p, "bytes.raw/duplicate-member-escaped")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/duplicate-member-escaped")).toBe(false);
+        },
+      },
+      {
+        name: "all consumers wrong on canonical digest alike",
+        run: (files) => {
+          mutateAllRunners(files, "bytes.raw/unknown-and-proto-kept", { canonicalSha256: "f".repeat(64) });
+          return files;
+        },
+        check: (problems) => {
+          const runners = coverageMap["bytes.raw/unknown-and-proto-kept"]!;
+          for (const p of runners) expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", p, "bytes.raw/unknown-and-proto-kept")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/unknown-and-proto-kept")).toBe(false);
+        },
+      },
+      {
+        name: "all consumers report unsupported outside off-set alike",
+        run: (files) => {
+          mutateAllRunners(files, "bytes.raw/unknown-and-proto-kept", { outcome: "unsupported", cause: UNSUPPORTED_CAUSE, canonicalSha256: null });
+          return files;
+        },
+        check: (problems) => {
+          const runners = coverageMap["bytes.raw/unknown-and-proto-kept"]!;
+          for (const p of runners) expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", p, "bytes.raw/unknown-and-proto-kept")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/unknown-and-proto-kept")).toBe(false);
+        },
+      },
+      {
+        name: "single consumer wrong canonical digest",
+        run: (files) => {
+          mutateRow(files, "directory-client", "bytes.raw/unknown-and-proto-kept", { canonicalSha256: "0".repeat(64) });
+          return files;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", "directory-client", "bytes.raw/unknown-and-proto-kept")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CONSUMER-DISAGREEMENT", null, "bytes.raw/unknown-and-proto-kept")).toBe(true);
+        },
+      },
+      {
+        name: "forbidden call on refused row",
+        run: (files) => {
+          mutateRow(files, "sdk-wire", "bytes.raw/duplicate-member-escaped", { calls: ["sign"] });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-FORBIDDEN-CALL", "sdk-wire", "bytes.raw/duplicate-member-escaped")).toBe(true),
+      },
+      {
+        name: "forbidden call on unsupported row",
+        run: (files) => {
+          mutateRow(files, "sdk-wire", "sign.pair/channelmsg", { calls: ["fetch"] });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-FORBIDDEN-CALL", "sdk-wire", "sign.pair/channelmsg")).toBe(true),
+      },
+      {
+        name: "off-set signing pair reported as refused",
+        run: (files) => {
+          mutateRow(files, "sdk-client", "sign.pair/channelmsg", { outcome: "refused", cause: "invalid", canonicalSha256: null });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", "sdk-client", "sign.pair/channelmsg")).toBe(true),
+      },
+      {
+        name: "off-set two-part session binding reported as accepted",
+        run: (files) => {
+          mutateRow(files, "sdk-wire", "sign.two-part/session-binding", { outcome: "accepted", cause: null, canonicalSha256: null });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", "sdk-wire", "sign.two-part/session-binding")).toBe(true),
+      },
+      {
+        name: "off-set two-part auto-accept instance reported as accepted",
+        run: (files) => {
+          mutateRow(files, "sdk-seller", "sign.two-part/auto-accept-instance", { outcome: "accepted", cause: null, canonicalSha256: null });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ORACLE-MISMATCH", "sdk-seller", "sign.two-part/auto-accept-instance")).toBe(true),
+      },
+      {
+        name: "missing row from one producer",
+        run: (files) => {
+          const rows = findFile(files, "sdk-node").rows as ResultRow[];
+          const idx = rows.findIndex((r) => r.caseId === "bytes.raw/duplicate-member-escaped");
+          rows.splice(idx, 1);
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ROW-MISSING", "sdk-node", "bytes.raw/duplicate-member-escaped")).toBe(true),
+      },
+      {
+        name: "unrun ingress example dropped from sole runner",
+        run: (files) => {
+          const rows = findFile(files, "browser").rows as ResultRow[];
+          const idx = rows.findIndex((r) => r.caseId === "prompt.approval/valid");
+          rows.splice(idx, 1);
+          return files;
+        },
+        check: (problems, report) => {
+          expect(hasProblem(problems, "CROSS-ROW-MISSING", "browser", "prompt.approval/valid")).toBe(true);
+          expect(hasProblem(problems, "CROSS-CASE-UNRUN", null, "prompt.approval/valid")).toBe(true);
+          expect(report.counts.unrun).toBe(1);
+        },
+      },
+      {
+        name: "duplicate row in one producer",
+        run: (files) => {
+          const rows = findFile(files, "sdk-wire").rows as ResultRow[];
+          rows.push({ ...rows[0]! });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ROW-DUPLICATE", "sdk-wire")).toBe(true),
+      },
+      {
+        name: "extra valid row outside producer coverage",
+        run: (files) => {
+          const rows = findFile(files, "cli-core").rows as ResultRow[];
+          rows.push(buildValidRow("cli-core", byId.get("prompt.approval/valid")!));
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ROW-EXTRA", "cli-core", "prompt.approval/valid")).toBe(true),
+      },
+      {
+        name: "unknown caseId carrying secret marker",
+        run: (files) => {
+          const rows = findFile(files, "sdk-wire").rows as ResultRow[];
+          rows.push({
+            consumer: "sdk-wire",
+            caseId: SECRET_MARKER,
+            exampleSha256: "a".repeat(64),
+            outcome: "refused",
+            cause: "invalid",
+            canonicalSha256: null,
+            calls: [],
+          });
+          return files;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-ROW-UNKNOWN-CASE", "sdk-wire", null)).toBe(true);
+          expect(JSON.stringify(problems)).not.toContain(SECRET_MARKER);
+        },
+      },
+      {
+        name: "directory nickname instead of shared id",
+        run: (files) => {
+          const rows = findFile(files, "directory").rows as ResultRow[];
+          const idx = rows.findIndex((r) => r.caseId === "directory.row/authority-member-rejected");
+          rows[idx] = { ...rows[idx]!, caseId: "peer-names-trust-source" };
+          return files;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-ROW-UNKNOWN-CASE", "directory", null)).toBe(true);
+          expect(hasProblem(problems, "CROSS-ROW-MISSING", "directory", "directory.row/authority-member-rejected")).toBe(true);
+          expect(JSON.stringify(problems)).not.toContain("peer-names-trust-source");
+        },
+      },
+      {
+        name: "legacy directory envelope",
+        run: (files) => {
+          const out = files.filter((f) => f.producer !== "directory") as unknown[];
+          out.push({ directoryCommit: PINNED_DIRECTORY_COMMIT, manifestSha256: PINNED_MANIFEST_SHA256, rows: [] });
+          return out;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-FILE-INVALID", null, null)).toBe(true);
+          expect(hasProblem(problems, "CROSS-PRODUCER-MISSING", "directory", null)).toBe(true);
+        },
+      },
+      {
+        name: "legacy ok boolean row",
+        run: (files) => {
+          const rows = findFile(files, "directory").rows as unknown[];
+          rows[0] = { consumer: "directory", caseId: "directory.row/active-valid", ok: false };
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-ROW-INVALID", "directory", null)).toBe(true),
+      },
+      {
+        name: "missing browser producer",
+        run: (files) => files.filter((f) => f.producer !== "browser"),
+        check: (problems) => expect(hasProblem(problems, "CROSS-PRODUCER-MISSING", "browser", null)).toBe(true),
+      },
+      {
+        name: "missing external directory producer",
+        run: (files) => files.filter((f) => f.producer !== "directory"),
+        check: (problems) => expect(hasProblem(problems, "CROSS-PRODUCER-MISSING", "directory", null)).toBe(true),
+      },
+      {
+        name: "duplicate browser producer file",
+        run: (files) => [...files, structuredClone(findFile(files, "browser"))],
+        check: (problems) => expect(hasProblem(problems, "CROSS-PRODUCER-DUPLICATE", "browser", null)).toBe(true),
+      },
+      {
+        name: "unknown producer carrying secret marker",
+        run: (files) => [
+          ...files,
+          {
+            ...structuredClone(findFile(files, "sdk-wire")),
+            producer: SECRET_MARKER as unknown as ProducerId,
+          },
+        ],
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-PRODUCER-UNKNOWN", null, null)).toBe(true);
+          expect(JSON.stringify(problems)).not.toContain(SECRET_MARKER);
+        },
+      },
+      {
+        name: "producer group mismatch on browser",
+        run: (files) => {
+          const f = findFile(files, "browser") as { group: string };
+          f.group = "sdk";
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-PRODUCER-UNKNOWN", "browser", null)).toBe(true),
+      },
+      {
+        name: "swapped execution source on browser",
+        run: (files) => {
+          const f = findFile(files, "browser") as { source: string };
+          f.source = "installed-package";
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-SOURCE-WRONG", "browser", null)).toBe(true),
+      },
+      {
+        name: "stale manifestSha256 on file",
+        run: (files) => {
+          const f = findFile(files, "sdk-seller") as { manifestSha256: string };
+          f.manifestSha256 = "b".repeat(64);
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-MANIFEST-MISMATCH", "sdk-seller", null)).toBe(true),
+      },
+      {
+        name: "stale contractSha256 on sdk file",
+        run: (files) => {
+          const f = findFile(files, "sdk-client") as { contractSha256: string };
+          f.contractSha256 = "c".repeat(64);
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-CONTRACT-MISMATCH", "sdk-client", null)).toBe(true),
+      },
+      {
+        name: "stale non-null contractSha256 on directory file",
+        run: (files) => {
+          const f = findFile(files, "directory") as { contractSha256: string | null };
+          f.contractSha256 = "d".repeat(64);
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-CONTRACT-MISMATCH", "directory", null)).toBe(true),
+      },
+      {
+        name: "wrong directoryCommit in join mode",
+        run: (files) => {
+          const f = findFile(files, "directory") as { artifacts: Record<string, string> };
+          f.artifacts.directoryCommit = "f".repeat(40);
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-DIRECTORY-COMMIT-MISMATCH", "directory", null)).toBe(true),
+      },
+      {
+        name: "stale exampleSha256 on row",
+        run: (files) => {
+          mutateRow(files, "sdk-wire", "bytes.raw/unknown-and-proto-kept", { exampleSha256: "e".repeat(64) });
+          return files;
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-EXAMPLE-HASH-MISMATCH", "sdk-wire", "bytes.raw/unknown-and-proto-kept")).toBe(true),
+      },
+    ];
+
+    expect(cases.length).toBeGreaterThanOrEqual(20);
+    for (const tc of cases) {
+      const mutated = tc.run(cloneFiles(base));
+      const report = compareConsumerResults(mutated);
+      expect(report.ok, tc.name).toBe(false);
+      tc.check(report.problems, report);
+    }
+  });
+
+  it("refuses authority tampering, incomplete oracles and caller overrides before comparing rows", () => {
+    const rules = allRuleNames();
+    const examples = allSharedExamples();
+    const coverageMap = buildCoverageMap(examples);
+    const validManifest = readManifest().examplesSha256;
+
+    expect(() => (compareConsumerResults as (...a: unknown[]) => unknown)()).toThrow(TypeError);
+    expect(() => (compareConsumerResults as (...a: unknown[]) => unknown)([], {})).toThrow("CROSS-AUTHORITY-OVERRIDE");
+    expect(() => compareConsumerResults({ files: [], phase1UnsupportedCases: [] } as unknown as unknown[])).toThrow("CROSS-AUTHORITY-OVERRIDE");
+    expect(() => (compareFixtureResults as (...a: unknown[]) => unknown)([], {})).toThrow("CROSS-AUTHORITY-OVERRIDE");
+
+    const okAuth = verifyAuthority({ manifestSha256: validManifest, rules, examples, coverageMap });
+    expect(okAuth.issues).toEqual([]);
+
+    const badManifest = verifyAuthority({ manifestSha256: "a".repeat(64), rules, examples, coverageMap });
+    expect(hasProblem(badManifest.issues, "CROSS-MANIFEST-MISMATCH")).toBe(true);
+
+    const shortRules = rules.filter((r) => r !== "account.spelling");
+    const badRules = verifyAuthority({ manifestSha256: validManifest, rules: shortRules, examples, coverageMap });
+    expect(hasProblem(badRules.issues, "CROSS-MANIFEST-COUNT-MISMATCH")).toBe(true);
+
+    const shortExamples = examples.slice(0, examples.length - 1);
+    const badCount = verifyAuthority({ manifestSha256: validManifest, rules, examples: shortExamples, coverageMap });
+    expect(hasProblem(badCount.issues, "CROSS-MANIFEST-COUNT-MISMATCH")).toBe(true);
+
+    const missingCoverage = { ...coverageMap } as Record<string, readonly ProducerId[]>;
+    delete missingCoverage["bytes.raw/unknown-and-proto-kept"];
+    const badMissingCov = verifyAuthority({ manifestSha256: validManifest, rules, examples, coverageMap: missingCoverage });
+    expect(hasProblem(badMissingCov.issues, "CROSS-COVERAGE-MISMATCH", null, "bytes.raw/unknown-and-proto-kept")).toBe(true);
+
+    const tamperedCoverage = { ...coverageMap, "prompt.approval/valid": ["sdk-wire"] as const };
+    expect(coverageDigest(tamperedCoverage)).not.toBe(PINNED_COVERAGE_SHA256);
+    const badPin = verifyAuthority({ manifestSha256: validManifest, rules, examples, coverageMap: tamperedCoverage });
+    expect(hasProblem(badPin.issues, "CROSS-COVERAGE-PIN-MISMATCH")).toBe(true);
+
+    const strippedCause = examples.map((ex) => (
+      ex.id === "bytes.raw/duplicate-member-escaped" ? { ...ex, cause: undefined } : ex
+    ));
+    const badCause = verifyAuthority({ manifestSha256: validManifest, rules, examples: strippedCause, coverageMap });
+    expect(hasProblem(badCause.issues, "CROSS-ORACLE-INCOMPLETE", null, "bytes.raw/duplicate-member-escaped")).toBe(true);
+
+    const strippedWant = examples.map((ex) => (
+      ex.id === "bytes.raw/unknown-and-proto-kept" ? { ...ex, want: undefined } : ex
+    ));
+    const badWant = verifyAuthority({ manifestSha256: validManifest, rules, examples: strippedWant, coverageMap });
+    expect(hasProblem(badWant.issues, "CROSS-ORACLE-INCOMPLETE", null, "bytes.raw/unknown-and-proto-kept")).toBe(true);
+
+    expect(Object.keys(RULE_COVERAGE_TABLE)).toHaveLength(PINNED_COUNTS.ingressRules);
+    expect(PINNED_NON_INGRESS_RULES).toHaveLength(PINNED_COUNTS.nonIngressRules);
+    expect(NON_INGRESS_SET.has("account.spelling")).toBe(false);
+  });
+
+  it("writes result files silently when unset, atomically when set, and enforces size and utf8 bounds", () => {
+    const dir = makeTempDir();
+    try {
+      const sample = findFile(buildPassingFiles(false), "cli-core");
+      expect(resultsDir({})).toBeNull();
+      expect(resultRun("cli-core", {})).toBeNull();
+      expect(writeResultFile(sample, { env: {} })).toBeNull();
+      expect(readdirSync(dir)).toEqual([]);
+
+      expect(() => checkResultRows("cli-core", [{ consumer: "cli-core", caseId: "x", ok: false }])).toThrow("CROSS-ROW-INVALID");
+      expect(() => checkResultRows("cli-core", [sample.rows[0]!, sample.rows[0]!])).toThrow("CROSS-ROW-DUPLICATE");
+      expect(() => writeResultFile({ directoryCommit: PINNED_DIRECTORY_COMMIT, manifestSha256: PINNED_MANIFEST_SHA256, rows: [] } as unknown as ResultFile, { env: {} })).toThrow("CROSS-FILE-INVALID");
+      expect(() => resultFilePath("", "cli-core")).toThrow("CROSS-FILE-INVALID");
+      expect(() => resultFilePath(dir, SECRET_MARKER as unknown as ProducerId)).toThrow("CROSS-PRODUCER-UNKNOWN");
+
+      const runEnv = {
+        [RESULTS_DIR_ENV]: dir,
+        [RESULT_RUN_ENV]: JSON.stringify({
+          packageRoot: "file:///tmp/pkg/",
+          contractSha256: PINNED_CONTRACT_SHA256,
+          artifacts: { "@kynesyslabs/dacs": "a".repeat(64) },
+        }),
+      };
+      const info = resultRun("cli-core", runEnv);
+      expect(info?.packageRoot).toBe("file:///tmp/pkg/");
+      expect(() => resultRun("cli-core", { [RESULTS_DIR_ENV]: dir, [RESULT_RUN_ENV]: "{" })).toThrow("CROSS-FILE-INVALID");
+
+      const written = writeResultFile(sample, { dir });
+      expect(written).toBe(resultFilePath(dir, "cli-core"));
+      expect(readdirSync(dir)).toEqual(["cli-core.json"]);
+      expect(readResultFile(written!)).toEqual(sample);
+
+      const bigRow: ResultRow = {
+        consumer: "cli-core",
+        caseId: "x".repeat(MAX_RESULT_FILE_BYTES),
+        exampleSha256: "a".repeat(64),
+        outcome: "refused",
+        cause: "invalid",
+        canonicalSha256: null,
+        calls: [],
+      };
+      expect(() => writeResultFile({ ...sample, rows: [bigRow] }, { dir })).toThrow("CROSS-FILE-TOO-LARGE");
+
+      const bigPath = join(dir, "oversized.json");
+      writeFileSync(bigPath, Buffer.alloc(MAX_RESULT_FILE_BYTES + 1, 0x20));
+      expect(() => readResultFile(bigPath)).toThrow("CROSS-FILE-TOO-LARGE");
+
+      const badUtf8Path = join(dir, "bad-utf8.json");
+      writeFileSync(badUtf8Path, Buffer.from([0x22, 0xff, 0x22]));
+      expect(() => readResultFile(badUtf8Path)).toThrow("CROSS-FILE-INVALID");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
