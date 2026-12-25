@@ -671,6 +671,16 @@ test('a Listing detail has no check of trust-source member names', async () => {
   assert.deepEqual(nestedRead.extra, { trusted_node: 'TEST' });
 });
 
+function stableJsonValue(value) {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return JSON.stringify(value);
+  if (typeof value === 'number') return Number.isFinite(value) ? (Object.is(value, -0) ? '-0' : String(value)) : 'null';
+  if (Array.isArray(value)) return `[${value.map(stableJsonValue).join(',')}]`;
+  if (typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${stableJsonValue(value[k])}`).join(',')}}`;
+  }
+  return 'null';
+}
+
 function expectedDigestOf(item) {
   const want = item.want;
   if (!want || typeof want !== 'object' || Array.isArray(want)) return null;
@@ -682,6 +692,9 @@ function expectedDigestOf(item) {
     return createHash('sha256').update(Buffer.from(want.signedBytesHex, 'hex')).digest('hex');
   }
   if (typeof want.recordHash === 'string' && HEX64.test(want.recordHash)) return want.recordHash;
+  if (Object.keys(want).length > 0) {
+    return createHash('sha256').update(stableJsonValue(want), 'utf8').digest('hex');
+  }
   return null;
 }
 

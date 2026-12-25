@@ -62,6 +62,17 @@ const OFF_SET = new Set(PHASE1_OFF_CASES);
 const allRuleNames = (): string[] => Object.keys(readRules());
 const allSharedExamples = (): OracleExample[] => allRuleNames().flatMap((rule) => readRuleExamples(rule));
 
+function stableJson(v: unknown): string {
+  if (v === null || typeof v === "boolean" || typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "number") return Number.isFinite(v) ? (Object.is(v, -0) ? "-0" : String(v)) : "null";
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  if (typeof v === "object") {
+    const rec = v as Record<string, unknown>;
+    return `{${Object.keys(rec).sort().map((k) => `${JSON.stringify(k)}:${stableJson(rec[k])}`).join(",")}}`;
+  }
+  return "null";
+}
+
 function deriveCanonicalSha256(ex: OracleExample): string | null {
   const w = ex.want;
   if (!w || typeof w !== "object" || Array.isArray(w)) return null;
@@ -73,8 +84,43 @@ function deriveCanonicalSha256(ex: OracleExample): string | null {
     return createHash("sha256").update(Buffer.from(w.signedBytesHex, "hex")).digest("hex");
   }
   if (typeof w.recordHash === "string" && HEX64.test(w.recordHash)) return w.recordHash;
+  if (Object.keys(w).length > 0) {
+    return createHash("sha256").update(stableJson(w), "utf8").digest("hex");
+  }
   return null;
 }
+
+const NON_BYTE_OPPOSITE_ANSWERS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  "account.spelling/canonical-valid": { valid: false },
+  "account.spelling/length-63": { valid: true },
+  "account.spelling/length-65": { valid: true },
+  "account.spelling/missing-0x": { valid: true },
+  "account.spelling/uppercase-hex": { valid: true },
+  "amount.units/exact-precision": { units: "2" },
+  "amount.write/canonicalize-valid": { canonical: "1.50" },
+  "claim.canonical/same-identity-ignores-params": { sameIdentity: false },
+  "claim.demos-agent/demos-address-not-alias": { aliasesDemosAgentDid: true, schemeStatus: "unknown" },
+  "claim.unknown/verbatim-text": { schemeStatus: "known" },
+  "profile.act/paid-buyer-sign-request": { allowed: false },
+  "profile.act/paid-seller-claim-receipt": { allowed: false },
+  "profile.act/read-back-seller-read-back": { allowed: false },
+  "profile.job/expectation-without-admitted-at": { scope: "read-back" },
+  "profile.job/job-saved-false-with-saved": { scope: "finish-paid" },
+  "profile.job/job-saved-undefined-with-saved": { scope: "finish-paid" },
+  "profile.job/new-unpaid-admit": { scope: "read-back" },
+  "profile.job/not-known-read-back": { scope: "finish-paid" },
+  "profile.job/paid-finish-paid": { scope: "read-back" },
+  "profile.job/payment-other-job-proof": { scope: "finish-paid" },
+  "profile.job/payment-other-job-started": { scope: "finish-paid" },
+  "profile.job/payment-other-job-started-with-proof": { scope: "finish-paid" },
+  "profile.job/proof-short-hash-63": { scope: "finish-paid" },
+  "profile.job/proof-without-start": { scope: "finish-paid" },
+  "profile.job/seller-new-unpaid-admit": { scope: "read-back" },
+  "profile.peer/noncanonical-outer-exact-modules": { scope: "read-back" },
+  "sign.value/canonical-base64url": { byteLength: 63, charLength: 85 },
+  "sign.value/ecdsa-secp256k1-value-96": { byteLength: 73, charLength: 98 },
+  "sign.value/sr1-aggregate-long-value": { byteLength: 191, charLength: 255 },
+};
 
 function buildValidRow(producer: ProducerId, ex: OracleExample): ResultRow {
   const exSha = exampleHash(ex);
@@ -261,6 +307,45 @@ describe("cross-consumer result comparator", () => {
     expect(acceptedJsonObject).toBeDefined();
     expect(map["bytes.raw/unknown-and-proto-kept"]).toContain("directory-client");
     expect(map["bytes.raw/duplicate-member-escaped"]).toContain("directory-hint");
+    expect(Object.keys(NO_CANONICAL_OUTPUT_CASES)).toHaveLength(19);
+    expect(Object.keys(NON_BYTE_OPPOSITE_ANSWERS)).toHaveLength(29);
+  });
+
+  it("refuses the opposite answer or null for every accepted non-byte example that carries want", () => {
+    const examples = allSharedExamples();
+    const byId = new Map(examples.map((e) => [e.id, e]));
+    const coverageMap = buildCoverageMap(examples);
+    const base = buildPassingFiles(true);
+    const expectedIds = Object.keys(NON_BYTE_OPPOSITE_ANSWERS).sort();
+
+    for (const caseId of expectedIds) {
+      const ex = byId.get(caseId);
+      expect(ex, caseId).toBeDefined();
+      expect(Object.prototype.hasOwnProperty.call(NO_CANONICAL_OUTPUT_CASES, caseId), caseId).toBe(false);
+      const wrongAnswer = NON_BYTE_OPPOSITE_ANSWERS[caseId]!;
+      const wrongHash = createHash("sha256").update(stableJson(wrongAnswer), "utf8").digest("hex");
+      const rightHash = deriveCanonicalSha256(ex!);
+      expect(rightHash, caseId).not.toBeNull();
+      expect(wrongHash, caseId).not.toBe(rightHash);
+
+      const runners = coverageMap[caseId]!;
+      const mutatedOpposite = cloneFiles(base);
+      mutateRow(mutatedOpposite, runners[0]!, caseId, { canonicalSha256: wrongHash });
+      const oppReport = compareConsumerResults(mutatedOpposite);
+      expect(oppReport.ok, `${caseId} opposite`).toBe(false);
+      expect(hasProblem(oppReport.problems, "CROSS-ORACLE-MISMATCH", runners[0]!, caseId), `${caseId} opposite oracle`).toBe(true);
+      if (runners.length > 1) {
+        expect(hasProblem(oppReport.problems, "CROSS-CONSUMER-DISAGREEMENT", null, caseId), `${caseId} opposite disagree`).toBe(true);
+      }
+
+      const mutatedNull = cloneFiles(base);
+      mutateAllRunners(mutatedNull, caseId, { canonicalSha256: null });
+      const nullReport = compareConsumerResults(mutatedNull);
+      expect(nullReport.ok, `${caseId} null`).toBe(false);
+      for (const p of runners) {
+        expect(hasProblem(nullReport.problems, "CROSS-ORACLE-MISMATCH", p, caseId), `${caseId} null ${p}`).toBe(true);
+      }
+    }
   });
 
   it("refuses every wrong-file case including shared wrong answers and unknown text without echoing it", () => {

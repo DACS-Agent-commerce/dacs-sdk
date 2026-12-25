@@ -26,7 +26,7 @@ export const PINNED_COUNTS = Object.freeze({
   nonIngressExamples: 102,
 });
 export const PINNED_MANIFEST_SHA256 = "c80a276e3fc0ec933ef990b68cef9744199d782cb7256747ab1134bf75ff3e66";
-export const PINNED_COVERAGE_SHA256 = "04ee11c7ca8922589ee0f0f3b48249e51b18968ebb623682fc616f5013566aa4";
+export const PINNED_COVERAGE_SHA256 = "5b9f41d60e699466bcf630499e86340b36fcf6ce91152a6289543c077d74b8b9";
 export const PINNED_CONTRACT_SHA256 = "886c141eaae661eeedb5d6940ae92c7304e63be5683363e4ca22acc0e6bb4804";
 export const PINNED_DIRECTORY_COMMIT = "0000000000000000000000000000000000000000";
 
@@ -89,13 +89,8 @@ export const PHASE1_OFF_CLAIM_CASES = Object.freeze([
 ]);
 export const PHASE1_OFF_CASES = Object.freeze([...PHASE1_OFF_SIGNING_CASES, ...PHASE1_OFF_CLAIM_CASES]);
 
-// Accepted ingress examples with no canonical output bytes (exact example id -> reason).
+// Accepted ingress examples with no expected answer beyond acceptance (exact example id -> reason).
 export const NO_CANONICAL_OUTPUT_CASES = Object.freeze({
-  "account.spelling/canonical-valid": "boolean spelling predicate with no canonical output bytes",
-  "account.spelling/length-63": "boolean spelling predicate with no canonical output bytes",
-  "account.spelling/length-65": "boolean spelling predicate with no canonical output bytes",
-  "account.spelling/missing-0x": "boolean spelling predicate with no canonical output bytes",
-  "account.spelling/uppercase-hex": "boolean spelling predicate with no canonical output bytes",
   "address.logical/commit-valid": "acceptance check with no canonical output bytes",
   "address.logical/listing-valid": "acceptance check with no canonical output bytes",
   "address.logical/payment-valid": "acceptance check with no canonical output bytes",
@@ -103,8 +98,6 @@ export const NO_CANONICAL_OUTPUT_CASES = Object.freeze({
   "amount.read/canonical-tiny": "decimal admission check with no canonical output bytes",
   "amount.read/canonical-valid": "decimal admission check with no canonical output bytes",
   "amount.read/max-78-digits": "decimal admission check with no canonical output bytes",
-  "amount.units/exact-precision": "scalar units result with no canonical output bytes",
-  "amount.write/canonicalize-valid": "scalar decimal text result with no canonical output digest",
   "claim.canonical/demos-agent": "claim admission check with no canonical output bytes",
   "claim.canonical/domain-253-chars": "claim admission check with no canonical output bytes",
   "claim.canonical/domain-ascii": "claim admission check with no canonical output bytes",
@@ -112,33 +105,11 @@ export const NO_CANONICAL_OUTPUT_CASES = Object.freeze({
   "claim.canonical/erc8004": "claim admission check with no canonical output bytes",
   "claim.canonical/params-canonical": "claim admission check with no canonical output bytes",
   "claim.canonical/params-encoded-colon": "claim admission check with no canonical output bytes",
-  "claim.canonical/same-identity-ignores-params": "boolean identity equality check with no canonical output bytes",
-  "claim.demos-agent/demos-address-not-alias": "claim status predicate with no canonical output bytes",
-  "claim.unknown/verbatim-text": "claim status predicate with no canonical output bytes",
   "directory.row/active-valid": "row admission decision with no canonical output bytes",
   "job.id/canonical": "job identifier admission check with no canonical output bytes",
   "job.id/highest": "job identifier admission check with no canonical output bytes",
   "job.id/lowest": "job identifier admission check with no canonical output bytes",
-  "profile.act/paid-buyer-sign-request": "boolean act decision with no canonical output bytes",
-  "profile.act/paid-seller-claim-receipt": "boolean act decision with no canonical output bytes",
-  "profile.act/read-back-seller-read-back": "boolean act decision with no canonical output bytes",
-  "profile.job/expectation-without-admitted-at": "scope decision with no canonical output bytes",
-  "profile.job/job-saved-false-with-saved": "scope decision with no canonical output bytes",
-  "profile.job/job-saved-undefined-with-saved": "scope decision with no canonical output bytes",
-  "profile.job/new-unpaid-admit": "scope decision with no canonical output bytes",
-  "profile.job/not-known-read-back": "scope decision with no canonical output bytes",
-  "profile.job/paid-finish-paid": "scope decision with no canonical output bytes",
-  "profile.job/payment-other-job-proof": "scope decision with no canonical output bytes",
-  "profile.job/payment-other-job-started": "scope decision with no canonical output bytes",
-  "profile.job/payment-other-job-started-with-proof": "scope decision with no canonical output bytes",
-  "profile.job/proof-short-hash-63": "scope decision with no canonical output bytes",
-  "profile.job/proof-without-start": "scope decision with no canonical output bytes",
-  "profile.job/seller-new-unpaid-admit": "scope decision with no canonical output bytes",
-  "profile.peer/noncanonical-outer-exact-modules": "scope decision with no canonical output bytes",
   "prompt.approval/valid": "approval prompt decision with no canonical output bytes",
-  "sign.value/canonical-base64url": "signature spelling and length check with no canonical output bytes",
-  "sign.value/ecdsa-secp256k1-value-96": "signature spelling and length check with no canonical output bytes",
-  "sign.value/sr1-aggregate-long-value": "signature spelling and length check with no canonical output bytes",
 });
 
 // Refused ingress examples with no closed contract cause (empty while every refused case carries one).
@@ -234,6 +205,9 @@ const expectedCanonicalSha256 = (ex) => {
     return createHash("sha256").update(Buffer.from(w.signedBytesHex, "hex")).digest("hex");
   }
   if (isHex64(w.recordHash)) return w.recordHash;
+  if (Object.keys(w).length > 0) {
+    return createHash("sha256").update(stableJson(w), "utf8").digest("hex");
+  }
   return null;
 };
 
