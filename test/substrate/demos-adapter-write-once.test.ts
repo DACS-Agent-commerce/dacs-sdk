@@ -13,6 +13,7 @@ import {
 } from "../../src/substrate/index.js";
 import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
 import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
 const SIGNER = createTestEd25519Signer();
 const WALLET = SIGNER.address;
@@ -86,7 +87,9 @@ async function startNode(
               data: { valid: true, transaction: { hash: content.data.hash } },
             },
           }
-        : key === "nodeCall:getTransactionStatus"
+        : key === "execute:broadcastTx"
+          ? nodeBroadcastAnswer(content.data.response.data.transaction.hash)
+          : key === "nodeCall:getTransactionStatus"
           ? { result: 200, response: { state: "included", blockNumber: 42 } }
           : key === "nodeCall:getChainIdentity"
             ? {

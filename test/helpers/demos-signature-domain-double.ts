@@ -11,6 +11,7 @@ import {
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
 import { createPayDemRail, type PayDemPreparedTransfer } from "../../src/rails/payDem.js";
+import { nodeBroadcastAnswer } from "./node-transaction-answer.mjs";
 
 export const INACTIVE_NETWORK_INFO = Object.freeze({
   forks: {
@@ -302,7 +303,7 @@ export class SignatureDomainNodeDouble {
           signature: tx.signature,
           blockNumber: this.nextBlock,
         });
-        return { result: 200, response: JSON.stringify({ hash: tx.hash }) };
+        return nodeBroadcastAnswer(tx.hash);
       }
       return { result: 200, response: "{}" };
     }

@@ -903,7 +903,7 @@ test('a prepared-only purchase reads back through the real passive service with 
 });
 
 test('the composed buyer paid wallet signs and sends one exactly agreed native transfer', async (t) => {
-  const { buildNativeTransferPayload } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
+  const { buildNativeTransferPayload, payloadHash } = await import('../../packages/dacs-client/src/dacs/wallet-transactions.mjs');
   const world = await composedBuyer(t);
   const transfer = () => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: world.buyer.walletAddress, to: PAYEE, amountOs: PRICE_OS,
     nonce: world.node.nonce + 1, timestamp: T0, encoding: 'os-string' })] });
@@ -911,10 +911,27 @@ test('the composed buyer paid wallet signs and sends one exactly agreed native t
   assert.equal((await world.buyer.wallet.request(transfer(), { agreedAmountOs: '1' })).error.code, 'paid_amount_mismatch');
   assert.equal(world.terminal.prompts.length, 0, 'a mismatched amount prompts for nothing');
   const before = signedOrSent(world.node);
-  const sent = await world.buyer.wallet.request(transfer(), { agreedAmountOs: PRICE_OS });
+  const missing = await world.buyer.wallet.request(transfer(), { agreedAmountOs: PRICE_OS });
+  assert.equal(missing.success, false, JSON.stringify(missing));
+  assert.equal(missing.error.code, 'approval_unreadable');
+  assert.deepEqual(signedOrSent(world.node), before);
+  const request = transfer(), payload = request.params[0], expiresAt = new Date(T0 + 3_600_000).toISOString(), at = new Date(T0).toISOString();
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'));
+  db.exec('PRAGMA synchronous = EXTRA');
+  db.prepare('INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)')
+    .run(world.buyer.accountId, 'local-wallet', world.buyer.walletAddress, at);
+  db.prepare(`INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
+      handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
+    VALUES (?, ?, 'purchase', 'TEST-pay-key', 'TEST-pay-req', 'payment_handoff', NULL, ?, 'TEST-pay-terms', '{}', 'TEST-pay-tok', ?, ?, ?, ?, NULL)`)
+    .run(SEED_OPERATION_ID, world.buyer.accountId, JSON.stringify({ approvalExpiresAt: expiresAt }), expiresAt, at, at, expiresAt);
+  db.prepare(`INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at)
+    VALUES (?, 'dem-transfer', 'testnet', ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(SEED_OPERATION_ID, world.buyer.walletAddress, world.node.nonce, world.node.nonce + 1, PAYEE, PRICE_OS, JSON.stringify(payload), payloadHash(payload), at);
+  db.close();
+  const sent = await world.buyer.wallet.request(request, { agreedAmountOs: PRICE_OS });
   assert.equal(sent.success, true, JSON.stringify(sent));
-  assert.equal(world.terminal.prompts.length, 1);
-  assert.match(world.terminal.prompts[0], /APPROVE [0-9a-f]{64}/);
+  assert.equal(world.terminal.prompts.length, 2);
+  assert.match(world.terminal.prompts[1], /APPROVE [0-9a-f]{64}/);
   assert.deepEqual(signedOrSent(world.node), { executes: before.executes + 2, broadcasts: before.broadcasts + 1, confirms: before.confirms + 1 });
   assert.equal(world.node.broadcasts.at(-1).content.amount, PRICE_OS);
   assert.equal(world.buyer.wallet.isLocked(), false);

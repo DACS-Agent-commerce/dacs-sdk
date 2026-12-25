@@ -3,7 +3,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, openS
 import { isAbsolute, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { admitRawJson } from "@kynesyslabs/dacs";
+import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs";
 import { assertTp1Binding, TP1_APPROVED_IDENTITY_RECORD, TP1_CAPABILITIES } from "@kynesyslabs/dacs/wire";
 import {
   BUYER_HOST_TRANSPORT_AUTHORITY, PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createBuyerHostInputs,
@@ -152,8 +152,60 @@ function deliveryFor(inputs, session, walletAgreement, listing) {
     reconcile: readDelivery, read: readDelivery, verifyReceipt: receipts.verifyReceipt });
 }
 
-function paidAdapters({ session, owner, approval, stopped }) {
+function parseSavedIso(value) {
+  const ms = Date.parse(value);
+  return typeof value === "string" && Number.isSafeInteger(ms) && new Date(ms).toISOString() === value ? ms : null;
+}
+
+const isSavedEpoch = value => Number.isSafeInteger(value) && value > 0;
+
+// Checks synchronously before a payment signature that the purchase's saved payment time and seller session are still open.
+function createPaymentWindowCheck({ db, now }) {
+  const select = db.prepare(`SELECT o.terms, o.state, o.expires_at FROM write_coordinates w
+    JOIN operations o ON o.id = w.operation_id
+    WHERE w.kind = 'dem-transfer' AND w.payload_hash = ? AND o.kind = 'purchase' LIMIT 2`);
+  return function assertPaymentWindowOpen(payload) {
+    let rows, terms, state;
+    try { rows = select.all(sha256Hex(canonicalize(payload))); } catch (cause) { refuse("approval_unreadable", cause); }
+    if (rows.length !== 1) refuse("approval_unreadable");
+    try { terms = JSON.parse(rows[0].terms); state = JSON.parse(rows[0].state); } catch (cause) { refuse("approval_unreadable", cause); }
+    if (!record(terms) || !record(state)) refuse("approval_unreadable");
+    const currentDeadline = parseSavedIso(rows[0].expires_at), originalDeadline = parseSavedIso(terms.approvalExpiresAt);
+    if (currentDeadline === null || originalDeadline === null) refuse("approval_unreadable");
+    const protocol = record(state.protocol) ? state.protocol : null;
+    if (state.protocol !== undefined && protocol === null) refuse("approval_unreadable");
+    const paymentLimits = [currentDeadline, originalDeadline];
+    const snapshot = protocol?.sessionBegin?.approvalSnapshot;
+    if (snapshot !== undefined) {
+      if (!record(snapshot) || ![snapshot.originalDeadline, snapshot.currentDeadline, snapshot.expiresAt].every(isSavedEpoch)) {
+        refuse("approval_unreadable");
+      }
+      paymentLimits.push(snapshot.originalDeadline, snapshot.currentDeadline);
+    }
+    if (protocol?.agreement !== undefined) {
+      const termsDeadline = protocol.agreement?.terms?.deadline, artifactDeadline = protocol.agreement?.artifact?.terms?.deadline;
+      if (!record(protocol.agreement) || !isSavedEpoch(termsDeadline) || !isSavedEpoch(artifactDeadline)) refuse("approval_unreadable");
+      paymentLimits.push(termsDeadline, artifactDeadline);
+    }
+    const delegated = Boolean(terms.protocol?.sellerTransport?.delegation)
+      || protocol?.sessionBegin !== undefined || protocol?.sessionDelegation !== undefined || protocol?.sessionCommandCapability !== undefined;
+    let sessionLimit = null;
+    if (delegated) {
+      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt, protocol?.sessionCommandCapability?.expiresAt];
+      if (snapshot !== undefined) limits.push(snapshot.expiresAt);
+      if (!limits.every(isSavedEpoch)) refuse("approval_unreadable");
+      sessionLimit = Math.min(...limits);
+    }
+    const time = typeof now === "function" ? now() : NaN;
+    if (!isSavedEpoch(time)) refuse("approval_unreadable");
+    if (time >= Math.min(...paymentLimits)) refuse("payment_window_elapsed");
+    if (sessionLimit !== null && time >= sessionLimit) refuse("session_key_expired");
+  };
+}
+
+function paidAdapters({ session, owner, approval, stopped, db }) {
   const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
+  const assertPaymentWindowOpen = createPaymentWindowCheck({ db, now: Date.now });
   // The purchase gives each paid write its own limit. The authorizer refuses a missing or unusable one before it asks the wallet,
   // and the pass of a permit takes the limit that permit was approved with.
   const limits = new WeakMap();
@@ -169,21 +221,24 @@ function paidAdapters({ session, owner, approval, stopped }) {
     await assertTp1Binding(session.binding, owner.currentLocal());
     signal.throwIfAborted();
   }
-  async function sendInPass(view, args) {
+  async function sendInPass(view, args, payment) {
     const feeCeilingOs = limits.get(args[1].paidApproval);
     if (feeCeilingOs === undefined) refuse("paid_write_limit_missing");
+    const request = args[0];
+    const synchronousChecks = payment && request?.params?.[0]?.content?.type === "native"
+      ? [({ phase }) => { if (phase === "sign") assertPaymentWindowOpen(request.params[0]); }] : [];
     const fence = await owner.acquireConnectionFence();
     try {
       const pass = session.effectPass({ fence, context: passContext(), deadline: Date.now() + PAID_PASS_WINDOW_MS,
-        refreshAuthority, finalStop: stopped, synchronousChecks: [], feeCeilingOs });
+        refreshAuthority, finalStop: stopped, synchronousChecks, feeCeilingOs });
       return await session.runInEffectPass(pass, () => view.request(...args));
     } finally { fence.release(); }
   }
-  const paidView = view => Object.freeze({ ...view, request(...args) {
-    return args[0]?.method === "sendTransaction" && args[1]?.paidApproval ? sendInPass(view, args) : view.request(...args);
+  const paidView = (view, payment) => Object.freeze({ ...view, request(...args) {
+    return args[0]?.method === "sendTransaction" && args[1]?.paidApproval ? sendInPass(view, args, payment) : view.request(...args);
   } });
-  const walletFactoryForBridge = options => paidView(session.walletFactory(options));
-  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletForCall: paidView(session.wallet) };
+  const walletFactoryForBridge = options => paidView(session.walletFactory(options), false);
+  return { authorizeForCall, obtainPaidWritePermit, walletFactoryForBridge, walletForCall: paidView(session.wallet, true) };
 }
 
 async function dispose(closers) {
@@ -244,7 +299,7 @@ export async function composeBuyer({ configPath, input, approval, stopped }) {
     if (typeof inputs.close === "function") own(inputs);
     const keys = Reflect.ownKeys(inputs);
     if (keys.length !== PROTOCOL_INPUT_KEYS.length || keys.some((key, index) => key !== PROTOCOL_INPUT_KEYS[index])) refuse("driver_input_missing");
-    const adapters = paidAdapters({ session, owner, approval, stopped });
+    const adapters = paidAdapters({ session, owner, approval, stopped, db });
     const admission = { binding: session.binding, currentLocal: owner.currentLocal };
     const feeChain = recordingChain(createDemosPublicChainReader({ rpcUrl: chainRpcOrigin, network: "testnet", pinnedIdentity }));
     const chain = recordingChain(inputs.sourceCapability.chainReader(), feeChain);
