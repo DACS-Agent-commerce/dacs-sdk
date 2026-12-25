@@ -16,6 +16,7 @@ import {
   type Profile,
   type ProfilePolicy,
 } from "../../../src/ingress/v1/profile/policy.js";
+import { PHASE1_PROFILE_REVISION as EVIDENCE_PHASE1_PROFILE_REVISION } from "../../../src/substrate/evidence/types.js";
 import { DACS_STANDARD_PIN } from "../../../src/version.js";
 import {
   TESTNET_PROFILE_TP1,
@@ -282,6 +283,16 @@ describe("profile policy", () => {
     expect(versionReason(Object.assign(Object.create({ modules: NEW_MODULES }), { revision: "R2" }), NEW_PROFILE, TWO_VERSION_POLICY)).toBe(
       missingList,
     );
+  });
+
+  it("ties ingress and evidence PHASE1_PROFILE_REVISION definitions", () => {
+    const profileRevision: string = PHASE1_PROFILE_REVISION;
+    const evidenceRevision: string | null = EVIDENCE_PHASE1_PROFILE_REVISION;
+    if (profileRevision.startsWith("PLACEHOLDER-")) {
+      expect(evidenceRevision).toBeNull();
+    } else {
+      expect(evidenceRevision).toBe(profileRevision);
+    }
   });
 
   it("keeps policy.ts free of store, clock, network, environment, and wire dependencies", () => {
