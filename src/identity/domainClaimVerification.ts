@@ -138,6 +138,8 @@ export interface VerifyDemosGcrDomainDeps
   /** Authenticated recipe default; this verifier only narrows the window. */
   recipeDefaultMaxAgeSec: number;
   evaluatedAt: number;
+  /** Optional canonical `domain:<host>` claim to verify in a multi-claim bundle. */
+  selectedClaim?: string;
   /**
    * Authenticate the native transaction, finalized block, record, writer and
    * consensus validation profile addressed by the bundle metadata.
@@ -647,6 +649,30 @@ function registrationProofValid(
   }
 }
 
+function semanticDomainClaimOf(ref: string): string | null {
+  if (ref.startsWith("domain:")) {
+    const host = ref.slice("domain:".length);
+    const canonical = isCanonicalDomainHostname(host)
+      ? host
+      : canonicalizeNativeDomainHostname(host);
+    return canonical === null ? null : `domain:${canonical}`;
+  }
+  if (ref.startsWith("web2:domain:")) {
+    const canonical = canonicalizeNativeDomainHostname(
+      ref.slice("web2:domain:".length),
+    );
+    return canonical === null ? null : `domain:${canonical}`;
+  }
+  if (/^(?:domain|web2:domain):/i.test(ref)) {
+    const colon = ref.toLowerCase().startsWith("web2:domain:")
+      ? "web2:domain:".length
+      : "domain:".length;
+    const canonical = canonicalizeNativeDomainHostname(ref.slice(colon));
+    return canonical === null ? null : `domain:${canonical}`;
+  }
+  return null;
+}
+
 /**
  * DACS-1 DCR-1..DCR-8 plus DACS-2 DGCR-1..DGCR-6 verifier. It composes an
  * enclosing-artifact authenticator with authenticated native GCR resolution;
@@ -672,13 +698,33 @@ export async function verifyDemosGcrDomainClaims(
   const base = await readAuthenticatedDomainClaims(artifact, deps);
   if (base.verdict !== "pass") return withData(base);
   if (deps.evaluationScope === "semantic-claim-set") return withData(base);
-  if (base.semanticClaims.length !== 1) {
-    return sourceResult(
-      base,
-      "error",
-      "source-malformed",
-      "demos-gcr-domain verification requires exactly one semantic domain claim",
-    );
+  const hasSelection = deps.selectedClaim !== undefined;
+  let selectedClaim: string;
+  if (hasSelection) {
+    if (
+      typeof deps.selectedClaim !== "string" ||
+      !deps.selectedClaim.startsWith("domain:") ||
+      !isCanonicalDomainHostname(deps.selectedClaim.slice("domain:".length)) ||
+      !base.semanticClaims.includes(deps.selectedClaim)
+    ) {
+      return sourceResult(
+        base,
+        "error",
+        "source-malformed",
+        "selectedClaim does not name a canonical domain claim in the artifact",
+      );
+    }
+    selectedClaim = deps.selectedClaim;
+  } else {
+    if (base.semanticClaims.length !== 1) {
+      return sourceResult(
+        base,
+        "error",
+        "source-malformed",
+        "demos-gcr-domain verification requires exactly one semantic domain claim",
+      );
+    }
+    selectedClaim = base.semanticClaims[0]!;
   }
   if (
     !isSafeTimestamp(deps.evaluatedAt) ||
@@ -701,8 +747,46 @@ export async function verifyDemosGcrDomainClaims(
     );
   }
 
-  const firstClaim = artifact.claims[0]!;
-  const rawMetadata = firstClaim.metadata?.demosGcrDomain;
+  let targetClaim: DomainClaimArtifactLike["claims"][number];
+  if (hasSelection) {
+    const matches = artifact.claims.filter(
+      (claim) => semanticDomainClaimOf(claim.ref) === selectedClaim,
+    );
+    if (matches.length === 0) {
+      return sourceResult(
+        base,
+        "error",
+        "source-malformed",
+        "selectedClaim does not match a claim in the artifact",
+      );
+    }
+    const withMetadata = matches.filter(
+      (claim) => claim.metadata?.demosGcrDomain !== undefined,
+    );
+    if (withMetadata.length === 0) {
+      targetClaim = matches[0]!;
+    } else if (withMetadata.length === 1) {
+      targetClaim = withMetadata[0]!;
+    } else {
+      const firstMeta = withMetadata[0]!.metadata?.demosGcrDomain;
+      if (
+        withMetadata.some(
+          (claim) => !isDeepStrictEqual(claim.metadata?.demosGcrDomain, firstMeta),
+        )
+      ) {
+        return sourceResult(
+          base,
+          "fail",
+          "source-record-mismatch",
+          "matching domain claims carry conflicting GCR metadata",
+        );
+      }
+      targetClaim = withMetadata[0]!;
+    }
+  } else {
+    targetClaim = artifact.claims[0]!;
+  }
+  const rawMetadata = targetClaim.metadata?.demosGcrDomain;
   const metadata = parseMetadata(rawMetadata);
   if (metadata === null) {
     return sourceResult(
@@ -714,7 +798,7 @@ export async function verifyDemosGcrDomainClaims(
   }
   if (
     metadata.context !== "web2.domain" ||
-    base.semanticClaims[0] !== `domain:${metadata.hostname}` ||
+    selectedClaim !== `domain:${metadata.hostname}` ||
     metadata.proofUrl !==
       `https://${metadata.hostname}/.well-known/demos-cci.txt`
   ) {
