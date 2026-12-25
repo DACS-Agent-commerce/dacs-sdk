@@ -759,6 +759,7 @@ export const WEIGHTS = {
     "test/substrate/demos-adapter-write-once.test.ts": 7.7,
     "test/substrate/demos-write-journal-fs.test.ts": 4.8,
     "test/substrate/demos-write-outcome.test.ts": 9.1,
+    "test/substrate/evidence-wide-pool.test.ts": 5.9,
     "test/wire/admission.test.ts": 8.9,
     "test/wire/artifact-admission.test.ts": 2.2,
     "test/wire/authority.test.ts": 2.2,
