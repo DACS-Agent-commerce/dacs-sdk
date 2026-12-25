@@ -7,7 +7,7 @@ import { sha256Hex } from "../../src/canonical/hash.js";
 import { RawJsonAdmissionError } from "../../src/canonical/rawJson.js";
 import { SchemaError } from "../../src/internal/schema.js";
 import { TP1_APPROVED_CHAIN_IDENTITY } from "../../src/wire/node-endpoint.js";
-import { runFromReport } from "../conformance/acceptance/ledger.js";
+import { DUPLICATE_REPORT_ROW_WHY, runFromReport } from "../conformance/acceptance/ledger.js";
 import { readCatalog, readRun, type Catalog, type Run } from "../conformance/acceptance/trace.js";
 import {
   checkRunnerGate,
@@ -1517,7 +1517,7 @@ describe("joinHostEvidence", () => {
     });
   });
 
-  it("matches agreement-record cases by title across files and combines outcomes of duplicate titles", () => {
+  it("marks agreement-record cases unknown on duplicate report rows, passes the reason through joinHostEvidence, and keeps failed on failure", () => {
     const b = baseline({ includeAgreement: true, agreementGroup: "agreement-record" });
     const agrCase = b.catalog.cases.find((c) => c.id === "c-agreement")!;
     const ctx = {
@@ -1529,11 +1529,16 @@ describe("joinHostEvidence", () => {
       standIns: [],
       packages: [{ name: "@kynesyslabs/dacs", sha256: PKG_SHA_A }],
     };
+    const singlePassed = runFromReport(ctx, agrCase, [
+      { file: "a.test.ts", title: "c-agreement", outcome: "passed" },
+    ]);
+    expect(singlePassed.judged).toEqual({ result: "passed", why: "reported passed" });
+
     const bothPassed = runFromReport(ctx, agrCase, [
       { file: "a.test.ts", title: "c-agreement", outcome: "passed" },
       { file: "b.test.ts", title: "c-agreement", outcome: "passed" },
     ]);
-    expect(bothPassed.judged).toEqual({ result: "passed", why: "reported passed" });
+    expect(bothPassed.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
 
     const oneFailed = runFromReport(ctx, agrCase, [
       { file: "a.test.ts", title: "c-agreement", outcome: "passed" },
@@ -1545,6 +1550,25 @@ describe("joinHostEvidence", () => {
       { file: "a.test.ts", title: "c-agreement", outcome: "passed" },
       { file: "b.test.ts", title: "c-agreement", outcome: "skipped" },
     ]);
-    expect(oneSkipped.judged).toEqual({ result: "unknown", why: "skipped" });
+    expect(oneSkipped.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+
+    const dupRun = readRun(toBytes(bothPassed));
+    const webDup = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      selectedCases: ["c-web", "c-agreement"],
+      runDigests: [b.webRun.digest, dupRun.digest],
+      comparisonDigests: [b.webCmp.digest],
+    }));
+    const summary = joinHostEvidence(b.catalog, b.candidate, [webDup, b.stdioHost], [b.webRun, dupRun, b.stdioRun, b.prepRun], [b.webCmp, b.stdioCmp], []);
+    const webReport = summary.hostReports.find((r) => r.host === "http-browser");
+    expect(webReport).toMatchObject({
+      status: "incomplete",
+      reasons: ["incomplete-run", DUPLICATE_REPORT_ROW_WHY],
+    });
+    expect(webReport?.coverage?.lines.find((l) => l.case === "c-agreement")).toMatchObject({
+      result: "unknown",
+      why: DUPLICATE_REPORT_ROW_WHY,
+    });
+    expect(summary.complete).toBe(false);
   });
 });

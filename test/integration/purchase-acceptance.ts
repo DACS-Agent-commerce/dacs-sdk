@@ -5,6 +5,7 @@ import {
   array, hash, integer, literal, object, oneOf, optional, parse, refine, SchemaError, string, type Infer,
 } from "../../src/internal/schema.js";
 import { TP1_APPROVED_CHAIN_IDENTITY } from "../../src/wire/node-endpoint.js";
+import { DUPLICATE_REPORT_ROW_WHY } from "../conformance/acceptance/ledger.js";
 import { coverage, KINDS, type Catalog, type Coverage, type Run } from "../conformance/acceptance/trace.js";
 
 export const HOSTS = ["http-browser", "stdio", "seller", "node", "cli-generator", "directory-reader"] as const;
@@ -365,7 +366,10 @@ export function joinHostEvidence(
       const lines = hostCov.lines.filter((l) => l.case === cid && ev.owners.includes(l.by));
       if (lines.length === 0) { add("unowned-case"); continue; }
       if (lines.some((l) => l.result === "failed")) add("case-failed");
-      else if (caseState.get(cid) === "ready" && lines.some((l) => l.result !== "passed")) add("incomplete-run");
+      else if (caseState.get(cid) === "ready" && lines.some((l) => l.result !== "passed")) {
+        add("incomplete-run");
+        if (lines.some((l) => l.result === "unknown" && l.why === DUPLICATE_REPORT_ROW_WHY)) add(DUPLICATE_REPORT_ROW_WHY);
+      }
     }
     for (const digest of ev.comparisonDigests) {
       const cmp = cmpMap.get(digest);

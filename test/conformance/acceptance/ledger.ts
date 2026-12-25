@@ -136,7 +136,10 @@ function matchesCaseTitle(title: string, caseId: string): boolean {
   return title === caseId || title.startsWith(`${caseId} `) || title.startsWith(`${caseId}:`) || title.startsWith(`${caseId} —`);
 }
 
-/** Builds a run record from test-runner outcome rows. Only "passed" passes; skipped, todo, cancelled, unreported and unknown outcomes never do. */
+/** Reason recorded when more than one report row matches a case without any failing row. */
+export const DUPLICATE_REPORT_ROW_WHY = "more than one matching report row";
+
+/** Builds a run record from test-runner outcome rows. Only a single "passed" row passes; skipped, todo, cancelled, unreported, duplicate and unknown outcomes never do. */
 export function runFromReport(context: ReportContext, entry: Case, rows: readonly TestReportRow[]): Omit<Run, "digest"> {
   const matched = rows.filter((row) => (entry.file === undefined || row.file === entry.file) && matchesCaseTitle(row.title, entry.id));
   const build = (result: "passed" | "failed" | "unknown", why: string): Omit<Run, "digest"> => deepFreeze({
@@ -158,6 +161,7 @@ export function runFromReport(context: ReportContext, entry: Case, rows: readonl
   });
   if (matched.length === 0) return build("unknown", "not reported");
   if (matched.some((r) => r.outcome === "failed")) return build("failed", "test failed");
+  if (matched.length > 1) return build("unknown", DUPLICATE_REPORT_ROW_WHY);
   if (matched.some((r) => r.outcome === "cancelled")) return build("unknown", "cancelled");
   if (matched.some((r) => r.outcome === "skipped")) return build("unknown", "skipped");
   if (matched.some((r) => r.outcome === "todo")) return build("unknown", "todo");

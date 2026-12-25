@@ -1,9 +1,46 @@
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { EVENTS, readCatalog, readRun, type Catalog, type Run } from "./trace.js";
-import { appendRun, encodeRun, LedgerError, MAX_RUN_BYTES, readLedger, REPORT_TITLE_ALIASES, runFromReport } from "./ledger.js";
+import { EVENTS, readCatalog, readRun, type Catalog, type Case, type Run } from "./trace.js";
+import {
+  appendRun, DUPLICATE_REPORT_ROW_WHY, encodeRun, LedgerError, MAX_RUN_BYTES, readLedger, REPORT_TITLE_ALIASES,
+  runFromReport, type TestReportRow,
+} from "./ledger.js";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REAL_CATALOG = readCatalog(new Uint8Array(readFileSync(join(HERE, "catalog.json"))));
+
+function reportTitleOf(entry: Case, aliases: Readonly<Record<string, string>> = REPORT_TITLE_ALIASES): string {
+  return aliases[entry.id] ?? entry.id;
+}
+
+function titleMatchesCase(title: string, caseId: string, aliases: Readonly<Record<string, string>>): boolean {
+  const alias = aliases[caseId];
+  if (alias !== undefined && title === alias) return true;
+  return title === caseId || title.startsWith(`${caseId} `) || title.startsWith(`${caseId}:`) || title.startsWith(`${caseId} —`);
+}
+
+function findFilelessTitleCollisions(
+  cases: readonly Case[],
+  aliases: Readonly<Record<string, string>> = REPORT_TITLE_ALIASES,
+): readonly (readonly [string, string])[] {
+  const fileless = cases.filter((c) => c.file === undefined);
+  const collisions: [string, string][] = [];
+  for (let i = 0; i < fileless.length; i += 1) {
+    const a = fileless[i]!;
+    const aTitle = reportTitleOf(a, aliases);
+    for (let j = i + 1; j < fileless.length; j += 1) {
+      const b = fileless[j]!;
+      const bTitle = reportTitleOf(b, aliases);
+      if (aTitle === bTitle || titleMatchesCase(aTitle, b.id, aliases) || titleMatchesCase(bTitle, a.id, aliases)) {
+        collisions.push([a.id, b.id]);
+      }
+    }
+  }
+  return collisions;
+}
 
 const BUILD = "a".repeat(40);
 const OTHER_HASH = "b".repeat(64);
@@ -237,8 +274,7 @@ describe("acceptance ledger", () => {
     const entry = catalog.cases.find((c) => c.id === "buy-ok")!;
     const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
     const run = runFromReport(ctx, entry, [
-      { file: "a.test.ts", title: "buy-ok first", outcome: "passed" },
-      { file: "a.test.ts", title: "buy-ok second", outcome: "pending" },
+      { file: "a.test.ts", title: "buy-ok", outcome: "pending" },
     ]);
     expect(run.judged).toEqual({ result: "unknown", why: "outcome not known" });
   });
@@ -296,5 +332,98 @@ describe("acceptance ledger", () => {
       { file: "a.test.ts", title: "buy-ok second", outcome: "failed" },
     ]);
     expect(run.judged).toEqual({ result: "failed", why: "test failed" });
+  });
+
+  it("returns unknown with duplicate reason when a case without a file matches more than one non-failed row", () => {
+    const entry = catalog.cases.find((c) => c.id === "buy-ok")!;
+    const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const cases: readonly (readonly [string, string])[] = [
+      ["passed", "passed"],
+      ["passed", "skipped"],
+      ["passed", "cancelled"],
+      ["passed", "todo"],
+      ["passed", "pending"],
+      ["skipped", "cancelled"],
+    ];
+    for (const [first, second] of cases) {
+      const acrossFiles = runFromReport(ctx, entry, [
+        { file: "a.test.ts", title: "buy-ok", outcome: first },
+        { file: "b.test.ts", title: "buy-ok", outcome: second },
+      ]);
+      expect(acrossFiles.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+      const sameFile = runFromReport(ctx, entry, [
+        { file: "a.test.ts", title: "buy-ok first", outcome: first },
+        { file: "a.test.ts", title: "buy-ok second", outcome: second },
+      ]);
+      expect(sameFile.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+    }
+    const withFailure = runFromReport(ctx, entry, [
+      { file: "a.test.ts", title: "buy-ok", outcome: "passed" },
+      { file: "b.test.ts", title: "buy-ok", outcome: "failed" },
+    ]);
+    expect(withFailure.judged).toEqual({ result: "failed", why: "test failed" });
+  });
+
+  it("returns unknown with duplicate reason when a case with a file matches more than one row in that file", () => {
+    const entry = { ...catalog.cases.find((c) => c.id === "buy-ok")!, file: "test/conformance/conformance.test.ts" };
+    const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const bothPassed = runFromReport(ctx, entry, [
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "passed" },
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "passed" },
+    ]);
+    expect(bothPassed.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+    const passedAndSkipped = runFromReport(ctx, entry, [
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "passed" },
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "skipped" },
+    ]);
+    expect(passedAndSkipped.judged).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+    const passedAndFailed = runFromReport(ctx, entry, [
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "passed" },
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "failed" },
+    ]);
+    expect(passedAndFailed.judged).toEqual({ result: "failed", why: "test failed" });
+    const otherFileCopy = runFromReport(ctx, entry, [
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok", outcome: "passed" },
+      { file: "test/other/other.test.ts", title: "buy-ok", outcome: "passed" },
+    ]);
+    expect(otherFileCopy.judged).toEqual({ result: "passed", why: "reported passed" });
+  });
+
+  it("judges every catalog case on synthetic once, twice and empty reports", () => {
+    const ctx = { catalog: REAL_CATALOG, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const onceRows: TestReportRow[] = REAL_CATALOG.cases.map((entry) => ({
+      file: entry.file ?? "unlisted-report.test.ts",
+      title: reportTitleOf(entry),
+      outcome: "passed",
+    }));
+    const twicePassedRows: TestReportRow[] = REAL_CATALOG.cases.flatMap((entry) => [
+      { file: entry.file ?? "first-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+      { file: entry.file ?? "second-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+    ]);
+    const twiceSkippedRows: TestReportRow[] = REAL_CATALOG.cases.flatMap((entry) => [
+      { file: entry.file ?? "first-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+      { file: entry.file ?? "second-report.test.ts", title: reportTitleOf(entry), outcome: "skipped" },
+    ]);
+    const twiceFailedRows: TestReportRow[] = REAL_CATALOG.cases.flatMap((entry) => [
+      { file: entry.file ?? "first-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+      { file: entry.file ?? "second-report.test.ts", title: reportTitleOf(entry), outcome: "failed" },
+    ]);
+    expect(REAL_CATALOG.cases.length).toBeGreaterThan(0);
+    for (const entry of REAL_CATALOG.cases) {
+      expect(runFromReport(ctx, entry, onceRows).judged, `once:${entry.id}`).toEqual({ result: "passed", why: "reported passed" });
+      expect(runFromReport(ctx, entry, twicePassedRows).judged, `twice-passed:${entry.id}`).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+      expect(runFromReport(ctx, entry, twiceSkippedRows).judged, `twice-skipped:${entry.id}`).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+      expect(runFromReport(ctx, entry, twiceFailedRows).judged, `twice-failed:${entry.id}`).toEqual({ result: "failed", why: "test failed" });
+      expect(runFromReport(ctx, entry, []).judged, `none:${entry.id}`).toEqual({ result: "unknown", why: "not reported" });
+    }
+  });
+
+  it("has no two fileless catalog cases that can match the same report title", () => {
+    expect(findFilelessTitleCollisions(REAL_CATALOG.cases)).toEqual([]);
+    const base = catalog.cases.find((c) => c.id === "buy-ok")!;
+    const exactAlias: Case = { ...base, id: "buy-second" };
+    expect(findFilelessTitleCollisions([base, exactAlias], { "buy-second": "buy-ok" })).toEqual([["buy-ok", "buy-second"]]);
+    const prefixed: Case = { ...base, id: "buy-second" };
+    expect(findFilelessTitleCollisions([base, prefixed], { "buy-second": "buy-ok details" })).toEqual([["buy-ok", "buy-second"]]);
   });
 });
