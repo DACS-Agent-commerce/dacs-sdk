@@ -1643,6 +1643,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const why = `the seller session delegation expires at ${when}, less than ${SELLER_DELEGATION_SAFETY_MARGIN_MS / 60000} minutes from now, so ${step} would need a seller write it may not finish; nothing was signed or sent.`;
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
+  // The seller takes a payment's report only as a new command of its session, so a payment after the session's end is paid and not delivered.
+  function requireOpenSellerSession(operation) {
+    const p = operation.state?.protocol;
+    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p))) return;
+    throw new OperationError('session_key_expired', 'the seller session of this purchase has ended, so the seller would take no report of its payment; nothing was signed or sent. Prepare a new purchase.');
+  }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned, and a repeat or restart returns the saved bytes.
   // Step 1 returns only the delegation message, and only once the seller's discovery proof is verified, ready and current.
@@ -2678,6 +2684,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!p?.commitment || (!ACCEPTED.has(p.stage) && !(usesNativeAgreementPayment(operation) && ['seller-committed', 'payment-observed'].includes(p.stage)))) throw new OperationError('commitment_required', 'the seller\'s finalized commitment has not been read back; nothing was signed or sent');
     // Every caller precedes payment; the seller must still accept new payment evidence.
     requireDelegationMargin(operation, 'payment');
+    requireOpenSellerSession(operation);
     if (usesNativeAgreementPayment(operation)) {
       if (!nativePayment) throw unavailable();
       await nativePayment.verifyAgreement(operation, { reuseVerified });
@@ -2698,6 +2705,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (terms.payee !== operation.terms.seller.payee || terms.price.amountOs !== operation.terms.price.amountOs) {
       throw new OperationError('agreement_terms_mismatch', 'the committed Agreement does not bind the prepared payee and amount; nothing was signed or sent');
     }
+    requireOpenSellerSession(operation); // the session can end during the reads above
     return readback;
   }
 
