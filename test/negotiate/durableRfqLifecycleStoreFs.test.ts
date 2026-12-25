@@ -32,11 +32,14 @@ import {
   type Listing,
   type RfqLifecyclePacket,
 } from "../../src/index.js";
+import type { NegotiationSignature } from "../../src/negotiate/index.js";
+import { channelSigner, party } from "../support/negotiationTalk.js";
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
-const BUYER = "did:demos:buyer-rfq-filesystem";
-const SELLER = "did:demos:seller-rfq-filesystem";
+const buyerAgent = party(61);
+const BUYER = buyerAgent.claim;
+const SELLER = party(62).claim;
 const MAX_RECORD_BYTES = 16 * 1024 * 1024;
 const boundaryTest = process.env.DACS_SLOW_BOUNDARY === "1" ? test : test.skip;
 const temporaryRoots: string[] = [];
@@ -109,7 +112,7 @@ function listing(): Listing {
     ],
     pricing: {
       kind: "negotiable",
-      bandCenter: { amount: "10", currency: "USDC" },
+      bandCenter: { amount: "10", currency: "DEM" },
       minPct: 20,
       maxPct: 20,
     },
@@ -150,16 +153,15 @@ async function root(): Promise<string> {
 }
 
 function clientOptions(
-  store: Awaited<ReturnType<typeof createFsDurableRfqLifecycleStore<string>>>,
-  transport: DurableRfqLifecycleTransport<string>,
-  sign = vi.fn(() => "test-channel-signature"),
+  store: Awaited<ReturnType<typeof createFsDurableRfqLifecycleStore<NegotiationSignature>>>,
+  transport: DurableRfqLifecycleTransport<NegotiationSignature>,
+  sign = vi.fn(channelSigner(buyerAgent)),
 ) {
   return {
     role: "buyer" as const,
     store,
     transport,
     signChannelMessage: sign,
-    verifyChannelMessage: () => "pass" as const,
     agreementSigner: {
       party: BUYER,
       algorithm: "ed25519" as const,
@@ -177,7 +179,7 @@ function lockPath(dir: string): string {
   return join(dir, "locks", `${hash}.lock`);
 }
 
-function envelopeBytes(record: Readonly<DurableRfqLifecycleRecord<string>>): number {
+function envelopeBytes(record: Readonly<DurableRfqLifecycleRecord<NegotiationSignature>>): number {
   const jobKeyHash = createHash("sha256")
     .update(`buyer\u0000${JOB_ID}`)
     .digest("hex");
@@ -194,11 +196,11 @@ function envelopeBytes(record: Readonly<DurableRfqLifecycleRecord<string>>): num
 }
 
 function recordAtEnvelopeSize(
-  source: Readonly<DurableRfqLifecycleRecord<string>>,
+  source: Readonly<DurableRfqLifecycleRecord<NegotiationSignature>>,
   bytes: number,
   nextRevision: boolean,
-): DurableRfqLifecycleRecord<string> {
-  const record = structuredClone(source) as DurableRfqLifecycleRecord<string>;
+): DurableRfqLifecycleRecord<NegotiationSignature> {
+  const record = structuredClone(source) as DurableRfqLifecycleRecord<NegotiationSignature>;
   if (nextRevision) {
     record.revision += 1;
     record.updatedAt += 1;
@@ -219,12 +221,12 @@ describe("keyed durable RFQ filesystem store", () => {
     async (delta) => {
       const parent = await root();
       const integrityKey = randomBytes(32);
-      const source = await createFsDurableRfqLifecycleStore<string>({
+      const source = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
         dir: join(parent, "source-rfq"),
         role: "buyer",
         integrityKey,
       });
-      const transport: DurableRfqLifecycleTransport<string> = {
+      const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
           return { disposition: "acknowledged" };
         },
@@ -239,7 +241,7 @@ describe("keyed durable RFQ filesystem store", () => {
       if (loaded.status !== "ok") throw new Error("source record did not load");
 
       const dir = join(parent, `create-${delta + 1}`);
-      const store = await createFsDurableRfqLifecycleStore<string>({
+      const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
         dir,
         role: "buyer",
         integrityKey,
@@ -260,7 +262,7 @@ describe("keyed durable RFQ filesystem store", () => {
           MAX_RECORD_BYTES + delta,
         );
         await expect(
-          (await createFsDurableRfqLifecycleStore<string>({
+          (await createFsDurableRfqLifecycleStore<NegotiationSignature>({
             dir,
             role: "buyer",
             integrityKey,
@@ -286,12 +288,12 @@ describe("keyed durable RFQ filesystem store", () => {
       const parent = await root();
       const dir = join(parent, `cas-${delta + 1}`);
       const integrityKey = randomBytes(32);
-      const store = await createFsDurableRfqLifecycleStore<string>({
+      const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
         dir,
         role: "buyer",
         integrityKey,
       });
-      const transport: DurableRfqLifecycleTransport<string> = {
+      const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
           return { disposition: "acknowledged" };
         },
@@ -328,7 +330,7 @@ describe("keyed durable RFQ filesystem store", () => {
         expect(result).toMatchObject({ status: "written" });
         expect((await readFile(path)).byteLength).toBe(MAX_RECORD_BYTES + delta);
         await expect(
-          (await createFsDurableRfqLifecycleStore<string>({
+          (await createFsDurableRfqLifecycleStore<NegotiationSignature>({
             dir,
             role: "buyer",
             integrityKey,
@@ -353,7 +355,7 @@ describe("keyed durable RFQ filesystem store", () => {
       const dir = join(parent, "oversized-transport-rejection");
       const integrityKey = randomBytes(32);
       const rejectionReason = "x".repeat(MAX_RECORD_BYTES / 2);
-      const transport: DurableRfqLifecycleTransport<string> = {
+      const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
           return { disposition: "rejected", reason: rejectionReason };
         },
@@ -361,7 +363,7 @@ describe("keyed durable RFQ filesystem store", () => {
           return { disposition: "absent" };
         },
       };
-      const store = await createFsDurableRfqLifecycleStore<string>({
+      const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
         dir,
         role: "buyer",
         integrityKey,
@@ -372,7 +374,7 @@ describe("keyed durable RFQ filesystem store", () => {
       await expect(
         client.sendOffer(JOB_ID, {
           rfqProposalVersion: "1",
-          price: { amount: "9", currency: "USDC" },
+          price: { amount: "9", currency: "DEM" },
         }),
       ).resolves.toEqual({
         status: "indeterminate",
@@ -393,9 +395,9 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
-    const accepted = new Map<string, RfqLifecyclePacket<string>>();
+    const accepted = new Map<string, RfqLifecyclePacket<NegotiationSignature>>();
     let loseFirstResponse = true;
-    const publish = vi.fn(async (packet: Readonly<RfqLifecyclePacket<string>>) => {
+    const publish = vi.fn(async (packet: Readonly<RfqLifecyclePacket<NegotiationSignature>>) => {
       if (loseFirstResponse) {
         loseFirstResponse = false;
         return { disposition: "indeterminate" as const, reason: "response lost" };
@@ -403,7 +405,7 @@ describe("keyed durable RFQ filesystem store", () => {
       accepted.set(packet.packetId, structuredClone(packet));
       return { disposition: "acknowledged" as const };
     });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       publish,
       async reconcile(packet) {
         return accepted.has(packet.packetId)
@@ -411,8 +413,8 @@ describe("keyed durable RFQ filesystem store", () => {
           : { disposition: "absent" as const };
       },
     };
-    const sign = vi.fn(() => "test-channel-signature");
-    const firstStore = await createFsDurableRfqLifecycleStore<string>({
+    const sign = vi.fn(channelSigner(buyerAgent));
+    const firstStore = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -424,11 +426,11 @@ describe("keyed durable RFQ filesystem store", () => {
     await expect(
       firstClient.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       }),
     ).resolves.toMatchObject({ status: "indeterminate" });
 
-    const restartedStore = await createFsDurableRfqLifecycleStore<string>({
+    const restartedStore = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -452,7 +454,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -460,7 +462,7 @@ describe("keyed durable RFQ filesystem store", () => {
         return { disposition: "absent" };
       },
     };
-    const store = await createFsDurableRfqLifecycleStore<string>({
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -472,7 +474,7 @@ describe("keyed durable RFQ filesystem store", () => {
     if (filename === undefined) throw new Error("record was not created");
     const recordPath = join(dir, "records", filename);
 
-    const wrongKeyStore = await createFsDurableRfqLifecycleStore<string>({
+    const wrongKeyStore = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey: randomBytes(32),
@@ -517,7 +519,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
-    const store = await createFsDurableRfqLifecycleStore<string>({
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -533,7 +535,7 @@ describe("keyed durable RFQ filesystem store", () => {
     );
     const old = new Date(Date.now() - 1_000);
     await utimes(path, old, old);
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -556,7 +558,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
-    const store = await createFsDurableRfqLifecycleStore<string>({
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -569,7 +571,7 @@ describe("keyed durable RFQ filesystem store", () => {
     await writeFile(path, JSON.stringify(owner), { mode: 0o600, flag: "wx" });
     const old = new Date(Date.now() - 1_000);
     await utimes(path, old, old);
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -595,7 +597,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
     const integrityKey = randomBytes(32);
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -603,7 +605,7 @@ describe("keyed durable RFQ filesystem store", () => {
         return { disposition: "absent" };
       },
     };
-    const first = await createFsDurableRfqLifecycleStore<string>({
+    const first = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
@@ -612,16 +614,16 @@ describe("keyed durable RFQ filesystem store", () => {
     await client.open(openInput());
     await client.sendOffer(JOB_ID, {
       rfqProposalVersion: "1",
-      price: { amount: "9", currency: "USDC" },
+      price: { amount: "9", currency: "DEM" },
     });
-    const second = await createFsDurableRfqLifecycleStore<string>({
+    const second = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey,
     });
     const loaded = await first.load("buyer", JOB_ID);
     if (loaded.status !== "ok") throw new Error("record did not load");
-    const next: DurableRfqLifecycleRecord<string> = {
+    const next: DurableRfqLifecycleRecord<NegotiationSignature> = {
       ...structuredClone(loaded.record),
       revision: loaded.record.revision + 1,
       updatedAt: loaded.record.updatedAt + 1,
@@ -635,7 +637,7 @@ describe("keyed durable RFQ filesystem store", () => {
 
     const latest = await first.load("buyer", JOB_ID);
     if (latest.status !== "ok") throw new Error("updated record did not load");
-    const rollback: DurableRfqLifecycleRecord<string> = {
+    const rollback: DurableRfqLifecycleRecord<NegotiationSignature> = {
       ...structuredClone(latest.record),
       revision: latest.record.revision + 1,
       updatedAt: latest.record.updatedAt + 1,
@@ -668,12 +670,12 @@ describe("keyed durable RFQ filesystem store", () => {
   test("snapshots CAS candidates before filesystem awaits", async () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
-    const store = await createFsDurableRfqLifecycleStore<string>({
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey: randomBytes(32),
     });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -686,7 +688,7 @@ describe("keyed durable RFQ filesystem store", () => {
     );
     const loaded = await store.load("buyer", JOB_ID);
     if (loaded.status !== "ok") throw new Error("record did not load");
-    const next: DurableRfqLifecycleRecord<string> = {
+    const next: DurableRfqLifecycleRecord<NegotiationSignature> = {
       ...structuredClone(loaded.record),
       revision: loaded.record.revision + 1,
       updatedAt: loaded.record.updatedAt + 1,
@@ -713,17 +715,17 @@ describe("keyed durable RFQ filesystem store", () => {
     const parent = await root();
     const sourceDir = join(parent, "source-rfq");
     const destinationDir = join(parent, "destination-rfq");
-    const source = await createFsDurableRfqLifecycleStore<string>({
+    const source = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir: sourceDir,
       role: "buyer",
       integrityKey: randomBytes(32),
     });
-    const destination = await createFsDurableRfqLifecycleStore<string>({
+    const destination = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir: destinationDir,
       role: "buyer",
       integrityKey: randomBytes(32),
     });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -737,7 +739,7 @@ describe("keyed durable RFQ filesystem store", () => {
     const loaded = await source.load("buyer", JOB_ID);
     if (loaded.status !== "ok") throw new Error("record did not load");
     const candidate = structuredClone(loaded.record) as
-      DurableRfqLifecycleRecord<string>;
+      DurableRfqLifecycleRecord<NegotiationSignature>;
     const expected = structuredClone(candidate);
 
     const pending = destination.create(candidate);
@@ -755,12 +757,12 @@ describe("keyed durable RFQ filesystem store", () => {
   test("rejects record files with an unexpected hard-link alias", async () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
-    const store = await createFsDurableRfqLifecycleStore<string>({
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
       dir,
       role: "buyer",
       integrityKey: randomBytes(32),
     });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "acknowledged" };
       },
@@ -788,9 +790,9 @@ describe("keyed durable RFQ filesystem store", () => {
 for (const jump of [-60_000, 60_000]) {
   test(`RFQ lock wait keeps its budget after a ${jump} ms wall jump`, async () => {
     const dir = join(await root(), "buyer-rfq");
-    const store = await createFsDurableRfqLifecycleStore<string>({ dir, role: "buyer", integrityKey: randomBytes(32), lockTimeoutMs: 10, lockPollMs: 2 });
+    const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({ dir, role: "buyer", integrityKey: randomBytes(32), lockTimeoutMs: 10, lockPollMs: 2 });
     await writeFile(lockPath(dir), JSON.stringify({ pid: process.pid, token: "held" }), { mode: 0o600 });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() { return { disposition: "acknowledged" }; },
       async reconcile() { return { disposition: "absent" }; },
     };

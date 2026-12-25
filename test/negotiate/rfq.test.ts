@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 
+import { message, party } from "../support/negotiationTalk.js";
 import {
   advanceRfqSession,
   contentHash,
@@ -8,21 +9,25 @@ import {
   rfqSessionCheckpointHash,
   validateRfqProposal,
   type AttestationRef,
-  type ChannelMessageSignatureVerifier,
   type FixedPricePartyInput,
   type IdentityBundle,
   type Listing,
   type RfqChannelReservation,
   type RfqSessionState,
-  type RfqTurnBody,
   type VerifiedListingInput,
 } from "../../src/index.js";
 import { negotiationChannelId } from "../../src/negotiate/index.js";
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
-const BUYER = "did:demos:buyer-rfq";
-const SELLER = "did:demos:seller-rfq";
+const agents = [party(41), party(42)] as const;
+const [BUYER, SELLER] = agents.map(({ claim }) => claim) as [string, string];
+const DEM_PRICING = {
+  kind: "negotiable" as const,
+  bandCenter: { amount: "10.05", currency: "DEM" },
+  minPct: 10,
+  maxPct: 10,
+};
 
 function identity(claim: string): IdentityBundle {
   return {
@@ -140,13 +145,11 @@ function openInput(value = listing()) {
 }
 
 const reserve: RfqChannelReservation = () => "pass";
-const verify: ChannelMessageSignatureVerifier<RfqTurnBody, string> = () =>
-  "pass";
 
 function turn(
   state: RfqSessionState,
   type: "offer" | "counter" | "accept" | "reject" | "abort",
-  body: RfqTurnBody,
+  contents: { amount: string } | { reason: string },
   options: {
     sender?: string;
     sequence?: number;
@@ -154,18 +157,9 @@ function turn(
     sentAt?: number;
   } = {},
 ) {
-  return {
-    channelId: state.channelId,
-    sequence: options.sequence ?? state.lastSequence + 1,
-    sender: options.sender ?? state.expectedSender,
-    sentAt: options.sentAt ?? NOW,
-    type,
-    body,
-    ...(options.repliesTo === undefined
-      ? {}
-      : { refs: { repliesTo: options.repliesTo } }),
-    signature: "adapter-owned-signature",
-  };
+  const { sender = state.expectedSender, sequence = state.lastSequence + 1, ...fields } = options;
+  const author = agents.find(({ claim }) => claim === sender)!;
+  return message(state.channelId, author, type, sequence, { ...contents, ...fields });
 }
 
 const proposal = (amount: string) => ({
@@ -176,7 +170,7 @@ const proposal = (amount: string) => ({
   },
 });
 
-async function opened(value = listing()): Promise<RfqSessionState> {
+async function opened(value = listing({ pricing: DEM_PRICING })): Promise<RfqSessionState> {
   const result = await openRfqSession(openInput(value), reserve);
   if (result.decision !== "pass") throw new Error(result.reason);
   return result.state as RfqSessionState;
@@ -383,9 +377,8 @@ describe("bounded RFQ turn reducer", () => {
     const state0 = await opened();
     const first = await advanceRfqSession(
       state0,
-      turn(state0, "offer", proposal("10"), { sentAt: NOW + 999_999 }),
+      turn(state0, "offer", { amount: "10" }, { sentAt: NOW + 999_999 }),
       NOW + 1_000,
-      verify,
     );
     expect(first.decision).toBe("pass");
     if (first.decision !== "pass") return;
@@ -396,16 +389,15 @@ describe("bounded RFQ turn reducer", () => {
       lastMessageHash: expect.stringMatching(/^[0-9a-f]{64}$/),
       expectedSender: SELLER,
       awaitingSince: NOW + 1_000,
-      standingProposal: { price: { amount: "10", currency: "USDC" } },
+      standingProposal: { price: { amount: "10", currency: "DEM" } },
     });
 
     const second = await advanceRfqSession(
       first.state as RfqSessionState,
-      turn(first.state as RfqSessionState, "counter", proposal("9.5"), {
+      turn(first.state as RfqSessionState, "counter", { amount: "9.5" }, {
         repliesTo: 1,
       }),
       NOW + 2_000,
-      verify,
     );
     expect(second.decision).toBe("pass");
     if (second.decision !== "pass") return;
@@ -415,14 +407,10 @@ describe("bounded RFQ turn reducer", () => {
       turn(
         second.state as RfqSessionState,
         "accept",
-        {
-          rfqBodyVersion: "1",
-          acceptedSequence: 2,
-        },
+        { amount: "9.5" },
         { repliesTo: 2 },
       ),
       NOW + 3_000,
-      verify,
     );
     expect(accepted.decision).toBe("pass");
     if (accepted.decision === "pass") {
@@ -434,7 +422,7 @@ describe("bounded RFQ turn reducer", () => {
         standingProposal: {
           sequence: 2,
           proposer: SELLER,
-          price: { amount: "9.5", currency: "USDC" },
+          price: { amount: "9.5", currency: "DEM" },
         },
       });
       expect(Object.isFrozen(accepted.state.standingProposal?.price)).toBe(
@@ -453,18 +441,16 @@ describe("bounded RFQ turn reducer", () => {
     const state0 = await opened();
     const first = await advanceRfqSession(
       state0,
-      turn(state0, "offer", proposal("10")),
+      turn(state0, "offer", { amount: "10" }),
       NOW + 1,
-      verify,
     );
     if (first.decision !== "pass") throw new Error(first.reason);
     const result = await advanceRfqSession(
       first.state as RfqSessionState,
-      turn(first.state as RfqSessionState, "counter", proposal("50")),
+      turn(first.state as RfqSessionState, "counter", { amount: "50" }, { repliesTo: 1 }),
       NOW + 2,
-      verify,
     );
-    expect(result).toMatchObject({ decision: "fail" });
+    expect(result).toMatchObject({ decision: "fail", code: "negotiation.price_range" });
     expect(first.state).toMatchObject({
       lastSequence: 1,
       turnCount: 1,
@@ -473,64 +459,50 @@ describe("bounded RFQ turn reducer", () => {
   });
 
   test("enforces Listing maxTurns and makes the terminal state replay-safe", async () => {
-    const state0 = await opened(listing({ maxTurns: 2 }));
+    const state0 = await opened(listing({ maxTurns: 2, pricing: DEM_PRICING }));
     const first = await advanceRfqSession(
       state0,
-      turn(state0, "offer", proposal("10")),
+      turn(state0, "offer", { amount: "10" }),
       NOW + 1,
-      verify,
     );
     if (first.decision !== "pass") throw new Error(first.reason);
     const second = await advanceRfqSession(
       first.state as RfqSessionState,
-      turn(first.state as RfqSessionState, "counter", proposal("9.5")),
+      turn(first.state as RfqSessionState, "counter", { amount: "9.5" }, { repliesTo: 1 }),
       NOW + 2,
-      verify,
     );
     expect(second.decision).toBe("pass");
     if (second.decision !== "pass") return;
     expect(second.state).toMatchObject({ status: "max-turns", turnCount: 2 });
 
-    const verifier = vi.fn<
-      ChannelMessageSignatureVerifier<RfqTurnBody, string>
-    >(() => "pass");
     const replay = await advanceRfqSession(
       second.state as RfqSessionState,
-      turn(second.state as RfqSessionState, "accept", {
-        rfqBodyVersion: "1",
-        acceptedSequence: 2,
-      }),
+      turn(second.state as RfqSessionState, "accept", { amount: "9.5" }, { repliesTo: 2 }),
       NOW + 3,
-      verifier,
     );
-    expect(replay.decision).toBe("fail");
-    expect(verifier).not.toHaveBeenCalled();
+    expect(replay).toMatchObject({ decision: "fail", code: "negotiation.talk_ended" });
   });
 
-  test("uses trusted receipt time, not sender sentAt, and times out without verification", async () => {
-    const state = await opened(listing({ timeoutSec: 60 }));
-    const verifier = vi.fn<
-      ChannelMessageSignatureVerifier<RfqTurnBody, string>
-    >(() => "pass");
+  test("uses trusted receipt time, not sender sentAt, and brings the timed-out state of a late message", async () => {
+    const state = await opened(listing({ timeoutSec: 60, pricing: DEM_PRICING }));
     const result = await advanceRfqSession(
       state,
-      turn(state, "offer", proposal("10"), { sentAt: NOW + 1_000_000 }),
+      turn(state, "offer", { amount: "10" }, { sentAt: NOW + 1_000_000 }),
       NOW + 60_001,
-      verifier,
     );
     expect(result).toMatchObject({
-      decision: "pass",
+      decision: "fail",
+      code: "negotiation.turn_late",
       state: { status: "timed-out", lastSequence: 0, turnCount: 0 },
     });
-    expect(verifier).not.toHaveBeenCalled();
-    if (result.decision === "pass") {
+    if ("state" in result) {
       expect(rfqSessionCheckpointHash(result.state as RfqSessionState)).toMatch(
         /^[0-9a-f]{64}$/,
       );
     }
   });
 
-  test("rejects corrupted rehydrated checkpoints before signature verification", async () => {
+  test("rejects corrupted rehydrated checkpoints", async () => {
     const original = await opened();
     const cases: RfqSessionState[] = [];
 
@@ -554,9 +526,8 @@ describe("bounded RFQ turn reducer", () => {
 
     const admitted = await advanceRfqSession(
       original,
-      turn(original, "offer", proposal("10")),
+      turn(original, "offer", { amount: "10" }),
       NOW + 1,
-      verify,
     );
     if (admitted.decision !== "pass") throw new Error(admitted.reason);
     const missingAdmittedHash = structuredClone(
@@ -565,21 +536,16 @@ describe("bounded RFQ turn reducer", () => {
     delete missingAdmittedHash.lastMessageHash;
     cases.push(missingAdmittedHash);
 
-    const verifier = vi.fn<
-      ChannelMessageSignatureVerifier<RfqTurnBody, string>
-    >(() => "pass");
     for (const corrupted of cases) {
       await expect(
         advanceRfqSession(
           corrupted,
-          turn(original, "offer", proposal("10")),
+          turn(original, "offer", { amount: "10" }),
           NOW + 1,
-          verifier,
         ),
       ).resolves.toMatchObject({ decision: "error" });
       expect(() => rfqSessionCheckpointHash(corrupted)).toThrow(/malformed/);
     }
-    expect(verifier).not.toHaveBeenCalled();
   });
 
   test("rejects wrong member, wrong first type, stale reply, and ambiguous acceptance", async () => {
@@ -587,47 +553,42 @@ describe("bounded RFQ turn reducer", () => {
     await expect(
       advanceRfqSession(
         state0,
-        turn(state0, "offer", proposal("10"), { sender: SELLER }),
+        turn(state0, "offer", { amount: "10" }, { sender: SELLER }),
         NOW + 1,
-        verify,
       ),
     ).resolves.toMatchObject({ decision: "fail" });
     await expect(
       advanceRfqSession(
         state0,
-        turn(state0, "accept", { rfqBodyVersion: "1", acceptedSequence: 1 }),
+        turn(state0, "accept", { amount: "10" }, { sequence: 2, repliesTo: 1 }),
         NOW + 1,
-        verify,
       ),
     ).resolves.toMatchObject({ decision: "fail" });
 
     const first = await advanceRfqSession(
       state0,
-      turn(state0, "offer", proposal("10")),
+      turn(state0, "offer", { amount: "10" }),
       NOW + 1,
-      verify,
     );
     if (first.decision !== "pass") throw new Error(first.reason);
     await expect(
       advanceRfqSession(
         first.state as RfqSessionState,
-        turn(first.state as RfqSessionState, "counter", proposal("9.5"), {
+        turn(first.state as RfqSessionState, "counter", { amount: "9.5" }, {
           sequence: 3,
           repliesTo: 2,
         }),
         NOW + 2,
-        verify,
       ),
     ).resolves.toMatchObject({ decision: "fail" });
     await expect(
       advanceRfqSession(
         first.state as RfqSessionState,
-        turn(first.state as RfqSessionState, "accept", {
-          rfqBodyVersion: "1",
-          acceptedSequence: 999,
+        turn(first.state as RfqSessionState, "accept", { amount: "10" }, {
+          sequence: 1_000,
+          repliesTo: 999,
         }),
         NOW + 2,
-        verify,
       ),
     ).resolves.toMatchObject({ decision: "fail" });
   });
@@ -638,25 +599,22 @@ describe("bounded RFQ turn reducer", () => {
       const state0 = await opened();
       const first = await advanceRfqSession(
         state0,
-        turn(state0, "offer", proposal("10")),
+        turn(state0, "offer", { amount: "10" }),
         NOW + 1,
-        verify,
       );
       if (first.decision !== "pass") throw new Error(first.reason);
       const result = await advanceRfqSession(
         first.state as RfqSessionState,
-        turn(first.state as RfqSessionState, kind, {
-          rfqBodyVersion: "1",
-          reason: "terms unavailable",
-        }),
+        turn(first.state as RfqSessionState, kind, { reason: "other" }, kind === "reject" ? { repliesTo: 1 } : {}),
         NOW + 2,
-        verify,
       );
       expect(result).toMatchObject({
         decision: "pass",
         state: {
           status: kind === "reject" ? "rejected" : "aborted",
-          terminalReason: "terms unavailable",
+          terminalReason: kind === "reject"
+            ? "Seller declined. Nothing was bought or paid."
+            : "Seller ended the negotiation. Nothing was bought or paid.",
         },
       });
     },

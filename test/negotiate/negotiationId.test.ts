@@ -48,7 +48,6 @@ function client(
     store,
     transport: createInMemoryRfqLifecycleNetwork().transport,
     signChannelMessage: () => { throw new Error("nothing is signed while a talk opens"); },
-    verifyChannelMessage: () => "error",
     agreementSigner: agreementSigner(self),
     verifyAgreementContribution: () => "error",
     nowMs,

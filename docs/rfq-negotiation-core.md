@@ -52,54 +52,65 @@ if (opened.decision !== "pass") {
 }
 ```
 
-## Admitting channel messages
+## Negotiation messages
 
-`admitChannelMessage()` applies the §8.3.3/CH-6 structural, channel-binding,
-and monotonic-sequence gates. A mandatory adapter verifier authenticates the
-sender signature and returns `pass`, `fail`, `indeterminate`, or `error`.
-
-For a sender, `prepareChannelMessageSigningInput()` validates the unsigned
-envelope and returns the same immutable envelope/hash pair. The adapter then
-applies its steward-approved signature framing and attaches the signature.
-
-The verifier receives an owned, deeply frozen message, the exact unsigned
-envelope, and its lowercase-hex SHA-256 hash. The core deliberately does not
-construct signature bytes. Current DACS prose, conformance vectors, and Demos
-L2PS disagree about signature framing and encoding; that upstream decision is
-tracked in DACS-Standard#349. Baking one private interpretation into this API
-would make the other two incompatible.
+`buildNegotiationMessage()`, `attachNegotiationSignature()` and
+`readNegotiationMessage()` hold the form of a signed message: version 1 of the
+channel message (DACS-3 CH-7 and CH-8), at most 4,096 bytes, with prices in DEM.
+`admitChannelMessage()` and `prepareChannelMessageSigningInput()` remain for the
+private transcript below; a negotiation doesn't use them.
 
 ## Advancing an RFQ
 
-`advanceRfqSession()` first authenticates the channel message, then applies the
-RFQ rules in one pure state transition:
+`advanceRfqSession()` takes the state, the received bytes, the receipt time on
+this side's own clock and the messages this side has already saved. It reads the
+message with the two members of the session. Each main claim holds its own key,
+so claim and key always come from one checked source. Then it checks in this
+order, and the first check that fails decides:
 
-- the Listing-selected initiator must send the first `offer`;
-- members alternate, and a reply can bind the standing proposal with
-  `refs.repliesTo`;
-- `counter` prices must remain inside the inclusive, half-up Listing band;
-- metered totals are recomputed from the Listing and canonical quantity;
-- `accept` must name the exact standing proposal sequence;
-- `maxTurns`, reject, abort, and trusted-receipt-clock timeout are terminal;
-- terminal state cannot be reopened by replay.
+1. A message that was saved before returns `repeated: true` and changes nothing,
+   also after the end.
+2. Another message under a saved number: `number_conflict`.
+3. More than `timeoutSec` since this side's clock started for the turn:
+   `turn_late`. The refusal brings the `timed-out` state to save.
+4. The talk has ended: `talk_ended`. This side's signature on the Agreement is
+   saved: `talk_accepted`.
+5. A number that isn't higher than the last one: `number_old`. Numbers may jump up.
+6. An `abort` ends the talk, from either side, on anybody's turn, also after an
+   accept. It uses no turn.
+7. After an accept: `talk_accepted`. Another member's turn: `turn_not_yours`.
+8. The first message is an `offer` and no later one is: `turn_type`.
+9. `refs.repliesTo` names the last saved message: `turn_reply`.
+10. An offer or counter stays inside the inclusive, half-up Listing band:
+    `price_range`. An accept repeats the price it accepts: `price_mismatch`.
+    Amounts are compared as exact decimals.
+
+A counter on the last turn is saved and ends the talk as `max-turns`. An accept
+fills `agreed` with the price, the number and the hash of the accept. It signs
+and sends nothing, and the time limit runs again from there.
 
 ```ts
 const advanced = await advanceRfqSession(
   storedState,
-  receivedEnvelope,
+  receivedBytes,
   trustedReceivedAt,
-  adapter.verifyChannelMessage,
+  savedMessages,
 );
 
-if (advanced.decision === "pass") {
-  await stateStore.put(advanced.state);
+if (advanced.decision === "pass" && !advanced.repeated) {
+  await stateStore.put(advanced.state, receivedBytes);
 }
 ```
 
-Persist a passing transition, `lastSequence`, and `lastMessageHash` atomically.
-The latter is the canonical hash of the last authenticated unsigned channel
-envelope and becomes the agreement's transcript hook. The sender-controlled
-`sentAt` field never extends the per-turn timeout.
+Every refusal has a code that begins with `negotiation.` and a sentence for the
+user. `terminalReason` is a sentence of this SDK too; the reason the other side
+gives is never copied into it. Persist a passing transition and the exact bytes
+of its message atomically. `lastMessageHash` is the CH-8 hash of the last saved
+message and becomes the agreement's transcript hook. The sender-controlled
+`sentAt` field decides nothing.
+
+A message in this form holds only a price in DEM. No offer can be made on a
+Listing with a metered price or another currency.
 
 `rfqSessionCheckpointHash()` supplies a stable content key for a validated
 checkpoint. It is not a MAC or signature and does not replace keyed local-store
@@ -119,6 +130,12 @@ values it returns `negotiation.talk_exists`. If the record can't be saved,
 nothing is opened and the result is `negotiation.not_saved`. The record has
 version 2; a record of another version is refused and stays as it is.
 
+`signChannelMessage` gets the finished message with its hash, the bytes to sign
+and a summary to show. The same checks as for a received message run before it,
+and the finished signature counts only if it is right for this side's own key.
+With one turn left, a counter is refused with `negotiation.turn_last`. The record
+holds every accepted message as its exact bytes with its number and hash.
+
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is
@@ -132,7 +149,6 @@ const buyerRfq = createDurableRfqLifecycleClient({
   store: buyerAuthenticatedStore,
   transport: privateMemberTransport,
   signChannelMessage: buyerChannelSigner,
-  verifyChannelMessage,
   agreementSigner: buyerAgreementSigner,
   verifyAgreementContribution,
   nowMs: trustedClock,
