@@ -253,8 +253,8 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
     prepared: [], active: [], passive: [], status: [], calls: [], sellerCalls: [] });
   world.manual.answer = (shown) => shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
   const fetchImpl = transport(world);
-  globalThis.__dacsTestnetBuyFetchImpl = fetchImpl;
-  t.after(() => { delete globalThis.__dacsTestnetBuyFetchImpl; });
+  Object.assign(globalThis, { __dacsTestnetBuyFetchImpl: fetchImpl, __dacsTestnetBuyClock: clock });
+  t.after(() => { delete globalThis.__dacsTestnetBuyFetchImpl; delete globalThis.__dacsTestnetBuyClock; });
   t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected global fetch'); });
   world.options = { stateDir: join(root, 'buyer'), rpcUrl: relay.endpoint, transportAuthority: 'vector-authority',
     keystorePath: keystoreDir(t).file(keystoreOf(phrase)), passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '18000000000', latch,

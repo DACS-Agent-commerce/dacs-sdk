@@ -113,6 +113,7 @@ test('payment signing refuses at or past the saved payment time between prompt a
       } else {
         await assertRefusedBeforeKey(world, buyer, record, expectedCode);
       }
+      assert.equal(world.wall.offsetMs, offsetMs, 'the clock was moved at the payment prompt');
     });
   }
 });
@@ -159,14 +160,17 @@ test('payment signing refuses once the saved seller session has ended between pr
       const world = await createPaidWorld(t, { seams });
       stampBlocks(world);
       const buyer = await openWithSeparateLatch(t, world);
+      let movedTo = null;
       onPaymentPrompt(world, () => {
         const row = readStatus(world.options.stateDir, world.prepared[0].id);
         const p = JSON.parse(row.state).protocol;
         const sessionEnd = Math.min(p.sessionBegin.scope.expiresAt, p.sessionDelegation.payload.expiresAt, p.sessionCommandCapability.expiresAt);
         assert.ok(sessionEnd < Date.parse(row.expires_at), 'seller session ends before payment window');
-        world.wall.offsetMs = (sessionEnd - T0) + deltaMs;
+        movedTo = (sessionEnd - T0) + deltaMs;
+        world.wall.offsetMs = movedTo;
       });
       const { record } = await world.run();
+      assert.ok(movedTo !== null && world.wall.offsetMs === movedTo, 'the clock was moved at the payment prompt');
       if (expectedCode === null) {
         assert.equal(world.nativeSignatures.length, 1);
         assert.equal(world.node.confirms.filter(isNative).length, 1);
