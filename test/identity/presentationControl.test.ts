@@ -536,8 +536,8 @@ for (const direction of DIRECTIONS) {
       expectRefused(checkPresentation(bundle, challengeFor()), "signature-wrong");
     });
 
-    it(`a signature under a name that is not listed is checked and gives no answer (${label})`, () => {
-      const accepted = buildBundle({
+    it(`a signature under a name that is not listed is refused (${label})`, () => {
+      const signedByOther = buildBundle({
         presentedBy: mine,
         claims: [mine],
         signatures: [
@@ -545,12 +545,9 @@ for (const direction of DIRECTIONS) {
           { ref: otherKey, signer: OTHER },
         ],
       });
-      expect(checkPresentation(accepted, challengeFor())).toEqual({
-        ok: true,
-        claims: [{ ref: mine, standing: CONTROL_PROVED }],
-      });
+      expectRefused(checkPresentation(signedByOther, challengeFor()), "signature-not-listed");
 
-      const rejected = buildBundle({
+      const signedBySubject = buildBundle({
         presentedBy: mine,
         claims: [mine],
         signatures: [
@@ -558,7 +555,58 @@ for (const direction of DIRECTIONS) {
           { ref: otherKey, signer: subjectParty },
         ],
       });
-      expectRefused(checkPresentation(rejected, challengeFor()), "signature-wrong");
+      expectRefused(checkPresentation(signedBySubject, challengeFor()), "signature-not-listed");
+    });
+
+    it(`an outsider with a good signature beside the presenter's good one is refused (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        claims: [mine],
+        signatures: [
+          { ref: otherKey, signer: OTHER },
+          { ref: mine, signer: subjectParty },
+        ],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor()), "signature-not-listed");
+    });
+
+    it(`an outsider with a malformed signature is refused (${label})`, () => {
+      const unsigned = unsignedBundle({ presentedBy: mine, claims: [mine] });
+      const bundle = {
+        ...unsigned,
+        presentation: {
+          kind: "per-claim",
+          signatures: [
+            { ref: mine, signature: signBundle(unsigned, subjectParty.privateKey) },
+            { ref: otherKey, signature: `${signBundle(unsigned, OTHER.privateKey)}==` },
+          ],
+        },
+      };
+      expectRefused(checkPresentation(bundle, challengeFor()), "signature-not-listed");
+    });
+
+    it(`an outsider of a kind without a key is refused (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        claims: [mine],
+        signatures: [
+          { ref: mine, signer: subjectParty },
+          { ref: WALLET, signer: OTHER },
+        ],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor()), "signature-not-listed");
+    });
+
+    it(`a signature naming a listed claim with other parameters is accepted (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        claims: [mine],
+        signatures: [{ ref: `${mine}?jurisdiction=GB`, signer: subjectParty }],
+      });
+      expect(checkPresentation(bundle, challengeFor())).toEqual({
+        ok: true,
+        claims: [{ ref: mine, standing: CONTROL_PROVED }],
+      });
     });
   });
 
@@ -780,6 +828,31 @@ for (const direction of DIRECTIONS) {
         signatures: [{ ref: mine, signer: subjectParty }],
       });
       expectRefused(checkPresentation(bundle, challengeFor()), "claim-unreadable");
+    });
+
+    it(`with an unreadable signature name and an unlisted signature name, the first is named (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        claims: [mine],
+        signatures: [
+          { ref: mine, signer: subjectParty },
+          { ref: otherKey, signer: OTHER },
+          { ref: "lei:short", signer: subjectParty },
+        ],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor()), "claim-unreadable");
+    });
+
+    it(`with an unlisted signature name and a presenter listed twice, the first is named (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        claims: [mine, `${mine}?jurisdiction=GB`],
+        signatures: [
+          { ref: mine, signer: subjectParty },
+          { ref: otherKey, signer: OTHER },
+        ],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor()), "signature-not-listed");
     });
 
     it(`with a presenter listed twice and a padded signature, the first is named (${label})`, () => {

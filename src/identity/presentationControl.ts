@@ -11,7 +11,7 @@ import { CONTROL_PROVED, isSupportedKind, type Challenge, type Evaluation } from
 /** Why a presentation is refused, in the order the checks run. For the evaluator's own records. */
 export type PresentationRefusal =
   | "malformed" | "unsupported-kind" | "other-nonce" | "wrong-presenter" | "claim-unreadable"
-  | "presenter-listed-twice" | "signature-malformed" | "signature-wrong" | "not-controlled";
+  | "signature-not-listed" | "presenter-listed-twice" | "signature-malformed" | "signature-wrong" | "not-controlled";
 
 /**
  * What a good presentation shows about one claim:
@@ -69,6 +69,7 @@ export function checkPresentation(
   if (!sameCanonicalClaimIdentity(bundle.presentedBy, challenge.for.subject)) return refuse("wrong-presenter");
   if (bundle.claims.some((claim) => !isCanonicalClaimReference(claim.ref))) return refuse("claim-unreadable");
   if (bundle.presentation.signatures.some((entry) => !isCanonicalClaimReference(entry.ref))) return refuse("claim-unreadable");
+  if (bundle.presentation.signatures.some((entry) => !bundle.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, entry.ref)))) return refuse("signature-not-listed");
   if (bundle.claims.filter((claim) => sameCanonicalClaimIdentity(claim.ref, bundle.presentedBy)).length !== 1) return refuse("presenter-listed-twice");
   for (const entry of bundle.presentation.signatures) {
     if (!isCanonicalBase64Url(entry.signature)) return refuse("signature-malformed");
