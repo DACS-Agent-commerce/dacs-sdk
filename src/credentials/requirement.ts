@@ -35,39 +35,14 @@ const MAX_PARAM_DEPTH = 16;
 const MAX_PARAM_NODES = 1024;
 const HOUR_SEC = 3_600;
 
-const REQUIREMENT_KEYS = new Set([
-  "requirementVersion",
-  "required",
-  "oneOf",
-  "preferredPresentation",
-  "primaryClaimSelector",
-]);
-const MEMBER_KEYS = new Set([
-  "scheme",
-  "verificationRequired",
-  "maxAge",
-  "recipeVersion",
-  "parameters",
-]);
+const REQUIREMENT_KEYS = new Set(["requirementVersion", "required", "oneOf", "preferredPresentation", "primaryClaimSelector"]);
+const MEMBER_KEYS = new Set(["scheme", "verificationRequired", "maxAge", "recipeVersion", "parameters"]);
 const CHOICE_KEYS = new Set(["domain", "lei", "namesAccount"]);
-const PRESENTATIONS = new Set([
-  "siwd",
-  "sr1-root",
-  "per-claim",
-  "session-key",
-  "any",
-]);
-const CREDENTIAL_READ_KEYS = new Set([
-  "jobId",
-  "bundleHash",
-  "credentials",
-  "notGiven",
-  "judgedAt",
-]);
+const PRESENTATIONS = new Set(["siwd", "sr1-root", "per-claim", "session-key", "any"]);
+const CREDENTIAL_READ_KEYS = new Set(["jobId", "bundleHash", "credentials", "notGiven", "judgedAt"]);
 
 const NOT_OFFERED_REASON = "This can't be checked yet, so it can't be demanded yet.";
-const MALFORMED_REASON =
-  "This offer asks for something in a form that can't be read. Nothing was started.";
+const MALFORMED_REASON = "This offer asks for something in a form that can't be read. Nothing was started.";
 
 /** The base requirement that every purchase carries: presence of a `did` identity, selected for control. */
 export const BASE_REQUIREMENT: Readonly<BundleRequirement> = deepFreeze({
@@ -87,18 +62,10 @@ export interface CredentialChoice {
   readonly namesAccount: boolean;
 }
 
-export const NO_CHOICE: Readonly<CredentialChoice> = Object.freeze({
-  domain: false,
-  lei: false,
-  namesAccount: false,
-});
+export const NO_CHOICE: Readonly<CredentialChoice> = Object.freeze({ domain: false, lei: false, namesAccount: false });
 
 /** The recipe versions that this release writes into a requirement. Both stay null until live. */
-export const RELEASE_RECIPES: Readonly<{ domain: number | null; lei: number | null }> =
-  Object.freeze({
-    domain: null,
-    lei: null,
-  });
+export const RELEASE_RECIPES: Readonly<{ domain: number | null; lei: number | null }> = Object.freeze({ domain: null, lei: null });
 
 /** What can be checked in this installation now. */
 export interface CheckableNow {
@@ -111,12 +78,7 @@ export interface CheckableNow {
 type Recipes = Readonly<{ domain: number | null; lei: number | null }>;
 
 function isSafeUint(value: unknown): value is number {
-  return (
-    typeof value === "number" &&
-    Number.isSafeInteger(value) &&
-    !Object.is(value, -0) &&
-    value >= 0
-  );
+  return typeof value === "number" && Number.isSafeInteger(value) && !Object.is(value, -0) && value >= 0;
 }
 
 function isPositiveSafeInt(value: unknown): value is number {
@@ -124,12 +86,7 @@ function isPositiveSafeInt(value: unknown): value is number {
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (
-    value === null ||
-    typeof value !== "object" ||
-    Array.isArray(value) ||
-    nodeTypes.isProxy(value)
-  ) {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || nodeTypes.isProxy(value)) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -149,34 +106,21 @@ function readPlainOwnEntries(
     if (typeof key !== "string" || key === "__proto__") return null;
     if (allowedKeys !== undefined && !allowedKeys.has(key)) return null;
     const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
-      return null;
-    }
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return null;
     entries.set(key, descriptor.value);
   }
   return entries;
 }
 
-function readPlainDenseArray(
-  value: unknown,
-  maxLength: number,
-): unknown[] | null {
-  if (
-    !Array.isArray(value) ||
-    nodeTypes.isProxy(value) ||
-    Object.getPrototypeOf(value) !== Array.prototype ||
-    value.length > maxLength
-  ) {
+function readPlainDenseArray(value: unknown, maxLength: number): unknown[] | null {
+  if (!Array.isArray(value) || nodeTypes.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype || value.length > maxLength) {
     return null;
   }
-  const keys = Reflect.ownKeys(value);
-  if (keys.length !== value.length + 1) return null;
+  if (Reflect.ownKeys(value).length !== value.length + 1) return null;
   const items: unknown[] = [];
   for (let index = 0; index < value.length; index += 1) {
     const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) {
-      return null;
-    }
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return null;
     items.push(descriptor.value);
   }
   return items;
@@ -348,15 +292,9 @@ function hasBaseRequirement(requirement: Readonly<BundleRequirement>): boolean {
   );
 }
 
-function isValidCheckableEntry(
-  entry: unknown,
-): entry is { readonly recipeVersion: number; readonly defaultMaxAgeSec: number } {
+function isValidCheckableEntry(entry: unknown): entry is { readonly recipeVersion: number; readonly defaultMaxAgeSec: number } {
   const entries = readPlainOwnEntries(entry);
-  if (entries === null || entries.size !== 2) return false;
-  return (
-    isPositiveSafeInt(entries.get("recipeVersion")) &&
-    isPositiveSafeInt(entries.get("defaultMaxAgeSec"))
-  );
+  return entries !== null && entries.size === 2 && isPositiveSafeInt(entries.get("recipeVersion")) && isPositiveSafeInt(entries.get("defaultMaxAgeSec"));
 }
 
 function isValidRecipes(recipes: unknown): recipes is Recipes {
@@ -364,10 +302,7 @@ function isValidRecipes(recipes: unknown): recipes is Recipes {
   if (entries === null || entries.size !== 2) return false;
   const domain = entries.get("domain");
   const lei = entries.get("lei");
-  return (
-    (domain === null || isPositiveSafeInt(domain)) &&
-    (lei === null || isPositiveSafeInt(lei))
-  );
+  return (domain === null || isPositiveSafeInt(domain)) && (lei === null || isPositiveSafeInt(lei));
 }
 
 function buildRequirement(
@@ -378,46 +313,21 @@ function buildRequirement(
 ): Readonly<BundleRequirement> {
   const required: ClaimRequirement[] = base.required.map((member) => ({
     ...member,
-    ...(member.parameters === undefined
-      ? {}
-      : { parameters: structuredClone(member.parameters) }),
+    ...(member.parameters === undefined ? {} : { parameters: structuredClone(member.parameters) }),
   }));
   if (domain !== null) {
-    required.push({
-      scheme: "domain",
-      verificationRequired: true,
-      recipeVersion: domain.recipeVersion,
-      maxAge: domain.maxAgeSec,
-      parameters: { verificationMethod: "demos-gcr-domain" },
-    });
+    required.push({ scheme: "domain", verificationRequired: true, recipeVersion: domain.recipeVersion, maxAge: domain.maxAgeSec, parameters: { verificationMethod: "demos-gcr-domain" } });
   }
   if (lei !== null) {
-    required.push({
-      scheme: "lei",
-      verificationRequired: true,
-      recipeVersion: lei.recipeVersion,
-      maxAge: lei.maxAgeSec,
-      parameters: { verificationMethod: "consensus-backed-proxy" },
-    });
+    required.push({ scheme: "lei", verificationRequired: true, recipeVersion: lei.recipeVersion, maxAge: lei.maxAgeSec, parameters: { verificationMethod: "consensus-backed-proxy" } });
   }
-  if (namesAccount) {
-    required.push({
-      scheme: "cci-web2",
-      verificationRequired: false,
-    });
-  }
+  if (namesAccount) required.push({ scheme: "cci-web2", verificationRequired: false });
   const built: BundleRequirement = {
     requirementVersion: "1",
     required,
-    ...(base.oneOf === undefined
-      ? {}
-      : { oneOf: structuredClone(base.oneOf) }),
-    ...(base.preferredPresentation === undefined
-      ? {}
-      : { preferredPresentation: base.preferredPresentation }),
-    ...(base.primaryClaimSelector === undefined
-      ? {}
-      : { primaryClaimSelector: base.primaryClaimSelector }),
+    ...(base.oneOf === undefined ? {} : { oneOf: structuredClone(base.oneOf) }),
+    ...(base.preferredPresentation === undefined ? {} : { preferredPresentation: base.preferredPresentation }),
+    ...(base.primaryClaimSelector === undefined ? {} : { primaryClaimSelector: base.primaryClaimSelector }),
   };
   return deepFreeze(built);
 }
@@ -428,13 +338,7 @@ function parseChoice(value: unknown): CredentialChoice | null {
   const domain = entries.get("domain");
   const lei = entries.get("lei");
   const namesAccount = entries.get("namesAccount");
-  if (
-    typeof domain !== "boolean" ||
-    typeof lei !== "boolean" ||
-    typeof namesAccount !== "boolean"
-  ) {
-    return null;
-  }
+  if (typeof domain !== "boolean" || typeof lei !== "boolean" || typeof namesAccount !== "boolean") return null;
   return { domain, lei, namesAccount };
 }
 
