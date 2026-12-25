@@ -2114,10 +2114,10 @@ const stateCases: EvidenceStateCase[] = [
     name: "catch-up-purchase-max-40-walks",
     group: 34,
     kind: "catch-up",
-    what: "Purchase caller stops after 40 walks of 256 blocks when start is 11,000 blocks back",
-    change: "maxWalks = 40 over 11,000-block gap",
+    what: "Walks crossing height 720 stop before it without a verified wider pool; below 720 a purchase caller stops after 40 walks",
+    change: "maxWalks = 40; 256-block walks crossing height 720 and 15-block walks staying below 720",
     expected: { catchUpStopped: "unknown", reason: "evidence-unavailable", maxWalks: 40 },
-    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxHistoryWalks = 40)",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxHistoryWalks = 40); src/substrate/evidence/history.ts (WIDE_POOL_INTERVAL_BLOCKS = 720)",
     build: () => ({
       kind: "catch-up",
       walkLength: EVIDENCE_HARD_LIMITS.maxHistoryBlocks,
