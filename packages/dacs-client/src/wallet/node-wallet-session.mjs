@@ -8,13 +8,13 @@ import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { activeRig, rememberNetwork, selectedNodeEndpoint, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
-import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';
+import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
-import { createAuthorityReader } from './authority-reader.mjs';
-import { registerWalletBinding } from './journal-identity.mjs';
+import { claimAnsweredDuring, createAuthorityReader } from './authority-reader.mjs';
+import { registerWalletBinding, tieWalletBinding } from './journal-identity.mjs';
 import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
@@ -35,7 +35,7 @@ import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport
 // A comparison value inside the descriptor only: `_doPost` checks the URL it is given equals the
 // descriptor's `rpcUrl` and never fetches it, and `bindingRelay` replaces the binding fetches.
 const NODE_WALLET_RELAY_ORIGIN = 'https://node-wallet.invalid';
-const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/, BUYER_CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const PASSIVE_METHODS = ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock'];
 const PAYMENT_EVIDENCE_APPROVAL_MEMBERS = ['prepare', 'open', 'reopen', 'confirm', 'settle'];
 const RPC_FAILED = 'node_wallet_rpc_failed';
@@ -192,11 +192,27 @@ export function tp1AuthorityLabel(binding) {
 export async function admitTp1Authority({ binding, currentLocal } = {}) {
   if (!binding || typeof currentLocal !== 'function') fail('tp1_binding_required');
   const local = currentLocal();
-  await withinAuthorityDeadline(({ signal }) => settleOnAbort(assertTp1Binding(binding, local), signal));
+  const claim = await claimAnsweredDuring(() => withinAuthorityDeadline(({ signal }) => settleOnAbort(assertTp1Binding(binding, local), signal)));
   if (canonicalize(currentLocal()) !== canonicalize(local)) fail('tp1_local_binding_changed');
   const token = Object.freeze({ label: tp1AuthorityLabel(binding) });
-  registerTp1Token(token, { binding, assertAdmitted: assertPurchaseActionsAdmitted });
+  registerTp1Token(token, { binding, assertAdmitted: assertPurchaseActionsAdmitted, claim });
   return token;
+}
+
+/**
+ * Ties a host session's admitted `binding` to its open durable `journal` and its `buyer` claim, so that a later run over the same journal can go on with
+ * the purchases it starts. Synchronous; reads, signs and sends nothing. `owner` is the object `createNodeTransportOwner` returned and `authority` the token
+ * `admitTp1Authority` gave for `binding`. Returns a frozen `{release()}`, the only way to end the tie. The codes of its refusals are in the README ("Host purchase sessions").
+ */
+export function tieBuyerJournal({ owner, authority, binding, journal, buyer } = {}) {
+  if (!transportOwners.has(owner)) fail('buyer_tie_owner_unknown');
+  let local; try { local = owner.currentLocal(); } catch (cause) { fail('buyer_tie_owner_closed', cause); }
+  const admission = tp1AdmissionOf(authority);
+  if (!admission || admission.binding !== binding) fail('buyer_tie_binding_unadmitted');
+  if (canonicalize(binding.local) !== canonicalize(local)) fail('buyer_tie_connection_mismatch');
+  if (typeof buyer !== 'string' || !BUYER_CLAIM.test(buyer) || (admission.claim !== undefined && admission.claim !== buyer)) fail('buyer_tie_buyer_mismatch');
+  const tie = tieWalletBinding({ owner, binding, journal, buyer });
+  return typeof tie === 'string' ? fail(tie) : tie;
 }
 
 /**

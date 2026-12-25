@@ -10,6 +10,30 @@ export function registerWalletBinding(binding, journal, buyer) {
   if (registeredJournal(journal)) walletBindings.set(binding, { journal, buyer });
 }
 
+// The live ties of a host's own sessions, by connection owner: buyer claim -> the tie's handle.
+const ownerTies = new WeakMap();
+
+/**
+ * Ties `binding` to the open durable `journal` and `buyer` on the connection of `owner`, by the rule the Node wallet session uses. Returns
+ * the tie's frozen `{release()}`, or the code of a refusal with nothing registered. The caller has checked the owner, the binding and the buyer.
+ */
+export function tieWalletBinding({ owner, binding, journal, buyer }) {
+  if (!registeredJournal(journal)) return 'buyer_tie_journal_unknown';
+  const { holder, holderState } = journalHolders.get(journal), ties = ownerTies.get(owner) ?? new Map();
+  if (holderState(holder) === 'ended') return 'buyer_tie_journal_closed';
+  if (walletBindings.has(binding)) return 'buyer_tie_binding_tied';
+  if (ties.has(buyer)) return 'buyer_tie_buyer_tied';
+  // Only this very handle ends the tie, once; a later tie of the same buyer or binding has its own.
+  const tie = Object.freeze({ release() {
+    if (ties.get(buyer) !== tie) return;
+    ties.delete(buyer);
+    walletBindings.delete(binding);
+  } });
+  ownerTies.set(owner, ties.set(buyer, tie));
+  registerWalletBinding(binding, journal, buyer);
+  return tie;
+}
+
 export function boundJournalId(binding, journal, buyer) {
   const wallet = walletBindings.get(binding);
   return wallet && wallet.journal === journal && wallet.buyer === buyer ? journal.journalId : null;

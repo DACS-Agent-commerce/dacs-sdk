@@ -5,20 +5,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { payCompletedPurchase, prepareCompletedPurchase, protocolStatus, savedOperation, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
-import { STEPS, finishAgreement, firstProgram, heldBeforeReboot, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
+import { STEPS, finishAgreement, firstProgram, heldBeforeReboot, holdInclusions, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 
 const { commitments } = DACS_SELLER_HTTP_PATHS;
 const commitAsks = (world) => sellerRoutesOf(sellerRequestsOf(world)).filter((route) => route === commitments).length;
-const broadcastOf = (row) => { const call = row.body?.params?.[0]; return call?.extra === 'broadcastTx' ? call.data.response.data.transaction : null; };
 const DEADLINES = ['originalDeadline', 'currentDeadline', 'expiresAt', 'signedRev'];
 const deadlinesOf = (world, purchase) => DEADLINES.map((name) => snapshotOf(world, purchase)[name]);
-
-/** Holds the inclusion of each write from now on; the returned function lets the node show them again. */
-function holdInclusions(node) {
-  const held = [];
-  node.reply = async (row) => { const tx = broadcastOf(row); if (tx) { held.push(tx.hash); node.holdInclusion(tx.hash); } return undefined; };
-  return () => { node.reply = null; held.forEach((hash) => node.releaseInclusion(hash)); };
-}
 
 test('a program that restarts after every step from the begin proof to the planned Agreement completes its purchase', async (t) => {
   const setup = await firstProgram(t);

@@ -282,6 +282,7 @@ async function settle(session, operation) {
   const handoff = await offer(session, operation);
   if (HELD_HANDOFF.includes(handoff?.refused)) refuse(handoff.refused, 'the node gave no clear answer, so no payment was handed out; call again to go on with this purchase');
   if (handoff?.refused === 'payment_time_too_short') refuse(handoff.refused, 'too little time is left for a payment of purchase ' + operation.id + ', so no payment was handed out and nothing was paid; cancel this purchase, then prepare a new one');
+  if (handoff?.refused === 'approval_scope_changed') refuse(handoff.refused, handoff.refusal);
   const sent = handoff?.payload ? await send(session, handoff) : null;
   const result = await service.protocolRecheck(auth);
   const verification = result.verification ?? sent?.report.verification;

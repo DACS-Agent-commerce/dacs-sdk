@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
@@ -305,9 +305,9 @@ test('a purchase with less than ten minutes left is refused before the first wal
     }
   }
 });
-// Gives a seeded purchase the saved times of a seller session: its permission, its capability, and the approval it began under.
-const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800_000 }) => {
-  const approvalSnapshot = { purchaseId: p.operationId, buyer: w.wallet.address, bindingDigest: '1'.repeat(64), originalDeadline: NOW + 1_800_000, currentDeadline: NOW + 1_800_000, expiresAt: NOW + 1_800_000, signedRev: null, approved: null };
+// Gives a seeded purchase the saved times of a seller session: its permission, its capability, and the approval it began under, on this program's connection or another.
+const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800_000, bindingDigest = sha256Hex(canonicalize(w.binding)) }) => {
+  const approvalSnapshot = { purchaseId: p.operationId, buyer: w.wallet.address, bindingDigest, originalDeadline: NOW + 1_800_000, currentDeadline: NOW + 1_800_000, expiresAt: NOW + 1_800_000, signedRev: null, approved: null };
   w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json(?), '$.protocol.sessionCommandCapability', json(?), '$.protocol.sessionBegin', json(?)) WHERE id = ?`)
     .run(...[{ payload: { expiresAt: permission } }, { expiresAt: session }, { scope: { expiresAt: session }, approvalSnapshot }].map((value) => JSON.stringify(value)), p.operationId);
 };
@@ -346,6 +346,27 @@ test('with seven minutes of the seller session left a payment is approved and ha
   const { challengeId, message } = await w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
   const { refused, payload } = await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) });
   assert.deepEqual([refused, payload.content.nonce], [undefined, NUMBER]);
+});
+test('a purchase approved on another connection with nothing saved to compare is asked for no approval and handed to no wallet, and it can be cancelled', async (t) => {
+  const refusal = 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase';
+  const elsewhere = { bindingDigest: '1'.repeat(64) };
+  for (const state of ['awaiting_approval', 'approved']) {
+    const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-other-connection'), request = { operationId: p.operationId, token: p.token };
+    seedSession(w, p, {});
+    if (state === 'awaiting_approval') {
+      seedSession(w, p, elsewhere);
+      await assert.rejects(w.service.issueApprovalChallenge({ ...request, address: w.wallet.address }), { code: 'approval_scope_changed', message: refusal });
+      assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
+    } else {
+      const { challengeId, message } = await w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+      seedSession(w, p, elsewhere);
+      for (const refused of [await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) }), await w.service.prepareHandoff(request)]) {
+        assert.deepEqual([refused.refused, refused.refusal, refused.payload], ['approval_scope_changed', refusal, null]);
+      }
+    }
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], [state, null, 0], state);
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true, state);
+  }
 });
 test('with less than seven minutes of the permission left no payment is approved or handed to the wallet, and with seven minutes it is', async (t) => {
   const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-expiring'), request = { operationId: p.operationId, token: p.token };
