@@ -59,6 +59,7 @@ import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/appr
 import { commitmentReader } from '../../src/dacs/purchase-protocol.mjs';
 import { admissionRecordReader, admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
 import { createOperatorAbort } from '../../src/dacs/operator-abort.mjs';
+import { createOwnListStore } from '../../src/dacs/own-list-store.mjs';
 import { createSellerChallengeLedger } from '../../src/dacs/seller-challenge-ledger.mjs';
 import { createCompletionRecords } from '../../src/dacs/seller-completion-records.mjs';
 import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs';
@@ -234,6 +235,11 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals', (w) => admissionTransactionInternals(w.context.admission)],
     ['src/dacs/seller-admission-transaction.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
     ['src/dacs/operator-abort.mjs#createOperatorAbort', (w) => createOperatorAbort(w.context.admission)],
+    ['src/dacs/own-list-store.mjs#createOwnListStore', () => {
+      const db = new Database(':memory:');
+      t.after(() => db.close());
+      return createOwnListStore({ db });
+    }],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator', (w) => w.context.coordinator],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationAccounting', () => createReservationAccounting({ store: {}, now: () => 0,
       limits: { maxRecords: 1, maxJobs: 1, maxContextRecords: 1, maxNoncesPerBuyerPerWindow: 1 } })],
