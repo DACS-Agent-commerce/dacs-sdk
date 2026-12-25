@@ -19,7 +19,7 @@ import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { nativeWalletLaneKey, registerHeldTransportFacade } from '../../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
 import { walletLane, walletLaneKey } from '../../src/wallet/wallet-lane.mjs';
-import { networkInfo } from './network-info.mjs';
+import { releaseNetworkInfo } from './network-info.mjs';
 import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS as RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
@@ -35,7 +35,7 @@ const PRICE = { amount: '2.5', amountOs: '2500000000' };
 const NODE_BLOCK = 7;
 // The node answers of `world.node.set(purchase, { hash, mode })`.
 const NODE_MODES = Object.freeze({ executed: { state: 'included', status: 'confirmed' }, pending: { state: 'pending', status: 'confirmed' },
-  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'included', status: 'failed' } });
+  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'failed', status: 'failed' } });
 export const DAY_MS = 24 * 60 * 60 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -81,7 +81,7 @@ const closeOnce = (close) => { let closing = null; return () => (closing ??= Pro
  * fixture, `seedCommitted`, `handOff` (approval and handoff) and `issue(key, {createNonce})` (also the one-time guard),
  * `compose(options)` and `serviceWith(protocol)` for other compositions over the same stores, `holdJournalGet()`,
  * `holdEntries()`, `holdNodeRead()`, `failEntries()`, `node` (`set`, `answer`), `sendRecorded`, `recordPasses`, `claimRow`, `reportPortal`,
- * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity`, `chainNonce`, `head` (the node's last block) and `sourceNonce` (what the
+ * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity`, `chainNonce`, `networkInfo`, `head` (the node's last block) and `sourceNonce` (what the
  * source's node answers when it differs from the service's chain) are read live, and so is `clock`, the time the stores and both
  * factories read. `deadline` of `seedCommitted`, `handOff` and `issue` is the deadline of the purchase's signed Agreement.
  */
@@ -99,7 +99,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   const holds = { journalGet: null, entries: null, nodeRead: null, failEntries: false };
   const answers = new Map();
   let applyNode = () => {}, handles = [];
-  const world = { price: PRICE, accountId: null, wallet, seller, verifier: null, directory, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, clock: NOW, authority };
+  const world = { price: PRICE, accountId: null, wallet, seller, verifier: null, directory, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, networkInfo: releaseNetworkInfo(), clock: NOW, authority };
   const closeHandles = async () => { for (const close of handles) await close(); };
   t.after(async () => {
     for (const hold of [holds.journalGet, holds.entries, holds.nodeRead]) hold?.release();
@@ -138,7 +138,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     } };
     const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message) => {
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
-      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: networkInfo() });
+      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: world.networkInfo });
       // The source's node reports the same payer nonce as the service's chain, unless `sourceNonce` is set.
       if (message === 'getLastBlockNumber' && world.head !== undefined) return Response.json({ result: 200, response: world.head });
       return message === 'getAddressNonce' ? Response.json({ result: 200, response: world.sourceNonce ?? world.chainNonce }) : undefined;
@@ -253,7 +253,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.signedTransfer = (purchase, change = {}) => signedTransaction({ ...transferContent(world.coordinates.get(purchase.operationId)), ...change }, signHex);
   const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
 
-  // The node answers one transfer under `hash`: executed, pending, not-found or failed. Its `content` is the purchase's saved tuple
+  // The node answers one transfer under `hash`: executed, pending, not-found or failed, as version 1.0.0-rc.33 does. Its `content` is the purchase's saved tuple
   // unless a test gives another, and its signature is the wallet's over `hash`.
   const node = {
     set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)) }) {
@@ -262,8 +262,10 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       applyNode = (native) => {
         native.transaction = { hash, content: structuredClone(content), signature: signatureOf(hash), status: answer.status, blockNumber: NODE_BLOCK };
         native.block.content.ordered_transactions = [hash];
-        native.statusAnswer = answer.state === 'included' ? { state: 'included', blockNumber: NODE_BLOCK } : { state: answer.state };
+        native.statusAnswer = ['included', 'failed'].includes(answer.state) ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
       };
+      // A payment that failed in a block used its number.
+      if (mode === 'failed') world.chainNonce = Math.max(world.chainNonce, content.nonce);
       applyNode(world.native);
     },
     // The service chain's observation and body for `hash`, in place of the source reader's.

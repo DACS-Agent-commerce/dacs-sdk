@@ -1,12 +1,12 @@
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
-import { networkInfo } from './network-info.mjs';
+import { releaseNetworkInfo } from './network-info.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 
 export const NOW = 1_900_000_000_000, HASH = 'a'.repeat(64), IDENTITY = 'f'.repeat(64);
 export const PAYER = '0x' + 'b'.repeat(64), PAYEE = '0x' + 'c'.repeat(64);
 export const INTENT = `devnet/native-transfer/${HASH}`;
 // The denomination fork active and the signature domain inactive, so a signature covers the hash alone.
-const NETWORK_INFO = { ...networkInfo(), forks: { osDenomination: { activated: true }, ...networkInfo().forks } };
+const NETWORK_INFO = releaseNetworkInfo();
 const json = (response) => new Response(JSON.stringify({ result: 200, response, require_reply: false, extra: null }), { headers: { 'content-type': 'application/json' } });
 
 // The passive contract's fetch: a request held by onFetch rejects with its
@@ -24,7 +24,7 @@ function abortHonouring(signal, work) {
 // request or return a Response to answer it; onFence() may hold the fence.
 // payer, payee and amount set the retained transfer and its wallet lane; pinVersion is the pin label of the source, and pins
 // replaces any of its other pins.
-export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = 'included', journal: durableJournal, payer = PAYER, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
+export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = status === 'failed' ? 'failed' : 'included', journal: durableJournal, payer = PAYER, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
   const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion,endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner', ...pins };
   const context = { network: expected.network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), writes = [], calls = [], lockKeys = [], locks = new Map(), fences = { acquired: 0, released: 0 };
@@ -39,7 +39,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
   const content = { type: 'native', from: payer, from_ed25519_address: payer, to: payee, amount, nonce: 7,
     timestamp: NOW, data: ['native', { nativeOperation: 'send', args: [payee, amount] }] };
   const world = { journal, records, writes, calls, lockKeys, fences, held: () => held,
-    statusAnswer: state === 'included' ? { state, blockNumber: 7 } : { state },
+    statusAnswer: ['included', 'failed'].includes(state) ? { state, blockNumber: 7 } : { state },
     // The node answers the signed amount as a number and the nonce and timestamp as text.
     transaction: { hash: HASH, content: { ...content, amount: Number(amount), nonce: String(content.nonce), timestamp: String(content.timestamp) }, status, blockNumber: 7 },
     block: { number: 7, status: 'confirmed', hash: 'd'.repeat(64), content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } },
