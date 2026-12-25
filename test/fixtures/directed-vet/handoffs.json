@@ -1,0 +1,1738 @@
+{
+  "records": {
+    "buyerPass": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerFail": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "fail",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerIndeterminate": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "indeterminate",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerError": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "error",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerPass": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerFail": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "fail",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerIndeterminate": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "indeterminate",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerError": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "error",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerPassOtherJob": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000B",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerFailSignedBySeller": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "fail",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerFailSignedByBuyer": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "fail",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "sellerAboutItself": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "strangerAboutSeller": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:0000000000000000000000000000000000000000000000000000000000000000",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerPassSellersRequirement": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "4541b0991143b76835081f54948f95f92062889f68995e4441a1d98d78d9ba4e",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerUnknownDecision": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "verified",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    "buyerPassClaimParameter": {
+      "recordVersion": "1",
+      "jobId": "01K0000000000000000000000A",
+      "evaluatedParty": "did:demos:agent:5555555555555555555555555555555555555555555555555555555555555555?jurisdiction=GB",
+      "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0",
+      "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797",
+      "freshness": [],
+      "supplementary": [],
+      "dealSpecific": [],
+      "overallDecision": "pass",
+      "generatedAt": 600000,
+      "signature": {
+        "algorithm": "ed25519",
+        "signer": "did:demos:agent:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    }
+  },
+  "examples": [
+    {
+      "name": "buyer's result passed, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result passed-unproved, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed-unproved",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result passed-unproved, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "passed-unproved"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result failed, seller's result passed",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerFail",
+          "checked": "requirement",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "failed",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result failed, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerFail",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "failed"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result indeterminate, seller's result passed",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerIndeterminate",
+          "checked": "requirement",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "indeterminate",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result indeterminate, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerIndeterminate",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "indeterminate"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result error, seller's result passed",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerError",
+          "checked": "requirement",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "error",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result error, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerError",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "error"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result absent, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "absent"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "absent",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result absent, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "absent"
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "absent"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result refused, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "late"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "refused",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result refused, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "refused",
+          "why": "late"
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "refused"
+        ]
+      }
+    },
+    {
+      "name": "buyer's result unavailable, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "unavailable"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "unavailable",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result unavailable, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "unavailable"
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "unavailable"
+        ]
+      }
+    },
+    {
+      "name": "a failed check is signed by the party that ran it, in both directions",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerFail",
+          "checked": "requirement",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerFail",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "kinds": [
+          "failed",
+          "failed"
+        ]
+      }
+    },
+    {
+      "name": "a stranger used the issued nonce",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "wrong-sender"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "refused",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "the buyer's failure is saved and not signed yet",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "failed-unsigned"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "failed",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "the seller's failure is saved and not signed yet",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "failed-unsigned"
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "failed"
+        ]
+      }
+    },
+    {
+      "name": "the buyer's result is missing",
+      "buyerAsks": "nothing",
+      "pair": {
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "direction-missing",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "the seller's result is missing",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "direction-missing",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "the two results are swapped",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "swapped-direction",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "the two results are swapped when both sides ask the same",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "sellerAboutBuyer",
+          "state": "absent"
+        },
+        "sellerAboutBuyer": {
+          "for": "buyerAboutSeller",
+          "state": "absent"
+        }
+      },
+      "expect": {
+        "refusal": "swapped-direction",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "one direction is given twice",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "swapped-direction",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "a result for another job",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "otherJob",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "other-evaluation",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a state that does not exist",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "verified"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "unknown-state",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a refusal that carries a record",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "late",
+          "record": "buyerFail"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a record with an unknown decision",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerUnknownDecision",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a receipt that is not a full reference",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "contentHash": "737377408453c6f7d3831b81b5068097b9e557513b57caa5425164dbc86f5b2a"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a refusal with an unknown reason",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "seller verified"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "an empty requirement shown as checked",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "checked-mismatch",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a requirement shown as nothing checked",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "checked-mismatch",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "a record from another job",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPassOtherJob",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-other-job",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a failure about the seller signed by the seller",
+      "buyerAsks": "lei",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerFailSignedBySeller",
+          "checked": "requirement",
+          "receipt": null
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-wrong-signer",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a failure about the buyer signed by the buyer",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerFailSignedByBuyer",
+          "checked": "requirement",
+          "receipt": null
+        }
+      },
+      "expect": {
+        "refusal": "record-wrong-signer",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "a record signed by a stranger",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "strangerAboutSeller",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-wrong-signer",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "the seller checked itself",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerAboutItself",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-wrong-subject",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "a record under the other side's requirement",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPassSellersRequirement",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-other-requirement",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "the presentation was of a kind that is not supported",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "unsupported-kind"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "refused",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "a new challenge that would end after the job refuses no direction",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "ends-after-job"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a message with the nonce of another job refuses no direction",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "no-issued-nonce"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a result whose evaluation has no canonical form",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "noCanonicalForm",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a record about the seller written with a claim parameter",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPassClaimParameter",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "record-wrong-subject",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a record from another job, and the other result is missing",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPassOtherJob",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        }
+      },
+      "expect": {
+        "refusal": "direction-missing",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
+      "name": "a pair with one verdict for both directions",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        },
+        "verdict": "passed"
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "buyer's result undecided, seller's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "undecided"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "recorded",
+          "record": "sellerPass",
+          "checked": "requirement",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:sellerPass"
+            },
+            "contentHash": "d515abf0bdc7b9eaf3010e9df68121569a57e145fae2a6b693064adde28748e8"
+          }
+        }
+      },
+      "expect": {
+        "kinds": [
+          "indeterminate",
+          "passed"
+        ]
+      }
+    },
+    {
+      "name": "seller's result undecided, buyer's result passed",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "recorded",
+          "record": "buyerPass",
+          "checked": "nothing",
+          "receipt": {
+            "anchor": {
+              "kind": "storage-program",
+              "locator": "example:buyerPass"
+            },
+            "contentHash": "ebe5b68793006b59f0d61858944d45030eceee478206cd90692400ae9e8d9f7e"
+          }
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "undecided"
+        }
+      },
+      "expect": {
+        "kinds": [
+          "passed",
+          "indeterminate"
+        ]
+      }
+    }
+  ]
+}
