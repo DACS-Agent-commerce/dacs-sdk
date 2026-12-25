@@ -21,6 +21,8 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
+const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but a check read its wallet transaction number as used, which a failed payment does not do. '
+  + 'The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
 const PROOF = 'closed-before-signing';
 const iso = (ms) => new Date(ms).toISOString();
@@ -628,6 +630,30 @@ test('without that write, its refusal or the exact answer the purchase is held a
   }
 });
 
+test('a write that is not this wallet\'s, is not known to the source or is not read back never ends the purchase, with and without a close', async (t) => {
+  for (const options of [{}, { closePayment: undefined }]) {
+    for (const [name, write, change] of [
+      ['a write the source does not know', null],
+      ['a write of another wallet at the same number', null, (row) => { row.signedTransaction.content.from = `0x${'9'.repeat(64)}`; }],
+      ['a write that is not read back', { stage: 'submitted' }],
+    ]) {
+      const { w, p, asked, saveWrite } = await overtaken(t, { write, ...options }), why = `${name}, ${'closePayment' in options ? 'without' : 'with'} a close`;
+      if (change) {
+        await saveWrite({});
+        const key = `devnet/native-transfer/${OTHER}`, row = structuredClone(await w.durable.get(key));
+        change(row);
+        await w.durable.put(key, row);
+      }
+      for (const number of [p.expectedNonce, p.createNonce, p.expectedNonce]) {
+        w.chainNonce = number;
+        const { cancelled } = await cancel(w, p).catch(() => ({ cancelled: false }));
+        assert.deepEqual([cancelled, eventsOf(w, p, 'cancelled'), asked], [false, [], []], why);
+        await blocked(w, why);
+      }
+    }
+  }
+});
+
 test('a used number that another check saves while the source keeps the cancellation ends nothing, whatever this cancel read', async (t) => {
   // The relay never took the payment, or it is closed here; meanwhile a second cancel reads the used number and cannot decide.
   for (const [name, answer, held] of [['never taken by the relay', 'unsigned', 'purchase'], ['closed by the relay', 'signed', 'lane']]) {
@@ -872,52 +898,39 @@ test('without a close a payment that failed on the chain ends as before, with no
   }
 });
 
-// A failed payment over each kind of host whose payer number is read as used once, by the service (`chainNonce`) or by the source alone.
-async function eachReadUsed(t, head, work) {
+// The service's own chain and the source's node each read the payer number. One of them reads it as used; later answers show it unused.
+test('a failed payment whose number was once read as used stays held whatever its node or another one answers later, also at a higher block and after a restart', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
-    for (const by of ['chainNonce', 'sourceNonce']) {
-      const world = await failedPayment(t, options), { w, p, asked } = world, why = `${by}, ${'closePayment' in options ? 'without' : 'with'} a close`;
-      const answer = async (at, used) => { w.head = at; w[by] = used ? p.expectedNonce : by === 'chainNonce' ? p.createNonce : undefined; return (await cancel(w, p)).cancelled; };
-      const held = async (at, name) => {
-        assert.equal(await answer(at, false), false, `${why}, ${name}`);
-        assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled'), failureChecks(w, p), asked], ['payment_uncertain', [], [], []], `${why}, ${name}`);
-        await blocked(w, `${why}, ${name}`);
-      };
-      const ended = async (at) => {
-        assert.equal(await answer(at, false), true, why);
-        assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled').map(({ data }) => data.reason), failureChecks(w, p).length], ['cancelled', [FAILED], 'closePayment' in options ? 0 : 1], why);
-        w.price = { amount: '3.5', amountOs: '3500000000' }; // the source refuses the ended payment's own terms at this number
-        await w.handOff('TEST-next', { createNonce: p.createNonce });
-      };
-      assert.equal(await answer(head, true), false, why);
-      await work({ ...world, why, answer, held, ended });
+    for (const [by, other] of [['chainNonce', 'sourceNonce'], ['sourceNonce', 'chainNonce']]) {
+      const { w, p, asked } = await failedPayment(t, options), why = `${by}, ${'closePayment' in options ? 'without' : 'with'} a close`;
+      w[other] = p.createNonce; // the other node is behind and never sees the use
+      w[by] = p.expectedNonce;
+      const first = await cancel(w, p);
+      assert.deepEqual([first.cancelled, first.message], [false, NUMBER_WAS_USED], why);
+      const read = w.history(p).filter(({ data }) => data?.nonce === p.expectedNonce || data?.usedNonce === p.expectedNonce);
+      assert.ok(read.length > 0, `${why}: the number is on record`);
+      for (const when of ['at once', 'at a higher block', 'after a restart']) {
+        if (when === 'at a higher block') w.head = 1_000_000;
+        if (when === 'after a restart') await w.restart();
+        w[by] = p.createNonce;
+        const { cancelled, message } = await cancel(w, p);
+        assert.deepEqual([cancelled, message], [false, NUMBER_WAS_USED], `${why}, ${when}`);
+        assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled'), failureChecks(w, p), asked], ['payment_uncertain', [], [], []], `${why}, ${when}`);
+        assert.equal(w.history(p).filter(({ data }) => data?.usedNonce === p.expectedNonce).length <= 1, true, `${why}, ${when}: saved once`);
+        await blocked(w, `${why}, ${when}`);
+      }
     }
   }
-}
-const readBlocks = (w, p) => eventsOf(w, p, 'cancel_deferred').flatMap(({ data }) => data.readBy ?? []);
-
-test('a failed payment whose number was once read as used stays held against an older answer of the node, also after a restart, and ends once an answer no older than that reading shows the number unused', async (t) => {
-  await eachReadUsed(t, 60, async ({ w, p, why, held, ended }) => {
-    assert.deepEqual(readBlocks(w, p), [60], why);
-    await held(59, 'an older answer');
-    await w.restart();
-    await held(59, 'an older answer after a restart');
-    await held(undefined, 'no block height');
-    assert.deepEqual(readBlocks(w, p), [60], why);
-    await ended(60);
-  });
 });
 
-test('the block of the last reading counts, and a reading that names no block keeps the purchase held until a later one does', async (t) => {
-  await eachReadUsed(t, undefined, async ({ w, p, why, answer, held, ended }) => {
-    assert.deepEqual(readBlocks(w, p), [], why);
-    await held(900, 'the first reading names no block');
-    assert.equal(await answer(60, true), false, why);
-    assert.equal(await answer(70, true), false, why);
-    assert.deepEqual(readBlocks(w, p), [60, 70], why);
-    await held(69, 'older than the last reading');
-    await ended(71);
-  });
+test('a record that also names the block of a used reading holds the failed payment like any other', async (t) => {
+  for (const options of [{}, { closePayment: undefined }]) {
+    const { w, p } = await failedPayment(t, options);
+    event('cancel_deferred', { reason: 'the payer nonce was read as used by this block', usedNonce: p.expectedNonce, readBy: 1 })({ w, p });
+    const { cancelled, message } = await cancel(w, p);
+    assert.deepEqual([cancelled, message, w.operation(p).status, eventsOf(w, p, 'cancelled')], [false, NUMBER_WAS_USED, 'payment_uncertain', []]);
+    await blocked(w);
+  }
 });
 
 test('a used number that another check saves while the source reads the failed payment ends nothing', async (t) => {
