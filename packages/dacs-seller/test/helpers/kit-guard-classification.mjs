@@ -170,6 +170,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-purchase-capacity.mjs': { effect: {  }, pure: ['createPurchaseCapacity', 'ownsPurchaseCapacity', 'unspent'] },
   'src/dacs/seller-request-places.mjs': { effect: {}, pure: ['createJobLook', 'createRequestPlaces'] },
   'src/dacs/seller-reservation-accounting.mjs': { effect: { createReservationAccounting: ['reserveAccounted'], createReservationCoordinator: ['reserveCoordinated'] }, pure: ['createLiveAttemptGate', 'requestNonceKey'] },
+  // The saved opening request and the payment records are only read and judged; the profile gate and the readers are passed in.
+  'src/dacs/seller-saved-request.mjs': { effect: {}, pure: ['checkPreCommitmentGate', 'extractOpeningRequest', 'formatProfileJobHeldAnswer', 'heldJobRefusal', 'isHex64', 'readSavedRequestFromDb',
+    'readSellerPaymentRecords', 'readSellerProfileFacts', 'refuseHeldJob', 'savedRequestFor', 'validateSavedRequest'] },
   'src/dacs/seller-transport-auth.mjs': { effect: {  }, pure: ['SellerTransportError', 'createSellerTransportStore', 'pinValid', 'readSellerSessionState', 'retainedReservationRead', 'sellerContextChallengeScope', 'sellerContextScopeHash', 'sellerStoreInternals', 'validateBody'] },
   'src/dacs/seller-wire-requests.mjs': { effect: {  }, pure: ['createWireContext', 'openWireRequest', 'wireAuthenticator'] },
   'src/dacs/session-admission.mjs': { effect: {  }, pure: ['hasPresenceOnlyClaim', 'identityPresentationValid', 'isOrchestratorVetMode', 'listingRevocationProblem', 'readAdmissionCapability', 'sellerBundleProblem', 'sellerRecordVerifier', 'sellerSessionPresentationProblem', 'sessionAdmissionConfig', 'sessionAdmissionProblem', 'vetAnchorReceiptProblem', 'vetRecordProblem'] },

@@ -356,6 +356,7 @@ export const WEIGHTS = {
     "seller-request-places.test.mjs": 0.8,
     "seller-resume-hint.test.mjs": 4.1,
     "seller-resume-proof-durability.test.mjs": 44.2,
+    "seller-saved-request.test.mjs": 2,
     "seller-session-host-ownership.test.mjs": 8.1,
     "seller-session-key-secrecy.test.mjs": 2.7,
     "seller-settlement-profile.test.mjs": 42.6,
