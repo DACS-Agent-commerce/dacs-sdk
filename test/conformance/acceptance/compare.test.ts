@@ -5,6 +5,12 @@ import { EVENTS, readCatalog, readRun, type Catalog, type Run } from "./trace.js
 import { LedgerError } from "./ledger.js";
 import { play, spread } from "./model.js";
 import {
+  KNOWN_CAUSES,
+  OTHER_KNOWN_STATUSES,
+  PAID_STATUSES,
+  UNPAID_ENDED_STATUSES,
+} from "./compareRules.js";
+import {
   compareRun,
   firstOrderDiff,
   judgeRun,
@@ -1099,4 +1105,58 @@ describe("ordered trace comparator", () => {
       expect(checked).toBeGreaterThan(1000);
     });
   }
+
+  it("contains every buyer status and seller payment intake reason read from source files", () => {
+    const purchasesSrc = readFileSync(new URL("../../../packages/dacs-client/src/purchases.mjs", import.meta.url), "utf8");
+    const helpBlock = purchasesSrc.match(/export const PURCHASE_STATUS_HELP = \{([\s\S]*?)\n\};/)?.[1];
+    expect(helpBlock).toBeDefined();
+    const buyerStatuses = [...helpBlock!.matchAll(/^\s*([a-z_]+):/gm)].map((m) => m[1]!);
+    expect(buyerStatuses.length).toBe(14);
+    const knownStatuses = new Set([...PAID_STATUSES, ...UNPAID_ENDED_STATUSES, ...OTHER_KNOWN_STATUSES]);
+    expect(buyerStatuses.filter((s) => !knownStatuses.has(s))).toEqual([]);
+    expect(PAID_STATUSES.has("settled_verified")).toBe(true);
+    for (const s of ["agreement_rejected", "expired", "terms_changed", "superseded"]) {
+      expect(UNPAID_ENDED_STATUSES.has(s), s).toBe(true);
+    }
+
+    const intakeSrc = readFileSync(new URL("../../../src/seller/paymentIntake.ts", import.meta.url), "utf8");
+    const directRejects = [...new Set([...intakeSrc.matchAll(/reject\("([^"]+)"\)/g)].map((m) => m[1]!))];
+    expect(directRejects.length).toBe(30);
+    const listingReasons = [...new Set([...intakeSrc.matchAll(/return "(phase-[^"]+)"/g)].map((m) => m[1]!))];
+    const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
+
+    const sellerSrc = readFileSync(new URL("../../../packages/dacs-seller/src/dacs/seller-agent.mjs", import.meta.url), "utf8");
+    const refusedBlock = sellerSrc.match(/const refusedPayment = [\s\S]*?\n  \};/)?.[0];
+    expect(refusedBlock).toBeDefined();
+    const handedOn = [...new Set([...refusedBlock!.matchAll(/reason: '([^']+)'/g)].map((m) => m[1]!))];
+    expect(handedOn).toContain("payment_belongs_to_another_order");
+
+    const allCauses = [...directRejects, ...listingReasons, ...conflictReasons, ...handedOn];
+    expect(allCauses.filter((c) => !KNOWN_CAUSES.has(c))).toEqual([]);
+
+    // Exercise classified buyer statuses and seller-handed-on intake reasons through compareRun.
+    expect(compareRun(catalog, expected, makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "settled_verified" }],
+    })).result).toBe("passed");
+    for (const unpaidStatus of ["agreement_rejected", "expired", "terms_changed", "superseded"]) {
+      const badPaid = compareRun(catalog, expected, makeRun(catalog, {
+        answers: [{ job: "j1", by: "buyer", status: unpaidStatus }],
+      }));
+      expect([badPaid.result, badPaid.first?.kind], unpaidStatus).toEqual(["failed", "end-mismatch"]);
+      const goodUnpaid = compareRun(catalog, expected, makeRun(catalog, {
+        case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: unpaidStatus, cause: "version-mismatch" }],
+      }));
+      expect(goodUnpaid.result, unpaidStatus).toBe("passed");
+    }
+    const unpaidSettled = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "settled_verified", cause: "version-mismatch" }],
+    }));
+    expect([unpaidSettled.result, unpaidSettled.first?.kind]).toEqual(["failed", "end-mismatch"]);
+
+    for (const cause of ["payment-before-finalized-commitment", "settlement-identity-replay"]) {
+      expect(compareRun(catalog, expected, makeRun(catalog, {
+        answers: [{ job: "j1", by: "buyer", status: "settled_verified", cause }],
+      })).result, cause).toBe("passed");
+    }
+  });
 });

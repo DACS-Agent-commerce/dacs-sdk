@@ -111,9 +111,18 @@ export function checkOrderBetweenSides(run: Run, job: string): RuleFinding[] {
 
 const PAID_ENDS: ReadonlySet<Job["end"]> = new Set(["bought", "delivery due", "held"]);
 const UNPAID_ENDS: ReadonlySet<Job["end"]> = new Set(["closed", "not started", "open"]);
-const PAID_STATUSES: ReadonlySet<string> = new Set(["bought", "paid", "payment-evidenced", "delivery-due", "delivery due", "delivered"]);
-const UNPAID_ENDED_STATUSES: ReadonlySet<string> = new Set(["closed", "cancelled", "canceled", "not-started", "not started", "rejected"]);
-const OTHER_KNOWN_STATUSES: ReadonlySet<string> = new Set(["open", "held"]);
+export const PAID_STATUSES: ReadonlySet<string> = new Set([
+  "bought", "paid", "payment-evidenced", "delivery-due", "delivery due", "delivered", "settled_verified",
+]);
+export const UNPAID_ENDED_STATUSES: ReadonlySet<string> = new Set([
+  "closed", "cancelled", "canceled", "not-started", "not started", "rejected",
+  "agreement_rejected", "expired", "terms_changed", "superseded",
+]);
+export const OTHER_KNOWN_STATUSES: ReadonlySet<string> = new Set([
+  "open", "held",
+  "agreement_pending", "awaiting_approval", "approved", "payment_handoff",
+  "broadcast_reported", "payment_uncertain", "payment_failed", "payment_mismatch",
+]);
 
 /** Checks buyer answer statuses against Job.end, failing only on plain contradictions and holding unknown words. */
 export function checkJobEnd(run: Run, job: Job): RuleFinding[] {
@@ -217,7 +226,7 @@ export function checkRecordReuse(run: Run): RuleFinding[] {
 
 const CHECK_FAILED: ReadonlySet<string> = new Set(["check-failed", "seller-check-failed"]);
 const CHECK_UNCLEAR: ReadonlySet<string> = new Set(["check-unclear", "seller-check-unclear"]);
-const KNOWN_CAUSES: ReadonlySet<string> = new Set([
+export const KNOWN_CAUSES: ReadonlySet<string> = new Set([
   ...CHECK_FAILED,
   ...CHECK_UNCLEAR,
   "version-mismatch",
@@ -228,7 +237,41 @@ const KNOWN_CAUSES: ReadonlySet<string> = new Set([
   "another-buyer-first",
   "credential-ended",
   "payment_belongs_to_another_order",
+  "agreement-listing-conformance-failed",
+  "commitment-agreement-mismatch",
+  "demos-finality-invalid",
+  "demos-transfer-failed",
+  "demos-transfer-invalid",
   "demos-transfer-party-or-identity-mismatch",
+  "listing-at-commit-admission-mismatch",
+  "party-bundle-agreement-mismatch",
+  "payee-destination-binding-mismatch",
+  "payer-address-not-demos-bound",
+  "payer-paying-key-not-in-bundle",
+  "payload-verification-producer-admission-mismatch",
+  "payload-verification-producer-admission-unexpected",
+  "payment-after-deadline",
+  "payment-amount-invalid",
+  "payment-amount-mismatch",
+  "payment-asset-mismatch",
+  "payment-before-finalized-commitment",
+  "payout-binding-mismatch",
+  "phase-is-not-supported-payment",
+  "phase-rail-mismatch",
+  "receipt-rail-kind-mismatch",
+  "settlement-authorization-scope-conflict",
+  "settlement-identity-replay",
+  "settlement-winner-conflict-after-consumption",
+  "unsupported-or-malformed-agreement",
+  "unsupported-or-mismatched-rail",
+  "x402-asset-mismatch",
+  "x402-chain-mismatch",
+  "x402-finality-mismatch",
+  "x402-finality-policy-invalid",
+  "x402-http-resource-mismatch",
+  "x402-session-binding-mismatch",
+  "x402-transfer-failed",
+  "x402-transfer-party-or-identity-mismatch",
 ]);
 
 /** Enforces a closed cause vocabulary and checks failed-vs-unclear separation and presence when job.why is set. */
