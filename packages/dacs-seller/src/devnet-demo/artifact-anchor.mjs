@@ -27,6 +27,7 @@ import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
+import { keepVetCleanupReads } from './vet-cleanup-read.mjs';
 import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
@@ -194,7 +195,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   };
   // A retained intent is authorized by its own signed binding, never the caller's.
   const createBinding=(transaction)=>{const data=transaction?.content?.data?.[1];return{artifactKind:data?.metadata?.artifactKind,jobId:data?.metadata?.artifactBinding?.jobId ?? data?.data?.jobId};};
-  const authorizeRetained=(retained)=>{const binding=createBinding(retained?.transaction);authorizeJob(binding.artifactKind,binding.jobId);};
+  const authorizeRetained=(retained,authorize=authorizeJob)=>{const binding=createBinding(retained?.transaction);authorize(binding.artifactKind,binding.jobId);};
   if(!journal || !['get','put','entries','withWalletLock'].every((key)=>typeof journal[key]==='function')) throw new TypeError('a durable public demo journal is required');
   if(typeof walletFactory!=='function') throw new TypeError('the packaged seller wallet factory is required');
   if(network!==sourceCapability.pins.network) throw new TypeError('demo wallet network differs from the source pin');
@@ -713,16 +714,18 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
   // options.resend and options.authorizeResend as for read: by default a passive
   // readback, no rebroadcast.
-  async function readRetained({logicalAddress,artifactKind,writer=claim,fresh=false,proofOfNoIntent=false},{resend=false,authorizeResend}={}) {
+  const readRetained=(input,options)=>readRetainedUnder(authorizeJob,input,options);
+  // authorizeAccess(artifactKind, jobId) throws for a job this read may not answer: authorizeJob, or the Vet cleanup reader's check of its row.
+  async function readRetainedUnder(authorizeAccess,{logicalAddress,artifactKind,writer=claim,fresh=false,proofOfNoIntent=false},{resend=false,authorizeResend}={}) {
     const refusal=resendOptionsRefusal({resend,authorizeResend});
     if(refusal) return refusal;
     if(writer!==claim || !kinds.has(artifactKind) || typeof proofOfNoIntent!=='boolean') return {status:'rejected',reason:'demo retained read scope differs'};
-    authorizeJob(artifactKind,logicalAddress.split(':')[2]);
+    authorizeAccess(artifactKind,logicalAddress.split(':')[2]);
     return journal.withWalletLock(keyFor(logicalAddress),async()=>{
       const retained=await journal.get(keyFor(logicalAddress));
       if(!retained) return proofOfNoIntent?noIntentAbsence(logicalAddress):{status:'absent',reason:'no seller-owned demo CREATE intent'};
       if(retained.input?.artifactKind!==artifactKind || retained.input?.writer!==writer || retained.input?.logicalAddress!==logicalAddress){refusalProof('immutable-scope-conflict',logicalAddress,retained.inputHash);return {status:'rejected',reason:'retained demo CREATE scope differs'};}
-      authorizeRetained(retained);
+      authorizeRetained(retained,authorizeAccess);
       // After the access check, before any proof, readback or send: a Vet intent kept under the other mode is refused, never read, resent, resumed or proven unsigned.
       if(!retainedValidInVetMode(retained)) return {status:'rejected',reason:'retained demo CREATE is not valid in this anchor\'s Vet mode'};
       // As read: only an exact 'closing' row reads as the proven absence (the
@@ -746,7 +749,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     try { authorizeRetained(retained); } catch { return null; }
     return structuredClone(retained.signedProjection);
   }
-  async function verifyReceipt({logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false},{onIndeterminate}={}) {
+  const verifyReceipt=(input,options)=>verifyReceiptUnder(authorizeJob,input,options);
+  async function verifyReceiptUnder(authorizeAccess,{logicalAddress,artifact,artifactKind,receipt,writer=claim,verifier=writer,signedProjection,deliveryBinding,fresh=false,passive=false},{onIndeterminate}={}) {
     // The request itself is checked first, with no read: this anchor's writer, an artifact of a kind it publishes in that writer's signed shape,
     // and a receipt naming a transaction hash.
     if(writer!==claim || !kinds.has(artifactKind) || !artifactValid(artifactKind,artifact,claim,verifier,vetMode) || !HASH.test(receipt?.transactionRef?.value ?? '')) return 'invalid';
@@ -755,14 +759,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const ownProjection=await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
     const projection=signedProjection ?? ownProjection;
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
-    if(!projection) { authorizeJob(artifactKind,requestJob); return 'indeterminate'; }
+    if(!projection) { authorizeAccess(artifactKind,requestJob); return 'indeterminate'; }
     const isKept=keptBy(projection,logicalAddress);
     const projVerdict=await checker.verifyReceiptProjection({projection,receipt,isKept},{onIndeterminate});
     if(projVerdict!=='valid') return projVerdict;
     // Authorize the signed transaction's own job before the cache, the binder or the receipt reader; a request naming another job or kind
     // than that transaction is invalid without any read.
     const bound=createBinding(projection);
-    authorizeJob(bound.artifactKind,bound.jobId);
+    authorizeAccess(bound.artifactKind,bound.jobId);
     if(bound.artifactKind!==artifactKind || bound.jobId!==requestJob) return 'invalid';
     const input={logicalAddress,artifact:clone(artifact),artifactKind,writer,receiptContentHash:contentHash(artifact),...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
     const cacheable=cachedKinds.has(artifactKind),cacheKey=cacheScope(input,projection,receipt);
@@ -774,6 +778,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   }
   const resumeParts={observeSource,journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,snapshot,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,releaseRecordedUnsent:wallet.releaseRecordedUnsent,resumeGateKey:approvalQueueKey,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
   resumeParts.reconcileApprovals=()=>reconcileApprovals?.(request=>retainedApprovalIncluded(resumeParts,request));
-  return Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,readNetworkInfo:checker.readNetworkInfo,
+  const anchor=Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,readNetworkInfo:checker.readNetworkInfo,
     resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request),unsignedProof:(request)=>unsignedProofOf(resumeParts,request)});
+  // Never a member of the anchor. These take no options, so neither can be asked to resend.
+  keepVetCleanupReads(anchor,()=>({writer:claim,unsignedProof:(authorize,input)=>unsignedProofOf(resumeParts,input,authorize),readRetained:(authorize,input)=>readRetainedUnder(authorize,input),verifyReceipt:(authorize,input)=>verifyReceiptUnder(authorize,input)}));
+  return anchor;
 }

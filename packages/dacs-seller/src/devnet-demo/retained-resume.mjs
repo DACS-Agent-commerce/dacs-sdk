@@ -325,11 +325,14 @@ async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
  * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent, and
  * that the key was not asked for (`mayHaveBeenAsked`), whatever the row says. It takes the address's lock, reads no node, writes and sends
  * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
+ * `authorize(artifactKind, jobId)`, when given, is asked before the lock and again under it and throws for a job this proof may not answer.
  */
-export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }) {
-  const key = anchor.keyFor(logicalAddress);
+export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, authorize = () => {}) {
+  const key = anchor.keyFor(logicalAddress), jobId = logicalAddress.split(':')[2];
+  authorize(artifactKind, jobId);
   return anchor.journal.withWalletLock(key, async () => {
     const retained = await anchor.journal.get(key);
+    authorize(artifactKind, jobId);
     const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
       && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
     if (!firstIntentAtMost || !await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;

@@ -287,7 +287,10 @@ const recorders = {
       if (commitment && read?.status === 'present') record({ event: 'commitmentRead', logicalAddress: query.logicalAddress, read });
       return read;
     };
-    return Object.freeze({ ...anchor, readRetained });
+    // The host's cleanup reads the anchor through the reads kept for it, so the recorder keeps the real anchor's own.
+    const recorded = Object.freeze({ ...anchor, readRetained });
+    vetCleanup.keepVetCleanupReads(recorded, () => vetCleanup.keptVetCleanupReads(anchor));
+    return recorded;
   },
   // The agent's settlement binding: a bind that finds the settlement held by another job's signing gate is recorded as a
   // `settlementWait` before it waits (or, in a copy without the wait, binds at once).
@@ -337,6 +340,9 @@ for (const [from, target, name] of RECORDED) {
     + `export const ${name} = standIn(${JSON.stringify(name)}, real.${name});\n`;
   redirectImport({ target, from, replacement: `data:text/javascript,${encodeURIComponent(source)}` });
 }
+
+// The copy's own module of the cleanup reads, loaded once every import of the copy is redirected.
+const vetCleanup = await import(new URL('src/devnet-demo/vet-cleanup-read.mjs', kit).href);
 
 process.on('exit', () => {
   record({ event: 'exit', manualSignalIsLeaseSignal: seen.manualSignal !== undefined && seen.manualSignal === seen.lease?.manualApprovalSignal,

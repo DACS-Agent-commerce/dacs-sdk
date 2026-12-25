@@ -615,6 +615,8 @@ function withSessionHook(capabilities, hook) {
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
  * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * `rowBuyers` (claims enrolled beside the test buyer's) opens buyer access to every buyer and reads each job's buyer from its admission
+ * row through the host's lease, as the CLI's composition does; without it every job's buyer is the test buyer.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
  * `onPortOpen({ lease, port, startAnother, listing, buyerAccess, signer })` right after the port is open and registered (`publications`, when given,
  * replace the port's publications; the world then leaves `nativeDemDelivery` to its `afterFinalize`). `startAnother()` starts one more host
@@ -626,7 +628,7 @@ function withSessionHook(capabilities, hook) {
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
+  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -648,9 +650,11 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   replies = replyChain(node);
   replies.add(payments.answer);
   node.blockOf = blockAfterPayments;
-  const participantImplementations = enrollment([buyer.claim]);
-  let buyerWithdrawn = false;
-  const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) });
+  const participantImplementations = enrollment([buyer.claim, ...rowBuyers ?? []]);
+  let buyerWithdrawn = false, currentLease = null;
+  const buyerAccess = rowBuyers === null
+    ? createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) })
+    : createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => currentLease?.admissionBuyerForJob(jobId) ?? null, buyerLookupReady: () => currentLease?.admissionBuyerLookupReady() === true });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
   const options = await portOptions(node, async () => keyRecordBytes(), { endpoint, approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
@@ -662,6 +666,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
   const buildCapabilities = async (lease) => {
+    currentLease = lease;
     await onLease?.({ lease, startAnother });
     // Every start after the first reopens the journals the first one made.
     const opened = createSellerWalletSession(opens++ === 0 ? options : { ...options, journalMode: 'open' });

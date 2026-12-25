@@ -91,7 +91,7 @@ import { isPaymentEvidenceWalletJournalPair } from './dacs/payment-evidence-wall
 import { publicSignedCreatesFor } from './dacs/public-signed-creates.mjs';
 import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
-import { admissionRecordReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
+import { admissionRecordReader, admissionVetRowReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createOperatorAbort } from './dacs/operator-abort.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
@@ -113,6 +113,7 @@ import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
+import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
 import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
 import { trackConnections } from './host-connections.mjs';
@@ -157,10 +158,10 @@ const SWEEP_INTERVAL_MS = 60000;
 
 // Compensation's evidence for the two Vet sink addresses of a context row. The seller's own journals are asked first (`unsignedProof`, when the
 // anchor has it): their proof that nothing was signed or saved for the address needs no buyer access, as a compensating row names no buyer. Without
-// that proof the anchor's own fresh, passive readback answers, and the kit's anchor makes it only for a job that names its buyer: its proof that
-// the node refused the CREATE and it can no longer be included, or a present Vet whose receipt for this address is finalized and verifies. Its
-// proof that no CREATE intent was kept reads no approval ledger, so it counts only from an anchor without `unsignedProof`. Any other answer proves
-// nothing, so the row keeps its hold and its slot.
+// that proof the anchor's own fresh, passive readback answers: its proof that the node refused the CREATE and it can no longer be included, or a
+// present Vet whose receipt for this address is finalized and verifies. Its proof that no CREATE intent was kept reads no approval ledger, so it
+// counts only from an anchor without `unsignedProof`, which the reader of the kit's own anchor (vetCleanupReader) always has. Any other answer
+// proves nothing, so the row keeps its hold and its slot.
 const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.buyer, row.vetAddresses.seller].map(async (address) => {
   const artifactKind = 'CompositeVerificationRecord';
   if (isProvenUnsignedAbsence(await anchor.unsignedProof?.({ logicalAddress: address, artifactKind }))) return { address, kind: 'proven-unsigned' };
@@ -479,6 +480,10 @@ export async function startSellerHost(options) {
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
     store.challenges.closeLostValidations();
     const artifact = boundedArtifactReads(artifactAnchor, { signal: lease.signal, timeoutMs: TIMEOUTS.requestTimeout });
+    // A row in cleanup names no buyer, so its evidence is read through the reader of its own two Vet addresses, which only the admission
+    // transaction below is given. An anchor that keeps no such reads is the operator's own and is read as every other read is.
+    const cleanupReader = vetCleanupReader(artifactAnchor, admissionVetRowReader(store));
+    const cleanupReads = cleanupReader === null ? artifact : boundedArtifactReads(cleanupReader, { signal: lease.signal, timeoutMs: TIMEOUTS.requestTimeout });
     // The host's own work beside its requests (provider work, payments that outlast their command, the sweep, readbacks), stopped once by stopHostWork.
     const contextWork = createContextWorkRegistry();
     let sweeping = null;
@@ -508,7 +513,7 @@ export async function startSellerHost(options) {
       contextWork.stop();
       // Provider work outlives its answer when the attempt's deadline sent it; its checkpoint persistence still writes to the stores.
       await Promise.allSettled([sweeping, contextWork.drain()]);
-      await artifact.drain();
+      await Promise.all([artifact.drain(), cleanupReads.drain()]);
     })();
     ownership.adopt('host-work', stopHostWork);
     // This host holds the state lock, so a job lock row left by an earlier process has no holder: release it.
@@ -542,7 +547,7 @@ export async function startSellerHost(options) {
       kit_operation_guard_off: () => !kitOperationAdmitted(),
     });
     const hostReady = () => readiness.current().ready;
-    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(artifact.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
+    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
