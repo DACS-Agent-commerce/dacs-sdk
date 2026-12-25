@@ -116,9 +116,9 @@ for (const marked of [false,true]) test(`passive diagnostic still compares retai
   assert.deepEqual(await native.journal.entries(), journal);
   assert.deepEqual(native.writes, []); assert.deepEqual(w.snapshot(), state);
 });
-for (const [options, status] of [[{ state: 'pending' }, 'pending'], [{ state: 'unknown' }, 'not-found'],
-  [{ state: 'failed' }, 'failed'], [{ status: 'failed' }, 'invalid']]) {
-  test(`unretained non-native passive diagnostic preserves ${status}`, async t => {
+for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['not-found', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'], ['included status with a failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
+  test(`unretained non-native passive diagnostic reads ${name} as ${status}`, async t => {
     const native = passiveNativeWorld(options); t.after(() => native.source.close());
     const w = diagnostic(t, native.source.chainReader()), state = w.snapshot();
     const result = await w.verify();

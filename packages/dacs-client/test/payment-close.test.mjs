@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import './helpers/wire-client-fixture.mjs';
 import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.mjs';
+import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
@@ -21,8 +22,8 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
-const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but a check read its wallet transaction number as used, which a failed payment does not do. '
-  + 'The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
+const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used, and nothing proves that the failed payment '
+  + 'itself used it. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
 const PROOF = 'closed-before-signing';
 const iso = (ms) => new Date(ms).toISOString();
@@ -871,7 +872,9 @@ async function failedPayment(t, options = {}) {
   assert.equal((await w.reportPortal(p, OTHER)).verification.outcome, 'execution_failed');
   return { ...world, after };
 }
-const FAILED = 'native payment execution failed; bound chain nonce still equals the saved fence';
+const FAILED = 'native payment execution failed and used its own nonce; read again after that, it is still failed in the same block';
+// Its amounts and the wallet are free: the next purchase is handed out at the next number.
+const walletFree = (w) => w.handOff('TEST-next', { createNonce: w.chainNonce });
 const failureChecks = (w, p) => eventsOf(w, p, 'payment_failure_checked').map(({ data }) => data);
 // The purchase is ended by its failed transfer: the check is the event right before the end, once, and nothing was closed.
 function failedOnce({ w, p, asked }) {
@@ -888,6 +891,7 @@ test('a payment that failed on the chain is cancelled by its own proof: over a h
   const rows = w.rows();
   await assert.rejects(cancel(w, p), code('invalid_state'));
   assert.equal(w.rows(), rows);
+  await walletFree(w);
 });
 
 test('without a close a payment that failed on the chain ends as before, with no check of its failure', async (t) => {
@@ -895,14 +899,17 @@ test('without a close a payment that failed on the chain ends as before, with no
     const { w, p } = await failedPayment(t, { fileBacked: false, closePayment }), { nonceFence } = w.coordinates.get(p.operationId);
     assert.equal((await cancel(w, p)).cancelled, true);
     assert.deepEqual([w.operation(p).status, failureChecks(w, p), w.history(p).at(-1).data], ['cancelled', [], { reason: FAILED, txHash: OTHER, nonceFence }]);
+    await walletFree(w);
   }
 });
 
 // The service's own chain and the source's node each read the payer number. One of them reads it as used; later answers show it unused.
+// When the source's node reads it, its fork is not active, so its answer cannot prove that the failed payment used the number.
 test('a failed payment whose number was once read as used stays held whatever its node or another one answers later, also at a higher block and after a restart', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     for (const [by, other] of [['chainNonce', 'sourceNonce'], ['sourceNonce', 'chainNonce']]) {
       const { w, p, asked } = await failedPayment(t, options), why = `${by}, ${'closePayment' in options ? 'without' : 'with'} a close`;
+      if (by === 'sourceNonce') w.networkInfo = networkInfoBeforeNonceFork();
       w[other] = p.createNonce; // the other node is behind and never sees the use
       w[by] = p.expectedNonce;
       const first = await cancel(w, p);
@@ -923,9 +930,10 @@ test('a failed payment whose number was once read as used stays held whatever it
   }
 });
 
-test('a record that also names the block of a used reading holds the failed payment like any other', async (t) => {
+test('while the fork is not active a record that also names the block of a used reading holds the failed payment like any other', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     const { w, p } = await failedPayment(t, options);
+    w.networkInfo = networkInfoBeforeNonceFork();
     event('cancel_deferred', { reason: 'the payer nonce was read as used by this block', usedNonce: p.expectedNonce, readBy: 1 })({ w, p });
     const { cancelled, message } = await cancel(w, p);
     assert.deepEqual([cancelled, message, w.operation(p).status, eventsOf(w, p, 'cancelled')], [false, NUMBER_WAS_USED, 'payment_uncertain', []]);
@@ -933,9 +941,11 @@ test('a record that also names the block of a used reading holds the failed paym
   }
 });
 
-test('a used number that another check saves while the source reads the failed payment ends nothing', async (t) => {
+test('while the fork is not active a used number that another check saves while the source reads the failed payment ends nothing', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     const { w, p, after } = await failedPayment(t, options);
+    w.networkInfo = networkInfoBeforeNonceFork();
+    w.chainNonce = p.createNonce;
     after.then = () => event('cancel_deferred', { reason: 'TEST-other-check', usedNonce: p.expectedNonce })({ w, p });
     assert.equal((await cancel(w, p)).cancelled, false);
     assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled'), failureChecks(w, p)], ['payment_uncertain', [], []]);
@@ -1046,6 +1056,7 @@ test('a failed transaction whose content cannot be read keeps the reported hash,
   assert.equal((await w.reportPortal(p, OTHER)).verification.outcome, 'execution_failed');
   assert.equal((await cancel(w, p)).cancelled, true);
   failedOnce(world);
+  await walletFree(w);
 });
 
 test('a failed hash that was also reported by mistake on a purchase with another transfer still ends its own purchase', async (t) => {
@@ -1066,6 +1077,7 @@ test('a failed hash that was also reported by mistake on a purchase with another
 
 test('a change after the failure was proven keeps the purchase held with no check saved, and the next cancel ends it once', async (t) => {
   const world = await failedPayment(t), { w, p, after } = world, other = await w.seedCommitted('TEST-other', { createNonce: p.createNonce }), observed = (change) => cell('write_coordinates', 'observation', json(change));
+  w.chainNonce = p.expectedNonce; // seeding the other purchase moved it back
   for (const [change, set, answer = [false, HELD]] of [
     ['its status changed', cell('operations', 'status', () => 'broadcast_reported')],
     ['another process ended it', cell('operations', 'status', () => 'cancelled'), [true, undefined]],
@@ -1090,11 +1102,11 @@ test('a change after the failure was proven keeps the purchase held with no chec
   failedOnce(world);
 });
 
-test('a failed payment that cannot be proven failed now, or whose payer nonce moved, stays open with no check saved', async (t) => {
+test('a failed payment that cannot be proven failed now, or whose payer nonce moved while the fork is not active, stays open with no check saved', async (t) => {
   for (const [name, set] of [
     ['the chain shows it executed', ({ w, p }) => w.node.set(p, { hash: OTHER, mode: 'executed' })],
     ['the chain does not show it', ({ w, p }) => w.node.set(p, { hash: OTHER, mode: 'not-found' })],
-    ['the payer nonce moved', ({ w, p }) => { w.chainNonce = p.expectedNonce; }],
+    ['the payer nonce moved while the fork is not active', ({ w, p }) => { w.networkInfo = networkInfoBeforeNonceFork(); w.chainNonce = p.expectedNonce; }],
     ['the source does not keep the cancelled transfer', ({ w }) => { w.native.journal.put = async () => { throw new Error('TEST-put-failed'); }; }],
   ]) {
     await t.test(name, async (t) => {

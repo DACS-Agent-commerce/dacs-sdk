@@ -112,10 +112,32 @@ test('a failed payment whose number was used stays held while the journal keeps 
   }
 });
 
+test('the source reads its payment back as failed when the node answers failed, and never when the body or the block says otherwise', async (t) => {
+  const { w, p } = await failedPayment(t), { native } = w, address = w.wallet.address;
+  const readback = () => native.source.binding({ phase: 'readback', address, hash: HASH });
+  const row = async () => (await w.durable.get(`devnet/native-transfer/${HASH}`)).stage, sent = await row(), body = native.transaction;
+  const { disposition, noResend, resolved } = await readback();
+  assert.deepEqual([native.statusAnswer.state, disposition, noResend, resolved, await row()], ['failed', 'failed', true, false, sent]);
+  for (const answer of [{ state: 'pending' }, { state: 'unknown' }, { state: 'dropped' }, { state: 'failed' }, { state: 'failed', blockNumber: String(PAID_BLOCK) }]) {
+    native.statusAnswer = answer;
+    assert.equal((await readback()).disposition, 'pending', JSON.stringify(answer));
+  }
+  native.statusAnswer = { state: 'failed', blockNumber: PAID_BLOCK };
+  for (const change of [{ status: 'confirmed' }, { status: undefined }, { blockNumber: PAID_BLOCK + 1 }, { hash: OTHER }, { content: { ...body.content, amount: body.content.amount + 1 } }]) {
+    native.transaction = { ...body, ...change };
+    await assert.rejects(readback(), { code: 'readback_unverified' }, JSON.stringify(change));
+  }
+  assert.deepEqual([await row(), w.operation(p).status], [sent, 'payment_uncertain']);
+});
+
 test('a failed payment whose number is unchanged ends as before, and one whose status only says included stays held once the number was used', async (t) => {
   const unchanged = await failedPayment(t);
   unchanged.w.chainNonce = unchanged.number - 1;
   await ends(unchanged.w, unchanged.p, 'unchanged');
+  // Only the source's node has seen the number used so far.
+  const behind = await failedPayment(t);
+  Object.assign(behind.w, { sourceNonce: behind.number, chainNonce: behind.number - 1 });
+  await ends(behind.w, behind.p, 'the other node is behind');
   const included = await failedPayment(t);
   included.w.native.statusAnswer = { state: 'included', blockNumber: PAID_BLOCK };
   await held(included.w, included.p, 'included');

@@ -275,7 +275,8 @@ test('passive readback rejects a corrupted retained network binding and releases
 
 // Non-included results need no intent.
 for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
-  ['failed', { state: 'failed' }, 'failed'], ['failed body', { status: 'failed' }, 'invalid']]) {
+  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
+  ['included status and failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
   test(`passive ${name} readback returns the core result with no intent`, async t => {
     const w = await memoryWorld(t, options, { seed: false });
     assert.equal((await passive(w)).status, status);
