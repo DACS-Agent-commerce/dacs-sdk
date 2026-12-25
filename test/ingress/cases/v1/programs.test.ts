@@ -708,7 +708,7 @@ function runCredentialRequirement(ex: SharedExample): void {
   }
   if (ex.id === "credential.requirement/malformed") {
     for (const bad of inp.requirements as readonly unknown[]) {
-      expectResultMatch(ex, describeRequirement(bad));
+      expectResultMatch(ex, describeRequirement(bad, "buyer"));
     }
     return;
   }

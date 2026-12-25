@@ -540,7 +540,9 @@ function isSafeTimestamp(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
-function parseMetadata(value: unknown): DemosGcrDomainMetadata | null {
+export function parseDemosGcrDomainMetadata(
+  value: unknown,
+): DemosGcrDomainMetadata | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
   const transaction = record.sourceTransaction;
@@ -787,7 +789,7 @@ export async function verifyDemosGcrDomainClaims(
     targetClaim = artifact.claims[0]!;
   }
   const rawMetadata = targetClaim.metadata?.demosGcrDomain;
-  const metadata = parseMetadata(rawMetadata);
+  const metadata = parseDemosGcrDomainMetadata(rawMetadata);
   if (metadata === null) {
     return sourceResult(
       base,
@@ -867,7 +869,7 @@ export async function verifyDemosGcrDomainClaims(
       "GCR transaction inclusion and finalized block are not both authenticated",
     );
   }
-  const authoritative = parseMetadata(resolved.record);
+  const authoritative = parseDemosGcrDomainMetadata(resolved.record);
   if (authoritative === null) {
     return sourceResult(
       base,

@@ -1,9 +1,10 @@
 import { describe, expect, test } from "vitest";
 
-import type { BundleRequirement, ClaimRequirement } from "../../src/artifacts/types.js";
+import type { BundleClaim, BundleRequirement, ClaimRequirement } from "../../src/artifacts/types.js";
 import { isBundleRequirement } from "../../src/artifacts/validators.js";
 import { sha256Hex } from "../../src/canonical/hash.js";
 import { DEFAULT_AGES, type AgeSetting } from "../../src/credentials/ages.js";
+import { ownCredentialClaims } from "../../src/credentials/ownClaims.js";
 import {
   BASE_REQUIREMENT,
   NO_CHOICE,
@@ -148,7 +149,8 @@ describe("BASE_REQUIREMENT and RELEASE_RECIPES", () => {
     });
     expect(isBundleRequirement(BASE_REQUIREMENT)).toBe(true);
     expect(Object.isFrozen(BASE_REQUIREMENT)).toBe(true);
-    expect(describeRequirement(BASE_REQUIREMENT)).toEqual({ ok: true, value: [] });
+    expect(describeRequirement(BASE_REQUIREMENT, "seller")).toEqual({ ok: true, value: [] });
+    expect(describeRequirement(BASE_REQUIREMENT, "buyer")).toEqual({ ok: true, value: [] });
     expect(RELEASE_RECIPES).toEqual({ domain: null, lei: null });
     expect(NO_CHOICE).toEqual({ domain: false, lei: false, namesAccount: false });
     expect(Object.keys(REQUIREMENT_REFUSALS).sort()).toEqual([
@@ -265,6 +267,38 @@ describe("offeredChoices and requirementFor", () => {
         reason: "The rules for this check allow at most 180 days.",
       },
     });
+
+    const oneDayWindow: CheckableNow = {
+      registry: true,
+      domain: { recipeVersion: 1, defaultMaxAgeSec: DAY_SEC },
+      lei: { recipeVersion: 1, defaultMaxAgeSec: 3_600 },
+    };
+    const overOneDay = requirementFor(
+      BASE_REQUIREMENT,
+      { domain: true, lei: false, namesAccount: false },
+      { all: 7, domain: null, lei: null },
+      oneDayWindow,
+    );
+    expect(overOneDay).toMatchObject({
+      ok: false,
+      error: {
+        code: "REQUIREMENT-AGE-NOT-OFFERED",
+        reason: "The rules for this check allow at most 1 day.",
+      },
+    });
+    const overOneHour = requirementFor(
+      BASE_REQUIREMENT,
+      { domain: false, lei: true, namesAccount: false },
+      { all: 7, domain: null, lei: null },
+      oneDayWindow,
+    );
+    expect(overOneHour).toMatchObject({
+      ok: false,
+      error: {
+        code: "REQUIREMENT-AGE-NOT-OFFERED",
+        reason: "The rules for this check allow at most 1 hour.",
+      },
+    });
   });
 
   test("refuses a bad age setting before building a requirement", () => {
@@ -375,13 +409,13 @@ describe("possibleRequirements counts and canonical hashes", () => {
 });
 
 describe("describeRequirement", () => {
-  test("returns exact sentences for domain, lei, cci-web2, and foreign durations", () => {
+  test("returns exact sentences for both sides, foreign durations, and primaryClaimSelector", () => {
     const allThree = buildManual(
       { domain: true, lei: true, namesAccount: true },
       90 * DAY_SEC,
       30 * DAY_SEC,
     );
-    expect(describeRequirement(allThree)).toEqual({
+    expect(describeRequirement(allThree, "seller")).toEqual({
       ok: true,
       value: [
         "The seller must have a web domain with a proven link to its Demos account. The link must not be older than 90 days.",
@@ -389,6 +423,29 @@ describe("describeRequirement", () => {
         "The seller must name at least one linked account (Twitter/X, GitHub, Discord or Telegram). Nobody checks it.",
       ],
     });
+    expect(describeRequirement(allThree, "buyer")).toEqual({
+      ok: true,
+      value: [
+        "You must have a web domain with a proven link to your Demos account. The link must not be older than 90 days.",
+        "You must name a company number that is current in the public register. The check must not be older than 30 days. This doesn't prove that you are that company.",
+        "You must name at least one linked account (Twitter/X, GitHub, Discord or Telegram). Nobody checks it.",
+      ],
+    });
+
+    const otherPrimary: BundleRequirement = {
+      requirementVersion: "1",
+      required: [],
+      primaryClaimSelector: "lei",
+    };
+    expect(describeRequirement(otherPrimary, "buyer")).toEqual({
+      ok: true,
+      value: ["You must show a lei identity as your main identity."],
+    });
+    expect(describeRequirement(otherPrimary, "seller")).toEqual({
+      ok: true,
+      value: ["The seller must show a lei identity as its main identity."],
+    });
+    expect(() => describeRequirement(BASE_REQUIREMENT, "other" as "buyer")).toThrow(TypeError);
 
     const foreign: BundleRequirement = {
       requirementVersion: "1",
@@ -413,7 +470,7 @@ describe("describeRequirement", () => {
       ],
       primaryClaimSelector: "did",
     };
-    const out = describeRequirement(foreign);
+    const out = describeRequirement(foreign, "seller");
     expect(out).toEqual({
       ok: true,
       value: [
@@ -428,6 +485,7 @@ describe("describeRequirement", () => {
 
     const social = describeRequirement(
       buildManual({ domain: false, lei: false, namesAccount: true }, 90 * DAY_SEC, 90 * DAY_SEC),
+      "seller",
     );
     if (social.ok) {
       expect(social.value[0]).toBe(
@@ -543,7 +601,7 @@ describe("describeRequirement", () => {
     ];
 
     for (const input of malformed) {
-      const result = describeRequirement(input);
+      const result = describeRequirement(input, "buyer");
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.error.code).toBe("REQUIREMENT-MALFORMED");
@@ -585,6 +643,73 @@ describe("unmetByOwnClaims", () => {
     expect(unmetByOwnClaims(oneOfReq, [])).toEqual([
       "This seller asks for finra-crd. This program can't show that.",
       "This seller asks for cci-web2. This program can't show that.",
+    ]);
+    expect(unmetByOwnClaims(finraReq, [{ ref: "finra-crd:12345", verifiedBy: "junk" as unknown as NonNullable<BundleClaim["verifiedBy"]> }])).toEqual([
+      "This seller asks for finra-crd. This program can't show that.",
+    ]);
+  });
+
+  test("matches own domain by demosGcrDomain metadata, lei by claim, and refuses other primary identity", () => {
+    const account = "a".repeat(64);
+    const txHash = "1".repeat(64);
+    const domainReq = buildManual({ domain: true, lei: false, namesAccount: false }, 90 * DAY_SEC, 90 * DAY_SEC);
+    const leiReq = buildManual({ domain: false, lei: true, namesAccount: false }, 90 * DAY_SEC, 90 * DAY_SEC);
+    const ownClaims = ownCredentialClaims({
+      account,
+      record: {
+        result: 200,
+        response: {
+          web2: {
+            domain: [
+              {
+                username: "example.com",
+                sourceTransaction: { txHash, blockNumber: 12 },
+                recordedAt: BASE_TIME,
+              },
+            ],
+          },
+        },
+      },
+      chosen: ["domain:example.com"],
+    });
+
+    expect(unmetByOwnClaims(domainReq, ownClaims)).toEqual([]);
+    expect(unmetByOwnClaims(domainReq, [{ ref: "domain:example.com", verifiedBy: "junk" as unknown as NonNullable<BundleClaim["verifiedBy"]> }])).toEqual([
+      "This seller asks for domain. This program can't show that.",
+    ]);
+    expect(
+      unmetByOwnClaims(domainReq, [
+        {
+          ref: "domain:example.com",
+          metadata: {
+            demosGcrDomain: {
+              context: "web2.domain",
+              hostname: "example.com",
+              account,
+              proofUrl: "https://evil.example/.well-known/demos-cci.txt",
+              sourceTransaction: { txHash, blockNumber: 12 },
+              recordedAt: BASE_TIME,
+            },
+          },
+        },
+      ]),
+    ).toEqual(["This seller asks for domain. This program can't show that."]);
+    expect(unmetByOwnClaims(domainReq, [{ ref: "domain:example.com" }])).toEqual([
+      "This seller asks for domain. This program can't show that.",
+    ]);
+
+    expect(unmetByOwnClaims(leiReq, [{ ref: "lei:5493001KJTIIGC8Y1R12" }])).toEqual([]);
+    expect(unmetByOwnClaims(leiReq, [{ ref: "lei:BAD" }])).toEqual([
+      "This seller asks for lei. This program can't show that.",
+    ]);
+
+    const otherPrimary: BundleRequirement = {
+      requirementVersion: "1",
+      required: [],
+      primaryClaimSelector: "lei",
+    };
+    expect(unmetByOwnClaims(otherPrimary, [{ ref: "lei:5493001KJTIIGC8Y1R12" }])).toEqual([
+      "This seller asks to be shown another kind of identity. This program can't show that.",
     ]);
   });
 });
@@ -666,8 +791,8 @@ describe("requiredStanding", () => {
       ],
     };
     const unreadableLei = makeChecked("lei:5493001KJTIIGC8Y1R12", {
-      decision: "indeterminate",
-      reason: "record-unavailable",
+      decision: "error",
+      reason: "register-unavailable" as unknown as CheckedCredential["reason"],
       controlled: false,
       verifiedAt: null,
       validUntil: null,
@@ -709,11 +834,16 @@ describe("requiredStanding", () => {
       countsUntil: BASE_TIME + 10 * DAY_MS,
     });
     const oldLei = makeChecked("lei:5493001KJTIIGC8Y1R12", {
+      controlled: false,
+      reason: "current" as unknown as CheckedCredential["reason"],
+      fetchedAt: BASE_TIME,
+      verifiedAt: BASE_TIME + 1_000,
+      validUntil: BASE_TIME + 1_000 + 365 * DAY_MS,
       countsUntil: BASE_TIME + 10 * DAY_MS,
     });
     const unreadableLei = makeChecked("lei:5493001KJTIIGC8Y1R12", {
-      decision: "indeterminate",
-      reason: "record-unavailable",
+      decision: "error",
+      reason: "register-unavailable" as unknown as CheckedCredential["reason"],
       controlled: false,
       verifiedAt: null,
       validUntil: null,
@@ -727,5 +857,75 @@ describe("requiredStanding", () => {
     expect(requiredStanding(oneOfVerified, makeRead([oldDomain, unreadableLei]), at)).toBe(
       "unknown",
     );
+  });
+
+  test("checks LEI standing by kind, enforces read shape, demand maxAge, and pass invariants", () => {
+    const leiReq = buildManual({ domain: false, lei: true, namesAccount: false }, 90 * DAY_SEC, 90 * DAY_SEC);
+    const domainReq7 = buildManual({ domain: true, lei: false, namesAccount: false }, 7 * DAY_SEC, 90 * DAY_SEC);
+    const leiPass = makeChecked("lei:5493001KJTIIGC8Y1R12", {
+      controlled: false,
+      reason: "current" as unknown as CheckedCredential["reason"],
+      fetchedAt: BASE_TIME,
+      verifiedAt: BASE_TIME + 1_000,
+      validUntil: BASE_TIME + 1_000 + 365 * DAY_MS,
+      countsUntil: BASE_TIME + 1_000 + 90 * DAY_MS,
+    });
+    const leiLimit = BASE_TIME + 1_000 + 90 * DAY_MS;
+
+    expect(requiredStanding(leiReq, makeRead([leiPass], BASE_TIME + 2_000), leiLimit)).toBe("current");
+    expect(requiredStanding(leiReq, makeRead([leiPass], BASE_TIME + 2_000), leiLimit + 1)).toBe("ended");
+    expect(requiredStanding(leiReq, makeRead([{ ...leiPass, controlled: true }], BASE_TIME + 2_000), BASE_TIME + 10_000)).toBe("unknown");
+    expect(requiredStanding(leiReq, makeRead([{ ...leiPass, reason: "authenticated" }], BASE_TIME + 2_000), BASE_TIME + 10_000)).toBe("unknown");
+    expect(requiredStanding(leiReq, makeRead([{ ...leiPass, verifiedAt: BASE_TIME + 20_000 }], BASE_TIME + 2_000), BASE_TIME + 10_000)).toBe("unknown");
+
+    const leiReasons = [
+      "not-current",
+      "invalid-or-replaced",
+      "not-in-register",
+      "status-unknown",
+      "register-unavailable",
+      "answer-unreadable",
+      "read-not-provable",
+      "recipe-not-usable",
+    ];
+    for (const reason of leiReasons) {
+      const nonPass = makeChecked("lei:5493001KJTIIGC8Y1R12", {
+        decision: reason === "not-current" || reason === "read-not-provable" ? "indeterminate" : reason === "invalid-or-replaced" || reason === "not-in-register" || reason === "status-unknown" ? "fail" : "error",
+        reason: reason as unknown as CheckedCredential["reason"],
+        controlled: false,
+        verifiedAt: null,
+        validUntil: null,
+        countsUntil: null,
+      });
+      expect(requiredStanding(leiReq, makeRead([nonPass]), BASE_TIME + 10 * DAY_MS)).toBe("unknown");
+    }
+
+    const domainReq = buildManual({ domain: true, lei: false, namesAccount: false }, 90 * DAY_SEC, 90 * DAY_SEC);
+    const goodDomain = makeChecked("domain:example.com");
+    const at = BASE_TIME + 5 * DAY_MS;
+    expect(requiredStanding(domainReq, makeRead([{ ...goodDomain, controlled: false }]), at)).toBe("unknown");
+    expect(requiredStanding(domainReq, makeRead([{ ...goodDomain, reason: "record-differs" }]), at)).toBe("unknown");
+    expect(requiredStanding(domainReq, makeRead([{ ...goodDomain, fetchedAt: at + 1 }]), at)).toBe("unknown");
+    expect(requiredStanding(domainReq, makeRead([{ ...goodDomain, validUntil: BASE_TIME + 10 * DAY_MS, countsUntil: BASE_TIME + 10 * DAY_MS + 1 }]), at)).toBe("unknown");
+    expect(requiredStanding(domainReq, makeRead([{ ...goodDomain, countsUntil: BASE_TIME + 120 * DAY_MS }]), at)).toBe("unknown");
+
+    // Demand maxAge 7 days against answer read with 90 days.
+    expect(requiredStanding(domainReq7, makeRead([goodDomain]), BASE_TIME + 7 * DAY_MS)).toBe("current");
+    expect(requiredStanding(domainReq7, makeRead([goodDomain]), BASE_TIME + 7 * DAY_MS + 1)).toBe("ended");
+    expect(requiredStanding(domainReq7, makeRead([goodDomain]), BASE_TIME + 20 * DAY_MS)).toBe("ended");
+
+    // Missing or malformed CredentialRead members.
+    const validRead = makeRead([goodDomain]);
+    const missingJob = { ...validRead } as Record<string, unknown>;
+    delete missingJob.jobId;
+    const missingHash = { ...validRead } as Record<string, unknown>;
+    delete missingHash.bundleHash;
+    const missingNotGiven = { ...validRead } as Record<string, unknown>;
+    delete missingNotGiven.notGiven;
+    const badNotGiven = { ...validRead, notGiven: ["unknown-kind"] };
+    const badHash = { ...validRead, bundleHash: "not-hex" };
+    for (const bad of [missingJob, missingHash, missingNotGiven, badNotGiven, badHash]) {
+      expect(requiredStanding(domainReq, bad as unknown as CredentialRead, at)).toBe("unknown");
+    }
   });
 });

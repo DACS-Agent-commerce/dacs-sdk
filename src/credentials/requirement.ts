@@ -1,28 +1,22 @@
-import { types as nodeTypes } from "node:util";
-
-import type {
-  BundleClaim,
-  BundleRequirement,
-  ClaimRequirement,
-} from "../artifacts/types.js";
+import type { BundleClaim, BundleRequirement, ClaimRequirement } from "../artifacts/types.js";
+import { isBundleRequirement } from "../artifacts/validators.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { canonicalize } from "../canonical/jcs.js";
-import {
-  isRegisteredClaimReferenceScheme,
-  parseCanonicalClaimReference,
-} from "../identity/claimReference.js";
-import {
-  CREDENTIAL_AGE_DAYS,
-  DAY_SEC,
-} from "../ingress/v1/contract/compatibility.js";
+import { isProxy, snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { isRegisteredClaimReferenceScheme, parseCanonicalClaimReference } from "../identity/claimReference.js";
+import { parseDemosGcrDomainMetadata } from "../identity/domainClaimVerification.js";
+import { CREDENTIAL_AGE_DAYS, DAY_SEC } from "../ingress/v1/contract/compatibility.js";
 import type { Result } from "../ingress/v1/contract/types.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import {
   REQUIREMENT_REFUSALS,
+  formatExactDuration,
+  formatFloorDuration,
   readAgeSetting,
   requirementRefusal,
   type AgeSetting,
 } from "./ages.js";
+import { isLeiClaim } from "./lei.js";
 import { isDisplayableTimestamp } from "./ownClaims.js";
 import { credentialAt } from "./saved.js";
 import type { CredentialRead } from "./types.js";
@@ -33,16 +27,17 @@ const MAX_MEMBERS = 256;
 const MAX_GROUPS = 64;
 const MAX_PARAM_DEPTH = 16;
 const MAX_PARAM_NODES = 1024;
-const HOUR_SEC = 3_600;
+const HEX_32 = /^[0-9a-f]{64}$/;
 
 const REQUIREMENT_KEYS = new Set(["requirementVersion", "required", "oneOf", "preferredPresentation", "primaryClaimSelector"]);
 const MEMBER_KEYS = new Set(["scheme", "verificationRequired", "maxAge", "recipeVersion", "parameters"]);
 const CHOICE_KEYS = new Set(["domain", "lei", "namesAccount"]);
-const PRESENTATIONS = new Set(["siwd", "sr1-root", "per-claim", "session-key", "any"]);
 const CREDENTIAL_READ_KEYS = new Set(["jobId", "bundleHash", "credentials", "notGiven", "judgedAt"]);
+const NOT_GIVEN_KINDS = new Set(["domain", "social", "lei"]);
 
 const NOT_OFFERED_REASON = "This can't be checked yet, so it can't be demanded yet.";
 const MALFORMED_REASON = "This offer asks for something in a form that can't be read. Nothing was started.";
+const OTHER_PRIMARY_IDENTITY_REASON = "This seller asks to be shown another kind of identity. This program can't show that.";
 
 /** The base requirement that every purchase carries: presence of a `did` identity, selected for control. */
 export const BASE_REQUIREMENT: Readonly<BundleRequirement> = deepFreeze({
@@ -77,232 +72,122 @@ export interface CheckableNow {
 
 type Recipes = Readonly<{ domain: number | null; lei: number | null }>;
 
-function isSafeUint(value: unknown): value is number {
-  return typeof value === "number" && Number.isSafeInteger(value) && !Object.is(value, -0) && value >= 0;
-}
+const isSafeUint = (v: unknown): v is number =>
+  typeof v === "number" && Number.isSafeInteger(v) && !Object.is(v, -0) && v >= 0;
+const isPositiveSafeInt = (v: unknown): v is number => isSafeUint(v) && v >= 1;
 
-function isPositiveSafeInt(value: unknown): value is number {
-  return isSafeUint(value) && value >= 1;
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (value === null || typeof value !== "object" || Array.isArray(value) || nodeTypes.isProxy(value)) {
-    return false;
-  }
-  const proto = Object.getPrototypeOf(value);
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  if (v === null || typeof v !== "object" || Array.isArray(v) || isProxy(v)) return false;
+  const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
 
-function readPlainOwnEntries(
-  value: unknown,
-  allowedKeys?: ReadonlySet<string>,
-  maxKeys?: number,
-): Map<string, unknown> | null {
-  if (!isPlainObject(value)) return null;
-  const keys = Reflect.ownKeys(value);
+function ownData(v: unknown, allowed?: ReadonlySet<string>, maxKeys?: number): Map<string, unknown> | null {
+  if (!isPlainObject(v)) return null;
+  const keys = Reflect.ownKeys(v);
   if (maxKeys !== undefined && keys.length > maxKeys) return null;
-  const entries = new Map<string, unknown>();
+  const out = new Map<string, unknown>();
   for (const key of keys) {
-    if (typeof key !== "string" || key === "__proto__") return null;
-    if (allowedKeys !== undefined && !allowedKeys.has(key)) return null;
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return null;
-    entries.set(key, descriptor.value);
+    if (typeof key !== "string" || key === "__proto__" || (allowed !== undefined && !allowed.has(key))) return null;
+    const d = Object.getOwnPropertyDescriptor(v, key);
+    if (!d?.enumerable || !("value" in d)) return null;
+    out.set(key, d.value);
   }
-  return entries;
+  return out;
 }
 
-function readPlainDenseArray(value: unknown, maxLength: number): unknown[] | null {
-  if (!Array.isArray(value) || nodeTypes.isProxy(value) || Object.getPrototypeOf(value) !== Array.prototype || value.length > maxLength) {
-    return null;
-  }
-  if (Reflect.ownKeys(value).length !== value.length + 1) return null;
+function denseArray(v: unknown, maxLen: number): unknown[] | null {
+  if (!Array.isArray(v) || isProxy(v) || Object.getPrototypeOf(v) !== Array.prototype || v.length > maxLen) return null;
+  if (Reflect.ownKeys(v).length !== v.length + 1) return null;
   const items: unknown[] = [];
-  for (let index = 0; index < value.length; index += 1) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
-    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return null;
-    items.push(descriptor.value);
+  for (let i = 0; i < v.length; i += 1) {
+    const d = Object.getOwnPropertyDescriptor(v, String(i));
+    if (!d?.enumerable || !("value" in d)) return null;
+    items.push(d.value);
   }
   return items;
 }
 
-function cloneBoundedJsonValue(
-  value: unknown,
-  depth: number,
-  state: { nodes: number },
-  ancestors: Set<object>,
-): { ok: true; value: unknown } | { ok: false } {
-  state.nodes += 1;
-  if (depth > MAX_PARAM_DEPTH || state.nodes > MAX_PARAM_NODES) return { ok: false };
-  if (value === null || typeof value === "boolean" || typeof value === "string") {
-    return { ok: true, value };
-  }
-  if (typeof value === "number") {
-    return Number.isFinite(value) && !Object.is(value, -0)
-      ? { ok: true, value }
-      : { ok: false };
-  }
-  if (typeof value !== "object" || nodeTypes.isProxy(value) || ancestors.has(value)) {
-    return { ok: false };
-  }
-  ancestors.add(value);
+function withinParamBudget(v: unknown, depth: number, state: { n: number }, seen: Set<object>): boolean {
+  if (++state.n > MAX_PARAM_NODES || depth > MAX_PARAM_DEPTH) return false;
+  if (v === null || typeof v !== "object") return typeof v !== "number" || (Number.isFinite(v) && !Object.is(v, -0));
+  if (isProxy(v) || seen.has(v)) return false;
+  seen.add(v);
   try {
-    if (Array.isArray(value)) {
-      const arr = readPlainDenseArray(value, MAX_PARAM_NODES);
-      if (arr === null) return { ok: false };
-      const out: unknown[] = [];
-      for (const item of arr) {
-        const cloned = cloneBoundedJsonValue(item, depth + 1, state, ancestors);
-        if (!cloned.ok) return { ok: false };
-        out.push(cloned.value);
-      }
-      return { ok: true, value: out };
+    if (Array.isArray(v)) {
+      const items = denseArray(v, MAX_PARAM_NODES);
+      return items !== null && items.every((item) => withinParamBudget(item, depth + 1, state, seen));
     }
-    const entries = readPlainOwnEntries(value, undefined, MAX_PARAM_NODES);
-    if (entries === null) return { ok: false };
-    const out: Record<string, unknown> = {};
-    for (const [key, entryValue] of entries) {
-      const cloned = cloneBoundedJsonValue(entryValue, depth + 1, state, ancestors);
-      if (!cloned.ok) return { ok: false };
-      Object.defineProperty(out, key, {
-        value: cloned.value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    }
-    return { ok: true, value: out };
+    const entries = ownData(v, undefined, MAX_PARAM_NODES);
+    if (entries === null) return false;
+    for (const val of entries.values()) if (!withinParamBudget(val, depth + 1, state, seen)) return false;
+    return true;
   } finally {
-    ancestors.delete(value);
+    seen.delete(v);
   }
 }
 
-function parseClaimMember(value: unknown): ClaimRequirement | null {
-  const entries = readPlainOwnEntries(value, MEMBER_KEYS, MEMBER_KEYS.size);
-  if (entries === null) return null;
-  const scheme = entries.get("scheme");
-  const verificationRequired = entries.get("verificationRequired");
-  if (
-    !entries.has("scheme") ||
-    !entries.has("verificationRequired") ||
-    !isRegisteredClaimReferenceScheme(scheme) ||
-    typeof verificationRequired !== "boolean"
-  ) {
-    return null;
-  }
-
-  const hasMaxAge = entries.has("maxAge");
-  const hasRecipeVersion = entries.has("recipeVersion");
-  if (!verificationRequired && (hasMaxAge || hasRecipeVersion)) {
-    return null;
-  }
-
-  const member: ClaimRequirement = { scheme, verificationRequired };
-  if (hasMaxAge) {
-    const maxAge = entries.get("maxAge");
-    if (!isSafeUint(maxAge)) return null;
-    member.maxAge = maxAge;
-  }
-  if (hasRecipeVersion) {
-    const recipeVersion = entries.get("recipeVersion");
-    if (!isPositiveSafeInt(recipeVersion)) return null;
-    member.recipeVersion = recipeVersion;
-  }
-  if (entries.has("parameters")) {
-    const rawParams = entries.get("parameters");
-    if (!isPlainObject(rawParams)) return null;
-    const cloned = cloneBoundedJsonValue(rawParams, 0, { nodes: 0 }, new Set());
-    if (!cloned.ok || !isPlainObject(cloned.value)) return null;
-    member.parameters = cloned.value;
-  }
-  return member;
+function checkMemberBounds(raw: unknown): boolean {
+  const m = ownData(raw, MEMBER_KEYS, MEMBER_KEYS.size);
+  if (m === null) return false;
+  if (!m.has("parameters")) return true;
+  const params = m.get("parameters");
+  return isPlainObject(params) && withinParamBudget(params, 0, { n: 0 }, new Set());
 }
 
+function isStrictMember(m: Readonly<ClaimRequirement>): boolean {
+  return (
+    isRegisteredClaimReferenceScheme(m.scheme) &&
+    (m.verificationRequired || (m.maxAge === undefined && m.recipeVersion === undefined)) &&
+    (m.parameters === undefined || isPlainObject(m.parameters))
+  );
+}
+
+/** Checks member/group counts and parameter bounds before copying, then snapshots and validates. */
 function parseRequirementSafe(value: unknown): BundleRequirement | null {
-  const entries = readPlainOwnEntries(value, REQUIREMENT_KEYS, REQUIREMENT_KEYS.size);
-  if (entries === null) return null;
-  if (entries.get("requirementVersion") !== "1" || !entries.has("required")) {
+  try {
+    const top = ownData(value, REQUIREMENT_KEYS, REQUIREMENT_KEYS.size);
+    if (top === null) return null;
+    const req = denseArray(top.get("required"), MAX_MEMBERS);
+    if (req === null || !req.every(checkMemberBounds)) return null;
+    let total = req.length;
+    if (top.has("oneOf")) {
+      const groups = denseArray(top.get("oneOf"), MAX_GROUPS);
+      if (groups === null) return null;
+      for (const rawGroup of groups) {
+        const group = denseArray(rawGroup, MAX_MEMBERS);
+        if (group === null || group.length === 0 || (total += group.length) > MAX_MEMBERS) return null;
+        if (!group.every(checkMemberBounds)) return null;
+      }
+    }
+    const snap = snapshotCanonicalJsonRead(value, "requirement");
+    if (!isBundleRequirement(snap)) return null;
+    if (snap.primaryClaimSelector !== undefined && !isRegisteredClaimReferenceScheme(snap.primaryClaimSelector)) return null;
+    if (!snap.required.every(isStrictMember)) return null;
+    if (snap.oneOf !== undefined && !snap.oneOf.every((g) => g.every(isStrictMember))) return null;
+    return snap;
+  } catch {
     return null;
   }
-
-  const rawRequired = readPlainDenseArray(entries.get("required"), MAX_MEMBERS);
-  if (rawRequired === null) return null;
-
-  let totalMembers = rawRequired.length;
-  const required: ClaimRequirement[] = [];
-  for (const item of rawRequired) {
-    const parsed = parseClaimMember(item);
-    if (parsed === null) return null;
-    required.push(parsed);
-  }
-
-  let oneOf: ClaimRequirement[][] | undefined;
-  if (entries.has("oneOf")) {
-    const rawGroups = readPlainDenseArray(entries.get("oneOf"), MAX_GROUPS);
-    if (rawGroups === null) return null;
-    oneOf = [];
-    for (const rawGroup of rawGroups) {
-      const items = readPlainDenseArray(rawGroup, MAX_MEMBERS);
-      if (items === null || items.length === 0) return null;
-      totalMembers += items.length;
-      if (totalMembers > MAX_MEMBERS) return null;
-      const group: ClaimRequirement[] = [];
-      for (const item of items) {
-        const parsed = parseClaimMember(item);
-        if (parsed === null) return null;
-        group.push(parsed);
-      }
-      oneOf.push(group);
-    }
-  }
-
-  const requirement: BundleRequirement = {
-    requirementVersion: "1",
-    required,
-  };
-  if (oneOf !== undefined) requirement.oneOf = oneOf;
-  if (entries.has("preferredPresentation")) {
-    const presentation = entries.get("preferredPresentation");
-    if (typeof presentation !== "string" || !PRESENTATIONS.has(presentation)) {
-      return null;
-    }
-    requirement.preferredPresentation =
-      presentation as BundleRequirement["preferredPresentation"];
-  }
-  if (entries.has("primaryClaimSelector")) {
-    const selector = entries.get("primaryClaimSelector");
-    if (!isRegisteredClaimReferenceScheme(selector)) return null;
-    requirement.primaryClaimSelector = selector;
-  }
-  return requirement;
 }
 
-function isBaseDidMember(member: Readonly<ClaimRequirement>): boolean {
-  return (
-    member.scheme === "did" &&
-    member.verificationRequired === false &&
-    member.parameters === undefined
-  );
-}
+const isBaseDidMember = (m: Readonly<ClaimRequirement>): boolean =>
+  m.scheme === "did" && m.verificationRequired === false && m.parameters === undefined;
 
-function hasBaseRequirement(requirement: Readonly<BundleRequirement>): boolean {
-  return (
-    requirement.primaryClaimSelector === "did" &&
-    requirement.required.some(isBaseDidMember)
-  );
-}
+const hasBaseRequirement = (r: Readonly<BundleRequirement>): boolean =>
+  r.primaryClaimSelector === "did" && r.required.some(isBaseDidMember);
 
 function isValidCheckableEntry(entry: unknown): entry is { readonly recipeVersion: number; readonly defaultMaxAgeSec: number } {
-  const entries = readPlainOwnEntries(entry);
-  return entries !== null && entries.size === 2 && isPositiveSafeInt(entries.get("recipeVersion")) && isPositiveSafeInt(entries.get("defaultMaxAgeSec"));
+  const e = ownData(entry);
+  return e !== null && e.size === 2 && isPositiveSafeInt(e.get("recipeVersion")) && isPositiveSafeInt(e.get("defaultMaxAgeSec"));
 }
 
 function isValidRecipes(recipes: unknown): recipes is Recipes {
-  const entries = readPlainOwnEntries(recipes);
-  if (entries === null || entries.size !== 2) return false;
-  const domain = entries.get("domain");
-  const lei = entries.get("lei");
-  return (domain === null || isPositiveSafeInt(domain)) && (lei === null || isPositiveSafeInt(lei));
+  const e = ownData(recipes);
+  if (e === null || e.size !== 2) return false;
+  const d = e.get("domain");
+  const l = e.get("lei");
+  return (d === null || isPositiveSafeInt(d)) && (l === null || isPositiveSafeInt(l));
 }
 
 function buildRequirement(
@@ -311,9 +196,9 @@ function buildRequirement(
   lei: { recipeVersion: number; maxAgeSec: number } | null,
   namesAccount: boolean,
 ): Readonly<BundleRequirement> {
-  const required: ClaimRequirement[] = base.required.map((member) => ({
-    ...member,
-    ...(member.parameters === undefined ? {} : { parameters: structuredClone(member.parameters) }),
+  const required: ClaimRequirement[] = base.required.map((m) => ({
+    ...m,
+    ...(m.parameters === undefined ? {} : { parameters: structuredClone(m.parameters) }),
   }));
   if (domain !== null) {
     required.push({ scheme: "domain", verificationRequired: true, recipeVersion: domain.recipeVersion, maxAge: domain.maxAgeSec, parameters: { verificationMethod: "demos-gcr-domain" } });
@@ -322,79 +207,52 @@ function buildRequirement(
     required.push({ scheme: "lei", verificationRequired: true, recipeVersion: lei.recipeVersion, maxAge: lei.maxAgeSec, parameters: { verificationMethod: "consensus-backed-proxy" } });
   }
   if (namesAccount) required.push({ scheme: "cci-web2", verificationRequired: false });
-  const built: BundleRequirement = {
-    requirementVersion: "1",
+  return deepFreeze({
+    requirementVersion: "1" as const,
     required,
     ...(base.oneOf === undefined ? {} : { oneOf: structuredClone(base.oneOf) }),
     ...(base.preferredPresentation === undefined ? {} : { preferredPresentation: base.preferredPresentation }),
     ...(base.primaryClaimSelector === undefined ? {} : { primaryClaimSelector: base.primaryClaimSelector }),
-  };
-  return deepFreeze(built);
+  });
 }
 
 function parseChoice(value: unknown): CredentialChoice | null {
-  const entries = readPlainOwnEntries(value, CHOICE_KEYS, CHOICE_KEYS.size);
-  if (entries === null || entries.size !== CHOICE_KEYS.size) return null;
-  const domain = entries.get("domain");
-  const lei = entries.get("lei");
-  const namesAccount = entries.get("namesAccount");
-  if (typeof domain !== "boolean" || typeof lei !== "boolean" || typeof namesAccount !== "boolean") return null;
-  return { domain, lei, namesAccount };
+  const e = ownData(value, CHOICE_KEYS, CHOICE_KEYS.size);
+  if (e === null || e.size !== CHOICE_KEYS.size) return null;
+  const domain = e.get("domain");
+  const lei = e.get("lei");
+  const namesAccount = e.get("namesAccount");
+  return typeof domain === "boolean" && typeof lei === "boolean" && typeof namesAccount === "boolean"
+    ? { domain, lei, namesAccount }
+    : null;
 }
 
 function verificationMethodOf(member: Readonly<ClaimRequirement>): string | null {
-  if (member.parameters === undefined) return null;
-  const entries = readPlainOwnEntries(member.parameters);
-  if (entries === null || entries.size !== 1) return null;
-  const method = entries.get("verificationMethod");
+  const e = member.parameters === undefined ? null : ownData(member.parameters);
+  if (e === null || e.size !== 1) return null;
+  const method = e.get("verificationMethod");
   return typeof method === "string" ? method : null;
 }
 
-function formatMaxAge(seconds: number): string {
-  if (seconds % DAY_SEC === 0) {
-    const days = seconds / DAY_SEC;
-    return days === 1 ? "1 day" : `${days} days`;
-  }
-  if (seconds % HOUR_SEC === 0) {
-    const hours = seconds / HOUR_SEC;
-    return hours === 1 ? "1 hour" : `${hours} hours`;
-  }
-  return seconds === 1 ? "1 second" : `${seconds} seconds`;
-}
-
-function describeMember(member: Readonly<ClaimRequirement>): string {
+function describeMember(member: Readonly<ClaimRequirement>, side: "buyer" | "seller"): string {
+  const who = side === "buyer" ? "You must" : "The seller must";
+  const poss = side === "buyer" ? "your" : "its";
+  const isEntity = side === "buyer" ? "you are" : "the seller is";
   const method = verificationMethodOf(member);
-  if (
-    member.scheme === "domain" &&
-    member.verificationRequired === true &&
-    method === "demos-gcr-domain"
-  ) {
-    return member.maxAge === undefined
-      ? "The seller must have a web domain with a proven link to its Demos account."
-      : `The seller must have a web domain with a proven link to its Demos account. The link must not be older than ${formatMaxAge(member.maxAge)}.`;
+  const age = member.maxAge === undefined ? null : formatExactDuration(member.maxAge);
+  if (member.scheme === "domain" && member.verificationRequired && method === "demos-gcr-domain") {
+    return `${who} have a web domain with a proven link to ${poss} Demos account.${age ? ` The link must not be older than ${age}.` : ""}`;
   }
-  if (
-    member.scheme === "lei" &&
-    member.verificationRequired === true &&
-    method === "consensus-backed-proxy"
-  ) {
-    return member.maxAge === undefined
-      ? "The seller must name a company number that is current in the public register. This doesn't prove that the seller is that company."
-      : `The seller must name a company number that is current in the public register. The check must not be older than ${formatMaxAge(member.maxAge)}. This doesn't prove that the seller is that company.`;
+  if (member.scheme === "lei" && member.verificationRequired && method === "consensus-backed-proxy") {
+    return `${who} name a company number that is current in the public register.${age ? ` The check must not be older than ${age}.` : ""} This doesn't prove that ${isEntity} that company.`;
   }
-  if (
-    member.scheme === "cci-web2" &&
-    member.verificationRequired === false &&
-    member.parameters === undefined
-  ) {
-    return "The seller must name at least one linked account (Twitter/X, GitHub, Discord or Telegram). Nobody checks it.";
+  if (member.scheme === "cci-web2" && !member.verificationRequired && member.parameters === undefined) {
+    return `${who} name at least one linked account (Twitter/X, GitHub, Discord or Telegram). Nobody checks it.`;
   }
   if (!member.verificationRequired) {
-    return `The seller must name a ${member.scheme} credential. Nobody checks it.`;
+    return `${who} name a ${member.scheme} credential. Nobody checks it.`;
   }
-  return member.maxAge === undefined
-    ? `The seller must have a checked ${member.scheme} credential.`
-    : `The seller must have a checked ${member.scheme} credential. The check must not be older than ${formatMaxAge(member.maxAge)}.`;
+  return `${who} have a checked ${member.scheme} credential.${age ? ` The check must not be older than ${age}.` : ""}`;
 }
 
 /** SHA-256 of the canonical form. It is the `requirementHash` of the Vet record. */
@@ -408,32 +266,20 @@ export function possibleRequirements(
   recipes: Recipes = RELEASE_RECIPES,
 ): ReadonlyMap<string, Readonly<BundleRequirement>> {
   const parsedBase = parseRequirementSafe(base);
-  if (parsedBase === null) {
-    throw new TypeError("base must be a valid BundleRequirement");
-  }
-  if (!isValidRecipes(recipes)) {
-    throw new TypeError("recipes must have null or positive safe integer versions");
-  }
+  if (parsedBase === null) throw new TypeError("base must be a valid BundleRequirement");
+  if (!isValidRecipes(recipes)) throw new TypeError("recipes must have null or positive safe integer versions");
 
-  const hasAnyRecipe = recipes.domain !== null || recipes.lei !== null;
-  const domainAges: readonly (number | null)[] =
-    recipes.domain === null ? [null] : [null, ...CREDENTIAL_AGE_DAYS];
-  const leiAges: readonly (number | null)[] =
-    recipes.lei === null ? [null] : [null, ...CREDENTIAL_AGE_DAYS];
-  const accountOptions: readonly boolean[] = hasAnyRecipe ? [false, true] : [false];
-
+  const hasAny = recipes.domain !== null || recipes.lei !== null;
+  const domainAges: readonly (number | null)[] = recipes.domain === null ? [null] : [null, ...CREDENTIAL_AGE_DAYS];
+  const leiAges: readonly (number | null)[] = recipes.lei === null ? [null] : [null, ...CREDENTIAL_AGE_DAYS];
   const map = new Map<string, Readonly<BundleRequirement>>();
   for (const domainDays of domainAges) {
     for (const leiDays of leiAges) {
-      for (const namesAccount of accountOptions) {
+      for (const namesAccount of hasAny ? [false, true] : [false]) {
         const built = buildRequirement(
           parsedBase,
-          domainDays === null
-            ? null
-            : { recipeVersion: recipes.domain!, maxAgeSec: domainDays * DAY_SEC },
-          leiDays === null
-            ? null
-            : { recipeVersion: recipes.lei!, maxAgeSec: leiDays * DAY_SEC },
+          domainDays === null ? null : { recipeVersion: recipes.domain!, maxAgeSec: domainDays * DAY_SEC },
+          leiDays === null ? null : { recipeVersion: recipes.lei!, maxAgeSec: leiDays * DAY_SEC },
           namesAccount,
         );
         map.set(requirementHash(built), built);
@@ -447,31 +293,35 @@ export function possibleRequirements(
 export function offeredChoices(
   now: CheckableNow,
 ): Readonly<Record<"domain" | "lei" | "namesAccount", boolean>> {
-  const entries = readPlainOwnEntries(now);
-  if (entries === null || entries.get("registry") !== true) {
+  const e = ownData(now);
+  if (e === null || e.get("registry") !== true) {
     return Object.freeze({ domain: false, lei: false, namesAccount: false });
   }
-  const hasAnyReleaseRecipe =
-    RELEASE_RECIPES.domain !== null || RELEASE_RECIPES.lei !== null;
   const minAgeSec = CREDENTIAL_AGE_DAYS[0]! * DAY_SEC;
-
-  const domainNow = entries.get("domain");
-  const leiNow = entries.get("lei");
-  const domain =
-    RELEASE_RECIPES.domain !== null &&
-    isValidCheckableEntry(domainNow) &&
-    domainNow.recipeVersion === RELEASE_RECIPES.domain &&
-    domainNow.defaultMaxAgeSec >= minAgeSec;
-  const lei =
-    RELEASE_RECIPES.lei !== null &&
-    isValidCheckableEntry(leiNow) &&
-    leiNow.recipeVersion === RELEASE_RECIPES.lei &&
-    leiNow.defaultMaxAgeSec >= minAgeSec;
+  const domainNow = e.get("domain");
+  const leiNow = e.get("lei");
   return Object.freeze({
-    domain,
-    lei,
-    namesAccount: hasAnyReleaseRecipe,
+    domain: RELEASE_RECIPES.domain !== null && isValidCheckableEntry(domainNow) &&
+      domainNow.recipeVersion === RELEASE_RECIPES.domain && domainNow.defaultMaxAgeSec >= minAgeSec,
+    lei: RELEASE_RECIPES.lei !== null && isValidCheckableEntry(leiNow) &&
+      leiNow.recipeVersion === RELEASE_RECIPES.lei && leiNow.defaultMaxAgeSec >= minAgeSec,
+    namesAccount: RELEASE_RECIPES.domain !== null || RELEASE_RECIPES.lei !== null,
   });
+}
+
+function checkableSpec(
+  rawEntry: unknown,
+  days: number,
+): Result<{ recipeVersion: number; maxAgeSec: number }> {
+  if (!isValidCheckableEntry(rawEntry)) return requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON);
+  const maxAgeSec = days * DAY_SEC;
+  if (maxAgeSec > rawEntry.defaultMaxAgeSec) {
+    return requirementRefusal(
+      "REQUIREMENT-AGE-NOT-OFFERED",
+      `The rules for this check allow at most ${formatFloorDuration(rawEntry.defaultMaxAgeSec)}.`,
+    );
+  }
+  return { ok: true, value: { recipeVersion: rawEntry.recipeVersion, maxAgeSec } };
 }
 
 /** The requirement for a choice, looked up by hash in `possibleRequirements(base)`. */
@@ -482,77 +332,99 @@ export function requirementFor(
   now: CheckableNow,
 ): Result<Readonly<BundleRequirement>> {
   const parsedBase = parseRequirementSafe(base);
-  if (parsedBase === null) {
-    return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
-  }
+  if (parsedBase === null) return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
   if (!hasBaseRequirement(parsedBase)) {
-    return requirementRefusal(
-      "REQUIREMENT-WEAKER",
-      "The base requirement is missing proof of identity control.",
-    );
+    return requirementRefusal("REQUIREMENT-WEAKER", "The base requirement is missing proof of identity control.");
   }
   const parsedChoice = parseChoice(choice);
-  if (parsedChoice === null) {
-    return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
-  }
+  if (parsedChoice === null) return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
   const parsedAges = readAgeSetting(ages);
   if (!parsedAges.ok) return parsedAges;
 
   if (!parsedChoice.domain && !parsedChoice.lei && !parsedChoice.namesAccount) {
     return deepFreeze({ ok: true, value: buildRequirement(parsedBase, null, null, false) });
   }
-
-  const nowEntries = readPlainOwnEntries(now);
+  const nowEntries = ownData(now);
   if (nowEntries === null || nowEntries.get("registry") !== true) {
     return requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON);
   }
-
-  let domainSpec: { recipeVersion: number; maxAgeSec: number } | null = null;
-  if (parsedChoice.domain) {
-    const domainNow = nowEntries.get("domain");
-    if (!isValidCheckableEntry(domainNow)) {
-      return requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON);
-    }
-    const maxAgeSec = (parsedAges.value.domain ?? parsedAges.value.all) * DAY_SEC;
-    if (maxAgeSec > domainNow.defaultMaxAgeSec) {
-      const maxDays = Math.floor(domainNow.defaultMaxAgeSec / DAY_SEC);
-      return requirementRefusal(
-        "REQUIREMENT-AGE-NOT-OFFERED",
-        `The rules for this check allow at most ${maxDays} days.`,
-      );
-    }
-    domainSpec = { recipeVersion: domainNow.recipeVersion, maxAgeSec };
-  }
-
-  let leiSpec: { recipeVersion: number; maxAgeSec: number } | null = null;
-  if (parsedChoice.lei) {
-    const leiNow = nowEntries.get("lei");
-    if (!isValidCheckableEntry(leiNow)) {
-      return requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON);
-    }
-    const maxAgeSec = (parsedAges.value.lei ?? parsedAges.value.all) * DAY_SEC;
-    if (maxAgeSec > leiNow.defaultMaxAgeSec) {
-      const maxDays = Math.floor(leiNow.defaultMaxAgeSec / DAY_SEC);
-      return requirementRefusal(
-        "REQUIREMENT-AGE-NOT-OFFERED",
-        `The rules for this check allow at most ${maxDays} days.`,
-      );
-    }
-    leiSpec = { recipeVersion: leiNow.recipeVersion, maxAgeSec };
-  }
+  const domainRes = parsedChoice.domain
+    ? checkableSpec(nowEntries.get("domain"), parsedAges.value.domain ?? parsedAges.value.all)
+    : null;
+  if (domainRes && !domainRes.ok) return domainRes;
+  const leiRes = parsedChoice.lei
+    ? checkableSpec(nowEntries.get("lei"), parsedAges.value.lei ?? parsedAges.value.all)
+    : null;
+  if (leiRes && !leiRes.ok) return leiRes;
 
   const candidate = buildRequirement(
     parsedBase,
-    domainSpec,
-    leiSpec,
+    domainRes ? domainRes.value : null,
+    leiRes ? leiRes.value : null,
     parsedChoice.namesAccount,
   );
-  const allowed = possibleRequirements(parsedBase);
-  const entry = allowed.get(requirementHash(candidate));
-  if (entry === undefined) {
-    return requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON);
+  const entry = possibleRequirements(parsedBase).get(requirementHash(candidate));
+  return entry === undefined
+    ? requirementRefusal("REQUIREMENT-NOT-OFFERED", NOT_OFFERED_REASON)
+    : deepFreeze({ ok: true, value: entry });
+}
+
+function passStandingForKind(
+  member: Readonly<ClaimRequirement>,
+  claim: string,
+  e: Map<string, unknown>,
+  at: number,
+): "current" | "ended" | "unknown" {
+  const reason = e.get("reason");
+  const controlled = e.get("controlled");
+  const validKind =
+    member.scheme === "domain"
+      ? controlled === true && reason === "authenticated"
+      : member.scheme === "lei"
+        ? controlled === false && reason === "current" && isLeiClaim(claim)
+        : false;
+  const verifiedAt = e.get("verifiedAt");
+  const validUntil = e.get("validUntil");
+  const countsUntil = e.get("countsUntil");
+  const fetchedAt = e.get("fetchedAt");
+  const limitSec = e.get("limitSec");
+  if (
+    !validKind ||
+    !isDisplayableTimestamp(verifiedAt) ||
+    !isDisplayableTimestamp(validUntil) ||
+    !isDisplayableTimestamp(countsUntil) ||
+    !isDisplayableTimestamp(fetchedAt) ||
+    !isPositiveSafeInt(limitSec) ||
+    fetchedAt > at
+  ) {
+    return "unknown";
   }
-  return deepFreeze({ ok: true, value: entry });
+  const datesOk = member.scheme === "domain" ? verifiedAt <= fetchedAt : fetchedAt <= verifiedAt && verifiedAt <= at;
+  const limitMs = limitSec * 1_000;
+  const maxCountsUntil = verifiedAt + limitMs;
+  if (
+    !datesOk ||
+    !Number.isSafeInteger(limitMs) ||
+    !Number.isSafeInteger(maxCountsUntil) ||
+    verifiedAt > validUntil ||
+    verifiedAt > countsUntil ||
+    countsUntil > validUntil ||
+    countsUntil > maxCountsUntil
+  ) {
+    return "unknown";
+  }
+  let effectiveCountsUntil = countsUntil;
+  if (member.maxAge !== undefined) {
+    const demandMs = member.maxAge * 1_000;
+    const demandLimit = verifiedAt + demandMs;
+    if (!Number.isSafeInteger(demandMs) || !Number.isSafeInteger(demandLimit)) return "unknown";
+    effectiveCountsUntil = Math.min(effectiveCountsUntil, demandLimit);
+  }
+  const effective = credentialAt(
+    { decision: "pass", reason: member.scheme === "lei" ? "current" : "authenticated", validUntil, countsUntil: effectiveCountsUntil },
+    at,
+  );
+  return effective.decision === "pass" ? "current" : effective.decision === "fail" ? "ended" : "unknown";
 }
 
 function credentialStandingForMember(
@@ -563,76 +435,53 @@ function credentialStandingForMember(
   if (!member.verificationRequired) return "current";
   let sawEnded = false;
   let sawUnknown = false;
-
   for (const item of credentials) {
-    const entries = readPlainOwnEntries(item);
-    if (entries === null) {
-      sawUnknown = true;
-      continue;
-    }
-    const claim = entries.get("claim");
+    const e = ownData(item);
+    if (e === null) { sawUnknown = true; continue; }
+    const claim = e.get("claim");
     if (typeof claim !== "string") continue;
     const parsedClaim = parseCanonicalClaimReference(claim);
-    if (
-      !parsedClaim ||
-      parsedClaim.schemeStatus !== "registered" ||
-      parsedClaim.identity.scheme !== member.scheme
-    ) {
-      continue;
-    }
-    if (entries.get("standing") !== "checked") continue;
+    if (!parsedClaim || parsedClaim.schemeStatus !== "registered" || parsedClaim.identity.scheme !== member.scheme) continue;
+    if (e.get("standing") !== "checked") continue;
 
-    const decision = entries.get("decision");
-    const reason = entries.get("reason");
+    const decision = e.get("decision");
+    const reason = e.get("reason");
     if (decision === "pass") {
-      const validUntil = entries.get("validUntil");
-      const countsUntil = entries.get("countsUntil");
-      const verifiedAt = entries.get("verifiedAt");
-      const fetchedAt = entries.get("fetchedAt");
-      if (
-        entries.get("controlled") !== true ||
-        reason !== "authenticated" ||
-        !isDisplayableTimestamp(verifiedAt) ||
-        !isDisplayableTimestamp(validUntil) ||
-        !isDisplayableTimestamp(countsUntil) ||
-        !isDisplayableTimestamp(fetchedAt) ||
-        verifiedAt > validUntil ||
-        verifiedAt > countsUntil ||
-        countsUntil > validUntil ||
-        fetchedAt > at
-      ) {
-        sawUnknown = true;
-        continue;
-      }
-      const effective = credentialAt(
-        {
-          decision: "pass",
-          reason: "authenticated",
-          validUntil,
-          countsUntil,
-        },
-        at,
-      );
-      if (effective.decision === "pass") return "current";
-      if (effective.decision === "fail") sawEnded = true;
+      const s = passStandingForKind(member, claim, e, at);
+      if (s === "current") return "current";
+      if (s === "ended") sawEnded = true;
       else sawUnknown = true;
-    } else if (
-      decision === "fail" &&
-      (reason === "proof-out-of-date" || reason === "older-than-limit")
-    ) {
+    } else if (decision === "fail" && (reason === "proof-out-of-date" || reason === "older-than-limit")) {
       sawEnded = true;
     } else {
       sawUnknown = true;
     }
   }
+  return sawUnknown ? "unknown" : sawEnded ? "ended" : "unknown";
+}
 
-  if (sawUnknown) return "unknown";
-  if (sawEnded) return "ended";
-  return "unknown";
+function readCredentialsList(value: unknown, at: number): readonly unknown[] | null {
+  const e = ownData(value, CREDENTIAL_READ_KEYS, CREDENTIAL_READ_KEYS.size);
+  if (e === null || e.size !== CREDENTIAL_READ_KEYS.size) return null;
+  const jobId = e.get("jobId");
+  const bundleHash = e.get("bundleHash");
+  const judgedAt = e.get("judgedAt");
+  const notGiven = denseArray(e.get("notGiven"), NOT_GIVEN_KINDS.size);
+  const credentials = denseArray(e.get("credentials"), MAX_MEMBERS);
+  if (
+    typeof jobId !== "string" || jobId.length === 0 || jobId.trim() !== jobId ||
+    typeof bundleHash !== "string" || !HEX_32.test(bundleHash) ||
+    notGiven === null || !notGiven.every((k) => typeof k === "string" && NOT_GIVEN_KINDS.has(k)) ||
+    !isDisplayableTimestamp(judgedAt) || at < judgedAt || credentials === null
+  ) {
+    return null;
+  }
+  return credentials;
 }
 
 /** Whether each member that demands verification still stands at `at` (Unix ms). Pure.
- *  "unknown" goes before "ended". In a `oneOf` group one standing member is enough. */
+ *  "unknown" goes before "ended". In a `oneOf` group one standing member is enough.
+ *  The caller must compare `read.jobId` and `read.bundleHash` with the job and bundle being checked. */
 export function requiredStanding(
   requirement: Readonly<BundleRequirement>,
   read: Readonly<CredentialRead> | null,
@@ -640,66 +489,74 @@ export function requiredStanding(
 ): "current" | "ended" | "unknown" {
   const parsed = parseRequirementSafe(requirement);
   if (parsed === null) return "unknown";
-
   const requiredVerified = parsed.required.filter((m) => m.verificationRequired);
-  const groupsToCheck = (parsed.oneOf ?? []).filter((group) =>
-    group.every((m) => m.verificationRequired),
-  );
-  if (requiredVerified.length === 0 && groupsToCheck.length === 0) {
-    return "current";
-  }
+  const groupsToCheck = (parsed.oneOf ?? []).filter((g) => g.every((m) => m.verificationRequired));
+  if (requiredVerified.length === 0 && groupsToCheck.length === 0) return "current";
 
   if (!isDisplayableTimestamp(at) || read === null) return "unknown";
-  const readEntries = readPlainOwnEntries(read, CREDENTIAL_READ_KEYS, CREDENTIAL_READ_KEYS.size);
-  if (readEntries === null) return "unknown";
-  const judgedAt = readEntries.get("judgedAt");
-  if (!isDisplayableTimestamp(judgedAt) || at < judgedAt) return "unknown";
-  const credentials = readPlainDenseArray(readEntries.get("credentials"), MAX_MEMBERS);
+  const credentials = readCredentialsList(read, at);
   if (credentials === null) return "unknown";
 
   let sawEnded = false;
   for (const member of requiredVerified) {
-    const standing = credentialStandingForMember(member, credentials, at);
-    if (standing === "unknown") return "unknown";
-    if (standing === "ended") sawEnded = true;
+    const s = credentialStandingForMember(member, credentials, at);
+    if (s === "unknown") return "unknown";
+    if (s === "ended") sawEnded = true;
   }
-
   for (const group of groupsToCheck) {
     let groupCurrent = false;
     let groupUnknown = false;
     for (const member of group) {
-      const standing = credentialStandingForMember(member, credentials, at);
-      if (standing === "current") {
-        groupCurrent = true;
-        break;
-      }
-      if (standing === "unknown") groupUnknown = true;
+      const s = credentialStandingForMember(member, credentials, at);
+      if (s === "current") { groupCurrent = true; break; }
+      if (s === "unknown") groupUnknown = true;
     }
     if (!groupCurrent) {
       if (groupUnknown) return "unknown";
       sawEnded = true;
     }
   }
-
   return sawEnded ? "ended" : "current";
 }
 
-/** One sentence for each member, for either side to read. The base member `did` gives none. */
-export function describeRequirement(requirement: unknown): Result<readonly string[]> {
+/** One sentence for each member, for `side` (the party who has to show something). The base member `did` gives none. */
+export function describeRequirement(
+  requirement: unknown,
+  side: "buyer" | "seller",
+): Result<readonly string[]> {
+  if (side !== "buyer" && side !== "seller") throw new TypeError("side must be 'buyer' or 'seller'");
   const parsed = parseRequirementSafe(requirement);
-  if (parsed === null) {
-    return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
-  }
+  if (parsed === null) return requirementRefusal("REQUIREMENT-MALFORMED", MALFORMED_REASON);
   const sentences: string[] = [];
+  if (parsed.primaryClaimSelector !== undefined && parsed.primaryClaimSelector !== "did") {
+    sentences.push(
+      side === "buyer"
+        ? `You must show a ${parsed.primaryClaimSelector} identity as your main identity.`
+        : `The seller must show a ${parsed.primaryClaimSelector} identity as its main identity.`,
+    );
+  }
   for (const member of parsed.required) {
     if (parsed.primaryClaimSelector === "did" && isBaseDidMember(member)) continue;
-    sentences.push(describeMember(member));
+    sentences.push(describeMember(member, side));
   }
   for (const group of parsed.oneOf ?? []) {
-    const parts = group.map(describeMember);
-    sentences.push(`At least one of: ${parts.join(" Or: ")}`);
+    sentences.push(`At least one of: ${group.map((m) => describeMember(m, side)).join(" Or: ")}`);
   }
   return deepFreeze({ ok: true, value: sentences });
+}
+
+function hasValidDomainMetadata(ref: string, rawClaim: Map<string, unknown>): boolean {
+  const metadata = ownData(rawClaim.get("metadata"));
+  const rawGcr = metadata?.get("demosGcrDomain");
+  if (!isPlainObject(rawGcr) || !withinParamBudget(rawGcr, 0, { n: 0 }, new Set())) return false;
+  try {
+    const parsed = parseDemosGcrDomainMetadata(snapshotCanonicalJsonRead(rawGcr, "demosGcrDomain"));
+    return parsed !== null && parsed.context === "web2.domain" &&
+      ref === `domain:${parsed.hostname}` &&
+      parsed.proofUrl === `https://${parsed.hostname}/.well-known/demos-cci.txt`;
+  } catch {
+    return false;
+  }
 }
 
 function ownMeetsMember(
@@ -707,33 +564,24 @@ function ownMeetsMember(
   own: readonly BundleClaim[],
   primaryClaimSelector: string | undefined,
 ): boolean {
-  if (primaryClaimSelector === "did" && isBaseDidMember(member)) {
-    return true;
-  }
+  if (primaryClaimSelector === "did" && isBaseDidMember(member)) return true;
   if (member.parameters !== undefined) {
     const method = verificationMethodOf(member);
-    const knownMethod =
-      member.verificationRequired === true &&
-      ((member.scheme === "domain" && method === "demos-gcr-domain") ||
-        (member.scheme === "lei" && method === "consensus-backed-proxy"));
-    if (!knownMethod) return false;
+    const known = member.verificationRequired && (
+      (member.scheme === "domain" && method === "demos-gcr-domain") ||
+      (member.scheme === "lei" && method === "consensus-backed-proxy")
+    );
+    if (!known) return false;
   }
-
   for (const claim of own) {
-    const entries = readPlainOwnEntries(claim);
-    if (entries === null) continue;
-    const ref = entries.get("ref");
-    if (typeof ref !== "string") continue;
+    const e = ownData(claim);
+    const ref = e?.get("ref");
+    if (e === null || typeof ref !== "string") continue;
     const parsed = parseCanonicalClaimReference(ref);
-    if (
-      !parsed ||
-      parsed.schemeStatus !== "registered" ||
-      parsed.identity.scheme !== member.scheme
-    ) {
-      continue;
-    }
+    if (!parsed || parsed.schemeStatus !== "registered" || parsed.identity.scheme !== member.scheme) continue;
     if (!member.verificationRequired) return true;
-    if (entries.get("verifiedBy") !== undefined) return true;
+    if (member.scheme === "domain" && hasValidDomainMetadata(ref, e)) return true;
+    if (member.scheme === "lei" && isLeiClaim(ref)) return true;
   }
   return false;
 }
@@ -744,35 +592,24 @@ export function unmetByOwnClaims(
   own: readonly BundleClaim[],
 ): readonly string[] {
   const parsed = parseRequirementSafe(requirement);
-  if (parsed === null) {
-    return Object.freeze([MALFORMED_REASON]);
-  }
-  const claims = readPlainDenseArray(own, MAX_MEMBERS);
-  if (claims === null) {
-    return Object.freeze([MALFORMED_REASON]);
-  }
+  const claims = parsed === null ? null : denseArray(own, MAX_MEMBERS);
+  if (parsed === null || claims === null) return Object.freeze([MALFORMED_REASON]);
+
   const validClaims = claims as readonly BundleClaim[];
   const unmet: string[] = [];
   const seen = new Set<string>();
-  const addUnmet = (scheme: string): void => {
-    const line = `This seller asks for ${scheme}. This program can't show that.`;
-    if (!seen.has(line)) {
-      seen.add(line);
-      unmet.push(line);
-    }
-  };
+  const add = (line: string): void => { if (!seen.has(line)) { seen.add(line); unmet.push(line); } };
+  const addScheme = (scheme: string): void => add(`This seller asks for ${scheme}. This program can't show that.`);
 
+  if (parsed.primaryClaimSelector !== undefined && parsed.primaryClaimSelector !== "did") {
+    add(OTHER_PRIMARY_IDENTITY_REASON);
+  }
   for (const member of parsed.required) {
-    if (!ownMeetsMember(member, validClaims, parsed.primaryClaimSelector)) {
-      addUnmet(member.scheme);
-    }
+    if (!ownMeetsMember(member, validClaims, parsed.primaryClaimSelector)) addScheme(member.scheme);
   }
   for (const group of parsed.oneOf ?? []) {
-    if (group.some((member) => ownMeetsMember(member, validClaims, parsed.primaryClaimSelector))) {
-      continue;
-    }
-    for (const member of group) {
-      addUnmet(member.scheme);
+    if (!group.some((m) => ownMeetsMember(m, validClaims, parsed.primaryClaimSelector))) {
+      for (const m of group) addScheme(m.scheme);
     }
   }
   return Object.freeze(unmet);
