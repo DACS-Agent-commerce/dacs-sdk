@@ -334,9 +334,8 @@ describe("import closure", () => {
     visit(new URL("../../src/wire/index.ts", import.meta.url));
     // Node built-ins only. The rig context uses node:async_hooks for per-call profile lookup.
     // node:child_process qualifies journal restart publication; node:fs and node:path
-    // access the local journal and its restart probe (journal.ts, journalRestart.ts). node:net
-    // and node:url only parse claim hosts (identity/domainHost.ts: isIP, domainToASCII) for the Agreement validator (CA-7).
-    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:net", "node:path", "node:url", "node:util"]);
+    // access the local journal and its restart probe (journal.ts, journalRestart.ts).
+    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:path", "node:util"]);
     // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
     // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
     // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation

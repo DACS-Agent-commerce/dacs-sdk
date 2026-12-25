@@ -1,5 +1,3 @@
-import { randomBytes } from "node:crypto";
-
 import { DacsError } from "../errors.js";
 
 const CANONICAL_JOB_ID = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/;
@@ -42,7 +40,7 @@ export function generateCanonicalJobId(
       code: "job.id_timestamp_invalid",
     });
   }
-  const entropy = options.entropy ?? randomBytes(10);
+  const entropy = options.entropy ?? globalThis.crypto.getRandomValues(new Uint8Array(10));
   if (!(entropy instanceof Uint8Array) || entropy.byteLength !== 10) {
     throw new DacsError("ULID entropy must contain exactly 10 bytes", {
       code: "job.id_entropy_invalid",

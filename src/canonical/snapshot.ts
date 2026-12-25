@@ -1,11 +1,16 @@
-import { types as nodeTypes } from "node:util";
-
 import { DacsError } from "../errors.js";
 
 import { canonicalize } from "./jcs.js";
 
 const OBJECT_CONSTRUCTOR_SOURCE = Function.prototype.toString.call(Object);
 const ARRAY_CONSTRUCTOR_SOURCE = Function.prototype.toString.call(Array);
+// The language can't recognise a Proxy; only the host can. A browser offers no such test.
+const hostTypes = globalThis.process?.getBuiltinModule?.("node:util")?.types;
+
+/** Whether `value` is a Proxy. Always false on a host that offers no test for it. */
+export function isProxy(value: unknown): boolean {
+  return hostTypes?.isProxy(value) ?? false;
+}
 
 /** True when a string is valid JSON text data; CF-1 may still NFC-normalize it. */
 export function isSafeJsonString(value: string): boolean {
@@ -30,7 +35,7 @@ function hasIntrinsicConstructor(
     prototype,
     "constructor",
   )?.value;
-  if (typeof constructor !== "function" || nodeTypes.isProxy(constructor)) {
+  if (typeof constructor !== "function" || isProxy(constructor)) {
     return false;
   }
   const declaredPrototype = Object.getOwnPropertyDescriptor(
@@ -68,7 +73,7 @@ function isDataOnlyJson(
   }
   if (
     typeof value !== "object" ||
-    nodeTypes.isProxy(value) ||
+    isProxy(value) ||
     ancestors.has(value)
   ) {
     return false;
@@ -76,7 +81,7 @@ function isDataOnlyJson(
 
   try {
     const prototype = Object.getPrototypeOf(value);
-    if (prototype !== null && nodeTypes.isProxy(prototype)) return false;
+    if (prototype !== null && isProxy(prototype)) return false;
     const descriptors = Object.getOwnPropertyDescriptors(value);
     const keys = Reflect.ownKeys(descriptors);
     if (keys.some((key) => typeof key === "symbol")) return false;

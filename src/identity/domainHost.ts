@@ -1,7 +1,54 @@
-import { isIP } from "node:net";
-import { domainToASCII, domainToUnicode } from "node:url";
-
 const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const IPV4 = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+const PUNYCODE_DIGITS = "abcdefghijklmnopqrstuvwxyz0123456789";
+
+/** The URL parser's ASCII form of a host, or `""` when the parser refuses it. */
+function domainToASCII(host: string): string {
+  try {
+    return new URL(`ws://${host}`).hostname;
+  } catch {
+    return "";
+  }
+}
+
+/** The host with its A-labels decoded, or `""` when one can't be decoded. */
+function domainToUnicode(ascii: string): string {
+  const labels = ascii
+    .split(".")
+    .map((label) => (label.startsWith("xn--") ? decodePunycode(label.slice(4)) : label));
+  return labels.includes(null) ? "" : labels.join(".");
+}
+
+/** RFC 3492 section 6.2. A leading hyphen counts as the separator. */
+function decodePunycode(body: string): string | null {
+  const separator = body.lastIndexOf("-");
+  const output = Array.from(body.slice(0, Math.max(separator, 0)), (ch) => ch.codePointAt(0)!);
+  let codePoint = 128;
+  let bias = 72;
+  let i = 0;
+  for (let at = separator + 1; at < body.length; i += 1) {
+    const start = i;
+    for (let weight = 1, k = 36; ; k += 36) {
+      const digit = at < body.length ? PUNYCODE_DIGITS.indexOf(body[at++]!) : -1;
+      if (digit === -1) return null;
+      i += digit * weight;
+      const threshold = Math.min(Math.max(k - bias, 1), 26);
+      if (digit < threshold) break;
+      weight *= 36 - threshold;
+    }
+    const length = output.length + 1;
+    codePoint += Math.floor(i / length);
+    if (!(codePoint <= 0x10ffff)) return null;
+    let delta = Math.floor((i - start) / (start === 0 ? 700 : 2));
+    delta += Math.floor(delta / length);
+    let k = 0;
+    for (; delta > 455; k += 36) delta = Math.floor(delta / 35);
+    bias = k + Math.floor((36 * delta) / (delta + 38));
+    i %= length;
+    output.splice(i, 0, codePoint);
+  }
+  return output.map((cp) => String.fromCodePoint(cp)).join("");
+}
 
 /**
  * DACS-1 DCR-1/DCR-2 hostname conversion used at the native-ingestion edge.
@@ -36,7 +83,7 @@ export function canonicalizeNativeDomainHostname(value: unknown): string | null 
     // ordinary ASCII labels and invoke IDNA only to validate A-label syntax.
     ascii = normalized.toLowerCase();
     const urlHost = domainToASCII(normalized);
-    if (urlHost !== "" && isIP(urlHost) !== 0) return null;
+    if (IPV4.test(urlHost)) return null;
     if (
       ascii.split(".").some(
         (label) =>
@@ -62,9 +109,9 @@ export function canonicalizeNativeDomainHostname(value: unknown): string | null 
   }
   if (
     ascii.length === 0 ||
-    Buffer.byteLength(ascii, "ascii") > 253 ||
+    ascii.length > 253 ||
     ascii.endsWith(".") ||
-    isIP(ascii) !== 0
+    IPV4.test(ascii)
   ) {
     return null;
   }
@@ -73,7 +120,7 @@ export function canonicalizeNativeDomainHostname(value: unknown): string | null 
     labels.length === 0 ||
     labels.some(
       (label) =>
-        Buffer.byteLength(label, "ascii") > 63 || !DOMAIN_LABEL.test(label),
+        label.length > 63 || !DOMAIN_LABEL.test(label),
     )
   ) {
     return null;
@@ -127,7 +174,7 @@ function isPermittedCodePoint(cp: number): boolean {
   if ((cp >= 0x61 && cp <= 0x7a) || (cp >= 0x30 && cp <= 0x39) || cp === 0x2d) {
     return true;
   }
-  // CONTEXTJ (ZWNJ/ZWJ): Node's UTS #46 conversion runs with CheckJoiners,
+  // CONTEXTJ (ZWNJ/ZWJ): the URL parser's UTS #46 conversion runs with CheckJoiners,
   // which applies the RFC 5892 Appendix A.1/A.2 rules; this check leaves that
   // existing behaviour unchanged.
   if (cp === 0x200c || cp === 0x200d) return true;
@@ -169,7 +216,7 @@ function contextORuleHolds(cps: readonly number[], i: number): boolean {
 
 /**
  * IDNA2008 (RFC 5891 section 4.2.3, RFC 5892) label check applied to the
- * canonical A-label spelling. Node's UTS #46 conversion is wider than
+ * canonical A-label spelling. The URL parser's UTS #46 conversion is wider than
  * IDNA2008: it admits symbols such as emoji, CONTEXTO characters out of
  * context, and reserved "??--" labels.
  */
