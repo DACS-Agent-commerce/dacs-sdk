@@ -204,6 +204,7 @@ test('a wallet without the price or with an unreadable balance gets no start and
   const unfunded = did('unfunded');
   const leaky = did('leaky-wallet');
   const secretPrice = '987654321098765';
+  const balanceError = new Error(`balance fail for ${leaky} price=${secretPrice} balance=42`);
   const replies = new Map([
     [funded, true],
     [unfunded, false],
@@ -217,7 +218,7 @@ test('a wallet without the price or with an unreadable balance gets no start and
     db,
     now: () => T0,
     holdsPrice: async (buyer) => {
-      if (buyer === leaky) throw new Error(`balance fail for ${leaky} price=${secretPrice} balance=42`);
+      if (buyer === leaky) throw balanceError;
       return replies.get(buyer);
     },
     maxStartsPerHour: 4,
@@ -231,9 +232,10 @@ test('a wallet without the price or with an unreadable balance gets no start and
     share.run({ jobId: job('bal:leaky'), buyer: leaky }, async () => { throw new Error('must not run'); }),
     (error) => {
       assert.ok(error instanceof SellerTransportError);
-      assert.equal(error.code, 'seller_balance_unavailable');
+      assert.equal(error.code, 'seller_session_unavailable');
       assert.equal(error.status, 503);
-      assert.equal(error.cause, undefined);
+      assert.equal(error.cause, balanceError);
+      assert.equal(error.message, 'seller_session_unavailable');
       assert.equal(error.message.includes(leaky), false);
       assert.equal(error.message.includes(secretPrice), false);
       assert.equal(error.message.includes('42'), false);
@@ -639,4 +641,277 @@ test('validates injected ports, limits and clock values without leaking inputs',
   const badClock = createStartShare({ ...base, now: () => -1 });
   assert.throws(() => badClock.nextFreeInMs(), (error) => error instanceof SellerTransportError && error.code === 'peer_clock_invalid' && error.status === 503);
   await assert.rejects(badClock.run({ jobId: job('clk'), buyer: did('clk') }, async () => {}), (error) => error instanceof SellerTransportError && error.code === 'peer_clock_invalid' && error.status === 503);
+});
+
+const deferred = () => {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+
+test('one wallet takes at most one start while its start is in progress, across spellings and exit paths', async (t) => {
+  const { db, save } = makeDb(t);
+  const fullMinutes = [0, 0, 0, 7.5, 15, 22.5, 30, 37.5, 45, 52.5, 60, 67.5];
+  for (let i = 0; i < fullMinutes.length; i += 1) save(job(`ow:full:${i}`), did(`ow:fill:${i}`), T0 + fullMinutes[i] * MINUTE_MS);
+  const nowMs = T0 + 75 * MINUTE_MS;
+  const draw = `${T0 + 67.5 * MINUTE_MS}:1:0`;
+  const secret = seededRandom('one-per-draw')(32);
+  const pair = Array.from({ length: 20 }, (_, i) => did(`ow:${i}`)).sort((a, b) => ticketOf(secret, draw, a).localeCompare(ticketOf(secret, draw, b)));
+  const w = pair[0];
+  const h = pair[1];
+  const gates = [];
+  const started = [];
+  let releaseW;
+  const share = createStartShare({
+    db,
+    now: () => nowMs,
+    holdsPrice: async (buyer) => {
+      if (buyer.startsWith(w)) {
+        const gate = deferred();
+        gates.push(gate);
+        return gate.promise;
+      }
+      return true;
+    },
+    maxStartsPerHour: 12,
+    random: () => secret,
+  });
+  // Three overlapping jobs from W (one with an advisory query param) resolve their balance reads in the same turn.
+  const wJobs = [job('ow:w1', nowMs), job('ow:w2', nowMs), job('ow:w3', nowMs)];
+  const wEntered = deferred();
+  const wCalls = [
+    share.run({ jobId: wJobs[0], buyer: w }, () => { started.push('W'); wEntered.resolve(); return new Promise((resolve) => { releaseW = () => { save(wJobs[0], w, nowMs); resolve('ok'); }; }); }),
+    share.run({ jobId: wJobs[1], buyer: `${w}?a=1` }, async () => { started.push('W'); }),
+    share.run({ jobId: wJobs[2], buyer: w }, async () => { started.push('W'); }),
+  ];
+  assert.equal(gates.length, 3);
+  for (const gate of gates) gate.resolve(true);
+  await wEntered.promise;
+  const [w2, w3] = await Promise.allSettled([wCalls[1], wCalls[2]]);
+  assert.equal(w2.status, 'rejected');
+  assert.equal(isBusy(w2.reason), true);
+  assert.equal(w3.status, 'rejected');
+  assert.equal(isBusy(w3.reason), true);
+  // While W's first start is still in progress, H wins even though H has a worse ticket on this draw.
+  assert.equal(await attempt(share, job('ow:h1', nowMs), h, async () => { started.push('H'); save(job('ow:h1', nowMs), h, nowMs); }), true);
+  assert.deepEqual(started, ['W', 'H']);
+  releaseW();
+  await wCalls[0];
+
+  // Place is returned on success, async rejection, and synchronous throw before the first await.
+  db.exec('DELETE FROM kit_challenges');
+  const share2 = createStartShare({ db, now: () => T0, holdsPrice: async () => true, maxStartsPerHour: 12, random: seededRandom('release-paths') });
+  let releaseOk;
+  const okRun = share2.run({ jobId: job('rp:1'), buyer: w }, () => new Promise((resolve) => { releaseOk = () => resolve('done'); }));
+  await assert.rejects(share2.run({ jobId: job('rp:1b'), buyer: `${w}?a=2` }, async () => { throw new Error('must not run'); }), isBusy);
+  releaseOk();
+  assert.equal(await okRun, 'done');
+  assert.equal(await attempt(share2, job('rp:2'), `${w}?a=3`, async () => {}), true);
+  await assert.rejects(share2.run({ jobId: job('rp:3'), buyer: w }, async () => { throw new Error('async-boom'); }), /async-boom/);
+  assert.equal(await attempt(share2, job('rp:4'), w, async () => {}), true);
+  await assert.rejects(share2.run({ jobId: job('rp:5'), buyer: w }, () => { throw new Error('sync-boom'); }), /sync-boom/);
+  assert.equal(await attempt(share2, job('rp:6'), w, async () => {}), true);
+});
+
+test('the draw number advances when the newest recorded timestamp does not change', async (t) => {
+  const { db, save } = makeDb(t);
+  const futureAt = T0 + 2 * HOUR_MS;
+  let nowMs = T0 + HOUR_MS;
+  const secret = seededRandom('epoch-advance')(32);
+  const draw0 = `${futureAt}:1:0`;
+  const draw1 = `${futureAt}:1:1`;
+  const pool = Array.from({ length: 80 }, (_, i) => did(`ep:${i}`));
+  let a;
+  let b;
+  for (const left of pool) {
+    const right = pool.find((other) => other !== left && ticketOf(secret, draw0, left) < ticketOf(secret, draw0, other) && ticketOf(secret, draw1, other) < ticketOf(secret, draw1, left));
+    if (right) { a = left; b = right; break; }
+  }
+  const c = did('ep:first');
+  assert.ok(a && b);
+  save(job('ep:future', futureAt), did('ep:future-buyer'), futureAt);
+  save(job('ep:fill', nowMs), did('ep:fill-buyer'), nowMs);
+  const share = createStartShare({ db, now: () => nowMs, holdsPrice: async () => true, maxStartsPerHour: 12, random: () => secret });
+  assert.equal(await attempt(share, job('ep:c', nowMs), c, async () => { save(job('ep:c', nowMs), c, nowMs); }), true);
+  nowMs = T0 + HOUR_MS + 450_000 - 1_000;
+  assert.equal(await attempt(share, job('ep:a1', nowMs), a, async () => {}), false);
+  assert.equal(await attempt(share, job('ep:b1', nowMs), b, async () => {}), false);
+  nowMs = T0 + HOUR_MS + 450_000;
+  assert.equal(await attempt(share, job('ep:a2', nowMs), a, async () => { throw new Error('a won stale draw'); }), false);
+  assert.equal(await attempt(share, job('ep:b2', nowMs), b, async () => { save(job('ep:b2', nowMs), b, nowMs); }), true);
+});
+
+test('the failed list preserves insertion order on repeat failure and evicts the oldest entry when full', async (t) => {
+  const { db, save } = makeDb(t);
+  const nowMs = T0 + 450_000;
+  const draw = `${T0}:3:0`;
+  const secret = seededRandom('failed-order')(32);
+  for (let k = 0; k < 3; k += 1) save(job(`fo:fill:${k}`), did(`fo:fill:${k}`), T0);
+  const share = createStartShare({ db, now: () => nowMs, holdsPrice: async () => true, maxStartsPerHour: 12, random: () => secret });
+  const pool = Array.from({ length: 1030 }, (_, i) => did(`fo:w:${i}`)).sort((a, b) => ticketOf(secret, draw, a).localeCompare(ticketOf(secret, draw, b)));
+  // f0 has a strictly better ticket than honest and f1 has a strictly better ticket than f0-eviction rival.
+  const f0 = pool[0];
+  const honest = pool[1];
+  const f1 = pool[2];
+  const rest = pool.slice(3, 1025);
+  await assert.rejects(share.run({ jobId: job('fo:f0'), buyer: f0 }, async () => { throw new Error('f0'); }), /f0/);
+  await assert.rejects(share.run({ jobId: job('fo:f1'), buyer: f1 }, async () => { throw new Error('f1'); }), /f1/);
+  for (let i = 0; i < rest.length; i += 1) {
+    await assert.rejects(share.run({ jobId: job(`fo:r:${i}`), buyer: rest[i] }, async () => { throw new Error('r'); }), /r/);
+  }
+  // f1 fails again while honest and f0 enter waiting: f0 must stay marked failed and yield to honest.
+  const f1Entered = deferred();
+  let releaseF1;
+  const f1Again = share.run({ jobId: job('fo:f1-2'), buyer: f1 }, () => {
+    f1Entered.resolve();
+    return new Promise((_, reject) => { releaseF1 = () => reject(new Error('f1-2')); });
+  });
+  await f1Entered.promise;
+  assert.equal(await attempt(share, job('fo:hon-wait'), honest, async () => {}), false);
+  assert.equal(await attempt(share, job('fo:f0-wait'), f0, async () => {}), false);
+  releaseF1();
+  await assert.rejects(f1Again, /f1-2/);
+  assert.equal(await attempt(share, job('fo:f0-try'), f0, async () => { throw new Error('f0 beat honest'); }), false);
+  assert.equal(await attempt(share, job('fo:hon-go'), honest, async () => {}), true);
+
+  // Eviction test: 1025th distinct wallet drops oldest (f0b); choose f1 with better ticket than f0b so only failed status decides.
+  const rival = pool[1025];
+  const f0b = pool[1026];
+  db.exec('DELETE FROM kit_challenges');
+  for (let k = 0; k < 3; k += 1) save(job(`fe:fill:${k}`), did(`fe:fill:${k}`), T0);
+  const share2 = createStartShare({ db, now: () => nowMs, holdsPrice: async () => true, maxStartsPerHour: 12, random: () => secret });
+  const chosenF1 = pool.find((who) => who !== f0b && who !== rival && ticketOf(secret, draw, who) < ticketOf(secret, draw, f0b));
+  const others = pool.filter((who) => who !== f0b && who !== chosenF1 && who !== rival).slice(0, 1022);
+  await assert.rejects(share2.run({ jobId: job('fe:f0b'), buyer: f0b }, async () => { throw new Error('f0b'); }), /f0b/);
+  await assert.rejects(share2.run({ jobId: job('fe:f1'), buyer: chosenF1 }, async () => { throw new Error('f1'); }), /f1/);
+  for (let i = 0; i < others.length; i += 1) {
+    await assert.rejects(share2.run({ jobId: job(`fe:o:${i}`), buyer: others[i] }, async () => { throw new Error('o'); }), /o/);
+  }
+  const extraEntered = deferred();
+  let releaseExtra;
+  const extraFail = share2.run({ jobId: job('fe:extra'), buyer: rival }, () => {
+    extraEntered.resolve();
+    return new Promise((_, reject) => { releaseExtra = () => reject(new Error('extra')); });
+  });
+  await extraEntered.promise;
+  assert.equal(await attempt(share2, job('fe:f0b-w'), f0b, async () => {}), false);
+  assert.equal(await attempt(share2, job('fe:f1-w'), chosenF1, async () => {}), false);
+  releaseExtra();
+  await assert.rejects(extraFail, /extra/);
+  assert.equal(await attempt(share2, job('fe:f1-try'), chosenF1, async () => { throw new Error('f1 beat evicted f0b'); }), false);
+  assert.equal(await attempt(share2, job('fe:f0b-go'), f0b, async () => { save(job('fe:f0b-go'), f0b, nowMs); }), true);
+});
+
+test('the second hourly check refuses a buyer whose fifth start finishes during its balance read', async (t) => {
+  const { db, save } = makeDb(t);
+  const buyer = did('second-check');
+  for (let k = 0; k < 4; k += 1) save(job(`sc:${k}`), buyer, T0 - (20 - k * 5) * MINUTE_MS);
+  const gate = deferred();
+  let calls = 0;
+  const share = createStartShare({
+    db,
+    now: () => T0,
+    holdsPrice: async () => {
+      calls += 1;
+      if (calls === 1) return gate.promise;
+      return true;
+    },
+    maxStartsPerHour: 12,
+    random: seededRandom('second-hourly'),
+  });
+  const firstCall = share.run({ jobId: job('sc:a'), buyer }, async () => { throw new Error('must not start 6th'); });
+  assert.equal(calls, 1);
+  assert.equal(await attempt(share, job('sc:5'), `${buyer}?a=1`, async () => { save(job('sc:5'), `${buyer}?a=1`, T0); }), true);
+  gate.resolve(true);
+  await assert.rejects(firstCall, isBuyerBusy);
+});
+
+test('re-reads and validates the clock after the balance read', async (t) => {
+  const { db, save } = makeDb(t);
+  for (let k = 0; k < 3; k += 1) save(job(`rc:fill:${k}`), did(`rc:fill:${k}`), T0);
+  let nowMs = T0;
+  const share = createStartShare({
+    db,
+    now: () => nowMs,
+    holdsPrice: async () => { nowMs = T0 + 450_000; return true; },
+    maxStartsPerHour: 12,
+    random: seededRandom('reclock-advance'),
+  });
+  assert.equal(await attempt(share, job('rc:adv'), did('rc:adv'), async () => { save(job('rc:adv'), did('rc:adv'), nowMs); }), true);
+
+  let badNow = T0;
+  const shareBad = createStartShare({
+    db,
+    now: () => badNow,
+    holdsPrice: async () => { badNow = -1; return true; },
+    maxStartsPerHour: 12,
+    random: seededRandom('reclock-bad'),
+  });
+  await assert.rejects(
+    shareBad.run({ jobId: job('rc:bad'), buyer: did('rc:bad') }, async () => { throw new Error('must not issue'); }),
+    (error) => error instanceof SellerTransportError && error.code === 'peer_clock_invalid' && error.status === 503,
+  );
+});
+
+test('the wait hint counts starts that are still in progress', async (t) => {
+  const { db, save } = makeDb(t);
+  const share = createStartShare({ db, now: () => T0, holdsPrice: async () => true, maxStartsPerHour: 12, random: seededRandom('hint-inflight') });
+  const resolvers = [];
+  const entered = [];
+  const pending = [];
+  for (let k = 0; k < 3; k += 1) {
+    const gate = deferred();
+    entered.push(gate.promise);
+    pending.push(share.run({ jobId: job(`hi:a:${k}`), buyer: did(`hi:a:${k}`) }, () => {
+      gate.resolve();
+      return new Promise((resolve) => { resolvers.push(resolve); });
+    }));
+  }
+  await Promise.all(entered);
+  assert.equal(share.nextFreeInMs(), 8 * MINUTE_MS);
+  for (const resolve of resolvers) resolve();
+  await Promise.all(pending);
+  assert.equal(share.nextFreeInMs(), 0);
+
+  save(job('hi:saved'), did('hi:saved'), T0);
+  const resolvers2 = [];
+  const entered2 = [];
+  const pending2 = [];
+  for (let k = 0; k < 2; k += 1) {
+    const gate = deferred();
+    entered2.push(gate.promise);
+    pending2.push(share.run({ jobId: job(`hi:b:${k}`), buyer: did(`hi:b:${k}`) }, () => {
+      gate.resolve();
+      return new Promise((resolve) => { resolvers2.push(resolve); });
+    }));
+  }
+  await Promise.all(entered2);
+  assert.equal(share.nextFreeInMs(), 8 * MINUTE_MS);
+  for (const resolve of resolvers2) resolve();
+  await Promise.all(pending2);
+  assert.equal(share.nextFreeInMs(), 0);
+});
+
+test('clock setback while a start is in progress records five starts in 65 minutes at S=4', async (t) => {
+  const { db, save } = makeDb(t);
+  const initialMinutes = [0, 18.75, 37.5, 56.25];
+  const recorded = initialMinutes.map((m) => T0 + m * MINUTE_MS);
+  for (let i = 0; i < recorded.length; i += 1) save(job(`sb4:${i}`), did(`sb4:${i}`), recorded[i]);
+  let nowMs = T0 + 75 * MINUTE_MS;
+  const share = createStartShare({ db, now: () => nowMs, holdsPrice: async () => true, maxStartsPerHour: 4, random: seededRandom('sb4') });
+  const entered = deferred();
+  let releaseIssue;
+  const fifth = share.run({ jobId: job('sb4:5'), buyer: did('sb4:5') }, () => {
+    entered.resolve();
+    return new Promise((resolve) => {
+      releaseIssue = () => { save(job('sb4:5'), did('sb4:5'), nowMs); recorded.push(nowMs); resolve('ok'); };
+    });
+  });
+  await entered.promise;
+  nowMs = T0 + 65 * MINUTE_MS;
+  releaseIssue();
+  await fifth;
+  assert.deepEqual(recorded.map((at) => (at - T0) / MINUTE_MS), [0, 18.75, 37.5, 56.25, 65]);
+  assert.equal(await attempt(share, job('sb4:6'), did('sb4:6'), async () => { throw new Error('must not issue'); }), false);
 });

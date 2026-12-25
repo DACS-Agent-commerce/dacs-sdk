@@ -44,7 +44,8 @@ const claimKey = (buyer) => {
  * Coordinates seller starts over `db`'s `kit_challenges` table for `maxStartsPerHour` starts per 75-minute span
  * (and `maxStartsPerBuyerPerHour` per wallet, default 5). `now()` supplies the clock in milliseconds, `random(n)`
  * supplies at least 32 secret bytes for the in-memory draw, and `holdsPrice(buyer)` resolves to `true` only when
- * the buyer's wallet holds the price. Returns frozen `{ run({ jobId, buyer }, issue), nextFreeInMs() }`.
+ * the buyer's wallet holds the price. If the clock steps back while a start is in progress, the ledger's hourly
+ * limits still hold. Returns frozen `{ run({ jobId, buyer }, issue), nextFreeInMs() }`.
  */
 export function createStartShare({ db, now, holdsPrice, maxStartsPerHour, maxStartsPerBuyerPerHour = 5, random = randomBytes }) {
   if (typeof db?.prepare !== 'function') throw new TypeError('db must provide prepare');
@@ -60,7 +61,7 @@ export function createStartShare({ db, now, holdsPrice, maxStartsPerHour, maxSta
   const every = Math.ceil(START_SPAN_MS / (maxStartsPerHour - burst + 1));
   const recent = db.prepare('SELECT issuedAt, buyer FROM kit_challenges WHERE issuedAt > ? ORDER BY issuedAt DESC');
   const open = db.prepare("SELECT 1 FROM kit_challenges WHERE jobId = ? AND state = 'issued' AND expiresAt > ?");
-  const waiting = new Map(), failed = new Map();
+  const waiting = new Map(), failed = new Map(), starting = new Set();
   let taking = 0, reading = 0, issuedEpoch = 0;
 
   const readNow = () => {
@@ -71,8 +72,8 @@ export function createStartShare({ db, now, holdsPrice, maxStartsPerHour, maxSta
   const funded = async (buyer) => {
     if (reading >= MAX_FUNDS_READS) busy();
     reading += 1;
-    try { return await holdsPrice(buyer); } catch {
-      throw new SellerTransportError('seller_balance_unavailable', 503);
+    try { return await holdsPrice(buyer); } catch (cause) {
+      throw new SellerTransportError('seller_session_unavailable', 503, { cause });
     } finally {
       reading -= 1;
     }
@@ -112,11 +113,13 @@ export function createStartShare({ db, now, holdsPrice, maxStartsPerHour, maxSta
       const at = readNow(), rows = recent.all(at - START_SPAN_MS), times = rows.map((row) => row.issuedAt);
       if (buyerStarts(rows, at, buyer) >= maxStartsPerBuyerPerHour) buyerBusy();
       const draw = `${drawKey(times)}:${issuedEpoch}`, who = claimKey(buyer);
+      if (starting.has(who)) busy();
       waiting.set(who, at);
       if (winner(draw, at) !== who) busy();
       if (taking >= burst) busy();
       if (!fits(times, taking, at, burst, every)) busy();
       waiting.delete(who);
+      starting.add(who);
       taking += 1;
       try {
         const result = await issue();
@@ -126,6 +129,7 @@ export function createStartShare({ db, now, holdsPrice, maxStartsPerHour, maxSta
         standBehind(who, draw);
         throw error;
       } finally {
+        starting.delete(who);
         taking -= 1;
       }
     },
