@@ -11,7 +11,7 @@ import {
 } from "node:https";
 import type { AddressInfo } from "node:net";
 
-import { canonicalize } from "@kynesyslabs/dacs/canonical";
+import { admitRawJson, canonicalize, RawJsonAdmissionError } from "@kynesyslabs/dacs/canonical";
 import {
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
@@ -417,9 +417,12 @@ async function readRequestJson(
     throw new HttpRequestFailure(400, "content-length-mismatch");
   }
   try {
-    return JSON.parse(Buffer.concat(chunks, length).toString("utf8"));
-  } catch {
-    throw new HttpRequestFailure(400, "request-json-invalid");
+    return admitRawJson(Buffer.concat(chunks, length), { maxBytes: maximumBytes });
+  } catch (error) {
+    if (error instanceof RawJsonAdmissionError) {
+      throw new HttpRequestFailure(400, "request-json-invalid");
+    }
+    throw error;
   }
 }
 
@@ -924,8 +927,7 @@ export function createDacsHttpMessageClientV1(
         if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
           throw new DacsHttpTransportError("acknowledgement-content-type-invalid", true);
         }
-        const bytes = await responseBytes(response, maxResponseBytes);
-        body = JSON.parse(bytes.toString("utf8"));
+        body = admitRawJson(await responseBytes(response, maxResponseBytes), { maxBytes: maxResponseBytes });
       } catch {
         return markRetry(claimed.record, claimed.lease, "response-ambiguous");
       }

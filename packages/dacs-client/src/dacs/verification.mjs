@@ -104,7 +104,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const ownerRead = onChain && readableOwner(readback.owner) !== null;
     add('chain-anchor-owner-is-seller', ownerMatches, ownerMatches || !onChain ? undefined : ownerRead ? 'anchor owner differs from the seller key' : 'the node named no anchor owner');
 
-    // From here on only the chain bytes are trusted, never directory bytes.
+    // Every check so far compares the Directory with the seller's own chain copy. Until all of them hold,
+    // no validity, price or payee is reported.
+    const anchored = checks.every((c) => c.ok);
     const listing = onChain ? readback.data : detail;
     const { observedAt, fresh: catalogFresh } = checkCatalogObservation(summary.catalogObservedAt, checkedAt);
     add('catalog-observation-fresh', catalogFresh, catalogFresh ? undefined : 'catalog observation older than 24h, in the future or missing; revocation absence cannot be established');
@@ -150,9 +152,9 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       // True once the node returned a whole listing with its owner. Without that, nothing here shows that the listing changed.
       chainAnswered: ownerRead && isSignedListing(readback.data),
       checks,
-      validity: listing.validity ?? null,
-      price: support.price,
-      payee: support.payee,
+      validity: anchored ? listing.validity ?? null : null,
+      price: anchored ? support.price : null,
+      payee: anchored ? support.payee : null,
       listing: transactable ? listing : undefined,
       evidence: {
         directoryOrigin: directory.origin,

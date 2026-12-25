@@ -1110,8 +1110,8 @@ against callers, including a record, connection, payload, request, delegation
 or options object whose answers change between reads, at binding, signing and
 verifying alike. It is not a boundary against other code in the process: only
 those set and list lookups are captured at load, so code that patches other
-runtime methods after the SDK loads (for example `node:crypto` hashing, which
-digests the identity record), replaces SDK modules through the loader or
+runtime methods after the SDK loads (for example `TextEncoder`, which the hash
+of the identity record uses), replaces SDK modules through the loader or
 patches the runtime before the SDK loads can open the gate, and could equally
 call a signer directly.
 

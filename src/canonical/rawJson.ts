@@ -1,5 +1,3 @@
-import { types as nodeTypes } from "node:util";
-
 import { DacsError } from "../errors.js";
 
 export type RawJsonAdmissionStage = "parse" | "profile";
@@ -9,12 +7,16 @@ export interface RawJsonAdmissionOptions {
   maxBytes?: number;
 }
 
-const DEFAULT_MAX_BYTES = 1_048_576;
+export const DEFAULT_RAW_JSON_MAX_BYTES = 1_048_576;
 const MAX_MAX_BYTES = 10_000_000;
 const Uint8ArrayIntrinsic = Uint8Array;
 const typedArrayByteLength = Object.getOwnPropertyDescriptor(
   Object.getPrototypeOf(Uint8ArrayIntrinsic.prototype) as object,
   "byteLength",
+)?.get;
+const typedArrayName = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8ArrayIntrinsic.prototype) as object,
+  Symbol.toStringTag,
 )?.get;
 const typedArraySet = Uint8ArrayIntrinsic.prototype.set;
 
@@ -42,6 +44,15 @@ function intrinsicByteLength(input: Uint8Array): number {
     // internal slots even when they imitate its prototype chain.
     return reject("parse", "BYTE-INPUT-REQUIRED");
   }
+}
+
+/**
+ * A genuine view from another JavaScript realm does not pass instanceof. The
+ * name comes from an internal slot, so this accepts such a view without
+ * broadening admission to other element types, forged prototypes, or proxies.
+ */
+function isRealUint8Array(input: unknown): boolean {
+  return typedArrayName !== undefined && Reflect.apply(typedArrayName, input, []) === "Uint8Array";
 }
 
 function scalarString(value: string): boolean {
@@ -82,25 +93,16 @@ function numberProfileError(token: string): string | undefined {
   return undefined;
 }
 
-/**
- * Explicit CORE §B.2 CF-5 boundary for exact received UTF-8 bytes.
- *
- * Does not normalize keys/values, hash, verify signatures, or grant authority.
- * Call canonicalize only after this returns. Existing object-based SDK APIs
- * are not automatically protected by adding this opt-in admission function.
- */
-export function admitRawJson(
+/** Check the type and the size of the received bytes and make an own copy. Nothing is decoded. */
+export function copyRawBytes(
   input: Uint8Array,
   options: Readonly<RawJsonAdmissionOptions> = {},
-): unknown {
-  // A genuine view from another JavaScript realm does not pass instanceof.
-  // The Node brand check accepts it without broadening admission to other
-  // typed-array element types, forged prototypes, or proxies.
-  if (!nodeTypes.isUint8Array(input)) reject("parse", "BYTE-INPUT-REQUIRED");
+): Uint8Array {
+  if (!isRealUint8Array(input)) reject("parse", "BYTE-INPUT-REQUIRED");
   if (options === null || typeof options !== "object" || Array.isArray(options)) {
     throw new TypeError("raw JSON admission options are invalid");
   }
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  const maxBytes = options.maxBytes ?? DEFAULT_RAW_JSON_MAX_BYTES;
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_MAX_BYTES) {
     throw new TypeError("raw JSON admission byte bound is invalid");
   }
@@ -113,6 +115,21 @@ export function admitRawJson(
   // consume an overridable iterator and could copy more bytes than were charged.
   const bytes = new Uint8ArrayIntrinsic(byteLength);
   Reflect.apply(typedArraySet, bytes, [input]);
+  return bytes;
+}
+
+/**
+ * Explicit CORE §B.2 CF-5 boundary for exact received UTF-8 bytes.
+ *
+ * Does not normalize keys/values, hash, verify signatures, or grant authority.
+ * Call canonicalize only after this returns. Existing object-based SDK APIs
+ * are not automatically protected by adding this opt-in admission function.
+ */
+export function admitRawJson(
+  input: Uint8Array,
+  options: Readonly<RawJsonAdmissionOptions> = {},
+): unknown {
+  const bytes = copyRawBytes(input, options);
   if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) reject("parse", "BOM");
   let text: string;
   try {

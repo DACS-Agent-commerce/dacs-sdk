@@ -1,17 +1,22 @@
 // Shared validators and exact-bytes (CF-5) admission for dacs-seller-http/v1.
 //
 // Ported from the plugin implementation's patterns and helpers, Listing pin
-// check, signature byte decoding and wallet signature decoder. The ingress
-// change is D7: every signed or hashed wire input is admitted from its received
-// bytes with admitRawJson before anything parses it.
+// check, signature byte decoding and wallet signature decoder. Every signed or
+// hashed wire input is admitted from its received bytes with admitRawJson
+// before anything uses it.
 import { types } from "node:util";
 
 import type { ListingPin } from "../artifacts/types.js";
 import { canonicalize } from "../canonical/jcs.js";
-import { admitRawJson, RawJsonAdmissionError } from "../canonical/rawJson.js";
+import {
+  admitRawJson,
+  DEFAULT_RAW_JSON_MAX_BYTES,
+  RawJsonAdmissionError,
+} from "../canonical/rawJson.js";
 import { snapshotCanonicalJsonConfig, snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { publicKeyFromRaw, ed25519Verify } from "../crypto/ed25519.js";
 import { DacsError, type FaultCategory } from "../errors.js";
+import { refusal } from "../ingress/v1/contract/refusals.js";
 
 /**
  * Who a refusal blames follows its status: 500 is this host's own
@@ -255,16 +260,23 @@ export function isAdmittedValue(value: unknown): boolean {
  * CF-5 admission of one received wire input (D7), before canonicalization,
  * hashing, schema checks or signature verification. admitRawJson refuses
  * malformed UTF-8, BOMs, duplicate member names, out-of-profile numbers and
- * deep nesting. CF-1 NFC-normalizes values (never member names) later,
- * when canonicalizing the admitted value for hashing or verification.
- * Whitespace and member order need not be canonical.
+ * deep nesting without writing canonical text. CF-1 NFC-normalizes values
+ * (never member names) later, when canonicalizing the admitted value for
+ * hashing or verification. Whitespace and member order need not be canonical.
  */
 export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string, status = 400): unknown {
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > DEFAULT_RAW_JSON_MAX_BYTES) {
+    throw new TypeError(`maxBytes must be a whole number from 1 to ${DEFAULT_RAW_JSON_MAX_BYTES}`);
+  }
+  let value: unknown;
   try {
-    const value = admitRawJson(bytes, { maxBytes });
-    return sealAdmitted(value);
+    value = admitRawJson(bytes, { maxBytes });
   } catch (error) {
-    if (error instanceof RawJsonAdmissionError) return fail(code, status, error.code, error);
+    if (error instanceof RawJsonAdmissionError) {
+      const refused = refusal(error.code);
+      return fail(code, status, refused.error.code, refused.error);
+    }
     throw error;
   }
+  return sealAdmitted(value);
 }

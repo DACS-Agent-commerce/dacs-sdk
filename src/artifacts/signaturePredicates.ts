@@ -52,15 +52,16 @@ export function isCanonicalBase64Url(value: unknown): value is string {
   }
 }
 
-/** True when `value` has exactly the ComponentSignature envelope shape. */
-export function isComponentSignature(
+/** True when `value` has exactly the ComponentSignature fields, whatever algorithm it names. */
+export function hasSignatureFields(
   value: unknown,
-): value is ComponentSignature {
+): value is Record<keyof ComponentSignature, string> {
   if (!isRecord(value)) return false;
   try {
     return (
       signatureShapeReason(
         snapshotCanonicalJsonRead(value, "component signature"),
+        () => true,
       ) === null
     );
   } catch {
@@ -68,9 +69,17 @@ export function isComponentSignature(
   }
 }
 
+/** True when `value` has exactly the ComponentSignature envelope shape. */
+export function isComponentSignature(
+  value: unknown,
+): value is ComponentSignature {
+  return hasSignatureFields(value) && isComponentSignatureAlgorithm(value.algorithm);
+}
+
 /** Why `value` is not a ComponentSignature envelope, or null when it is one. */
 export function signatureShapeReason(
   value: unknown,
+  isKnownAlgorithm: (name: string) => boolean = isComponentSignatureAlgorithm,
 ): ComponentSignatureMalformedReason | null {
   if (!isRecord(value)) return "signature-not-an-object";
   const keys = Object.keys(value);
@@ -84,7 +93,7 @@ export function signatureShapeReason(
   }
   if (
     typeof value.algorithm !== "string" ||
-    !ALGORITHM_SET.has(value.algorithm)
+    !isKnownAlgorithm(value.algorithm)
   ) {
     return "unsupported-algorithm";
   }

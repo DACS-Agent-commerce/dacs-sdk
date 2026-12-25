@@ -179,6 +179,19 @@ test('start refuses an incomplete seller.json, a missing key and a key whose cla
   assert.equal(existsSync(lockPath(world)), false, 'each refusal released the lock');
 });
 
+test('start reports known differing listing fields for seller_config_listing_mismatch', async (t) => {
+  const world = await purchaseWorld(t);
+  rewriteConfig(world, (config) => ({
+    ...config,
+    listing: { ...config.listing, title: 'TEST another title', priceDem: '2.00' },
+  }));
+  assert.deepEqual(await dispatchStart(t, world), {
+    status: 1,
+    stdout: '',
+    stderr: '{"code":"seller_config_listing_mismatch","field":"listing.title,listing.priceDem"}\n',
+  });
+});
+
 test('a second start on the same data directory refuses seller_state_locked with exit 1 before building any capability', async (t) => {
   const world = await purchaseWorld(t);
   const lock = await acquireSellerStateLock(world.dataDirectory);

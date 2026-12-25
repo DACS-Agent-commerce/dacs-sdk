@@ -55,6 +55,50 @@ import {
   type Ap2MandateVerifier,
   type Ap2ProviderAdapter,
 } from "@kynesyslabs/dacs/rails";
+import {
+  MAX_INPUT_BYTES,
+  MODULE_NAMES,
+  PHASE1_MODULE_VERSIONS,
+  PHASE1_PROFILE_REVISION,
+  SIGNING_PAIRS,
+  admissionRefusal,
+  admitParticipant,
+  approvedPolicy,
+  capture,
+  checkAddress,
+  checkAmount,
+  checkClaim,
+  checkJobId,
+  expectParticipant,
+  onePolicy,
+  peerCode,
+  peerRefusalText,
+  profileGate,
+  refusal,
+  signingBytes,
+  stillAdmitted,
+  type AdmissionRecord,
+  type CaptureOptions,
+  type Captured,
+  type ExpectedParticipant,
+  type JobAct,
+  type JobRole,
+  type LocalPolicy,
+  type ModuleVersions,
+  type OwnList,
+  type OwnListEntry,
+  type PaymentRecords,
+  type Policy,
+  type Profile,
+  type ProfileGate,
+  type ProfileGateInput,
+  type Result,
+  type SavedRequest,
+  type Session,
+  type SigningInput,
+  type SigningPair,
+  type VersionPin,
+} from "@kynesyslabs/dacs/ingress/v1";
 
 const config: DemosAdapterConfig = { rpc: "https://example.invalid" };
 const verifier: typeof verifyBundleCore = verifyBundleCore;
@@ -189,3 +233,79 @@ void ap2IdempotencyKey;
 void ap2Store;
 void ap2Verifier;
 void ap2Provider;
+
+const ingressLimit: number = MAX_INPUT_BYTES;
+const ingressPairs: readonly SigningPair[] = SIGNING_PAIRS;
+const ingressCaptureOptions: CaptureOptions = { maxBytes: ingressLimit };
+const ingressCaptured: Result<Captured> = capture(new Uint8Array([123, 125]), ingressCaptureOptions);
+const ingressJobId: Result<string> = checkJobId("job-1");
+const ingressClaim: Result<string> = checkClaim("did:demos:agent:test");
+const ingressAddress: Result<string> = checkAddress("addr", () => "addr");
+const ingressAmount: Result<string> = checkAmount("1", 0);
+const ingressPeerCode: string = peerCode("job_closed");
+const ingressPeerRefusal: string = peerRefusalText(ingressPeerCode);
+const ingressRefusal = refusal("BYTE-INPUT-REQUIRED");
+const ingressSigning: Result<SigningInput> | undefined = ingressCaptured.ok
+  ? signingBytes(ingressCaptured.value, "dacs-listing:v1:", "Listing")
+  : undefined;
+
+void ingressPairs;
+void ingressJobId;
+void ingressClaim;
+void ingressAddress;
+void ingressAmount;
+void ingressPeerCode;
+void ingressPeerRefusal;
+void ingressRefusal;
+void ingressSigning;
+
+const ingressModules: readonly string[] = MODULE_NAMES;
+const ingressVersions: ModuleVersions = PHASE1_MODULE_VERSIONS;
+const ingressRevision: string = PHASE1_PROFILE_REVISION;
+const ingressGate: ProfileGate = profileGate;
+const ingressOnePolicy: typeof onePolicy = onePolicy;
+const ingressApprovedPolicy: typeof approvedPolicy = approvedPolicy;
+const ingressExpect: typeof expectParticipant = expectParticipant;
+const ingressAdmit: typeof admitParticipant = admitParticipant;
+const ingressStillAdmitted: typeof stillAdmitted = stillAdmitted;
+const ingressAdmissionRefusal: typeof admissionRefusal = admissionRefusal;
+
+declare const ingressProfile: Profile;
+declare const ingressJobAct: JobAct;
+declare const ingressJobRole: JobRole;
+declare const ingressPaymentRecords: PaymentRecords;
+declare const ingressGateInput: ProfileGateInput;
+declare const ingressSavedRequest: SavedRequest;
+declare const ingressSession: Session;
+declare const ingressPolicy: Policy;
+declare const ingressLocalPolicy: LocalPolicy;
+declare const ingressPin: VersionPin;
+declare const ingressOwnListEntry: OwnListEntry;
+declare const ingressOwnList: OwnList;
+declare const ingressExpectedParticipant: ExpectedParticipant;
+declare const ingressAdmissionRecord: AdmissionRecord;
+
+void ingressModules;
+void ingressVersions;
+void ingressRevision;
+void ingressGate;
+void ingressOnePolicy;
+void ingressApprovedPolicy;
+void ingressExpect;
+void ingressAdmit;
+void ingressStillAdmitted;
+void ingressAdmissionRefusal;
+void ingressProfile;
+void ingressJobAct;
+void ingressJobRole;
+void ingressPaymentRecords;
+void ingressGateInput;
+void ingressSavedRequest;
+void ingressSession;
+void ingressPolicy;
+void ingressLocalPolicy;
+void ingressPin;
+void ingressOwnListEntry;
+void ingressOwnList;
+void ingressExpectedParticipant;
+void ingressAdmissionRecord;

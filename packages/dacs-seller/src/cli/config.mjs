@@ -2,8 +2,11 @@ import { activeRig, matchesRigProfile, networkIdentityRecord } from '@kynesyslab
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
-import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
-import { isPublicEndpoint, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { DACS_STANDARD_PIN, admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
+import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, capture } from '@kynesyslabs/dacs/ingress/v1';
+import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_REFUSED_CHAIN_IDENTITIES,
+  TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES, isPublicEndpoint, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
+import { SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
@@ -15,6 +18,8 @@ import { SellerConfigError } from './config-error.mjs';
 // The size limit of seller.json, the format string it carries and the names of the four files in the data directory:
 // the seller key, the delegated sessions key, the config and the approval ledger both seller approvers share.
 export const CONFIG_MAX_BYTES = 65_536;
+const PROFILE_MAX_BYTES = 65_536;
+const PACKAGED_PROFILE_URL = new URL('../../PROFILE.json', import.meta.url);
 export const SELLER_CONFIG_FORMAT = 'dacs-seller-config/v1';
 export const SELLER_KEY_FILE = 'seller-key.json';
 export const SELLER_SESSION_KEY_FILE = 'seller-session-key.json';
@@ -28,8 +33,17 @@ const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['networkProfile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
+const OPTIONAL_KEYS = ['networkProfile', 'profile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
+const PROFILE_KEYS = ['id', 'revision', 'standardRevision', 'documentVersions', 'chainIdentity', 'policyDigest', 'enabled'];
+const VISIBLE_ASCII_RE = /^[!-~]{1,160}$/;
+const HEX40_RE = /^[0-9a-f]{40}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const REFUSED_CHAIN_IDENTITIES = new Set([...TP1_REFUSED_CHAIN_IDENTITIES, ...TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES]);
+const KNOWN_NUMERIC_FIELDS = new Set([
+  'listing.priceDem', 'listing.deadlineSecAfterCommit', 'listener.port',
+  'service.expectedSizeBytes', 'sellerApproval.maxWritesPerHour', 'maxRecords', 'maxJobs',
+]);
 // An Ed25519 public key in canonical base64url: 32 bytes are 43 characters.
 const ATTESTATION_KEY_LENGTH = 43, ATTESTATION_KEY_BYTES = 32;
 const RECEIPT_FEE_CEILING_KEYS = ['payFeeCeilingOs', 'anchorFeeCeilingOs'];
@@ -40,9 +54,14 @@ const fail = (field, cause, code = 'seller_config_invalid', canonical) => {
 };
 const requireValue = (valid, field) => { if (!valid) fail(field); };
 const pathOf = (prefix, key) => prefix ? prefix + '.' + key : key;
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
 function closed(value, keys, prefix, required = keys) {
   requireValue(value !== null && typeof value === 'object' && !Array.isArray(value), prefix || '$');
-  for (const key of Object.keys(value)) requireValue(keys.includes(key), pathOf(prefix, key));
+  for (const key of Object.keys(value)) requireValue(keys.includes(key), prefix || '$');
   for (const key of required) requireValue(Object.hasOwn(value, key), pathOf(prefix, key));
 }
 function absolutePath(value, field) {
@@ -118,9 +137,9 @@ function checkRawValues(bytes, numericCause) {
   }
   value('');
 }
-// A number the profile refused fails at its own field, not at the document.
+// A number the profile refused fails at its own field when allowlisted, otherwise at the document.
 function assertNumberAdmitted(token, field, numericCause) {
-  try { admitRawJson(Buffer.from(token)); } catch { fail(field || '$', numericCause); }
+  try { admitRawJson(Buffer.from(token)); } catch { fail(KNOWN_NUMERIC_FIELDS.has(field) ? field : '$', numericCause); }
 }
 const significantDigits = token => token.split(/[eE]/)[0].replace(/[-.]/g, '').replace(/^0+/, '').length;
 function listingConfig(value) {
@@ -190,15 +209,85 @@ function rigSelector(value) {
   return value;
 }
 
+function profileConfig(value) {
+  requireValue(isPlainObject(value) && Object.keys(value).every((key) => PROFILE_KEYS.includes(key)), 'profile');
+  for (const [key, pattern] of [['id', VISIBLE_ASCII_RE], ['revision', VISIBLE_ASCII_RE], ['standardRevision', HEX40_RE]]) {
+    if (Object.hasOwn(value, key)) requireValue(typeof value[key] === 'string' && pattern.test(value[key]), `profile.${key}`);
+  }
+  if (Object.hasOwn(value, 'documentVersions')) {
+    const versions = value.documentVersions;
+    const valid = isPlainObject(versions)
+      && Object.keys(versions).length === MODULE_NAMES.length
+      && MODULE_NAMES.every((name) => Object.hasOwn(versions, name) && typeof versions[name] === 'string' && VISIBLE_ASCII_RE.test(versions[name]));
+    requireValue(valid, 'profile.documentVersions');
+  }
+  for (const key of ['chainIdentity', 'policyDigest']) {
+    if (Object.hasOwn(value, key)) requireValue(typeof value[key] === 'string' && HEX64_RE.test(value[key]), `profile.${key}`);
+  }
+  if (Object.hasOwn(value, 'enabled')) requireValue(typeof value.enabled === 'boolean', 'profile.enabled');
+  if (Object.hasOwn(value, 'id') && value.id !== TP1_PROFILE_ID) fail('profile.id', undefined, 'profile_id_mismatch');
+  if (Object.hasOwn(value, 'revision') && value.revision !== PHASE1_PROFILE_REVISION) fail('profile.revision', undefined, 'profile_revision_mismatch');
+  if (Object.hasOwn(value, 'standardRevision') && value.standardRevision !== DACS_STANDARD_PIN) fail('profile.standardRevision', undefined, 'profile_standard_revision_mismatch');
+  if (Object.hasOwn(value, 'documentVersions') && MODULE_NAMES.some((name) => value.documentVersions[name] !== PHASE1_MODULE_VERSIONS[name])) {
+    fail('profile.documentVersions', undefined, 'profile_versions_mismatch');
+  }
+  if (Object.hasOwn(value, 'chainIdentity') && (REFUSED_CHAIN_IDENTITIES.has(value.chainIdentity) || value.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity)) {
+    fail('profile.chainIdentity', undefined, 'profile_chain_mismatch');
+  }
+  if (Object.hasOwn(value, 'enabled') && value.enabled === true) fail('profile.enabled', undefined, 'profile_candidate_not_enabled');
+}
+
+const profileFileRefusal = (code, cause) => Object.freeze({ code, cause, effect: 'none', next: 'operator', field: 'PROFILE.json' });
+
+/**
+ * Reads the packaged PROFILE.json (or `profilePath` in tests) bounded to 65,536 bytes without
+ * following symlinks, parses it strictly and compares standardRevision and documentVersions
+ * against the compiled active profile and SELLER_PROFILE. Returns null on match or a frozen
+ * refusal `{ code, cause, effect: 'none', next, field: 'PROFILE.json' }` on mismatch or error.
+ */
+export async function verifyPackagedProfile(profilePath) {
+  let handle, bytes;
+  try {
+    handle = await open(profilePath ?? PACKAGED_PROFILE_URL, CONFIG_READ_FLAGS);
+    if (!(await handle.stat()).isFile()) return profileFileRefusal('profile_file_unavailable', 'unavailable');
+    const buffer = Buffer.alloc(PROFILE_MAX_BYTES + 1);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    bytes = buffer.subarray(0, bytesRead);
+  } catch {
+    return profileFileRefusal('profile_file_unavailable', 'unavailable');
+  } finally {
+    await handle?.close();
+  }
+  const captured = capture(bytes, { maxBytes: PROFILE_MAX_BYTES });
+  if (!captured.ok || !isPlainObject(captured.value.value)) return profileFileRefusal('profile_file_invalid', 'invalid');
+  const parsed = captured.value.value;
+  if (typeof parsed.standardRevision !== 'string'
+    || parsed.standardRevision !== DACS_STANDARD_PIN
+    || parsed.standardRevision !== TP1_BASE_REVISION
+    || parsed.standardRevision !== SELLER_PROFILE.standardRevision) {
+    return profileFileRefusal('profile_standard_revision_mismatch', 'conflict');
+  }
+  const versions = parsed.documentVersions;
+  const matchesVersions = isPlainObject(versions)
+    && Object.keys(versions).length === MODULE_NAMES.length
+    && MODULE_NAMES.every((name) => Object.hasOwn(versions, name)
+      && versions[name] === PHASE1_MODULE_VERSIONS[name]
+      && versions[name] === TESTNET_PROFILE_TP1.tuple[name]
+      && versions[name] === SELLER_PROFILE.documentVersions[name]);
+  if (!matchesVersions) return profileFileRefusal('profile_versions_mismatch', 'conflict');
+  return null;
+}
+
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
-  if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
-  let config;
-  try { config = admitRawJson(bytes, { maxBytes: CONFIG_MAX_BYTES }); }
-  catch (cause) {
-    if (cause.code?.startsWith('NUMBER-')) checkRawValues(bytes, cause);
-    fail('$', cause);
+  if (!nodeTypes.isUint8Array(bytes)) fail('$', new TypeError('seller.json must be Uint8Array'));
+  bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
+  const captured = capture(bytes, { maxBytes: CONFIG_MAX_BYTES });
+  if (!captured.ok) {
+    if (captured.error.code?.startsWith('NUMBER-')) checkRawValues(bytes, captured.error);
+    fail('$', captured.error);
   }
+  const config = captured.value.value;
   checkRawValues(bytes);
   closed(config, CONFIG_KEYS, '', CONFIG_KEYS.filter(key => !OPTIONAL_KEYS.includes(key)));
   requireValue(config.format === SELLER_CONFIG_FORMAT, 'format');
@@ -206,18 +295,22 @@ export function parseSellerConfig(bytes) {
   absolutePath(config.keyPath, 'keyPath');
   requireValue(config.keyPath === join(config.dataDirectory, SELLER_KEY_FILE), 'keyPath');
   if (Object.hasOwn(config, 'delegatedSessions')) delegatedSessionsConfig(config.delegatedSessions, config.dataDirectory);
+  let hasRpcChainIdentity = Object.hasOwn(config, 'rpcChainIdentity');
+  let rpcChainIdentity = config.rpcChainIdentity;
+  let hasEnrollmentAttestationKey = Object.hasOwn(config, 'enrollmentAttestationKey');
+  let enrollmentAttestationKey = config.enrollmentAttestationKey;
   if (Object.hasOwn(config, 'networkProfile')) {
     const { file } = rigSelector(config.networkProfile);
     const rig = activeRig();
     requireValue(rig && matchesRigProfile(file), 'networkProfile');
-    if (!Object.hasOwn(config, 'rpcChainIdentity')) config.rpcChainIdentity = rig.chain.genesisHash;
-    if (!Object.hasOwn(config, 'enrollmentAttestationKey')) config.enrollmentAttestationKey = rig.enrollmentAttestationKey;
-    requireValue(config.enrollmentAttestationKey === rig.enrollmentAttestationKey, 'enrollmentAttestationKey');
+    if (!hasRpcChainIdentity) { rpcChainIdentity = rig.chain.genesisHash; hasRpcChainIdentity = true; }
+    if (!hasEnrollmentAttestationKey) { enrollmentAttestationKey = rig.enrollmentAttestationKey; hasEnrollmentAttestationKey = true; }
+    requireValue(enrollmentAttestationKey === rig.enrollmentAttestationKey, 'enrollmentAttestationKey');
   } else requireValue(!activeRig(), 'networkProfile');
   // An https root; an http root only when seller.json pins the approved testnet chain identity, whose public nodes serve plain http.
   // The root is judged first, so an http root under another pin is refused as the rpcUrl.
-  if (config.rpcUrl !== null) config.rpcUrl = nodeRoot(config.rpcUrl, config.rpcChainIdentity);
-  if (Object.hasOwn(config, 'rpcChainIdentity')) requireValue(config.rpcChainIdentity === networkIdentityRecord().chainIdentity, 'rpcChainIdentity');
+  const rpcUrl = config.rpcUrl !== null ? nodeRoot(config.rpcUrl, rpcChainIdentity) : null;
+  if (hasRpcChainIdentity) requireValue(rpcChainIdentity === networkIdentityRecord().chainIdentity, 'rpcChainIdentity');
   for (const key of ['publicOrigin', 'directoryOrigin']) if (config[key] !== null) origin(config[key], key);
   if (config.listener !== null) listenerConfig(config.listener);
   if (config.listing !== null) listingConfig(config.listing);
@@ -228,14 +321,22 @@ export function parseSellerConfig(bytes) {
     else if (service.kind === 'text-module' && Object.hasOwn(service, 'expectedSizeBytes')) expectedReportSize(config, 1);
   }
   const sellerApproval = config.sellerApproval === null ? null : approvalConfig(config.sellerApproval);
-  if (Object.hasOwn(config, 'enrollmentAttestationKey')) attestationKey(config.enrollmentAttestationKey);
+  if (hasEnrollmentAttestationKey) attestationKey(enrollmentAttestationKey);
   if (Object.hasOwn(config, 'receiptFeeCeilings')) receiptFeeCeilings(config.receiptFeeCeilings);
   const capacity = {};
   for (const key of ['maxRecords', 'maxJobs']) {
     capacity[key] = config[key] === undefined ? DEFAULT_SELLER_MAX_JOBS : config[key];
     positiveInteger(capacity[key], key);
   }
-  return { ...config, sellerApproval, ...capacity };
+  if (Object.hasOwn(config, 'profile')) profileConfig(config.profile);
+  return {
+    ...structuredClone(config),
+    rpcUrl,
+    ...(hasRpcChainIdentity ? { rpcChainIdentity } : {}),
+    ...(hasEnrollmentAttestationKey ? { enrollmentAttestationKey } : {}),
+    sellerApproval,
+    ...capacity,
+  };
 }
 
 /** Checks a config against canonical --data-dir before stores or locks open; throws seller_config_directory_mismatch naming the field. */
@@ -268,7 +369,9 @@ async function readConfigBytes(path) {
  * (field `$` for an oversized file or anything but a regular file), seller_config_directory_mismatch naming `dataDirectory` or
  * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
  */
-export async function readBoundSellerConfig(dataDirectory) {
+export async function readBoundSellerConfig(dataDirectory, profilePath) {
+  const profileRefusal = await verifyPackagedProfile(profilePath);
+  if (profileRefusal !== null) throw new SellerConfigError(profileRefusal.code, profileRefusal.field);
   const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
   assertConfigBindsDirectory(config, dataDirectory);
   return config;

@@ -12,6 +12,23 @@ export {
   type ChannelMessageAdmissionResult,
 } from "./channel.js";
 export {
+  buildNegotiationMessage,
+  attachNegotiationSignature,
+  readNegotiationMessage,
+  type UnsignedNegotiationMessage,
+  type NegotiationMessage,
+  type NegotiationSignature,
+  type NegotiationMember,
+  type NegotiationPrice,
+  type NegotiationRejectReason,
+  type NegotiationAbortReason,
+  type NegotiationSummary,
+  type NegotiationDraft,
+  type NegotiationMessageCode,
+  type NegotiationRefusal,
+  type NegotiationReadResult,
+} from "./negotiationMessage.js";
+export {
   deriveRfqPriceBand,
   validateRfqProposal,
   openRfqSession,
