@@ -103,7 +103,7 @@ caseTest("commitment-cut", () => withHarness({}, async h => {
   assert.deepEqual([code, /cannot be proven gone/.test(message), readFileSync(lock, "utf8")], ["seller_state_locked", true, other]);
   writeFileSync(lock, own);
   const second = await h.startKit(), request = client.lastRequest(), again = await h.deliverAgain(request), answer = Buffer.from(again.body).toString();
-  retainEvidence("repeated-request.json", answer);
+  retainEvidence("repeated-request.json", { status: again.status, answer });
   assert.deepEqual([request.path, JSON.parse(request.body).body.route], [DACS_SELLER_SESSION_PATHS.commands, DACS_SELLER_HTTP_PATHS.commitments]);
   // The seller took this request before it stopped. It leaves the outcome open and says so without a signature.
   assert.deepEqual([again.status, JSON.parse(answer).error, again.headers[DACS_SELLER_HTTP_HEADER]], [503, "operation_uncertain", undefined], answer);

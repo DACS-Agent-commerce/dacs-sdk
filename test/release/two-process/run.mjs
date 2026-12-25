@@ -13,7 +13,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { createEvidencePublisher, nodeEvidenceFs, publishRunRecord } from "../../../scripts/produce-qualification-manifest.mjs";
 import { createManualClock, createRunDeadline, HARNESS_RUN_TIMEOUT_MS, realClock } from "./deadline.mjs";
 import { readHarnessInputs } from "./harness-inputs.mjs";
-import { digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, RUN_VARIABLES, scopeOf, unpackedBindings } from "./records.mjs";
+import { digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, isMarked, marked, RUN_VARIABLES, scopeOf, unpackedBindings } from "./records.mjs";
 
 const EXIT_WAIT_MS = 10_000, POLL_MS = 50, RESULT_LIMIT = 65_536, root = resolve(import.meta.dirname, "../../..");
 const FILE_DEADLINES_MS = Object.freeze({ "two-process.test.mjs": 720_000, "two-process-cuts.test.mjs": 480_000 });
@@ -51,14 +51,18 @@ async function endRemaining(control) {
   return left.length;
 }
 
-/** Reads every case result file. A file that cannot be read is returned as its name alone, which no registered case matches. */
+/**
+ * Reads every case result file. A file that cannot be read or lacks the fixture mark is returned as its name alone, which no registered
+ * case matches. Evidence that is gone, changed or without the mark is named in `unread`.
+ */
 export function readResults(evidence) {
   return readdirSync(join(evidence, "cases")).filter(name => name.endsWith(".json")).sort().map(name => {
     try {
       const bytes = readFileSync(join(evidence, "cases", name));
-      if (bytes.length > RESULT_LIMIT) throw Error("oversized");
-      const result = JSON.parse(bytes), directory = join(evidence, "cases", result.name);
-      return { ...result, unread: result.evidence.filter(item => !existsSync(join(directory, item.name)) || digestOf(readFileSync(join(directory, item.name))) !== item.sha256).map(item => item.name) };
+      if (bytes.length > RESULT_LIMIT || !isMarked(bytes)) throw Error("result_unusable");
+      const result = JSON.parse(bytes), bytesOf = item => readFileSync(join(evidence, "cases", result.name, item.name));
+      const usable = item => existsSync(join(evidence, "cases", result.name, item.name)) && digestOf(bytesOf(item)) === item.sha256 && isMarked(bytesOf(item));
+      return { ...result, unread: result.evidence.filter(item => !usable(item)).map(item => item.name) };
     } catch { return { unreadable: name }; }
   });
 }
@@ -120,7 +124,7 @@ async function runFixtureSuite({ cases, clock, onStart }) {
   // The first cause stays: a file that ends late cannot turn a stopped run into a pass.
   const cause = latched ?? settled ?? (fresh ? null : "fresh_pack_missing");
   deadline.close();
-  const index = Buffer.from(JSON.stringify(results.map(({ name, evidence: kept }) => ({ name, evidence: kept }))));
+  const index = marked({ cases: results.map(({ name, evidence: kept }) => ({ name, evidence: kept })) });
   writeFileSync(join(evidence, "case-evidence.json"), index, { flag: "wx", mode: 0o600 });
   const publisher = createEvidencePublisher(nodeEvidenceFs);
   for (const record of fixtureRecords({ runId, sourceCommit, fresh: fresh ?? unpackedBindings(), chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, registered,

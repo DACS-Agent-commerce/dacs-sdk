@@ -19,7 +19,7 @@ import { readHarnessInputs } from "./two-process/harness-inputs.mjs";
 import { assertOriginHandoff } from "./two-process/origin-handoff.mjs";
 import { readPublished, validateRecord } from "./two-process/published-records.mjs";
 import { assertVetReferences, transcriptForm, transcriptOf } from "./two-process/purchase-transcript.mjs";
-import { caseTest, casesOf, digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, IMPORT_CASES, installedDirectory, NODE20, retainEvidence, unpackedBindings } from "./two-process/records.mjs";
+import { caseTest, casesOf, digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, IMPORT_CASES, installedDirectory, marked, NODE20, retainEvidence, unpackedBindings } from "./two-process/records.mjs";
 import { readResults, settleRun } from "./two-process/run.mjs";
 import { assertConnectorReports, assertHoldDecisions, assertStartRefusals, firstWriteRefused } from "./two-process/startup-checks.mjs";
 import { EFFECT_KEYS, assertEffectCounts, assertWriteFees, everyEffectOnce, hashesOf } from "./two-process/effect-history.mjs";
@@ -66,7 +66,7 @@ caseTest("fresh-install", () => inDirectory(async directory => {
       [{ package: "@kynesyslabs/dacs-client", subpath: "./wallet/durable-journal", outcome: "rejected", code: "ERR_UNKNOWN_BUILTIN_MODULE" }]);
   }
   assert.equal(await importSellerOnNode20(installed, node20), NODE20);
-  retainEvidence(FRESH_PACK, JSON.stringify({ archives, graphs }));
+  retainEvidence(FRESH_PACK, { archives, graphs });
 }), { timeout: 360_000 });
 
 caseTest("effect-history", async () => {
@@ -269,12 +269,19 @@ caseTest("run-records", () => inDirectory(async directory => {
 
   // A result file counts only with the evidence it names.
   mkdirSync(join(directory, "cases/one"), { recursive: true });
-  writeFileSync(join(directory, "cases/one/log"), "kept");
-  writeFileSync(join(directory, "cases/one.json"), JSON.stringify({ name: "one", evidence: [{ name: "log", sha256: digestOf("kept") }, { name: "gone", sha256: digestOf("") }] }));
+  writeFileSync(join(directory, "cases/one/log"), marked("kept"));
+  writeFileSync(join(directory, "cases/one.json"), marked({ name: "one", evidence: [{ name: "log", sha256: digestOf(marked("kept")) }, { name: "gone", sha256: digestOf("") }] }));
   writeFileSync(join(directory, "cases/two.json"), "{");
   assert.deepEqual(readResults(directory).map(({ unread, unreadable }) => unread ?? unreadable), [["gone"], "two.json"]);
   writeFileSync(join(directory, "cases/one/log"), "changed");
   assert.deepEqual(readResults(directory)[0].unread, ["log", "gone"]);
+  // Every kept file says fixture first. One that does not say so does not count, even with the digest its case names.
+  assert.deepEqual([marked("a\nb"), marked({ b: 1 })].map(String), ['{"authority":"fixture"}\na\nb', '{"authority":"fixture","b":1}']);
+  writeFileSync(join(directory, "cases/one/log"), "kept");
+  writeFileSync(join(directory, "cases/one.json"), marked({ name: "one", evidence: [{ name: "log", sha256: digestOf("kept") }] }));
+  assert.deepEqual(readResults(directory)[0].unread, ["log"]);
+  writeFileSync(join(directory, "cases/one.json"), JSON.stringify({ name: "one", evidence: [] }));
+  assert.deepEqual(readResults(directory)[0], { unreadable: "one.json" });
 
   const clean = count => ({ success: true, counts: { tests: count, failed: 0, passed: count, cancelled: 0, skipped: 0, todo: 0 } });
   const good = () => ({ cases: FULL_CASES, runId,

@@ -1,5 +1,5 @@
-// The fixture run's case list, each case's own result file, and the two run records. Every record says `fixture`, so no release check
-// accepts one as qualification.
+// The fixture run's case list, each case's own result file, and the two run records. Every record and every kept file says `fixture`, so
+// no release check accepts one as qualification.
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
@@ -41,6 +41,12 @@ export const IMPORT_CASES = Object.freeze(["fresh-install"]);
 
 export const refuse = (code, detail) => { throw Object.assign(new Error(code + (detail === undefined ? "" : ": " + detail)), { code, detail }); };
 export const digestOf = bytes => createHash("sha256").update(bytes).digest("hex");
+
+const MARK = JSON.stringify({ authority: AUTHORITY });
+/** Returns the bytes of one kept file. The fixture mark comes first: as a member of an object, or as a line of its own before a text. */
+export const marked = kept => Buffer.from(typeof kept === "string" ? MARK + "\n" + kept : JSON.stringify({ authority: AUTHORITY, ...kept }));
+/** Whether the bytes of a kept file start with the fixture mark. */
+export const isMarked = bytes => bytes.toString().startsWith(MARK.slice(0, -1));
 export const casesOf = cases => Object.values(cases).flatMap(Object.keys);
 
 /** The names the runner sets for a test file. A direct run has none of them and leaves no result file. */
@@ -74,15 +80,15 @@ if (binding) {
 let current;
 /** Aborts when the running case is over its deadline or the runner stops this file. */
 export const caseSignal = () => current?.signal ?? stopping.signal;
-/** Keeps `bytes` as evidence of the running case. They are written after the case has cleaned up. */
-export function retainEvidence(name, bytes) { current?.evidence.push({ name, bytes: Buffer.from(bytes) }); }
+/** Keeps an object or a text as evidence of the running case, with the fixture mark. It is written after the case has cleaned up. */
+export function retainEvidence(name, kept) { current?.evidence.push({ name, bytes: marked(kept) }); }
 
 function writeResult({ name, file, evidence, outcome, teardown }) {
   const directory = join(binding.evidence, "cases", name);
   mkdirSync(directory, { mode: 0o700 });
   for (const item of evidence) writeFileSync(join(directory, item.name), item.bytes, { flag: "wx", mode: 0o600 });
   const kept = evidence.map(item => ({ name: item.name, sha256: digestOf(item.bytes) }));
-  writeFileSync(directory + ".json", JSON.stringify({ runId: binding.runId, name, file, outcome, teardown, evidence: kept }), { flag: "wx", mode: 0o600 });
+  writeFileSync(directory + ".json", marked({ runId: binding.runId, name, file, outcome, teardown, evidence: kept }), { flag: "wx", mode: 0o600 });
 }
 
 /** Returns the function that registers a case of `cases` for the running test file. It refuses an unknown or repeated name. */
