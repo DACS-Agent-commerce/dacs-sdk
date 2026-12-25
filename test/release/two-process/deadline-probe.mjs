@@ -8,7 +8,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { installedConsumers, ownPreloads } from "./child-launchers.mjs";
 import { HARNESS_RUN_TIMEOUT_MS } from "./deadline.mjs";
-import { readPublished, RUN_KINDS } from "./published-records.mjs";
+import { readPublished, RUN_KINDS, unmarkedFiles } from "./published-records.mjs";
 import { runDeadlineProbe } from "./run.mjs";
 
 const entry = fileURLToPath(import.meta.url), STALL_WAIT_MS = 45_000, WATCHDOG_MS = 30_000, QUIET_MS = 500, POLL_MS = 100;
@@ -44,7 +44,7 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
     if (!finished) return { stopped: false };
     await exited;
     return { stopped: true, outcome: finished, exitCode: child.exitCode, records: await readPublished(started.evidence, started.runId), cases: finished.files,
-      left: stalled.pids.filter(alive), portClosed: await refused(stalled.port), scratchGone: !existsSync(started.scratch) && !existsSync(stalled.directory) };
+      unmarked: unmarkedFiles(started.evidence), left: stalled.pids.filter(alive), portClosed: await refused(stalled.port), scratchGone: !existsSync(started.scratch) && !existsSync(stalled.directory) };
   } finally {
     // Reached also when the runner did not stop: end its test file, whose own handler ends the children, and then the runner.
     const [file, kit, node] = stalled?.pids ?? [];
@@ -62,7 +62,7 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
 /** Runs the probe with and without the runner's stop. */
 export async function assertWholeRunDeadline() {
   const { outcome, records, ...ended } = await probeWholeRunDeadline();
-  assert.deepEqual(ended, { stopped: true, exitCode: 1, cases: ["deadline-probe-case.test.mjs"], left: [], portClosed: true, scratchGone: true });
+  assert.deepEqual(ended, { stopped: true, exitCode: 1, cases: ["deadline-probe-case.test.mjs"], unmarked: [], left: [], portClosed: true, scratchGone: true });
   assert.equal(outcome.cause, "harness_timeout");
   assert.deepEqual(records.map(({ kind, status, authority, cause }) => ({ kind, status, authority, cause })),
     RUN_KINDS.map(kind => ({ kind, status: "failed", authority: "fixture", cause: "harness_timeout" })));

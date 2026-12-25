@@ -1,4 +1,5 @@
 // Reads a run's published records back and puts each through the validator that the release checks use.
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { nodeEvidenceFs, RESULT_RECORD_MAX_BYTES, resultFileName } from "../../../scripts/produce-qualification-manifest.mjs";
@@ -25,3 +26,7 @@ export async function readPublished(evidence, runId) {
   for (const kind of RUN_KINDS) records.push(validateRecord(parseResultRecord(await readNoFollowEvidence(nodeEvidenceFs, join(evidence, "runs", runId, resultFileName(kind)), RESULT_RECORD_MAX_BYTES)).record));
   return records;
 }
+
+/** Returns the names of the files in a run's evidence folder that do not say fixture. */
+export const unmarkedFiles = evidence => readdirSync(evidence, { recursive: true, withFileTypes: true })
+  .filter(entry => entry.isFile() && !readFileSync(join(entry.parentPath, entry.name), "utf8").includes('"authority":"fixture"')).map(entry => entry.name);
