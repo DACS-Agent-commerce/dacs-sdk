@@ -324,10 +324,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     SELECT 1 FROM named LEFT JOIN write_coordinates other ON other.operation_id = named.id LEFT JOIN write_coordinates own ON own.operation_id = @id
     WHERE named.id != @id AND (other.operation_id IS NULL OR own.operation_id IS NULL OR (other.network = own.network AND other.expected_nonce = own.expected_nonce
       AND lower(other.from_address) = lower(own.from_address) AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os)) LIMIT 1`);
-  // Whether another operation of this store saved the same transfer: an entry of the wallet's journal that carries it could belong to either.
-  const sameTransferElsewhere = db.prepare(`SELECT 1 FROM write_coordinates own JOIN write_coordinates other ON other.operation_id != own.operation_id
-    AND other.network = own.network AND other.expected_nonce = own.expected_nonce AND lower(other.from_address) = lower(own.from_address)
-    AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os WHERE own.operation_id = ? LIMIT 1`);
+  // Whether another operation of this store may own the transfer of this one: it saved the same transfer, or it was handed out with the same
+  // price, payee and number and its saved coordinates are gone. An entry of the wallet's journal that carries that transfer could belong to either.
+  const sameTransferElsewhere = db.prepare(`SELECT 1 FROM write_coordinates own JOIN operations mine ON mine.id = own.operation_id
+    JOIN operations others ON others.id != mine.id LEFT JOIN write_coordinates other ON other.operation_id = others.id
+    WHERE own.operation_id = ? AND CASE WHEN other.operation_id IS NOT NULL THEN other.network = own.network AND other.expected_nonce = own.expected_nonce
+        AND replace(lower(other.from_address), '0x', '') = replace(lower(own.from_address), '0x', '')
+        AND replace(lower(other.target), '0x', '') = replace(lower(own.target), '0x', '') AND other.amount_os IS own.amount_os
+      ELSE others.kind = 'purchase' AND EXISTS (SELECT 1 FROM operation_events WHERE operation_id = others.id AND type = 'payment_handoff'
+          AND coalesce(json_extract(data, '$.expectedNonce'), own.expected_nonce) = own.expected_nonce)
+        AND replace(lower(json_extract(others.terms, '$.buyer.wallet')), '0x', '') = replace(lower(json_extract(mine.terms, '$.buyer.wallet')), '0x', '')
+        AND replace(lower(json_extract(others.terms, '$.seller.payee')), '0x', '') = replace(lower(json_extract(mine.terms, '$.seller.payee')), '0x', '')
+        AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END LIMIT 1`);
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
   function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
@@ -1983,10 +1991,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
     const found = await protocol.readIssuedPaymentForHandoff(operation);
+    if (found.status !== 'none' && sameTransferElsewhere.get(operation.id)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
     if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
-    if (sameTransferElsewhere.get(operation.id)) throw recoveryUncertain('another purchase of this wallet saved the same transfer, so the journal does not show whose payment it holds');
     const attached = await attachHashAndVerify(operation, found.hash, RECOVERED_SOURCE, { attachOnly: true });
     return attached ?? verifySettlement(ops.get(operation.accountId, operation.id));
   }
