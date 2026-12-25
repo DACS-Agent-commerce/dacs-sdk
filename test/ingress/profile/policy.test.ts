@@ -107,6 +107,10 @@ function checkDeclaredHistory(policy: ProfilePolicy, history: readonly Profile[]
 }
 
 describe("profile policy", () => {
+  it("uses the Phase 1 module versions object for the wire tuple", () => {
+    expect(TESTNET_PROFILE_TP1.tuple).toBe(PHASE1_MODULE_VERSIONS);
+  });
+
   it("matches today's SDK profile constants and starts with no declared or kept profiles", () => {
     expect(PHASE1_PROFILE_ID).toBe(TP1_PROFILE_ID);
     expect(PHASE1_PROFILE_REVISION).toBe("PLACEHOLDER-PHASE1-REVISION");

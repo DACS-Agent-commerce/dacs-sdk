@@ -6,6 +6,7 @@
 // Approval is held in SDK source (./approval.ts) and never taken from the
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
+import { PHASE1_MODULE_VERSIONS } from "../ingress/v1/contract/moduleVersions.js";
 import { activeRig } from "../internal/rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
@@ -90,7 +91,7 @@ export const TESTNET_PROFILE_TP1 = deepFreeze({
     status: "proposed reference revision; composition qualification pending",
   },
   // spec/PROFILE.md:43-50 at d45c0a2.
-  tuple: { CORE: "0.3", "DACS-1": "0.7", "DACS-2": "0.6", "DACS-3": "0.5", "DACS-4": "0.8", "DACS-5": "0.5" },
+  tuple: PHASE1_MODULE_VERSIONS,
   network: {
     scope: "Demos testnet only; the wire refuses unapproved identities before signing",
     composition: "TP-1 composition: the wire refuses unapproved identities before signing; seller Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio paths: checked outside this package by each plugin's own tests; composition qualification remains pending.",

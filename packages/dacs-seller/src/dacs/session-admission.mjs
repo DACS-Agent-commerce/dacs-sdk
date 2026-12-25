@@ -73,7 +73,7 @@
 //    record's signer: the Standard does not tie them (SR2-5 binds the writer
 //    the receipt names, not the record's verifier).
 import { ARTIFACT_SEPARATORS, admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, signedBytes, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
-import { PHASE1_MODULE_VERSIONS } from '@kynesyslabs/dacs/ingress/v1';
+import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { verifyComponent } from './listing.mjs';
 import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 
@@ -81,7 +81,7 @@ import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKe
 // Standard's JID-1 candidate tuple at standardRevision, spec/PROFILE.md).
 export const SELLER_PROFILE = Object.freeze({
   standardRevision: 'd45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20',
-  documentVersions: PHASE1_MODULE_VERSIONS,
+  documentVersions: TESTNET_PROFILE_TP1.tuple,
 });
 // The most revocation surfaces one reading may name.
 export const MAX_REVOCATION_SURFACES = 16;

@@ -1,21 +1,13 @@
-// The one list of module versions, the Phase 1 profile policy, and pure helpers
+// The Phase 1 profile policy and pure helpers
 // for checking known profiles and formatting fixed version-mismatch reasons.
 import { deepFreeze } from "../../../internal/deepFreeze.js";
 import { isRecord } from "../../../internal/isRecord.js";
 import { DACS_STANDARD_PIN } from "../../../version.js";
+import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, type ModuleVersions } from "../contract/moduleVersions.js";
 
+export { MODULE_NAMES, PHASE1_MODULE_VERSIONS, type ModuleVersions };
 export const PHASE1_PROFILE_ID = "dacs-testnet-tp1" as const;
 export const PHASE1_PROFILE_REVISION = "PLACEHOLDER-PHASE1-REVISION" as const;
-export const MODULE_NAMES = Object.freeze(["CORE", "DACS-1", "DACS-2", "DACS-3", "DACS-4", "DACS-5"] as const);
-export type ModuleVersions = Readonly<Record<(typeof MODULE_NAMES)[number], string>>;
-export const PHASE1_MODULE_VERSIONS: ModuleVersions = Object.freeze({
-  CORE: "0.3",
-  "DACS-1": "0.7",
-  "DACS-2": "0.6",
-  "DACS-3": "0.5",
-  "DACS-4": "0.8",
-  "DACS-5": "0.5",
-});
 
 /** Today's five profile fields and `modules`. */
 export interface Profile {

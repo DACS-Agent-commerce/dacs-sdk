@@ -7,7 +7,7 @@ import fs, { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, finalization, jsonResponse, ok, privateDataDirectory, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { canonicalize, compositeVerificationAddress, contentHash, encodeAddressSegment, FINALITY_COMMITMENT_SEPARATOR, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 const { walletSessionWorld, LISTING_PIN } = await import('./helpers/seller-wallet-session-world.mjs');
 const { enrolled, enrollment, TP1_PROFILE } = await import('./helpers/kit-wallet-session.mjs');
@@ -431,6 +431,10 @@ test('sessionAdmission has exactly the six methods, is frozen, and sessionAdmiss
   assert.deepEqual(Object.keys(sessionAdmission).sort(), [...ADMISSION_METHODS].sort());
   assert.ok(Object.isFrozen(sessionAdmission));
   assert.equal(sessionAdmissionConfig(sessionAdmission), sessionAdmission);
+});
+
+test('seller admission uses the wire profile module versions object', () => {
+  assert.strictEqual(SELLER_PROFILE.documentVersions, TESTNET_PROFILE_TP1.tuple);
 });
 
 test('admit answers for an enrolled buyer an answer sessionAdmissionProblem accepts, with both participants on SELLER_PROFILE', async () => {
