@@ -393,4 +393,29 @@ else {
     t.after(() => later.close());
     assert.equal((await launch(t, later).ask({ method: 'sign' })).result, true);
   });
+
+  test('closing the host channel destroys the socket after a short timeout when a child stops reading', async t => {
+    let answered = 0;
+    const channel = await openHostApprovalChannel({ stopped: () => false, answer: () => { answered += 1; return answered === 1; } });
+    const source = [
+      "import { Socket } from 'node:net';",
+      "const s = new Socket({ fd: 4, readable: false, writable: true });",
+      "s.on('error', () => {});",
+      "const frames = Array.from({ length: 2500 }, (_, i) => JSON.stringify({ type: 'approval-request', id: i + 1, request: { method: 'sign' } }) + '\\n').join('');",
+      "s.write(frames, () => process.stdout.write('sent\\n'));",
+      'setInterval(() => {}, 10000);',
+    ].join('\n');
+    const child = channel.attach(spawn)(process.execPath, ['--input-type=module', '-e', source], { stdio: [...CHILD_STDIO] });
+    t.after(() => child.kill('SIGKILL'));
+    await new Promise(resolve => child.stdout.once('data', resolve));
+    for (let i = 0; i < 40 && child.stdio[4].writableLength === 0; i++) await new Promise(resolve => setTimeout(resolve, 25));
+    assert.ok(child.stdio[4].writableLength > 0, 'host replies fill the unread child socket');
+    const started = Date.now();
+    const outcome = await Promise.race([channel.close().then(() => 'closed'), new Promise(resolve => setTimeout(() => resolve('timeout'), 3000))]);
+    assert.equal(outcome, 'closed', `channel.close() waited ${Date.now() - started}ms`);
+    assert.equal(child.stdio[4].destroyed, true);
+    const seen = answered;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(answered, seen, 'no answer is created while closing or after close');
+  });
 }

@@ -8,13 +8,17 @@ import { nonSynchronous } from '../util/sqlite-purchase-admission.mjs';
 import { APPROVAL_REQUEST_MAX_BYTES, approvalContent, createFrameReader, parseFrame } from './child-approval-step.mjs';
 
 const APPROVAL_SLOT = 4;
+const SOCKET_CLOSE_TIMEOUT_MS = 1000;
 const refuseEveryRequest = () => false;
 const refusal = (code, message) => new OperationError(code, message);
 
-// Ends a socket after its last write, or at once when it no longer takes writes.
+// Ends a socket after its last write, destroying it after a short timeout if it does not close.
 function dispose(socket) {
-  if (socket.writable) socket.end(() => socket.destroy());
-  else socket.destroy();
+  if (!socket.writable) return socket.destroy();
+  const timer = setTimeout(() => socket.destroy(), SOCKET_CLOSE_TIMEOUT_MS);
+  timer.unref?.();
+  socket.once('close', () => clearTimeout(timer));
+  socket.end(() => { clearTimeout(timer); socket.destroy(); });
 }
 
 function createApprovalChannel({ stopped, answer }) {
@@ -109,7 +113,8 @@ function createApprovalChannel({ stopped, answer }) {
  * `attach` throws TypeError(approval_start_invalid) for a `start` that is not a function, and OperationError(approval_channel_closed),
  * (writes_stopped) or (approval_child_attached) while a child is attached; the launcher throws the same codes, TypeError(approval_start_invalid)
  * without four stdio slots, or `start`'s own error, and a failed launch frees the channel. `close()` refuses waiting requests, closes every
- * socket and resolves once they are closed; it neither waits for an answer nor ends a child. Throws TypeError(approval_channel_invalid)
+ * socket and resolves once they are closed; it neither waits for an answer nor ends a child. Answers that a child has not read one second
+ * after `close()` can be dropped, and the child then reads them as refused. Throws TypeError(approval_channel_invalid)
  * unless `stopped` is a synchronous function and `answer`, when given, a function.
  */
 export function openHostApprovalChannel({ stopped, answer } = {}) {
