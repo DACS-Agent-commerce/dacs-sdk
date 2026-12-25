@@ -64,7 +64,8 @@ function writableAnswer(result, freshPass) {
  * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, { explicitResumeScope, replayOnly }) }`: the first refuses
  * a Base path unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
- * pointer, or null). A lookup's context also has `replayOnly: true`, and this mount signs its answer again (`lookupAnswer`). `routes`
+ * pointer, or null). A lookup's context also has `replayOnly: true`. `lookupAnswer` reuses an unexpired stored proof,
+ * signing the answer again only when the proof is absent or expired. `routes`
  * (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may dispatch to. Throws a TypeError for
  * a malformed `delegatedCommands`.
  */
@@ -157,10 +158,10 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     try { return await auth.sign(openedRequest, status, text); } finally { scope?.end(); }
   };
 
-  // `result`, the stored answer of a payment lookup, with a signature the buyer can still verify. The archived signed request, and the
-  // answer's archived signature if it has one, are authenticated first. The same answer is then signed again for that request, with a
-  // new life, although the request itself has run out: that is what a lookup is for. An answer the payment stored after its command
-  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again.
+  // Authenticate the archived signed request and any stored answer signature first. An unexpired proof
+  // returns `result` unchanged. Only a missing or expired proof causes the answer to be signed again
+  // for that request, even after the request expires. An answer stored after its command was answered
+  // has no proof (`peerHeader` is null). Neither the request nor any CREATE is signed again.
   const lookupAnswer = async (body, result) => {
     const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
     const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header);
