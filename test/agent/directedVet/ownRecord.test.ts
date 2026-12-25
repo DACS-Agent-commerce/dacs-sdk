@@ -75,6 +75,8 @@ const JOB_MISSING = new Error("the job's own row is missing");
 /** The text whose signature makes a record valid, built here without the code under test. */
 const signedText = (body: OwnRecordRow["body"]): string => `dacs-composite:v1:${contentHash({ ...body })}`;
 const idOf = (body: OwnRecordRow["body"]): string => `vet-signature-${sha256Hex(signedText(body))}`;
+const signedWith = ({ key }: Party, text: string): string =>
+  Buffer.from(ed25519Sign(Buffer.from(text, "utf8"), key)).toString("base64url");
 
 interface Asked {
   readonly requirement?: BundleRequirement;
@@ -146,7 +148,9 @@ function makeWorld(direction: Direction) {
     },
     question: (asked: Asked = {}): OwnRecordQuestion => {
       const requirement = asked.requirement ?? NOTHING_ASKED;
-      const requirements = { buyerAboutSeller: requirement, sellerAboutBuyer: requirement };
+      // The other direction always asks for something else, so using its requirement shows.
+      const other = requirement === NOTHING_ASKED ? LEI_ASKED : NOTHING_ASKED;
+      const requirements = { buyerAboutSeller: other, sellerAboutBuyer: other, [direction]: requirement };
       const expected = expectedEvaluations(session, requirements);
       if (!expected.ok) throw new Error(`unexpected setup failure: ${expected.refusal}`);
       const evaluation = expected.evaluations[direction];
@@ -778,6 +782,99 @@ describe.each(DIRECTIONS)("our own record, %s", (direction) => {
     world.writer = writer;
     expect(await own.finish(world.evaluator.claim, JOB)).toMatchObject({ writing: true, receipt: null });
     expect(world.row()).toMatchObject({ writing: true, receipt: null });
+  });
+
+  it.each([
+    "submitted", "accepted", "included", "rejected", "dropped", "replaced", "expired", "reorged",
+  ] as const)("a receipt whose state is %s is not saved, and the final one is", async (state) => {
+    const world = makeWorld(direction);
+    const own = world.start();
+    await decidedRow(own, world.question());
+    world.writer = (receipt) => ({ ...receipt, state });
+    expect(await own.finish(world.evaluator.claim, JOB)).toMatchObject({ writing: true, receipt: null });
+    expect(world.row()).toMatchObject({ writing: true, receipt: null });
+    world.writer = (receipt) => receipt;
+    expect((await own.finish(world.evaluator.claim, JOB))?.receipt?.state).toBe("finalized");
+    expect(world.writes).toHaveLength(1);
+  });
+
+  it("a saved receipt is not replaced by a later one", async () => {
+    const world = makeWorld(direction);
+    const own = world.start();
+    await decidedRow(own, world.question());
+    const finished = await own.finish(world.evaluator.claim, JOB);
+    world.writer = (receipt) => ({ ...receipt, observedAt: receipt.observedAt + 1 });
+    expect(await own.finish(world.evaluator.claim, JOB)).toEqual(finished);
+    expect(world.row()).toEqual(finished);
+  });
+
+  const SIGNATURES: readonly [string, (world: ReturnType<typeof makeWorld>, row: OwnRecordRow) => unknown][] = [
+    ["made with another key", (_world, row) => ({ ...row.signature, value: signedWith(STRANGER, signedText(row.body)) })],
+    ["over another body", (world, row) => ({
+      ...row.signature,
+      value: signedWith(world.evaluator, signedText({ ...row.body, generatedAt: 1 })),
+    })],
+    ["of another signer", (_world, row) => ({
+      ...row.signature,
+      signer: STRANGER.claim,
+      value: signedWith(STRANGER, signedText(row.body)),
+    })],
+    ["with an empty value", (_world, row) => ({ ...row.signature, value: "" })],
+    ["with nothing in it", () => ({})],
+    ["taken out", () => undefined],
+  ];
+  it.each(SIGNATURES)("a record is not handed to the writer with a saved signature %s", async (_what, signatureOf) => {
+    for (const writing of [false, true]) {
+      const world = makeWorld(direction);
+      const own = world.start();
+      await decidedRow(own, world.question());
+      world.refuseFrom = 4;
+      await expect(own.finish(world.evaluator.claim, JOB)).rejects.toThrow(NOT_ALLOWED);
+      world.refuseFrom = Infinity;
+      const row = world.row()!;
+      expect(row.signature).not.toBeNull();
+      world.saved.set(world.key, JSON.stringify({ ...row, writing, signature: signatureOf(world, row) }));
+      const found = world.saved.get(world.key);
+
+      await expect(world.start().finish(world.evaluator.claim, JOB)).rejects.toMatchObject(CHANGED);
+      expect([world.saved.get(world.key), world.requests.length, world.chain.size]).toEqual([found, 1, 0]);
+    }
+  });
+
+  const DAMAGED: readonly [string, (row: OwnRecordRow) => unknown][] = [
+    ["with nothing in it", () => null],
+    ["without its body", (row) => ({ ...row, body: undefined })],
+    ["without its evaluator", (row) => ({ ...row, evaluator: undefined })],
+    ["of another evaluator", (row) => ({ ...row, evaluator: STRANGER.claim })],
+    ["with another decision", (row) => ({ ...row, body: { ...row.body, overallDecision: "pass" } })],
+    ["without the place of its signature", (row) => ({ ...row, signature: undefined })],
+    ["without the place of its receipt", (row) => ({ ...row, receipt: undefined })],
+  ];
+  it.each(DAMAGED)("a damaged row is named by its key and hides no other open record: %s", async (_what, damage) => {
+    const world = makeWorld(direction);
+    world.put("fail");
+    world.open = false;
+    const row = world.row()!;
+    const body = { ...row.body, jobId: OTHER_JOB.job };
+    const second: OwnRecordRow = { ...row, body, operationId: idOf(body) };
+    const key = vetKey(world.evaluator.claim, OTHER_JOB.job);
+    const open = { evaluator: world.evaluator.claim, jobId: JOB };
+    // The second row stands before the other one.
+    world.saved.clear();
+    world.saved.set(key, JSON.stringify(second));
+    world.saved.set(world.key, JSON.stringify(row));
+    const own = world.start();
+    expect(await own.unsigned()).toEqual([{ ...open, jobId: OTHER_JOB.job }, open]);
+    world.saved.set(key, JSON.stringify(damage(second)));
+    expect(await own.unsigned()).toEqual([open, { damaged: key }]);
+  });
+
+  it("a closed job is named before a missing permission", async () => {
+    const world = makeWorld(direction);
+    world.open = false;
+    world.allowed = false;
+    await expect(world.start().decide(world.question())).rejects.toThrow(JOB_CLOSED);
+    expect([world.saved.size, world.jobs.get(JOB)]).toEqual([0, null]);
   });
 
   it("the record names the party as the session writes it, not as the bundle does", async () => {

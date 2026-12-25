@@ -85,17 +85,18 @@ const stageOf = (row) => row === null ? 'nothing' : row.receipt ? 'receipt' : ro
 /**
  * Starts the buyer's program on the saved purchase. Only its files outlive it. `hooks`: `deciding` runs inside the first
  * transaction, `saved` after each saving step, `signed` when the wallet has signed, `sent` when the chain holds the write;
- * `answer` and `receipt` change what the wallet and the writer answer.
+ * `answer` and `receipt` change what the wallet and the writer answer; `ports` replace those of this file.
  */
 function startBuyer(dir, parties = PARTIES, hooks = {}) {
   const db = openDatabase(dir), store = createSqlitePurchaseStore(), key = vetKey(parties.buyer, JOB);
   const row = () => directedVetRows(db, store).read(key);
   let stage = stageOf(row());
-  const watched = { ...store, transaction(handle, run) {
-    const result = store.transaction(handle, run);
-    if (!handle.isTransaction && stage !== stageOf(row())) { stage = stageOf(row()); hooks.saved?.(stage, buyer); }
+  // Every saving step goes through `rows.update`, which answers after its commit.
+  const watched = (direction, ports) => createOwnRecord(direction, { ...ports, rows: { ...ports.rows, update(...asked) {
+    const result = ports.rows.update(...asked);
+    if (stage !== stageOf(row())) { stage = stageOf(row()); hooks.saved?.(stage, buyer); }
     return result;
-  } };
+  } } });
   const buyer = {
     db, row, portCalls: 0,
     kept: () => db.prepare('SELECT vet_operation_id AS kept FROM operations WHERE job_id = ?').get(JOB)?.kept,
@@ -105,7 +106,7 @@ function startBuyer(dir, parties = PARTIES, hooks = {}) {
     finish: () => buyer.own.finish(parties.buyer, JOB),
     stop: () => db.close(),
   };
-  buyer.own = createBuyerDirectedVet({ createOwnRecord, db, store: watched, purchaseOpen, admitted,
+  buyer.own = createBuyerDirectedVet({ createOwnRecord: watched, db, store, purchaseOpen, admitted, ...hooks.ports,
     async sign({ operationId, bytes, lastCheck }) {
       buyer.portCalls++;
       lastCheck();
@@ -129,7 +130,9 @@ function startBuyer(dir, parties = PARTIES, hooks = {}) {
 }
 
 function questionOf(requirement = NOTHING_ASKED, { buyer, seller } = PARTIES) {
-  const session = { job: JOB, parties: { buyer, seller } }, requirements = { buyerAboutSeller: requirement, sellerAboutBuyer: NOTHING_ASKED };
+  const session = { job: JOB, parties: { buyer, seller } };
+  // The seller's own requirement is always another one, so using it shows.
+  const requirements = { buyerAboutSeller: requirement, sellerAboutBuyer: requirement === NOTHING_ASKED ? LEI_ASKED : NOTHING_ASKED };
   const expected = expectedEvaluations(session, requirements);
   return { session, requirements, presented: { for: expected.evaluations.buyerAboutSeller, challenge: 'd'.repeat(64), bundle: {
     bundleVersion: '1', presentedBy: seller, presentedAt: 500_000, sessionNonce: NONCE, claims: [{ ref: seller }],
@@ -440,6 +443,39 @@ for (const word of [...LIST_WORDS, 'broken']) {
     }
   });
 }
+
+for (const [what, answer] of [
+  ['false', () => false], ['true', () => true], ['null', () => null], ['a refusal', () => ({ ok: false })],
+  ['a word', () => ({ status: 'ended' })], ['a promise', async () => {}], ['a promise that says no', async () => { throw new Error('no'); }],
+]) {
+  for (const [port, yes] of Object.entries({ purchaseOpen, admitted })) {
+    test(`only an answer of nothing is a yes, at each step: ${port} answers ${what}`, async (t) => {
+      const refused = port === 'admitted' && what.startsWith('a promise') ? { code: 'purchase_store_async_result' }
+        : { name: 'TypeError', message: 'purchaseOpen and admitted say yes by returning nothing, and no by throwing' };
+      for (const from of ['nothing', 'body', 'signature']) {
+        const dir = createPurchase(t);
+        let stage = 'nothing';
+        const buyer = startBuyer(dir, PARTIES, { saved: (reached) => { stage = reached; },
+          ports: { [port]: (...asked) => stage === from ? answer() : yes(...asked) } });
+        await assert.rejects(async () => { await buyer.own.decide(questionOf()); await buyer.finish(); }, refused);
+        // A rejection that nobody took would be reported by now.
+        await new Promise(setImmediate);
+        const after = startBuyer(dir);
+        assert.equal(stageOf(after.row()), from);
+        assert.equal(linesOf(askedFile(dir)).length, from === 'signature' ? 1 : 0);
+        assert.deepEqual(linesOf(chainFile(dir)), []);
+        after.stop();
+        // The package closes the connection itself when an answer inside its transaction is a promise.
+        if (buyer.db.isOpen) buyer.stop();
+      }
+    });
+  }
+}
+
+test("the buyer takes no transaction but the package's own", () => {
+  const store = createSqlitePurchaseStore(), parts = { createOwnRecord, db: null, purchaseOpen, admitted, sign() {}, write() {}, signatures: {}, now: Date.now };
+  assert.throws(() => createBuyerDirectedVet({ ...parts, store: { ...store, transaction: (db, run) => run() } }), { code: 'client_not_wired' });
+});
 
 test('no buyer is made without its own list, its store, its signer or its writer', () => {
   const parts = { createOwnRecord, db: null, store: createSqlitePurchaseStore(), purchaseOpen, admitted, sign() {}, write() {}, signatures: {}, now: Date.now };

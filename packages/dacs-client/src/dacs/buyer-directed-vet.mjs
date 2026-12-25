@@ -1,5 +1,6 @@
 // The buyer's own Vet record about the seller, kept in the purchase database.
 import { OperationError } from '../client-errors.mjs';
+import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 
 export const DIRECTED_VET_TABLE = `CREATE TABLE IF NOT EXISTS directed_vet_rows (
   key TEXT PRIMARY KEY,
@@ -8,6 +9,7 @@ export const DIRECTED_VET_TABLE = `CREATE TABLE IF NOT EXISTS directed_vet_rows 
 // The one new column of `operations`: the operation id of the record, kept a second time.
 export const DIRECTED_VET_MARK = 'vet_operation_id TEXT';
 const SAVE_ROW = 'INSERT INTO directed_vet_rows (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value';
+// This reads the status only. A purchase with `withdrawn_at` set is still `agreement_pending`: `purchaseOpen` refuses it.
 const KEEP_ID = `UPDATE operations SET vet_operation_id = ? WHERE job_id = ? AND status = 'agreement_pending'
   AND vet_operation_id IS NULL`;
 
@@ -44,17 +46,27 @@ export function directedVetMark(db) {
   });
 }
 
-// `purchaseOpen` and `admitted` say no, or that they can't tell, by throwing. What they return is not read.
+// Only an answer of nothing is a yes. The rejection of a promise is taken here, so that it can't end the process.
+function yes(answer) {
+  if (answer === undefined) return;
+  if (answer instanceof Promise) answer.catch(() => {});
+  throw new TypeError('purchaseOpen and admitted say yes by returning nothing, and no by throwing');
+}
+
+// `purchaseOpen` and `admitted` say no, or that they can't tell, by throwing.
+// `purchaseOpen` must also refuse a purchase whose `withdrawn_at` is set. A paid purchase gets the same "not open" as a
+// closed one, so the caller never reads that error as "ended": it reads the purchase itself.
 export function createBuyerDirectedVet({ createOwnRecord, db, store, purchaseOpen, admitted, sign, write, signatures, now }) {
   if (typeof admitted !== 'function') throw new TypeError('the buyer needs its own list to sign a Vet record');
   if ([store?.transaction, sign, write].some((port) => typeof port !== 'function')) {
     throw new TypeError('the buyer needs its store, its signer and its writer to make a Vet record');
   }
+  const { transaction } = purchaseStore(store);
   return createOwnRecord('buyerAboutSeller', {
-    rows: directedVetRows(db, store),
+    rows: directedVetRows(db, { transaction }),
     mark: directedVetMark(db),
-    jobOpen: (jobId) => purchaseOpen(db, jobId),
-    allowed: (jobId) => store.transaction(db, () => admitted(db, jobId)),
+    jobOpen: (jobId) => yes(purchaseOpen(db, jobId)),
+    allowed: (jobId) => yes(transaction(db, () => admitted(db, jobId))),
     sign, write, signatures, now,
   });
 }

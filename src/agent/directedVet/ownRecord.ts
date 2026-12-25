@@ -64,7 +64,10 @@ export interface OwnRecordMark {
 export interface OwnRecordPorts<TKey> {
   readonly rows: VetRows;
   readonly mark: OwnRecordMark;
-  /** Throws unless the job is open and still ours. Synchronous. */
+  /**
+   * Throws unless the job is open and still ours. Synchronous. A job whose approval was withdrawn is not open. A paid
+   * job isn't either, so what is thrown here never says that the job has ended.
+   */
   readonly jobOpen: (jobId: string) => void;
   /** Throws unless we may sign and write for this job now. Synchronous. */
   readonly allowed: (jobId: string) => void;
@@ -109,9 +112,10 @@ interface OwnRecord {
   saved(evaluator: string, jobId: string): Promise<OwnRecordRow | null>;
   /**
    * The records that still need `finish`: each unsigned one, except a pass whose job is not open, and each signed one
-   * that isn't a pass and has no saved receipt, whether its write was begun or not.
+   * that isn't a pass and has no saved receipt, whether its write was begun or not. After them, each damaged row by its
+   * key in `VetRows`: `finish` can't be called for it, and it says nothing about its job.
    */
-  unsigned(): Promise<readonly { evaluator: string; jobId: string }[]>;
+  unsigned(): Promise<readonly ({ evaluator: string; jobId: string } | { damaged: string })[]>;
 }
 
 /**
@@ -141,6 +145,16 @@ export const signedRecord = (row: OwnRecordRow): Readonly<CompositeVerificationR
 
 const operationIdOf = (body: OwnRecordRow["body"]): string =>
   `vet-signature-${sha256Hex(signedBytes(SEPARATOR, contentHash({ ...body })))}`;
+
+/** Whether a saved row is whole, lies under its own key and has the body that its operation id names. */
+const isWhole = (key: string, row: OwnRecordRow): boolean => {
+  try {
+    if (row.signature === undefined || row.receipt === undefined) return false;
+    return vetKey(row.evaluator, row.body.jobId) === key && operationIdOf(row.body) === row.operationId;
+  } catch {
+    return false;
+  }
+};
 
 /** The code lets a caller tell this case from the others without comparing words. */
 const changed = (): DacsError =>
@@ -259,6 +273,8 @@ export function createOwnRecord<TKey>(direction: Direction, ports: OwnRecordPort
   }
 
   async function write(key: string, jobId: string, signed: OwnRecordRow): Promise<OwnRecordRow> {
+    // `compared` covers the body only, so the saved signature is checked over it once more.
+    if (await signatureProblem(signed, signed.signature!)) throw changed();
     const row = signed.writing ? signed : await change(key, jobId, (saved) => {
       if (needsOpenJob(saved)) ports.jobOpen(jobId);
       ports.allowed(jobId);
@@ -272,10 +288,11 @@ export function createOwnRecord<TKey>(direction: Direction, ports: OwnRecordPort
     };
     const receipt = await ports.write({ logicalAddress, record, lastCheck });
     if (receipt === null) return row;
+    if (receipt.state !== "finalized") return row;
     if (receipt.logicalAddress !== logicalAddress) return row;
     if (receipt.contentHash !== contentHash({ ...record })) return row;
     if (!sameCanonicalClaimIdentity(receipt.writer, row.evaluator)) return row;
-    return change(key, jobId, (saved) => ({ ...saved, receipt }));
+    return change(key, jobId, (saved) => saved.receipt === null ? { ...saved, receipt } : undefined);
   }
 
   const saved = async (evaluator: string, jobId: string): Promise<OwnRecordRow | null> =>
@@ -290,7 +307,7 @@ export function createOwnRecord<TKey>(direction: Direction, ports: OwnRecordPort
     return write(key, jobId, signed);
   }
 
-  async function unsigned(): Promise<readonly { evaluator: string; jobId: string }[]> {
+  async function unsigned(): ReturnType<OwnRecord["unsigned"]> {
     const jobIsOpen = (jobId: string): boolean => {
       try {
         ports.jobOpen(jobId);
@@ -299,14 +316,18 @@ export function createOwnRecord<TKey>(direction: Direction, ports: OwnRecordPort
         return false;
       }
     };
-    return (await ports.rows.entries())
+    const rows = (await ports.rows.entries())
       .filter(([key]) => OWN_KEY.test(key))
-      .map(([, row]) => row as OwnRecordRow)
+      .map(([key, saved]) => ({ key, row: saved as OwnRecordRow, whole: isWhole(key, saved as OwnRecordRow) }));
+    const open = rows
+      .filter(({ whole }) => whole)
+      .map(({ row }) => row)
       .filter((row) => {
         if (row.signature === null) return !needsOpenJob(row) || jobIsOpen(row.body.jobId);
         return WRITTEN[row.body.overallDecision]?.openJob === false && row.receipt === null;
       })
       .map((row) => ({ evaluator: row.evaluator, jobId: row.body.jobId }));
+    return [...open, ...rows.filter(({ whole }) => !whole).map(({ key }) => ({ damaged: key }))];
   }
 
   return Object.freeze({ decide, finish, saved, unsigned });
