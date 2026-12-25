@@ -385,6 +385,9 @@ test('a payment that the node calls failed in a named block settles by its body 
     answers.getBlockByNumber = confirmedWith('e'.repeat(64));
     await assert.rejects(freeNonce(), { code: 'readback_unverified' }, `${label}: not in the block`);
     assert.deepEqual(await world.readback(tx.hash), held, `${label}: a plain read, not in the block`);
+    answers.getAddressNonce = () => ok(1, '');
+    assert.deepEqual(await freeNonce(), held, `${label}: not in the block, the number already used`);
+    answers.getAddressNonce = () => ok(0, '');
     answers.getBlockByNumber = (call) => { if (call.data?.blockNumber === BLOCK) throw new Error('TEST block read down'); };
     assert.deepEqual(await world.readback(tx.hash), held, `${label}: a plain read, block not readable`);
     assert.equal((await journal.get(world.laneKey)).stage, 'broadcast-accepted', label);

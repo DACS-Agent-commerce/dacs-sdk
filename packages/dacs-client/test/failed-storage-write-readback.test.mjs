@@ -343,6 +343,7 @@ test('a native transfer included with a failed body keeps its failed result unch
   const tx = await retainedTransfer(world);
   answers.getTransactionStatus = () => reply({ state: 'included', blockNumber: BLOCK });
   answers.getTxByHash = () => reply(failedBody(tx));
+  answers.getBlockByNumber = confirmedBlock(tx.hash);
   assert.deepEqual(await world.readback(tx.hash), { disposition: 'failed', hash: tx.hash, nonce: 3, noResend: true, resolved: false });
 });
 

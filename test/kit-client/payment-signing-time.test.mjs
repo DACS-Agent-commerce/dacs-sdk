@@ -38,7 +38,7 @@ function onPaymentPrompt(world, betweenPromptAndKey) {
   const write = world.terminal.output.write;
   let handled = false;
   world.terminal.output.write = (chunk) => {
-    const match = /^(.*)\nSHA-256 ([0-9a-f]{64})\nType APPROVE/m.exec(chunk);
+    const match = /^(.*)\n(?:Highest fee: \d+ OS\. [^\n]*\n)?SHA-256 ([0-9a-f]{64})\nType APPROVE/m.exec(chunk);
     if (match && !handled) {
       const shown = JSON.parse(match[1]);
       if (shown.content?.action === 'native DEM transfer') {
