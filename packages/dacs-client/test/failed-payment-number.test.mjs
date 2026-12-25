@@ -232,10 +232,11 @@ test('a row of the journal that cannot be judged, or an open write of the wallet
 });
 
 test('the source ends a failed payment only for the number right after the saved one', async (t) => {
-  const { w, number } = await failedPayment(t), ask = (failedNonceFence) => w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: HASH, failedNonceFence });
+  const { w, number } = await failedPayment(t), kept = [];
+  const ask = (failedNonceFence) => w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: HASH, failedNonceFence, keepUsed: (nonce) => kept.push(nonce) });
   for (const fence of [number, number - 2, -1, null]) await assert.rejects(ask(fence), { code: 'invalid_params' }, String(fence));
-  const { resolved, usedByFailure, usedNonce } = await ask(number - 1);
-  assert.deepEqual([resolved, usedByFailure, usedNonce], [true, true, number]);
+  const { resolved, usedByFailure } = await ask(number - 1);
+  assert.deepEqual([resolved, usedByFailure, kept], [true, true, [number]]);
 });
 
 test('a failed payment stays held when another process saves a higher number while this check ends the purchase', async (t) => {
@@ -247,4 +248,16 @@ test('a failed payment stays held when another process saves a higher number whi
       await end(w, p, why);
     }
   }
+});
+
+test('a number that the source reads as used is on record before the source reads anything more, and nothing ends when it cannot be saved', async (t) => {
+  const { w, p, number } = await failedPayment(t), saved = [], info = w.networkInfo;
+  Object.assign(w, { sourceNonce: number, chainNonce: number - 1 });
+  Object.defineProperty(w, 'networkInfo', { configurable: true, get() { saved.push(w.history(p).filter(({ data }) => data?.usedNonce === number).length); return info; } });
+  const stage = async () => (await w.durable.get(`devnet/native-transfer/${HASH}`)).stage, sent = await stage();
+  const binding = w.native.source.binding, ask = (keepUsed) => binding({ phase: 'readback', address: w.wallet.address, hash: HASH, failedNonceFence: number - 1, keepUsed });
+  await assert.rejects(ask(() => { throw new Error('TEST not saved'); }), { message: 'TEST not saved' });
+  assert.deepEqual([await stage(), saved, w.operation(p).status], [sent, [], 'payment_uncertain']);
+  await ends(w, p, 'saved first');
+  assert.ok(saved.length > 0 && saved.every((count) => count === 1), 'saved before the next read');
 });

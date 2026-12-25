@@ -2132,9 +2132,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             const usedNow = nonce > coords.nonceFence;
             if (usedNow) noteUsed(operation, coords, nonce); // saved before the source is asked about it
             const highest = highestRead(coords, ops.history(operation.id));
-            const failed = await Promise.resolve(protocol?.nativePaymentFailed?.(checked.operation, coordinates.get(operation.id), { numberUsed: highest > coords.nonceFence ? highest : null }))
-              .catch((error) => { noteUsed(operation, coords, error.details?.usedNonce); throw error; });
-            if (failed?.usedNonce !== undefined) noteUsed(operation, coords, failed.usedNonce);
+            const failed = await protocol?.nativePaymentFailed?.(checked.operation, coordinates.get(operation.id), { numberUsed: highest > coords.nonceFence ? highest : null,
+              keepUsed: (read) => noteUsed(operation, coords, read) });
             const usedByFailure = failed?.usedByFailure === true;
             if (!usedByFailure && usedNow) return refuse({ message: NUMBER_WAS_USED });
             if (!usedByFailure && everReadUsed(coords, ops.history(operation.id))) return stillHeld(checked.operation, NUMBER_WAS_USED);

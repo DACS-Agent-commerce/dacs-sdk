@@ -4,7 +4,7 @@ import { OperationError } from './client-errors.mjs';
 import { refusedWithoutResult, routeEntries } from './dacs/delegated-commands.mjs';
 import { walletLane } from './wallet/wallet-lane.mjs';
 import { deepFreeze } from './util/deep-freeze.mjs';
-import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, PAYMENT_REPORT_MARGIN_MS } from './dacs/protocol-purchases.mjs';
+import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, paymentPossibleBefore, sellerSessionEnd } from './dacs/protocol-purchases.mjs';
 import { normalizeDemosAddress } from './dacs/read-only-address.mjs';
 import { sellerEndpointOrigin } from './dacs/seller-http.mjs';
 import { POSITIVE_OS_AMOUNT } from './public-admission.mjs';
@@ -202,9 +202,8 @@ function commitmentMissing(before, operation) {
   if (lastAttempt(before) === lastAttempt(operation)) {
     refuse('commitment_unverified', 'this run asked the seller of ' + purchase + ' nothing; if its approval was withdrawn, it goes no further', last);
   }
-  const end = Math.min(protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability.expiresAt);
-  const asked = Date.parse(last?.at), payBefore = end - PAYMENT_REPORT_MARGIN_MS;
-  if (asked >= end) {
+  const asked = Date.parse(last?.at), payBefore = paymentPossibleBefore(protocol);
+  if (asked >= sellerSessionEnd(protocol)) {
     refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended, so the current purchase approval does not authorize another seller request', last);
   }
   if (asked >= payBefore) {

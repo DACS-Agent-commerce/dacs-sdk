@@ -146,6 +146,7 @@ test("the message of a recheck names the seller's last answer by its code and sa
     p.sessionCommandCapability.expiresAt = capability;
     p.attempts.at(-1).at = new Date(time).toISOString();
   };
+  const permitted = (until, time) => p => { at(end, end, time)(p); p.sessionDelegation.payload.expiresAt = until; };
   for (const [name, code, message, edit] of [
     ['an expired request', 'commitment_required', told('the seller last answered 408 peer_expired; run again now'), answered(408, 'peer_expired')],
     ['a busy seller', 'commitment_required', told('the seller last answered 503 seller_busy; run again after five minutes'), answered(503, 'seller_busy')],
@@ -159,6 +160,10 @@ test("the message of a recheck names the seller's last answer by its code and sa
     ['just more than one minute before both ends', 'commitment_required', told('run again now'), at(end, end, end - 60001)],
     ['six minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 360000)],
     ['just more than six minutes before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 360001)],
+    ['five minutes before the end of the wallet permission', 'session_key_expired', /has ended for a payment: .* Nothing was paid$/, permitted(end, end - 300000)],
+    ['ten minutes before the end of the wallet permission', 'commitment_required', told('run again now'), permitted(end, end - 600000)],
+    ['just more than ten minutes before it', 'commitment_required', new RegExp('run again after five minutes; a payment is possible before ' + new Date(end - 300000).toISOString() + '$'), permitted(end, end - 600001)],
+    ['the end of the purchase approval', 'session_key_expired', /has ended, so/, p => { at(end + 1, end + 1, end)(p); p.sessionBegin.approvalSnapshot.currentDeadline = end; }],
     ['a suspended purchase', 'invalid_state', /is suspended, so its seller is asked nothing until it is resumed by name$/, p => { p.sellerSuspension = { id: 'TEST' }; }],
   ]) await t.test(name, async () => {
     let rechecked = false;

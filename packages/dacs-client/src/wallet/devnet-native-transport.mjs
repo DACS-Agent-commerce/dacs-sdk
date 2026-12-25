@@ -175,9 +175,6 @@ const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
 // `p2 confirm-acknowledged` before the broadcast, and `p3 dispatch-started` at the transmission.
 const HELD_SEND_RECORDS = Object.freeze({ start: 0, confirm: 2, broadcast: 3, transmit: 5 });
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
-/** `error`, or when a payer nonce was read as used before it, an error of the same code and message that names it as `details.usedNonce`. Package-internal. */
-export const withUsedNonce = (error, usedNonce) => (usedNonce === undefined ? error
-  : Object.assign(new Error(error?.message, { cause: error }), { code: error?.code, details: { ...error?.details, usedNonce } }));
 const ONLY_ORIGINAL_SENDS = 'only the original signed native DEM send or explicitly admitted immutable CREATE is relayed';
 const envelope = (response, result = 200) => ({ result, response, require_reply: false, extra: null });
 // A node's reply without any top-level `writeProof`. Only this transport may add
@@ -1340,26 +1337,25 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const listedInBlock=async(hash,blockNumber)=>includedInBlock(await node('getBlockByNumber',{blockNumber}).catch(()=>null),hash,blockNumber);
   // Ends the native payment `r`, which failed in the block of `status`, or keeps it held. `fence` is the number saved at the handoff and `numberUsed`
   // the highest one a check read before, if any was above it. It ends while the number is unchanged, or when it is exactly this payment's own and
-  // the failure is proven to have used it. A number read as used here is in the answer, or on the error, as `usedNonce`.
-  async function releaseFailedPayment({ address,r,status,binding,latest,fence,numberUsed }) {
-    const { hash }=r,nonce=nonceFromNode(await node('getAddressNonce',{address})),used=nonce>fence?{usedNonce:nonce}:{};
-    try {
-      const highest=Math.max(nonce,numberUsed ?? nonce),free=!(await otherSignedWrite(address,r));
-      const usedByFailure=free && nonce>fence && highest===r.nonce && await failureUsedNumber(r,status);
-      if(!free || !(usedByFailure || highest===fence)){
-        if(!(await listedInBlock(hash,status.blockNumber)))return {disposition:'pending',hash,nonce:r.nonce,noResend:true,...used};
-        return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,...used};
-      }
-      const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
-      if(!includedInBlock(block,hash,status.blockNumber))fail('readback_unverified','the failed native transfer is absent from its confirmed block');
-      // Retain the failed intent forever (no resend). Release only this current lane after the bound reads prove that no other write used the nonce.
-      const failed={...r,stage:'failed',failure:{blockNumber:status.blockNumber,nonceFence:fence},networkBinding:binding};
-      await retain(intent(hash),failed);
-      if(latest?.hash===hash)await retain(lane(address),failed);
-      return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,...(usedByFailure?{usedByFailure}:{}),...used};
-    } catch(error) { throw withUsedNonce(error,used.usedNonce); }
+  // the failure is proven to have used it. `keepUsed` gets a number read as used here at once, before anything else is read; if it throws, so does this.
+  async function releaseFailedPayment({ address,r,status,binding,latest,fence,numberUsed,keepUsed }) {
+    const { hash }=r,nonce=nonceFromNode(await node('getAddressNonce',{address}));
+    if(nonce>fence)keepUsed?.(nonce);
+    const highest=Math.max(nonce,numberUsed ?? nonce),free=!(await otherSignedWrite(address,r));
+    const usedByFailure=free && nonce>fence && highest===r.nonce && await failureUsedNumber(r,status);
+    if(!free || !(usedByFailure || highest===fence)){
+      if(!(await listedInBlock(hash,status.blockNumber)))return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
+      return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false};
+    }
+    const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
+    if(!includedInBlock(block,hash,status.blockNumber))fail('readback_unverified','the failed native transfer is absent from its confirmed block');
+    // Retain the failed intent forever (no resend). Release only this current lane after the bound reads prove that no other write used the nonce.
+    const failed={...r,stage:'failed',failure:{blockNumber:status.blockNumber,nonceFence:fence},networkBinding:binding};
+    await retain(intent(hash),failed);
+    if(latest?.hash===hash)await retain(lane(address),failed);
+    return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,...(usedByFailure?{usedByFailure}:{})};
   }
-  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, numberUsed) {
+  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, numberUsed, keepUsed) {
     if (!ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('invalid_params','a public native writer and hash are required');
     return fenced(() => laneLock(address, async () => {
       await clearDeadReservationLock(address);
@@ -1446,7 +1442,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
           if(failedNonceFence!==undefined){
             if(!Number.isSafeInteger(failedNonceFence) || failedNonceFence<0 || r.nonce!==failedNonceFence+1)fail('invalid_params','the failed transfer must match the saved nonce fence');
-            return releaseFailedPayment({ address,r,status,binding,latest,fence:failedNonceFence,numberUsed });
+            return releaseFailedPayment({ address,r,status,binding,latest,fence:failedNonceFence,numberUsed,keepUsed });
           } else if(!(await listedInBlock(hash,status.blockNumber))) {
             return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
           }
@@ -1617,7 +1613,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     async binding(request) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
-      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.numberUsed); }
+      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.numberUsed,request.keepUsed); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();
@@ -1875,9 +1871,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // signature need the sender's own RPC auth headers, as confirmTx and
     // broadcastTx do; broadcast and release need the lease's secret id, and
     // readback only reads. Server-side callers use binding() directly; only
-    // they may pass the lane proofs failedNonceFence, numberUsed and consumedByHash.
+    // they may pass the lane proofs failedNonceFence, numberUsed, keepUsed and consumedByHash.
     async walletBinding(request, headers) {
-      if (request && typeof request === 'object' && ['failedNonceFence','numberUsed','consumedByHash'].some((k) => Object.hasOwn(request,k))) fail('invalid_params','server-only lane proofs are not accepted from a wallet relay');
+      if (request && typeof request === 'object' && ['failedNonceFence','numberUsed','keepUsed','consumedByHash'].some((k) => Object.hasOwn(request,k))) fail('invalid_params','server-only lane proofs are not accepted from a wallet relay');
       if (['bind','signature'].includes(request?.phase)) senderAuth(request.address, headers);
       return implementation.binding(request);
     },

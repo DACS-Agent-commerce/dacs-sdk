@@ -25,7 +25,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // Only the source-bound native Agreement profile remains. Fixture and
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, withUsedNonce } from '../wallet/devnet-native-transport.mjs';
+import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
@@ -187,6 +187,13 @@ export const SELLER_DELEGATION_SAFETY_MARGIN_MS = 5 * 60 * 1000;
 // command of the session. From handing a payment out to the seller having its report took at most 22 seconds in the measured purchases (own
 // network, December 2026). This is at least twice that, and never under a minute.
 export const PAYMENT_REPORT_MARGIN_MS = 60 * 1000;
+/** When the seller session of a delegated purchase's `protocol` state ends: its command key, its begin scope or the approval it began under, whichever is first. */
+export function sellerSessionEnd(protocol) {
+  const { originalDeadline, currentDeadline } = approvalBaseline(protocol);
+  return Math.min(protocol.sessionCommandCapability.expiresAt, protocol.sessionBegin.scope.expiresAt, originalDeadline, currentDeadline);
+}
+/** The time before which a payment of that purchase can still be approved and handed out: the margins before the end of its session and of the wallet's delegation. */
+export const paymentPossibleBefore = (protocol) => Math.min(sellerSessionEnd(protocol) - PAYMENT_REPORT_MARGIN_MS, protocol.sessionDelegation.payload.expiresAt - SELLER_DELEGATION_SAFETY_MARGIN_MS);
 export const usesSellerSr2Commitment = (operation) => isOfflineWalletAgreement(operation) && operation.terms.protocol.sellerCommitment === DEVNET_NATIVE_COMMITMENT_MARKER;
 const sellerSr2CommitmentLimits = (operation) => ({
   agreementAnchor:'buyer native Agreement CREATE',commitmentAnchor:'seller native FinalityCommitmentRecord CREATE; one-node inclusion, not consensus finality',
@@ -1196,8 +1203,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Whether the seller takes no new command under protocol state `p` any more, or will not in `aheadMs`: its capability, or the approval
   // behind it, has ended.
   function sessionEnded(p, aheadMs = 0) {
-    const { originalDeadline, currentDeadline } = approvalBaseline(p);
-    return now() + aheadMs >= Math.min(p.sessionCommandCapability.expiresAt, p.sessionBegin.scope.expiresAt, originalDeadline, currentDeadline);
+    return now() + aheadMs >= sellerSessionEnd(p);
   }
   // The payment's answer after the session has ended: the seller looks up what it stored for a command this buyer sent during the
   // session, newest first, and signs, sends and accepts nothing for it. A command the seller has no record of (its request was lost)
@@ -3284,21 +3290,19 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // transfer meanwhile (a signature lease naming it, in any process) is not
     // cancelled. `numberUsed` is the highest payer nonce a check already read as used, or null:
     // with it, or when the source reads the nonce as used, only proof that the failed payment
-    // itself used exactly its own releases anything, answered as `{ usedByFailure: true, usedNonce }`.
-    // Without that proof a nonce read as used is answered as `{ usedNonce }`, or named on the error
-    // as `details.usedNonce`, so that the purchase keeps it.
-    nativePaymentFailed: (operation, coords, { numberUsed = null } = {}) => {
+    // itself used exactly its own releases anything, answered as `{ usedByFailure: true }`. A nonce the
+    // source reads as used goes to `keepUsed(nonce)` at that reading, before the source reads or saves
+    // anything more, so that the purchase keeps it whatever comes after.
+    nativePaymentFailed: (operation, coords, { numberUsed = null, keepUsed } = {}) => {
       if (!nativePayment || !usesNativeAgreementPayment(operation) || coords?.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) return false;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         if (!sourceCapability) return numberUsed === null; // The fixture has no issued source-transport lane.
         const payer = operation.terms.buyer.wallet;
-        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, ...(numberUsed === null ? {} : { numberUsed }) });
-        const { usedNonce } = result, held = usedNonce === undefined ? false : { usedNonce };
-        if (result.disposition !== 'failed' || result.resolved !== true) return held;
-        const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) })
-          .catch((error) => { throw withUsedNonce(error, usedNonce); });
-        if (cancelled.cancelled !== true) return held;
-        return result.usedByFailure === true ? { usedByFailure: true, usedNonce } : true;
+        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, keepUsed, ...(numberUsed === null ? {} : { numberUsed }) });
+        if (result.disposition !== 'failed' || result.resolved !== true) return false;
+        const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) });
+        if (cancelled.cancelled !== true) return false;
+        return result.usedByFailure === true ? { usedByFailure: true } : true;
       }));
     },
     // Releases retained source intents at this purchase's nonce once a different
