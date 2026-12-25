@@ -2,7 +2,7 @@
 import { ARTIFACT_SEPARATORS } from "../../../artifacts/registry.js";
 import type { IdentityBundle } from "../../../artifacts/types.js";
 import { contentHash } from "../../../canonical/hash.js";
-import { signedBytes, type DomainSeparator } from "../../../crypto/signedBytes.js";
+import { signedBytes, type CompositeDomainSeparator, type DomainSeparator } from "../../../crypto/signedBytes.js";
 import { DacsError } from "../../../errors.js";
 import { identityBundleHash } from "../../../identity/bundle.js";
 import { deepFreeze } from "../../../internal/deepFreeze.js";
@@ -12,8 +12,8 @@ import type { Result } from "../contract/types.js";
 
 /**
  * The pairs of record type and signature domain for which signingBytes builds bytes. Every label comes from the closed
- * domain registry; a label outside the registry does not compile. signingBytes refuses every pair that is not in this
- * list. Other functions of this package that sign or check a signature do not read it.
+ * domain registry; a label outside the registry, or one that covers two values, does not compile. signingBytes refuses
+ * every pair that is not in this list. Other functions of this package that sign or check a signature do not read it.
  */
 export const SIGNING_PAIRS = deepFreeze([
   { recordType: "Listing", domain: ARTIFACT_SEPARATORS.Listing },
@@ -26,7 +26,7 @@ export const SIGNING_PAIRS = deepFreeze([
   { recordType: "SettlementEvidence", domain: ARTIFACT_SEPARATORS.SettlementEvidence },
   { recordType: "VerifyResult", domain: "dacs-verifyresult:v1:" },
   { recordType: "RecipeDescriptor", domain: "dacs-recipe:v1:" },
-] as const satisfies readonly { recordType: string; domain: DomainSeparator }[]);
+] as const satisfies readonly { recordType: string; domain: Exclude<DomainSeparator, CompositeDomainSeparator> }[]);
 
 export type SigningPair = (typeof SIGNING_PAIRS)[number];
 
@@ -41,16 +41,22 @@ export interface SigningInput {
   readonly bytes: Uint8Array;
 }
 
-/** The exact bytes a signature of this record covers, or a refusal. Unknown members stay in those bytes. */
+/**
+ * The exact bytes a signature of this record covers, or a refusal. For an IdentityBundle only its member `presentation`
+ * is left out of them; for each of the other nine record types, its members `signature` and `signatures`. Every other
+ * member stays in, also one that is unknown. The labels in COMPOSITE_DOMAIN_SEPARATORS cover two values, not one record
+ * hash, so they are refused here; sessionBindingBytes and autoAcceptInstanceBytes build their bytes.
+ */
 export function signingBytes(record: Captured, domain: string, recordType: string): Result<SigningInput> {
   const pair = SIGNING_PAIRS.find((row) => row.domain === domain && row.recordType === recordType);
   if (!pair) return refusal("SIGNING-PAIR-NOT-LISTED");
-  if (!isRecord(record.value)) return refusal("SIGNING-RECORD-INVALID");
+  const { value } = record;
+  if (!isRecord(value)) return refusal("SIGNING-RECORD-INVALID");
   let recordHash: string;
   try {
     recordHash = pair.recordType === "IdentityBundle"
-      ? identityBundleHash(record.value as unknown as IdentityBundle)
-      : contentHash(record.value);
+      ? identityBundleHash(value as unknown as IdentityBundle)
+      : contentHash(value);
   } catch (error) {
     if (error instanceof DacsError) return refusal("SIGNING-RECORD-INVALID");
     throw error;

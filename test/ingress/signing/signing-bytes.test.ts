@@ -149,6 +149,8 @@ describe("signing bytes", () => {
       ["Listing", "Dacs-Listing:v1:"],
       ["Listing", "DACS-LISTING:V1:"],
       ["Listing", " dacs-listing:v1:"],
+      ["Listing", "dacs-listing:v1:x"],
+      [["Listing"] as never, LISTING],
       ["listing", LISTING],
       ["constructor", LISTING],
       ["__proto__", LISTING],
@@ -185,6 +187,16 @@ describe("signing bytes", () => {
     const bundles = ['{"bundleVersion":"1","n":-0}', '{"bundleVersion":"1","n":0}'];
     const [negative, zero] = bundles.map((bundle) => textOf(given(ask(bundle, PRESENTATION, "IdentityBundle")).bytes));
     expect(negative).toBe(zero);
+  });
+
+  it("reads the value of a record once", () => {
+    for (const [recordType, domain] of [["Listing", LISTING], ["IdentityBundle", PRESENTATION]] as const) {
+      const first = take('{"a":1}');
+      const answers = [first.value, take('{"a":2}').value];
+      const changing = { get value() { return answers.shift(); } } as unknown as Captured;
+      expect(signingBytes(changing, domain, recordType), recordType).toStrictEqual(signingBytes(first, domain, recordType));
+      expect(answers, recordType).toHaveLength(1);
+    }
   });
 
   it("a signature for one record type does not verify for another", () => {
