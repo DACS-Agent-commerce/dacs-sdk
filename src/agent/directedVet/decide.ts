@@ -3,6 +3,7 @@ import type {
   AttestationRef,
   BundleRequirement,
   CompositeVerificationRecord,
+  IdentityBundle,
 } from "../../artifacts/types.js";
 import {
   isAnchorReceipt,
@@ -145,7 +146,9 @@ const evaluationSchema = refine(
 const presentedSchema = object({
   for: evaluationSchema,
   challenge: string(),
-  bundle: refine(isIdentityBundle),
+  bundle: refine(
+    (value): value is IdentityBundle => isIdentityBundle(value) && hasCanonicalForm(value),
+  ),
 });
 
 const verificationSchema = refine(
@@ -153,7 +156,9 @@ const verificationSchema = refine(
     isRecord(value) &&
     (value.status === "invalid" ||
       value.status === "unresolved" ||
-      (value.status === "valid" && isCompositeVerificationRecord(value.record))),
+      (value.status === "valid" &&
+        isCompositeVerificationRecord(value.record) &&
+        hasCanonicalForm(value.record))),
 );
 
 const copySchema = object({
@@ -164,7 +169,7 @@ const copySchema = object({
   ),
   receipt: refine(
     (value): value is Readonly<AnchorReceipt> | null =>
-      value === null || isAnchorReceipt(value),
+      value === null || (isAnchorReceipt(value) && hasCanonicalForm(value)),
   ),
 });
 
@@ -325,6 +330,24 @@ function refuseQuestion(
   };
 }
 
+function snapshotSides(sides: Record<string, unknown>): Record<string, unknown> {
+  const copied = Object.create(null) as Record<PropertyKey, PropertyDescriptor>;
+  for (const key of Reflect.ownKeys(sides)) {
+    const descriptor = Object.getOwnPropertyDescriptor(sides, key);
+    if (descriptor === undefined) continue;
+    copied[key] =
+      "get" in descriptor || "set" in descriptor
+        ? {
+            value: (sides as Record<PropertyKey, unknown>)[key],
+            enumerable: descriptor.enumerable ?? false,
+            configurable: true,
+            writable: true,
+          }
+        : descriptor;
+  }
+  return Object.defineProperties({}, copied) as Record<string, unknown>;
+}
+
 /**
  * Decides from both checks together whether an unpaid job may go on. Ask it again right before every
  * step that cannot be taken back. It reads no clock, store or network and signs nothing.
@@ -343,7 +366,9 @@ export function decidePair(question: PairQuestion): PairDecision {
     return refuseQuestion(expected.refusal, null, question.time, question.deadline);
   }
   const { evaluations } = expected;
-  const rawSides: unknown = question.sides;
+  const rawSides: unknown = isRecord(question.sides)
+    ? snapshotSides(question.sides)
+    : question.sides;
   let normalizedSides: unknown = rawSides;
   if (isRecord(rawSides)) {
     for (const direction of DIRECTIONS) {
