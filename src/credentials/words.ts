@@ -1,8 +1,9 @@
 import { types as nodeTypes } from "node:util";
 
 import { isCanonicalDomainHostname } from "../identity/domainHost.js";
+import { DAY_SEC } from "../ingress/v1/contract/compatibility.js";
 import { isRecord } from "../internal/isRecord.js";
-import { DAY_SEC, formatUtcDate, isDisplayableTimestamp } from "./ownClaims.js";
+import { formatUtcDate, isDisplayableTimestamp } from "./ownClaims.js";
 import { recipePhaseSentence } from "./recipes.js";
 import { credentialAt } from "./saved.js";
 import { CREDENTIAL_REASONS, type Credential, type CredentialReason } from "./types.js";
@@ -51,7 +52,6 @@ function formatDetail(
     readonly rules: unknown;
   },
   isProvenPass: boolean,
-  at: number,
 ): string | null {
   const parts: string[] = [];
   if (isPositiveSafeInt(credential.limitSec)) {
@@ -61,12 +61,7 @@ function formatDetail(
   if (isProvenPass && isDisplayableTimestamp(credential.countsUntil)) {
     parts.push(`This one counts until ${formatUtcDate(credential.countsUntil)}.`);
   }
-  if (
-    isProvenPass &&
-    isDisplayableTimestamp(credential.fetchedAt) &&
-    isDisplayableTimestamp(at) &&
-    credential.fetchedAt < at
-  ) {
+  if (isProvenPass && isDisplayableTimestamp(credential.fetchedAt)) {
     parts.push(
       `This program last looked at it on ${formatUtcDate(credential.fetchedAt)}. If the domain was sold since then, it doesn't show here.`,
     );
@@ -168,7 +163,7 @@ export function credentialWords(
     },
     at,
   );
-  const detail = formatDetail(credential, false, at);
+  const detail = formatDetail(credential, false);
 
   if (effective.decision === "pass") {
     if (
@@ -183,7 +178,7 @@ export function credentialWords(
     const date = formatUtcDate(credential.verifiedAt);
     return Object.freeze({
       words: `Proven. ${host} was linked to this Demos account on ${date}. The Demos network checked it then.`,
-      detail: formatDetail(credential, true, at),
+      detail: formatDetail(credential, true),
     });
   }
 

@@ -5,12 +5,14 @@ import {
   canonicalizeNativeDomainHostname,
   isCanonicalDomainHostname,
 } from "../identity/domainHost.js";
+import {
+  DAY_SEC,
+  DEFAULT_CREDENTIAL_AGE_DAYS,
+} from "../ingress/v1/contract/compatibility.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import { isRecord } from "../internal/isRecord.js";
 
-const DEFAULT_CREDENTIAL_AGE_DAYS = 90;
 const DOMAIN_LINK_NOTICE_DAYS = 14;
-export const DAY_SEC = 86_400;
 const DAY_MS = DAY_SEC * 1_000;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const HEX_32 = /^[0-9a-f]{64}$/;

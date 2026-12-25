@@ -58,7 +58,7 @@ describe("credentialWords", () => {
       "Proven. example.com was linked to this Demos account on 3 November 2026. The Demos network checked it then.",
     );
     expect(freshOut.detail).toBe(
-      `You accept checks up to 90 days old. This one counts until 1 February 2027. ${recipePhaseSentence(null)}`,
+      `You accept checks up to 90 days old. This one counts until 1 February 2027. This program last looked at it on 13 November 2026. If the domain was sold since then, it doesn't show here. ${recipePhaseSentence(null)}`,
     );
 
     const reused = checkedDomain({
