@@ -120,9 +120,9 @@ authenticity.
 
 `createDurableRfqLifecycleClient()` owns the restart/replay boundary around the
 pure reducer. Buyer and seller clients use separate stores and separate
-agreement signers. Each exact signed turn or detached Agreement contribution
-is added to a role-local outbox in the same compare-and-swap transition as its
-new local state, before transport publication.
+agreement signers. Every signed message and every detached Agreement
+contribution is saved in a role-local outbox as its exact bytes before it is
+sent.
 
 There is one negotiation per job. `open()` with the same Listing, parties and
 fresh values returns the saved negotiation, whatever the time is; with other
@@ -136,12 +136,46 @@ and the finished signature counts only if it is right for this side's own key.
 With one turn left, a counter is refused with `negotiation.turn_last`. The record
 holds every accepted message as its exact bytes with its number and hash.
 
+A message of this side goes through these steps, each saved before the next:
+
+1. The unsigned message with its number and `sentAt` is saved as `draft`. Only
+   then is it shown to the signer. If the signer fails or the process stops, the
+   same request or `resumeOutbox()` shows the same text again. Another message
+   replaces the draft and gets another number, so there are never two different
+   messages of this side with the same number.
+2. After the signature the talk and its time are read again. If the talk has
+   ended meanwhile, nothing is sent. Otherwise the signed bytes are saved as
+   `pending` and sent.
+3. Once its receipt is confirmed, the message counts, uses its turn and enters
+   the transcript. An answer that names the message confirms it too. If the
+   other side refuses it, it uses no turn, its number stays used, and the talk
+   goes on.
+
+While a message waits for its receipt, nothing else is signed except an abort;
+other requests get `negotiation.turn_not_yours`. The next number is one above the
+highest number saved or ever given out by this side. An abort takes the highest
+number plus 100, so a message that crosses it has a lower number and is still
+saved. If no number is left, nothing is sent, the result carries a sentence
+without a code, and the talk ends by its time.
+
+The time limit needs no message. `getStatus()`, `receive()`, `resumeOutbox()` and
+every request end and save a talk whose time is over before they do anything
+else. The SDK starts no timer of its own: call `getStatus()` from one. Each side
+uses its own clock. The time starts when the other side's last message was
+saved, and for a message of this side when its receipt was confirmed, or when it
+was first sent as long as no receipt is there. An answer that the buyer's side
+finds up to 30 seconds after the limit is on time, so that the host can read once
+more at the limit. The time of a step is never earlier than the last saved time:
+a clock that is set back makes a talk longer by no more than that difference and
+never brings back a late message or an ended talk.
+
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is
 ambiguous, `resumeOutbox()` reconciles the original packet ID and bytes; it may
-redrive only an authenticated `absent` result. A permanent transport rejection
-or trusted-clock timeout is retained as a terminal lifecycle failure.
+redrive only an authenticated `absent` result. A timeout by this side's clock and
+a permanent rejection of an Agreement packet are retained as a terminal lifecycle
+failure.
 
 ```ts
 const buyerRfq = createDurableRfqLifecycleClient({

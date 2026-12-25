@@ -157,7 +157,7 @@ export async function openTalk({ parameters = {}, nowMs = () => NOW, ...changes 
   const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
   const input = openInput(listing(parameters));
   async function side(role: DurableRfqLifecycleRole, self: Party) {
-    const signMessage = vi.fn(channelSigner(self));
+    const signMessage = vi.fn<ClientOptions["signChannelMessage"]>(channelSigner(self));
     const signAgreement = vi.fn(self.sign);
     const options: ClientOptions = {
       role,

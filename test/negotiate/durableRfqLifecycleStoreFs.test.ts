@@ -354,7 +354,7 @@ describe("keyed durable RFQ filesystem store", () => {
       const parent = await root();
       const dir = join(parent, "oversized-transport-rejection");
       const integrityKey = randomBytes(32);
-      const rejectionReason = "x".repeat(MAX_RECORD_BYTES / 2);
+      const rejectionReason = "x".repeat(MAX_RECORD_BYTES);
       const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
           return { disposition: "rejected", reason: rejectionReason };

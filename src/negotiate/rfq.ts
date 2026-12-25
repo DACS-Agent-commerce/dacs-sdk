@@ -909,13 +909,14 @@ function ended(
   return deepFreeze(next);
 }
 
-/** Ends a talk that has waited longer than its time limit. It needs no message. */
+/** Ends a talk that has waited past `deadline`, the last moment that is on time. It needs no message. */
 export function closeIfOverdue(
   state: Readonly<RfqSessionState>,
   now: number,
+  deadline = state.awaitingSince + state.timeoutMs,
 ): Readonly<RfqSessionState> {
   const running = state.status === "open" || state.status === "accepted";
-  return running && now > state.awaitingSince + state.timeoutMs
+  return running && now > deadline
     ? ended(state, "timed-out", "No answer in time.")
     : state;
 }
@@ -982,8 +983,9 @@ export function applyRfqTurn(
  * Apply one received message. `receivedAt` is this side's own clock; the
  * sender's `sentAt` decides nothing. `saved` holds the messages this side has
  * already saved, and `agreementSigned` says whether its own signature on the
- * Agreement is among them. A refusal changes nothing, except that a late
- * message brings the `timed-out` state to save.
+ * Agreement is among them. `deadline` replaces the time limit of the state. A
+ * refusal changes nothing, except that a late message brings the `timed-out`
+ * state to save.
  */
 export async function advanceRfqSession(
   callerState: RfqSessionState,
@@ -991,6 +993,7 @@ export async function advanceRfqSession(
   receivedAt: number,
   saved: readonly { sequence: number; messageHash: string }[] = [],
   agreementSigned = false,
+  deadline?: number,
 ): Promise<AdvanceRfqSessionResult> {
   let state: RfqSessionState;
   try {
@@ -1015,7 +1018,7 @@ export async function advanceRfqSession(
   if (saved.some((earlier) => earlier.sequence === message.sequence)) {
     return refuseTurn("negotiation.number_conflict");
   }
-  const current = agreementSigned ? state : closeIfOverdue(state, receivedAt);
+  const current = agreementSigned ? state : closeIfOverdue(state, receivedAt, deadline);
   if (current.status === "timed-out") {
     return { ...refuseTurn("negotiation.turn_late"), state: deepFreeze(current) };
   }

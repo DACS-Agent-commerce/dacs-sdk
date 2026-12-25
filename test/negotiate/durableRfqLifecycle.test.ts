@@ -449,15 +449,8 @@ describe("durable two-agent RFQ lifecycle", () => {
         state: reconciledDisposition,
         ...(reconciledReason === undefined ? {} : { reason: reconciledReason }),
       });
-      if (reconciledDisposition === "rejected") {
-        expect(loaded.record.failure).toMatchObject({
-          class: "transport",
-          packetId: loaded.record.outbox[0]!.packet.packetId,
-          reason: reconciledReason,
-        });
-      } else {
-        expect(loaded.record.failure).toBeUndefined();
-      }
+      expect(loaded.record.failure).toBeUndefined();
+      expect(loaded.record.session.turnCount).toBe(reconciledDisposition === "rejected" ? 0 : 1);
     },
   );
 
@@ -549,7 +542,7 @@ describe("durable two-agent RFQ lifecycle", () => {
     expect(status.record.failure).toMatchObject({ class: "timeout" });
   });
 
-  test("persists permanent transport rejection as a terminal channel failure", async () => {
+  test("clears a message that the transport refuses and lets the talk go on", async () => {
     const sign = vi.fn(channelSigner(BUYER, buyerKeys.privateKey));
     const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
@@ -576,20 +569,18 @@ describe("durable two-agent RFQ lifecycle", () => {
       }),
     ).resolves.toMatchObject({ status: "rejected" });
     await expect(client.resumeOutbox(JOB_ID)).resolves.toMatchObject({
-      status: "rejected",
+      status: "ready",
     });
     await expect(client.sendAbort(JOB_ID, "other")).resolves.toMatchObject({
       status: "rejected",
     });
-    expect(sign).toHaveBeenCalledTimes(1);
+    expect(sign).toHaveBeenCalledTimes(2);
     const status = await client.getStatus(JOB_ID);
     expect(status.status).toBe("ok");
     if (status.status !== "ok") return;
-    expect(status.record.failure).toMatchObject({
-      class: "transport",
-      reason: "member transport refused packet",
-    });
-    expect(status.record.outbox[0]).toMatchObject({ state: "rejected" });
+    expect(status.record.failure).toBeUndefined();
+    expect(status.record.session).toMatchObject({ status: "open", turnCount: 0 });
+    expect(status.record.outbox).toMatchObject([{ state: "rejected" }, { state: "rejected" }]);
   });
 
   test("rejects a cryptographically valid agreement plan that changes accepted terms", async () => {

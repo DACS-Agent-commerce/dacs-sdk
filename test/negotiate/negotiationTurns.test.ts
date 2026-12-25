@@ -366,7 +366,7 @@ describe("before this side signs a message of its own", () => {
     });
   });
 
-  test("a signature with another key is refused and nothing is saved or sent", async () => {
+  test("a signature with another key is refused, nothing is sent and only the unsigned message is saved", async () => {
     const { buyer: ours, network } = await openTalk();
     const before = await ours.record();
     ours.signMessage.mockImplementationOnce(({ messageHash }) => ({
@@ -379,7 +379,9 @@ describe("before this side signs a message of its own", () => {
       status: "rejected",
       reason: "RFQ channel signing failed",
     });
-    expect(await ours.record()).toEqual(before);
+    const { draft, ...after } = await ours.record();
+    expect(draft).toMatchObject({ type: "offer", sequence: 1 });
+    expect(after).toEqual({ ...before, revision: 1, numberGiven: 1 });
     expect(network.pending(seller.claim)).toBe(0);
   });
 
