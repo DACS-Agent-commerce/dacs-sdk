@@ -142,3 +142,94 @@ test('a failed payment whose number is unchanged ends as before, and one whose s
   included.w.native.statusAnswer = { state: 'included', blockNumber: PAID_BLOCK };
   await held(included.w, included.p, 'included');
 });
+
+// The payer lane's dispatch history after the wallet signed another transfer of `content`, which has no row of its own.
+const alsoSigned = async (w, change, hash = OTHER) => {
+  const { content } = (await w.durable.get(`devnet/native-transfer/${HASH}`)).signedTransaction;
+  await w.recordPasses({ hash, content: { ...content, ...change } }, [['TEST-pass', 'signed'], ['TEST-pass', 'confirm-started']]);
+};
+
+test('a failed payment stays held while the history of the wallet names another signed write at its number, or a later one that may pay the same', async (t) => {
+  for (const used of [true, false]) {
+    for (const [why, change, ended] of [
+      ['the same payment signed again', () => ({ timestamp: 1 }), false],
+      ['the same payment signed at the next number', (n) => ({ nonce: n + 1 }), false],
+      ['a later payment whose amount cannot be read', (n) => ({ nonce: n + 1, amount: 'TEST' }), false],
+      ['a write whose number cannot be read', () => ({ nonce: 'TEST' }), false],
+      ['the same payment signed at an earlier number', (n) => ({ nonce: n - 1 }), true],
+      ['a later write of another kind', (n) => ({ nonce: n + 1, type: 'storageProgram' }), true],
+    ]) {
+      const { w, p, number } = await failedPayment(t), name = `${why}, ${used ? 'number used' : 'number unchanged'}`;
+      if (!used) w.chainNonce = number - 1;
+      await alsoSigned(w, change(number));
+      if (ended) await ends(w, p, name);
+      else {
+        assert.deepEqual([(await cancel(w, p)).cancelled, w.operation(p).status], [false, 'payment_uncertain'], name);
+        await assert.rejects(w.handOff(`TEST-blocked-${name}`, { createNonce: w.chainNonce }), { code: 'unresolved_payment' }, name);
+      }
+    }
+  }
+  const { w, p } = await failedPayment(t);
+  await w.recordPasses('TEST-unreadable', [['TEST-pass', 'signed']]);
+  await held(w, p, 'signed bytes that are no transaction');
+});
+
+test('a number that the source read as used is kept when the next read fails, and an older answer frees nothing after it', async (t) => {
+  for (const [why, fails] of [
+    ['the network answer', (w) => { const value = w.networkInfo; Object.defineProperty(w, 'networkInfo', { configurable: true, get() { throw new Error('TEST no answer'); } });
+      return () => Object.defineProperty(w, 'networkInfo', { configurable: true, writable: true, value }); }],
+    ['the block that lists it', (w) => { w.native.block.content.ordered_transactions = [OTHER]; return () => { w.native.block.content.ordered_transactions = [HASH]; }; }],
+  ]) {
+    const { w, p, number } = await failedPayment(t);
+    Object.assign(w, { sourceNonce: number, chainNonce: number - 1 });
+    let answersAgain = null;
+    afterTheNumber(w, () => { answersAgain = fails(w); });
+    await assert.rejects(cancel(w, p), Error, why);
+    assert.equal(w.history(p).filter(({ data }) => data?.usedNonce === number).length, 1, why);
+    answersAgain();
+    w.sourceNonce = number - 1;
+    await held(w, p, why);
+    await w.restart();
+    await held(w, p, `${why}, after a restart`);
+    w.sourceNonce = number;
+    await ends(w, p, `${why}, with the proof`);
+  }
+});
+
+test('a failed payment stays held when any check read a number beyond its own, or read none', async (t) => {
+  const further = await failedPayment(t);
+  further.w.chainNonce = further.number + 1;
+  await held(further.w, further.p, 'one further');
+  further.w.chainNonce = further.number;
+  await held(further.w, further.p, 'read as one further before');
+  const source = await failedPayment(t);
+  Object.assign(source.w, { sourceNonce: source.number + 1 });
+  await held(source.w, source.p, 'only the source reads one further');
+  source.w.sourceNonce = source.number;
+  await held(source.w, source.p, 'the source read one further before');
+  const none = await failedPayment(t);
+  Object.assign(none.w, { sourceNonce: none.number - 1, chainNonce: undefined });
+  assert.deepEqual([(await cancel(none.w, none.p)).cancelled, none.w.operation(none.p).status], [false, 'payment_uncertain']);
+});
+
+test('a row of the journal that cannot be judged, or an open write of the wallet, keeps a failed payment held and its used number on record', async (t) => {
+  for (const [why, row] of [
+    ['an intent without its transaction', () => ({ stage: 'failed', hash: OTHER })],
+    ['a write at that number without a network', ({ content }) => ({ stage: 'failed', hash: OTHER, nonce: content.nonce, signedTransaction: { hash: OTHER, content } })],
+    ['a later write that is not read back', ({ content, networkBinding }) => ({ stage: 'broadcast-accepted', hash: OTHER, nonce: content.nonce + 1, networkBinding,
+      signedTransaction: { hash: OTHER, content: { ...content, type: 'storageProgram', nonce: content.nonce + 1 } } })],
+  ]) {
+    const { w, p, number } = await failedPayment(t), { signedTransaction: { content }, networkBinding } = await w.durable.get(`devnet/native-transfer/${HASH}`);
+    Object.assign(w, { sourceNonce: number, chainNonce: number - 1 });
+    await w.durable.put(`devnet/native-transfer/${OTHER}`, row({ content, networkBinding }));
+    await held(w, p, why);
+    assert.equal(w.history(p).filter(({ data }) => data?.usedNonce === number).length, 1, why);
+  }
+});
+
+test('the source ends a failed payment only for the number right after the saved one', async (t) => {
+  const { w, number } = await failedPayment(t), ask = (failedNonceFence) => w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: HASH, failedNonceFence });
+  for (const fence of [number, number - 2, -1, null]) await assert.rejects(ask(fence), { code: 'invalid_params' }, String(fence));
+  const { resolved, usedByFailure, usedNonce } = await ask(number - 1);
+  assert.deepEqual([resolved, usedByFailure, usedNonce], [true, true, number]);
+});

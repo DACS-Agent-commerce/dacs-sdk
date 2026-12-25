@@ -25,7 +25,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // Only the source-bound native Agreement profile remains. Fixture and
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
+import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, withUsedNonce } from '../wallet/devnet-native-transport.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
@@ -3258,19 +3258,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // cancelNativePayment does, so it never confirms or sends a transfer with
     // them again, however it was re-signed. A source that has claimed such a
     // transfer meanwhile (a signature lease naming it, in any process) is not
-    // cancelled. `numberUsed` says that a check already read the payer nonce as used:
-    // then, or when the source reads it so, only proof that the failed payment itself
-    // used it releases anything, answered as `{ usedByFailure: true }`. Without that
-    // proof a nonce read as used is answered as `{ usedNonce }`, so that the purchase keeps it.
-    nativePaymentFailed: (operation, coords, { numberUsed = false } = {}) => {
+    // cancelled. `numberUsed` is the highest payer nonce a check already read as used, or null:
+    // with it, or when the source reads the nonce as used, only proof that the failed payment
+    // itself used exactly its own releases anything, answered as `{ usedByFailure: true, usedNonce }`.
+    // Without that proof a nonce read as used is answered as `{ usedNonce }`, or named on the error
+    // as `details.usedNonce`, so that the purchase keeps it.
+    nativePaymentFailed: (operation, coords, { numberUsed = null } = {}) => {
       if (!nativePayment || !usesNativeAgreementPayment(operation) || coords?.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) return false;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
-        if (!sourceCapability) return !numberUsed; // The fixture has no issued source-transport lane.
+        if (!sourceCapability) return numberUsed === null; // The fixture has no issued source-transport lane.
         const payer = operation.terms.buyer.wallet;
-        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, ...(numberUsed ? { numberUsed } : {}) });
-        if (result.disposition !== 'failed' || result.resolved !== true) return result.usedNonce === undefined ? false : { usedNonce: result.usedNonce };
-        const held = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) });
-        return held.cancelled === true && (result.usedByFailure === true ? { usedByFailure: true } : true);
+        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, ...(numberUsed === null ? {} : { numberUsed }) });
+        const { usedNonce } = result, held = usedNonce === undefined ? false : { usedNonce };
+        if (result.disposition !== 'failed' || result.resolved !== true) return held;
+        const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) })
+          .catch((error) => { throw withUsedNonce(error, usedNonce); });
+        if (cancelled.cancelled !== true) return held;
+        return result.usedByFailure === true ? { usedByFailure: true, usedNonce } : true;
       }));
     },
     // Releases retained source intents at this purchase's nonce once a different

@@ -170,6 +170,9 @@ const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
 // `p2 confirm-acknowledged` before the broadcast, and `p3 dispatch-started` at the transmission.
 const HELD_SEND_RECORDS = Object.freeze({ start: 0, confirm: 2, broadcast: 3, transmit: 5 });
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
+/** `error`, or when a payer nonce was read as used before it, an error of the same code and message that names it as `details.usedNonce`. Package-internal. */
+export const withUsedNonce = (error, usedNonce) => (usedNonce === undefined ? error
+  : Object.assign(new Error(error?.message, { cause: error }), { code: error?.code, details: { ...error?.details, usedNonce } }));
 const ONLY_ORIGINAL_SENDS = 'only the original signed native DEM send or explicitly admitted immutable CREATE is relayed';
 const envelope = (response, result = 200) => ({ result, response, require_reply: false, extra: null });
 // A node's reply without any top-level `writeProof`. Only this transport may add
@@ -1296,21 +1299,55 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(latest?.hash===hash && latest.stage!=='failed') await retain(lane(address),r);
     return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,consumedByHash:r.failure.supersededByHash};
   }
-  // Whether the failed native payment `r` itself used its number, once the node answered that number as used: this journal holds no other signed
-  // write that could have, the node's version and its fork say that a failure uses it, and the payment, read again after that answer, is still
-  // the same one, failed in the same block. No network profile names that fork, so there is none to compare here.
-  async function failureUsedNumber(address,r,status) {
-    const { content }=r.signedTransaction;
-    const other=(await journal.entries()).some(([key,row])=>{
-      const c=key.startsWith('devnet/native-') && row?.hash!==r.hash ? row?.signedTransaction?.content : undefined;
-      if(c===undefined || c?.from!==address || row.networkBinding?.network!==pinned.network || row.networkBinding.chainIdentity!==pinned.chainIdentity)return false;
-      const number=nodeProjectedNonce(c.nonce);
-      return number===null || number===r.nonce || (number>r.nonce && c.type==='native' && c.to===content.to && String(c.amount)===String(content.amount));
+  // Whether this journal holds another signed write that may have used the number of the native payment `r`, or a later payment that may send the
+  // same amount to the same payee. The rows name what was sent, the lane's history also what was only signed or confirmed. A write that cannot
+  // be read counts as such a one.
+  async function otherSignedWrite(address,r) {
+    const own=nativeTransferTerms(r.signedTransaction.content),may=(a,b)=>a===null || b===null || a===b;
+    const clashes=(content)=>{
+      const number=nodeProjectedNonce(content?.nonce),terms=nativeTransferTerms(content);
+      return number===null || number===r.nonce || (number>r.nonce && terms!==null && may(terms.to,own.to) && may(terms.amountOs,own.amountOs));
+    };
+    const sent=(await journal.entries()).some(([key,row])=>{
+      if(!key.startsWith('devnet/native-') || row?.hash===r.hash)return false;
+      const content=row?.signedTransaction?.content,bound=row?.networkBinding;
+      if(!content)return key.startsWith(intent(''));
+      if(content.from!==address || (bound && (bound.network!==pinned.network || bound.chainIdentity!==pinned.chainIdentity)))return false;
+      return clashes(content);
     });
-    if(other || !failedInBlock(status) || !failureUsesNumber(await node('getNetworkInfo',{}),status.blockNumber))return false;
+    if(sent)return true;
+    return (await createEffectHistory({ journal }).readLane({ lane:lane(address) })).filter((record)=>record.state==='signed').some(({ bytes })=>{
+      let tx;
+      try { tx=decodeSignedTransaction(bytes); } catch { return true; }
+      return tx?.hash!==r.hash && clashes(tx?.content);
+    });
+  }
+  // Whether the failed native payment `r` itself used its number, once the node answered that number as used and no other signed write could
+  // have: the node's version and its fork say that a failure uses it, and the payment, read again after that answer, is still the same one,
+  // failed in the same block. No network profile names that fork, so there is none to compare here.
+  async function failureUsedNumber(r,status) {
+    if(!failedInBlock(status) || !failureUsesNumber(await node('getNetworkInfo',{}),status.blockNumber))return false;
     const again=await readStatus(r.hash),tx=await node('getTxByHash',{hash:r.hash});
     return failedInBlock(again) && again.blockNumber===status.blockNumber && tx?.hash===r.hash && tx.status==='failed' && tx.blockNumber===status.blockNumber
       && await nativeExecutionMatches(tx,r.signedTransaction,r.hash);
+  }
+  // Ends the native payment `r`, which failed in the block of `status`, or keeps it held. `fence` is the number saved at the handoff and `numberUsed`
+  // the highest one a check read before, if any was above it. It ends while the number is unchanged, or when it is exactly this payment's own and
+  // the failure is proven to have used it. A number read as used here is in the answer, or on the error, as `usedNonce`.
+  async function releaseFailedPayment({ address,r,status,binding,latest,fence,numberUsed }) {
+    const { hash }=r,nonce=nonceFromNode(await node('getAddressNonce',{address})),used=nonce>fence?{usedNonce:nonce}:{};
+    try {
+      const highest=Math.max(nonce,numberUsed ?? nonce),free=!(await otherSignedWrite(address,r));
+      const usedByFailure=free && nonce>fence && highest===r.nonce && await failureUsedNumber(r,status);
+      if(!free || !(usedByFailure || highest===fence))return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,...used};
+      const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
+      if(!includedInBlock(block,hash,status.blockNumber))fail('readback_unverified','the failed native transfer is absent from its confirmed block');
+      // Retain the failed intent forever (no resend). Release only this current lane after the bound reads prove that no other write used the nonce.
+      const failed={...r,stage:'failed',failure:{blockNumber:status.blockNumber,nonceFence:fence},networkBinding:binding};
+      await retain(intent(hash),failed);
+      if(latest?.hash===hash)await retain(lane(address),failed);
+      return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,...(usedByFailure?{usedByFailure}:{}),...used};
+    } catch(error) { throw withUsedNonce(error,used.usedNonce); }
   }
   async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, numberUsed) {
     if (!ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('invalid_params','a public native writer and hash are required');
@@ -1394,23 +1431,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(storageWrite && tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
           if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
-          let resolved=r.stage==='failed',usedByFailure=false;
           if(failedNonceFence!==undefined){
             if(!Number.isSafeInteger(failedNonceFence) || failedNonceFence<0 || r.nonce!==failedNonceFence+1)fail('invalid_params','the failed transfer must match the saved nonce fence');
-            const nonce=nonceFromNode(await node('getAddressNonce',{address}));
-            // A used number, read here or by a check before (`numberUsed`), ends nothing unless this failed payment itself used it.
-            usedByFailure=nonce>failedNonceFence && await failureUsedNumber(address,r,status);
-            if(!usedByFailure && (numberUsed===true || nonce!==failedNonceFence))return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,...(nonce>failedNonceFence?{usedNonce:nonce}:{})};
-            const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
-            if(!includedInBlock(block,hash,status.blockNumber))fail('readback_unverified','the failed native transfer is absent from its confirmed block');
-            // Retain the failed intent forever (no resend). Release only this
-            // current lane after the bound reads prove that no other write consumed the nonce.
-            const failed={...r,stage:'failed',failure:{blockNumber:status.blockNumber,nonceFence:failedNonceFence},networkBinding:binding};
-            await retain(intent(hash),failed);
-            if(latest?.hash===hash)await retain(lane(address),failed);
-            resolved=true;
+            return releaseFailedPayment({ address,r,status,binding,latest,fence:failedNonceFence,numberUsed });
           }
-          return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved,...(usedByFailure?{usedByFailure}:{})};
+          return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:r.stage==='failed'};
         }
         if(failedPayment)fail('readback_unverified','the node calls the retained native transfer failed, and its body does not');
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);

@@ -2031,14 +2031,16 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return { operation: move(operation, 'payment_uncertain', { reason: 'cancel refused: the buyer nonce was used outside the operator source; readback only', nonce }), cancelled: false };
   }
 
-  // Keeps, once, a payer nonce that was read as used while nothing could be decided about it.
+  // Keeps the highest payer nonce that was read as used while nothing could be decided about it.
   function noteUsed({ id }, coords, nonce) {
-    if (!(nonce > coords.nonceFence) || everReadUsed(coords, ops.history(id))) return;
+    if (!(nonce > highestRead(coords, ops.history(id)))) return;
     ops.record(id, 'cancel_deferred', { reason: 'the payer nonce is used and nothing is decided about it yet', usedNonce: nonce });
   }
 
   // Whether any check, decided or not, ever read the payer nonce as used. Whether a failed payment uses its own depends on the node, so
   // without proof that it did, something else may have taken it.
+  // The highest payer nonce any check read, or the one saved at the handoff.
+  const highestRead = ({ nonceFence }, events) => Math.max(nonceFence, ...events.flatMap(({ data }) => [data?.nonce, data?.usedNonce]).filter(Number.isSafeInteger));
   const everReadUsed = ({ nonceFence }, events) => events.some(({ data }) => data?.nonce > nonceFence || data?.usedNonce > nonceFence);
 
   // Whether that number is on record, so that an older answer of the node ends nothing.
@@ -2051,8 +2053,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (operation.status === 'cancelled') return { operation, cancelled: true };
     return { operation, cancelled: false, message };
   }
-  const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used, and nothing proves that the failed payment '
-    + 'itself used it. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
+  const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used. Either nothing proves that only the failed '
+    + 'payment used it, or another write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 
   const CANCELLED_UNISSUED = 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer';
 
@@ -2118,10 +2120,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               ops.record(operation.id, 'cancel_refused', refused);
               return { operation: move(checked.operation, 'payment_uncertain', refused), cancelled: false, ...extra };
             };
-            if (nonce < coords.nonceFence) return refuse();
+            if (!(nonce >= coords.nonceFence)) return refuse(); // also an answer that is no number
             const usedNow = nonce > coords.nonceFence;
             if (usedNow) noteUsed(operation, coords, nonce); // saved before the source is asked about it
-            const failed = await protocol?.nativePaymentFailed?.(checked.operation, coordinates.get(operation.id), { numberUsed: usedNow || everReadUsed(coords, ops.history(operation.id)) });
+            const highest = highestRead(coords, ops.history(operation.id));
+            const failed = await Promise.resolve(protocol?.nativePaymentFailed?.(checked.operation, coordinates.get(operation.id), { numberUsed: highest > coords.nonceFence ? highest : null }))
+              .catch((error) => { noteUsed(operation, coords, error.details?.usedNonce); throw error; });
             if (failed?.usedNonce !== undefined) noteUsed(operation, coords, failed.usedNonce);
             const usedByFailure = failed?.usedByFailure === true;
             if (!usedByFailure && usedNow) return refuse({ message: NUMBER_WAS_USED });
@@ -2132,7 +2136,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               if (closesPayments(protocol)) return endFailed(checked.operation, coords.reportedTxHash, reason, usedByFailure);
               const next = transaction(db, () => (!usedByFailure && everReadUsed(coords, ops.history(operation.id)) ? ops.get(operation.accountId, operation.id)
                 : move(checked.operation, 'cancelled', { reason, txHash: coords.reportedTxHash, nonceFence: coords.nonceFence })));
-              return { operation: next, cancelled: next.status === 'cancelled', ...(next.status === 'cancelled' ? {} : { message: NUMBER_WAS_USED }) };
+              return { operation: next, cancelled: next.status === 'cancelled', ...(next.status === 'payment_uncertain' ? { message: NUMBER_WAS_USED } : {}) };
             }
           }
         }
