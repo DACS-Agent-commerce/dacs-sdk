@@ -132,7 +132,7 @@ export interface DemosAnchorReceiptLookup {
   writer: string;
 }
 
-function demosNonNegativeInteger(value: unknown): number | undefined {
+export function demosNonNegativeInteger(value: unknown): number | undefined {
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
     return value;
   }
@@ -410,7 +410,7 @@ function isDemosNodeReadError(value: unknown): boolean {
 }
 
 /** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
-type DemosStatusAnswer =
+export type DemosStatusAnswer =
   | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" }
   | { state: "included"; blockNumber: number }
   | { state: "failed"; blockNumber: number | undefined };
@@ -422,7 +422,7 @@ type DemosStatusAnswer =
  * transport-failure answer and the node's own read-error answer are
  * `transport-failure`; anything else is unrecognised.
  */
-function demosStatusAnswer(value: unknown): DemosStatusAnswer {
+export function demosStatusAnswer(value: unknown): DemosStatusAnswer {
   if (decodeDemosUnknownTransactionStatus(value) !== null) {
     return { state: "unknown" };
   }
@@ -459,7 +459,7 @@ function demosStatusAnswer(value: unknown): DemosStatusAnswer {
 }
 
 /** A `getTxByHash` answer, as demosdk returns it, read strictly. */
-type DemosRowAnswer =
+export type DemosRowAnswer =
   | { status: "none" | "unrecognised" | "transport-failure" }
   | {
     status: "confirmed" | "failed";
@@ -474,7 +474,7 @@ type DemosRowAnswer =
  * `transport-failure` and is never read as a row; anything else is
  * unrecognised.
  */
-function demosRowAnswer(value: unknown): DemosRowAnswer {
+export function demosRowAnswer(value: unknown): DemosRowAnswer {
   if (value === null) return { status: "none" };
   if (isDemosTransportFailure(value)) return { status: "transport-failure" };
   if (!isRecord(value) ||
