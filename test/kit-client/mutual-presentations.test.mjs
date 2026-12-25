@@ -4,6 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
+import { connect as netConnect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -46,6 +47,16 @@ function sendHttp(url, path, body, headers = {}) {
     );
     req.on('error', reject);
     req.end(payload);
+  });
+}
+
+function sendRawHttp(port, rawRequest) {
+  return new Promise((resolve, reject) => {
+    const socket = netConnect(port, '127.0.0.1', () => socket.write(rawRequest));
+    let raw = '';
+    socket.on('data', (chunk) => { raw += chunk.toString('utf8'); });
+    socket.on('end', () => resolve(raw));
+    socket.on('error', reject);
   });
 }
 
@@ -119,10 +130,11 @@ test('the relay passes, holds, loses, repeats and replaces one message and keeps
   const path = '/dacs/v1/sessions/replies';
   const msg = (step) => Buffer.from(JSON.stringify({ requestId: `req-${step}`, step }));
 
-  // 1. Pass unchanged, including Host header.
+  // 1. Pass unchanged, including Host header and answer header.
   const passedReq = msg('pass');
   const passRes = await sendHttp(relay.url, path, passedReq, { host: 'custom.example:8443' });
   assert.equal(passRes.status, 200);
+  assert.equal(passRes.headers['x-dacs-session-answer'], 'sig-pass');
   assert.deepEqual(JSON.parse(passRes.body.toString('utf8')), { kind: 'none', echo: 'pass' });
   assert.equal(received[0].host, 'custom.example:8443');
   assert.deepEqual(received[0].body, passedReq);
@@ -177,6 +189,7 @@ test('the relay passes, holds, loses, repeats and replaces one message and keeps
   assert.deepEqual(JSON.parse(relay.passed[4].reply.body.toString('utf8')), { kind: 'none', echo: 'replace' });
   assert.equal(relay.passed[4].reply.status, 200);
   assert.equal(relay.passed[4].reply.header, 'sig-replace');
+  assert.equal(relay.passed[0].reply.header, 'sig-pass');
   assert.equal(relay.passed[0].kind, 'none');
 
   // Direct send bypasses `next` hooks and does not append to `passed`.
@@ -184,6 +197,100 @@ test('the relay passes, holds, loses, repeats and replaces one message and keeps
   assert.equal(straightEntry.requestId, 'req-direct');
   assert.equal(straightEntry.reply.status, 200);
   assert.equal(relay.passed.length, 5);
+});
+
+test('the relay forwards raw headers and chunked bodies unchanged in both directions and surfaces fits errors', async (t) => {
+  const seen = [];
+  const replyBody = JSON.stringify({ kind: 'none', echo: 'raw' });
+  const target = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      seen.push({
+        rawHeaders: req.rawHeaders,
+        hostDistinct: req.headersDistinct.host,
+        contentTypeDistinct: req.headersDistinct['content-type'],
+        transferEncoding: req.headers['transfer-encoding'],
+        contentLength: req.headers['content-length'],
+        body: Buffer.concat(chunks),
+      });
+      res.writeHead(200, [
+        'Content-Type', 'application/json',
+        'X-Dacs-Session-Answer', 'sig-one',
+        'X-Dacs-Session-Answer', 'sig-two',
+        'Transfer-Encoding', 'chunked',
+        'Connection', 'close',
+      ]);
+      res.end(replyBody);
+    });
+  });
+  await new Promise((resolve) => target.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => target.close(() => resolve())));
+  const targetPort = target.address().port;
+
+  const relay = await startRelay({ target: `http://127.0.0.1:${targetPort}` });
+  t.after(() => relay.close());
+
+  const chunkPayload = JSON.stringify({ requestId: 'req-raw' });
+  const chunkSize = Buffer.byteLength(chunkPayload).toString(16);
+  const rawRequest = [
+    'POST /dacs/v1/sessions/replies HTTP/1.1',
+    'Host: first.example:8443',
+    'Host: second.example:9443',
+    'Content-Type: application/json',
+    'Content-Type: text/plain',
+    'Transfer-Encoding: chunked',
+    'Connection: close',
+    '',
+    chunkSize,
+    chunkPayload,
+    '0',
+    '',
+    '',
+  ].join('\r\n');
+
+  const rawResponse = await sendRawHttp(relay.port, rawRequest);
+  assert.equal(seen.length, 1);
+  assert.deepEqual(seen[0].hostDistinct, ['first.example:8443', 'second.example:9443']);
+  assert.deepEqual(seen[0].contentTypeDistinct, ['application/json', 'text/plain']);
+  assert.equal(seen[0].transferEncoding, 'chunked');
+  assert.equal(seen[0].contentLength, undefined);
+  assert.equal(seen[0].body.toString('utf8'), chunkPayload);
+  assert.deepEqual(seen[0].rawHeaders, [
+    'Host', 'first.example:8443',
+    'Host', 'second.example:9443',
+    'Content-Type', 'application/json',
+    'Content-Type', 'text/plain',
+    'Transfer-Encoding', 'chunked',
+    'Connection', 'close',
+  ]);
+
+  const splitAt = rawResponse.indexOf('\r\n\r\n');
+  assert.ok(splitAt > 0);
+  const head = rawResponse.slice(0, splitAt);
+  const bodyPart = rawResponse.slice(splitAt + 4);
+  const headerLines = head.split('\r\n').slice(1);
+  assert.deepEqual(
+    headerLines.filter((line) => line.toLowerCase().startsWith('x-dacs-session-answer:')),
+    ['X-Dacs-Session-Answer: sig-one', 'X-Dacs-Session-Answer: sig-two'],
+  );
+  assert.ok(headerLines.some((line) => line.toLowerCase() === 'transfer-encoding: chunked'));
+  assert.ok(!headerLines.some((line) => line.toLowerCase().startsWith('content-length:')));
+  const replySize = Buffer.byteLength(replyBody).toString(16);
+  assert.equal(bodyPart, `${replySize}\r\n${replyBody}\r\n0\r\n\r\n`);
+
+  // A throwing `fits` settles `next` with its own message before the relay closes.
+  const requestFitHook = relay.next('request', () => { throw new Error('request fits boom'); }, () => 'pass');
+  await Promise.all([
+    assert.rejects(sendHttp(relay.url, '/dacs/v1/sessions/replies', chunkPayload)),
+    assert.rejects(requestFitHook, /request fits boom/),
+  ]);
+
+  const replyFitHook = relay.next('reply', () => { throw new Error('reply fits boom'); }, () => 'pass');
+  await Promise.all([
+    assert.rejects(sendHttp(relay.url, '/dacs/v1/sessions/replies', chunkPayload)),
+    assert.rejects(replyFitHook, /reply fits boom/),
+  ]);
 });
 
 test('two parties count one question, one challenge and one outcome in each direction', async (t) => {

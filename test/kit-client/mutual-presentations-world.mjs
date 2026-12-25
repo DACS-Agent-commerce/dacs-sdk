@@ -67,15 +67,6 @@ function readStreamBytes(stream) {
   });
 }
 
-function normalizeHeaders(headers, bodyLength) {
-  const out = { ...headers };
-  if (out['transfer-encoding'] !== undefined) {
-    delete out['transfer-encoding'];
-    out['content-length'] = String(bodyLength);
-  }
-  return out;
-}
-
 function writeReply(res, reply) {
   const body = Buffer.from(reply.body);
   const headers = { 'content-type': 'application/json', 'content-length': String(body.length) };
@@ -89,23 +80,22 @@ function headerValue(headers) {
   return typeof value === 'string' ? value : null;
 }
 
-function forwardExchange({ targetUrl, method, path, headers, body, activeSockets }) {
+function forwardExchange({ targetUrl, method, path, rawHeaders, body, activeSockets }) {
   return new Promise((resolve, reject) => {
-    const outHeaders = normalizeHeaders(headers, body.length);
     const req = httpRequest(
       {
         hostname: targetUrl.hostname,
         port: Number(targetUrl.port) || 80,
         method,
         path,
-        headers: outHeaders,
+        headers: [...rawHeaders],
       },
       async (upstreamRes) => {
         try {
           const responseBody = await readStreamBytes(upstreamRes);
           resolve({
             status: upstreamRes.statusCode ?? 0,
-            headers: upstreamRes.headers,
+            rawHeaders: upstreamRes.rawHeaders,
             header: headerValue(upstreamRes.headers),
             body: responseBody,
           });
@@ -124,10 +114,22 @@ function forwardExchange({ targetUrl, method, path, headers, body, activeSockets
 }
 
 function takeHook(hooks, at, entry) {
-  const index = hooks.findIndex((hook) => hook.at === at && hook.fits(entry));
-  if (index === -1) return null;
-  const [hook] = hooks.splice(index, 1);
-  return hook;
+  for (let index = 0; index < hooks.length; index += 1) {
+    const hook = hooks[index];
+    if (hook.at !== at) continue;
+    let matched;
+    try {
+      matched = hook.fits(entry);
+    } catch (error) {
+      hooks.splice(index, 1);
+      return { hook, fitError: error };
+    }
+    if (matched) {
+      hooks.splice(index, 1);
+      return { hook, fitError: null };
+    }
+  }
+  return null;
 }
 
 function applyAction(action, req, res, upstream) {
@@ -141,8 +143,7 @@ function applyAction(action, req, res, upstream) {
     return;
   }
   if (action === 'pass' && upstream !== null) {
-    const outHeaders = normalizeHeaders(upstream.headers, upstream.body.length);
-    res.writeHead(upstream.status, outHeaders);
+    res.writeHead(upstream.status, upstream.rawHeaders);
     res.end(upstream.body);
     return;
   }
@@ -168,7 +169,8 @@ export async function startRelay({ target }) {
       activeSockets.add(socket);
       socket.on('close', () => activeSockets.delete(socket));
     }
-    let matchedHook = null;
+    let requestHook = null;
+    let replyHook = null;
     try {
       const request = await readStreamBytes(req);
       const entry = {
@@ -180,13 +182,16 @@ export async function startRelay({ target }) {
       };
       passed.push(entry);
 
-      const requestHook = takeHook(hooks, 'request', entry);
-      if (requestHook !== null) {
-        matchedHook = requestHook;
+      const requestMatch = takeHook(hooks, 'request', entry);
+      if (requestMatch !== null) {
+        requestHook = requestMatch.hook;
+        if (requestMatch.fitError !== null) throw requestMatch.fitError;
         const action = await requestHook.act(entry);
         if (action !== 'pass') {
           applyAction(action, req, res, null);
-          requestHook.resolve(entry);
+          const done = requestHook;
+          requestHook = null;
+          done.resolve(entry);
           return;
         }
       }
@@ -195,28 +200,37 @@ export async function startRelay({ target }) {
         targetUrl,
         method: req.method ?? 'POST',
         path: entry.path,
-        headers: req.headers,
+        rawHeaders: req.rawHeaders,
         body: entry.request,
         activeSockets,
       });
       entry.kind = kindFromReplyBody(upstream.body);
       entry.reply = { status: upstream.status, header: upstream.header, body: upstream.body };
 
-      const replyHook = takeHook(hooks, 'reply', entry);
-      if (replyHook !== null) {
-        matchedHook = replyHook;
+      const replyMatch = takeHook(hooks, 'reply', entry);
+      if (replyMatch !== null) {
+        replyHook = replyMatch.hook;
+        if (replyMatch.fitError !== null) throw replyMatch.fitError;
         const action = await replyHook.act(entry);
         applyAction(action, req, res, upstream);
         replyHook.resolve(entry);
-        if (requestHook !== null && requestHook !== replyHook) requestHook.resolve(entry);
+        replyHook = null;
+        if (requestHook !== null) {
+          requestHook.resolve(entry);
+          requestHook = null;
+        }
         return;
       }
 
       applyAction('pass', req, res, upstream);
-      if (requestHook !== null) requestHook.resolve(entry);
+      if (requestHook !== null) {
+        requestHook.resolve(entry);
+        requestHook = null;
+      }
     } catch (error) {
       if (!res.destroyed) res.destroy();
-      if (matchedHook !== null) matchedHook.reject(error);
+      if (replyHook !== null) replyHook.reject(error);
+      if (requestHook !== null) requestHook.reject(error);
     }
   });
 
@@ -247,11 +261,11 @@ export async function startRelay({ target }) {
       targetUrl,
       method: 'POST',
       path,
-      headers: {
-        host: targetUrl.host,
-        'content-type': 'application/json',
-        'content-length': String(body.length),
-      },
+      rawHeaders: [
+        'host', targetUrl.host,
+        'content-type', 'application/json',
+        'content-length', String(body.length),
+      ],
       body,
       activeSockets,
     });
