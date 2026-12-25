@@ -1,0 +1,407 @@
+import { describe, expect, test, vi } from "vitest";
+
+// @ts-ignore The seller kit is plain JavaScript.
+import { GENERATED_AT_SKEW_MS as SELLER_KIT_SKEW_MS } from "../../packages/dacs-seller/src/dacs/seller-proposal-time.mjs";
+import {
+  createDurableRfqLifecycleClient,
+  createInMemoryDurableRfqLifecycleStore,
+  type DurableRfqLifecycleClientOptions,
+  type DurableRfqLifecycleStore,
+  type NegotiationSignature,
+} from "../../src/negotiate/index.js";
+import { GENERATED_AT_SKEW_MS } from "../../src/negotiate/rfqAgreement.js";
+import { agreementOf, agreementPacketOf, approvalOf } from "../support/negotiationApproval.js";
+import { answer, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
+import { JOB_ID, NOW, agreementSigner, buyer, openInput, proposal, seller } from "../support/negotiationTalk.js";
+
+type ClientOptions = DurableRfqLifecycleClientOptions<NegotiationSignature>;
+type Approval = Parameters<Side["client"]["startAgreement"]>[1];
+
+const HOUR = 3_600_000;
+const TOO_LATE = NOW + 901_000 + 30_000;
+const WAITS = "indeterminate: the Agreement waits for the seller's own approval";
+const NOT_CONFIRMED = "the buyer's signature on the Agreement was not confirmed";
+const WRONG_TIME = "rejected: RFQ agreement generation time is invalid";
+const FAR_FROM_CLOCK = "rejected: RFQ agreement generation time is too far from this side's clock";
+
+const yes = () => true;
+
+async function agreedTalk(options: Parameters<typeof talk>[0] = {}) {
+  const opened = await talk({ ...options, seller: { mayCosign: yes, ...options.seller } });
+  await opened.agreed();
+  return opened;
+}
+
+/** The buyer's proposal as its own client would send it. */
+const proposalOf = async (side: Side, generatedAt = NOW, amount?: string) =>
+  agreementPacketOf(await side.record(), "buyer", agreementSigner(buyer), generatedAt, amount);
+
+const start = async (side: Side, generatedAt = NOW) =>
+  answer(side.client.startAgreement(JOB_ID, approvalOf(await side.record(), generatedAt)));
+
+describe("the buyer's signature on the Agreement", () => {
+  test("is given only for the Agreement that was approved", async () => {
+    const { buyer: ours, network } = await agreedTalk();
+    const before = await ours.record();
+    const right = approvalOf(before, NOW);
+    const throwing = { generatedAt: NOW, get approvedAgreementHash(): string { throw new Error("no hash"); } };
+    const others: unknown[] = [
+      undefined, null, {}, { generatedAt: NOW }, { ...right, approvedAgreementHash: null }, throwing,
+      approvalOf(before, NOW, "9.5"),
+      { ...right, generatedAt: NOW + 1 },
+    ];
+    for (const approval of others) {
+      expect(await answer(ours.client.startAgreement(JOB_ID, approval as Approval))).toBe("agreement_not_approved");
+    }
+    expect(ours.signAgreement).toHaveBeenCalledTimes(0);
+    expect(network.pending(seller.claim)).toBe(0);
+    expect(await ours.record()).toEqual(before);
+
+    expect(await answer(ours.client.startAgreement(JOB_ID, right))).toBe("ready");
+    expect(ours.signAgreement).toHaveBeenCalledTimes(1);
+    expect(network.pending(seller.claim)).toBe(1);
+    expect((await ours.record()).agreement?.plan.draft.terms.price).toEqual({ amount: "9", currency: "DEM" });
+  });
+
+  test("needs an approval that was right when it was handed over", async () => {
+    const { buyer: ours } = await agreedTalk();
+    const record = await ours.record();
+    const approval = approvalOf(record, NOW, "9.5");
+    const started = ours.client.startAgreement(JOB_ID, approval);
+    Object.assign(approval, approvalOf(record, NOW));
+    expect(await answer(started)).toBe("agreement_not_approved");
+    expect(ours.signAgreement).toHaveBeenCalledTimes(0);
+  });
+
+  test("is given once", async () => {
+    const { buyer: ours, sent } = await agreedTalk();
+    expect(await start(ours)).toBe("ready");
+    const saved = await ours.record();
+    expect(await start(ours)).toBe("duplicate");
+    expect(await start(ours, NOW + 1)).toBe("agreement_not_approved");
+    const without = { generatedAt: NOW } as Approval;
+    expect(await answer(ours.client.startAgreement(JOB_ID, without))).toBe("agreement_not_approved");
+    expect(ours.signAgreement).toHaveBeenCalledTimes(1);
+    expect(sent.buyer.filter((kind) => kind === "agreement-proposal")).toHaveLength(1);
+    expect(await ours.record()).toEqual(saved);
+  });
+
+  test("that is asked for twice at the same time is sent once", async () => {
+    const { buyer: ours, sent } = await agreedTalk();
+    const answers = await Promise.all([start(ours), start(ours)]);
+    expect(answers.map((text) => text.split(":")[0]).sort()).toEqual(["conflict", "ready"]);
+    expect(sent.buyer.filter((kind) => kind === "agreement-proposal")).toHaveLength(1);
+  });
+
+  test("that couldn't be saved is not sent, and a new start doesn't sign again by itself", async () => {
+    const base = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
+    const store: DurableRfqLifecycleStore<NegotiationSignature> = {
+      load: (...values) => base.load(...values),
+      create: (record) => base.create(record),
+      compareAndSwap(role, jobId, revision, next) {
+        if (next.agreement !== undefined) throw new Error("disk full");
+        return base.compareAndSwap(role, jobId, revision, next);
+      },
+    };
+    const { buyer: ours, network } = await agreedTalk({ buyer: { store } });
+    expect(await start(ours)).toBe("not_saved");
+    const restarted = createDurableRfqLifecycleClient({ ...ours.options, store: base });
+    await restarted.open(openInput());
+    await restarted.resumeOutbox(JOB_ID);
+    expect(ours.signAgreement).toHaveBeenCalledTimes(1);
+    expect(network.pending(seller.claim)).toBe(0);
+    expect((await ours.record()).agreement).toBeUndefined();
+  });
+});
+
+describe("the seller's signature on the Agreement", () => {
+  test("comes after the check of the buyer's signature and the seller's own decision", async () => {
+    const order: string[] = [];
+    const { buyer: ours, seller: theirs } = await agreedTalk({
+      seller: {
+        verifyAgreementContribution: ({ role }) => { order.push(`check ${role}`); return "valid"; },
+        mayCosign: (agreed) => { order.push(`decide ${agreed.amount} ${agreed.currency}`); return true; },
+        agreementSigner: {
+          ...agreementSigner(seller),
+          sign(bytes) { order.push("sign"); return seller.sign(bytes); },
+        },
+      },
+    });
+    await start(ours);
+    expect(await answer(theirs.deliver())).toBe("ready");
+    expect(order.slice(0, 3)).toEqual(["check buyer", "decide 9 DEM", "sign"]);
+    expect(await answer(ours.deliver())).toBe("ready");
+    const { agreement } = await ours.record();
+    expect(agreement?.finalized?.signatures).toHaveLength(2);
+    expect((await theirs.record()).agreement?.finalized).toEqual(agreement?.finalized);
+  });
+
+  test.each<[string, string, Partial<ClientOptions>]>([
+    ["is another party's", `rejected: ${NOT_CONFIRMED}`, {}],
+    ["can't be checked now", `indeterminate: ${NOT_CONFIRMED}`, { verifyAgreementContribution: () => "indeterminate" }],
+    ["makes the check fail", `rejected: ${NOT_CONFIRMED}`, {
+      verifyAgreementContribution() { throw new Error("no key"); },
+    }],
+  ])("is not given when the buyer's signature %s", async (_case, expected, changes) => {
+    const mayCosign = vi.fn(yes);
+    const { seller: theirs, network } = await agreedTalk({ seller: { mayCosign, ...changes } });
+    const before = await theirs.record();
+    const signedByAnother = { ...agreementSigner(buyer), sign: seller.sign };
+    const packet = await agreementPacketOf(before, "buyer", signedByAnother, NOW);
+    const result = await answer(theirs.client.receive(packet));
+    expect(mayCosign).toHaveBeenCalledTimes(0);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+    expect(result).toBe(expected);
+    expect(network.pending(buyer.claim)).toBe(0);
+    expect(await theirs.record()).toEqual(before);
+  });
+
+  test("is not given for other terms than the agreed ones", async () => {
+    const mayCosign = vi.fn(yes);
+    const { seller: theirs } = await agreedTalk({ seller: { mayCosign } });
+    expect(await answer(theirs.client.receive(await proposalOf(theirs, NOW, "9.5"))))
+      .toBe("rejected: buyer substituted the RFQ agreement signing plan");
+    expect(mayCosign).toHaveBeenCalledTimes(0);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+  });
+
+  test.each<[string, ClientOptions["mayCosign"]]>([
+    ["there is no function for it", undefined],
+    ["it says no", () => false],
+    ["it gives something else than true", (() => "yes") as unknown as ClientOptions["mayCosign"]],
+    ["it fails", () => { throw new Error("rules not loaded"); }],
+    ["it fails later", () => Promise.reject(new Error("rules not loaded"))],
+  ])("waits for the seller's own decision when %s", async (_case, mayCosign) => {
+    const { seller: theirs, network } = await agreedTalk({ seller: { mayCosign } });
+    const before = await theirs.record();
+    const packet = await proposalOf(theirs);
+    expect(await answer(theirs.client.receive(packet))).toBe(WAITS);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+    expect(network.pending(buyer.claim)).toBe(0);
+    expect(await theirs.record()).toEqual(before);
+
+    // The same proposal is taken once the seller has decided.
+    const decided = createDurableRfqLifecycleClient({ ...theirs.options, mayCosign: yes });
+    expect(await answer(decided.receive(packet))).toBe("ready");
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(1);
+    expect(network.pending(buyer.claim)).toBe(1);
+  });
+
+  test("is given for one Agreement", async () => {
+    const mayCosign = vi.fn(yes);
+    const { seller: theirs, sent } = await agreedTalk({ seller: { mayCosign } });
+    const first = await proposalOf(theirs);
+    const second = await proposalOf(theirs, NOW + 1);
+    expect(await answer(theirs.client.receive(first))).toBe("ready");
+    const saved = await theirs.record();
+    expect(await answer(theirs.client.receive(second))).toBe("talk_accepted");
+    expect(await answer(theirs.client.receive(first))).toBe("duplicate");
+    expect(mayCosign).toHaveBeenCalledTimes(1);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(1);
+    expect(sent.seller.filter((kind) => kind === "agreement-contribution")).toHaveLength(1);
+    expect(await theirs.record()).toEqual(saved);
+  });
+});
+
+describe("without an approval", () => {
+  test("no message, repeat, restart or clock signs an Agreement", async () => {
+    const { buyer: ours, seller: theirs, fates, clock, offered, countered } = await talk();
+    const settle = async () => {
+      for (const { client, options } of [ours, theirs]) {
+        const restarted = createDurableRfqLifecycleClient(options);
+        await restarted.open(openInput());
+        await restarted.resumeOutbox(JOB_ID);
+        await client.resumeOutbox(JOB_ID);
+        await client.getStatus(JOB_ID);
+      }
+    };
+    await offered();
+    await countered();
+    fates.buyer.push("answer lost");
+    await ours.client.sendAccept(JOB_ID);
+    await settle();
+    await theirs.deliver();
+    const { channelId } = await theirs.record();
+    const accept = packetOf(channelId, buyer, "accept", 3, { amount: "9", repliesTo: 2 });
+    for (const time of [NOW, NOW - HOUR, NOW + 60_000]) {
+      clock(time);
+      await settle();
+      await theirs.client.receive(accept);
+      await ours.client.sendAccept(JOB_ID);
+      expect(await answer(theirs.client.receive(await proposalOf(theirs)))).toBe(WAITS);
+    }
+    expect([await status(ours), await status(theirs)]).toEqual(["accepted", "accepted"]);
+    clock(TOO_LATE);
+    await settle();
+    expect([await status(ours), await status(theirs)]).toEqual(["timed-out", "timed-out"]);
+    expect(ours.signAgreement).toHaveBeenCalledTimes(0);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+  });
+});
+
+describe("the end of an accepted talk", () => {
+  const abortOf = async (side: Side) => {
+    const { channelId, role } = await side.record();
+    return packetOf(channelId, role === "buyer" ? seller : buyer, "abort", 104, {});
+  };
+  /** Puts the side's own signature on the Agreement. */
+  const signOn = async (role: "buyer" | "seller", side: Side) =>
+    role === "buyer" ? start(side) : answer(side.client.receive(await proposalOf(side)));
+
+  describe.each(["buyer", "seller"] as const)("for the %s", (role) => {
+    test("can't come after its signature on the Agreement", async () => {
+      const opened = await agreedTalk();
+      const side = opened[role];
+      expect(await signOn(role, side)).toBe("ready");
+      const saved = await side.record();
+      expect(await answer(side.client.receive(await abortOf(side)))).toBe("talk_accepted");
+      expect(await answer(side.client.sendAbort(JOB_ID))).toBe("talk_accepted");
+      opened.clock(TOO_LATE);
+      expect(await status(side)).toBe("accepted");
+      expect(await side.record()).toEqual(saved);
+    });
+
+    test("comes with a stop or the end of the time before its signature", async () => {
+      const stopped = (await agreedTalk())[role];
+      expect(await answer(stopped.client.receive(await abortOf(stopped)))).toBe("ready");
+      expect(await status(stopped)).toBe("aborted");
+      const late = await agreedTalk();
+      late.clock(TOO_LATE);
+      expect(await status(late[role])).toBe("timed-out");
+      for (const side of [stopped, late[role]]) {
+        expect(await answer(role === "buyer"
+          ? side.client.startAgreement(JOB_ID, { generatedAt: NOW, approvedAgreementHash: "a".repeat(64) })
+          : side.client.receive(await proposalOf((await agreedTalk()).seller)))).not.toBe("ready");
+        expect(side.signAgreement).toHaveBeenCalledTimes(0);
+      }
+    });
+
+    test("that this side asked for leaves no way to sign", async () => {
+      const opened = await agreedTalk();
+      const side = opened[role];
+      opened.fates[role].push("answer lost");
+      await side.client.sendAbort(JOB_ID);
+      expect(await status(side)).toBe("accepted");
+      expect(await signOn(role, side)).toBe("turn_not_yours");
+      expect(side.signAgreement).toHaveBeenCalledTimes(0);
+    });
+
+    test.each([
+      ["a stop", "talk_ended"],
+      ["the end of the time", "turn_late"],
+    ])("counts when %s comes while its signer works", async (event, expected) => {
+      let meanwhile = async () => {};
+      const self = role === "buyer" ? buyer : seller;
+      const sign = vi.fn(async (bytes: Uint8Array) => { await meanwhile(); return self.sign(bytes); });
+      const opened = await agreedTalk({ [role]: { agreementSigner: { ...agreementSigner(self), sign } } });
+      const side = opened[role];
+      const abort = await abortOf(side);
+      meanwhile = async () => {
+        if (event === "a stop") await side.client.receive(abort);
+        else opened.clock(TOO_LATE);
+      };
+      const sentBefore = opened.sent[role].length;
+      expect(await signOn(role, side)).toBe(expected);
+      expect(sign).toHaveBeenCalledTimes(1);
+      expect((await side.record()).agreement).toBeUndefined();
+      expect(opened.sent[role]).toHaveLength(sentBefore);
+    });
+  });
+
+  test.each([
+    ["a stop", "talk_ended"],
+    ["the end of the time", "turn_late"],
+  ])("counts when %s comes while the seller decides", async (event, expected) => {
+    let meanwhile = async () => {};
+    const { seller: theirs, clock } = await agreedTalk({
+      seller: { mayCosign: async () => { await meanwhile(); return true; } },
+    });
+    const packet = await proposalOf(theirs);
+    const abort = await abortOf(theirs);
+    meanwhile = async () => {
+      if (event === "a stop") await theirs.client.receive(abort);
+      else clock(TOO_LATE);
+    };
+    expect(await answer(theirs.client.receive(packet))).toBe(expected);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+  });
+});
+
+describe("the time in the Agreement", () => {
+  const WINDOW = 600_000;
+  /** Accepted 800 seconds after the start, so the window lies inside the validity of the Listing. */
+  async function acceptedLater(sellerClock = NOW + 800_000) {
+    const opened = await talk({ seller: { mayCosign: yes } });
+    opened.at.buyer = NOW + 800_000;
+    // In two steps, because each side waits 900 seconds at most.
+    opened.at.seller = Math.min(sellerClock, NOW + 800_000);
+    await opened.offered();
+    opened.at.seller = sellerClock;
+    await opened.countered();
+    await opened.buyer.client.sendAccept(JOB_ID);
+    await opened.seller.deliver();
+    return opened;
+  }
+
+  test("may be ten minutes from the clock of each side, the same as for a fixed price", async () => {
+    expect(GENERATED_AT_SKEW_MS).toBe(WINDOW);
+    expect(SELLER_KIT_SKEW_MS).toBe(WINDOW);
+    for (const [distance, expected] of [
+      [-WINDOW, "ready"], [WINDOW, "ready"], [-WINDOW - 1, WRONG_TIME], [WINDOW + 1, FAR_FROM_CLOCK],
+    ] as const) {
+      const { buyer: ours, seller: theirs } = await acceptedLater();
+      const generatedAt = NOW + 800_000 + distance;
+      // The hash can't be worked out for a time that is refused, so any hash shows the refusal.
+      const approval = expected === WRONG_TIME
+        ? { generatedAt, approvedAgreementHash: "a".repeat(64) }
+        : approvalOf(await ours.record(), generatedAt);
+      expect(await answer(ours.client.startAgreement(JOB_ID, approval)), `buyer ${distance}`).toBe(expected);
+      if (expected !== WRONG_TIME) {
+        const packet = await proposalOf(theirs, generatedAt);
+        expect(await answer(theirs.client.receive(packet)), `seller ${distance}`).toBe(expected);
+      }
+    }
+  });
+
+  test.each([
+    ["behind", -WINDOW, "ready"],
+    ["ahead", WINDOW, "ready"],
+    ["too far behind", -WINDOW - 1, FAR_FROM_CLOCK],
+    ["too far ahead", WINDOW + 1, WRONG_TIME],
+  ])("is checked by the seller's own clock, here %s", async (_case, distance, expected) => {
+    const { buyer: ours, seller: theirs } = await acceptedLater(NOW + 800_000 + distance);
+    expect(await start(ours, NOW + 800_000)).toBe("ready");
+    expect(await answer(theirs.deliver())).toBe(expected);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(expected === "ready" ? 1 : 0);
+  });
+
+  test("counts from the accept, not from the start of the talk", async () => {
+    const { buyer: ours, clock } = await acceptedLater();
+    clock(NOW + 1_600_000);
+    expect(await start(ours, NOW + 800_000)).toBe(FAR_FROM_CLOCK);
+    const record = await ours.record();
+    expect(agreementOf(record, NOW + 200_000).generatedAt).toBe(NOW + 200_000);
+    expect(() => agreementOf(record, NOW + 199_999)).toThrow("generation time is invalid");
+  });
+
+  test("lies inside the validity of the Listing to the millisecond", async () => {
+    const { buyer: ours } = await agreedTalk();
+    const record = await ours.record();
+    const { notBefore, notAfter } = record.authority.verifiedListing.listing.validity;
+    const at = (awaitingSince: number) => ({ ...record, session: { ...record.session, awaitingSince } });
+    expect(agreementOf(record, notBefore).generatedAt).toBe(notBefore);
+    expect(() => agreementOf(record, notBefore - 1)).toThrow("generation time is invalid");
+    expect(agreementOf(at(notAfter!), notAfter!).generatedAt).toBe(notAfter);
+    expect(() => agreementOf(at(notAfter!), notAfter! + 1)).toThrow("generation time is invalid");
+  });
+});
+
+test("an offer at the agreed price signs nothing", async () => {
+  const { buyer: ours, seller: theirs } = await talk({ seller: { mayCosign: yes } });
+  await ours.client.sendOffer(JOB_ID, proposal("9"));
+  await theirs.deliver();
+  expect(await answer(ours.client.startAgreement(JOB_ID, { generatedAt: NOW, approvedAgreementHash: "a".repeat(64) })))
+    .toBe("rejected: buyer may start agreement only after RFQ acceptance");
+  expect(ours.signAgreement).toHaveBeenCalledTimes(0);
+  expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+});

@@ -4,91 +4,18 @@ import {
   createDurableRfqLifecycleClient,
   createInMemoryDurableRfqLifecycleStore,
   durableRfqLifecycleTransitionViolation,
-  rfqLifecyclePacketId,
   type DurableRfqLifecycleRecord,
   type DurableRfqLifecycleStore,
-  type DurableRfqLifecycleTransport,
-  type InMemoryRfqLifecycleNetwork,
   type NegotiationSignature,
 } from "../../src/negotiate/index.js";
-import {
-  JOB_ID, NOTHING_HAPPENED, NOW,
-  buyer, channelSigner, message, openTalk, proposal, seller,
-  type MessageFields, type Party,
-} from "../support/negotiationTalk.js";
+import { answer, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
+import { JOB_ID, NOTHING_HAPPENED, NOW, buyer, channelSigner, proposal, seller } from "../support/negotiationTalk.js";
 
 const LIMIT = 900_000;
 const LAST_READ = 30_000;
 const HOUR = 3_600_000;
 
-type Fate = "arrives" | "answer lost" | "never arrives" | "refused";
-
-/**
- * An open talk with one clock per side. `fates` says what becomes of the next
- * packets of a side; a packet without one arrives and is confirmed.
- */
-async function talk(options: Parameters<typeof openTalk>[0] = {}) {
-  const at = { buyer: NOW, seller: NOW };
-  const fates: Record<"buyer" | "seller", Fate[]> = { buyer: [], seller: [] };
-  const sent: Record<"buyer" | "seller", string[]> = { buyer: [], seller: [] };
-  let network: InMemoryRfqLifecycleNetwork<NegotiationSignature>;
-  const connection = (role: "buyer" | "seller"): DurableRfqLifecycleTransport<NegotiationSignature> => ({
-    async publish(packet) {
-      const fate = fates[role].shift() ?? "arrives";
-      if (packet.kind === "turn") sent[role].push(packet.message);
-      if (fate === "refused") return { disposition: "rejected", reason: "the other side refused it" };
-      if (fate !== "never arrives") await network.transport.publish(packet);
-      return fate === "arrives"
-        ? { disposition: "acknowledged" }
-        : { disposition: "indeterminate", reason: "no answer" };
-    },
-    reconcile: (packet) => network.transport.reconcile(packet),
-  });
-  const opened = await openTalk({
-    ...options,
-    buyer: { transport: connection("buyer"), nowMs: () => at.buyer, ...options.buyer },
-    seller: { transport: connection("seller"), nowMs: () => at.seller, ...options.seller },
-  });
-  network = opened.network;
-  return {
-    ...opened,
-    at,
-    fates,
-    sent,
-    /** Moves both clocks to `time`. */
-    clock(time: number) { at.buyer = time; at.seller = time; },
-    async offered(amount = "8") {
-      await opened.buyer.client.sendOffer(JOB_ID, proposal(amount));
-      await opened.seller.deliver();
-    },
-    async countered(amount = "9") {
-      await opened.seller.client.sendCounter(JOB_ID, proposal(amount));
-      await opened.buyer.deliver();
-    },
-  };
-}
-
-type Side = Awaited<ReturnType<typeof talk>>["buyer"];
-
-const status = async ({ client }: Side) => {
-  const read = await client.getStatus(JOB_ID);
-  return read.status === "ok" ? read.record.session.status : read.status;
-};
 const numbers = async (side: Side) => (await side.record()).transcript.map(({ sequence }) => sequence);
-const answer = async (result: Promise<{ status: string; code?: string; reason?: string }>) => {
-  const { status: result_, code, reason } = await result;
-  return code?.replace("negotiation.", "") ?? (result_ === "ready" ? result_ : `${result_}: ${reason}`);
-};
-
-/** A packet of the other side that its own client would not send. */
-function packetOf(channelId: string, author: Party, type: string, sequence: number, fields: MessageFields) {
-  const packet = {
-    packetVersion: "1" as const, kind: "turn" as const, jobId: JOB_ID, channelId,
-    sender: author.claim, recipient: author === buyer ? seller.claim : buyer.claim,
-    message: Buffer.from(message(channelId, author, type, sequence, fields)).toString("base64url"),
-  };
-  return { ...packet, packetId: rfqLifecyclePacketId(packet) };
-}
 
 describe("the time limit", () => {
   test("ends a talk without any message, on each side by its own clock", async () => {

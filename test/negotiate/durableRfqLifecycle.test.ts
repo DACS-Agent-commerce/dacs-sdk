@@ -27,6 +27,7 @@ import {
   type VerifiedListingInput,
 } from "../../src/index.js";
 import type { NegotiationDraft, NegotiationSignature } from "../../src/negotiate/index.js";
+import { approvalOf } from "../support/negotiationApproval.js";
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
@@ -193,6 +194,7 @@ function clients(
     signChannelMessage: channelSigner(SELLER, sellerKeys.privateKey),
     agreementSigner: agreementSigner(SELLER, sellerKeys.privateKey),
     verifyAgreementContribution: verifyAgreement,
+    mayCosign: () => true,
     nowMs,
   });
   return { buyerClient, sellerClient };
@@ -208,6 +210,12 @@ async function deliver(
   const result = await client.receive(packet);
   expect(result.status).toBe("ready");
   return { packet, result };
+}
+
+async function approval(client: DurableRfqLifecycleClient<NegotiationSignature>) {
+  const loaded = await client.getStatus(JOB_ID);
+  if (loaded.status !== "ok") throw new Error(loaded.status);
+  return approvalOf(loaded.record, NOW);
 }
 
 describe("durable two-agent RFQ lifecycle", () => {
@@ -293,9 +301,9 @@ describe("durable two-agent RFQ lifecycle", () => {
     });
     await deliver(network, SELLER, sellerClient);
 
-    await expect(buyerClient.startAgreement(JOB_ID)).resolves.toMatchObject({
-      status: "ready",
-    });
+    await expect(
+      buyerClient.startAgreement(JOB_ID, await approval(buyerClient)),
+    ).resolves.toMatchObject({ status: "ready" });
     await deliver(network, SELLER, sellerClient);
     await deliver(network, BUYER, buyerClient);
 
@@ -595,7 +603,7 @@ describe("durable two-agent RFQ lifecycle", () => {
     await deliver(network, SELLER, sellerClient);
     await sellerClient.sendAccept(JOB_ID);
     await deliver(network, BUYER, buyerClient);
-    await buyerClient.startAgreement(JOB_ID);
+    await buyerClient.startAgreement(JOB_ID, await approval(buyerClient));
     const original = network.take(SELLER);
     if (original?.kind !== "agreement-proposal") {
       throw new Error("expected agreement proposal");

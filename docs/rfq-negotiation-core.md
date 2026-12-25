@@ -202,19 +202,53 @@ await buyerRfq.open({
 await buyerRfq.sendOffer(jobId, proposal);
 await buyerRfq.receive(authenticatedCounterpartyPacket);
 await buyerRfq.sendAccept(jobId);
-await buyerRfq.startAgreement(jobId);
+
+// Work out the finished Agreement, show it, and go on only after the buyer's yes.
+const generatedAt = trustedClock();
+const agreement = deriveRfqAgreement({
+  ...saved.record.authority,
+  session: saved.record.session,
+  generatedAt,
+});
+await buyerRfq.startAgreement(jobId, {
+  generatedAt,
+  approvedAgreementHash: contentHash(agreement),
+});
 
 // Call this after restart, before creating any new outbound effect.
 await buyerRfq.resumeOutbox(jobId);
 ```
 
-The seller uses the same factory with `role: "seller"`, its own store and its
-own signers. Receiving the buyer's valid Agreement proposal re-derives the
-expected draft from the seller's accepted checkpoint, rejects substituted
-terms, creates only the seller contribution, verifies both signatures, and
-returns that detached contribution. Both roles end with the same finalized
-Agreement; the buyer-side orchestrator then passes it and the exact accepted
-checkpoint to `commitRfqAgreement()`.
+`saved` is the result of `getStatus()` after the accept. An accept signs no
+Agreement. `startAgreement()` works it out from the saved talk and
+`generatedAt`, and signs it only if its content hash is
+`approvedAgreementHash`. Otherwise the result is
+`negotiation.agreement_not_approved` and the signer isn't called. No message,
+repeat or restart makes this signature.
+
+The seller uses the same factory with `role: "seller"`, its own store, its own
+signers and `mayCosign(agreed)`, the seller's own decision to sign at the agreed
+price. For the buyer's Agreement proposal the client goes in this order:
+
+1. It works out the expected Agreement from the seller's own accepted checkpoint
+   and rejects other terms.
+2. It checks the buyer's signature.
+3. It asks `mayCosign`. Without this function, or with any answer but `true`,
+   nothing is signed, saved or sent and the result is `indeterminate`. Hand the
+   same proposal to `receive()` again once a person has decided.
+4. It signs, checks both signatures, saves its contribution and sends it.
+
+A negotiation has one Agreement: another proposal gets
+`negotiation.talk_accepted`. Each side reads the talk and its time again after
+its signature. If the talk has ended meanwhile, the signature is neither saved
+nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
+
+`generatedAt` comes from the buyer's clock. It may be 10 minutes away from the
+clock of the side that checks it, either way, and 10 minutes before the accept
+was saved there. The validity of the Listing is exact.
+
+Both roles end with the same finalized Agreement; the buyer-side orchestrator
+then passes it and the exact accepted checkpoint to `commitRfqAgreement()`.
 
 For a single-host production process, create the role-local authenticated
 filesystem store before constructing the lifecycle client:
