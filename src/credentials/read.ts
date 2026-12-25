@@ -51,8 +51,8 @@ export interface CredentialReadInput {
   /** This purchase's saved answer when only passes that have run out are to be read. Null at the check. */
   readonly earlier: CredentialRead | null;
   readonly evaluatedAt: number;
-  /** Whether this party accepts `in-code` recipes when a domain is demanded (GOV-3). Defaults to true. */
-  readonly acceptInCode?: boolean;
+  /** Whether this party accepts `in-code` recipes when a domain is demanded (GOV-3). */
+  readonly acceptInCode: boolean;
 }
 
 export interface CredentialReadDeps {
@@ -126,8 +126,8 @@ function assertValidInput(input: CredentialReadInput, deps: CredentialReadDeps):
   if (input.requiredDomainMethod !== null && (typeof input.requiredDomainMethod !== "string" || input.requiredDomainMethod.length === 0)) {
     throw new TypeError("requiredDomainMethod must be a non-empty string or null");
   }
-  if (input.acceptInCode !== undefined && typeof input.acceptInCode !== "boolean") {
-    throw new TypeError("acceptInCode must be a boolean when provided");
+  if (typeof input.acceptInCode !== "boolean") {
+    throw new TypeError("acceptInCode must be a boolean");
   }
   if (!isRecord(input.limits) || nodeTypes.isProxy(input.limits) || !isPositiveSafeInt(input.limits.domain) || !isPositiveSafeInt(input.limits.lei)) {
     throw new TypeError("limits must contain positive safe integer seconds");
@@ -470,7 +470,7 @@ export async function readCredentials(
   }
 
   const demanded = input.requiredDomainMethod !== null;
-  const acceptInCode = input.acceptInCode ?? true;
+  const acceptInCode = input.acceptInCode;
   const rules = rulesFromRecipe(deps.domainRecipe);
   const recipe = deps.domainRecipe.recipe;
   const recipeWindowValid =

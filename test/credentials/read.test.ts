@@ -263,6 +263,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -304,6 +305,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -335,6 +337,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         listedLinks: async () => ({
@@ -373,6 +376,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => {
@@ -394,6 +398,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => ({
@@ -425,6 +430,7 @@ describe("readCredentials", () => {
         limits: { domain: 365 * DAY_SEC, lei: 365 * DAY_SEC },
         earlier: null,
         evaluatedAt: exactLimit,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -442,6 +448,7 @@ describe("readCredentials", () => {
         limits: { domain: 365 * DAY_SEC, lei: 365 * DAY_SEC },
         earlier: null,
         evaluatedAt: exactLimit + 1,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -470,8 +477,8 @@ describe("readCredentials", () => {
     };
 
     const badSig = await signRecipeWith(other);
-    const cases: Array<{ recipe: DomainRecipe; acceptInCode?: boolean }> = [
-      { recipe: liveRecipe(signer.hex, { signedBy: null }) },
+    const cases: Array<{ recipe: DomainRecipe; acceptInCode: boolean }> = [
+      { recipe: liveRecipe(signer.hex, { signedBy: null }), acceptInCode: true },
       {
         recipe: {
           ...inCodeDomainRecipe({
@@ -480,6 +487,7 @@ describe("readCredentials", () => {
           }),
           recipe: { ...IN_CODE_RECIPES.domain, availability: "live" },
         },
+        acceptInCode: true,
       },
       {
         recipe: {
@@ -489,8 +497,9 @@ describe("readCredentials", () => {
           }),
           recipe: { ...IN_CODE_RECIPES.domain, availability: "live" },
         },
+        acceptInCode: true,
       },
-      { recipe: liveRecipe(signer.hex, {}, { availability: "disabled" }) },
+      { recipe: liveRecipe(signer.hex, {}, { availability: "disabled" }), acceptInCode: true },
       { recipe: liveRecipe(signer.hex), acceptInCode: false },
     ];
 
@@ -505,7 +514,7 @@ describe("readCredentials", () => {
           limits: DEFAULT_LIMITS,
           earlier: null,
           evaluatedAt: LINK_AT + DAY_MS,
-          ...(entry.acceptInCode !== undefined ? { acceptInCode: entry.acceptInCode } : {}),
+          acceptInCode: entry.acceptInCode,
         },
         defaultDeps({ provenLink, domainRecipe: entry.recipe }),
       );
@@ -526,6 +535,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({ provenLink, domainRecipe: goodRecipe }),
     );
@@ -547,6 +557,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({ provenLink, domainRecipe: inCodeDomainRecipe(null) }),
     );
@@ -587,6 +598,7 @@ describe("readCredentials", () => {
           limits: DEFAULT_LIMITS,
           earlier: null,
           evaluatedAt: LINK_AT + DAY_MS,
+          acceptInCode: true,
         },
         defaultDeps({ listedLinks }),
       );
@@ -621,6 +633,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         listedLinks: async () => ({
@@ -649,6 +662,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -673,6 +687,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta),
@@ -698,6 +713,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps(),
     );
@@ -730,6 +746,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({ provenLink }),
     );
@@ -745,6 +762,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: first.read,
         evaluatedAt: LINK_AT + DAY_MS + 1_000,
+        acceptInCode: true,
       },
       defaultDeps({ provenLink }),
     );
@@ -765,6 +783,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: tampered,
         evaluatedAt: LINK_AT + DAY_MS + 2_000,
+        acceptInCode: true,
       },
       defaultDeps({ provenLink }),
     );
@@ -807,6 +826,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 10 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta1),
@@ -824,6 +844,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 40 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -864,6 +885,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 80 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         provenLink: async () => authenticatedResolution(owner, meta1),
@@ -884,6 +906,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 70 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -909,6 +932,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 91 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -942,6 +966,7 @@ describe("readCredentials", () => {
           limits: DEFAULT_LIMITS,
           earlier: null,
           evaluatedAt: LINK_AT + 40 * DAY_MS,
+          acceptInCode: true,
           ...overrideInput,
         },
         defaultDeps({
@@ -969,6 +994,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 40 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -996,6 +1022,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 40 * DAY_MS,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => withResult,
@@ -1057,6 +1084,7 @@ describe("readCredentials", () => {
           limits: DEFAULT_LIMITS,
           earlier: null,
           evaluatedAt: LINK_AT + 91 * DAY_MS,
+          acceptInCode: true,
         },
         defaultDeps({ savedPass: () => savedPass, provenLink: c.provenLink }),
       );
@@ -1077,6 +1105,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: LINK_AT + 90 * DAY_MS - 3_600_000,
+        acceptInCode: true,
       },
       defaultDeps({ savedPass: () => savedPass }),
     );
@@ -1092,6 +1121,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: atCheck.read,
         evaluatedAt: payAt,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -1117,6 +1147,7 @@ describe("readCredentials", () => {
         limits: DEFAULT_LIMITS,
         earlier: null,
         evaluatedAt: savedPass.fetchedAt - 1,
+        acceptInCode: true,
       },
       defaultDeps({
         savedPass: () => savedPass,
@@ -1177,6 +1208,7 @@ describe("readCredentials", () => {
           limits: DEFAULT_LIMITS,
           earlier: null,
           evaluatedAt: LINK_AT,
+          acceptInCode: true,
         },
         defaultDeps(),
       ),
@@ -1192,7 +1224,39 @@ describe("readCredentials", () => {
           limits: { domain: 0, lei: 60 },
           earlier: null,
           evaluatedAt: LINK_AT,
+          acceptInCode: true,
         },
+        defaultDeps(),
+      ),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      readCredentials(
+        {
+          jobId: "job-missing-accept",
+          checkedBy: CHECKER_DID,
+          bundle,
+          signedBy: owner.hex,
+          requiredDomainMethod: null,
+          limits: DEFAULT_LIMITS,
+          earlier: null,
+          evaluatedAt: LINK_AT,
+        } as unknown as Parameters<typeof readCredentials>[0],
+        defaultDeps(),
+      ),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      readCredentials(
+        {
+          jobId: "job-nonbool-accept",
+          checkedBy: CHECKER_DID,
+          bundle,
+          signedBy: owner.hex,
+          requiredDomainMethod: null,
+          limits: DEFAULT_LIMITS,
+          earlier: null,
+          evaluatedAt: LINK_AT,
+          acceptInCode: "yes",
+        } as unknown as Parameters<typeof readCredentials>[0],
         defaultDeps(),
       ),
     ).rejects.toThrow(TypeError);
