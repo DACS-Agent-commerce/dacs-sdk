@@ -78,6 +78,7 @@ interface Difference {
   readonly name: string;
   readonly today: Today;
   readonly next: Next;
+  readonly why?: string;
 }
 
 interface SavedError {
@@ -252,7 +253,14 @@ const makeTx = (
 const OUR_CREATE_TX = makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100);
 const OLDER_CREATE_TX = makeTx(OLDER_TX_HASH, "CREATE_STORAGE_PROGRAM", OTHER_DATA, 99, { nonce: 6 });
 const OTHER_UPDATE_TX = makeTx(OTHER_TX_HASH, "WRITE_STORAGE", OTHER_DATA, 102, { nonce: 8 });
-const INVENTED_SIGNATURES = { signatures: ["validator-test-signature"] };
+const INVENTED_SIGNATURES = {
+  signatures: Object.fromEntries(
+    VALIDATORS.map((validator, index) => [
+      validator.identity,
+      `${(index + 1).toString(16).padStart(2, "0").repeat(63)}00`,
+    ]),
+  ),
+};
 const EMPTY_SIGNATURES = { signatures: {} };
 
 const GOOD_STORAGE_READ = {
@@ -366,7 +374,6 @@ function buildCases(): readonly SavedAnswers[] {
     lastModifiedByTx: OTHER_TX_HASH,
     txsFor: (height) => height === 100 ? [TX_HASH] : height === 102 ? [OTHER_TX_HASH] : [],
   });
-  const absentChain = buildGoodChain({ absenceLabel: "example" });
   const trulyAbsentChain = buildGoodChain({
     tree: makeTree(WRITER, [{ label: "other", value: DATA }]),
     absenceLabel: "example",
@@ -471,7 +478,7 @@ function buildCases(): readonly SavedAnswers[] {
     {
       name: "stored record from another owner",
       storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, owner: OTHER_WRITER } },
-      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { from: OTHER_WRITER }) },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(findBlock(otherOwnerChain, 100)) },
       nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
       raw: otherOwnerChain.raw,
@@ -518,11 +525,11 @@ function buildCases(): readonly SavedAnswers[] {
       name: "record not found",
       storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
-      blocks: { 100: rpcBlockFromFixture(findBlock(absentChain, 100)) },
+      blocks: { 100: rpcBlockFromFixture(findBlock(trulyAbsentChain, 100)) },
       nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-      raw: absentChain.raw,
-      trust: absentChain.trust,
-      clock: absentChain.input.clock!,
+      raw: trulyAbsentChain.raw,
+      trust: trulyAbsentChain.trust,
+      clock: trulyAbsentChain.input.clock!,
     },
     {
       name: "node answers 500 to every read",
@@ -587,13 +594,97 @@ function buildCases(): readonly SavedAnswers[] {
 const CASES: readonly SavedAnswers[] = buildCases();
 
 // Named differences permitted between the existing receipt reader and whatWriteDid.
-const FINISH_ALLOWED_DIFFERENCES: readonly Difference[] = [
-  { name: "good create, validation_data with an invented signature", today: "receipt", next: "unknown" },
-  { name: "good create, empty signature list", today: "receipt", next: "unknown" },
-  { name: "last changed by another write, with other content", today: "refused", next: "done" },
-  { name: "record not found", today: "no receipt", next: "done" },
-  { name: "good create, final result rule active", today: "receipt", next: "included" },
+const FINISH_ALLOWED_DIFFERENCES: readonly (Difference & { readonly why: string })[] = [
+  {
+    name: "good create, validation_data with an invented signature",
+    today: "receipt",
+    next: "unknown",
+    why: "The existing receipt reader does not verify validator Ed25519 signatures; whatWriteDid rejects invented signatures as evidence-contradictory.",
+  },
+  {
+    name: "good create, empty signature list",
+    today: "receipt",
+    next: "unknown",
+    why: "The existing receipt reader accepts an empty signature map; whatWriteDid requires a quorum of verified validator signatures.",
+  },
+  {
+    name: "row failed, status included, record names this write",
+    today: "refused",
+    next: "unknown",
+    why: "Both decline to confirm the write; whatWriteDid reports unknown with evidence-contradictory because the failed row and record disagree.",
+  },
+  {
+    name: "row missing",
+    today: "refused",
+    next: "included",
+    why: "Both decline to confirm the write; whatWriteDid reports the transaction as included with outcome not-known because the transaction row is absent.",
+  },
+  {
+    name: "stored record from another owner",
+    today: "refused",
+    next: "unknown",
+    why: "Both decline to confirm the write; whatWriteDid reports unknown with address-invalid because the stored record names a different owner.",
+  },
+  {
+    name: "stored record with other content",
+    today: "refused",
+    next: "unknown",
+    why: "Both decline to confirm the write; whatWriteDid reports unknown with execution-mismatch because the stored content hash differs.",
+  },
+  {
+    name: "last changed by another write, with other content",
+    today: "refused",
+    next: "done",
+    why: "The existing receipt reader refuses when a later write changed the record; whatWriteDid reports the confirmed write as done without verifying it as the current record.",
+  },
+  {
+    name: "record not found",
+    today: "no receipt",
+    next: "done",
+    why: "The existing receipt reader returns no receipt when the record is absent; whatWriteDid reports the confirmed write as done without verifying a current record.",
+  },
+  {
+    name: "node answers 500 to every read",
+    today: "refused",
+    next: "unknown",
+    why: "Both decline to confirm the write; whatWriteDid reports unknown with evidence-unavailable when reads fail.",
+  },
+  {
+    name: "row failed, status included, record absent",
+    today: "no receipt",
+    next: "included",
+    why: "Both decline to confirm the write; whatWriteDid reports included with ran failed and reason execution-failed.",
+  },
+  {
+    name: "row failed, status included, older record unchanged",
+    today: "refused",
+    next: "included",
+    why: "Both decline to confirm the write; whatWriteDid reports included with ran failed and reason execution-failed.",
+  },
+  {
+    name: "good create, final result rule active",
+    today: "receipt",
+    next: "included",
+    why: "The existing receipt reader does not check the final-result activation rule; whatWriteDid keeps the write at included while that rule is active.",
+  },
 ];
+
+const EXPECTED_STATEMENTS: Readonly<Record<string, WriteStatement>> = {
+  "good create, good proof": { did: "stored", block: 100 },
+  "good create, validation_data with an invented signature": { did: "unknown", reason: "evidence-contradictory" },
+  "good create, empty signature list": { did: "unknown", reason: "proof-unverified" },
+  "good create, state read some blocks later": { did: "stored", block: 100 },
+  "row failed, status included, record names this write": { did: "unknown", reason: "evidence-contradictory" },
+  "row missing": { did: "included", ran: "not-known", block: 100, reason: "receipt-not-final" },
+  "stored record from another owner": { did: "unknown", reason: "address-invalid" },
+  "stored record with other content": { did: "unknown", reason: "execution-mismatch" },
+  "last changed by another write, with other content": { did: "done", block: 100, reason: "receipt-not-final" },
+  "record not found": { did: "done", block: 100, reason: "receipt-not-final" },
+  "node answers 500 to every read": { did: "unknown", reason: "evidence-unavailable" },
+  "row failed, status included, record absent": { did: "included", ran: "failed", block: 100, reason: "execution-failed" },
+  "row failed, status included, older record unchanged": { did: "included", ran: "failed", block: 100, reason: "execution-failed" },
+  "good create, final result rule active": { did: "included", ran: "not-known", block: 100, reason: "receipt-not-final" },
+};
 
 function digestSaved(answers: SavedAnswers): string {
   return sha256Text(canonicalize(answers));
@@ -604,10 +695,6 @@ function isAllowedPair(diff: Difference, listed: readonly Difference[]): boolean
     return false;
   }
   if (diff.today === "receipt" && diff.next === "stored") return true;
-  if ((diff.today === "no receipt" || diff.today === "refused") &&
-      (diff.next === "unknown" || diff.next === "included")) {
-    return true;
-  }
   return listed.some((entry) =>
     entry.name === diff.name && entry.today === diff.today && entry.next === diff.next);
 }
@@ -1274,22 +1361,13 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
       expect(CASES).toHaveLength(14);
       expect(found).toHaveLength(14);
       expect(found.map((entry) => entry.name)).toEqual(CASES.map((entry) => entry.name));
-      expect(statements.get("row failed, status included, record names this write"))
-        .toEqual({ did: "unknown", reason: "evidence-contradictory" });
-      expect(statements.get("row failed, status included, record absent"))
-        .toEqual({ did: "included", ran: "failed", block: 100, reason: "execution-failed" });
-      expect(statements.get("row failed, status included, older record unchanged"))
-        .toEqual({ did: "included", ran: "failed", block: 100, reason: "execution-failed" });
-      expect(statements.get("good create, final result rule active"))
-        .toEqual({ did: "included", ran: "not-known", block: 100, reason: "receipt-not-final" });
-      expect(found.find((entry) => entry.name === "row failed, status included, record names this write"))
-        .toEqual({ name: "row failed, status included, record names this write", today: "refused", next: "unknown" });
-      expect(found.find((entry) => entry.name === "row failed, status included, record absent"))
-        .toEqual({ name: "row failed, status included, record absent", today: "no receipt", next: "included" });
-      expect(found.find((entry) => entry.name === "row failed, status included, older record unchanged"))
-        .toEqual({ name: "row failed, status included, older record unchanged", today: "refused", next: "included" });
-      expect(found.find((entry) => entry.name === "good create, final result rule active"))
-        .toEqual({ name: "good create, final result rule active", today: "receipt", next: "included" });
+      expect(Object.keys(EXPECTED_STATEMENTS)).toEqual(CASES.map((entry) => entry.name));
+      for (const answers of CASES) {
+        expect(statements.get(answers.name), answers.name).toEqual(EXPECTED_STATEMENTS[answers.name]);
+      }
+      for (const entry of FINISH_ALLOWED_DIFFERENCES) {
+        expect(entry.why.trim().length, entry.name).toBeGreaterThan(0);
+      }
       const extra = unexpected(found, FINISH_ALLOWED_DIFFERENCES);
       expect(extra.map(formatDifference)).toEqual([]);
       const gone = missingListed(found, FINISH_ALLOWED_DIFFERENCES);
