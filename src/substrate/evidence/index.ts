@@ -4,7 +4,7 @@ export type { StorageEntryResult } from "./storageProof.js";
 export type { CheckedBlock, RawBlock } from "./history.js";
 export { checkedBlocks, measureAndCheckWriteCapacity, stateFactsFromRaw, verifyStateEvidence } from "./state.js";
 export type { RawStateProofBundle, StateFacts } from "./state.js";
-export { expectedOwnWrite, expectedPeerWrite, provenOtherRecord, whatWriteDid } from "./receipt.js";
+export { MAX_WRITE_PROOF_AGE_MS, expectedOwnWrite, expectedPeerWrite, provenOtherRecord, whatWriteDid } from "./receipt.js";
 export type { SentWrite, WriteEvidence, WriteFacts, WriteStatement, WriteTerms } from "./receipt.js";
 export { RELEASE_BLOCKS, catchUp, startFor } from "./start.js";
 export type { CatchUp, KnownBlock } from "./start.js";

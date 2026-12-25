@@ -217,10 +217,11 @@ describe("evidence state verification", () => {
       verifyStorageEntry: (entry: unknown, options: unknown) => { status: string };
       verifyStateEvidence: (input: unknown, raw: unknown, trust: unknown) => Promise<{ verdict: string }>;
     } & Pick<typeof import("../../src/substrate/evidence/index.js"),
-      "expectedOwnWrite" | "expectedPeerWrite" | "provenOtherRecord" | "whatWriteDid">;
+      "MAX_WRITE_PROOF_AGE_MS" | "expectedOwnWrite" | "expectedPeerWrite" | "provenOtherRecord" | "whatWriteDid">;
     const inVm = <T>(value: T): T => runInContext(`JSON.parse(${JSON.stringify(JSON.stringify(value))})`, context) as T;
 
     expect(chunk.code).not.toMatch(/\bBuffer\.from\b|\bBuffer\.alloc\b|\bBuffer\.concat\b|\bBuffer\.byteLength\b/);
+    expect(lib.MAX_WRITE_PROOF_AGE_MS).toBe(1_800_000);
 
     const vec = loadStoredVector("membership-sibling");
     const storedRoot = (JSON.parse(vec.anchor.contentBytes) as { native_tables_hashes: { native_storage_programs: string } })
