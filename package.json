@@ -107,6 +107,10 @@
     "./ingress/v1": {
       "types": "./dist/ingress/v1/index.d.ts",
       "import": "./dist/ingress/v1/index.js"
+    },
+    "./evidence": {
+      "types": "./dist/substrate/evidence/index.d.ts",
+      "import": "./dist/substrate/evidence/index.js"
     }
   },
   "bin": {

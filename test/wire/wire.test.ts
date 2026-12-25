@@ -359,7 +359,7 @@ describe("package export", () => {
     expect(pkg.exports["./wire"]).toEqual({ types: "./dist/wire/index.d.ts", import: "./dist/wire/index.js" });
     expect(pkg.exports["./wire/node-endpoint"]).toEqual({ types: "./dist/wire/node-endpoint.d.ts", import: "./dist/wire/node-endpoint.js" });
     expect(pkg.exports["./rig"]).toEqual({ types: "./dist/wire/rig.d.ts", import: "./dist/wire/rig.js" });
-    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard", "./ingress/v1"]);
+    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard", "./ingress/v1", "./evidence"]);
   });
 
   it("ships no approval injection: approval.ts holds only the frozen approval list, and only profile.ts reads it", () => {

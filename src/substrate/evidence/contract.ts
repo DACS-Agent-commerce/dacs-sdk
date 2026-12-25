@@ -3,6 +3,7 @@ import { isDemosChainId } from "../../canonical/demosChainId.js";
 import { sha256Hex } from "../../canonical/hash.js";
 import { canonicalDemosAgentPublicKey } from "../../identity/demos.js";
 import { deepFreeze } from "../../internal/deepFreeze.js";
+import { bytesToHex } from "../../internal/hexBytes.js";
 import { isRecord } from "../../internal/isRecord.js";
 import { isCanonicalJobId } from "../../negotiate/jobId.js";
 import type { ExpectedDemosChainIdentity } from "../SubstrateAdapter.js";
@@ -131,7 +132,7 @@ function ownerHex(owner: string): string | null {
   const plain = /^(?:0x)?([0-9a-f]{64})$/i.exec(owner);
   if (plain) return plain[1]!.toLowerCase();
   const key = canonicalDemosAgentPublicKey(owner);
-  const hex = key === null ? null : Buffer.from(key).toString("hex");
+  const hex = key === null ? null : bytesToHex(key);
   // A reference with parameters isn't the plain name of an account.
   return owner === `did:demos:agent:${hex}` ? hex : null;
 }

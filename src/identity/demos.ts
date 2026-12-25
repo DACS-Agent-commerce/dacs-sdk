@@ -1,4 +1,5 @@
 import { DacsError } from "../errors.js";
+import { bytesToHex, hexBytes } from "../internal/hexBytes.js";
 import { parseCanonicalClaimReference } from "./claimReference.js";
 
 const DEMOS_AGENT_IDENTIFIER = /^demos:agent:([0-9a-f]{64})$/;
@@ -34,7 +35,7 @@ function parseDemosAgent(
   return {
     canonicalReference: parsed.reference,
     canonicalIdentity: `did:${parsed.identity.identifier}`,
-    publicKey: Uint8Array.from(Buffer.from(match[1]!, "hex")),
+    publicKey: hexBytes(match[1]!),
   };
 }
 
@@ -47,7 +48,7 @@ function parseDemosAgent(
 export function demosAgentClaimRef(publicKey: Uint8Array | string): string {
   const hex = typeof publicKey === "string"
     ? publicKey.replace(/^0x/i, "")
-    : Buffer.from(publicKey).toString("hex");
+    : bytesToHex(publicKey);
   if (!/^[0-9a-fA-F]{64}$/.test(hex)) {
     throw new DacsError("Demos agent public key must be exactly 32 bytes", {
       code: "identity.agent_public_key_invalid",

@@ -3,22 +3,10 @@
 import { createPublicKey, type KeyObject, verify as nodeVerify } from "node:crypto";
 
 import { DacsError } from "../errors.js";
+import { isStrictEd25519Input } from "./ed25519Strict.js";
 
 // DER framing that turns a raw 32-byte Ed25519 public key into a KeyObject.
 const SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
-const FIELD_PRIME = (1n << 255n) - 19n;
-const GROUP_ORDER = (1n << 252n) + 27742317777372353535851937790883648493n;
-const SMALL_ORDER_Y = new Set([
-  0n, 1n, FIELD_PRIME - 1n,
-  2707385501144840649318225287225658788936804267575313519463743609750303402022n,
-  FIELD_PRIME - 2707385501144840649318225287225658788936804267575313519463743609750303402022n,
-]);
-
-function littleEndianInteger(bytes: Uint8Array): bigint {
-  let value = 0n;
-  for (let i = bytes.length - 1; i >= 0; i--) value = (value << 8n) | BigInt(bytes[i]!);
-  return value;
-}
 
 /**
  * Build an Ed25519 public key from its raw 32 bytes. Any other length throws a
@@ -50,8 +38,6 @@ export function ed25519Verify(
   publicKey: KeyObject,
 ): boolean {
   const key = publicKey.type === "private" ? createPublicKey(publicKey) : publicKey;
-  if (signature.length !== 64 || littleEndianInteger(signature.subarray(32)) >= GROUP_ORDER) return false;
-  const y = littleEndianInteger(rawPublicKey(key)) & ((1n << 255n) - 1n);
-  if (y >= FIELD_PRIME || SMALL_ORDER_Y.has(y)) return false;
+  if (!isStrictEd25519Input(rawPublicKey(key), signature)) return false;
   return nodeVerify(null, message, key, signature);
 }
