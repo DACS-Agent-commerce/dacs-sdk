@@ -166,6 +166,8 @@ caseTest("completed-purchase", () => withHarness({}, async h => {
     [true, "CompositeVerificationRecord", "seller-record-missing", "approve"], [true, "CompositeVerificationRecord", "seller-record-missing", "approve"],
     [true, "FinalityCommitmentRecord", "cancellation-unknown", "approve"]]);
   assert.ok(kit.signer().signatures > 0 && client.signer().signatures >= h.asked().length, "a signer was not used");
+  // The seller's two check records, its commitment and its two delivery writes; the buyer's Agreement and payment.
+  assert.deepEqual(h.signed(), [["kit", 5], ["client", 2]]);
   // The seller answers only for its public host.
   const other = await fetch(kit.report.url + "/ready", { redirect: "error" });
   assert.equal(other.status, 421);

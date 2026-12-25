@@ -86,12 +86,13 @@ export function assertHoldDecisions() {
     { asked: { artifactKind: "SettlementEvidence" } }, { asked: { jobId: "K" } }, { jobs: [] }, { ledger: [] }, { answered: ["a"] }]) assert.equal(decide(change), "decline", JSON.stringify(change));
 }
 
-/** Runs the buyer against a seller whose first write cannot pass. Nothing may reach the node. Returns the seller's signature count and what both said. */
+/** Runs the buyer against a seller whose first write cannot pass. No transaction may be signed or reach the node. Returns the seller's signature count and what both said. */
 export async function firstWriteRefused(h, options) {
   const kit = await h.startKit(options), result = await h.runClient(), { transmissions } = await h.node.state();
   assert.notEqual(result.exitCode, 0, h.describe(result));
   assert.deepEqual({ transmissions, history: await h.history() }, { transmissions: 0, history: [] });
   const ended = await kit.stop();
+  assert.deepEqual(h.signed(), [["kit", 0], ["client", 0]], "a transaction was signed");
   return { signatures: kit.signer().signatures, answers: h.sellerAsked().map(ask => ask.decision), outcome: sellerLedger(h.dataDirectory).at(-1).reason,
     writerCause: /"writerCause":"([a-z]+)"/.exec(ended.stdout + ended.stderr)?.[1] };
 }

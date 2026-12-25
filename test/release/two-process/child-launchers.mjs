@@ -192,6 +192,8 @@ export async function withHarness({ edits = [], answer = () => true, decideHold,
     const h = {
       env, node, parties, jobs, control, dataDirectory, buyerStore: buyer.durableStoreDir, input: buyer.input, buyerConfig: buyer.configPath, kitInput, directory, passphraseFd, channel, describe, asked,
       sellerAsked: holds.asked, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, history: async () => node.history(),
+      /** Each launch so far, in order, with the number of transactions that process signed itself: null when its counter never reported. */
+      signed: () => children.map(child => [child.name, child.signer()?.transactions ?? null]),
       /** Starts the seller and waits until it listens. With `listen: false` it returns at once. `config` replaces members of its input. */
       async startKit({ holdDelivery = false, pauseAt, listen = true, guard = "testnet-tp1", seam = true, trust = true, config = {} } = {}) {
         const kitConfig = join(directory, "kit-" + (launches + 1) + ".json");

@@ -30,6 +30,12 @@ async function assertPurchase(h, counts, requests = REQUESTS.length) {
   return history;
 }
 
+/**
+ * Compares the transactions each launch signed itself, in the order of the launches. The seller signs three writes before the payment
+ * and two after it, the buyer its Agreement and its payment. A process started again signs only what was not signed before it.
+ */
+const assertSigned = (h, ...expected) => assert.deepEqual(h.signed(), expected);
+
 /** Waits until the node has executed the write of `key` and keeps its acknowledgement back. */
 const executed = (h, key, child) => Promise.race([h.node.held(key), child.finished.then(result => { throw Error("child_ended_before:" + key + " " + h.describe(result)); })]);
 /** Lets the write of `key` pass, so that the wait for the next stop point starts there. */
@@ -111,6 +117,7 @@ caseTest("commitment-cut", () => withHarness({}, async h => {
   for (const name of journal) renameSync(join(h.dataDirectory, name), join(kept, name));
   assert.equal((await refusedStart(h)).code, "seller_capability_unavailable");
   await assertPurchase(h, beforePayment, BEFORE_PAYMENT);
+  assertSigned(h, ["kit", 3], ["client", 1], ["kit", 0], ["kit", 0], ["kit", 0]);
 }));
 
 caseTest("agreement-answer-cuts", () => withHarness({}, async h => {
@@ -130,6 +137,7 @@ caseTest("agreement-answer-cuts", () => withHarness({}, async h => {
   assert.deepEqual(await assertPurchase(h, everyEffectOnce), history);
   assert.deepEqual(h.control.deliveries, [answer, answer]);
   assert.equal((await kit.stop()).exitCode, 0);
+  assertSigned(h, ["kit", 5], ["client", 1], ["client", 0], ["client", 1], ["client", 0]);
 }));
 
 caseTest("payment-delivery-cuts", () => withHarness({}, async h => {
@@ -150,6 +158,7 @@ caseTest("payment-delivery-cuts", () => withHarness({}, async h => {
   assert.deepEqual(hashesOf(await assertPurchase(h, everyEffectOnce), h.parties, "payment"), paid);
   assert.deepEqual(h.control.deliveries, [answer]);
   assertRestartOpened(await secondKit.stop());
+  assertSigned(h, ["kit", 5], ["client", 2], ["client", 0], ["kit", 0], ["client", 0]);
 }));
 
 caseTest("dispatch-cut", () => withHarness({}, async h => {
@@ -166,6 +175,7 @@ caseTest("dispatch-cut", () => withHarness({}, async h => {
     await assertPurchase(h, beforePayment);
   }
   assertSamePurchase(results);
+  assertSigned(h, ["kit", 3], ["client", 2], ["client", 0], ["client", 0]);
 }));
 
 caseTest("unknown-payment", () => withHarness({}, async h => {
@@ -183,6 +193,7 @@ caseTest("unknown-payment", () => withHarness({}, async h => {
     assert.deepEqual(hashesOf(await assertPurchase(h, { ...beforePayment, payment: 1 }), h.parties, "payment"), paid);
   }
   assertSamePurchase(results);
+  assertSigned(h, ["kit", 3], ["client", 2], ["client", 0], ["client", 0]);
 }));
 
 caseTest("chain-flip", async () => {
@@ -229,6 +240,7 @@ caseTest("connection-change-held", () => withHarness({}, async h => {
   assert.deepEqual(paymentRecords(h).map(({ state, cause }) => [state, cause?.code]), [["signed", undefined], ["signed-held", "tp1_local_binding_changed"]]);
   assert.equal(client.signer().transactions, transactions);
   await assertPurchase(h, beforePayment);
+  assertSigned(h, ["kit", 3], ["client", 2]);
 }));
 
 caseTest("connection-change-fenced", () => withHarness({}, async h => {
@@ -243,4 +255,5 @@ caseTest("connection-change-fenced", () => withHarness({}, async h => {
   results.push(await h.runClient());
   assertCompleted(h, results);
   assert.deepEqual(hashesOf(await assertPurchase(h, everyEffectOnce), h.parties, "payment"), paid);
+  assertSigned(h, ["kit", 5], ["client", 2], ["client", 0]);
 }));
