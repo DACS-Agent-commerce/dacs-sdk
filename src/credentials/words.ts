@@ -228,7 +228,9 @@ export function credentialWords(
   const suffix =
     effective.reason === "no-longer-recorded"
       ? " The Demos record doesn't have this link any more."
-      : "";
+      : effective.reason === "record-not-provable"
+        ? " This network can't prove the link yet."
+        : "";
   return Object.freeze({
     words: `Couldn't be checked now.${suffix}`,
     detail,

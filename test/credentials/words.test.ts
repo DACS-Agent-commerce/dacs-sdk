@@ -143,6 +143,9 @@ describe("credentialWords", () => {
     expect(credentialWords(checkedDomain({ decision: "indeterminate", reason: "no-longer-recorded", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now. The Demos record doesn't have this link any more.",
     );
+    expect(credentialWords(checkedDomain({ decision: "indeterminate", reason: "record-not-provable", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
+      "Couldn't be checked now. This network can't prove the link yet.",
+    );
     expect(credentialWords(checkedDomain({ decision: "indeterminate", reason: "record-unavailable", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now.",
     );

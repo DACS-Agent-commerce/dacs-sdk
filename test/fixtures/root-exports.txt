@@ -4,6 +4,7 @@ type AdvanceAp2SettlementInput
 type AdvanceRfqSessionResult
 type AdvanceSolanaSplSettlementInput
 type AdvanceX402BuyerSettlementInput
+type AgeLimits
 type Agent
 type AgentBindingConfig
 type AgentConfig
@@ -214,6 +215,7 @@ type ChannelMessageSignatureVerificationInput
 type ChannelMessageSignatureVerifier
 type ChannelMessageSigningInput
 type ChannelMessageType
+type CheckedCredential
 type ClaimQualificationAuthentication
 type ClaimQualificationAuthority
 type ClaimQualificationBundleRequirement
@@ -230,6 +232,7 @@ type ClaimQualificationResultReuse
 type ClaimRef
 type ClaimReferenceSchemeStatus
 type ClaimRequirement
+type ClaimedCredential
 type ClassifyCciTlsnDeps
 type CommitAgreementInput
 type CommitFixedPriceAgreementInput
@@ -282,6 +285,12 @@ type CreateCompletedBuyerBundleCounterSignatureInput
 type CreateCompletedCounterpartyBundleCounterSignatureInput
 type CreateRatingPhasePlanDeps
 type CreateRatingRecordInput
+type Credential
+type CredentialAnswer
+type CredentialRead
+type CredentialReadDeps
+type CredentialReadInput
+type CredentialReason
 type CrossChainRoute
 type CurrentRailRegistryIndex
 type CurrentRecipeRegistryIndex
@@ -348,6 +357,8 @@ type DomainArtifactAuthentication
 type DomainArtifactProfile
 type DomainClaimArtifactLike
 type DomainClaimDiagnostic
+type DomainRecipe
+type DomainRecipeDescriptor
 type DomainSeparator
 type DurableAnchoredFixedPriceAgreement
 type DurableBuyerBundleFinalizationInput
@@ -635,6 +646,7 @@ type NativeCciTlsnAuthentication
 type NativeCciTlsnBinding
 type NegotiablePriceBand
 type NetworkSpec
+type NodeNote
 type OpenDurableRfqLifecycleInput
 type OpenRfqSessionInput
 type OpenRfqSessionResult
@@ -818,6 +830,7 @@ type RecipeRegistryProvenance
 type RecipeRegistryRecipeRef
 type RecipeRegistrySelectionProvider
 type RecipeSelector
+type RecipeSigner
 type RecoverRatingPhaseHandoffDeps
 type RecoverRatingPhaseHandoffResult
 type RecoverSessionRecipePinInput
@@ -881,6 +894,7 @@ type RfqTranscriptDisclosureResult
 type RfqTranscriptDisclosureVerifiers
 type RfqTurnBody
 type RuleRef
+type SavedPass
 type ScanOptions
 type ScanPage
 type ScanSeen
@@ -1336,6 +1350,7 @@ value BUNDLE_SIGNED_SCOPE_OMIT
 value COMPONENT_SIGNATURE_ALGORITHMS
 value COMPOSITE_DOMAIN_SEPARATORS
 value CONCRETE_PAYMENT_PHASES
+value CREDENTIAL_REASONS
 value CounterpartyError
 value DACS4_PAYMENT_PHASE_TYPES
 value DACS_MVP_TARGET
@@ -1364,9 +1379,12 @@ value FIXED_PRICE_X402_COMMERCE_PROFILE
 value FIXED_PRICE_X402_COORDINATOR_STORE_VERSION
 value FIXED_PRICE_X402_REGISTRY_INDEX_REF
 value FIXED_PRICE_X402_STANDARD_REVISION
+value IN_CODE_RECIPES
+value MAX_DOMAINS
 value MIN_COMMIT_LEAD_MS
 value MIN_REVEAL_WINDOW_SECONDS
 value MIN_SALT_BYTES
+value NOT_GIVEN
 value NonFinalDemosEvidenceError
 value NotImplementedError
 value PARTY_VET_NATIVE_CCI_TLSN_SIGNAL_TYPE
@@ -1557,6 +1575,8 @@ value createX402BuyerSettlementIntent
 value createX402Paywall
 value createX402Rail
 value createX402SellerSpine
+value credentialAt
+value credentialWords
 value dacs5BundleOutcomeForTerminalState
 value dacsXSeparator
 value decodeAddressSegment
@@ -1586,6 +1606,7 @@ value deriveSettlementVerifiedReputation
 value deriveX402ReceiptCommitment
 value discoverListings
 value domainClaimReferenceFromNativeHostname
+value domainLinkNotices
 value durableFixedPriceAgreementCheckpointKey
 value durableRfqLifecycleBindingHash
 value durableRfqLifecycleRecordViolation
@@ -1644,6 +1665,7 @@ value getSellerBundleFinalizationStatus
 value getSellerFulfilmentStatus
 value getTerminalBundleFinalizationStatus
 value identityBundleHash
+value inCodeDomainRecipe
 value isAgreementArtifact
 value isAgreementCommitmentRecord
 value isAgreementDocument
@@ -1742,6 +1764,7 @@ value matchRevealsToCommits
 value negotiablePriceBand
 value observePayDemTransferCore
 value openRfqSession
+value ownCredentialClaims
 value parseCanonicalClaimReference
 value parseCciRecord
 value parseClaimRef
@@ -1797,10 +1820,13 @@ value rawPublicKey
 value readAgeSetting
 value readAuthenticatedDomainClaims
 value readCompositeVerificationRecord
+value readCredentials
+value readListedSocialLinks
 value readListingArtifact
 value readPartyVetNativeCciTlsnEvidence
 value readPrivateFile
 value rebuildDemosSignedTransaction
+value recipePhaseSentence
 value recoverRatingPhaseHandoff
 value recoverSessionRecipePin
 value recoverSessionRecipeRegistrySnapshot
@@ -1832,6 +1858,7 @@ value runDoctor
 value runDurableFulfilmentCore
 value runDurableFulfilmentToDeliveryReady
 value runFulfilmentCore
+value runOut
 value runSealedEnvelopeCore
 value saltHasEnoughEntropy
 value sameCanonicalClaimIdentity
@@ -1882,6 +1909,8 @@ value terminalBundleSignedBytes
 value terminalBundleStorePhase
 value termsMatch
 value termsMatchD402
+value unprovenDomainLink
+value usablePass
 value validateAlternativePaymentListing
 value validateAlternativePaymentRetry
 value validateFixedPriceAgreementBinding
@@ -1913,6 +1942,7 @@ value verifyFinalizedSessionSettlement
 value verifyFinalizedTerminalBundleReadOnly
 value verifyFixedPriceX402AuditCompletion
 value verifyPriorPaymentReplacement
+value verifyResultOf
 value verifyReveal
 value verifyRuleRefContent
 value verifySellerPaymentIntake

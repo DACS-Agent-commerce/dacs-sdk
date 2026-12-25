@@ -17,6 +17,41 @@ export {
 
 export { VERSION, DACS_MVP_TARGET, DACS_STANDARD_PIN } from "./version.js";
 export { readAgeSetting } from "./credentials/ages.js";
+export {
+  readListedSocialLinks,
+  unprovenDomainLink,
+} from "./credentials/identityRecord.js";
+export { domainLinkNotices, ownCredentialClaims } from "./credentials/ownClaims.js";
+export {
+  MAX_DOMAINS,
+  readCredentials,
+  runOut,
+  type CredentialAnswer,
+  type CredentialReadDeps,
+  type CredentialReadInput,
+} from "./credentials/read.js";
+export {
+  IN_CODE_RECIPES,
+  inCodeDomainRecipe,
+  recipePhaseSentence,
+  type DomainRecipe,
+  type DomainRecipeDescriptor,
+  type RecipeSigner,
+} from "./credentials/recipes.js";
+export { verifyResultOf } from "./credentials/result.js";
+export { credentialAt, usablePass } from "./credentials/saved.js";
+export {
+  CREDENTIAL_REASONS,
+  type AgeLimits,
+  type CheckedCredential,
+  type ClaimedCredential,
+  type Credential,
+  type CredentialRead,
+  type CredentialReason,
+  type NodeNote,
+  type SavedPass,
+} from "./credentials/types.js";
+export { NOT_GIVEN, credentialWords } from "./credentials/words.js";
 export * from "./commerce/index.js";
 export {
   admitChannelMessage,
