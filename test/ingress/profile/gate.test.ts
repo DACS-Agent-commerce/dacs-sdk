@@ -286,9 +286,18 @@ describe("profile gate", () => {
     // Same party with advisory query parameter.
     const sameParty = newGate.verify(baseInput("buyer", NEW_PROFILE, { seller: `${BUYER}?note=abc` }));
     expect(!sameParty.ok && sameParty.error.code).toBe("PROFILE-PARTIES-INVALID");
-    // Two kept revisions: active R2 is newer than kept R1 when checking against R1.
-    const activeVsKept = newGate.checkPeer(envelope(NEW_PROFILE), OLD_PROFILE);
-    expect(!activeVsKept.ok && activeVsKept.error.code).toBe("PROFILE-PEER-NEWER");
+    // Policy with two kept revisions (R0 and R1) and active R2.
+    const r0 = makeProfile({ revision: "R0", modules: { ...OLD_MODULES, CORE: "0.2" } });
+    const twoKeptGate = createProfileGate({ ...NEW_POLICY, kept: [r0, OLD_PROFILE] });
+    expect(twoKeptGate.checkPeer(envelope(OLD_PROFILE), r0)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
+    expect(twoKeptGate.checkPeer(envelope(r0), OLD_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-OLDER" } });
+    expect(twoKeptGate.checkPeer(envelope(NEW_PROFILE), r0)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
+    expect(twoKeptGate.checkPeer(envelope(r0), NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-OLDER" } });
+    for (const saved of [r0, OLD_PROFILE]) {
+      const paid = twoKeptGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(saved), payment: PAID, peer: undefined, admission: undefined }));
+      expect(paid.ok && paid.value.scope).toBe("finish-paid");
+      expect(paid.ok && paid.value.profile).toStrictEqual(saved);
+    }
   });
 
   it("4. accepts the versions in one written form only", () => {
@@ -368,6 +377,14 @@ describe("profile gate", () => {
             expect(!res.ok && res.error.code, bad).toBe("PROFILE-ACT-NOT-ALLOWED");
           }
         }
+        // Control: for an unpaid admitted job on either side, allow refuses every act.
+        const admitted = gate.verify(baseInput(role, localProf));
+        expect(admitted.ok && admitted.value.scope).toBe("admit");
+        if (admitted.ok) {
+          for (const act of ALL_ACTS) {
+            expect(gate.allow(admitted.value, act), `admit:${role}:${act}`).toMatchObject({ ok: false, error: { code: "PROFILE-ACT-NOT-ALLOWED" } });
+          }
+        }
       }
     }
   });
@@ -386,6 +403,7 @@ describe("profile gate", () => {
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: false, saved: savedOld, peer: undefined }))).toMatchObject({ ok: true, value: { scope: "read-back" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: false, saved: null, payment: PAID }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: false, saved: undefined }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: undefined }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: "false" as unknown as boolean, saved: null }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
   });
 
@@ -410,6 +428,10 @@ describe("profile gate", () => {
     const nonCanon = enc(`{ "payload": ${canonicalize({ jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile: NEW_PROFILE })} }`);
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { bytes: nonCanon, hash: sha256Hex(nonCanon), policyDigest: DIGEST } }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { jobId: OTHER_JOB_ID }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { buyer: OTHER_PARTY }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { seller: OTHER_PARTY }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { buyer: OTHER_PARTY }), payment: PAID, peer: undefined, admission: undefined }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { seller: OTHER_PARTY }), payment: PAID, peer: undefined, admission: undefined }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { local: { profile: NEW_PROFILE, policyDigest: undefined } }))).toMatchObject({ ok: false, error: { code: "PROFILE-LOCAL-MISSING" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, {}, OTHER_DIGEST) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-POLICY-CHANGED" } });
     // Saved delegation is accepted; expectation alone gives identify.
@@ -480,36 +502,44 @@ describe("profile gate", () => {
         ok: false, error: { code: "ADMISSION-MISSING" },
       });
     }
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { jobId: OTHER_JOB_ID }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-SESSION" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { role: "buyer" }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-SESSION" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { party: OTHER_PARTY }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-PARTY" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { party: "key:" + "2".repeat(64) }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-PARTY" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { pin: { base: "0".repeat(40), revision: NEW_PROFILE.revision, modules: NEW_MODULES } }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { pin: { base: NEW_PROFILE.base, revision: "R1", modules: NEW_MODULES } }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
-    });
-    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, true, { pin: { base: NEW_PROFILE.base, revision: NEW_PROFILE.revision, modules: { ...NEW_MODULES, CORE: "0.3" } } }) }))).toMatchObject({
-      ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
-    });
+    for (const role of ["buyer", "seller"] as const) {
+      const ownParty = role === "buyer" ? BUYER : SELLER;
+      const otherKey = role === "buyer" ? "2".repeat(64) : "1".repeat(64);
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { jobId: OTHER_JOB_ID }) })), `${role}:other-job`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-SESSION" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { role }) })), `${role}:own-role`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-SESSION" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { party: OTHER_PARTY }) })), `${role}:other-party`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-PARTY" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { party: ownParty }) })), `${role}:own-party`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-PARTY" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { party: "key:" + otherKey }) })), `${role}:key-scheme`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-PARTY" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { pin: { base: "0".repeat(40), revision: NEW_PROFILE.revision, modules: NEW_MODULES } }) })), `${role}:base`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { pin: { base: NEW_PROFILE.base, revision: "R1", modules: NEW_MODULES } }) })), `${role}:rev`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
+      });
+      expect(newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, true, { pin: { base: NEW_PROFILE.base, revision: NEW_PROFILE.revision, modules: { ...NEW_MODULES, CORE: "0.3" } } }) })), `${role}:mod`).toMatchObject({
+        ok: false, error: { code: "ADMISSION-OTHER-VERSION" },
+      });
 
-    // Expectation alone gives identify: enable returns ADMISSION-MISSING, allow refuses every act.
-    const idRes = newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, false) }));
-    expect(idRes.ok && idRes.value.scope).toBe("identify");
-    if (idRes.ok) {
-      expect(newGate.enable(idRes.value)).toMatchObject({ ok: false, error: { code: "ADMISSION-MISSING" } });
-      for (const act of ALL_ACTS) {
-        expect(newGate.allow(idRes.value, act)).toMatchObject({ ok: false, error: { code: "PROFILE-ACT-NOT-ALLOWED" } });
+      // Expectation alone gives identify: enable returns ADMISSION-MISSING, allow refuses every act.
+      const idRes = newGate.verify(baseInput(role, NEW_PROFILE, { admission: makeAdmission(role, NEW_PROFILE, false) }));
+      expect(idRes.ok && idRes.value.scope, `${role}:identify`).toBe("identify");
+      if (idRes.ok) {
+        expect(newGate.enable(idRes.value), `${role}:enable-identify`).toMatchObject({ ok: false, error: { code: "ADMISSION-MISSING" } });
+        for (const act of ALL_ACTS) {
+          expect(newGate.allow(idRes.value, act), `${role}:allow-identify:${act}`).toMatchObject({ ok: false, error: { code: "PROFILE-ACT-NOT-ALLOWED" } });
+        }
       }
+      expect(newGate.verify(baseInput(role, NEW_PROFILE)), `${role}:admit`).toMatchObject({ ok: true, value: { scope: "admit" } });
     }
     // Paid and not known ignore admission completely.
     const savedOld = savedFrom(OLD_PROFILE);
@@ -534,6 +564,22 @@ describe("profile gate", () => {
 
     const forgedHash = { ...real, originalHash: "0".repeat(64) } as unknown as Captured;
     expect(newGate.checkPeer(forgedHash, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
+
+    const forgedCanonicalHash = { ...real, canonicalHash: "0".repeat(64) } as unknown as Captured;
+    expect(newGate.checkPeer(forgedCanonicalHash, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
+
+    const forgedSize = { ...real, size: real.size + 1 } as unknown as Captured;
+    expect(newGate.checkPeer(forgedSize, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
+
+    // Same parsed value, canonical hash, and byte length, but different raw bytes from original().
+    const spacedJson = ` { "payload": ${canonicalize({ jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile: NEW_PROFILE })}, "signature": "sig" }`;
+    const tabbedJson = `\t{ "payload": ${canonicalize({ jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile: NEW_PROFILE })}, "signature": "sig" }`;
+    const spacedCap = captureJson(spacedJson);
+    const otherBytesCap = {
+      ...spacedCap,
+      original: () => enc(tabbedJson),
+    } as unknown as Captured;
+    expect(newGate.checkPeer(otherBytesCap, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
 
     const proxyCap = new Proxy(real, {});
     expect(newGate.checkPeer(proxyCap, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
