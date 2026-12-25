@@ -200,7 +200,6 @@ export const WEIGHTS = {
     "http-command-boundaries.test.mjs": 0.6,
     "ingress-directory-hint.test.mjs": 1,
     "installed-package.test.mjs": 135,
-    "ingress-directory-hint.test.mjs": 1,
     "journal-directory-state.test.mjs": 0.5,
     "kill-switch.test.mjs": 0.5,
     "kit-operation-guard.test.mjs": 3.8,
