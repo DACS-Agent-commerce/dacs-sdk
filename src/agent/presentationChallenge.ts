@@ -57,7 +57,7 @@ export type AskDecision =
   | { readonly refusal: AskRefusal; readonly challenge: null; readonly save: null }
   | { readonly refusal: null; readonly challenge: Challenge; readonly save: SavedChallenge | null };
 
-/** `job` is the job the message names. `sender` is the party its transport authenticated. `owner` is a new name for the check that may follow. */
+/** `job` is the job the message names. `sender` is the party its transport authenticated. `owner` is a new name for the check that may follow. `nonce` is `sessionNonce` of the signed bundle and never a value beside it; this file can't check that. */
 export interface ChallengeMessage {
   readonly job: string;
   readonly sender: string;
@@ -128,7 +128,7 @@ function settle(history: ChallengeHistory, saved: SavedChallenge, outcome: Answe
   return { refusal: outcome.refusal, changes: [own, ...others], endsJob };
 }
 
-/** Decides one message. `history` belongs to the challenge that has the message's nonce, or is null when none has it. */
+/** Decides one message. `history` belongs to the challenge that has the message's nonce, or is null when none has it. `message.nonce` is `sessionNonce` of the signed bundle and never a value beside it; this file can't check that. */
 export function decideAnswer(history: ChallengeHistory | null, message: ChallengeMessage, time: TimeReading): MessageDecision {
   if (!history || !hasNonce(message.nonce)) return unchanged("no-issued-nonce");
   const saved = history.challenges.find(({ challenge }) => hasNonce(challenge.nonce) && challenge.nonce === message.nonce);
