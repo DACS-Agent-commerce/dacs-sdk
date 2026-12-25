@@ -70,7 +70,8 @@ export function isCompositeSeparator(
  * Throws a `TypeError` when one of the two is not a text.
  */
 export function signedBytes(separator: string, artifactHash: string): Uint8Array {
-  // String's own valueOf takes only a text and throws the TypeError for every other type.
-  const text = String.prototype.valueOf.call(separator) + String.prototype.valueOf.call(artifactHash);
-  return new TextEncoder().encode(text);
+  if (typeof separator !== "string" || typeof artifactHash !== "string") {
+    throw new TypeError("signedBytes takes two texts");
+  }
+  return new TextEncoder().encode(separator + artifactHash);
 }

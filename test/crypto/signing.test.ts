@@ -291,6 +291,7 @@ describe("signing and key errors", () => {
     ["a list", [goodHex]],
     ["a byte array", new Uint8Array(32)],
     ["an object", { toString: () => goodHex }],
+    ["a text object", new String(goodHex)],
   ])("signedBytes throws a TypeError for %s in place of a text", (_name, value) => {
     expect(() => signedBytes("dacs-rating:v1:", value as never)).toThrow(TypeError);
     expect(() => signedBytes(value as never, goodHex)).toThrow(TypeError);
