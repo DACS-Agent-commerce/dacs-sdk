@@ -576,6 +576,112 @@ describe("profile gate", () => {
     }
   });
 
+  it("accepts saved bytes and hash alone and compares parties by identity for paid and not-known jobs", () => {
+    const savedOld = savedFrom(OLD_PROFILE);
+    const savedNew = savedFrom(NEW_PROFILE);
+    const acceptedSavedRows: readonly [string, SavedRequest][] = [
+      ["missing policyDigest", { bytes: savedOld.bytes, hash: savedOld.hash } as SavedRequest],
+      ["undefined policyDigest", { bytes: savedOld.bytes, hash: savedOld.hash, policyDigest: undefined } as unknown as SavedRequest],
+      ["malformed policyDigest", { bytes: savedOld.bytes, hash: savedOld.hash, policyDigest: "not-a-digest" }],
+      ["uppercase policyDigest", { bytes: savedOld.bytes, hash: savedOld.hash, policyDigest: "C".repeat(64) }],
+      ["null policyDigest", { bytes: savedOld.bytes, hash: savedOld.hash, policyDigest: null } as unknown as SavedRequest],
+      ["additional member", { bytes: savedOld.bytes, hash: savedOld.hash, policyDigest: DIGEST, extra: "note" } as SavedRequest],
+      ["missing policyDigest with additional member", { bytes: savedOld.bytes, hash: savedOld.hash, extra: 1 } as unknown as SavedRequest],
+    ];
+    const checkPaidOrUnknownSession = (res: ReturnType<typeof newGate.verify>, role: JobRole, isPaid: boolean, label: string) => {
+      expect(res.ok, label).toBe(true);
+      if (!res.ok) return;
+      expect(res.value.scope, label).toBe(isPaid ? "finish-paid" : "read-back");
+      expect(res.value.profile, label).toStrictEqual(OLD_PROFILE);
+      expect(newGate.enable(res.value), label).toMatchObject({ ok: false, error: { code: "PROFILE-NO-NEW-PURCHASE" } });
+      for (const act of ALL_ACTS) {
+        const expectedAllowed =
+          SHARED_BOTH_ACTS.includes(act) ||
+          (role === "seller" && SELLER_BOTH_ACTS.includes(act)) ||
+          (isPaid && role === "seller" && SELLER_PAID_ACTS.includes(act)) ||
+          (isPaid && role === "buyer" && BUYER_PAID_ACTS.includes(act));
+        expect(newGate.allow(res.value, act).ok, `${label}:${act}`).toBe(expectedAllowed);
+      }
+      for (const bad of ["hand-out-payment", "approve-payment", "new-purchase", "sign-bundle"]) {
+        expect(newGate.allow(res.value, bad as JobAct), `${label}:${bad}`).toMatchObject({ ok: false, error: { code: "PROFILE-ACT-NOT-ALLOWED" } });
+      }
+    };
+
+    const states = [[PAID, true], [UNKNOWN_RECORDS[0]!, false]] as const;
+    for (const role of ["buyer", "seller"] as const) {
+      for (const [payment, isPaid] of states) {
+        const stateLabel = isPaid ? "paid" : "unknown";
+        for (const [label, saved] of acceptedSavedRows) {
+          const res = newGate.verify(baseInput(role, NEW_PROFILE, {
+            local: { profile: NEW_PROFILE, policyDigest: undefined },
+            jobSaved: true, saved, payment, peer: undefined, admission: undefined,
+          }));
+          checkPaidOrUnknownSession(res, role, isPaid, `${role}:${stateLabel}:${label}`);
+        }
+
+        const partyAcceptedRows: readonly [string, SavedRequest, Partial<ProfileGateInput>][] = [
+          ["saved buyer advisory param", savedFrom(OLD_PROFILE, { buyer: `${BUYER}?note=abc` }), {}],
+          ["saved seller advisory param", savedFrom(OLD_PROFILE, { seller: `${SELLER}?note=xyz` }), {}],
+          ["both advisory params differ", savedFrom(OLD_PROFILE, { buyer: `${BUYER}?a=1`, seller: `${SELLER}?b=2` }), { buyer: `${BUYER}?c=3`, seller: `${SELLER}?d=4` }],
+          ["input advisory param", savedOld, { buyer: `${BUYER}?note=abc`, seller: `${SELLER}?note=xyz` }],
+        ];
+        for (const [label, saved, extra] of partyAcceptedRows) {
+          const res = newGate.verify(baseInput(role, NEW_PROFILE, {
+            local: { profile: NEW_PROFILE, policyDigest: undefined },
+            jobSaved: true, saved, payment, peer: undefined, admission: undefined, ...extra,
+          }));
+          checkPaidOrUnknownSession(res, role, isPaid, `${role}:${stateLabel}:${label}`);
+        }
+
+        let extraGetterHits = 0;
+        const savedWithGetter = {
+          bytes: savedOld.bytes, hash: savedOld.hash,
+          get extra() { extraGetterHits += 1; return 1; },
+        } as unknown as SavedRequest;
+        const nonCanon = enc(`{ "payload": ${canonicalize({ jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile: OLD_PROFILE })} }`);
+        const exactMods = canonicalize(OLD_MODULES);
+        const spacedMods = exactMods.replace('"CORE":"0.3"', '"CORE": "0.3"');
+        const badModsBytes = enc(`{"payload":{"buyer":"${BUYER}","jobId":"${JOB_ID}","profile":${canonicalize({ ...OLD_PROFILE, modules: {} }).replace('"modules":{}', `"modules":${spacedMods}`)},"seller":"${SELLER}"},"signature":"sig"}`);
+        const heldRows: readonly [string, SavedRequest][] = [
+          ["changed bytes", { ...savedOld, bytes: enc("changed") }],
+          ["wrong hash", { ...savedOld, hash: "0".repeat(64) }],
+          ["missing hash", { bytes: savedOld.bytes } as SavedRequest],
+          ["missing bytes", { hash: savedOld.hash } as SavedRequest],
+          ["malformed hash", { ...savedOld, hash: "bad" }],
+          ["another job", savedFrom(OLD_PROFILE, { jobId: OTHER_JOB_ID })],
+          ["other buyer", savedFrom(OLD_PROFILE, { buyer: OTHER_PARTY })],
+          ["other buyer with param", savedFrom(OLD_PROFILE, { buyer: `${OTHER_PARTY}?note=abc` })],
+          ["other seller", savedFrom(OLD_PROFILE, { seller: OTHER_PARTY })],
+          ["other seller with param", savedFrom(OLD_PROFILE, { seller: `${OTHER_PARTY}?note=abc` })],
+          ["other buyer scheme", savedFrom(OLD_PROFILE, { buyer: `key:${"1".repeat(64)}` })],
+          ["other seller scheme", savedFrom(OLD_PROFILE, { seller: `key:${"2".repeat(64)}` })],
+          ["swapped parties", savedFrom(OLD_PROFILE, { buyer: SELLER, seller: BUYER })],
+          ["non-canonical buyer param", savedFrom(OLD_PROFILE, { buyer: `${BUYER}?b=2&a=1` })],
+          ["unknown profile", savedFrom({ ...OLD_PROFILE, revision: "R99" })],
+          ["refused chain identity", savedFrom({ ...OLD_PROFILE, chainIdentity: FIXTURE_CHAIN })],
+          ["non-canonical bytes", { bytes: nonCanon, hash: sha256Hex(nonCanon), policyDigest: DIGEST }],
+          ["non-exact modules", { bytes: badModsBytes, hash: sha256Hex(badModsBytes), policyDigest: DIGEST }],
+          ["getter extra member", savedWithGetter],
+        ];
+        for (const [label, saved] of heldRows) {
+          const res = newGate.verify(baseInput(role, NEW_PROFILE, {
+            jobSaved: true, saved, payment, peer: undefined, admission: undefined,
+          }));
+          expect(res, `${role}:${stateLabel}:${label}`).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD", next: "operator" } });
+        }
+        expect(extraGetterHits, `${role}:${stateLabel}:getter`).toBe(0);
+      }
+    }
+
+    // Unpaid jobs keep the strict saved row shape and exact party text checks.
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { bytes: savedNew.bytes, hash: savedNew.hash } as SavedRequest }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { hash: savedNew.hash, policyDigest: DIGEST } as SavedRequest }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { ...savedNew, extra: 1 } as SavedRequest }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { ...savedNew, policyDigest: "not-a-digest" } }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-POLICY-CHANGED" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { buyer: `${BUYER}?note=abc` }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { seller: `${SELLER}?note=abc` }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+  });
+
   it("reads peer bytes once through capture and rejects getters, inherited names, proxies, and forged captures", () => {
     let valueReads = 0;
     const real = envelope(NEW_PROFILE);

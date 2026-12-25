@@ -183,14 +183,15 @@ function paymentState(raw: unknown, jobId: string): "unpaid" | "paid" | "unknown
 
 function readSaved(raw: unknown, jobId: string, buyer: string, seller: string, active: Profile, policy: ProfilePolicy, paidOrUnknown: boolean): Result<{ readonly profile: Profile; readonly policyDigest: string }> {
   const bad = () => (paidOrUnknown ? held(HELD_MISSING) : refusal("PROFILE-JOB-CONTRADICTORY"));
-  const s = readOwn(raw, SAVED_KEYS);
-  if (s.ok !== "value" || !SAVED_KEYS.every((k) => has(s.data, k)) || !isHex64(s.data.hash)) return bad();
+  const s = readOwn(raw, paidOrUnknown ? undefined : SAVED_KEYS);
+  if (s.ok !== "value" || !has(s.data, "bytes") || (!paidOrUnknown && !has(s.data, "policyDigest")) || !isHex64(s.data.hash)) return bad();
   const captured = capture(s.data.bytes as Uint8Array, { expectedHash: s.data.hash });
   if (!captured.ok) return paidOrUnknown ? held(HELD_MISSING) : captured;
   if (captured.value.originalHash !== captured.value.canonicalHash || !hasExactModules(captured.value)) return bad();
   const root = readOwn(captured.value.value);
   const pl = root.ok === "value" ? readOwn(root.data.payload) : { ok: "missing" as const };
-  if (pl.ok !== "value" || pl.data.jobId !== jobId || pl.data.buyer !== buyer || pl.data.seller !== seller || !has(pl.data, "profile")) return bad();
+  const sameParty = (a: unknown, b: string) => (paidOrUnknown ? sameCanonicalClaimIdentity(a, b) : a === b);
+  if (pl.ok !== "value" || pl.data.jobId !== jobId || !sameParty(pl.data.buyer, buyer) || !sameParty(pl.data.seller, seller) || !has(pl.data, "profile")) return bad();
   const prof = pl.data.profile;
   if (paidOrUnknown) {
     return isKnownProfile(prof, active, policy)
