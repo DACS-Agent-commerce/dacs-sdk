@@ -1,0 +1,178 @@
+// The one list of module versions, the Phase 1 profile policy, and pure helpers
+// for checking known profiles and formatting fixed version-mismatch reasons.
+import { deepFreeze } from "../../../internal/deepFreeze.js";
+import { isRecord } from "../../../internal/isRecord.js";
+import { DACS_STANDARD_PIN } from "../../../version.js";
+
+export const PHASE1_PROFILE_ID = "dacs-testnet-tp1" as const;
+export const PHASE1_PROFILE_REVISION = "PLACEHOLDER-PHASE1-REVISION" as const;
+export const MODULE_NAMES = Object.freeze(["CORE", "DACS-1", "DACS-2", "DACS-3", "DACS-4", "DACS-5"] as const);
+export type ModuleVersions = Readonly<Record<(typeof MODULE_NAMES)[number], string>>;
+export const PHASE1_MODULE_VERSIONS: ModuleVersions = Object.freeze({
+  CORE: "0.3",
+  "DACS-1": "0.7",
+  "DACS-2": "0.6",
+  "DACS-3": "0.5",
+  "DACS-4": "0.8",
+  "DACS-5": "0.5",
+});
+
+/** Today's five profile fields and `modules`. */
+export interface Profile {
+  readonly id: string;
+  readonly revision: string;
+  readonly base: string;
+  readonly chainIdentity: string;
+  readonly pinVersion: string;
+  readonly modules: ModuleVersions;
+}
+
+export interface ProfilePolicy {
+  readonly active: Omit<Profile, "chainIdentity" | "pinVersion">;
+  readonly declared: readonly Profile[];
+  readonly kept: readonly Profile[];
+  readonly earlierRevisions: readonly string[];
+  readonly refusedChainIdentities: readonly string[];
+}
+
+export const PHASE1_POLICY: ProfilePolicy = deepFreeze({
+  active: {
+    id: PHASE1_PROFILE_ID,
+    revision: PHASE1_PROFILE_REVISION,
+    base: DACS_STANDARD_PIN,
+    modules: PHASE1_MODULE_VERSIONS,
+  },
+  declared: [],
+  kept: [],
+  earlierRevisions: ["TP-1"],
+  refusedChainIdentities: ["834375ad6381d9eedbaea18bfe841416fe680e00fa74b09ab711fde45d08e8e2"],
+});
+
+const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
+const HEX40 = /^[0-9a-f]{40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
+const PROFILE_KEYS = ["id", "revision", "base", "chainIdentity", "pinVersion", "modules"] as const;
+
+const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
+const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
+const isIdentifier = (value: unknown): value is string => typeof value === "string" && IDENTIFIER.test(value);
+
+const sameModules = (a: ModuleVersions, b: ModuleVersions): boolean =>
+  MODULE_NAMES.every((name) => a[name] === b[name]);
+
+const sameProfile = (a: Profile, b: Profile): boolean =>
+  a.id === b.id &&
+  a.revision === b.revision &&
+  a.base === b.base &&
+  a.chainIdentity === b.chainIdentity &&
+  a.pinVersion === b.pinVersion &&
+  sameModules(a.modules, b.modules);
+
+const copyModules = (modules: ModuleVersions): ModuleVersions =>
+  Object.freeze({
+    CORE: modules.CORE,
+    "DACS-1": modules["DACS-1"],
+    "DACS-2": modules["DACS-2"],
+    "DACS-3": modules["DACS-3"],
+    "DACS-4": modules["DACS-4"],
+    "DACS-5": modules["DACS-5"],
+  });
+
+const formatModules = (modules: ModuleVersions): string =>
+  MODULE_NAMES.map((name) => `${name} ${modules[name]}`).join(", ");
+
+const isProfileShape = (value: unknown): value is Profile => {
+  if (!isRecord(value)) return false;
+  if (Object.keys(value).length !== PROFILE_KEYS.length) return false;
+  for (const key of PROFILE_KEYS) {
+    if (!Object.hasOwn(value, key)) return false;
+  }
+  return (
+    isIdentifier(value.id) &&
+    isIdentifier(value.revision) &&
+    typeof value.base === "string" &&
+    HEX40.test(value.base) &&
+    isHex64(value.chainIdentity) &&
+    isIdentifier(value.pinVersion) &&
+    isModuleVersions(value.modules)
+  );
+};
+
+/** The versions of every profile the policy names, so there is no set without its whole profile. */
+export const moduleVersionsOf = (policy: ProfilePolicy): readonly ModuleVersions[] => {
+  const out: ModuleVersions[] = [];
+  for (const modules of [policy.active.modules, ...policy.declared.map((p) => p.modules), ...policy.kept.map((p) => p.modules)]) {
+    if (!out.some((existing) => sameModules(existing, modules))) out.push(copyModules(modules));
+  }
+  return Object.freeze(out);
+};
+
+export const KNOWN_MODULE_VERSIONS: readonly ModuleVersions[] = moduleVersionsOf(PHASE1_POLICY);
+
+/** Every revision this program can read a message of. */
+export const revisionsOf = (policy: ProfilePolicy): readonly string[] => {
+  const out: string[] = [];
+  for (const revision of [policy.active.revision, ...policy.declared.map((p) => p.revision), ...policy.kept.map((p) => p.revision)]) {
+    if (!out.includes(revision)) out.push(revision);
+  }
+  return Object.freeze(out);
+};
+
+/** Whether `value` has exactly the six names of `MODULE_NAMES`, each matching `major.minor`. */
+export const isModuleVersions = (value: unknown): value is ModuleVersions => {
+  if (!isRecord(value)) return false;
+  if (Object.keys(value).length !== MODULE_NAMES.length) return false;
+  return MODULE_NAMES.every((name) => Object.hasOwn(value, name) && isVersion(value[name]));
+};
+
+/**
+ * Whether a saved job may carry `profile` here: not on a refused chain identity,
+ * on `own.chainIdentity`, and equal (whole profile) to `own` or to an entry of
+ * `policy.declared` or `policy.kept`.
+ */
+export const isKnownProfile = (
+  profile: unknown,
+  own: Profile,
+  policy: ProfilePolicy = PHASE1_POLICY,
+): profile is Profile => {
+  if (!isProfileShape(profile)) return false;
+  if (policy.refusedChainIdentities.includes(profile.chainIdentity)) return false;
+  if (profile.chainIdentity !== own.chainIdentity) return false;
+  return (
+    sameProfile(profile, own) ||
+    policy.declared.some((candidate) => sameProfile(profile, candidate)) ||
+    policy.kept.some((candidate) => sameProfile(profile, candidate))
+  );
+};
+
+/** The sentence that says which version is needed, or undefined when no version differs. */
+export function versionReason(
+  received: unknown,
+  needed: Profile,
+  policy: ProfilePolicy = PHASE1_POLICY,
+): string | undefined {
+  if (!isRecord(received)) return undefined;
+  if (!Object.hasOwn(received, "revision") || typeof received.revision !== "string" || received.revision === "") {
+    return undefined;
+  }
+  const revision = received.revision;
+  if (revision !== needed.revision && policy.earlierRevisions.includes(revision)) {
+    return `The other side uses profile ${revision}. Needed here: profile ${needed.revision}.`;
+  }
+  if (!Object.hasOwn(received, "modules") || !isModuleVersions(received.modules)) {
+    return `needs ${formatModules(needed.modules)}; received no such list`;
+  }
+  const modules = received.modules;
+  const diffName = MODULE_NAMES.find((name) => modules[name] !== needed.modules[name]);
+  if (diffName === undefined) return undefined;
+  const receivedVersion = modules[diffName];
+  const knownVersion = moduleVersionsOf(policy).some((versions) => versions[diffName] === receivedVersion);
+  if (!knownVersion) {
+    return `needs ${diffName} ${needed.modules[diffName]}, received an unknown version`;
+  }
+  if (revision === needed.revision || revisionsOf(policy).includes(revision)) {
+    return `needs ${diffName} ${needed.modules[diffName]}, received ${receivedVersion}`;
+  }
+  return undefined;
+}
