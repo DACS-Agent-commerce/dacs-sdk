@@ -19,7 +19,6 @@ import { EVIDENCE_HARD_LIMITS } from "../../src/substrate/evidence/types.js";
 import type { SigningRules, TrustedStart } from "../../src/substrate/evidence/types.js";
 import {
   buildSignedChain,
-  makeValidator,
   makeValidators,
   precommitMessage,
   signBlockMessage,
