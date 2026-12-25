@@ -3258,17 +3258,19 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // cancelNativePayment does, so it never confirms or sends a transfer with
     // them again, however it was re-signed. A source that has claimed such a
     // transfer meanwhile (a signature lease naming it, in any process) is not
-    // cancelled. A payer nonce that the source reads as used is answered as
-    // `{ usedNonce }`, so that the purchase keeps it.
-    nativePaymentFailed: (operation, coords) => {
+    // cancelled. `numberUsed` says that a check already read the payer nonce as used:
+    // then, or when the source reads it so, only proof that the failed payment itself
+    // used it releases anything, answered as `{ usedByFailure: true }`. Without that
+    // proof a nonce read as used is answered as `{ usedNonce }`, so that the purchase keeps it.
+    nativePaymentFailed: (operation, coords, { numberUsed = false } = {}) => {
       if (!nativePayment || !usesNativeAgreementPayment(operation) || coords?.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) return false;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
-        if (!sourceCapability) return true; // The fixture has no issued source-transport lane.
+        if (!sourceCapability) return !numberUsed; // The fixture has no issued source-transport lane.
         const payer = operation.terms.buyer.wallet;
-        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence });
+        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, ...(numberUsed ? { numberUsed } : {}) });
         if (result.disposition !== 'failed' || result.resolved !== true) return result.usedNonce === undefined ? false : { usedNonce: result.usedNonce };
         const held = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) });
-        return held.cancelled === true;
+        return held.cancelled === true && (result.usedByFailure === true ? { usedByFailure: true } : true);
       }));
     },
     // Releases retained source intents at this purchase's nonce once a different
