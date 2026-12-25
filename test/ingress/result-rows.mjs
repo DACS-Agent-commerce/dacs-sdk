@@ -19,13 +19,13 @@ export const UNSUPPORTED_CAUSE = "unsupported-kind";
 // - PINNED_DIRECTORY_COMMIT: stays all-zero until the external Directory build commit is pinned for the all-consumer join.
 export const PINNED_COUNTS = Object.freeze({
   rules: 34,
-  examples: 375,
+  examples: 376,
   ingressRules: 26,
   ingressExamples: 274,
   nonIngressRules: 8,
-  nonIngressExamples: 101,
+  nonIngressExamples: 102,
 });
-export const PINNED_MANIFEST_SHA256 = "53bb214360c2e12f3189cf20db65e818b7316ea6312bfabef0960e163f5af5ce";
+export const PINNED_MANIFEST_SHA256 = "13512f2ce884f5f265b8de9307d6c2943fc9e355ba8fdce075ff10ceeb087f88";
 export const PINNED_COVERAGE_SHA256 = "095d206a27f740e318dfcf5aacc4c9c7d321922a2fb6ee554dcf9c375eb948d3";
 export const PINNED_CONTRACT_SHA256 = "886c141eaae661eeedb5d6940ae92c7304e63be5683363e4ca22acc0e6bb4804";
 export const PINNED_DIRECTORY_COMMIT = "0000000000000000000000000000000000000000";
