@@ -1453,14 +1453,104 @@ describe("joinHostEvidence", () => {
     const resPresent = joinHostEvidence(b.catalog, cand, [b.webHost, b.stdioHost, nodeEv], [b.webRun, b.stdioRun, b.prepRun], [b.webCmp, b.stdioCmp], []);
     expect(resPresent.hostReports.find((r) => r.host === "node")).toMatchObject({
       status: "failed",
-      reasons: ["host-has-no-installed-cases", "host-owner-mismatch", "no-cases-selected", "case-not-selected"],
+      reasons: ["host-has-no-installed-cases", "host-owner-mismatch", "no-cases-selected", "case-not-selected", "unlisted-comparison"],
     });
 
     const wrongOwner = readHostEvidence(toBytes({ ...b.webHostRaw, owners: ["command-line-join"] }));
     const resOwner = joinHostEvidence(b.catalog, b.candidate, [wrongOwner, b.stdioHost], [b.webRun, b.stdioRun, b.prepRun], [b.webCmp, b.stdioCmp], []);
     expect(resOwner.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
       status: "failed",
-      reasons: ["host-owner-mismatch", "case-not-selected", "owner-mismatch", "unowned-case"],
+      reasons: ["host-owner-mismatch", "case-not-selected", "unlisted-comparison", "owner-mismatch", "unowned-case"],
+    });
+  });
+
+  it("marks host incomplete when a matching comparison is not listed by its host", () => {
+    const b = baseline({ completeOnly: true });
+    const unlistedRun = makeRun(b.catalog, { judged: { result: "failed", why: "extra payment" } });
+    const badUnlistedCmp = makeCmp(b.catalog, unlistedRun, "http-browser", {
+      status: "diverged",
+      secondPaymentDetected: true,
+      firstDiscrepancyOrdinal: 0,
+    });
+    const resUnlistedRun = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, badUnlistedCmp, b.stdioCmp],
+      [],
+    );
+    expect(resUnlistedRun.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "incomplete",
+      reasons: ["unlisted-comparison"],
+    });
+    expect(resUnlistedRun.complete).toBe(false);
+
+    const badListedRunCmp = makeCmp(b.catalog, b.webRun, "http-browser", {
+      status: "diverged",
+      secondPaymentDetected: true,
+      firstDiscrepancyOrdinal: 0,
+    });
+    const resListedRun = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, badListedRunCmp, b.stdioCmp],
+      [],
+    );
+    expect(resListedRun.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "incomplete",
+      reasons: ["unlisted-comparison"],
+    });
+    expect(resListedRun.complete).toBe(false);
+
+    const otherOwnerCmp = makeCmp(b.catalog, b.stdioRun, "stdio", {
+      status: "diverged",
+      secondPaymentDetected: true,
+      firstDiscrepancyOrdinal: 0,
+    });
+    const otherBuildCmp = makeCmp(b.catalog, b.webRun, "http-browser", {
+      build: BUILD_B,
+      status: "diverged",
+      secondPaymentDetected: true,
+      firstDiscrepancyOrdinal: 0,
+    });
+    const otherCatalogCmp = makeCmp(b.catalog, b.webRun, "http-browser", {
+      catalog: UNKNOWN_DIGEST,
+      status: "diverged",
+      secondPaymentDetected: true,
+      firstDiscrepancyOrdinal: 0,
+    });
+    const resIgnored = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp, otherBuildCmp, otherCatalogCmp],
+      [],
+    );
+    expect(resIgnored.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "passed",
+      reasons: [],
+    });
+    expect(resIgnored.complete).toBe(true);
+
+    const resOtherOwner = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp, otherOwnerCmp],
+      [],
+    );
+    expect(resOtherOwner.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "passed",
+      reasons: [],
+    });
+    expect(resOtherOwner.hostReports.find((r) => r.host === "stdio")).toMatchObject({
+      status: "incomplete",
+      reasons: ["unlisted-comparison"],
     });
   });
 
