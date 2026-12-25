@@ -11,15 +11,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 import { createEvidencePublisher, nodeEvidenceFs, publishRunRecord } from "../../../scripts/produce-qualification-manifest.mjs";
+import { FILE_DEADLINES_MS, PROBE_CASES } from "./case-files.mjs";
 import { createManualClock, createRunDeadline, HARNESS_RUN_TIMEOUT_MS, realClock } from "./deadline.mjs";
 import { readHarnessInputs } from "./harness-inputs.mjs";
 import { digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, isMarked, marked, RUN_VARIABLES, scopeOf, unpackedBindings } from "./records.mjs";
 
 const EXIT_WAIT_MS = 10_000, POLL_MS = 50, RESULT_LIMIT = 65_536, root = resolve(import.meta.dirname, "../../..");
-const FILE_DEADLINES_MS = Object.freeze({ "two-process.test.mjs": 720_000, "two-process-cuts.test.mjs": 480_000 });
-/** The two files of the deadline probe. The first one stalls; the second one must never start. */
-export const PROBE_CASES = Object.freeze({ "deadline-probe-case.test.mjs": Object.freeze({ stalled: "a stalled case ends at the whole-run deadline" }),
-  "deadline-probe-tail.test.mjs": Object.freeze({ tail: "this file does not start after the whole-run deadline" }) });
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 
 /** Runs one file to the end of its stream and returns its cases and summaries. */

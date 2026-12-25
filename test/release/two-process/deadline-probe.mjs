@@ -72,7 +72,7 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
 /** Runs the probe with and without the runner's stop. */
 export async function assertWholeRunDeadline() {
   const { outcome, records, ...ended } = await probeWholeRunDeadline();
-  assert.deepEqual(ended, { stopped: true, exitCode: 1, cases: ["deadline-probe-case.test.mjs"], unmarked: [], left: [], portClosed: true, scratchGone: true });
+  assert.deepEqual(ended, { stopped: true, exitCode: 1, cases: ["deadline-probe-case.mjs"], unmarked: [], left: [], portClosed: true, scratchGone: true });
   assert.equal(outcome.cause, "harness_timeout");
   assert.deepEqual(records.map(({ kind, status, authority, cause }) => ({ kind, status, authority, cause })),
     RUN_KINDS.map(kind => ({ kind, status: "failed", authority: "fixture", cause: "harness_timeout" })));

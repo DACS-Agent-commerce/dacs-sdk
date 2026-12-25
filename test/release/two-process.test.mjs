@@ -247,7 +247,7 @@ caseTest("harness-inputs", () => inDirectory(async directory => {
   const { exitCode, stdout, stderr } = await runReleaseCommand(process.execPath, [runner, "--authority", "production"], { cwd: root, env, seconds: 30 });
   assert.deepEqual([exitCode, stdout, JSON.parse(stderr).code, readdirSync(directory)], [2, "", refused, []]);
   // A test file started with only a part of the runner's names registers no case.
-  const file = await runReleaseCommand(process.execPath, [join(import.meta.dirname, "two-process/deadline-probe-tail.test.mjs")], { cwd: root, env: { ...env, RELEASE_FIXTURE_RUN_ID: "x" }, seconds: 30 });
+  const file = await runReleaseCommand(process.execPath, [join(import.meta.dirname, "two-process/deadline-probe-tail.mjs")], { cwd: root, env: { ...env, RELEASE_FIXTURE_RUN_ID: "x" }, seconds: 30 });
   assert.ok(file.exitCode !== 0 && file.stderr.includes(refused) && !file.stdout.includes("this file does not start"), file.stderr);
 }));
 

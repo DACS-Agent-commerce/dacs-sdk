@@ -25,7 +25,7 @@ test("the fixture purchase runs in a job without credentials, on the release's N
   const last = prepared.findIndex(step => step.name === "Build workspace packages"), built = pin + last - first;
   assert.equal(pin, setups.at(-1) + 1);
   assert.deepEqual(runs.slice(pin, built + 1), prepared.slice(first, last + 1).map(step => step.run));
-  assert.deepEqual(job.steps.slice(built + 1, -2).map(step => [step.run, step["timeout-minutes"]]), [[FIXTURE_RUN, 21]]);
+  assert.deepEqual(job.steps.slice(built + 1, -2).map(step => [step.run, step["timeout-minutes"]]), [["npm rebuild better-sqlite3\ntest -f node_modules/better-sqlite3/build/Release/better_sqlite3.node\n", undefined], [FIXTURE_RUN, 21]]);
   // The installed buyer driver's own test takes 15 minutes, so it runs in release-packages only.
   assert.ok(prepared.some(step => step.run === "npm run release:test"));
   assert.ok(scripts["release:test"].includes(" test/scripts/release-*.test.mjs "));

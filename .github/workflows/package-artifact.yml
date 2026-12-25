@@ -121,6 +121,12 @@ jobs:
           npm run build
           npm run host:build
           npm run generator:build
+      # The same purchase in one process, to which the fixture run is compared, opens its stores with the repository's own packages. The
+      # install above ran no scripts, so their native store is built here.
+      - name: Build the native store of the comparison purchase
+        run: |
+          npm rebuild better-sqlite3
+          test -f node_modules/better-sqlite3/build/Release/better_sqlite3.node
       - name: Run the two-process fixture purchases
         timeout-minutes: 21
         run: npm run release:qualification:test

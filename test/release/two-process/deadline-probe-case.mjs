@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { withHarness } from "./child-launchers.mjs";
 import { controlDirectory, createCaseRegistry } from "./records.mjs";
-import { PROBE_CASES } from "./run.mjs";
+import { PROBE_CASES } from "./case-files.mjs";
 
 createCaseRegistry(PROBE_CASES)("stalled", () => withHarness({}, async h => {
   const kit = await h.startKit();
