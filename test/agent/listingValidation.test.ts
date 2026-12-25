@@ -1024,6 +1024,166 @@ describe("ordered ListingValidationDisposition", () => {
     expect(capabilityReads).toBe(0);
   });
 
+  const withSignature = (listing: Listing, algorithm: string, length: number): Listing => {
+    Object.assign(listing.signature, { algorithm, value: "A".repeat(length) });
+    return listing;
+  };
+  const withoutPricing = (listing: Listing): Listing => {
+    delete (listing as Partial<Listing>).pricing;
+    return listing;
+  };
+  const oversized = (listing: Listing): Listing =>
+    Object.assign(listing, { futureOptionalMetadata: "x".repeat(16_384) });
+  /** The reader's answer, and how often it asked for the signature check. */
+  const readWith = async (listing: Listing, signatureValid = true) => {
+    let signatureChecks = 0;
+    const result = await validateListingArtifact(
+      listing as unknown as Record<string, unknown>,
+      {
+        ...baseDeps(),
+        verifyListingSignature: () => {
+          signatureChecks += 1;
+          return signatureValid;
+        },
+        verifyIdentityPresentation: () => true,
+      },
+    );
+    return { result, signatureChecks };
+  };
+  const reachable = {
+    nowMs: () => 1,
+    registryHttpsSurfaces: ["https://rail.example/discovery"],
+    resolveHost: async () => ["203.0.114.11"],
+    probe: async () => ({ status: 200, bytes: 10, actionable: true }),
+  };
+
+  it.each([
+    ["ed25519", 86, 87],
+    ["ecdsa-secp256k1", 96, 98],
+  ])("reads %s with %i characters and rejects %i at step 1", async (algorithm, limit, over) => {
+    const accepted = await readWith(withSignature(fixture(), algorithm, limit));
+    expect(accepted.result).toMatchObject({ disposition: "verified", step: 9 });
+    expect(accepted.signatureChecks).toBe(1);
+
+    expect(await readWith(withSignature(fixture(), algorithm, over))).toEqual({
+      result: { disposition: "rejected", step: 1, reason: "listing-signature-too-large" },
+      signatureChecks: 0,
+    });
+  });
+
+  it.each([2, 86, 20_000])("leaves sr1-aggregate with %i characters to the signature check", async (length) => {
+    const listing = withSignature(fixture(), "sr1-aggregate", length);
+    const accepted = await readWith(listing);
+    expect(accepted.result).toMatchObject({ disposition: "verified", step: 9 });
+    expect(accepted.signatureChecks).toBe(1);
+
+    const refused = await readWith(listing, false);
+    expect(refused.result).toMatchObject({
+      disposition: "rejected",
+      step: 4,
+      reason: "listing-signature-invalid",
+    });
+    expect(refused.signatureChecks).toBe(1);
+
+    await expect(
+      checkListingRevocation(listing, "a".repeat(64), {
+        ...baseDeps().revocation,
+        nowMs: () => 1_790_000_000_000,
+      }),
+    ).resolves.toMatchObject({ disposition: "absent" });
+    await expect(
+      assessListingReachability(listing, reachable),
+    ).resolves.toMatchObject({ status: "reachable" });
+  });
+
+  it.each<[string, () => Listing, string]>([
+    ["an unknown algorithm", () => withSignature(fixture(), "future-algorithm", 86), "listing-signature-algorithm-unsupported"],
+    ["an algorithm named like an object member", () => withSignature(fixture(), "constructor", 86), "listing-signature-algorithm-unsupported"],
+    ["an unknown algorithm with a long value", () => withSignature(fixture(), "future-algorithm", 300), "listing-signature-algorithm-unsupported"],
+    ["an unknown algorithm in an oversized Listing", () => oversized(withSignature(fixture(), "future-algorithm", 86)), "listing-signature-algorithm-unsupported"],
+    ["a long value in an oversized Listing", () => oversized(withSignature(fixture(), "ed25519", 300)), "listing-signature-too-large"],
+    ["an oversized Listing", () => oversized(fixture()), "schema-invalid"],
+    ["an oversized Listing with a long sr1-aggregate value", () => oversized(withSignature(fixture(), "sr1-aggregate", 300)), "schema-invalid"],
+    ["a malformed body with an unknown algorithm", () => withoutPricing(withSignature(fixture(), "future-algorithm", 86)), "schema-invalid"],
+    ["a malformed body with a long value", () => withoutPricing(withSignature(fixture(), "ed25519", 300)), "schema-invalid"],
+    ["an extra signature field with an unknown algorithm and a long value", () => {
+      const listing = withSignature(fixture(), "future-algorithm", 300);
+      Object.assign(listing.signature, { extra: "x" });
+      return listing;
+    }, "schema-invalid"],
+    ["a blank signer with an unknown algorithm", () => {
+      const listing = withSignature(fixture(), "future-algorithm", 86);
+      listing.signature.signer = "";
+      return listing;
+    }, "schema-invalid"],
+    ["a padded long value", () => {
+      const listing = withSignature(fixture(), "ed25519", 300);
+      listing.signature.value += "=";
+      return listing;
+    }, "schema-invalid"],
+    ["an algorithm that is not a string", () => {
+      const listing = fixture();
+      Object.assign(listing.signature, { algorithm: 7 });
+      return listing;
+    }, "schema-invalid"],
+  ])("rejects %s at step 1 before the signature check", async (_name, listing, reason) => {
+    expect(await readWith(listing())).toEqual({
+      result: { disposition: "rejected", step: 1, reason },
+      signatureChecks: 0,
+    });
+  });
+
+  it("rejects a signature within its limit that does not verify at step 4", async () => {
+    const { result } = await readWith(withSignature(fixture(), "ed25519", 86), false);
+    expect(result).toMatchObject({
+      disposition: "rejected",
+      step: 4,
+      reason: "listing-signature-invalid",
+    });
+  });
+
+  it.each([
+    ["a did:web signer of 125 characters", `did:web:${"a".repeat(117)}`],
+    ["a signer with a long query", `did:demos:agent:${"ab".repeat(32)}?role=${"s".repeat(900)}`],
+  ])("verifies an 86-character Ed25519 value with %s", async (_name, signer) => {
+    const listing = withSignature(fixture(), "ed25519", 86);
+    listing.seller.identity.presentedBy = signer;
+    listing.seller.identity.claims = [{ ref: signer }];
+    listing.signature.signer = signer;
+
+    expect((await readWith(listing)).result).toMatchObject({ disposition: "verified", step: 9 });
+    await expect(
+      checkListingRevocation(listing, "a".repeat(64), {
+        ...baseDeps().revocation,
+        nowMs: () => 1_790_000_000_000,
+      }),
+    ).resolves.toMatchObject({ disposition: "absent" });
+    await expect(
+      assessListingReachability(listing, reachable),
+    ).resolves.toMatchObject({ status: "reachable" });
+  });
+
+  it.each([
+    ["a signature value over its limit", "ed25519", 87],
+    ["an unknown algorithm", "future-algorithm", 86],
+  ])("keeps revocation and reachability indeterminate for %s", async (_name, algorithm, length) => {
+    const listing = withSignature(fixture(), algorithm, length);
+    await expect(
+      checkListingRevocation(listing, "a".repeat(64), {
+        ...baseDeps().revocation,
+        nowMs: () => 1_790_000_000_000,
+      }),
+    ).resolves.toEqual({
+      disposition: "indeterminate",
+      reason: "malformed-revocation-listing",
+    });
+    await expect(assessListingReachability(listing, reachable)).resolves.toEqual({
+      status: "indeterminate",
+      checkedAt: 0,
+      reason: "listing-malformed",
+    });
+  });
+
   it("rejects a pay phase not bound to an accepted rail at reader step 8", async () => {
     const listing = fixture();
     listing.pipeline.splice(2, 0, {

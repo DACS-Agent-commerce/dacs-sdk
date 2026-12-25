@@ -50,6 +50,7 @@ import {
 } from "../canonical/index.js";
 import { isSafeJsonString } from "../canonical/snapshot.js";
 import {
+  hasSignatureFields,
   isCanonicalBase64Url,
   isComponentSignature,
 } from "./signaturePredicates.js";
@@ -918,29 +919,58 @@ export function isListingDraft(v: unknown): v is ListingDraft {
 const LISTING_SIZE_LIMIT_OCTETS = 16_384;
 
 /**
+ * Longest `signature.value` of a Listing, in Base64URL characters: 64 bytes for
+ * Ed25519, 72 bytes (the longest DER form) for ECDSA. These are bounds of this
+ * SDK, not rules of the Standard. `sr1-aggregate` is a known algorithm without a
+ * bound of this SDK, because the Standard fixes no length for it. An algorithm
+ * without a row is not supported here.
+ */
+const LISTING_SIGNATURE_VALUE_LIMITS: ReadonlyMap<string, number> = new Map([
+  ["ed25519", 86],
+  ["ecdsa-secp256k1", 96],
+  ["sr1-aggregate", Infinity],
+]);
+
+/** Why DACS-1 §6.3.4 reader step 1 refuses `v`, or null when it is a Listing envelope. */
+export function listingEnvelopeRefusal(
+  v: unknown,
+):
+  | "schema-invalid"
+  | "listing-signature-algorithm-unsupported"
+  | "listing-signature-too-large"
+  | null {
+  if (
+    !isObj(v) ||
+    !hasSignatureFields(v.signature) ||
+    !isCanonicalBase64Url(v.signature.value) ||
+    !isListingBody(v, false, false)
+  ) {
+    return "schema-invalid";
+  }
+  const valueLimit = LISTING_SIGNATURE_VALUE_LIMITS.get(v.signature.algorithm);
+  if (valueLimit === undefined) return "listing-signature-algorithm-unsupported";
+  if (v.signature.value.length > valueLimit) return "listing-signature-too-large";
+  try {
+    // The size cap covers the canonical form without the top-level signature.
+    const unsigned = Object.fromEntries(
+      Object.entries(v).filter(([member]) => member !== "signature"),
+    );
+    return Buffer.byteLength(canonicalize(unsigned), "utf8") <= LISTING_SIZE_LIMIT_OCTETS
+      ? null
+      : "schema-invalid";
+  } catch {
+    return "schema-invalid";
+  }
+}
+
+/**
  * DACS-1 §6.3.4 signed Listing envelope shape used by the ordered reader.
  * Runtime validity, cryptographic verification, revocation and authority reads
  * remain in their numbered steps. Signer authorization is deliberately
  * excluded so step 9 can still run after retaining an LRR `indeterminate`.
  */
 export function isListingEnvelope(v: unknown): v is ListingEnvelope {
-  if (
-    !isObj(v) ||
-    !isComponentSignature(v.signature) ||
-    !isCanonicalBase64Url(v.signature.value) ||
-    !isListingBody(v, false, false)
-  ) {
-    return false;
-  }
-  try {
-    // The size cap covers the canonical form without the top-level signature.
-    const unsigned = Object.fromEntries(
-      Object.entries(v).filter(([member]) => member !== "signature"),
-    );
-    return Buffer.byteLength(canonicalize(unsigned), "utf8") <= LISTING_SIZE_LIMIT_OCTETS;
-  } catch {
-    return false;
-  }
+  return listingEnvelopeRefusal(v) === null;
 }
 
 /** Signed normative DACS-1 §6.3.4 Listing structural validator. */
