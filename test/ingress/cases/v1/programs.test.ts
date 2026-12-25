@@ -102,6 +102,7 @@ import {
 import { PHASE1_POLICY, type Profile } from "../../../../src/ingress/v1/profile/policy.js";
 import { signingBytes } from "../../../../src/ingress/v1/signing/signing-bytes.js";
 import { finalityCommitmentAddress } from "../../../../src/negotiate/commitment.js";
+import { envelopeSignatureBytes } from "../../../../src/wire/validate.js";
 import type { BundleRequirement, IdentityBundle } from "../../../../src/artifacts/types.js";
 
 // @ts-expect-error stand-in.mjs is a plain Node ESM test helper without a separate declaration file
@@ -147,47 +148,58 @@ const rawBytesOf = (input: Readonly<Record<string, unknown>>): Uint8Array => {
 };
 
 const NON_RUN_REASONS: Readonly<Record<string, string>> = {
-  "prompt.approval/valid": "no program: C02.browser is not on this line",
-  "prompt.approval/unreadable": "no program: C02.browser is not on this line",
-  "prompt.approval/wrong-form": "no program: C02.browser is not on this line",
-  "prompt.approval/wrong-origin": "no program: C02.browser is not on this line",
-  "prompt.approval/wrong-wallet": "no program: C02.browser is not on this line",
-  "prompt.approval/wrong-network": "no program: C02.browser is not on this line",
-  "prompt.approval/expired-or-skewed-time": "no program: C02.browser is not on this line",
-  "prompt.approval/listing-mismatch": "no program: C02.browser is not on this line",
-  "prompt.approval/terms-mismatch": "no program: C02.browser is not on this line",
-  "prompt.approval/profile-mismatch": "no program: C02.browser is not on this line",
-  "prompt.approval/listing-signature-invalid": "no program: C02.browser is not on this line",
-  "credential.requirement/asked-and-too-old": "no program emits fault counterparty on stale maxAge without a signed CompositeVerificationRecord (CRED.require); verifyCompositeVerificationRecord only turns mixedEntries effectiveDecision to fail",
+  "prompt.approval/valid": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/unreadable": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/wrong-form": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/wrong-origin": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/wrong-wallet": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/wrong-network": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/expired-or-skewed-time": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/listing-mismatch": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/terms-mismatch": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/profile-mismatch": "no program: the browser approval prompt module is not in this checkout",
+  "prompt.approval/listing-signature-invalid": "no program: the browser approval prompt module is not in this checkout",
+  "credential.requirement/asked-and-too-old": "no program emits fault counterparty on stale maxAge without a signed CompositeVerificationRecord; verifyCompositeVerificationRecord only turns mixedEntries effectiveDecision to fail",
 };
 
+// Accepted examples that current programs intentionally refuse with the exact recorded refusal word.
 const KNOWN_DIFFERENCES: Readonly<Record<string, string>> = {
-  "claim.canonical/colon-in-parameter": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
-  "claim.canonical/parameters-sorted": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
-  "claim.canonical/scheme-case-on-read": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
-  "claim.demos-agent/scheme-case-on-read": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
-  "sign.hash-tag/signature-separator": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/agreement": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/amendment": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/auto-accept-commitment": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/bundle": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/bundle-binding": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/channelmsg": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/commitment": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/entitlement": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/evidence-bound-fault-bundle": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/evidence-bound-fault-bundle-pointer": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/fault-bundle": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/fault-bundle-pointer": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/identity-bound-agreement": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/identity-bound-payee-agreement": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/payload-attestation": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/prior-payment-disposition": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/rating": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.pair/transcript": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
-  "sign.two-part/auto-accept-instance": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts (autoAcceptInstanceBytes matches)",
-  "sign.two-part/session-binding": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts (sessionBindingBytes matches)",
+  "claim.canonical/colon-in-parameter": "identity.claim_reference_noncanonical",
+  "claim.canonical/parameters-sorted": "identity.claim_reference_noncanonical",
+  "claim.canonical/scheme-case-on-read": "identity.claim_reference_noncanonical",
+  "claim.demos-agent/scheme-case-on-read": "identity.claim_reference_noncanonical",
+  "sign.hash-tag/signature-separator": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/agreement": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/amendment": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/auto-accept-commitment": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/bundle": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/bundle-binding": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/channelmsg": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/commitment": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/entitlement": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/evidence-bound-fault-bundle": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/evidence-bound-fault-bundle-pointer": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/fault-bundle": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/fault-bundle-pointer": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/identity-bound-agreement": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/identity-bound-payee-agreement": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/payload-attestation": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/prior-payment-disposition": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/rating": "SIGNING-PAIR-NOT-LISTED",
+  "sign.pair/transcript": "SIGNING-PAIR-NOT-LISTED",
+  "sign.two-part/auto-accept-instance": "SIGNING-PAIR-NOT-LISTED",
+  "sign.two-part/session-binding": "SIGNING-PAIR-NOT-LISTED",
 };
+
+class ResultRefusalMismatch extends Error {
+  constructor(
+    readonly caseId: string,
+    readonly code: string,
+  ) {
+    super(`${caseId}: expected accepted, got ${code}`);
+    this.name = "ResultRefusalMismatch";
+  }
+}
 
 const CANDIDATE_PROFILE: Profile = {
   ...PHASE1_POLICY.active,
@@ -203,7 +215,7 @@ const UNKNOWN_PAY: PaymentRecords = { started: { jobId: JOB_ID }, proof: null };
 
 function expectResultMatch(ex: SharedExample, res: Result<unknown>): void {
   if (ex.expected === "accepted") {
-    expect(res.ok, `${ex.id}: expected accepted, got ${res.ok ? "ok" : res.error.code}`).toBe(true);
+    if (!res.ok) throw new ResultRefusalMismatch(ex.id, res.error.code);
     return;
   }
   expect(res.ok, `${ex.id}: expected refused (${ex.word ?? "open"}), got accepted`).toBe(false);
@@ -337,25 +349,43 @@ function runAmountRead(ex: SharedExample): void {
 }
 
 function runAmountWrite(ex: SharedExample): void {
+  let canonical: string | undefined;
+  let caught: unknown;
+  let threw = false;
   try {
-    const canonical = canonicalizeDecimal(ex.input.amount as string);
-    expect(ex.expected, `${ex.id}: got ${canonical}`).toBe("accepted");
-    if (typeof ex.want?.canonical === "string") expect(canonical, ex.id).toBe(ex.want.canonical);
+    canonical = canonicalizeDecimal(ex.input.amount as string);
   } catch (err) {
-    expect(ex.expected, `${ex.id}: threw ${String(err)}`).toBe("refused");
-    if (err instanceof DacsError && ex.word !== null) expect(err.code, ex.id).toBe(ex.word);
+    threw = true;
+    caught = err;
   }
+  if (ex.expected === "accepted") {
+    expect(threw, `${ex.id}: threw ${String(caught)}`).toBe(false);
+    if (typeof ex.want?.canonical === "string") expect(canonical, ex.id).toBe(ex.want.canonical);
+    return;
+  }
+  expect(threw, `${ex.id}: expected refused (${ex.word ?? "open"}), got ${String(canonical)}`).toBe(true);
+  expect(caught, `${ex.id}: crash is not a DacsError refusal`).toBeInstanceOf(DacsError);
+  if (ex.word !== null) expect((caught as DacsError).code, ex.id).toBe(ex.word);
 }
 
 function runAmountUnits(ex: SharedExample): void {
+  let units: string | undefined;
+  let caught: unknown;
+  let threw = false;
   try {
-    const units = baseUnits(ex.input.amount as string, ex.input.decimals as number);
-    expect(ex.expected, `${ex.id}: got ${units}`).toBe("accepted");
-    if (typeof ex.want?.units === "string") expect(units, ex.id).toBe(ex.want.units);
+    units = baseUnits(ex.input.amount as string, ex.input.decimals as number);
   } catch (err) {
-    expect(ex.expected, `${ex.id}: threw ${String(err)}`).toBe("refused");
-    if (err instanceof DacsError && ex.word !== null) expect(err.code, ex.id).toBe(ex.word);
+    threw = true;
+    caught = err;
   }
+  if (ex.expected === "accepted") {
+    expect(threw, `${ex.id}: threw ${String(caught)}`).toBe(false);
+    if (typeof ex.want?.units === "string") expect(units, ex.id).toBe(ex.want.units);
+    return;
+  }
+  expect(threw, `${ex.id}: expected refused (${ex.word ?? "open"}), got ${String(units)}`).toBe(true);
+  expect(caught, `${ex.id}: crash is not a DacsError refusal`).toBeInstanceOf(DacsError);
+  if (ex.word !== null) expect((caught as DacsError).code, ex.id).toBe(ex.word);
 }
 
 function runContractRefusal(ex: SharedExample): void {
@@ -520,15 +550,37 @@ function runSigningRule(ex: SharedExample): void {
   }
 }
 
+const BASE_LISTING_FOR_SIG_CHECK = allExamples.find(
+  (row) => row.id === "bytes.listing-size/exactly-16384",
+)!.input.listing as Record<string, unknown>;
+
 function runSignValue(ex: SharedExample): void {
   const sig = ex.input.signature as string;
   const alg = ex.input.algorithm as string;
   const base64Ok = isComponentSignatureAlgorithm(alg) && isCanonicalBase64Url(sig);
   const decoded = base64Ok ? Buffer.from(sig, "base64url") : null;
-  const ed25519LenOk = alg !== "ed25519" || (decoded !== null && decoded.length === 64);
-  const ecdsaLenOk = alg !== "ecdsa-secp256k1" || sig.length <= 96;
-  const accepted = base64Ok && ed25519LenOk && ecdsaLenOk;
-  expect(accepted, `${ex.id}: base64Ok=${String(base64Ok)} alg=${alg} charLen=${sig.length}`).toBe(ex.expected === "accepted");
+  const listingRefusal = listingEnvelopeRefusal({
+    ...BASE_LISTING_FOR_SIG_CHECK,
+    signature: {
+      ...(BASE_LISTING_FOR_SIG_CHECK.signature as Record<string, unknown>),
+      algorithm: alg,
+      value: sig,
+    },
+  });
+  const listingOk = listingRefusal === null;
+  let ed25519Ok = true;
+  if (alg === "ed25519" && base64Ok && !/^[0-9a-fA-F]{128}$/.test(sig)) {
+    try {
+      envelopeSignatureBytes(sig);
+    } catch {
+      ed25519Ok = false;
+    }
+  }
+  const accepted = base64Ok && listingOk && ed25519Ok;
+  expect(
+    accepted,
+    `${ex.id}: base64Ok=${String(base64Ok)} listing=${String(listingRefusal)} ed25519Ok=${String(ed25519Ok)}`,
+  ).toBe(ex.expected === "accepted");
   if (typeof ex.want?.charLength === "number") expect(sig.length, ex.id).toBe(ex.want.charLength);
   if (typeof ex.want?.byteLength === "number" && decoded !== null) expect(decoded.length, ex.id).toBe(ex.want.byteLength);
 }
@@ -1003,25 +1055,34 @@ async function runCredentialResult(ex: SharedExample): Promise<void> {
     return;
   }
   if (
-    ex.id === "credential.result/domain-no-answer" ||
-    ex.id === "credential.result/domain-not-provable" ||
-    ex.id === "credential.result/domain-unlinked"
+    typeof inp.claim === "string" &&
+    inp.claim.startsWith("domain:") &&
+    (inp.nodeAnswered === false || inp.proven === false || inp.domainPresent === false)
   ) {
-    const claim = inp.claim as string;
+    const claim = inp.claim;
     const host = claim.slice("domain:".length);
     const tx = "c".repeat(64);
     const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, tx, 10, 1790000000000) }]);
-    const resolution: DemosGcrResolution = ex.id === "credential.result/domain-unlinked"
-      ? { status: "indeterminate", reason: "no-longer-recorded" }
-      : ex.id === "credential.result/domain-not-provable"
-        ? { status: "indeterminate", reason: "record-not-provable" }
-        : { status: "indeterminate", reason: "record-unavailable" };
     const answer = await readCredentials(
       baseInput(bundle, SELLER_HEX, 1790000001000),
       baseDeps({
+        listedLinks: async () => (
+          inp.nodeListsDomain === true
+            ? { result: 200, response: { web2: { domain: [{ username: host }] } } }
+            : {}
+        ),
         provenLink: async () => {
-          if (ex.id === "credential.result/domain-no-answer") throw new Error("offline");
-          return resolution;
+          if (inp.nodeAnswered === false) throw new Error("offline");
+          if (inp.proven === false) {
+            return {
+              ...authenticatedDomainResolution(host, SELLER_HEX, tx, 10, 1790000000000),
+              sourceAuthentication: { inclusionProofCoversTransaction: false, blockFinalized: false },
+            };
+          }
+          if (inp.domainPresent === false) {
+            return { status: "indeterminate", reason: "no-longer-recorded" };
+          }
+          return authenticatedDomainResolution(host, SELLER_HEX, tx, 10, 1790000000000);
         },
       }),
     );
@@ -1211,7 +1272,11 @@ describe("shared examples v1 against finished programs", () => {
       try {
         await runner(ex);
       } catch (err) {
-        differences[ex.id] = err instanceof Error ? err.message : String(err);
+        if (err instanceof ResultRefusalMismatch) {
+          differences[ex.id] = err.code;
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -1220,6 +1285,6 @@ describe("shared examples v1 against finished programs", () => {
     expect(ran.length).toBe(367);
     expect(notRun.length).toBe(12);
     expect(notRun.sort()).toStrictEqual(Object.keys(NON_RUN_REASONS).sort());
-    expect(Object.keys(differences).sort()).toStrictEqual(Object.keys(KNOWN_DIFFERENCES).sort());
+    expect(differences).toStrictEqual(KNOWN_DIFFERENCES);
   });
 });
