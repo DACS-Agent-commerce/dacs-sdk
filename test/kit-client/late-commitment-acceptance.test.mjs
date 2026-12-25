@@ -166,9 +166,9 @@ test('a commitment accepted by the seller after the purchase payment time produc
 test('a commitment accepted by the seller after the seller session payment margin leaves the purchase held until cancel ends it unpaid', async (t) => {
   const world = await createPaidWorld(t, { seams });
   stampBlocks(world);
-  // Seller session expires at T0 + 840_000 with a 300_000 ms payment safety margin (cutoff T0 + 540_000);
-  // at T0 + 600_000 the seller still accepts the commit while the approval link (900_000 ms) and payment window (1_800_000 ms) remain open.
-  const commitOffsetMs = 600_000;
+  // The buyer's delegation ends at T0 + 840_000 with a 300_000 ms payment safety margin (cutoff T0 + 540_000), and the seller's session at
+  // T0 + 600_000. At T0 + 570_000 the seller still accepts the commit while the approval link (900_000 ms) and payment window (1_800_000 ms) remain open.
+  const commitOffsetMs = 570_000;
   scheduleCommitClock(world, { beforeCommitMs: commitOffsetMs });
   let afterCommit = null;
   const buyer = await openWithSeparateLatch(world, {
@@ -199,3 +199,41 @@ test('a commitment accepted by the seller after the seller session payment margi
   const next = await buyer.service.prepare({ ...world.selection(buyer), idempotencyKey: 'TEST-after-cancelled-late-commit' });
   assert.equal(next.created, true, 'wallet can prepare a new purchase after cancel');
 });
+
+for (const [title, offsetMs, ended] of [['as cancelled', 600_000, 'cancelled'], ['as expired after its payment time', 1_900_000, 'expired']]) {
+  test(`a commitment request that reaches the seller as its session ends commits and pays nothing, and the purchase ends unpaid ${title}`, async (t) => {
+    const world = await createPaidWorld(t, { seams });
+    stampBlocks(world);
+    scheduleCommitClock(world, { beforeCommitMs: 600_000 });
+    let afterCommit = null;
+    const buyer = await openWithSeparateLatch(world, { onSubmit: ({ operation }) => { afterCommit = operation; } });
+    const { record } = await world.run();
+    const id = world.prepared[0].id;
+    const { token } = buyer.soleRetainedPurchase();
+    const assertNothingCommittedOrPaid = () => {
+      const { coords, approvals } = readTables(world.options.stateDir, id);
+      assert.equal(coords, undefined, 'no payment handoff saved');
+      assert.equal(approvals, 0, 'no payment approval recorded');
+      assert.equal(world.nativeSignatures.length, 0, 'no payment signature');
+      assert.equal(world.node.confirms.filter(isNative).length + world.node.broadcasts.filter(isNative).length, 0, 'no payment sent');
+      assert.equal(world.node.broadcasts.filter(isAgreement).length, 1, 'Agreement CREATE anchored once');
+      assert.equal(world.node.broadcasts.filter(isCommitment).length, 0, 'the seller committed nothing');
+    };
+
+    assert.equal(record.success, false, JSON.stringify(record.steps));
+    assert.equal(afterCommit?.status, 'agreement_pending');
+    assert.equal(afterCommit?.state?.protocol?.stage, 'agreement-anchored');
+    assertNothingCommittedOrPaid();
+
+    world.wall.offsetMs = offsetMs;
+    await assert.rejects(buyer.service.prepareHandoff({ operationId: id, token }));
+    const cancel = buyer.service.cancel({ accountId: buyer.accountId, operationId: id });
+    if (ended === 'cancelled') assert.equal((await cancel).cancelled, true);
+    else await assert.rejects(cancel, { code: 'invalid_state' });
+    assert.equal(readTables(world.options.stateDir, id).operation.status, ended);
+    assertNothingCommittedOrPaid();
+
+    const next = await buyer.service.prepare({ ...world.selection(buyer), idempotencyKey: 'TEST-after-ended-session' });
+    assert.equal(next.created, true, 'wallet can prepare a new purchase');
+  });
+}
