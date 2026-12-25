@@ -547,6 +547,7 @@ export const WEIGHTS = {
     "test/native-withheld-broadcast-retry.test.mjs": 1,
     "test/native-withheld-reopen.test.mjs": 4,
     "test/negotiate-phase-after-readback.test.mjs": 1,
+    "test/negotiation-buyer-rules.test.mjs": 2.5,
     "test/network-binding.test.mjs": 1,
     "test/node-demos-loading.test.mjs": 8,
     "test/node-endpoint.test.mjs": 1,
