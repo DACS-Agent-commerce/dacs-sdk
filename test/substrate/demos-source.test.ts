@@ -396,7 +396,7 @@ describe("demosSource", () => {
   });
 
   it("ends the question when the node says that the request went to the wrong server", async () => {
-    const proofServer = await startServer((_req, res) => sendJson(res, 421, '{"error":"misdirected"}'));
+    const proofServer = await startServer((_req, res) => sendJson(res, 421, proofReplyJson()));
     const proofSource = createDemosSource({ node: proofServer.url, limits: defaultLimits() });
     const onProof = expectIncomplete(await proofSource.fetch({ ask: "state", expect: listingExpect() }));
     expect(onProof.decision).toEqual(LOOKUP);
@@ -405,7 +405,7 @@ describe("demosSource", () => {
 
     const recordServer = await startServer((req, res) => {
       if (req.method === "POST") return sendJson(res, 200, proofReplyJson());
-      return sendJson(res, 421, '{"error":"misdirected"}');
+      return sendJson(res, 421, recordReplyJson());
     });
     const recordSource = createDemosSource({ node: recordServer.url, limits: defaultLimits() });
     const onRecord = expectIncomplete(await recordSource.fetch({ ask: "state", expect: listingExpect() }));
@@ -769,6 +769,7 @@ describe("demosSource", () => {
     const source = createDemosSource({ node: server.url, limits: defaultLimits() });
 
     const blockCases: Array<[number, string]> = [
+      [503, segmentReplyJson(10, 11, 11)],
       [503, '{"error":"busy"}'],
       [503, '{"error":"node_not_synced"}'],
       [404, '{"error":"not_found"}'],
@@ -787,6 +788,7 @@ describe("demosSource", () => {
     }
 
     const validatorCases: Array<[number, string]> = [
+      [503, validatorReplyJson(9)],
       [503, '{"error":"node_not_synced"}'],
       [404, '{"error":"not_found"}'],
       [410, '{"error":"history_unavailable"}'],
