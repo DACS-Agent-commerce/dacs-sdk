@@ -39,6 +39,8 @@ const PAID_STAGES = new Set([
   'bundle-rejected',
 ]);
 
+const VERIFIED_DELIVERY_STAGES = new Set(['awaiting-countersignature', 'completed']);
+
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const refuse = (code, exitCode = EXIT_REFUSAL) => Object.assign(new Error(code), { code, exitCode });
 
@@ -159,7 +161,10 @@ function summarizeRow(row) {
   const holdStatus = evidenceHold === null ? null : optionalString(evidenceHold, 'status');
 
   const paid = row.status === 'settled_verified' && stage !== null && PAID_STAGES.has(stage);
-  const evidenceVerified = deliveryPresent && deliveryIsFinal(protocol);
+  const evidenceVerified = deliveryPresent && (
+    deliveryIsFinal(protocol)
+    || (stage !== null && VERIFIED_DELIVERY_STAGES.has(stage) && evidenceHold === null)
+  );
 
   return {
     schema: DELIVERY_LOOK_SCHEMA,
@@ -182,7 +187,8 @@ function summarizeRow(row) {
 /**
  * Inspect the sole retained purchase in `--state-dir` read-only.
  * Writes one JSON line to `stdout` when a purchase row is readable (exit 0 only
- * when paid, delivery present, and `deliveryIsFinal` returns true), or one
+ * when paid, delivery present, and `deliveryIsFinal` returns true or the stage
+ * is `awaiting-countersignature` / `completed` without an `evidenceHold`), or one
  * closed `{ ok: false, code }` JSON line to `stderr` on usage (2) or refusal (1).
  */
 export function runDeliveryLook({ argv, stdout = process.stdout, stderr = process.stderr }) {
