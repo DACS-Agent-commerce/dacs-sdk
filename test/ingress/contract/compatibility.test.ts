@@ -113,6 +113,37 @@ describe("compatibility", () => {
     );
   });
 
+  it("refuses a policy list containing a hole or non-record with POLICY-MISSING", () => {
+    const missing = policyError("POLICY-MISSING", "missing", "stop");
+    const holeOnly = new Array<Policy>(1);
+    const holeFirst = [, POLICY] as unknown as readonly Policy[];
+    const holeSecond = [POLICY, ,] as unknown as readonly Policy[];
+    const holeBetween = [POLICY, , POLICY] as unknown as readonly Policy[];
+    const holeThird = [POLICY, { ...POLICY }, ,] as unknown as readonly Policy[];
+
+    for (const [label, found] of [
+      ["hole only", holeOnly],
+      ["hole before valid record", holeFirst],
+      ["hole after valid record", holeSecond],
+      ["hole between two valid records", holeBetween],
+      ["hole after two valid records", holeThird],
+      ["null only", [null]],
+      ["null after valid record", [POLICY, null]],
+      ["null after two valid records", [POLICY, { ...POLICY }, null]],
+      ["text only", ["policy"]],
+      ["text after valid record", [POLICY, "policy"]],
+      ["list only", [[]]],
+      ["list after valid record", [POLICY, []]],
+    ] as const) {
+      expect(onePolicy(found as readonly Policy[]), label).toStrictEqual(missing);
+    }
+
+    expect(onePolicy([POLICY])).toStrictEqual({
+      ok: true,
+      value: { policy: POLICY, digest: POLICY_DIGEST },
+    });
+  });
+
   it("refuses a policy record made for other versions than this program runs", () => {
     const withoutDacs5 = { ...PHASE1_POLICY.active.modules } as Record<string, string>;
     delete withoutDacs5["DACS-5"];

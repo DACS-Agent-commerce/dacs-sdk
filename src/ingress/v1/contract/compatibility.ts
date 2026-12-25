@@ -51,6 +51,9 @@ export const APPROVED_POLICY_DIGESTS: readonly string[] = Object.freeze([]);
 
 /** The policy record, from every place of this installation that holds one. An equal second one is refused too. */
 export function onePolicy(found: readonly Policy[]): Result<LocalPolicy> {
+  for (let i = 0; i < found.length; i += 1) {
+    if (!Object.hasOwn(found, i) || !isRecord(found[i])) return policyRefusal("POLICY-MISSING");
+  }
   const [policy, second] = found;
   if (policy === undefined) return policyRefusal("POLICY-MISSING");
   if (second !== undefined) return policyRefusal("POLICY-SECOND");
