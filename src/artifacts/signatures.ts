@@ -316,8 +316,8 @@ async function buildComponentSignatureFromSnapshot(
  * `signature.signer_callback_invalid`, `signature.artifact_already_signed`,
  * `signature.separator_unregistered`, `signature.separator_composite`,
  * `signature.signer_inputs_mutated` and `signature.signer_output_invalid`.
- * The two errors raised while the artifact is copied, "… is not stable
- * canonical JSON" and "… must be a JSON object in canonical form", carry no code.
+ * Copying the artifact fails with `canonical.json_unstable` for unstable
+ * canonical JSON or `canonical.object_required` for a non-object value.
  * An error thrown by the `sign` callback itself is rethrown unchanged: it is
  * whatever the callback threw, so it is a `DacsError` only if the callback threw
  * one.

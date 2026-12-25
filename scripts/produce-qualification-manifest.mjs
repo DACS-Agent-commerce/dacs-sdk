@@ -9,7 +9,7 @@
 // loads the canonical encoder when it is called. Run directly, it is the qualification runner's
 // `produce-manifest` command.
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { constants, existsSync, realpathSync } from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +21,7 @@ const RUNS_DIRECTORY = "runs";
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const RUN_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const MAX_KIND_LENGTH = 64;
+const READ_EXISTING_FLAGS = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 
 /** The largest result record or run record file, in bytes. */
 export const RESULT_RECORD_MAX_BYTES = 32 * 1024;
@@ -47,7 +48,8 @@ export class QualificationEvidenceError extends Error {
 
 /** The file operations the publisher and the evidence readers use, bound to `node:fs/promises`.
  * `open` returns a handle with `close()`; `lstat` does not follow a link at the leaf; `readFile(path,
- * maxBytes)` returns at most `maxBytes` bytes of a regular file; `readdir(path, maxEntries)` returns at
+ * maxBytes, options)` returns at most `maxBytes` bytes of a regular file and refuses a link at the leaf only
+ * when `noFollow` is set. `readdir(path, maxEntries)` returns at
  * most `maxEntries + 1` names, so a caller can tell a directory over its bound. */
 export const nodeEvidenceFs = {
   open: (path, flags) => fsPromises.open(path, flags),
@@ -57,8 +59,8 @@ export const nodeEvidenceFs = {
   link: (existing, path) => fsPromises.link(existing, path),
   unlink: (path) => fsPromises.unlink(path),
   mkdir: (path) => fsPromises.mkdir(path),
-  async readFile(path, maxBytes) {
-    const handle = await fsPromises.open(path, "r");
+  async readFile(path, maxBytes, { noFollow = false } = {}) {
+    const handle = await fsPromises.open(path, noFollow ? READ_EXISTING_FLAGS : "r");
     try {
       if (!(await handle.stat()).isFile()) throw new Error(`${path} is not a regular file`);
       const buffer = Buffer.alloc(maxBytes);
@@ -155,7 +157,7 @@ export function createEvidencePublisher(fs, invocationId = randomUUID()) {
       }
     }
     // One byte more than the new entry: an existing entry of any other length differs.
-    return guarded("evidence_write_failed", `reading ${finalPath}`, () => fs.readFile(finalPath, bytes.length + 1));
+    return guarded("evidence_write_failed", `reading ${finalPath}`, () => fs.readFile(finalPath, bytes.length + 1, { noFollow: true }));
   }
 
   async function publishExclusive(directory, name, bytes) {

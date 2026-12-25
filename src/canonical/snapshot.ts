@@ -259,7 +259,10 @@ export function snapshotWireJsonRead<T>(value: T, label: string): T {
     }
     return snapshot;
   } catch (cause) {
-    throw new DacsError(`${label} is not stable wire JSON`, { cause });
+    throw new DacsError(`${label} is not stable wire JSON`, {
+      cause,
+      code: "canonical.wire_json_unstable",
+    });
   }
 }
 
@@ -293,7 +296,10 @@ function snapshotCanonicalJsonInternal<T>(
     }
     return snapshot;
   } catch (cause) {
-    throw new DacsError(`${label} is not stable canonical JSON`, { cause });
+    throw new DacsError(`${label} is not stable canonical JSON`, {
+      cause,
+      code: "canonical.json_unstable",
+    });
   }
 }
 
@@ -307,7 +313,9 @@ export function snapshotCanonicalJsonObject<
     typeof snapshot !== "object" ||
     Array.isArray(snapshot)
   ) {
-    throw new DacsError(`${label} must be a JSON object in canonical form`);
+    throw new DacsError(`${label} must be a JSON object in canonical form`, {
+      code: "canonical.object_required",
+    });
   }
   return snapshot;
 }
