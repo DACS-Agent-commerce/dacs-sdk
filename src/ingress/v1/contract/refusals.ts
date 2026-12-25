@@ -6,7 +6,7 @@ import { CAUSES, EFFECTS, NEXT_STEPS, type Cause, type NextStep, type Problem, t
 export type RefusalWords = Readonly<Record<string, readonly [Cause, NextStep]>>;
 
 /** A word is never renamed, removed or given another meaning. */
-export const REFUSALS: RefusalWords = {
+export const REFUSALS: RefusalWords = deepFreeze({
   // Bytes and JSON
   "BYTE-INPUT-REQUIRED": ["invalid", "stop"], // not a real byte array
   "BYTE-LIMIT-EXCEEDED": ["invalid", "stop"],
@@ -68,7 +68,7 @@ export const REFUSALS: RefusalWords = {
   "PROFILE-ACT-NOT-ALLOWED": ["denied", "read-only"], // not one of the acts a paid job still needs
   // Refusals that are read back
   "UNKNOWN-WORD": ["invalid", "stop"], // an unknown cause, effect or next step, or another form
-};
+});
 
 /**
  * The one builder for one closed list of words. The refused step had no effect yet. It throws for a word that is not

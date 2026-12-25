@@ -67,7 +67,9 @@ const throughJson = (value: unknown): unknown => JSON.parse(JSON.stringify(value
 describe("refusals", () => {
   it("keeps every listed word with its cause and next step", () => {
     expect(REFUSALS).toStrictEqual(WORDS);
+    expect(Object.isFrozen(REFUSALS)).toBe(true);
     for (const [code, [cause, next]] of Object.entries(WORDS)) {
+      expect(Object.isFrozen(REFUSALS[code]), code).toBe(true);
       expect(refusal(code)).toStrictEqual({ ok: false, error: { code, cause, effect: "none", next } });
     }
   });

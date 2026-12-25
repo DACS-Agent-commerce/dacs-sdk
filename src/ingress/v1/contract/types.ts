@@ -1,5 +1,5 @@
-// The types and fixed words that every check of incoming data shares. They are local: none of them is sent to
-// another party.
+// The types and fixed words that every check of incoming data shares. They stay local; only PROFILE-JOB-HELD
+// may be sent, as a hint in the answer about a held job.
 
 /** Why something was refused. */
 export const CAUSES = Object.freeze(["invalid", "conflict", "missing", "unavailable", "unsupported", "expired", "denied"] as const);
