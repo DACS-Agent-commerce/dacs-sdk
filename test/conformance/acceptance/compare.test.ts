@@ -276,13 +276,17 @@ describe("ordered trace comparator", () => {
   });
 
   it("never passes an undecided case even when every observed step matches", () => {
-    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-undecided", seen: shortSeen() }));
+    const out = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-undecided", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "open" }],
+    }));
     expect(out.result).toBe("unknown");
     expect(out.first?.kind).toBe("case-undecided");
   });
 
   it("never passes a case that is not ready", () => {
-    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-waiting", seen: shortSeen() }));
+    const out = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-waiting", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "open" }],
+    }));
     expect(out.result).toBe("unknown");
     expect(out.first?.kind).toBe("case-not-ready");
     expect(out.first?.why).toBe("words proposed");
@@ -367,7 +371,9 @@ describe("ordered trace comparator", () => {
       both("challenge", "seller"), both("prompt", "buyer"), both("other signature", "buyer"), both("credential call", "seller"),
       { event: "vet record" as const, by: "seller" as const, job: "j1", happened: "yes" as const, ref: VET_REF_SELLER }, both("write", "seller"),
     ];
-    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-late-commit", seen }));
+    const out = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-late-commit", seen, answers: [{ job: "j1", by: "buyer", status: "closed", cause: "deadline-expired" }],
+    }));
     expect(out.first).toBeNull();
     expect(out.result).toBe("passed");
   });
@@ -478,7 +484,9 @@ describe("ordered trace comparator", () => {
     const diverged = JSON.parse(Buffer.from(paidTwice.comparisonBytes).toString("utf8"));
     expect([diverged.status, diverged.secondPaymentDetected, paidTwice.run.judged?.result]).toEqual(["diverged", true, "failed"]);
 
-    const waiting = judgeRun(catalog, scenarios, makeRun(catalog, { case: "buy-undecided", seen: shortSeen() }), "seller");
+    const waiting = judgeRun(catalog, scenarios, makeRun(catalog, {
+      case: "buy-undecided", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "open" }],
+    }), "seller");
     expect(JSON.parse(Buffer.from(waiting.comparisonBytes).toString("utf8")).status).toBe("undecided");
 
     const incompleteWaiting = judgeRun(catalog, scenarios, makeRun(catalog, { case: "buy-waiting", seen: shortSeen(), answers: [] }), "seller");
@@ -560,11 +568,14 @@ describe("ordered trace comparator", () => {
     const twoCase = real.cases.find((c) => c.case === "one-payment-claimed-for-two-purchases")!;
     const twiceCase = real.cases.find((c) => c.case === "same-payment-claimed-twice-for-one-purchase")!;
     const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [twoCase, twiceCase] }), "utf8"));
-    const toPay = (job: string) => goodSeen(job).slice(0, 19);
+    const jobSeen = (job: string) => goodSeen(job).map((e) => (
+      e.event === "vet record" ? { ...e, ref: sha256Hex(`${job}:${e.by}`) } : e
+    ));
+    const toPay = (job: string) => jobSeen(job).slice(0, 19);
     const twoSeen = [
-      ...goodSeen("first"), { event: "restart" as const, by: "seller" as const, job: "first", happened: "yes" as const },
+      ...jobSeen("first"), { event: "restart" as const, by: "seller" as const, job: "first", happened: "yes" as const },
       ...toPay("second"), { event: "restart" as const, by: "seller" as const, job: "second", happened: "yes" as const },
-      ...goodSeen("concurrent first"), ...toPay("concurrent second"),
+      ...jobSeen("concurrent first"), ...toPay("concurrent second"),
     ];
     const twoAnswers = [
       { job: "first", by: "buyer" as const, status: "bought" },
@@ -639,5 +650,218 @@ describe("ordered trace comparator", () => {
     }));
     expect(reorderedOut.result).toBe("failed");
     expect(reorderedOut.first?.kind).toBe("order-mismatch");
+  });
+
+  it("checks cross-side order guards while leaving independent writes free", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+
+    // Buyer pays before seller's vet record and write.
+    const payEarly = goodSeen("first");
+    const payIdx = payEarly.findIndex((e) => e.event === "payment" && e.by === "buyer");
+    const [payment] = payEarly.splice(payIdx, 1);
+    payEarly.splice(6, 0, payment!);
+    const earlyPayOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: payEarly, answers }));
+    expect(earlyPayOut.result).toBe("failed");
+    expect(earlyPayOut.all.some((d) => d.kind === "order-between-sides")).toBe(true);
+
+    // Seller delivers before buyer pays.
+    const delEarly = goodSeen("first");
+    const delIdx = delEarly.findIndex((e) => e.event === "delivery" && e.by === "seller");
+    const [delivery] = delEarly.splice(delIdx, 1);
+    const payPos = delEarly.findIndex((e) => e.event === "payment" && e.by === "buyer");
+    delEarly.splice(payPos, 0, delivery!);
+    const earlyDelOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: delEarly, answers }));
+    expect(earlyDelOut.result).toBe("failed");
+    expect(earlyDelOut.all.some((d) => d.kind === "order-between-sides")).toBe(true);
+
+    // Unknown seller vet record does not trigger order-between-sides for that pair;
+    // when seller write is also unknown, no order-between-sides finding fires at all.
+    const payEarlyUnknownVet = payEarly.map((e) => (
+      e.event === "vet record" && e.by === "seller" ? { event: e.event, by: e.by, job: e.job, happened: "unknown" as const, ref: e.ref } : e
+    ));
+    const unknownVetOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: payEarlyUnknownVet, answers }));
+    expect(unknownVetOut.all.some((d) => d.kind === "order-between-sides" && d.expected === "seller vet record")).toBe(false);
+    const payEarlyUnknownBoth = payEarlyUnknownVet.map((e) => (
+      e.event === "write" && e.by === "seller" ? { event: e.event, by: e.by, job: e.job, happened: "unknown" as const, committed: "unknown" as const } : e
+    ));
+    const unknownBothOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: payEarlyUnknownBoth, answers }));
+    expect(unknownBothOut.all.some((d) => d.kind === "order-between-sides")).toBe(false);
+
+    // Close right run: buyer writes its check before seller writes its check (independent writes stay free,
+    // each side keeping its own event order, payment still after seller's write, delivery after payment).
+    const cleanFree = goodSeen("first");
+    const sTail = cleanFree.filter((e) => e.by === "seller" && (e.event === "write" || e.event === "other signature"));
+    const withoutTail = cleanFree.filter((e) => !(e.by === "seller" && (e.event === "write" || e.event === "other signature")));
+    const bWritePos = withoutTail.findIndex((e) => e.event === "write" && e.by === "buyer");
+    withoutTail.splice(bWritePos + 1, 0, ...sTail);
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: withoutTail, answers })).result).toBe("passed");
+  });
+
+  it("checks the buyer answer status against the expected job end", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+
+    const boughtAsClosed = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", seen: goodSeen("first"), answers: [{ job: "first", by: "buyer", status: "closed" }],
+    }));
+    expect([boughtAsClosed.result, boughtAsClosed.first?.kind]).toEqual(["failed", "end-mismatch"]);
+
+    const unpaidAsBought = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-failed", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "bought", cause: "check-failed" }],
+    }));
+    expect([unpaidAsBought.result, unpaidAsBought.first?.kind]).toEqual(["failed", "end-mismatch"]);
+
+    const unknownStatus = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", seen: goodSeen("first"), answers: [{ job: "first", by: "buyer", status: "settled" }],
+    }));
+    expect([unknownStatus.result, unknownStatus.first?.kind]).toEqual(["unknown", "end-unknown"]);
+
+    // Close right run: delivery-due job answered payment-evidenced passes.
+    const dueExp = readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1",
+      parts: real.parts,
+      cases: [{ case: "buy-ok", jobs: [{ ...JSON.parse(scenarios.toString("utf8")).cases.find((c: { case: string }) => c.case === "buy-ok").jobs[0], end: "delivery due" }] }],
+    }), "utf8"));
+    const dueRight = compareRun(catalog, dueExp, makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "payment-evidenced" }],
+    }));
+    expect(dueRight.result).toBe("passed");
+  });
+
+  it("requires buyer and seller events to fit the same course", () => {
+    const cat = purchaseCatalog(["right-nonce-from-wrong-sender"]);
+    const nonceCase = real.cases.find((c) => c.case === "right-nonce-from-wrong-sender")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [nonceCase] }), "utf8"));
+    const answers = [
+      { job: "about the seller", by: "buyer" as const, status: "closed", cause: "answer-refused" },
+      { job: "about the buyer", by: "buyer" as const, status: "closed", cause: "answer-refused" },
+    ];
+    const sellerJobShort: Run["seen"][number][] = [
+      { event: "prompt", by: "buyer", job: "about the seller", happened: "yes" },
+      { event: "challenge", by: "buyer", job: "about the seller", happened: "yes" },
+    ];
+    const buyerJobCourse0: Run["seen"][number][] = [
+      { event: "prompt", by: "buyer", job: "about the buyer", happened: "yes" },
+      { event: "challenge", by: "seller", job: "about the buyer", happened: "yes" },
+    ];
+    // Buyer follows course 0 while seller follows course 1 (reads/answers despite no buyer proof).
+    const mismatched: Run["seen"][number][] = [
+      ...sellerJobShort,
+      { event: "prompt", by: "buyer", job: "about the buyer", happened: "yes" },
+      { event: "other signature", by: "seller", job: "about the buyer", happened: "yes" },
+      { event: "challenge", by: "seller", job: "about the buyer", happened: "yes" },
+    ];
+    const bad = compareRun(cat, exp, makeRun(cat, { case: "right-nonce-from-wrong-sender", seen: mismatched, answers }));
+    expect([bad.result, bad.first?.kind]).toEqual(["failed", "order-mismatch"]);
+
+    // Close right run: both sides follow course 0.
+    const good = compareRun(cat, exp, makeRun(cat, {
+      case: "right-nonce-from-wrong-sender", seen: [...sellerJobShort, ...buyerJobCourse0], answers,
+    }));
+    expect(good.result).toBe("passed");
+  });
+
+  it("requires a restart when every course of a job includes one", () => {
+    const cat = purchaseCatalog(["restart-before-read"]);
+    const restartCase = real.cases.find((c) => c.case === "restart-before-read")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [restartCase] }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+    const watchWithRestart = EVENTS.flatMap((event) => [
+      { event, by: "buyer" as const, how: "whole" as const },
+      { event, by: "seller" as const, how: "whole" as const },
+    ]);
+
+    const missingWatched = compareRun(cat, exp, makeRun(cat, {
+      case: "restart-before-read", watched: watchWithRestart, seen: goodSeen("first"), answers,
+    }));
+    expect([missingWatched.result, missingWatched.first?.kind]).toEqual(["failed", "missing-restart"]);
+
+    const missingUnwatched = compareRun(cat, exp, makeRun(cat, {
+      case: "restart-before-read", watched: fullWatch(), seen: goodSeen("first"), answers,
+    }));
+    expect([missingUnwatched.result, missingUnwatched.first?.kind]).toEqual(["unknown", "missing-restart"]);
+
+    const withRestart = [...goodSeen("first"), { event: "restart" as const, by: "buyer" as const, job: "first", happened: "yes" as const }];
+    const right = compareRun(cat, exp, makeRun(cat, {
+      case: "restart-before-read", watched: watchWithRestart, seen: withRestart, answers,
+    }));
+    expect(right.result).toBe("passed");
+  });
+
+  it("rejects a vet record reused by both sides or across two purchases", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node", "one-payment-claimed-for-two-purchases"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const twoCase = real.cases.find((c) => c.case === "one-payment-claimed-for-two-purchases")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase, twoCase] }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+
+    // Same vet record ref used for both buyer and seller.
+    const sameSideRef = goodSeen("first").map((e) => (e.event === "vet record" ? { ...e, ref: VET_REF_BUYER } : e));
+    const bothSides = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: sameSideRef, answers }));
+    expect([bothSides.result, bothSides.first?.kind]).toEqual(["failed", "record-used-twice"]);
+
+    // Close right run: repeated identical buyer vet record ref on the same job and side passes.
+    const dupCopy = goodSeen("first");
+    dupCopy.splice(15, 0, { event: "vet record", by: "buyer", job: "first", happened: "yes", ref: VET_REF_BUYER });
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: dupCopy, answers })).result).toBe("passed");
+
+    // Same buyer vet record ref reused across two purchases.
+    const jobSeen = (job: string) => goodSeen(job).map((e) => (
+      e.event === "vet record" ? { ...e, ref: sha256Hex(`${job}:${e.by}`) } : e
+    ));
+    const sharedAcrossJobs = [
+      ...jobSeen("first"), { event: "restart" as const, by: "seller" as const, job: "first", happened: "yes" as const },
+      ...jobSeen("second").slice(0, 19).map((e) => (e.event === "vet record" && e.by === "buyer" ? { ...e, ref: sha256Hex("first:buyer") } : e)),
+      { event: "restart" as const, by: "seller" as const, job: "second", happened: "yes" as const },
+      ...jobSeen("concurrent first"), ...jobSeen("concurrent second").slice(0, 19),
+    ];
+    const twoAnswers = [
+      { job: "first", by: "buyer" as const, status: "bought" },
+      { job: "first", by: "seller" as const, status: "delivered" },
+      { job: "second", by: "buyer" as const, status: "open" },
+      { job: "second", by: "seller" as const, status: "rejected", cause: "payment_belongs_to_another_order" },
+      { job: "concurrent first", by: "buyer" as const, status: "bought" },
+      { job: "concurrent first", by: "seller" as const, status: "payment-evidenced" },
+      { job: "concurrent second", by: "buyer" as const, status: "open" },
+      { job: "concurrent second", by: "seller" as const, status: "rejected", cause: "payment_belongs_to_another_order" },
+    ];
+    const crossJob = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: sharedAcrossJobs, answers: twoAnswers }));
+    expect([crossJob.result, crossJob.first?.kind]).toEqual(["failed", "record-used-twice"]);
+  });
+
+  it("holds runs whose cause is outside the closed list or missing when a reason is expected", () => {
+    const check = (answer: Run["answers"][number]) => compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-unclear", seen: shortSeen(), answers: [answer],
+    }));
+    for (const badAnswer of [
+      { job: "j1", by: "buyer" as const, status: "closed", cause: "check-unclear " },
+      { job: "j1", by: "buyer" as const, status: "closed", cause: "CHECK-UNCLEAR" },
+      { job: "j1", by: "buyer" as const, status: "closed", kind: "check-unclear" },
+      { job: "j1", by: "buyer" as const, status: "closed" },
+    ]) {
+      const out = check(badAnswer);
+      expect([out.result, out.first?.kind]).toEqual(["unknown", "cause-unknown"]);
+    }
+    expect(check({ job: "j1", by: "buyer", status: "closed", cause: "check-unclear" }).result).toBe("passed");
+    expect(check({ job: "j1", by: "buyer", status: "closed", cause: "seller-check-unclear" }).result).toBe("passed");
+  });
+
+  it("holds runs that name an unknown stand-in", () => {
+    for (const name of ["Buyer", "buyer ", `${PKG[0]!.name}@1.0.0`]) {
+      const out = compareRun(catalog, expected, makeRun(catalog, {
+        on: { build: BUILD, host: "node 22, linux", packages: PKG, standIns: [name] },
+      }));
+      expect([out.result, out.first?.kind]).toEqual(["unknown", "stand-in-unknown"]);
+    }
+    for (const known of ["node", "chain", "registry"]) {
+      const out = compareRun(catalog, expected, makeRun(catalog, {
+        on: { build: BUILD, host: "node 22, linux", packages: PKG, standIns: [known] },
+      }));
+      expect(out.result).toBe("passed");
+    }
   });
 });

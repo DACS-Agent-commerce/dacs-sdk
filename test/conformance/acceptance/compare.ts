@@ -6,20 +6,26 @@ import { array, literal, object, oneOf, optional, parse, refine, string } from "
 import { encodeRun, LedgerError, MAX_RUN_BYTES } from "./ledger.js";
 import { COUNTS, count, shows, type Catalog, type Count, type Counted, type Run } from "./trace.js";
 import { play, spread, type Expected, type Job, type Side } from "./model.js";
-import { orderFits } from "./compareRules.js";
+import {
+  checkCauses, checkCourseOrder, checkJobEnd, checkMissingRestart, checkOrderBetweenSides, checkRecordReuse, checkStandIns,
+  type RuleFinding,
+} from "./compareRules.js";
 
 /** Exact refusal and discrepancy words produced by the ordered trace comparator. */
 export const DISCREPANCY_KINDS = [
   "catalog-mismatch", "case-unknown", "case-not-ready", "case-undecided", "expected-missing",
   "second-payment", "forbidden-effect", "unreadable-copy", "missing-watch",
-  "unexpected-job", "missing-job", "count-mismatch", "order-mismatch",
-  "direction-mismatch", "failed-and-unclear-mixed-up", "stand-in-under-test", "run-not-asked-for", "answer-missing",
+  "unexpected-job", "missing-job", "count-mismatch", "order-mismatch", "order-between-sides",
+  "end-mismatch", "end-unknown", "missing-restart", "record-used-twice",
+  "direction-mismatch", "failed-and-unclear-mixed-up", "cause-unknown",
+  "stand-in-under-test", "stand-in-unknown", "run-not-asked-for", "answer-missing",
 ] as const;
 export type DiscrepancyKind = (typeof DISCREPANCY_KINDS)[number];
 
 const FAILURE_KINDS = new Set<DiscrepancyKind>([
   "catalog-mismatch", "case-unknown", "second-payment", "forbidden-effect",
-  "unexpected-job", "missing-job", "count-mismatch", "order-mismatch", "direction-mismatch",
+  "unexpected-job", "missing-job", "count-mismatch", "order-mismatch", "order-between-sides",
+  "end-mismatch", "missing-restart", "record-used-twice", "direction-mismatch",
   "failed-and-unclear-mixed-up", "stand-in-under-test",
 ]);
 
@@ -89,9 +95,6 @@ const formatCount = (c: Count): string => (c.known ? `${c.n}` : c.atMost === und
 
 /** Counted and never ordered: how many questions one reading asks depends on what the other side presents. */
 const NOT_ORDERED: ReadonlySet<string> = new Set(["credential question"]);
-/** The reasons in the program's own answer for a check that failed, and for one that couldn't be done. */
-const CHECK_FAILED: ReadonlySet<string> = new Set(["check-failed", "seller-check-failed"]);
-const CHECK_UNCLEAR: ReadonlySet<string> = new Set(["check-unclear", "seller-check-unclear"]);
 
 /** The ordered events observed for one job and one party. A run doesn't say when an effect was committed, so commits are only counted. */
 export function observedStream(run: Run, job: string, side: Side): Counted[] {
@@ -137,10 +140,18 @@ export function compareRun(
   catalog: Catalog, expectedFile: ExpectedFile, run: Run, options: CompareOptions = {},
 ): CompareOutcome {
   const all: Discrepancy[] = [];
+  const unknownItems = new Set<Discrepancy>();
   const push = (d: Discrepancy): void => { all.push(d); };
+  const pushFindings = (items: readonly RuleFinding[]): void => {
+    for (const { asUnknown, ...d } of items) {
+      all.push(d);
+      if (asUnknown) unknownItems.add(d);
+    }
+  };
+  const isFailure = (d: Discrepancy): boolean => FAILURE_KINDS.has(d.kind) && !unknownItems.has(d);
   const finish = (entry?: Catalog["cases"][number]): CompareOutcome => {
-    const firstFailure = all.find((d) => FAILURE_KINDS.has(d.kind)) ?? null;
-    const firstUnknown = all.find((d) => !FAILURE_KINDS.has(d.kind)) ?? null;
+    const firstFailure = all.find(isFailure) ?? null;
+    const firstUnknown = all.find((d) => !isFailure(d)) ?? null;
     let result: "passed" | "failed" | "unknown" = firstFailure ? "failed" : firstUnknown ? "unknown" : "passed";
     if (entry?.state === "waits for the change of version") result = "unknown";
     let first = result === "unknown" ? firstUnknown : firstFailure ?? firstUnknown;
@@ -168,8 +179,8 @@ export function compareRun(
     if (exceeds(count(run, "payment", "seller", job), 0)) push({ kind: "second-payment", job, by: "seller", why: "seller must never send a payment" });
   }
   if (run.seen.some((e) => e.by === "other")) push({ kind: "direction-mismatch", why: "unexpected event attributed to other party" });
-  const underTest = new Set(["buyer", "seller", ...(run.on.packages ?? []).map((p) => p.name)]);
-  if (run.kind !== "fixture" && run.on.standIns.some((name) => underTest.has(name))) push({ kind: "stand-in-under-test", why: "a stand-in took the place of what is tested" });
+  pushFindings(checkStandIns(run));
+  pushFindings(checkRecordReuse(run));
   if (!entry.needs.some((n) => n.kind === run.kind && n.by === run.by)) push({ kind: "run-not-asked-for", why: "the case asks for no run of this kind from this owner" });
   for (const exp of entry.expect ?? []) {
     if (impossibleCount(count(run, exp.count, exp.by), exp.exactly, exp.exactly)) {
@@ -204,9 +215,12 @@ export function compareRun(
         return c.known && c.n === 0;
       }));
       if (needsActivity && !observedJobs.has(job.job)) push({ kind: "missing-job", job: job.job, why: "expected job was not observed" });
+      const sideData: Record<Side, { unbounded: Set<Counted>; mayMiss: Set<Counted>; actual: Counted[] }> = {
+        buyer: { unbounded: new Set(), mayMiss: new Set(), actual: observedStream(run, job.job, "buyer") },
+        seller: { unbounded: new Set(), mayMiss: new Set(), actual: observedStream(run, job.job, "seller") },
+      };
       for (const side of ["buyer", "seller"] as const) {
-        const unbounded = new Set<Counted>();
-        const mayMiss = new Set<Counted>();
+        const { unbounded, mayMiss } = sideData[side];
         for (const copy of options.unreadableCopies ?? []) if (copy.job === job.job && copy.by === side) mayMiss.add(copy.what);
         for (const what of COUNTS) {
           const [min, max] = job.counts[side]?.[what] ?? [0, 0];
@@ -219,24 +233,12 @@ export function compareRun(
           if (!flagged && impossibleCount(actual, min, max)) { push({ kind: "count-mismatch", job: job.job, by: side, expected: formatRange(min, max), actual: formatCount(actual), why: `${what} out of expected range` }); flagged = true; }
           if (!flagged && !actual.known) push({ kind: "unreadable-copy", job: job.job, by: side, expected: formatRange(min, max), actual: formatCount(actual), why: `${what}: ${actual.why}` });
         }
-        const expectedStreams = job.courses.map((course) =>
-          play(spread(expectedFile.parts, course), fromState).seen.filter((s) => s.by === side && !s.event.startsWith("committed ") && !NOT_ORDERED.has(s.event)).map((s) => s.event));
-        const actualStream = observedStream(run, job.job, side);
-        let bestDiff: { readonly ordinal: number; readonly expected: string; readonly actual: string } | null = null;
-        let matchedOrder = expectedStreams.length === 0;
-        for (const expStream of expectedStreams) {
-          if (mayMiss.size > 0 && orderFits(expStream, actualStream, unbounded, mayMiss)) { matchedOrder = true; break; }
-          const diff = firstOrderDiff(expStream, actualStream, unbounded);
-          if (diff === null) { matchedOrder = true; break; }
-          if (bestDiff === null || diff.ordinal > bestDiff.ordinal) bestDiff = diff;
-        }
-        if (!matchedOrder && bestDiff !== null) push({ kind: "order-mismatch", job: job.job, by: side, ordinal: bestDiff.ordinal, expected: bestDiff.expected, actual: bestDiff.actual, why: `first order difference at ordinal ${bestDiff.ordinal}` });
       }
-      const otherEnd = job.why === "a check failed" ? CHECK_UNCLEAR : job.why === "a check was unclear" ? CHECK_FAILED : null;
-      if (otherEnd !== null) {
-        const mixed = run.answers.some((a) => a.job === job.job && a.by === "buyer" && a.cause !== undefined && otherEnd.has(a.cause));
-        if (mixed) push({ kind: "failed-and-unclear-mixed-up", job: job.job, by: "buyer", why: "a check that couldn't be done was shown as failed, or a failed one as unclear" });
-      }
+      pushFindings(checkCourseOrder(expectedFile.parts, job, fromState, sideData, NOT_ORDERED, firstOrderDiff));
+      pushFindings(checkOrderBetweenSides(run, job.job));
+      pushFindings(checkJobEnd(run, job));
+      pushFindings(checkMissingRestart(run, expectedFile.parts, job));
+      pushFindings(checkCauses(run, job));
       if (run.case === "one-payment-claimed-for-two-purchases") {
         const sellerAnswers = run.answers.filter((a) => a.job === job.job && a.by === "seller");
         if (sellerAnswers.length === 0) push({ kind: "answer-missing", job: job.job, by: "seller", why: "no answer of the seller was recorded" });
