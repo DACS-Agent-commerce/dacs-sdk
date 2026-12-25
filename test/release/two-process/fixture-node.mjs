@@ -128,7 +128,8 @@ async function openLedger({ directory, tls, parties }) {
     getNetworkParameters: () => ok(state.fees),
     getNetworkInfo() {
       if (state.signatureDomain) return network;
-      const { signatureDomain: _, ...forks } = network.response.forks;
+      const forks = { ...network.response.forks };
+      delete forks.signatureDomain;
       return { ...network, response: { ...network.response, forks } };
     },
     getParticipantEnrollmentProof({ sellerClaim, participantClaim, listingPin, nonce }) {

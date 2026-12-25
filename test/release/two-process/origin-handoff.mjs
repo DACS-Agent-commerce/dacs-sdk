@@ -7,7 +7,8 @@ const OTHER = "https://other.example.invalid";
 
 /** Every changed driver input ends the installed driver before its store, wallet or approval channel is used. */
 export async function assertOriginHandoff(h) {
-  const { record } = await h.readListing(), input = { ...h.input, listing: record }, { buyerPublicOrigin: _, ...three } = input;
+  const { record } = await h.readListing(), input = { ...h.input, listing: record }, three = { ...input };
+  delete three.buyerPublicOrigin;
   assert.notEqual(input.sellerOrigin, input.buyerPublicOrigin);
   assert.deepEqual([record.endpoint, record.seller], [input.sellerOrigin, h.input.listing.seller]);
   for (const [changes, code] of [[{ publicOrigin: OTHER }, "listing_endpoint_mismatch"], [{ publicOrigin: OTHER + "/" }, "listing_input_invalid"],

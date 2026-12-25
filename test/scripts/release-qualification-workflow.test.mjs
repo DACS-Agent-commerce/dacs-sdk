@@ -44,7 +44,8 @@ test("after the fixture purchases the job requires a record that says full, and 
       assert.equal(check() === 0, passes, JSON.stringify(record));
     }
   } finally { rmSync(directory, { recursive: true, force: true }); }
-  const { name: _, ...step } = upload;
+  const step = { ...upload };
+  delete step.name;
   assert.deepEqual(step, { if: "${{ failure() }}", uses: "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
     with: { name: "two-process-fixture-evidence-${{ github.run_attempt }}", path: "/tmp/release-fixture-evidence-*/", "if-no-files-found": "warn", "retention-days": 30 } });
 });

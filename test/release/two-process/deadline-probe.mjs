@@ -18,7 +18,7 @@ const refused = port => new Promise(done => connect(port, "127.0.0.1").once("err
 
 /** The runner stops at the deadline and not a millisecond earlier. With `stop: false` the probe's clock never calls the runner's alarm. */
 export async function probeWholeRunDeadline({ stop = true } = {}) {
-  const { NODE_TEST_CONTEXT: _, ...env } = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("RELEASE_FIXTURE_")));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "NODE_TEST_CONTEXT" && !name.startsWith("RELEASE_FIXTURE_")));
   const { kit: kitConsumer, client: clientConsumer } = installedConsumers();
   const child = fork(entry, [stop ? "stop" : "no-stop", kitConsumer, clientConsumer], { env, execArgv: ownPreloads(), stdio: ["ignore", "ignore", "pipe", "ipc"] }), exited = new Promise(done => child.once("exit", done));
   const messages = [], next = async (wait, from = messages.length) => {
@@ -28,7 +28,7 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
   let stderr = "", started, stalled;
   child.stderr.on("data", chunk => { stderr += chunk; });
   child.on("message", message => messages.push(message));
-  try {
+  const observe = async () => {
     started = await next(STALL_WAIT_MS, 0);
     assert.ok(started, stderr);
     const file = join(started.scratch, "stalled.json");
@@ -45,18 +45,28 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
     await exited;
     return { stopped: true, outcome: finished, exitCode: child.exitCode, records: await readPublished(started.evidence, started.runId), cases: finished.files,
       unmarked: unmarkedFiles(started.evidence), left: stalled.pids.filter(alive), portClosed: await refused(stalled.port), scratchGone: !existsSync(started.scratch) && !existsSync(stalled.directory) };
-  } finally {
-    // Reached also when the runner did not stop: end its test file, whose own handler ends the children, and then the runner.
-    const [file, kit, node] = stalled?.pids ?? [];
-    if (file && alive(file)) {
-      process.kill(file, "SIGTERM");
-      for (const until = Date.now() + WATCHDOG_MS / 3; alive(file) && Date.now() < until; await sleep(POLL_MS));
-      for (const pid of [-(kit ?? 0), node, file]) try { if (pid) process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+  };
+  // Reached also when the runner did not stop: end its test file, whose own handler ends the children, and then the runner.
+  const cleanUp = async () => {
+    try {
+      const [file, kit, node] = stalled?.pids ?? [];
+      if (file && alive(file)) {
+        process.kill(file, "SIGTERM");
+        for (const until = Date.now() + WATCHDOG_MS / 3; alive(file) && Date.now() < until; await sleep(POLL_MS));
+        for (const pid of [-(kit ?? 0), node, file]) try { if (pid) process.kill(pid, "SIGKILL"); } catch (error) { if (error.code !== "ESRCH") throw error; }
+      }
+    } finally {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await exited;
+      for (const path of started ? [started.scratch, started.evidence] : []) rmSync(path, { recursive: true, force: true });
     }
-    if (child.exitCode === null) child.kill("SIGKILL");
-    await exited;
-    for (const path of started ? [started.scratch, started.evidence] : []) rmSync(path, { recursive: true, force: true });
-  }
+  };
+  // The first failure is the one reported: a failed clean-up never takes the place of the error of the run.
+  const failures = [];
+  const result = await observe().catch(error => { failures.push(error); });
+  await cleanUp().catch(error => { failures.push(error); });
+  if (failures.length > 0) throw failures[0];
+  return result;
 }
 
 /** Runs the probe with and without the runner's stop. */

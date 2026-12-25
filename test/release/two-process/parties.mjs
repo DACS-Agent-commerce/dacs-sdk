@@ -58,7 +58,8 @@ export async function prepareSeller({ dataDirectory, wallet, rpcUrl, enrollmentA
     receiptFeeCeilings: RECEIPT_FEE_CEILINGS, sellerApproval: SELLER_POLICY, listing: LISTING, service };
   const key = await openKey(dataDirectory, claim), now = Date.now();
   try {
-    const sign = text => key.sign(Buffer.from(text)), { seller: _, ...terms } = listingTermsFromConfig(config, claim);
+    const sign = text => key.sign(Buffer.from(text)), terms = { ...listingTermsFromConfig(config, claim) };
+    delete terms.seller;
     const times = { listingVersion: 1, notBefore: now - MINUTE_MS, notAfter: now + DAY_MS };
     const unsigned = buildUnsignedIdentityBundle({ address, presentedAt: now, sessionNonce: randomBytes(32).toString("hex") });
     const presentationSignature = sign(unsigned.message).toString("base64url");

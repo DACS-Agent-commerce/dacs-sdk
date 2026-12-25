@@ -11,7 +11,7 @@ export function createCandidateLockConsume({ artifacts: expected, archives }) {
   const calls = [];
   async function consume(artifacts, scratch, log, options) {
     assert.ok(options.execute === undefined && options.outputDirectory, "options");
-    const plain = ({ tarball: _, ...artifact }) => artifact;
+    const plain = artifact => Object.fromEntries(Object.entries(artifact).filter(([name]) => name !== "tarball"));
     assert.deepEqual(artifacts.map(plain), expected.map(plain));
     for (const [index, { tarball }] of artifacts.entries()) {
       const own = expected[index].tarball;
