@@ -493,6 +493,14 @@ test('every seller command including init refuses a mismatched local profile or 
     { code: 'seller_config_incomplete', field: '$' },
   );
   assert.deepEqual(
+    await runSynthetic(new SellerConfigError('seller_config_listing_mismatch', 'listing.title,listing.priceDem')),
+    { code: 'seller_config_listing_mismatch', field: 'listing.title,listing.priceDem' },
+  );
+  assert.deepEqual(
+    await runSynthetic(new SellerConfigError('seller_config_listing_mismatch', 'listing.title,secret_f00dfeed')),
+    { code: 'seller_config_listing_mismatch', field: '$' },
+  );
+  assert.deepEqual(
     await runSynthetic(new SellerConfigError('seller_config_invalid', 'listing,service')),
     { code: 'seller_config_invalid', field: '$' },
   );

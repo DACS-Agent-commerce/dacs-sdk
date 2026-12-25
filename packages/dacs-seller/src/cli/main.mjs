@@ -254,7 +254,7 @@ const ALLOWED_CONFIG_FIELDS = new Set([
 function safeConfigField(code, rawField) {
   if (typeof rawField !== 'string' || rawField.length === 0) return '$';
   if (ALLOWED_CONFIG_FIELDS.has(rawField)) return rawField;
-  if (code === 'seller_config_incomplete') {
+  if (code === 'seller_config_incomplete' || code === 'seller_config_listing_mismatch') {
     const parts = rawField.split(',');
     if (parts.every((part) => ALLOWED_CONFIG_FIELDS.has(part))) {
       const kept = [];
