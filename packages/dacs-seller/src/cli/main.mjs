@@ -208,8 +208,81 @@ const ownString = (error, name) => {
   return typeof value === 'string' ? value : undefined;
 };
 
+const PROFILE_REFUSAL_META = Object.freeze({
+  'PROFILE-LOCAL-MISSING': Object.freeze({ cause: 'missing', next: 'operator' }),
+  'PROFILE-LOCAL-UNKNOWN': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-LOCAL-OLDER': Object.freeze({ cause: 'conflict', next: 'operator' }),
+  'PROFILE-LOCAL-NEWER': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-LOCAL-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'operator' }),
+  'PROFILE-PARTIES-INVALID': Object.freeze({ cause: 'invalid', next: 'stop' }),
+  'PROFILE-PEER-MISSING': Object.freeze({ cause: 'missing', next: 'stop' }),
+  'PROFILE-PEER-REVISION-OLD': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-PEER-OLDER': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-PEER-NEWER': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-PEER-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-PEER-UNKNOWN': Object.freeze({ cause: 'unsupported', next: 'stop' }),
+  'PROFILE-CHAIN-MISMATCH': Object.freeze({ cause: 'conflict', next: 'stop' }),
+  'PROFILE-JOB-MISSING': Object.freeze({ cause: 'missing', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-CONTRADICTORY': Object.freeze({ cause: 'conflict', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-POLICY-CHANGED': Object.freeze({ cause: 'conflict', next: 'new-unpaid-job' }),
+  'PROFILE-JOB-HELD': Object.freeze({ cause: 'unsupported', next: 'operator' }),
+  'PROFILE-CANDIDATE-NOT-ENABLED': Object.freeze({ cause: 'denied', next: 'stop' }),
+  'PROFILE-NO-NEW-PURCHASE': Object.freeze({ cause: 'denied', next: 'read-only' }),
+  'PROFILE-ACT-NOT-ALLOWED': Object.freeze({ cause: 'denied', next: 'read-only' }),
+  profile_id_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_standard_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_versions_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_chain_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_policy_mismatch: Object.freeze({ cause: 'conflict', next: 'operator' }),
+  profile_candidate_not_enabled: Object.freeze({ cause: 'denied', next: 'stop' }),
+  profile_file_unavailable: Object.freeze({ cause: 'unavailable', next: 'operator' }),
+  profile_file_invalid: Object.freeze({ cause: 'invalid', next: 'operator' }),
+});
+const ALLOWED_CONFIG_FIELDS = new Set([
+  '$', 'PROFILE.json', 'format', 'dataDirectory', 'keyPath', 'rpcUrl', 'rpcChainIdentity', 'publicOrigin', 'directoryOrigin',
+  'listener', 'listener.mode', 'listener.host', 'listener.port', 'listener.certificatePath', 'listener.privateKeyPath',
+  'listing', 'listing.listingId', 'listing.displayName', 'listing.title', 'listing.description', 'listing.category', 'listing.tags', 'listing.priceDem', 'listing.deadlineSecAfterCommit',
+  'service', 'service.kind', 'service.text', 'service.modulePath', 'service.expectedSizeBytes',
+  'sellerApproval', 'sellerApproval.mode', 'sellerApproval.maxWriteTotalOs', 'sellerApproval.maxWritesPerHour', 'sellerApproval.maxTotalOsPerHour',
+  'enrollmentAttestationKey', 'receiptFeeCeilings', 'receiptFeeCeilings.payFeeCeilingOs', 'receiptFeeCeilings.anchorFeeCeilingOs',
+  'delegatedSessions', 'delegatedSessions.encryptionKeyPath', 'maxRecords', 'maxJobs',
+  'networkProfile', 'networkProfile.kind', 'networkProfile.file',
+  'profile', 'profile.id', 'profile.revision', 'profile.standardRevision', 'profile.documentVersions', 'profile.chainIdentity', 'profile.policyDigest', 'profile.enabled',
+]);
+
+function safeConfigField(code, rawField) {
+  if (typeof rawField !== 'string' || rawField.length === 0) return '$';
+  if (ALLOWED_CONFIG_FIELDS.has(rawField)) return rawField;
+  if (code === 'seller_config_incomplete') {
+    const parts = rawField.split(',');
+    if (parts.every((part) => ALLOWED_CONFIG_FIELDS.has(part))) {
+      const kept = [];
+      let length = 0;
+      for (const part of parts) {
+        const added = (kept.length === 0 ? 0 : 1) + part.length;
+        if (length + added > MAX_REPORTED_FIELD_LENGTH) break;
+        kept.push(part);
+        length += added;
+      }
+      if (kept.length > 0) return kept.join(',');
+    }
+  }
+  return '$';
+}
+
+function formatSellerConfigRefusal(error) {
+  const listed = Object.hasOwn(PROFILE_REFUSAL_META, error.code);
+  const code = !listed && (error.code.startsWith('profile_') || error.code.startsWith('PROFILE-')) ? 'seller_config_invalid' : error.code;
+  const field = safeConfigField(code, error.field);
+  if (!listed) return { code, field };
+  const meta = PROFILE_REFUSAL_META[code];
+  const next = field === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
+  return { code, field, cause: meta.cause, effect: 'none', next };
+}
+
 function refusalReport(error) {
-  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
+  if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error);
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }

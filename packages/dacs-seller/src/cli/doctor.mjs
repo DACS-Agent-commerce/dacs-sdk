@@ -6,8 +6,10 @@ import { X509Certificate, createPrivateKey } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
+import { DACS_STANDARD_PIN } from '@kynesyslabs/dacs';
+import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, capture, profileGate } from '@kynesyslabs/dacs/ingress/v1';
 import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
-import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { TP1_APPROVED_IDENTITY_RECORD, TP1_PROFILE_ID, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DEMO_ARTIFACT_TYPES, createQualificationObserverSource } from '@kynesyslabs/dacs-client/node-wallet';
 import { addressForClaim, claimForAddress } from '../dacs/demos-claims.mjs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
@@ -22,7 +24,7 @@ import { isPrivateDirectory } from '../private-directory.mjs';
 import { SellerKeyError, loadKeyFile, parseSellerKeyRecord } from '../seller-key.mjs';
 import { runtimeSupported } from '../seller-runtime.mjs';
 import { SELLER_KEY_FILE, SellerConfigError, assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig, sellerEnrollmentTrustPin,
-  sellerReceiptFeeCeilings } from './config.mjs';
+  sellerReceiptFeeCeilings, verifyPackagedProfile } from './config.mjs';
 import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readOpenOrders, readSellerCapacityReport } from './doctor-reports.mjs';
 import { CERT_RENEWAL_MARGIN_DAYS, RECORD_NOTICE_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
@@ -48,7 +50,33 @@ const WALLET_JOURNALS = 'wallet-journals';
 // The wallet's transport journal and artifact journal, and how many whole orders must still fit for a pass without a code.
 const [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const ENOUGH_ORDERS = 10;
-const CHECK_ORDER = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS, ...RUNNING_CHECKS];
+const CHECK_ORDER = ['config', 'profile', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', ...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS, ...RUNNING_CHECKS];
+const SUPPORTED_PROFILE_KINDS = new Set(['profile']);
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const PROFILE_VERSION_TEXT = MODULE_NAMES.map((name) => `${name}:${PHASE1_MODULE_VERSIONS[name]}`).join(',');
+const ALLOWED_CONFIG_FIELDS = new Set([
+  '$', 'PROFILE.json', 'format', 'dataDirectory', 'keyPath', 'rpcUrl', 'rpcChainIdentity', 'publicOrigin', 'directoryOrigin',
+  'listener', 'listener.mode', 'listener.host', 'listener.port', 'listener.certificatePath', 'listener.privateKeyPath',
+  'listing', 'listing.listingId', 'listing.displayName', 'listing.title', 'listing.description', 'listing.category', 'listing.tags', 'listing.priceDem', 'listing.deadlineSecAfterCommit',
+  'service', 'service.kind', 'service.text', 'service.modulePath', 'service.expectedSizeBytes',
+  'sellerApproval', 'sellerApproval.mode', 'sellerApproval.maxWriteTotalOs', 'sellerApproval.maxWritesPerHour', 'sellerApproval.maxTotalOsPerHour',
+  'enrollmentAttestationKey', 'receiptFeeCeilings', 'receiptFeeCeilings.payFeeCeilingOs', 'receiptFeeCeilings.anchorFeeCeilingOs',
+  'delegatedSessions', 'delegatedSessions.encryptionKeyPath', 'maxRecords', 'maxJobs',
+  'networkProfile', 'networkProfile.kind', 'networkProfile.file',
+  'profile', 'profile.id', 'profile.revision', 'profile.standardRevision', 'profile.documentVersions', 'profile.chainIdentity', 'profile.policyDigest', 'profile.enabled',
+]);
+const LOCAL_PROFILE_META = Object.freeze({
+  profile_id_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_standard_revision_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_versions_mismatch: Object.freeze({ cause: 'conflict', next: 'stop', packagedNext: 'operator' }),
+  profile_chain_mismatch: Object.freeze({ cause: 'conflict', next: 'stop' }),
+  profile_policy_mismatch: Object.freeze({ cause: 'conflict', next: 'operator' }),
+  profile_candidate_not_enabled: Object.freeze({ cause: 'denied', next: 'stop' }),
+  profile_file_unavailable: Object.freeze({ cause: 'unavailable', next: 'operator' }),
+  profile_file_invalid: Object.freeze({ cause: 'invalid', next: 'operator' }),
+  seller_config_invalid: Object.freeze({ cause: 'invalid', next: 'stop' }),
+});
 // The closed details a seller key refusal may show, by code; any other refusal is seller_key_unavailable with no detail.
 const KEY_DETAILS = Object.freeze({
   seller_key_unavailable: ['secret-file-path-invalid', 'secret-file-unavailable', 'secret-file-symlink', 'secret-file-not-regular', 'secret-empty', 'secret-too-large',
@@ -74,18 +102,24 @@ const failed = (name, code, detail, evidence) => result(name, 'FAIL', code, deta
 const notRun = (name, because) => result(name, 'NOT-RUN', because);
 const notYet = (name, reason) => result(name, 'NOT-APPLICABLE-YET', reason);
 
-// Check 1: seller.json, read with its byte bound, parsed, bound to this directory and complete. Returns { result, config, mismatch }.
+// Check 1: seller.json, read with its byte bound, parsed, bound to this directory and complete. Returns { result, config, mismatch, profileRefusal }.
 async function checkConfig(dataDirectory) {
   let bound;
   try {
     bound = await readBoundSellerConfig(dataDirectory);
     assertStartFieldsSet(bound);
   } catch (error) {
-    return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch' };
+    const isProfileError = error instanceof SellerConfigError && (
+      error.code.startsWith('profile_')
+      || error.code.startsWith('PROFILE-')
+      || (error.code === 'seller_config_invalid' && (error.field === 'profile' || error.field.startsWith('profile.')))
+    );
+    const profileRefusal = isProfileError ? { code: error.code, field: error.field } : null;
+    return { result: configFailure(error), config: null, mismatch: error?.code === 'seller_config_directory_mismatch', profileRefusal };
   }
   // A null approval setting is the seller policy defaults, as in `start` and `listing publish`.
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
-  return { result: passed('config'), config, mismatch: false };
+  return { result: passed('config'), config, mismatch: false, profileRefusal: null };
 }
 
 // The first MAX_DETAIL_LENGTH characters of `value`, each one outside visible ASCII shown as `?`, so it cannot add a line to the report.
@@ -104,10 +138,81 @@ function assertStartFieldsSet(config) {
   if (unset.length > 0) throw new SellerConfigError('seller_config_incomplete', unset.join(','));
 }
 
-// A refusal's field can name a key seller.json supplied, so it is shown only as visible text.
+function safeConfigField(code, rawField) {
+  if (typeof rawField !== 'string' || rawField.length === 0) return '$';
+  if (ALLOWED_CONFIG_FIELDS.has(rawField)) return rawField;
+  if (code === 'seller_config_incomplete') {
+    const parts = rawField.split(',');
+    if (parts.every((part) => ALLOWED_CONFIG_FIELDS.has(part))) {
+      const kept = [];
+      let length = 0;
+      for (const part of parts) {
+        const added = (kept.length === 0 ? 0 : 1) + part.length;
+        if (length + added > MAX_DETAIL_LENGTH) break;
+        kept.push(part);
+        length += added;
+      }
+      if (kept.length > 0) return kept.join(',');
+    }
+  }
+  return '$';
+}
+
+// Config refusals report only closed allowlisted field names, never arbitrary keys from seller.json.
 function configFailure(error) {
-  if (error instanceof SellerConfigError) return failed('config', error.code, visibleText(error.field));
+  if (error instanceof SellerConfigError) return failed('config', error.code, safeConfigField(error.code, error.field));
   return failed('config', 'seller_config_unavailable', FILESYSTEM_CODES.includes(error?.cause?.code) ? error.cause.code : 'filesystem-error');
+}
+
+function profileEvidence(state, enabled, extra) {
+  return { id: TP1_PROFILE_ID, revision: PHASE1_PROFILE_REVISION, standard: DACS_STANDARD_PIN, versions: PROFILE_VERSION_TEXT, state, enabled, ...extra };
+}
+
+function refuseProfile(code, detail, cause, next) {
+  return failed('profile', code, detail, profileEvidence('refused', false, { cause, effect: 'none', next }));
+}
+
+// Check 2 (index 1): packaged PROFILE.json, local profile block, local policy digests, peer profile, and kind before any key/store/lock/network access.
+async function checkProfile({ configured, enable, testDependencies }) {
+  if (testDependencies.profileKind !== undefined && (typeof testDependencies.profileKind !== 'string' || !SUPPORTED_PROFILE_KINDS.has(testDependencies.profileKind))) {
+    return result('profile', 'UNSUPPORTED', 'unsupported-kind', undefined, profileEvidence('refused', false, { cause: 'unsupported', effect: 'none', next: 'stop' }));
+  }
+  if (configured.profileRefusal !== null) {
+    const { code, field } = configured.profileRefusal;
+    const safeField = safeConfigField(code, field);
+    const meta = Object.hasOwn(LOCAL_PROFILE_META, code) ? LOCAL_PROFILE_META[code] : { cause: 'invalid', next: 'stop' };
+    const next = safeField === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
+    return refuseProfile(code, safeField, meta.cause, next);
+  }
+  const packagedRefusal = await verifyPackagedProfile(testDependencies.profilePath);
+  if (packagedRefusal !== null) return refuseProfile(packagedRefusal.code, packagedRefusal.field, packagedRefusal.cause, packagedRefusal.next);
+  let expectedPolicyDigest;
+  if (testDependencies.localPolicyDigests !== undefined) {
+    const digestsList = testDependencies.localPolicyDigests;
+    if (!Array.isArray(digestsList) || !digestsList.every((digest) => typeof digest === 'string' && HEX64_RE.test(digest))) {
+      return refuseProfile('profile_policy_invalid', undefined, 'invalid', 'operator');
+    }
+    const digests = new Set(digestsList);
+    if (digests.size > 1) return refuseProfile('profile_policy_mismatch', undefined, 'conflict', 'operator');
+    if (digests.size === 1) expectedPolicyDigest = digestsList[0];
+    const configDigest = configured.config?.profile?.policyDigest;
+    if (configDigest !== undefined && expectedPolicyDigest !== undefined && configDigest !== expectedPolicyDigest) {
+      return refuseProfile('profile_policy_mismatch', 'profile.policyDigest', 'conflict', 'operator');
+    }
+  }
+  if (testDependencies.peerProfile !== undefined) {
+    const captured = capture(testDependencies.peerProfile);
+    if (!captured.ok) return refuseProfile(captured.error.code, undefined, captured.error.cause, captured.error.next);
+    const expected = {
+      id: TP1_PROFILE_ID, revision: PHASE1_PROFILE_REVISION, base: DACS_STANDARD_PIN,
+      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+      modules: PHASE1_MODULE_VERSIONS,
+    };
+    const peerRes = profileGate.checkPeer(captured.value, expected);
+    if (!peerRes.ok) return refuseProfile(peerRes.error.code, undefined, peerRes.error.cause, peerRes.error.next);
+  }
+  if (enable === true) return refuseProfile('PROFILE-CANDIDATE-NOT-ENABLED', undefined, 'denied', 'stop');
+  return passed('profile', 'profile_candidate', profileEvidence('candidate', false));
 }
 
 // Check 3: the key file through the custody loader and the record parser, then the claim it derives. Every owned copy of the
@@ -424,26 +529,32 @@ export function doctorExitCode(passed) {
  * identity seam. A failed check never throws. `testDependencies`, `{ listingFetchImpl, discoveryDependencies, tlsDependencies }`,
  * replaces the Listing check's fetch and the running checks' public fetch and TLS pairs; the command never passes it.
  */
-export async function runDoctor({ dataDirectory, stdout, identity, running = false }, testDependencies = {}) {
+export async function runDoctor({ dataDirectory, stdout, identity, running = false, enable = false }, testDependencies = {}) {
   const configured = await checkConfig(dataDirectory);
   const context = { config: configured.config, sellerClaim: null, binding: null, local: null, checks: [configured.result], localReadinessCauses: Object.freeze([]) };
   if (configured.mismatch) {
     context.checks.push(...CHECK_ORDER.slice(1).map((name) => notRun(name, 'config_directory_mismatch')));
   } else {
-    const key = await checkSellerKey(dataDirectory, identity);
-    const privateDirectory = isPrivateDirectory(dataDirectory);
-    context.sellerClaim = key.sellerClaim;
-    context.checks.push(privateDirectory ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
-      kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
-    const options = { dataDirectory, privateDirectory, running, dependencies: testDependencies };
-    if (context.config === null) {
-      context.checks.push(...[...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS].map((name) => notRun(name, 'config_unavailable')),
-        ...RUNNING_CHECKS.map((name) => (running ? notRun(name, 'config_unavailable') : notYet(name, 'running_check'))));
-    } else if (key.sellerClaim === null) {
-      context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()),
-        ...(await laterChecks(context, options, { binding: null, local: null }, 'seller_key_unavailable')));
+    const profile = await checkProfile({ configured, enable, testDependencies });
+    context.checks.push(profile);
+    if (profile.status !== 'PASS') {
+      context.checks.push(...CHECK_ORDER.slice(2).map((name) => notRun(name, 'profile_refused')));
     } else {
-      context.checks.push(...(await nodeChecks(context.config, key.sellerClaim, (reached) => laterChecks(context, options, reached, 'pin_failed'))));
+      const key = await checkSellerKey(dataDirectory, identity);
+      const privateDirectory = isPrivateDirectory(dataDirectory);
+      context.sellerClaim = key.sellerClaim;
+      context.checks.push(privateDirectory ? passed('data-directory') : failed('data-directory', 'data_directory_unsafe'), key.result,
+        kitOperationAdmitted() ? passed('operation-guard') : failed('operation-guard', 'kit_operation_guard_off'), checkKill(dataDirectory), checkRuntime());
+      const options = { dataDirectory, privateDirectory, running, dependencies: testDependencies };
+      if (context.config === null) {
+        context.checks.push(...[...NODE_CHECKS, 'tls', LISTING, READINESS, WALLET_JOURNALS].map((name) => notRun(name, 'config_unavailable')),
+          ...RUNNING_CHECKS.map((name) => (running ? notRun(name, 'config_unavailable') : notYet(name, 'running_check'))));
+      } else if (key.sellerClaim === null) {
+        context.checks.push(...NODE_CHECKS.map((name) => notRun(name, 'seller_key_unavailable')), await checkLocalTls(context.config, Date.now()),
+          ...(await laterChecks(context, options, { binding: null, local: null }, 'seller_key_unavailable')));
+      } else {
+        context.checks.push(...(await nodeChecks(context.config, key.sellerClaim, (reached) => laterChecks(context, options, reached, 'pin_failed'))));
+      }
     }
   }
   Object.freeze(context.checks);

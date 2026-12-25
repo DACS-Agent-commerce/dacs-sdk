@@ -49,7 +49,7 @@ const DAY_MS = 86_400_000;
 const AUTHORITY_REPLY_MAX_BYTES = 4 * 1024 * 1024;
 const BALANCE_REPLY_MAX_BYTES = 65_536;
 const TLS_FILE_MAX_BYTES = 65_536;
-const PREFLIGHT = ['config', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
+const PREFLIGHT = ['config', 'profile', 'data-directory', 'seller-key', 'operation-guard', 'kill', 'runtime', 'node-pin', 'node-qualification', 'balance', 'tls',
   'listing', 'readiness', 'wallet-journals', 'served-certificate', 'signed-discovery'];
 const NODE_CHECKS = ['node-pin', 'node-qualification', 'balance'];
 const IDENTITY = identityDouble(SELLER_SEED);
@@ -111,7 +111,7 @@ test('doctor refuses the r2 fixture endpoint against reviewed signed evidence as
   const run = await doctor(world, { nowMs: RECORD_NOW_MS });
   assert.deepEqual(run.context.checks.map((check) => check.name), PREFLIGHT);
   const runtime = runtimeSupported(process.version) ? 'PASS' : 'FAIL runtime_unsupported';
-  assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
+  assert.deepEqual(run.context.checks.map(shown), ['PASS', 'PASS profile_candidate', 'PASS', 'PASS', 'PASS', 'PASS', runtime, 'PASS tp1_pin_ok', 'FAIL node_build_unverified', 'PASS',
     'NOT-APPLICABLE-YET served certificate checked by doctor --running', 'NOT-APPLICABLE-YET listing_unpublished', 'NOT-APPLICABLE-YET store_not_initialized',
     runtimeSupported(process.version) ? 'NOT-APPLICABLE-YET journals_not_initialized' : 'NOT-RUN runtime_unsupported',
     'NOT-APPLICABLE-YET running_check', 'NOT-APPLICABLE-YET running_check']);
@@ -294,7 +294,7 @@ test('doctor projects unverified, drift and timeout qualification failures disti
   const copied = (t) => {
     const copy = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-doctor-package-')));
     t.after(() => rmSync(copy, { recursive: true, force: true }));
-    for (const name of ['src', 'vectors', 'package.json']) cpSync(join(PACKAGE_DIRECTORY, name), join(copy, name), { recursive: true });
+    for (const name of ['src', 'vectors', 'package.json', 'PROFILE.json']) cpSync(join(PACKAGE_DIRECTORY, name), join(copy, name), { recursive: true });
     const linked = new Set();
     const local = join(PACKAGE_DIRECTORY, 'node_modules');
     const workspace = join(PACKAGE_DIRECTORY, '..', '..', 'node_modules');
@@ -510,7 +510,8 @@ test('doctor shows a refused seller.json key only as visible text, so the key ca
   const world = await doctorWorld(t);
   writeFileSync(join(world.dataDirectory, 'seller.json'), JSON.stringify({ ...world.config, 'extra\nseller-key: PASS': 1 }));
   const run = await doctor(world, { identity: undefined });
-  assert.equal(shown(run.check('config')), 'FAIL seller_config_invalid{extra?seller-key:?PASS}');
+  assert.equal(shown(run.check('config')), 'FAIL seller_config_invalid{$}');
+  assert.doesNotMatch(run.output, /extra/);
   assert.equal(run.output.split('\n').filter((line) => line.startsWith('seller-key: ')).length, 1);
   assert.match(run.output, /\nseller-key: FAIL seller_identity_unavailable\n/);
 });

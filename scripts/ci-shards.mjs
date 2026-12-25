@@ -198,6 +198,7 @@ export const WEIGHTS = {
     "host-status-routes.test.mjs": 4.2,
     "host-wire-state.test.mjs": 25.5,
     "http-command-boundaries.test.mjs": 0.6,
+    "ingress-cli.test.mjs": 1,
     "ingress-directory-hint.test.mjs": 1,
     "installed-package.test.mjs": 135,
     "journal-directory-state.test.mjs": 0.5,

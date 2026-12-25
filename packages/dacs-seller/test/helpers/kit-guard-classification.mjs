@@ -5,7 +5,7 @@
 // here. src/index.mjs only re-exports functions classified below.
 export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/config.mjs': { effect: {}, pure: ['SellerConfigError', 'assertConfigBindsDirectory', 'assertSellerConfigComplete', 'differingListingTerms', 'listingTermsFromConfig', 'listingTermsFromListing', 'parseSellerConfig',
-    'readBoundSellerConfig', 'sellerApprovalFromConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings'] },
+    'readBoundSellerConfig', 'sellerApprovalFromConfig', 'sellerEnrollmentTrustPin', 'sellerReceiptFeeCeilings', 'verifyPackagedProfile'] },
   'src/cli/init.mjs': { effect: {}, pure: ['readStoredIdentity', 'runInit'] },
   // The session key command writes one local key file and signs and sends nothing.
   'src/cli/session-key.mjs': { effect: {}, pure: ['readSellerSessionKey', 'runSessionKey'] },

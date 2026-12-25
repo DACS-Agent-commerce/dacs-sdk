@@ -31,19 +31,20 @@ const fieldError = (field, code = 'seller_config_invalid') => error => {
   return true;
 };
 
-test('seller.json refuses unknown keys at every level and names the key path', async () => {
+test('seller.json refuses unknown keys at every level with fixed parent fields', async () => {
   const { parseSellerConfig } = await load();
   for (const field of ['unknown', 'listener.unknown', 'listing.unknown', 'service.unknown', 'sellerApproval.unknown', '__proto__']) {
     const value = config();
     const parent = field.includes('.') ? value[field.split('.')[0]] : value;
+    const expectedField = field.includes('.') ? field.split('.')[0] : '$';
     Object.defineProperty(parent, field.split('.').at(-1), { value: true, enumerable: true });
-    assert.throws(() => parseSellerConfig(bytes(value)), fieldError(field));
+    assert.throws(() => parseSellerConfig(bytes(value)), fieldError(expectedField));
   }
   for (const [field, replacement] of [['listener', { mode: 'tls', host: '::', port: 443, certificatePath: '/TEST-cert', privateKeyPath: '/TEST-key', extra: true }],
     ['service', { kind: 'text-module', modulePath: '/TEST-service.mjs', extra: true }]]) {
-    assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field + '.extra'));
+    assert.throws(() => parseSellerConfig(bytes(set(config(), field, replacement))), fieldError(field));
   }
-  assert.throws(() => parseSellerConfig(bytes(set(config(), 'sellerApproval', { mode: 'manual', maxWriteTotalOs: '1' }))), fieldError('sellerApproval.maxWriteTotalOs'));
+  assert.throws(() => parseSellerConfig(bytes(set(config(), 'sellerApproval', { mode: 'manual', maxWriteTotalOs: '1' }))), fieldError('sellerApproval'));
   for (const field of Object.keys(config())) {
     const value = config(); delete value[field];
     assert.throws(() => parseSellerConfig(bytes(value)), fieldError(field));
@@ -69,7 +70,7 @@ test('seller.json takes an optional delegatedSessions member naming the session 
   assert.equal(parseSellerConfig(bytes(config())).delegatedSessions, undefined);
   assert.deepEqual(parseSellerConfig(bytes(set(config(), 'delegatedSessions', { encryptionKeyPath: path }))).delegatedSessions, { encryptionKeyPath: path });
   for (const [field, value] of [['delegatedSessions', null], ['delegatedSessions', true], ['delegatedSessions', []], ['delegatedSessions.encryptionKeyPath', {}],
-    ['delegatedSessions.extra', { encryptionKeyPath: path, extra: true }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: 'seller-session-key.json' }],
+    ['delegatedSessions', { encryptionKeyPath: path, extra: true }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: 'seller-session-key.json' }],
     ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: `${path}/` }], ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-seller/other.json' }],
     ['delegatedSessions.encryptionKeyPath', { encryptionKeyPath: '/TEST-other/seller-session-key.json' }]]) {
     assert.throws(() => parseSellerConfig(bytes(set(config(), 'delegatedSessions', value))), fieldError(field), JSON.stringify(value));

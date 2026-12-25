@@ -328,10 +328,10 @@ test('packed bin/main and identity/runtime imports avoid SQLite before doctor; o
     const child = runDoctor(nodeOptions);
     assert.equal(child.status, 1, child.stderr);
     const lines = child.stdout.split('\n');
-    assert.equal(lines.length, 17, 'fifteen checks, the verdict and the final newline');
-    assert.equal(lines[5], runtimeLine);
-    assert.equal(lines[12], 'wallet-journals: NOT-RUN config_unavailable');
-    assert.equal(lines[15], 'doctor: failed');
+    assert.equal(lines.length, 18, 'sixteen checks, the verdict and the final newline');
+    assert.equal(lines[6], runtimeLine);
+    assert.equal(lines[13], 'wallet-journals: NOT-RUN config_unavailable');
+    assert.equal(lines[16], 'doctor: failed');
     assert.deepEqual(readdirSync(work).sort(), ['node-20-19.mjs'], 'no data directory, store or lock was created');
   }
 });
