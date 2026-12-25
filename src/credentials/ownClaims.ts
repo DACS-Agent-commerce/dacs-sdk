@@ -1,4 +1,5 @@
 import type { BundleClaim } from "../artifacts/types.js";
+import { DacsError } from "../errors.js";
 import { parseCciRecord } from "../identity/cci.js";
 import { isCanonicalClaimReference } from "../identity/claimReference.js";
 import {
@@ -17,6 +18,26 @@ const DAY_MS = DAY_SEC * 1_000;
 const MAX_DATE_MS = 8_640_000_000_000_000;
 const HEX_32 = /^[0-9a-f]{64}$/;
 const SOCIAL_REF = /^cci-web2:(twitter|github|discord|telegram):/;
+const CONFLICT_PREFIX = "Demos GCR identity response contains conflicting claim ";
+const MAX_HOST_DISPLAY = 64;
+
+function conflictSentence(error: DacsError, chosen: readonly string[]): string {
+  const chosenSet = new Set(chosen.filter((ref): ref is string => typeof ref === "string"));
+  if (error.message.startsWith(CONFLICT_PREFIX)) {
+    const ref = error.message.slice(CONFLICT_PREFIX.length);
+    if (chosenSet.has(ref) && ref.startsWith("domain:")) {
+      const host = ref.slice("domain:".length);
+      if (isCanonicalDomainHostname(host)) {
+        const shown =
+          host.length <= MAX_HOST_DISPLAY
+            ? host
+            : `${host.slice(0, MAX_HOST_DISPLAY - 1)}…`;
+        return `Your Demos account record has conflicting entries for ${shown}. Fix the link before showing it.`;
+      }
+    }
+  }
+  return "Your Demos account record has conflicting entries for a claim. Nothing from it can be shown until that is fixed.";
+}
 
 const UTC_MONTHS = Object.freeze([
   "January",
@@ -160,7 +181,12 @@ export function ownCredentialClaims(input: {
   let parsed;
   try {
     parsed = parseCciRecord(`did:demos:agent:${input.account}`, input.record);
-  } catch {
+  } catch (error) {
+    if (error instanceof DacsError && error.code === "identity.cci_claim_conflict") {
+      throw new DacsError(conflictSentence(error, input.chosen), {
+        code: "identity.cci_claim_conflict",
+      });
+    }
     return Object.freeze([]);
   }
 

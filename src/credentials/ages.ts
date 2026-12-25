@@ -41,8 +41,30 @@ const MAX_AGE_DAYS = CREDENTIAL_AGE_DAYS[CREDENTIAL_AGE_DAYS.length - 1]!;
 const AGE_LIST_TEXT = `${CREDENTIAL_AGE_DAYS.slice(0, -1).join(", ")} or ${MAX_AGE_DAYS}`;
 const UNKNOWN_PART_REASON = "This age setting has a part that this program doesn't know.";
 
+const HOUR_SEC = 3_600;
+
 function daysText(days: number): string {
   return days === 1 ? "1 day" : `${days} days`;
+}
+
+/** Formats a positive whole number of seconds as exact days, hours, or seconds. */
+export function formatExactDuration(seconds: number): string {
+  if (seconds % DAY_SEC === 0) return daysText(seconds / DAY_SEC);
+  if (seconds % HOUR_SEC === 0) {
+    const hours = seconds / HOUR_SEC;
+    return hours === 1 ? "1 hour" : `${hours} hours`;
+  }
+  return seconds === 1 ? "1 second" : `${seconds} seconds`;
+}
+
+/** Formats a positive whole number of seconds rounded down to one unit, never "0 days". */
+export function formatFloorDuration(seconds: number): string {
+  if (seconds >= DAY_SEC) return daysText(Math.floor(seconds / DAY_SEC));
+  if (seconds >= HOUR_SEC) {
+    const hours = Math.floor(seconds / HOUR_SEC);
+    return hours === 1 ? "1 hour" : `${hours} hours`;
+  }
+  return seconds === 1 ? "1 second" : `${seconds} seconds`;
 }
 
 function isAllowedAge(value: unknown): value is CredentialAgeDays {

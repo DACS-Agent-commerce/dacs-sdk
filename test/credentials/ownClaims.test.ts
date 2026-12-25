@@ -189,6 +189,105 @@ describe("ownCredentialClaims", () => {
       ownCredentialClaims({ account: ACCOUNT, record: null, chosen: ["domain:example.com"] }),
     ).toEqual([]);
   });
+
+  test("reports conflicting own record entries without silently dropping ticked claims", () => {
+    const longLabel = "a".repeat(60);
+    const longHost = `${longLabel}.${longLabel}.example`;
+    const record = {
+      result: 200,
+      response: {
+        web2: {
+          domain: [
+            {
+              username: "conflict.example",
+              proofUrl: "https://conflict.example/.well-known/demos-cci.txt",
+              sourceTransaction: { txHash: TX_1, blockNumber: 1 },
+              recordedAt: LINK_AT,
+            },
+            {
+              username: "conflict.example",
+              proofUrl: "https://conflict.example/.well-known/other.txt",
+              sourceTransaction: { txHash: TX_2, blockNumber: 2 },
+              recordedAt: LINK_AT,
+            },
+          ],
+          twitter: [{ username: "alice", userId: "1" }],
+        },
+      },
+    };
+
+    expect(() =>
+      ownCredentialClaims({
+        account: ACCOUNT,
+        record,
+        chosen: ["domain:conflict.example", "cci-web2:twitter:alice"],
+      }),
+    ).toThrow(
+      "Your Demos account record has conflicting entries for conflict.example. Fix the link before showing it.",
+    );
+
+    expect(() =>
+      ownCredentialClaims({
+        account: ACCOUNT,
+        record,
+        chosen: ["cci-web2:twitter:alice"],
+      }),
+    ).toThrow(
+      "Your Demos account record has conflicting entries for a claim. Nothing from it can be shown until that is fixed.",
+    );
+
+    const longRecord = {
+      result: 200,
+      response: {
+        web2: {
+          domain: [
+            {
+              username: longHost,
+              proofUrl: `https://${longHost}/.well-known/demos-cci.txt`,
+              sourceTransaction: { txHash: TX_1, blockNumber: 1 },
+              recordedAt: LINK_AT,
+            },
+            {
+              username: longHost,
+              proofUrl: `https://${longHost}/.well-known/other.txt`,
+              sourceTransaction: { txHash: TX_2, blockNumber: 2 },
+              recordedAt: LINK_AT,
+            },
+          ],
+        },
+      },
+    };
+
+    expect(() =>
+      ownCredentialClaims({
+        account: ACCOUNT,
+        record: longRecord,
+        chosen: [`domain:${longHost}`],
+      }),
+    ).toThrow(`${longHost.slice(0, 63)}…`);
+
+    const socialRecord = {
+      result: 200,
+      response: {
+        web2: {
+          twitter: [
+            { username: "alice", proofUrl: "https://x.example/1" },
+            { username: "alice", proofUrl: "https://x.example/2" },
+          ],
+        },
+      },
+    };
+
+    expect(() =>
+      ownCredentialClaims({
+        account: ACCOUNT,
+        record: socialRecord,
+        chosen: ["cci-web2:twitter:alice"],
+      }),
+    ).toThrow(
+      "Your Demos account record has conflicting entries for a claim. Nothing from it can be shown until that is fixed.",
+    );
+  });
 });
 
 describe("domainLinkNotices", () => {

@@ -1,8 +1,8 @@
 import { types as nodeTypes } from "node:util";
 
 import { isCanonicalDomainHostname } from "../identity/domainHost.js";
-import { DAY_SEC } from "../ingress/v1/contract/compatibility.js";
 import { isRecord } from "../internal/isRecord.js";
+import { formatFloorDuration } from "./ages.js";
 import { isLeiClaim, leiWords, type LeiCredential } from "./lei.js";
 import { formatUtcDate, isDisplayableTimestamp } from "./ownClaims.js";
 import { recipePhaseSentence } from "./recipes.js";
@@ -61,8 +61,7 @@ function formatDetail(
 ): string | null {
   const parts: string[] = [];
   if (isPositiveSafeInt(credential.limitSec)) {
-    const days = Math.floor(credential.limitSec / DAY_SEC);
-    parts.push(`You accept checks up to ${days} days old.`);
+    parts.push(`You accept checks up to ${formatFloorDuration(credential.limitSec)} old.`);
   }
   if (isProvenPass && isDisplayableTimestamp(credential.countsUntil)) {
     parts.push(`This one counts until ${formatUtcDate(credential.countsUntil)}.`);
@@ -230,7 +229,9 @@ export function credentialWords(
       ? " The Demos record doesn't have this link any more."
       : effective.reason === "record-not-provable"
         ? " This network can't prove the link yet."
-        : "";
+        : effective.reason === "recipe-not-usable"
+          ? " This program has no signed rules for this check yet."
+          : "";
   return Object.freeze({
     words: `Couldn't be checked now.${suffix}`,
     detail,

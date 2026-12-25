@@ -1,9 +1,9 @@
 import { types as nodeTypes } from "node:util";
 
 import type { IdentityBundle, VerificationDecision } from "../artifacts/types.js";
-import { DAY_SEC } from "../ingress/v1/contract/compatibility.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import { isRecord } from "../internal/isRecord.js";
+import { formatFloorDuration } from "./ages.js";
 import { formatUtcDate, isDisplayableTimestamp } from "./ownClaims.js";
 import { LEI_REASONS, type LeiReason, type SavedPass } from "./types.js";
 
@@ -287,11 +287,10 @@ export function leiWords(
     const legalName = cleanText(register?.legalName, true) ?? "unknown legal name";
     const country = cleanText(register?.jurisdiction, false) ?? "unknown country";
     const readDate = formatUtcDate(credential.verifiedAt);
-    const days = Math.floor(credential.limitSec / DAY_SEC);
     const countsUntilDate = formatUtcDate(credential.countsUntil!);
     return Object.freeze({
       words: `Proven. The number ${lei} is current in the public company register, for ${legalName} (${country}), read on ${readDate}. This doesn't prove that the ${side} is that company.`,
-      detail: `You accept checks up to ${days} days old. This one counts until ${countsUntilDate}. If the entry changed since ${readDate}, it doesn't show here. ${NETWORK_READ_WARNING}`,
+      detail: `You accept checks up to ${formatFloorDuration(credential.limitSec)} old. This one counts until ${countsUntilDate}. If the entry changed since ${readDate}, it doesn't show here. ${NETWORK_READ_WARNING}`,
     });
   }
 

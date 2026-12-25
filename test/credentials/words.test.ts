@@ -146,12 +146,42 @@ describe("credentialWords", () => {
     expect(credentialWords(checkedDomain({ decision: "indeterminate", reason: "record-not-provable", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now. This network can't prove the link yet.",
     );
+    expect(credentialWords(checkedDomain({ decision: "error", reason: "recipe-not-usable", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
+      "Couldn't be checked now. This program has no signed rules for this check yet.",
+    );
     expect(credentialWords(checkedDomain({ decision: "indeterminate", reason: "record-unavailable", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now.",
     );
     expect(credentialWords(checkedDomain({ decision: "error", reason: "too-many-claims", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now.",
     );
+  });
+
+  test("formats singular day and sub-day limits without zero days", () => {
+    const oneDay = checkedDomain({
+      limitSec: DAY_SEC,
+      countsUntil: LINK_AT + DAY_MS,
+      fetchedAt: LINK_AT + 1_000,
+    });
+    expect(credentialWords(oneDay, "seller", LINK_AT + 2_000).detail).toContain(
+      "You accept checks up to 1 day old.",
+    );
+    const oneHour = checkedDomain({
+      limitSec: 3_600,
+      countsUntil: LINK_AT + 3_600_000,
+      fetchedAt: LINK_AT + 1_000,
+    });
+    const oneHourDetail = credentialWords(oneHour, "seller", LINK_AT + 2_000).detail ?? "";
+    expect(oneHourDetail).toContain("You accept checks up to 1 hour old.");
+    expect(oneHourDetail).not.toContain("0 days");
+    const subHour = checkedDomain({
+      limitSec: 90,
+      countsUntil: LINK_AT + 90_000,
+      fetchedAt: LINK_AT + 1_000,
+    });
+    const subHourDetail = credentialWords(subHour, "seller", LINK_AT + 2_000).detail ?? "";
+    expect(subHourDetail).toContain("You accept checks up to 90 seconds old.");
+    expect(subHourDetail).not.toContain("0 days");
   });
 
   test("never says Proven or leaks external text for damaged or non-counting inputs", () => {

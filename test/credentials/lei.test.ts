@@ -399,6 +399,15 @@ describe("leiWords and credentialWords wiring", () => {
     const buyerOut = credentialWords(pass, "buyer", LOOKED_UP_AT + 10 * DAY_MS);
     expect(buyerOut.words).toContain("This doesn't prove that the buyer is that company.");
     expect(buyerOut.detail).toBe(sellerOut.detail);
+
+    const oneDay = leiCredential(LEI_CLAIM, makeOutcome(), signedRecipe(), DAY_SEC);
+    expect(leiWords(oneDay, "seller", LOOKED_UP_AT + 1_000).detail).toContain(
+      "You accept checks up to 1 day old.",
+    );
+    const oneHour = leiCredential(LEI_CLAIM, makeOutcome(), signedRecipe(), 3_600);
+    const oneHourDetail = leiWords(oneHour, "seller", LOOKED_UP_AT + 1_000).detail;
+    expect(oneHourDetail).toContain("You accept checks up to 1 hour old.");
+    expect(oneHourDetail).not.toContain("0 days");
   });
 
   test("returns Claimed only after expiry and never says Proof is out of date", () => {
