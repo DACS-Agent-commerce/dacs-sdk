@@ -12,6 +12,9 @@ import {
 } from "../../src/substrate/evidence/history.js";
 import type { CheckedBlock, History, ValidatorRow } from "../../src/substrate/evidence/history.js";
 import { checkedBlocks, verifyStateEvidence } from "../../src/substrate/evidence/state.js";
+import { catchUp } from "../../src/substrate/evidence/start.js";
+import { whatWriteDid } from "../../src/substrate/evidence/receipt.js";
+import type { SentWrite } from "../../src/substrate/evidence/receipt.js";
 import { nodeCanonicalJson } from "../../src/substrate/evidence/nodeJson.js";
 import { sha256Hex } from "../../src/canonical/hash.js";
 import {
@@ -215,51 +218,139 @@ describe("signersAfter validAt boundary", () => {
   });
 });
 
-describe("block 720 validator lookup", () => {
-  it("counts only signers in the parent list at block 720 and returns unknown below quorum", async () => {
-    const parentValidators = makeValidators(4);
-    const earlierOnlySigner = makeValidator();
-    const earlierList = [...parentValidators.slice(0, 3), earlierOnlySigner];
+describe("multiple-of-720 validator pool", () => {
+  function buildWidePoolCase(targetHeight: number, signersPick: "abc" | "ab-plus-e") {
+    const a = makeValidator();
+    const b = makeValidator();
+    const c = makeValidator();
+    const d = makeValidator();
+    const e = makeValidator();
+    const parentList = [a, b, c, d];
+    const earlierList = [a, b, c, e];
 
+    const startHeight = targetHeight - 2;
     const chain = buildSignedChain({
-      validators: parentValidators,
-      startHeight: 718,
+      validators: parentList,
+      startHeight,
       blockCount: 3,
-      listAt: (index) => (index === 0 ? earlierList : parentValidators),
+      listAt: (index) => (index === 0 ? earlierList : parentList),
       signersFor: (index, _height, list) => {
         if (index === 2) {
-          return [list[0]!, list[1]!];
+          return signersPick === "abc" ? [a, b, c] : [a, b];
         }
         return list;
       },
     });
 
     const blocks = structuredClone(chain.blocks);
-    const block720 = blocks[2]!;
-    expect(block720.number).toBe(720);
-    block720.signatures![earlierOnlySigner.identity] = signBlockMessage(earlierOnlySigner, block720.signedMessage!);
-
-    const history = readHistory(blocks, chain.raw.validatorLists);
-    const parentBlock = history.blocks[1]!;
-    expect(parentBlock.number).toBe(719);
-    const eligible = signersAfter(history, parentBlock);
-    expect(eligible.has(normalizeIdentity(earlierOnlySigner.identity))).toBe(false);
-
-    expect(await runWalkVerdict(blocks, chain.raw.validatorLists, chain.signing))
-      .toEqual({ verdict: "unknown", reason: "proof-unverified" });
+    const targetBlock = blocks[2]!;
+    expect(targetBlock.number).toBe(targetHeight);
+    if (signersPick === "ab-plus-e") {
+      targetBlock.signatures![e.identity] = signBlockMessage(e, targetBlock.signedMessage!);
+    }
 
     const raw = { ...chain.raw, blocks };
-    expect(await checkedBlocks(raw, chain.trust))
-      .toEqual({ verdict: "unknown", reason: "proof-unverified" });
-
     const packet = {
       ...structuredClone(chain.input.packet),
       point: {
         ...structuredClone(chain.input.packet.point!),
-        finalityProofHash: sha256Hex(nodeCanonicalJson([block720.hash, block720.signatures])),
+        finalityProofHash: sha256Hex(nodeCanonicalJson([targetBlock.hash, targetBlock.signatures])),
       },
     };
+    return { chain, blocks, raw, packet, targetBlock, earlierOnlySigner: e };
+  }
+
+  it("stops at block 720 with validator-pool-unverified when an earlier-list signer is present", async () => {
+    const { chain, blocks, raw, packet, earlierOnlySigner } = buildWidePoolCase(720, "ab-plus-e");
+    const history = readHistory(blocks, chain.raw.validatorLists);
+    const parentBlock = history.blocks[1]!;
+    expect(parentBlock.number).toBe(719);
+    expect(signersAfter(history, parentBlock).has(normalizeIdentity(earlierOnlySigner.identity))).toBe(false);
+
+    expect(await runWalkVerdict(blocks, chain.raw.validatorLists, chain.signing))
+      .toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
+    expect(await checkedBlocks(raw, chain.trust))
+      .toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
     const decision = await verifyStateEvidence({ ...chain.input, packet }, raw, chain.trust);
-    expect(decision).toMatchObject({ verdict: "unknown", reason: "proof-unverified" });
+    expect(decision).toMatchObject({ verdict: "unknown", reason: "validator-pool-unverified" });
+  });
+
+  it.each([720, 1440])(
+    "stops at block %i with validator-pool-unverified even when three parent-list validators sign",
+    async (targetHeight) => {
+      const { chain, blocks, raw, packet } = buildWidePoolCase(targetHeight, "abc");
+      expect(await runWalkVerdict(blocks, chain.raw.validatorLists, chain.signing))
+        .toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
+      expect(await checkedBlocks(raw, chain.trust))
+        .toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
+      expect(await verifyStateEvidence({ ...chain.input, packet }, raw, chain.trust))
+        .toMatchObject({ verdict: "unknown", reason: "validator-pool-unverified" });
+
+      const dummyWrite: SentWrite = {
+        contractVersion: "1",
+        profileRevision: "fixture-profile-v1",
+        chain: chain.trust.chain,
+        kind: "storage-write",
+        operation: "create",
+        writer: chain.owner,
+        logicalAddress: chain.input.expect.logicalAddress,
+        nativeAddress: chain.input.expect.nativeAddress!,
+        expectedProgramName: chain.input.expect.expectedProgramName!,
+        contentHash: "aa".repeat(32),
+        nonce: 1,
+        transactionHash: "bb".repeat(32),
+      };
+      expect(await whatWriteDid(
+        dummyWrite,
+        { status: { state: "included", blockNumber: targetHeight - 1 }, row: null, finalResultFrom: "not-active" },
+        { input: { ...chain.input, packet }, raw, trust: chain.trust },
+      )).toEqual({ did: "unknown", reason: "validator-pool-unverified" });
+
+      const saved: Array<{ height: number; hash: string }> = [];
+      const stopped = await catchUp({
+        read: async () => ({ blocks, validatorLists: chain.raw.validatorLists, reachedTip: true }),
+        start: chain.trust,
+        save: async (block) => { saved.push(block); },
+      });
+      expect(stopped).toEqual({
+        checkpoint: chain.trust.checkpoint,
+        reachedTip: false,
+        stopped: { verdict: "unknown", reason: "validator-pool-unverified" },
+      });
+      expect(saved).toEqual([]);
+    },
+  );
+
+  it("checks blocks 719 and 721 normally while stopping a walk that crosses 720", async () => {
+    const validators = makeValidators(4);
+    const chain719 = buildSignedChain({
+      validators,
+      startHeight: 717,
+      blockCount: 3,
+      signersFor: (index, _height, list) => (index === 2 ? [list[0]!, list[1]!, list[2]!] : list),
+    });
+    expect(chain719.blocks[2]!.number).toBe(719);
+    expect(await runWalkVerdict(chain719.raw.blocks, chain719.raw.validatorLists, chain719.signing))
+      .toEqual({ verdict: "accepted" });
+
+    const chain721 = buildSignedChain({
+      validators,
+      startHeight: 720,
+      blockCount: 2,
+      signersFor: (index, _height, list) => (index === 1 ? [list[0]!, list[1]!, list[2]!] : list),
+    });
+    expect(chain721.blocks[1]!.number).toBe(721);
+    expect(await runWalkVerdict(chain721.raw.blocks, chain721.raw.validatorLists, chain721.signing))
+      .toEqual({ verdict: "accepted" });
+
+    const crossing = buildSignedChain({
+      validators,
+      startHeight: 718,
+      blockCount: 4,
+      signersFor: (_index, _height, list) => [list[0]!, list[1]!, list[2]!],
+    });
+    expect(crossing.blocks.map((b) => b.number)).toEqual([718, 719, 720, 721]);
+    expect(await runWalkVerdict(crossing.raw.blocks, crossing.raw.validatorLists, crossing.signing))
+      .toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
   });
 });

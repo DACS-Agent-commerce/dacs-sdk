@@ -13,6 +13,7 @@ const MAX_CONTENT_BYTES = 65_536;
 const MAX_SIGNATURES = 256;
 const MAX_VALIDATOR_STATUS_LENGTH = 64;
 const MAX_VALIDATOR_STAKE_LENGTH = 128;
+const WIDE_POOL_INTERVAL_BLOCKS = 720;
 const MAX_VALIDATOR_LISTS = EVIDENCE_HARD_LIMITS.maxRosterTransitions + 1;
 const HEX64 = /^[0-9a-f]{64}$/;
 const IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
@@ -364,6 +365,9 @@ export async function checkHistorySignatures(history: History, rules: SigningRul
   for (let i = 1; i < history.blocks.length; i += 1) {
     const prev = history.blocks[i - 1]!;
     const block = history.blocks[i]!;
+    if (block.number % WIDE_POOL_INTERVAL_BLOCKS === 0) {
+      throw new EvidenceStop("unknown", "validator-pool-unverified");
+    }
     const active = signersAfter(history, prev);
     const pool = signerPool(prev.peerlist, active, quorum);
     if (pool.length > rules.shardSize) {

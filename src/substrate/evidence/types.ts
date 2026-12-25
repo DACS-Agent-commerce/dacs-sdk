@@ -57,6 +57,7 @@ export const EVIDENCE_REASONS = Object.freeze([
   "history-too-long",
   "ancestry-broken",
   "validator-list-changed",
+  "validator-pool-unverified",
   "freshness-unverified",
   "evidence-too-old",
   "evidence-future-skew",
