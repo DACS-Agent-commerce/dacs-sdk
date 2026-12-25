@@ -77,6 +77,7 @@ import { createOpenPaymentPass } from '../../src/dacs/seller-open-payments.mjs';
 import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
+import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
@@ -334,6 +335,8 @@ export function capabilityBuilders(t) {
     ['src/dacs/payment-evidence-replacements.mjs#createReplacements', () => createReplacements({ db: onClose(new Database(':memory:')), table: 'evidence_creates', now: () => 0, readState: never('readState') })],
     ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
+    ['src/dacs/seller-request-places.mjs#createJobLook', () => createJobLook({ capabilityJob: () => null, readSession: () => null, now: () => 0 })],
+    ['src/dacs/seller-request-places.mjs#createRequestPlaces', () => createRequestPlaces({ now: () => 0, maxConcurrent: 16, maxRequestsPerWindow: 120, windowMs: 60_000 })],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],
