@@ -26,7 +26,7 @@ export function listsWithin(value, limit) {
 /**
  * Returns the session's stage-one authority capability for a node owner: `{authorityRpc(body, {signal}), claim(), context(),
  * connectionGeneration()}`, with no sign or send. `authorityRpc` sends one node read over the owner's current transport and resolves
- * the decoded reply. Only `getBlockByNumber` and `getNetworkInfo` are sent (readonly_only for anything else). It takes no connection fence,
+ * the decoded reply. Only `getBlockByNumber` and `getNetworkInfo`, and under a selected network profile also `getChainIdentity`, are sent (readonly_only otherwise). It takes no connection fence,
  * journal lock or signer, so it works while an effect pass holds the fence. A reply is limited to 4 MiB before decoding (authority_reply_too_large,
  * byte-limit OutboundError as cause) and 1024 entries per array or object after (authority_list_too_large). At most four reads run at once; the rest
  * queue inside the same 10 s deadline (tp1_authority_timeout, cause kept). A caller's abort rejects with its own reason. Any other failed fetch, body

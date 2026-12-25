@@ -1432,7 +1432,12 @@ must send the public `Host`, or it is answered 421.
   not checked again against the present answer). The readback of the payment
   evidence reads the seller's own CREATE in the form it was signed in: when
   this journal keeps exactly the bytes that are read back and they are signed
-  over the bare hash, they are accepted in whatever block lists them. A kept bare-hash CREATE from
+  over the bare hash, they are accepted in whatever block lists them. The seller
+  reads its own Listing, commitment, Deliverable and delivery evidence the same
+  way, in a block from `activationHeight` to `activationHeight` + 50 only: its
+  artifact journals must keep exactly that CREATE. `listing publish`, `doctor`
+  and `start` read those journals for the Listing. A buyer's own readback does
+  not have them and leaves such a CREATE undecided. A kept bare-hash CREATE from
   before the fork activated is not over because of the fork. It stays held in
   the form it was signed in (`wallet_journal_conflict`), is not sent again, and
   nothing is signed in its place until the chain proves that it can never be

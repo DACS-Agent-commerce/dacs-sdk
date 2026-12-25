@@ -42,7 +42,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/node-identity.mjs': { effect: {}, pure: ['deriveWalletIdentity', 'generateWalletMnemonic', 'validateMnemonic'] },
   // One read-only TLS connection to a public origin; it signs and writes nothing.
   'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
-  'src/cli/held-write-report.mjs': { effect: {}, pure: ['readHeldWrite'] },
+  'src/cli/held-write-report.mjs': { effect: {}, pure: ['keptCreatesIn', 'readHeldWrite'] },
   'src/cli/report-limits.mjs': { effect: {}, pure: ['filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
   'src/cli/status.mjs': { effect: {}, pure: ['runStatus'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
@@ -180,7 +180,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/approval-ledger-append.mjs': { effect: {  }, pure: ['appendApprovalLedgerLine', 'assertApprovalLedgerDirectoryCreatable', 'syncApprovalLedger'] },
   'src/devnet-demo/approval-hold.mjs': { effect: {  }, pure: ['assertNotStoppedNow', 'createApprovalHold', 'endApprovalHold', 'takeApprovalHold'] },
   'src/devnet-demo/artifact-anchor.mjs': { effect: { createDevnetDemoArtifactAnchor: ['publish'] }, pure: ['refusedBeforeRegister'] },
-  'src/devnet-demo/artifact-projection-check.mjs': { effect: {}, pure: ['createAnchorProjectionChecker', 'indexKeptSignatureDomains', 'projectionContentText', 'projectionShapeAdmitted', 'projectionWithinBudget', 'receiptBlockNumber', 'sdkSignedCandidate'] },
+  'src/devnet-demo/artifact-projection-check.mjs': { effect: {}, pure: ['createAnchorProjectionChecker', 'indexKeptSignatureDomains', 'keptCreates', 'projectionContentText', 'projectionShapeAdmitted', 'projectionWithinBudget', 'receiptBlockNumber', 'sdkSignedCandidate'] },
   'src/devnet-demo/wallet-lane-hold.mjs': { effect: {}, pure: ['artifactRowSuppression', 'blockingSourceRows', 'findHeldWrite', 'isBlockingWalletLaneRow', 'isFreeTransportRow', 'isProvenOnChainFailure', 'isReleasedRow', 'isWithheldTransportRow'] },
   'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['refusedBeforeRegister', 'retainedApprovalIncluded', 'unsignedProofOf', 'withheldCreatesOf'] },
   'src/devnet-demo/retained-create-recovery.mjs': { effect: {}, pure: ['createRetainedCreateRecovery', 'recoveryKeyOf', 'untriedReason', 'replacementIdOf', 'operationOf', 'signedHashOf'] },

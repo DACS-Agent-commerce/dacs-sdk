@@ -2,12 +2,20 @@
 // writes to. Uses the shared blocking-row rule in wallet-lane-hold.mjs so `held` matches what blocks the next write.
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { keptCreates } from '../devnet-demo/artifact-projection-check.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
 import { recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
 import { findHeldWrite } from '../devnet-demo/wallet-lane-hold.mjs';
 
 const [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const SIDE_FILES = ['', '-wal', '-shm'];
+
+/** The passive Listing reader's `keptBy` for the seller in `dataDirectory`: the anchor's own rule over both journals, read only. */
+export const keptCreatesIn = (dataDirectory) => keptCreates(async () => {
+  const { readDurableWalletJournalUsage } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  return [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL].flatMap((name) => readDurableWalletJournalUsage({ path: join(dataDirectory, name), describe: (key, value) => value })
+    .rows.map(({ key, facts }) => [key, facts]));
+});
 
 /**
  * Reads which write holds the wallet of the seller in `dataDirectory`: `{ state }` `free` or `closed`, or `{ state: 'held', write }`
