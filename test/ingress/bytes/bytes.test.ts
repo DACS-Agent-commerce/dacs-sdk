@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   attestationAddress, decodeAddressSegment, encodeAddressSegment, listingAddress, paymentEvidenceAddress, ratingAddress,
 } from "../../../src/canonical/addressing.js";
@@ -42,6 +42,40 @@ describe("incoming bytes", () => {
     for (const bytes of [input, captured.original(), captured.canonical()]) bytes.fill(0x20);
     expect(text(captured.original())).toBe('{"a":1}');
     expect(text(captured.canonical())).toBe('{"a":1}');
+  });
+
+  it("parses its own copy even if the caller's array changes right after copying", () => {
+    const input = utf8('{"a":1}');
+    const expected = nodeHash('{"a":1}');
+    const apply = Reflect.apply;
+    const spy = vi.spyOn(Reflect, "apply").mockImplementation((target, thisArg, args) => {
+      const value = apply(target, thisArg, args);
+      if (target === Uint8Array.prototype.set && args[0] === input) {
+        input.set(utf8('{"a":2}'));
+      }
+      return value;
+    });
+    try {
+      const captured = accepted(capture(input));
+      expect(captured.value).toEqual({ a: 1 });
+      expect(captured.originalHash).toBe(expected);
+      expect(captured.canonicalHash).toBe(expected);
+      expect(text(captured.original())).toBe('{"a":1}');
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("rethrows errors that are not admission errors", () => {
+    const unexpected = new Error("unexpected freeze failure");
+    const spy = vi.spyOn(Object, "freeze").mockImplementationOnce(() => {
+      throw unexpected;
+    });
+    try {
+      expect(() => capture(utf8("{}"))).toThrow(unexpected);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("refuses bytes that differ from the recorded ones before parsing them", () => {
@@ -192,7 +226,7 @@ describe("single values", () => {
     for (const build of builders) {
       const address = build();
       expect(checkAddress(address, build)).toStrictEqual({ ok: true, value: address });
-      for (const other of [address.replace("%253A", "%3A").replace("402%3A", "402:"), decodeAddressSegment(address), encodeAddressSegment(address)]) {
+      for (const other of [address.replace("%253A", "%3A").replace("402%3A", "402:"), decodeAddressSegment(address), encodeAddressSegment(address), address.toUpperCase()]) {
         expect(checkAddress(other, build), other).toStrictEqual(refused("binding.logical_address_invalid"));
       }
     }

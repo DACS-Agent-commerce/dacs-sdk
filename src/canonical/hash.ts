@@ -54,7 +54,8 @@ function bytesOf(view: ArrayBufferView): Uint8Array {
   try {
     const [buffer, byteOffset, byteLength] = slots.map((slot) => Reflect.apply(slot, view, []) as unknown);
     return new Uint8Array(buffer as ArrayBuffer, byteOffset as number, byteLength as number);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
     return new Uint8Array(0); // The view's buffer was transferred or cut short, so it covers no bytes.
   }
 }
