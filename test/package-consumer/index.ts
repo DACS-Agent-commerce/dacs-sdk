@@ -55,6 +55,22 @@ import {
   type Ap2MandateVerifier,
   type Ap2ProviderAdapter,
 } from "@kynesyslabs/dacs/rails";
+import {
+  MAX_INPUT_BYTES,
+  SIGNING_PAIRS,
+  capture,
+  checkAddress,
+  checkAmount,
+  checkClaim,
+  checkJobId,
+  refusal,
+  signingBytes,
+  type CaptureOptions,
+  type Captured,
+  type Result,
+  type SigningInput,
+  type SigningPair,
+} from "@kynesyslabs/dacs/ingress/v1";
 
 const config: DemosAdapterConfig = { rpc: "https://example.invalid" };
 const verifier: typeof verifyBundleCore = verifyBundleCore;
@@ -189,3 +205,24 @@ void ap2IdempotencyKey;
 void ap2Store;
 void ap2Verifier;
 void ap2Provider;
+
+const ingressLimit: number = MAX_INPUT_BYTES;
+const ingressPairs: readonly SigningPair[] = SIGNING_PAIRS;
+const ingressCaptureOptions: CaptureOptions = { maxBytes: ingressLimit };
+const ingressCaptured: Result<Captured> = capture(new Uint8Array([123, 125]), ingressCaptureOptions);
+const ingressJobId: Result<string> = checkJobId("job-1");
+const ingressClaim: Result<string> = checkClaim("did:demos:agent:test");
+const ingressAddress: Result<string> = checkAddress("addr", () => "addr");
+const ingressAmount: Result<string> = checkAmount("1", 0);
+const ingressRefusal = refusal("BYTE-INPUT-REQUIRED");
+const ingressSigning: Result<SigningInput> | undefined = ingressCaptured.ok
+  ? signingBytes(ingressCaptured.value, "dacs-listing:v1:", "Listing")
+  : undefined;
+
+void ingressPairs;
+void ingressJobId;
+void ingressClaim;
+void ingressAddress;
+void ingressAmount;
+void ingressRefusal;
+void ingressSigning;

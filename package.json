@@ -103,6 +103,10 @@
     "./write-attempt-guard": {
       "types": "./dist/substrate/writeAttemptGuard.d.ts",
       "import": "./dist/substrate/writeAttemptGuard.js"
+    },
+    "./ingress/v1": {
+      "types": "./dist/ingress/v1/index.d.ts",
+      "import": "./dist/ingress/v1/index.js"
     }
   },
   "bin": {
