@@ -10,15 +10,15 @@
   },
   "files": {
     "cases.json": {
-      "sha256": "5c77c94161b48bb7b08a55669c24e33d1bba41cb907d24cdcf38167325ffee45",
-      "bytes": 3484724
+      "sha256": "826922922bc1425daa76fb7eb0dab3e6b11dd4288d03059ed52338dbd00b99e0",
+      "bytes": 3485078
     },
     "stand-in.mjs": {
       "sha256": "450653ad2adbe5fb8c3d961229761e4a940991061f46e530689b1260a8f37c8f",
       "bytes": 10294
     }
   },
-  "count": 375,
+  "count": 376,
   "rules": {
     "account.spelling": {
       "count": 5,
@@ -89,8 +89,8 @@
       "sha256": "f49eb347da40859cd430be5e228eb39ae0b6c0432ceeccffefb7da46da3bc7a4"
     },
     "credential.result": {
-      "count": 23,
-      "sha256": "4051c0b5f55574566281236cdbf906c942fe95537baa4923519f4f4a53a10e32"
+      "count": 24,
+      "sha256": "4c66c1eed01ddcaa4aebc7e5c2355fc62b4edc98e99249cce984ee175702859b"
     },
     "directory.row": {
       "count": 2,
@@ -157,5 +157,5 @@
       "sha256": "d138c8dc690a9995728f15fbeec840e4c4585939986eb4524f773dbe5281da33"
     }
   },
-  "examplesSha256": "53bb214360c2e12f3189cf20db65e818b7316ea6312bfabef0960e163f5af5ce"
+  "examplesSha256": "13512f2ce884f5f265b8de9307d6c2943fc9e355ba8fdce075ff10ceeb087f88"
 }

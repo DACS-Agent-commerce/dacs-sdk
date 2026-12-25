@@ -164,7 +164,6 @@ const KNOWN_DIFFERENCES: Readonly<Record<string, string>> = {
   "claim.canonical/parameters-sorted": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
   "claim.canonical/scheme-case-on-read": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
   "claim.demos-agent/scheme-case-on-read": "Phase-1-off read-repair (C02.bytes.md:299-303): checkClaim refuses non-canonical input; set expects accepted",
-  "credential.result/lei-register-silent": "Row omits proven; leiCredential checks outcome.provable before HTTP 500 (indeterminate/read-not-provable vs error/register-unavailable)",
   "sign.hash-tag/signature-separator": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
   "sign.pair/agreement": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
   "sign.pair/amendment": "OFF_IN_PHASE_1: signingBytes refuses with SIGNING-PAIR-NOT-LISTED; Standard accepts",
