@@ -252,8 +252,10 @@ describe("signing bytes", () => {
     const source = (file: string) => new URL(`../../../src/ingress/v1/${file}`, import.meta.url);
     expect(visit(source("signing/signing-bytes.ts"), new Set()).size).toBe(21);
     const together = new Set<string>();
-    for (const file of ["signing/signing-bytes.ts", "bytes/capture.ts", "bytes/values.ts"]) visit(source(file), together);
-    expect(together.size).toBe(24);
+    for (const file of ["signing/signing-bytes.ts", "signing/record-signing-bytes.ts", "bytes/capture.ts", "bytes/values.ts"]) {
+      visit(source(file), together);
+    }
+    expect(together.size).toBe(25);
     expect(outside).toEqual([]);
   });
 });
