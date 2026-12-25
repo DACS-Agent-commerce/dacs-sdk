@@ -264,9 +264,17 @@ describe("usablePass", () => {
     expect(usablePass(savedDomainPass({ account: null }), domainAsk({ account: null, named: null }))).toBeNull();
     expect(usablePass(savedDomainPass(), domainAsk({ named: null }))).toBeNull();
     expect(usablePass(savedDomainPass({ verifiedAt: Number.MAX_SAFE_INTEGER - 1, fetchedAt: Number.MAX_SAFE_INTEGER - 1, validUntil: Number.MAX_SAFE_INTEGER }), domainAsk({ at: Number.MAX_SAFE_INTEGER - 1 }))).toBeNull();
+    const olderRecord = domainMetadata({ recordedAt: LINK_AT - 200 * DAY_MS });
+    expect(usablePass(savedDomainPass({ data: olderRecord, verifiedAt: LINK_AT }), domainAsk({ named: olderRecord, limitSec: 90 * DAY_SEC, at: LINK_AT + 10 * DAY_MS }))).toBeNull();
+    const offByOneRecord = domainMetadata({ recordedAt: LINK_AT - 1 });
+    expect(usablePass(savedDomainPass({ data: offByOneRecord, verifiedAt: LINK_AT }), domainAsk({ named: offByOneRecord }))).toBeNull();
+    const missingRecord = domainMetadata();
+    delete missingRecord.recordedAt;
+    expect(usablePass(savedDomainPass({ data: missingRecord, verifiedAt: LINK_AT }), domainAsk({ named: missingRecord }))).toBeNull();
+    expect(usablePass(savedDomainPass({ verifiedAt: LINK_AT + 50 * DAY_MS, fetchedAt: LINK_AT + 50 * DAY_MS, data: domainMetadata({ recordedAt: LINK_AT + 50 * DAY_MS }) }), domainAsk({ named: domainMetadata({ recordedAt: LINK_AT + 50 * DAY_MS }), at: LINK_AT + 40 * DAY_MS }))).toBeNull();
   });
 
-  test("accepts an LEI pass without account or bundle metadata", () => {
+  test("accepts an LEI pass without account or bundle metadata and checks verifiedAt against ask.at", () => {
     const fetchedAt = LINK_AT + 10 * DAY_MS;
     const leiPass: SavedPass = {
       checkedBy: CHECKED_BY,
@@ -299,6 +307,16 @@ describe("usablePass", () => {
     };
 
     expect(usablePass(leiPass, leiAsk)).toBe(leiPass);
+    expect(usablePass(leiPass, { ...leiAsk, at: leiPass.verifiedAt })).toBe(leiPass);
+    expect(usablePass(leiPass, { ...leiAsk, at: leiPass.verifiedAt - 1 })).toBeNull();
+    const tenYearsAhead = fetchedAt + 3_650 * DAY_MS;
+    const futureLei: SavedPass = {
+      ...leiPass,
+      verifiedAt: tenYearsAhead,
+      validUntil: tenYearsAhead + 365 * DAY_MS,
+    };
+    expect(usablePass(futureLei, { ...leiAsk, at: fetchedAt + 20 * DAY_MS })).toBeNull();
+    expect(usablePass(futureLei, { ...leiAsk, at: fetchedAt + 3_285 * DAY_MS })).toBeNull();
     expect(usablePass(leiPass, { ...leiAsk, named: {} })).toBeNull();
   });
 

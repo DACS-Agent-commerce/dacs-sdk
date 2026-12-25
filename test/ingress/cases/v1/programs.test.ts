@@ -924,6 +924,7 @@ async function runCredentialResult(ex: SharedExample): Promise<void> {
   }
   if (ex.id === "credential.result/kept-pass-used") {
     const account = "b3d7b873975f8dc3a4f060ae4b7f237478471ead6d94934608809c736b1da36e";
+    const verifiedAt = (inp.verifiedAt as number | undefined) ?? 1790000000000;
     const pass: SavedPass = {
       checkedBy: BUYER,
       claim: inp.claim as string,
@@ -931,10 +932,10 @@ async function runCredentialResult(ex: SharedExample): Promise<void> {
       recipeVersion: 1,
       recipeSource: "in-code",
       account,
-      data: { hostname: "shop.example" },
-      verifiedAt: (inp.verifiedAt as number | undefined) ?? 1790000000000,
+      data: { hostname: "shop.example", recordedAt: verifiedAt },
+      verifiedAt,
       validUntil: 1821536000000,
-      fetchedAt: (inp.verifiedAt as number | undefined) ?? 1790000000000,
+      fetchedAt: verifiedAt,
       readFor: inp.keptFromJob as string,
       result: null,
     };
@@ -945,7 +946,7 @@ async function runCredentialResult(ex: SharedExample): Promise<void> {
       recipeVersion: 1,
       recipeSource: "in-code",
       account,
-      named: { hostname: "shop.example" },
+      named: { hostname: "shop.example", recordedAt: verifiedAt },
       limitSec: (inp.limitSec as number | undefined) ?? 7776000,
       demanded: false,
       at: (inp.atMs as number | undefined) ?? 1790086400000,

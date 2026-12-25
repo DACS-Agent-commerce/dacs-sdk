@@ -251,8 +251,10 @@ export function usablePass(
   ) {
     return null;
   }
+  if (saved.verifiedAt > ask.at) return null;
   if (saved.method === "demos-gcr-domain") {
     if (saved.verifiedAt > saved.fetchedAt) return null;
+    if (saved.data.recordedAt !== saved.verifiedAt) return null;
   } else if (saved.fetchedAt > saved.verifiedAt) {
     return null;
   }
