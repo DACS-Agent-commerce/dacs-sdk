@@ -133,7 +133,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-agent.mjs': { effect: { createSellerAgent: ['createSellerAgent'] }, pure: ['SellerAgentError', 'assertDeliverableChecked', 'buildReport', 'canonicalSignature', 'isFinalPaymentAnswer', 'isPendingPaymentAnswer', 'paymentTxHash', 'proposalTimeProblem', 'receiptFeeCeilingsConfig', 'transportOutcome'] },
   // Its returned entry calls the admission transaction's guarded compensate; see RETURNED_CLASSIFICATION.
   'src/dacs/operator-abort.mjs': { effect: {}, pure: ['createOperatorAbort'] },
-  'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
+  'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'admissionVetRowReader', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
   'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   // The custody signs only through its returned handle's guarded signer.
@@ -212,6 +212,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-state-lock.mjs': { effect: {  }, pure: ['acquireSellerStateLock', 'sellerStateHolderState'] },
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
+  // The cleanup's reader reads two Vet addresses back; it signs, sends and resends nothing.
+  'src/devnet-demo/vet-cleanup-read.mjs': { effect: {}, pure: ['keepVetCleanupReads', 'keptVetCleanupReads', 'vetCleanupReader'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
   // The wallet's asks link a request to its sign line and have the ledger save that the key was asked; they sign and send nothing.
   'src/devnet-demo/wallet-asks.mjs': { effect: {}, pure: ['announceWalletAsk', 'announcedOperation', 'linkSignLine', 'recordWalletAsk', 'signLineOfThisProcess'] },

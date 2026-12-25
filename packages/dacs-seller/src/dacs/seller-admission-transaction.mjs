@@ -89,6 +89,17 @@ export function admissionRecordReader(store) {
       nonce: row.nonce, presentationHash: row.presentationHash, state: row.state, rev: row.rev, admittedAt: row.admittedAt, contextOutcome: row.contextOutcome });
   };
 }
+/**
+ * A read-only reader of what the Vet cleanup reader checks of a row of `store`: `(jobId) => { jobId, seller, state, vetAddresses } | null`,
+ * as the row is at each call, null for a job with no row or an id that is not a canonical job id. Throws as admissionRecordReader does.
+ */
+export function admissionVetRowReader(store) {
+  const { db } = sellerStoreInternals(store);
+  return (jobId) => {
+    const row = isCanonicalJobId(jobId) ? readAdmissionRow(db, jobId) : null;
+    return row === null ? null : { jobId: row.jobId, seller: row.seller, state: row.state, vetAddresses: row.vetAddresses };
+  };
+}
 // The presenter of a retained bundle text, only when the text is the very presentation that was attempted.
 function bundlePresenter(text, presentationHash, nonce) {
   try {
