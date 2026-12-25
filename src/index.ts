@@ -16,6 +16,7 @@ export {
  */
 
 export { VERSION, DACS_MVP_TARGET, DACS_STANDARD_PIN } from "./version.js";
+export { readAgeSetting } from "./credentials/ages.js";
 export * from "./commerce/index.js";
 export {
   admitChannelMessage,

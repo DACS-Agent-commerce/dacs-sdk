@@ -1794,6 +1794,7 @@ value publishSellerSessionSettlement
 value queryListingCatalog
 value ratingAddress
 value rawPublicKey
+value readAgeSetting
 value readAuthenticatedDomainClaims
 value readCompositeVerificationRecord
 value readListingArtifact
