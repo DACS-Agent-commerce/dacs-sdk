@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import net from "node:net";
+import { Identities } from "@kynesyslabs/demosdk/abstraction";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from "../../src/canonical/index.js";
@@ -61,6 +62,8 @@ interface ForbiddenCounts {
   credentialRead: number;
   fetch: number;
   socketConnect: number;
+  doPost: number;
+  call: number;
   unlisted: number;
 }
 
@@ -80,6 +83,7 @@ const isSavedError = (value: unknown): value is SavedError =>
 
 const sha256Text = (text: string): string => createHash("sha256").update(text).digest("hex");
 
+const SAVED_RPC_URL = "https://saved-node.invalid";
 const CHAIN_ID = 7;
 const GENESIS_HASH = sha256Text("example-genesis");
 const LIST_HASH = sha256Text("example-validator-list");
@@ -429,6 +433,8 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     credentialRead: 0,
     fetch: 0,
     socketConnect: 0,
+    doPost: 0,
+    call: 0,
     unlisted: 0,
   };
   const count = (name: string): void => {
@@ -454,7 +460,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
   };
 
   const adapter = new DemosAdapter({
-    rpc: "https://saved-node.invalid",
+    rpc: SAVED_RPC_URL,
     chainIdentity: GENESIS_HASH,
     writeJournal: countedJournal,
   });
@@ -468,6 +474,12 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
   ];
   await adapter.initialize();
   Object.assign(adapter, { connected: true });
+  const raw = adapter.raw as unknown as {
+    rpc_url: string | null;
+    _doPost: (url: unknown, request: unknown, headers?: unknown, opts?: unknown) => Promise<unknown>;
+  };
+  const previousRpcUrl = raw.rpc_url;
+  raw.rpc_url = SAVED_RPC_URL;
 
   spies.push(
     vi.spyOn(adapter.raw.storagePrograms, "read").mockImplementation(async (address: unknown) => {
@@ -515,6 +527,32 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
       refuseForbidden("confirm", "tx.confirm")),
     vi.spyOn(adapter.raw.storagePrograms, "sign").mockImplementation(async () =>
       refuseForbidden("sign", "storagePrograms.sign")),
+    vi.spyOn(raw, "_doPost").mockImplementation(async (_url: unknown, request: unknown) => {
+      const method = isRecord(request) && typeof request.method === "string" ? request.method : "unknown";
+      const firstParam = isRecord(request) && Array.isArray(request.params) && isRecord(request.params[0])
+        ? request.params[0]
+        : undefined;
+      const sub = firstParam && typeof firstParam.message === "string" && firstParam.message.length > 0
+        ? firstParam.message
+        : firstParam && typeof firstParam.method === "string" && firstParam.method.length > 0
+          ? firstParam.method
+          : undefined;
+      if (sub !== undefined && CREDENTIAL_READ_NAMES.has(sub)) {
+        forbidden.credentialRead += 1;
+      }
+      return refuseForbidden("doPost", sub ? `_doPost:${method}:${sub}` : `_doPost:${method}`);
+    }),
+    vi.spyOn(adapter.raw, "call").mockImplementation(async (method: unknown, message: unknown, _data?: unknown, extra?: unknown) => {
+      const label = method === "nodeCall" && typeof message === "string" && message.length > 0
+        ? `call:${method}:${message}`
+        : typeof extra === "string" && extra.length > 0
+          ? `call:${String(method)}:${extra}`
+          : `call:${String(method)}`;
+      if (typeof message === "string" && CREDENTIAL_READ_NAMES.has(message)) {
+        forbidden.credentialRead += 1;
+      }
+      return refuseForbidden("call", label);
+    }),
     vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
       refuseForbidden("fetch", "fetch")),
     vi.spyOn(net.Socket.prototype, "connect").mockImplementation(() =>
@@ -527,6 +565,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     forbidden,
     journal: countedJournal,
     restore: () => {
+      raw.rpc_url = previousRpcUrl;
       for (const spy of spies) spy.mockRestore();
     },
   };
@@ -731,6 +770,8 @@ describe("node evidence comparison", () => {
           credentialRead: 0,
           fetch: 0,
           socketConnect: 0,
+          doPost: 0,
+          call: 0,
           unlisted: 0,
         });
         expect(digestSaved(answers)).toBe(before);
@@ -769,6 +810,30 @@ describe("node evidence comparison", () => {
       await expect(node.adapter.raw.nodeCall("getStorageProof", {}))
         .rejects.toThrow("forbidden call: nodeCall:getStorageProof");
       expect(node.forbidden.credentialRead).toBe(2);
+
+      const identityReply = await new Identities().getIdentities(
+        node.adapter.raw,
+        "getIdentities",
+        WRITER_HEX,
+      );
+      expect(identityReply).toMatchObject({ result: 500 });
+      expect(node.calls.get("_doPost:gcr_routine:getIdentities")).toBe(1);
+      expect(node.forbidden.doPost).toBe(1);
+      expect(node.forbidden.credentialRead).toBe(3);
+
+      await expect(node.adapter.raw.getStorageProof([NATIVE]))
+        .rejects.toThrow("forbidden call: _doPost:nodeCall:getStorageProof");
+      expect(node.calls.get("_doPost:nodeCall:getStorageProof")).toBe(1);
+      expect(node.forbidden.doPost).toBe(2);
+      expect(node.forbidden.credentialRead).toBe(4);
+
+      await expect(
+        node.adapter.raw.broadcast(
+          { response: { data: { valid: true } } } as Parameters<typeof node.adapter.raw.broadcast>[0],
+        ),
+      ).rejects.toThrow("forbidden call: call:execute:broadcastTx");
+      expect(node.calls.get("call:execute:broadcastTx")).toBe(1);
+      expect(node.forbidden.call).toBe(1);
 
       await expect(globalThis.fetch("https://saved-node.invalid"))
         .rejects.toThrow("forbidden call: fetch");
