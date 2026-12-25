@@ -1,0 +1,383 @@
+{
+  "about": "Expected results for both checks of a job. Written by hand from the rules. A run names only what it is about; the pair table names everything for each pair.",
+  "records": {
+    "buyerPassOtherBundle": { "like": "buyerPass", "with": { "bundleHash": "4fc66a5640f18c1fd2feb24c819e16ed7965397120f7628d757cc5601624d44c" } },
+    "sellerPassOtherBundle": { "like": "sellerPass", "with": { "bundleHash": "78233428d8dd24ea85ceb0a19cec0cbb0f2848a18e4662b232773b235fd10ef0" } },
+    "sellerPassBuyersRequirement": { "like": "sellerPass", "with": { "requirementHash": "b8f34ec689669f2eb8f8420e64c843d85970ac1f107ec27803240b7462154797" } },
+   "strangerFailAboutSeller": { "like": "strangerAboutSeller", "with": { "overallDecision": "fail" } }
+  },
+  "rows": {
+    "passed": {
+      "kind": "passed",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Pass" }, { "receipt": "{side}Pass", "writer": "{side}", "counts": true }],
+      "other": [{ "arrives": "{side}Pass", "for": "{direction}", "from": "{side}" }, { "receipt": "{side}Pass", "writer": "{side}", "counts": true }]
+    },
+    "passed-unproved": {
+      "kind": "passed-unproved",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Pass" }],
+      "other": [{ "arrives": "{side}Pass", "for": "{direction}", "from": "{side}" }]
+    },
+    "failed": {
+      "kind": "failed", "buyerAsks": "lei",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Fail" }],
+      "other": [{ "arrives": "{side}Fail", "for": "{direction}", "from": "{side}" }]
+    },
+    "indeterminate": {
+      "kind": "indeterminate", "buyerAsks": "lei",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Indeterminate" }],
+      "other": [{ "arrives": "{side}Indeterminate", "for": "{direction}", "from": "{side}" }]
+    },
+    "undecided": {
+      "kind": "indeterminate",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Pass" }, { "arrives": "{side}Fail", "for": "{direction}", "from": "{side}" }],
+      "other": [{ "arrives": "{side}Pass", "for": "{direction}", "from": "{side}" }, { "arrives": "{side}Fail", "for": "{direction}", "from": "{side}" }]
+    },
+    "error": {
+      "kind": "error", "buyerAsks": "lei",
+      "own": [{ "answer": "accepted" }, { "check": "{side}Error" }],
+      "other": [{ "arrives": "{side}Error", "for": "{direction}", "from": "{side}" }]
+    },
+    "absent": { "kind": "absent", "own": [{ "answer": "accepted" }], "other": [] },
+    "refused": {
+      "kind": "refused",
+      "own": [{ "answer": "check-lost" }],
+      "other": [{ "arrives": "{side}PassOtherBundle", "for": "{direction}", "from": "{side}" }]
+    },
+    "unavailable": { "kind": "unavailable", "own": [{ "unreadable": "{direction}" }], "other": [{ "unreadable": "{direction}" }] }
+  },
+  "pairs": {
+    "opens": [["passed", "passed"]],
+    "columns": "passed         passed-unproved failed         indeterminate  undecided      error          absent         refused        unavailable",
+    "job": {
+      "passed":          "goes-on        waits           ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid waits          ends-if-unpaid waits",
+      "passed-unproved": "waits          waits           ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid waits          ends-if-unpaid waits",
+      "failed":          "ends-if-unpaid ends-if-unpaid  ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid",
+      "indeterminate":   "ends-if-unpaid ends-if-unpaid  ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid",
+      "undecided":       "ends-if-unpaid ends-if-unpaid  ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid",
+      "error":           "ends-if-unpaid ends-if-unpaid  ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid",
+      "absent":          "waits          waits           ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid waits          ends-if-unpaid waits",
+      "refused":         "ends-if-unpaid ends-if-unpaid  ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid",
+      "unavailable":     "waits          waits           ends-if-unpaid ends-if-unpaid ends-if-unpaid ends-if-unpaid waits          ends-if-unpaid waits"
+    }
+  },
+  "cases": [
+    { "id": "each-side-signs-about-the-other", "runs": [
+      { "title": "the buyer looks", "view": "buyer", "given": ["passed", "passed"], "events": [{ "happens": "version matched" }],
+        "expect": { "kinds": ["passed", "passed"], "by": ["buyer", "seller"], "records": [1, 1], "gate": "open", "job": "goes-on", "starts": 1 } },
+      { "title": "the seller looks", "view": "seller", "given": ["passed", "passed"], "events": [{ "happens": "version matched" }],
+        "expect": { "kinds": ["passed", "passed"], "by": ["buyer", "seller"], "records": [1, 1], "gate": "open", "job": "goes-on", "starts": 1 } }
+    ] },
+    { "id": "buyer-record-offered-as-sellers", "runs": [
+      { "title": "the buyer's record is offered as the seller's", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "buyerPass", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } },
+      { "title": "the seller's record is offered as the buyer's", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "sellerPass", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } }
+    ] },
+    { "id": "seller-signs-about-itself", "runs": [
+      { "title": "the seller's record about itself is offered as its record about the buyer", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerAboutItself", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } },
+      { "title": "a failure about the seller is signed by the seller", "view": "seller", "buyerAsks": "lei", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerFailSignedBySeller", "for": "buyerAboutSeller", "from": "seller" }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } },
+      { "title": "a failure about the buyer is signed by the buyer", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerFailSignedByBuyer", "for": "sellerAboutBuyer", "from": "buyer" }],
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } }
+    ] },
+    { "id": "buyer-record-delivered-by-seller", "runs": [
+      { "title": "the seller delivers the buyer's record", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPass", "for": "buyerAboutSeller", "from": "seller" }, { "receipt": "buyerPass", "writer": "buyer", "counts": true }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a stranger delivers the seller's record", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "stranger" }],
+        "expect": { "kinds": ["passed", "passed-unproved"], "records": [1, 1], "job": "waits" } }
+    ] },
+    { "id": "right-signer-wrong-writer", "runs": [
+      { "title": "a receipt that counts names another writer", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }, { "receipt": "sellerPass", "writer": "stranger", "counts": true }],
+        "expect": { "kinds": ["passed", "passed-unproved"], "why": [null, null], "records": [1, 1], "job": "waits" } },
+      { "title": "the same from the seller's side", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPass", "for": "buyerAboutSeller", "from": "buyer" }, { "receipt": "buyerPass", "writer": "stranger", "counts": true }],
+        "expect": { "kinds": ["passed-unproved", "passed"], "why": [null, null], "records": [1, 1], "job": "waits" } },
+      { "title": "such a receipt that does not count yet changes nothing", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }, { "receipt": "sellerPass", "writer": "stranger", "counts": false }],
+        "expect": { "kinds": ["passed", "passed-unproved"], "why": [null, null], "records": [1, 1], "job": "waits" } }
+    ] },
+    { "id": "record-signed-by-separate-orchestrator", "runs": [
+      { "title": "an orchestrator that is neither party signs for the buyer", "view": "seller", "session": "separate orchestrator", "given": [null, "passed"],
+        "events": [{ "arrives": "strangerAboutSeller", "for": "buyerAboutSeller", "from": "stranger" }, { "receipt": "strangerAboutSeller", "writer": "stranger", "counts": true }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } }
+    ] },
+    { "id": "orchestrator-is-also-seller", "runs": [
+      { "title": "its signature counts for its own check only, and the seller looks", "view": "seller", "buyerAsks": "lei", "given": [null, "passed"],
+        "events": [{ "arrives": "sellerAboutItself", "for": "buyerAboutSeller", "from": "seller" }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } },
+      { "title": "its signature counts for its own check only, and the buyer looks", "view": "buyer", "buyerAsks": "lei", "given": [null, "passed"],
+        "events": [{ "arrives": "sellerAboutItself", "for": "buyerAboutSeller", "from": "seller" }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } }
+    ] },
+    { "id": "buyer-and-seller-same-claim", "runs": [
+      { "title": "buyer and seller are the same party", "view": "seller", "session": "one party",
+        "events": [{ "answer": "accepted" }, { "check": "sellerAboutItself" }],
+        "expect": { "stopped": "same-party", "records": [0, 0], "checks": 0 } }
+    ] },
+    { "id": "record-from-another-job-chain-or-profile", "runs": [
+      { "title": "the record names another job", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPassOtherJob", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } },
+      { "title": "a saved pair names another chain", "view": "buyer",
+        "events": [{ "savedPairOf": "another chain" }],
+        "expect": { "stopped": "other-evaluation", "records": [0, 0] } },
+      { "title": "a saved pair names another profile", "view": "buyer",
+        "events": [{ "savedPairOf": "another profile" }],
+        "expect": { "stopped": "other-evaluation", "records": [0, 0] } }
+    ] },
+    { "id": "requirements-swapped", "runs": [
+      { "title": "the buyer's only record answers the seller's requirement", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPassSellersRequirement", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["record-other-requirement", null], "records": [1, 1], "job": "ends-if-unpaid" } },
+      { "title": "the seller's only record answers the buyer's requirement", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPassBuyersRequirement", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "refused"], "why": [null, "record-other-requirement"], "records": [1, 1], "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "presenter-is-not-the-subject", "runs": [
+      { "title": "somebody else sends the seller's answer", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "wrong-sender" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["wrong-sender", null], "records": [0, 1], "job": "ends-if-unpaid" } },
+      { "title": "somebody else sends the buyer's answer", "view": "seller", "given": ["passed", null], "events": [{ "answer": "wrong-sender" }],
+        "expect": { "kinds": ["passed", "refused"], "why": [null, "wrong-sender"], "records": [1, 0], "job": "ends-if-unpaid" } },
+      { "title": "the bundle is presented by somebody else", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "wrong-presenter" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["control-failed", null], "records": [0, 1], "job": "ends-if-unpaid" } },
+      { "title": "a kind of presentation that is not supported is no failure", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "unsupported-kind" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["unsupported-kind", null], "records": [0, 1], "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "challenge-from-wrong-party-or-earlier-job", "runs": [
+      { "title": "a message without this job's nonce changes nothing for the buyer", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "no-issued-nonce" }],
+        "expect": { "kinds": ["absent", "passed"], "why": [null, null], "records": [0, 1], "job": "waits" } },
+      { "title": "a message without this job's nonce changes nothing for the seller", "view": "seller", "given": ["passed", null], "events": [{ "answer": "no-issued-nonce" }],
+        "expect": { "kinds": ["passed", "absent"], "why": [null, null], "records": [1, 0], "job": "waits" } },
+      { "title": "the right answer still counts afterwards", "view": "buyer", "given": [null, "passed"],
+        "events": [{ "answer": "no-issued-nonce" }, { "answer": "accepted" }, { "check": "buyerPass" }, { "receipt": "buyerPass", "writer": "buyer", "counts": true }],
+        "expect": { "kinds": ["passed", "passed"], "why": [null, null], "records": [1, 1], "job": "goes-on" } }
+    ] },
+    { "id": "presentation-expired", "runs": [
+      { "title": "a late answer to the newest challenge", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "late" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["late", null], "records": [0, 1], "job": "ends-if-unpaid" } },
+      { "title": "a late answer to a replaced challenge, and the newer one is open", "view": "buyer", "given": [null, "passed"], "events": [{ "answer": "late", "replaced": true }],
+        "expect": { "why": [null, null], "records": [0, 1] } },
+      { "title": "a late answer to a replaced challenge, and the newer one was accepted", "view": "buyer", "given": ["passed", "passed"], "events": [{ "answer": "late", "replaced": true }],
+        "expect": { "kinds": ["passed", "passed"], "why": [null, null], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a stranger answers a replaced challenge, and the newer one was accepted", "view": "seller", "given": ["passed", "passed"], "events": [{ "answer": "wrong-sender", "replaced": true }],
+        "expect": { "kinds": ["passed", "passed"], "why": [null, null], "records": [1, 1], "job": "goes-on" } }
+    ] },
+    { "id": "claim-with-and-without-selector", "runs": [
+      { "title": "control fails and the requirement names the presenting claim", "view": "buyer", "buyerAsks": "lei, selected", "given": [null, "passed"], "events": [{ "answer": "control-failed" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["control-failed", null], "records": [0, 1], "job": "ends-if-unpaid" } },
+      { "title": "control fails and the requirement names no presenting claim", "view": "buyer", "buyerAsks": "lei", "given": [null, "passed"], "events": [{ "answer": "control-failed" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["control-failed", null], "records": [0, 1], "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "empty-requirement", "runs": [
+      { "title": "control is needed although nothing is asked", "view": "buyer", "buyerAsks": "nothing", "given": [null, "passed"], "events": [{ "answer": "control-failed" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["control-failed", null], "records": [0, 1], "job": "ends-if-unpaid" } },
+      { "title": "the pass says that nothing was checked", "view": "buyer", "given": ["passed", "passed"],
+        "expect": { "kinds": ["passed", "passed"], "checked": ["nothing", "requirement"] } }
+    ] },
+    { "id": "claim-present-but-not-qualified", "runs": [
+      { "title": "a claim that nobody verified does not meet a requirement to verify it", "view": "seller", "given": ["passed", null],
+        "events": [{ "answer": "accepted" }, { "claim": "present, not verified" }],
+        "expect": { "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "one-side-passes-other-fails", "runs": [
+      { "title": "the seller's check fails, and the buyer looks", "view": "buyer", "given": ["passed", "failed"],
+        "expect": { "kinds": ["passed", "failed"], "records": [1, 1], "job": "ends-if-unpaid" } },
+      { "title": "the seller's check fails, and the seller looks", "view": "seller", "given": ["passed", "failed"],
+        "expect": { "kinds": ["passed", "failed"], "records": [1, 1], "job": "ends-if-unpaid" } },
+      { "title": "the buyer's check fails, and the buyer looks", "view": "buyer", "given": ["failed", "passed"],
+        "expect": { "kinds": ["failed", "passed"], "records": [1, 1], "job": "ends-if-unpaid" } },
+      { "title": "the buyer's check fails, and the seller looks", "view": "seller", "given": ["failed", "passed"],
+        "expect": { "kinds": ["failed", "passed"], "records": [1, 1], "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "other-record-unreadable", "runs": [
+      { "title": "the buyer cannot read the seller's record", "view": "buyer", "given": ["passed", "unavailable"],
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } },
+      { "title": "the seller cannot read the buyer's record", "view": "seller", "given": ["unavailable", "passed"],
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } }
+    ] },
+    { "id": "two-records-for-one-direction", "runs": [
+      { "title": "a pass, then a failure by the same party", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }, { "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "indeterminate"], "why": [null, null], "records": [1, 2], "gate": "closed", "job": "ends-if-unpaid" } },
+      { "title": "a failure, then a pass by the same party", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller" }, { "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "indeterminate"], "why": [null, null], "records": [1, 2], "gate": "closed", "job": "ends-if-unpaid" } },
+      { "title": "the second record names another requirement", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPass", "for": "buyerAboutSeller", "from": "buyer" }, { "arrives": "buyerPassSellersRequirement", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["indeterminate", "passed"], "why": [null, null], "records": [2, 1], "gate": "closed", "job": "ends-if-unpaid" } },
+      { "title": "the second record names another bundle", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }, { "arrives": "sellerPassOtherBundle", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "indeterminate"], "why": [null, null], "records": [1, 2], "gate": "closed", "job": "ends-if-unpaid" } },
+      { "title": "an exact copy is no contradiction", "view": "buyer", "given": ["passed", "passed"],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a second good signature over the same record is no contradiction", "view": "buyer", "given": ["passed", "passed"],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller", "signature": "another good one" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "an unsigned second record counts for nothing", "view": "buyer", "given": ["passed", "passed"],
+        "events": [{ "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller", "signature": "missing" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a damaged second record counts for nothing", "view": "buyer", "given": ["passed", "passed"],
+        "events": [{ "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller", "signature": "damaged" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a stranger's second record counts for nothing", "view": "seller", "given": ["passed", "passed"],
+        "events": [{ "arrives": "strangerFailAboutSeller", "for": "buyerAboutSeller", "from": "stranger" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a stranger signs the same text first", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "strangerAboutSeller", "for": "buyerAboutSeller", "from": "stranger" }, { "arrives": "buyerPass", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["passed-unproved", "passed"], "records": [1, 1], "job": "waits" } }
+    ] },
+    { "id": "restart-at-each-saved-step", "runs": [
+      { "title": "the seller stops after saving a failure", "view": "seller",
+        "events": [{ "answer": "accepted" }, { "check": "sellerFail", "stopsAfter": "save" }, { "happens": "restart" }],
+        "expect": { "records": [0, 1], "checks": 1, "signed": 1 } },
+      { "title": "the seller stops after signing a pass", "view": "seller",
+        "events": [{ "answer": "accepted" }, { "check": "sellerPass", "stopsAfter": "sign" }, { "happens": "restart" }],
+        "expect": { "records": [0, 1], "checks": 1, "signed": 1 } },
+      { "title": "the buyer stops after saving a failure, and nobody acts yet", "view": "buyer", "buyerAsks": "lei",
+        "events": [{ "answer": "accepted" }, { "check": "buyerFail", "stopsAfter": "save" }, { "happens": "restart" }],
+        "expect": { "records": [0, 0], "checks": 1, "signed": 0 } },
+      { "title": "the buyer stops after saving a failure, and then acts", "view": "buyer", "buyerAsks": "lei",
+        "events": [{ "answer": "accepted" }, { "check": "buyerFail", "stopsAfter": "save" }, { "happens": "restart" }, { "happens": "the buyer acts" }],
+        "expect": { "records": [1, 0], "checks": 1, "signed": 1 } },
+      { "title": "the buyer stops after signing a pass, and nobody acts yet", "view": "buyer",
+        "events": [{ "answer": "accepted" }, { "check": "buyerPass", "stopsAfter": "sign" }, { "happens": "restart" }],
+        "expect": { "records": [1, 0], "checks": 1, "signed": 1, "writes": 0 } },
+      { "title": "the buyer stops after writing a pass", "view": "buyer",
+        "events": [{ "answer": "accepted" }, { "check": "buyerPass", "stopsAfter": "write" }, { "happens": "restart" }],
+        "expect": { "records": [1, 0], "checks": 1, "signed": 1 } }
+    ] },
+    { "id": "seller-write-reference-block-expired", "runs": [
+      { "title": "the signed record stays and its write is not proved", "view": "seller", "given": ["passed", null],
+        "events": [{ "answer": "accepted" }, { "check": "sellerPass" }, { "happens": "write expired" }, { "receipt": "sellerPass", "writer": "seller", "counts": false }],
+        "expect": { "kinds": ["passed", "passed-unproved"], "records": [1, 1], "signed": 1, "gate": "closed", "job": "waits" } },
+      { "title": "a later write of the same record proves it", "view": "seller", "given": ["passed", null],
+        "events": [{ "answer": "accepted" }, { "check": "sellerPass" }, { "happens": "write expired" }, { "receipt": "sellerPass", "writer": "seller", "counts": true }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "signed": 1, "job": "goes-on" } }
+    ] },
+    { "id": "one-unclear-record", "runs": [
+      { "title": "the buyer signs an indeterminate record", "view": "buyer", "given": ["indeterminate", "passed"],
+        "expect": { "kinds": ["indeterminate", "passed"], "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid", "signed": 1, "writes": 1 } },
+      { "title": "the seller signs an indeterminate record", "view": "seller", "given": ["passed", "indeterminate"],
+        "expect": { "kinds": ["passed", "indeterminate"], "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid", "signed": 1, "writes": 1 } },
+      { "title": "the buyer signs an error record", "view": "buyer", "given": ["error", "passed"],
+        "expect": { "kinds": ["error", "passed"], "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid", "signed": 1, "writes": 1 } },
+      { "title": "the seller signs an error record", "view": "seller", "given": ["passed", "error"],
+        "expect": { "kinds": ["passed", "error"], "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid", "signed": 1, "writes": 1 } }
+    ] },
+    { "id": "seller-off-list-new-job-with-old-pair", "runs": [
+      { "title": "two saved passes of another job are not used", "view": "buyer",
+        "events": [{ "savedPairOf": "another job" }],
+        "expect": { "stopped": "other-evaluation", "records": [0, 0] } },
+      { "title": "two new passes start nothing after the seller left the own list", "view": "buyer", "given": ["passed", "passed"], "events": [{ "happens": "version matched" }, { "happens": "left the own list" }],
+        "expect": { "starts": 0 } },
+      { "title": "two new passes start nothing without a version match", "view": "seller", "given": ["passed", "passed"],
+        "expect": { "starts": 0 } }
+    ] },
+    { "id": "version-matched-but-one-vet-fails", "runs": [
+      { "title": "the version matches and the seller's check of the buyer fails", "view": "buyer", "given": ["passed", "failed"], "events": [{ "happens": "version matched" }],
+        "expect": { "gate": "closed", "starts": 0 } },
+      { "title": "the version matches and the buyer's check of the seller fails", "view": "seller", "given": ["failed", "passed"], "events": [{ "happens": "version matched" }],
+        "expect": { "gate": "closed", "starts": 0 } }
+    ] },
+    { "id": "seller-off-list-after-payment", "runs": [
+      { "title": "the pair stays and the job goes on", "view": "seller", "given": ["passed", "passed"], "events": [{ "happens": "payment asked" }, { "happens": "left the own list" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
+      { "title": "a failure that arrives after a payment request ends nothing", "view": "buyer", "given": ["passed", null],
+        "events": [{ "happens": "payment asked" }, { "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "records": [1, 1], "gate": "closed", "job": "stays-open" } }
+    ] },
+    { "id": "paid-with-final-receipt-missing", "runs": [
+      { "title": "a missing final receipt changes neither result", "view": "buyer", "given": ["passed", "passed"], "events": [{ "happens": "payment asked" }, { "happens": "final receipt missing" }],
+        "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } }
+    ] },
+    { "id": "second-buyer-loses-the-race", "runs": [
+      { "title": "the seller signs and writes nothing about the buyer who lost", "view": "seller",
+        "events": [{ "happens": "job taken by another buyer" }, { "answer": "accepted" }, { "check": "sellerPass" }],
+        "expect": { "records": [0, 0], "signed": 0, "writes": 0 } }
+    ] },
+    { "id": "failed-vet-frees-the-place", "runs": [
+      { "title": "a saved failure ends the job before it is signed", "view": "seller", "given": ["passed", null],
+        "events": [{ "answer": "accepted" }, { "check": "sellerFail", "stopsAfter": "save" }],
+        "expect": { "records": [1, 0], "gate": "closed", "job": "ends-if-unpaid" } },
+      { "title": "the saved failure is still signed and written after the job was closed", "view": "seller", "given": ["passed", null],
+        "events": [{ "answer": "accepted" }, { "check": "sellerFail", "stopsAfter": "save" }, { "happens": "job closed" }, { "happens": "restart" }],
+        "expect": { "records": [1, 1], "signed": 1, "writes": 1 } },
+      { "title": "a signed failure is kept after the job was closed", "view": "buyer", "given": ["failed", "passed"], "events": [{ "happens": "job closed" }],
+        "expect": { "records": [1, 1], "job": "ends-if-unpaid" } }
+    ] },
+    { "id": "write-reply-lost-then-restart", "runs": [
+      { "title": "a restart looks for the write and does not repeat it", "view": "seller",
+        "events": [{ "answer": "accepted" }, { "check": "sellerPass", "stopsAfter": "write" }, { "happens": "restart" }],
+        "expect": { "writes": 1 } }
+    ] },
+    { "id": "two-processes-one-vet", "runs": [
+      { "title": "a second process of the seller uses the record that was saved first", "view": "seller",
+        "events": [{ "answer": "accepted" }, { "check": "sellerPass" }, { "happens": "second process" }],
+        "expect": { "records": [0, 1] } },
+      { "title": "a second process of the buyer uses the record that was saved first", "view": "buyer",
+        "events": [{ "answer": "accepted" }, { "check": "buyerPass" }, { "happens": "second process" }],
+        "expect": { "records": [1, 0] } }
+    ] }
+  ],
+  "wrong": [
+    { "id": "never-opens", "does": "keeps the gate closed after two proved passes", "turnsRed": "each-side-signs-about-the-other", "pairRuns": 2 },
+    { "id": "author-is-the-subject", "does": "names the party a record is about as its author", "turnsRed": "each-side-signs-about-the-other", "pairRuns": 0 },
+    { "id": "either-direction", "does": "takes a record of either direction in any place", "turnsRed": "buyer-record-offered-as-sellers", "pairRuns": 0 },
+    { "id": "subject-not-compared", "does": "does not look whom a record is about", "turnsRed": "seller-signs-about-itself", "pairRuns": 0 },
+    { "id": "evaluated-side-may-sign-a-failure", "does": "takes a failure that the evaluated side signed", "turnsRed": "seller-signs-about-itself", "pairRuns": 0 },
+    { "id": "author-is-the-sender", "does": "takes the author from the sender of the message", "turnsRed": "buyer-record-delivered-by-seller", "pairRuns": 0 },
+    { "id": "author-is-the-writer", "does": "takes the author from the writer of the transaction", "turnsRed": "right-signer-wrong-writer", "pairRuns": 0 },
+    { "id": "writer-not-compared", "does": "takes a receipt from any writer", "turnsRed": "right-signer-wrong-writer", "pairRuns": 0 },
+    { "id": "separate-orchestrator-may-sign", "does": "takes a record from an orchestrator that is neither party", "turnsRed": "record-signed-by-separate-orchestrator", "pairRuns": 0 },
+    { "id": "orchestrating-seller-signs-for-the-buyer", "does": "takes a pass about the seller from the seller that orchestrates", "turnsRed": "orchestrator-is-also-seller", "pairRuns": 0 },
+    { "id": "one-party-may-check-itself", "does": "starts a job between a party and itself", "turnsRed": "buyer-and-seller-same-claim", "pairRuns": 0 },
+    { "id": "job-not-compared", "does": "does not look which job a record names", "turnsRed": "record-from-another-job-chain-or-profile", "pairRuns": 0 },
+    { "id": "saved-pair-compared-by-job-only", "does": "compares a saved pair by its job number only", "turnsRed": "record-from-another-job-chain-or-profile", "pairRuns": 0 },
+    { "id": "requirement-not-compared", "does": "does not look which requirement a record answers", "turnsRed": "requirements-swapped", "pairRuns": 0 },
+    { "id": "refusal-becomes-a-failure", "does": "signs a failure when somebody else presents or the kind is not supported", "turnsRed": "presenter-is-not-the-subject", "pairRuns": 0 },
+    { "id": "foreign-nonce-refuses", "does": "refuses the direction on a message without this job's nonce", "turnsRed": "challenge-from-wrong-party-or-earlier-job", "pairRuns": 0 },
+    { "id": "absent-is-a-failure", "does": "shows a missing result as a failure", "turnsRed": "challenge-from-wrong-party-or-earlier-job", "pairRuns": 34 },
+    { "id": "late-is-accepted", "does": "accepts a late answer", "turnsRed": "presentation-expired", "pairRuns": 0 },
+    { "id": "replaced-challenge-refuses", "does": "refuses the direction on an answer to a replaced challenge", "turnsRed": "presentation-expired", "pairRuns": 0 },
+    { "id": "control-only-with-a-selector", "does": "skips the control check when the requirement names no presenting claim", "turnsRed": "claim-with-and-without-selector", "pairRuns": 0 },
+    { "id": "a-selector-counts-as-control", "does": "takes a claim that the requirement names as controlled", "turnsRed": "claim-with-and-without-selector", "pairRuns": 0 },
+    { "id": "no-control-when-nothing-is-asked", "does": "skips the control check when nothing is asked", "turnsRed": "empty-requirement", "pairRuns": 0 },
+    { "id": "nothing-shown-as-checked", "does": "says that a requirement was checked when nothing was asked", "turnsRed": "empty-requirement", "pairRuns": 0 },
+    { "id": "present-is-enough", "does": "passes a claim that is present and was not verified", "turnsRed": "claim-present-but-not-qualified", "pairRuns": 0 },
+    { "id": "one-verdict", "does": "shows both results as failed when one failed", "turnsRed": "one-side-passes-other-fails", "pairRuns": 32 },
+    { "id": "unreadable-is-a-failure", "does": "shows a record that cannot be read as a failure", "turnsRed": "other-record-unreadable", "pairRuns": 34 },
+    { "id": "first-record-wins", "does": "keeps the first of two records that differ", "turnsRed": "two-records-for-one-direction", "pairRuns": 34 },
+    { "id": "contradiction-is-refused", "does": "refuses a direction with two records that differ", "turnsRed": "two-records-for-one-direction", "pairRuns": 34 },
+    { "id": "contradiction-waits", "does": "waits on two records that differ instead of ending the unpaid job", "turnsRed": "two-records-for-one-direction", "pairRuns": 18 },
+    { "id": "unclear-record-waits", "does": "waits on one signed indeterminate or error record instead of ending the unpaid job", "turnsRed": "one-unclear-record", "pairRuns": 40 },
+    { "id": "second-record-must-fit", "does": "ignores a second record that names another requirement or bundle", "turnsRed": "two-records-for-one-direction", "pairRuns": 18 },
+    { "id": "copy-is-a-contradiction", "does": "counts copies instead of different records", "turnsRed": "two-records-for-one-direction", "pairRuns": 0 },
+    { "id": "groups-before-proving", "does": "groups copies by their digest before it looks who signed them", "turnsRed": "two-records-for-one-direction", "pairRuns": 0 },
+    { "id": "unproven-copy-contradicts", "does": "lets a copy that is not proven contradict a record", "turnsRed": "two-records-for-one-direction", "pairRuns": 0 },
+    { "id": "signs-again", "does": "signs the saved record again after a restart", "turnsRed": "restart-at-each-saved-step", "pairRuns": 0 },
+    { "id": "checks-again", "does": "runs the check again after a restart", "turnsRed": "restart-at-each-saved-step", "pairRuns": 0 },
+    { "id": "restart-asks-the-buyer", "does": "asks the buyer's wallet by itself after a restart", "turnsRed": "restart-at-each-saved-step", "pairRuns": 0 },
+    { "id": "new-record-for-a-new-write", "does": "makes a new record when a write expired", "turnsRed": "seller-write-reference-block-expired", "pairRuns": 0 },
+    { "id": "opens-without-a-receipt", "does": "opens the gate for a pass whose write is not proved", "turnsRed": "seller-write-reference-block-expired", "pairRuns": 6 },
+    { "id": "old-pair-is-used", "does": "uses a saved pair without looking at its job number", "turnsRed": "seller-off-list-new-job-with-old-pair", "pairRuns": 0 },
+    { "id": "starts-without-version-match", "does": "starts on two passes without a version match of this purchase", "turnsRed": "seller-off-list-new-job-with-old-pair", "pairRuns": 0 },
+    { "id": "version-match-replaces-a-pass", "does": "opens the gate for a version-matched purchase", "turnsRed": "version-matched-but-one-vet-fails", "pairRuns": 160 },
+    { "id": "ends-a-paid-job", "does": "ends a job after a payment request went out", "turnsRed": "seller-off-list-after-payment", "pairRuns": 0 },
+    { "id": "final-receipt-undoes-a-pass", "does": "takes a pass back when the final receipt is missing", "turnsRed": "paid-with-final-receipt-missing", "pairRuns": 0 },
+    { "id": "signs-for-the-loser", "does": "signs a record about a buyer who lost the job", "turnsRed": "second-buyer-loses-the-race", "pairRuns": 0 },
+    { "id": "unsigned-failure-waits", "does": "lets the job go on until a saved failure is signed", "turnsRed": "failed-vet-frees-the-place", "pairRuns": 0 },
+    { "id": "drops-the-failure", "does": "drops the failed record when the job is closed", "turnsRed": "failed-vet-frees-the-place", "pairRuns": 0 },
+    { "id": "writes-again", "does": "writes again when the reply was lost", "turnsRed": "write-reply-lost-then-restart", "pairRuns": 0 },
+    { "id": "each-process-signs", "does": "lets each process sign a record of its own", "turnsRed": "two-processes-one-vet", "pairRuns": 0 }
+  ]
+}
