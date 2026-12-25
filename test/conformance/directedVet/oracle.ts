@@ -229,11 +229,16 @@ export function reference(run: Run, records: Records, wrong: string | null = nul
       || is("separate-orchestrator-may-sign") && same(author, orchestrator) && orchestrator === STRANGER;
     const fits = (same(author, evaluator) || isStandIn) && (same(about, subject) || is("subject-not-compared"))
       || is("either-direction") && same(author, subject) && same(about, evaluator);
-    return good && fits && (record.jobId === session.job || is("job-not-compared"));
+    const loneBadSignature = is("lone-bad-signature-passes") && !good && copies[direction].length === 1;
+    return (good || loneBadSignature) && fits && (record.jobId === session.job || is("job-not-compared"));
   };
   const fault = (record: VetRecord, direction: Direction): Why | null => {
     const word = recordRefusal(record, evaluations[direction]);
-    if (word !== null && !(word === "record-other-requirement" && is("requirement-not-compared"))) return word;
+    if (
+      word !== null &&
+      !(word === "record-other-requirement" && is("requirement-not-compared")) &&
+      !(word === "record-wrong-subject" && is("subject-spelling-not-compared"))
+    ) return word;
     return record.bundleHash === bundleHashes[direction] ? null : "record-other-presentation";
   };
   /** The different proven records of one direction. Copies are proven first and compared by their digest after that. */
@@ -273,11 +278,17 @@ export function reference(run: Run, records: Records, wrong: string | null = nul
   const results = [resultOf("buyerAboutSeller"), resultOf("sellerAboutBuyer")] as const;
   const two = <T>(of: (result: DirectedResult) => T): Two<T> => [of(results[0]), of(results[1])];
   const effects: readonly string[] = two((result) =>
-    is("contradiction-waits") && result.state === "undecided" || is("unclear-record-waits") && result.state === "recorded"
+    is("contradiction-waits") && !seen.has("payment asked") && result.state === "undecided"
+      || is("unclear-record-waits") && !seen.has("payment asked") && result.state === "recorded"
       && (result.record.overallDecision === "indeterminate" || result.record.overallDecision === "error") ? "waits" : resultRule(result).job);
   const order: readonly Outcome["job"][] = ["ends-if-unpaid", "waits"];
   const effect = order.find((word) => effects.includes(word)) ?? "goes-on";
-  const isPaid = seen.has("payment asked") && !is("ends-a-paid-job");
+  const endsPaidByReason =
+    is("contradiction-ends-a-paid-job") && results.some((result) => result.state === "undecided")
+    || is("unclear-record-ends-a-paid-job") && results.some((result) => result.state === "recorded"
+      && (result.record.overallDecision === "indeterminate" || result.record.overallDecision === "error"))
+    || is("refusal-ends-a-paid-job") && results.some((result) => result.state === "refused");
+  const isPaid = seen.has("payment asked") && !is("ends-a-paid-job") && !endsPaidByReason;
   const ends = effect === "ends-if-unpaid" || seen.has("left the own list") && is("ends-a-paid-job") && seen.has("payment asked");
   const isMatched = seen.has("version matched") && !seen.has("left the own list");
   const passes = (kind: ResultKind): boolean => kind === "passed" || kind === "passed-unproved" && is("opens-without-a-receipt");

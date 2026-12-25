@@ -20,7 +20,7 @@ const short = (red: readonly Red[]) => red.map(({ run, member, expected, got }) 
 
 describe("the expected results of both checks", () => {
   it("are the agreed ones", () => {
-    expect(sha256Hex(canonicalize(matrix))).toBe("8273d6ea240169c797b4497e189110679c7a57c2ba21297608bc017ee282b0fd");
+    expect(sha256Hex(canonicalize(matrix))).toBe("e25711a1d43653434d72aa5528bc837b69084dcb2530877aa1019f37eb9c15d3");
   });
 
   it("cover the cases that the acceptance list gives to this table, and no other", () => {

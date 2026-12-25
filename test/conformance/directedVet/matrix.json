@@ -84,7 +84,10 @@
         "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } },
       { "title": "a failure about the buyer is signed by the buyer", "view": "buyer", "given": ["passed", null],
         "events": [{ "arrives": "sellerFailSignedByBuyer", "for": "sellerAboutBuyer", "from": "buyer" }],
-        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } }
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } },
+      { "title": "a record about the seller written with a claim parameter is refused", "view": "seller", "given": [null, "passed"],
+        "events": [{ "arrives": "buyerPassClaimParameter", "for": "buyerAboutSeller", "from": "buyer" }],
+        "expect": { "kinds": ["refused", "passed"], "why": ["record-wrong-subject", null], "records": [1, 1], "gate": "closed", "job": "ends-if-unpaid" } }
     ] },
     { "id": "buyer-record-delivered-by-seller", "runs": [
       { "title": "the seller delivers the buyer's record", "view": "seller", "given": [null, "passed"],
@@ -202,7 +205,10 @@
       { "title": "the buyer cannot read the seller's record", "view": "buyer", "given": ["passed", "unavailable"],
         "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "job": "waits" } },
       { "title": "the seller cannot read the buyer's record", "view": "seller", "given": ["unavailable", "passed"],
-        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } }
+        "expect": { "kinds": ["unavailable", "passed"], "records": [0, 1], "job": "waits" } },
+      { "title": "a lone record with a damaged signature is not a pass", "view": "buyer", "given": ["passed", null],
+        "events": [{ "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller", "signature": "damaged" }, { "receipt": "sellerPass", "writer": "seller", "counts": true }],
+        "expect": { "kinds": ["passed", "unavailable"], "records": [1, 0], "gate": "closed", "job": "waits" } }
     ] },
     { "id": "two-records-for-one-direction", "runs": [
       { "title": "a pass, then a failure by the same party", "view": "buyer", "given": ["passed", null],
@@ -294,6 +300,15 @@
         "expect": { "kinds": ["passed", "passed"], "records": [1, 1], "job": "goes-on" } },
       { "title": "a failure that arrives after a payment request ends nothing", "view": "buyer", "given": ["passed", null],
         "events": [{ "happens": "payment asked" }, { "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "records": [1, 1], "gate": "closed", "job": "stays-open" } },
+      { "title": "a contradiction that arrives after a payment request ends nothing", "view": "buyer", "given": ["passed", null],
+        "events": [{ "happens": "payment asked" }, { "arrives": "sellerFail", "for": "sellerAboutBuyer", "from": "seller" }, { "arrives": "sellerPass", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "gate": "closed", "job": "stays-open" } },
+      { "title": "an unclear record that arrives after a payment request ends nothing", "view": "buyer", "given": ["passed", null],
+        "events": [{ "happens": "payment asked" }, { "arrives": "sellerIndeterminate", "for": "sellerAboutBuyer", "from": "seller" }],
+        "expect": { "records": [1, 1], "gate": "closed", "job": "stays-open" } },
+      { "title": "a refusal that arrives after a payment request ends nothing", "view": "buyer", "given": ["passed", null],
+        "events": [{ "happens": "payment asked" }, { "arrives": "sellerPassOtherBundle", "for": "sellerAboutBuyer", "from": "seller" }],
         "expect": { "records": [1, 1], "gate": "closed", "job": "stays-open" } }
     ] },
     { "id": "paid-with-final-receipt-missing", "runs": [
@@ -378,6 +393,11 @@
     { "id": "unsigned-failure-waits", "does": "lets the job go on until a saved failure is signed", "turnsRed": "failed-vet-frees-the-place", "pairRuns": 0 },
     { "id": "drops-the-failure", "does": "drops the failed record when the job is closed", "turnsRed": "failed-vet-frees-the-place", "pairRuns": 0 },
     { "id": "writes-again", "does": "writes again when the reply was lost", "turnsRed": "write-reply-lost-then-restart", "pairRuns": 0 },
-    { "id": "each-process-signs", "does": "lets each process sign a record of its own", "turnsRed": "two-processes-one-vet", "pairRuns": 0 }
+    { "id": "each-process-signs", "does": "lets each process sign a record of its own", "turnsRed": "two-processes-one-vet", "pairRuns": 0 },
+    { "id": "lone-bad-signature-passes", "does": "takes a lone record with a damaged signature as proven", "turnsRed": "other-record-unreadable", "pairRuns": 0 },
+    { "id": "contradiction-ends-a-paid-job", "does": "ends a paid job when two different records arrive", "turnsRed": "seller-off-list-after-payment", "pairRuns": 0 },
+    { "id": "unclear-record-ends-a-paid-job", "does": "ends a paid job when an unclear record arrives", "turnsRed": "seller-off-list-after-payment", "pairRuns": 0 },
+    { "id": "refusal-ends-a-paid-job", "does": "ends a paid job when a refused record arrives", "turnsRed": "seller-off-list-after-payment", "pairRuns": 0 },
+    { "id": "subject-spelling-not-compared", "does": "accepts a record whose subject is written with a claim parameter", "turnsRed": "seller-signs-about-itself", "pairRuns": 0 }
   ]
 }

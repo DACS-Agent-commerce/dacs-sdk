@@ -655,6 +655,147 @@ describe("decidePair", () => {
     });
   });
 
+  it("finds a valid copy even when an invalid genuine copy of the same record precedes it", () => {
+    bothDirections((direction) => {
+      const record = BASE_RECORDS[direction];
+      const invalidGenuine = genuineCopy(record as unknown as Record<string, unknown>, "aggregation-mismatch");
+      const valid = validCopy(record);
+      const decision = decidePair(withSide(direction, fetchedSide(direction, [invalidGenuine, valid])));
+      expect(decision.job).toBe("goes-on");
+      expect(decision.mutual).toEqual(decision.pair);
+    });
+  });
+
+  it("groups receipts by both native address and transaction reference", () => {
+    bothDirections((direction) => {
+      const record = BASE_RECORDS[direction];
+      const base = makeReceipt(record, { state: "expired" });
+      const sameAddressOtherTx = makeReceipt(record, {
+        state: "included",
+        transactionRef: { kind: "test", value: "tx-2" },
+      });
+      const sameTxOtherAddress = makeReceipt(record, {
+        state: "included",
+        nativeAddress: `stor-${"c".repeat(40)}`,
+      });
+      for (const included of [sameAddressOtherTx, sameTxOtherAddress]) {
+        for (const copies of bothOrders(validCopy(record, base), validCopy(record, included))) {
+          const decision = decidePair(withSide(direction, fetchedSide(direction, copies)));
+          expect(decision.job).toBe("goes-on");
+          expect(decision.mutual).toEqual(decision.pair);
+        }
+      }
+    });
+  });
+
+  it("replaces an earlier included receipt with a higher-ranked finalized receipt of the same write", () => {
+    bothDirections((direction) => {
+      const record = BASE_RECORDS[direction];
+      const includedRight = validCopy(record, makeReceipt(record, { state: "included" }));
+      const finalizedWrong = validCopy(
+        record,
+        makeReceipt(record, { state: "finalized", contentHash: "4".repeat(64) }),
+      );
+      for (const copies of bothOrders(includedRight, finalizedWrong)) {
+        const decision = decidePair(withSide(direction, fetchedSide(direction, copies)));
+        expect(decision.job).toBe("ends-if-unpaid");
+        expect(decision.mutual).toBeNull();
+        expect(decision.pair?.[direction]).toEqual({
+          for: EVALS[direction],
+          state: "refused",
+          why: "receipt-wrong",
+        });
+      }
+    });
+  });
+
+  it("reads each side property once even when a getter changes answer on later reads", () => {
+    bothDirections((direction, other) => {
+      const record = { ...BASE_RECORDS[direction], bundleHash: "4".repeat(64) };
+      const forgedRecorded: RecordedResult = {
+        for: EVALS[direction],
+        state: "recorded",
+        record,
+        checked: direction === "buyerAboutSeller" ? "nothing" : "requirement",
+        receipt: {
+          anchor: {
+            kind: "storage-program",
+            locator: partyVetCompositeAddress(record.jobId, record.evaluatedParty),
+          },
+          contentHash: contentHash(record as unknown as Record<string, unknown>),
+          signer: record.signature.signer,
+        },
+      };
+      let reads = 0;
+      const sides = {
+        [other]: passSide(other),
+        get [direction](): OneSide {
+          reads += 1;
+          return reads === 1
+            ? { for: EVALS[direction], state: "absent" }
+            : (forgedRecorded as unknown as OneSide);
+        },
+      } as unknown as PairQuestion["sides"];
+      const decision = decidePair({
+        session: SESSION,
+        requirements: REQUIREMENTS,
+        sides,
+        time: DEFAULT_TIME,
+        deadline: JOB_DEADLINE,
+      });
+      expect(reads).toBe(1);
+      expect(decision.refusal).toBeNull();
+      expect(decision.mutual).toBeNull();
+      expect(decision.job).toBe("waits");
+    });
+    const withProto = {
+      buyerAboutSeller: passSide("buyerAboutSeller"),
+      sellerAboutBuyer: passSide("sellerAboutBuyer"),
+    };
+    Object.defineProperty(withProto, "__proto__", { value: 1, enumerable: true, configurable: true, writable: true });
+    expect(decidePair({ ...makeQuestion(), sides: withProto })).toEqual({
+      job: "held",
+      mutual: null,
+      refusal: "result-malformed",
+      direction: "buyerAboutSeller",
+      pair: null,
+    });
+  });
+
+  it("returns result-malformed instead of throwing for unpaired UTF-16 surrogates", () => {
+    bothDirections((direction) => {
+      const record = BASE_RECORDS[direction];
+      for (const bad of ["\ud800", "\udc00"]) {
+        const badBundleSide = fetchedSide(direction, [validCopy(record)], {
+          for: EVALS[direction],
+          challenge: "ch",
+          bundle: { ...BUNDLES[direction], sessionNonce: bad },
+        });
+        const badReceiptSide = fetchedSide(direction, [
+          validCopy(record, makeReceipt(record, { transactionRef: { kind: "test", value: bad } })),
+        ]);
+        const badRecordSide = fetchedSide(direction, [
+          validCopy(
+            {
+              ...record,
+              warnings: [{ claimRef: EVALS[direction].subject, code: bad, retryable: true }],
+            },
+            null,
+          ),
+        ]);
+        for (const side of [badBundleSide, badReceiptSide, badRecordSide]) {
+          expect(decidePair(withSide(direction, side))).toEqual({
+            job: "held",
+            mutual: null,
+            refusal: "result-malformed",
+            direction,
+            pair: null,
+          });
+        }
+      }
+    });
+  });
+
   it("ignores unproven copies beside a proven pass or fail in either order", () => {
     bothDirections((direction) => {
       const base = BASE_RECORDS[direction];
