@@ -18,7 +18,6 @@ import {
 } from "../../../src/ingress/v1/profile/gate.js";
 import {
   PHASE1_MODULE_VERSIONS,
-  PHASE1_POLICY,
   PHASE1_PROFILE_ID,
   PHASE1_PROFILE_REVISION,
   isKnownProfile,
