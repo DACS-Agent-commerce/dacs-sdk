@@ -261,4 +261,40 @@ describe("acceptance ledger", () => {
     ]);
     expect(run.judged).toEqual({ result: "passed", why: "reported passed" });
   });
+
+  it("counts a report row only from the listed file path", () => {
+    const entry = { ...catalog.cases.find((c) => c.id === "buy-ok")!, file: "test/conformance/conformance.test.ts" };
+    const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const otherFile = runFromReport(ctx, entry, [
+      { file: "test/canonical/decimal.test.ts", title: "buy-ok runs", outcome: "passed" },
+    ]);
+    expect(otherFile.judged).toEqual({ result: "unknown", why: "not reported" });
+    const absPath = runFromReport(ctx, entry, [
+      { file: "/repo/test/conformance/conformance.test.ts", title: "buy-ok runs", outcome: "passed" },
+    ]);
+    expect(absPath.judged).toEqual({ result: "unknown", why: "not reported" });
+    const sameFile = runFromReport(ctx, entry, [
+      { file: "test/conformance/conformance.test.ts", title: "buy-ok runs", outcome: "passed" },
+    ]);
+    expect(sameFile.judged).toEqual({ result: "passed", why: "reported passed" });
+  });
+
+  it("does not match a title that begins with the case id without a separator", () => {
+    const entry = { ...catalog.cases.find((c) => c.id === "buy-ok")!, id: "seller-off-list-after-payment" };
+    const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const run = runFromReport(ctx, entry, [
+      { file: "a.test.ts", title: "seller-off-list-after-payment-served", outcome: "passed" },
+    ]);
+    expect(run.judged).toEqual({ result: "unknown", why: "not reported" });
+  });
+
+  it("marks a case failed when both skipped and failed rows are present", () => {
+    const entry = catalog.cases.find((c) => c.id === "buy-ok")!;
+    const ctx = { catalog, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const run = runFromReport(ctx, entry, [
+      { file: "a.test.ts", title: "buy-ok first", outcome: "skipped" },
+      { file: "a.test.ts", title: "buy-ok second", outcome: "failed" },
+    ]);
+    expect(run.judged).toEqual({ result: "failed", why: "test failed" });
+  });
 });

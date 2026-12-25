@@ -138,7 +138,7 @@ function matchesCaseTitle(title: string, caseId: string): boolean {
 
 /** Builds a run record from test-runner outcome rows. Only "passed" passes; skipped, todo, cancelled, unreported and unknown outcomes never do. */
 export function runFromReport(context: ReportContext, entry: Case, rows: readonly TestReportRow[]): Omit<Run, "digest"> {
-  const matched = rows.filter((row) => matchesCaseTitle(row.title, entry.id));
+  const matched = rows.filter((row) => (entry.file === undefined || row.file === entry.file) && matchesCaseTitle(row.title, entry.id));
   const build = (result: "passed" | "failed" | "unknown", why: string): Omit<Run, "digest"> => deepFreeze({
     format: "dacs-acceptance-run/v1",
     catalog: context.catalog.digest,
