@@ -79,7 +79,7 @@ export interface FixtureStorageRecord {
   readonly aclHash: string;
   readonly metadataHash: string;
   readonly createdByTx?: string;
-  readonly lastModifiedByTx: string;
+  readonly lastModifiedByTx?: string;
   readonly isDeleted?: boolean;
 }
 
@@ -311,6 +311,7 @@ export function makeTree(owner: string, specs: ReadonlyArray<{
   readonly isDeleted?: boolean;
   readonly omitIsDeleted?: boolean;
   readonly omitCreatedByTx?: boolean;
+  readonly omitLastModifiedByTx?: boolean;
   readonly logicalAddress?: string;
   readonly createdByTx?: string;
   readonly lastModifiedByTx?: string;
@@ -332,7 +333,7 @@ export function makeTree(owner: string, specs: ReadonlyArray<{
       aclHash: nullHash,
       metadataHash,
       ...(spec.omitCreatedByTx === true ? {} : { createdByTx: spec.createdByTx ?? FIXTURE_TX_A }),
-      lastModifiedByTx: spec.lastModifiedByTx ?? FIXTURE_TX_A,
+      ...(spec.omitLastModifiedByTx === true ? {} : { lastModifiedByTx: spec.lastModifiedByTx ?? FIXTURE_TX_A }),
       ...(spec.omitIsDeleted === true ? {} : { isDeleted: spec.isDeleted ?? false }),
     };
     return { logicalAddress, storageAddress, value: spec.value, valueBytes, record };
@@ -618,7 +619,7 @@ export function buildSignedChain(options: BuildChainOptions = {}): MutableChain 
             programName: item.record.programName,
             nativeAddress: item.record.storageAddress,
             ...(item.record.createdByTx === undefined ? {} : { createdByTx: item.record.createdByTx }),
-            latestMutationTx: item.record.lastModifiedByTx,
+            ...(item.record.lastModifiedByTx === undefined ? {} : { latestMutationTx: item.record.lastModifiedByTx }),
             visibility: "public" as const,
           } satisfies StateCell,
         ],

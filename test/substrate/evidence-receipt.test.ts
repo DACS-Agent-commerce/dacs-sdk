@@ -337,12 +337,14 @@ function peerChain(options: {
   signersFor?: BuildChainOptions["signersFor"];
   txsAt?: (height: number) => string[];
   omitCreatedByTx?: boolean;
+  omitLastModifiedByTx?: boolean;
   requireInlineValue?: boolean;
 } = {}): MutableChain {
   const tree = makeTree(options.owner ?? OWNER, [
     {
       label: "peer-1",
       omitCreatedByTx: options.omitCreatedByTx,
+      omitLastModifiedByTx: options.omitLastModifiedByTx,
       value: options.value ?? RECORD_B,
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
       ...(options.encoding === undefined ? {} : { encoding: options.encoding }),
@@ -861,6 +863,19 @@ describe("write receipt evaluation (finish)", () => {
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: nfdRecord }, cell, badNonceRow, terms(chain))).toBeNull();
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: nfdRecord }, cell, null, terms(chain))).toBeNull();
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: { bad: BigInt(1) } }, cell, node2Row, terms(chain))).toBeNull();
+
+    const failedRow: Record<string, unknown> = { ...clone(ROW_A), hash: HASH_B };
+    const fromFailed = expectedPeerWrite(
+      { writer: OWNER, logicalAddress: item.logicalAddress, record: nfdRecord },
+      cell,
+      failedRow,
+      terms(chain),
+    );
+    expect(fromFailed).toMatchObject({
+      operation: "create",
+      transactionHash: HASH_B,
+      nonce: sameBlock.writes.A.nonce,
+    });
   });
 
   it("takes the other party's account and program name from the caller, not from the stored record", () => {
@@ -965,6 +980,12 @@ describe("write receipt evaluation (finish)", () => {
     expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ isDeleted: true })))).toBe(false);
     expect(await provenOtherRecord(write, evidenceOf(otherAddrChain))).toBe(false);
     expect(
+      await provenOtherRecord(
+        { ...write, chain: { ...write.chain, chainId: 9 } },
+        evidenceOf(otherContentChain),
+      ),
+    ).toBe(false);
+    expect(
       await provenOtherRecord(write, {
         ...evidenceOf(wrongChain, {
           ...wrongChain.input,
@@ -1058,8 +1079,15 @@ describe("write receipt evaluation (finish)", () => {
       expect(await answer({ blockCount: 9, txsAt: unreadableAt(height) })).toBe(false);
     }
 
-    // A record that doesn't say which write made it.
+    // A write listed both before and after the record's block: the first listing counts.
+    expect(await answer({
+      blockCount: 9,
+      txsAt: (h) => (h === 74931 || h === 74934 ? [HASH_B] : h === 74932 ? [OTHER_TX] : []),
+    })).toBe(false);
+
+    // A record that doesn't say which write made or last changed it.
     expect(await answer({ omitCreatedByTx: true })).toBe(false);
+    expect(await answer({ omitLastModifiedByTx: true })).toBe(false);
   });
 
   it("reads each spelling of the writer's account or answers no", async () => {
@@ -1377,6 +1405,42 @@ describe("write receipt evaluation (finish)", () => {
     for (const name of ["demosNonNegativeInteger", "demosRowAnswer", "demosStatusAnswer"] as const) {
       expect(DemosAdapterModule[name]).toBe(demosNodeAnswers[name]);
     }
+  });
+
+  it("reads lists carrying own properties in node answers except unknown status", () => {
+    const transportList = Object.assign([], { result: 500 });
+    expect(demosNodeAnswers.isDemosTransportFailure(transportList)).toBe(true);
+    expect(demosNodeAnswers.demosStatusAnswer(transportList)).toEqual({ state: "transport-failure" });
+    expect(demosNodeAnswers.demosRowAnswer(transportList)).toEqual({ status: "transport-failure" });
+
+    const internalErrorList = Object.assign([], { error: "INTERNAL_ERROR" });
+    expect(demosNodeAnswers.demosStatusAnswer(internalErrorList)).toEqual({ state: "transport-failure" });
+
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "pending" }))).toEqual({ state: "pending" });
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "included", blockNumber: 5 }))).toEqual({
+      state: "included",
+      blockNumber: 5,
+    });
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "failed", blockNumber: 5 }))).toEqual({
+      state: "failed",
+      blockNumber: 5,
+    });
+    expect(demosNodeAnswers.demosStatusAnswer(Object.assign([], { state: "unknown" }))).toEqual({
+      state: "unrecognised",
+    });
+
+    const confirmedList = Object.assign([], { status: "confirmed", blockNumber: 5 });
+    expect(demosNodeAnswers.demosRowAnswer(confirmedList)).toEqual({
+      status: "confirmed",
+      row: confirmedList,
+      blockNumber: 5,
+    });
+    const failedList = Object.assign([], { status: "failed", blockNumber: 5 });
+    expect(demosNodeAnswers.demosRowAnswer(failedList)).toEqual({
+      status: "failed",
+      row: failedList,
+      blockNumber: 5,
+    });
   });
 
   it("never says stored with the product defaults", async () => {

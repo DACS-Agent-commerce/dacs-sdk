@@ -988,7 +988,7 @@ async function todayAnswer(node: SavedNode, lookup: DemosAnchorReceiptLookup): P
   }
 }
 
-async function nextStatement(node: SavedNode, saved: SavedAnswers): Promise<WriteStatement> {
+async function nextStatement(node: SavedNode, saved: SavedAnswers, writeOverride?: SentWrite): Promise<WriteStatement> {
   let status: unknown;
   let row: unknown;
   try {
@@ -1003,7 +1003,7 @@ async function nextStatement(node: SavedNode, saved: SavedAnswers): Promise<Writ
     if (error instanceof GuardError) throw error;
     row = undefined;
   }
-  const write = makeExpectedWrite();
+  const write = writeOverride ?? makeExpectedWrite();
   const facts: WriteFacts = { status, row, finalResultFrom: saved.finalResultFrom ?? "not-active" };
   const input = stateInputFromRaw(saved.raw, saved.trust, saved.clock, saved.inlineValue);
   const evidence: WriteEvidence = { input, raw: saved.raw, trust: saved.trust };
@@ -1418,6 +1418,11 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
       const node = await savedNode(foreignRowAnswers);
       try {
         expect(await nextStatement(node, foreignRowAnswers)).toEqual({
+          did: "unknown",
+          reason: "evidence-contradictory",
+        });
+        const { signedTransactionHash: _omitted, ...unsignedWrite } = makeExpectedWrite();
+        expect(await nextStatement(node, foreignRowAnswers, unsignedWrite)).toEqual({
           did: "unknown",
           reason: "evidence-contradictory",
         });
