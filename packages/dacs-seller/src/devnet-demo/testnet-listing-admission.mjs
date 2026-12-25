@@ -61,20 +61,22 @@ async function markerPresent(adapter, listing, writer, signal) {
 /**
  * Reads the testnet admission of one write: `{ jobId, listingPin, approvalHash, phase }` name the exact request and its policy
  * phase; `stage5` is the retained stage-5 record; `session`, `binding` and `observeIdentity` the finalized session's; `signal`
- * the caller's; `admissionLog` createTestnetListingAdmissionLog's. Each call reads through its own live SR-2 adapter over
+ * the caller's; `admissionLog` createTestnetListingAdmissionLog's; `keptBy` (optional) gives the
+ * Listing read, not the marker read, the adapter's `isKept` from the seller's journals. Each call reads through its own live SR-2 adapter over
  * `session.transport` with a fresh journal. Resolves `{ disposition: 'admitted', jobId, listingPin, approvalHash, listingHash,
  * sourceConnection, observedBlockHeight }` once its record is synced, or `{ disposition: 'refused' }` for another identity than
  * the pinned testnet, another pin, a Listing that differs from stage 5 or a present revocation marker. Rejects with the read's,
  * the log's or the signal's error when nothing is decided.
  */
-export async function readTestnetListingAdmission({ jobId, listingPin: pin, approvalHash, phase, stage5, session, binding, observeIdentity, signal, admissionLog }) {
+export async function readTestnetListingAdmission({ jobId, listingPin: pin, approvalHash, phase, stage5, session, binding, observeIdentity, signal, admissionLog, keptBy }) {
   signal.throwIfAborted();
   const { listing } = stage5, writer = listing.seller.identity.presentedBy;
   if (!pinnedTestnet(session, binding) || canonicalize(pin) !== canonicalize(listingPin(listing))) return REFUSED;
   const adapter = createDemosSr2Adapter({ rpcUrl: session.transport.pins.endpoint, journal: createInMemoryDemosSr2Journal(), sourceCapability: session.transport,
     binding, observeIdentity, ownWriter: writer, timeoutMs: READ_TIMEOUT_MS });
-  const read = await adapter.read(logicalListingAddress(listing), { expectedWriter: writer, expectedArtifactKind: 'Listing',
-    signedProjection: stage5.signedProjection ?? undefined, nativeAddress: stage5.reference.nativeAddress, signal });
+  const logicalAddress = logicalListingAddress(listing), signedProjection = stage5.signedProjection ?? undefined;
+  const read = await adapter.read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: 'Listing', signedProjection,
+    nativeAddress: stage5.reference.nativeAddress, signal, isKept: keptBy?.(signedProjection, logicalAddress) });
   signal.throwIfAborted();
   if (!sameListing(read, stage5, pin, writer)) return REFUSED;
   if (await markerPresent(adapter, listing, writer, signal)) return REFUSED;
@@ -89,17 +91,17 @@ export async function readTestnetListingAdmission({ jobId, listingPin: pin, appr
 
 /**
  * Returns the seller policy's `testnetListingAdmission({ jobId, listingPin, requestBytes, approvalHash, phase, signal })` over
- * the finalized session (`stage5`, `session`, `binding`, `observeIdentity`, `admissionLog` as readTestnetListingAdmission takes
+ * the finalized session (`stage5`, `session`, `binding`, `observeIdentity`, `admissionLog`, `keptBy` as readTestnetListingAdmission takes
  * them). It refuses, before any read, bytes whose SHA-256 is not `approvalHash`, a request of another job or of a kind outside
  * TESTNET_ADMISSION_KINDS, and a phase other than `sign-refusal`, `sign-reread` or `confirmation`; otherwise it answers as
  * readTestnetListingAdmission.
  */
-export function createTestnetListingAdmission({ stage5, session, binding, observeIdentity, admissionLog }) {
+export function createTestnetListingAdmission({ stage5, session, binding, observeIdentity, admissionLog, keptBy }) {
   return async ({ jobId, listingPin: pin, requestBytes, approvalHash, phase, signal }) => {
     let content;
     try { content = JSON.parse(requestBytes).content; } catch { return REFUSED; }
     if (sha256(requestBytes) !== approvalHash || content?.jobId !== jobId || !TESTNET_ADMISSION_KINDS.includes(content.artifactKind) || !PHASES.has(phase)) return REFUSED;
-    return readTestnetListingAdmission({ jobId, listingPin: pin, approvalHash, phase, stage5, session, binding, observeIdentity, signal, admissionLog });
+    return readTestnetListingAdmission({ jobId, listingPin: pin, approvalHash, phase, stage5, session, binding, observeIdentity, signal, admissionLog, keptBy });
   };
 }
 

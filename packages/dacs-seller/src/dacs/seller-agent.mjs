@@ -2613,8 +2613,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         authorize:()=>{assertSettlementCredit(session.jobId);return heldFor(session.jobId)();},logicalAddress:work.address,artifact:structuredClone(work.evidence),writer:claim,artifactKind:'SettlementEvidence',jobId:session.jobId,
         receiptContentHash:work.intake.evidenceHash,...(work.journalVersion===1?{}:{attempt:{outcome:work.anchorOutcome,answer:structuredClone(work.anchorAnswer??null)}})});
       work.journalVersion=1;work.anchorAnswer=walletAnswer(answer);work.anchorOutcome='sent';delete work.anchorError;
-    } catch(error) {work.anchorError={code:String(error?.code??'unknown').slice(0,64),message:String(error?.message??error).slice(0,240)};}
+    } catch(error) {
+      work.anchorError={code:String(error?.code??'unknown').slice(0,64),message:String(error?.message??error).slice(0,240)};
+      // The answer of a sent write can be lost. Only the wallet's journal can show that it keeps none; it takes no attempt from version 1 on.
+      if(work.journalVersion===1&&work.anchorOutcome==='not-sent'&&await mayBeSent(work))work.anchorOutcome='unknown';
+    }
     persist(session);
+  }
+  async function mayBeSent(work) {
+    try{return await walletJournal.readSignedProjection({logicalAddress:work.address})!==null;}catch{return true;}
   }
 
   async function submitNativePaymentEvidence({ session, jobId, txHash, payerPayingKey, requestedEvidence }) {

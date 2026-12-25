@@ -67,7 +67,9 @@ async function openLedger({ directory, tls, parties }) {
     [2, recorded("tp1-node-observations-2026-11-08/block2-2026-11-08.json")]]);
   const second = JSON.parse(identity.get(2)), chainIdentity = JSON.parse(identity.get("0")).response.hash;
   const network = JSON.parse(recorded(observations + "network-2026-10-20.json"));
-  network.response.nodeVersion.version = "fixture-node";
+  // The client signs only for a node version of its own table whose fork state fits. The recorded answer is a 0.9.8 node's, and this node does
+  // what the table says of that version: it takes a signed block height unchecked and never reports a transaction as failed.
+  if (network.response.nodeVersion.version !== "0.9.8" || Object.hasOwn(network.response.forks, "referenceBlockRoom10")) throw Error("fixture_node_version_changed");
   const missing = { transaction: recorded(observations + "missing-tx.json"), status: recorded(observations + "missing-status.json") };
   const closed = new Map(), holds = new Map(), unreadable = new Set(), refusals = [], reads = {};
   const state = { fees: { networkFee: 1, rpcFee: 0, additionalFee: 0 }, flipped: false, creatingFields: false, signatureDomain: true, transmissions: 0, listing: null, launch: null };

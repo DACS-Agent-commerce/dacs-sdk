@@ -129,7 +129,8 @@ function readCanonicalRoot(endpoint, chainIdentity) {
  * `chainIdentity` is the chain identity the caller pins for this connection, if any. Throws OperationError(transport_mismatch) for an endpoint
  * `canonicalNodeEndpoint` refuses under it (a canonical root over https, or over plain http only when it is the approved TP-1 chain identity)
  * or an authority that is not a plain token. An owner over plain http serves reads only (the observer and the authority capability):
- * the sessions below refuse it with transport_mismatch before any key or signature. After `close()`,
+ * the sessions below refuse it with transport_mismatch before any key or signature. `endpoint` must be one node: several nodes behind one
+ * address can be at different blocks, and a payer nonce read from one that is behind can end a failed payment whose nonce was used. After `close()`,
  * `currentLocal`, `getContext`, `fetchImpl` and `acquireConnectionFence` throw transport_closed and queued waiters are rejected.
  */
 export function createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl = globalThis.fetch, chainIdentity } = {}) {
@@ -229,6 +230,7 @@ export function isQualificationObserverSource(source, { binding, currentLocal, o
 
 export { isTp1AuthorityToken, authorityLabel as capabilityAuthorityLabel }; // the token module's rule a capability constructor admits its authority by
 export { readNodeAddressBalance } from './node-address-balance.mjs';
+export { signedContentOf } from './used-number-proof.mjs';
 
 /** Returns the label string of a token, or a canonical `TP1-` or `TEST-` label unchanged. Throws authority_unbound for anything else. */
 export function authorityLabelOf(value) {

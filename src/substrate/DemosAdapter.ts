@@ -538,7 +538,44 @@ function isDefinitiveBroadcastRejection(value: unknown): boolean {
  * A node reply is decoded JSON, so it cannot hold that error instance.
  */
 function broadcastNeverSent(value: unknown): boolean {
-  return isRecord(value) && value.response instanceof TransactionPostNotSentError;
+  return (
+    isRecord(value) &&
+    value.result !== 200 &&
+    value.response instanceof TransactionPostNotSentError
+  );
+}
+
+function reportsFailure(part: unknown): boolean {
+  return isJsonObject(part) && (Object.hasOwn(part, "error") || part.success === false);
+}
+
+/**
+ * Whether the node took the broadcast write `hash` into its pool: `result` 200,
+ * no failure reported on the envelope, `response` or `extra`, `extra.hash`
+ * equal to `hash`, `extra.disposition` equal to `"mempool"`, and no other hash
+ * field naming another hash. Any other answer with `result` 200 leaves the
+ * outcome unknown (`broadcast-unknown`).
+ */
+function broadcastTaken(answer: unknown, hash: unknown): boolean {
+  if (!isJsonObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (
+    !isJsonObject(extra) ||
+    typeof hash !== "string" ||
+    hash.length === 0 ||
+    extra.hash !== hash ||
+    extra.disposition !== "mempool"
+  ) {
+    return false;
+  }
+  const responseRecord = isRecord(response) ? response : undefined;
+  const others = [
+    responseRecord?.hash,
+    responseRecord?.txHash,
+    extra.txHash,
+  ].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }
 
 function journalPortableValue(
@@ -2234,9 +2271,8 @@ export class DemosAdapter implements SubstrateAdapter {
     if (broadcastPromise) {
       void broadcastPromise.then(
         (value) => {
-          const response = isRecord(value) ? value : undefined;
           broadcast =
-            response?.result === 200
+            broadcastTaken(value, txRef)
               ? { state: "accepted" }
               : isDefinitiveBroadcastRejection(value)
                 ? { state: "rejected", cause: value }
@@ -3663,7 +3699,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const txRef = preBroadcastTxRef;
 
-    if (response?.result !== 200 || !txRef) {
+    if (!txRef || !broadcastTaken(broadcast, txRef)) {
       const notSent = broadcastNeverSent(response);
       const ambiguous = Boolean(txRef) && !notSent &&
         !isDefinitiveBroadcastRejection(response);

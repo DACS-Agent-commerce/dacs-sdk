@@ -178,7 +178,7 @@ export async function startInstalledPurchaseWorld(options) {
     const origins = { seller: sellerOrigin, rpc: chainRpcOrigin, directory: directoryOrigin };
     const loader = await openBridge({ origins, route: router(seller, node, origins), node, after,
       fresh() { checkpoint(); fresh = false; } });
-    const observe = () => {
+    const observe = (options) => {
       const transactions = [...node.applied.values()];
       const agreements = transactions.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === "Agreement");
       assert.equal(agreements.length, 1);
@@ -190,7 +190,7 @@ export async function startInstalledPurchaseWorld(options) {
       assert.equal(payment.from, buyerAddress);
       assert.equal(payment.to, writer.address);
       const jobId = agreement.data[1].data.jobId;
-      return observeCompletedPurchase({ seller, node, jobId });
+      return observeCompletedPurchase({ seller, node, jobId }, options);
     };
     return Object.freeze({ seller, node, input, configPath, passphraseFile, loader, checkpoint, observe, close });
   } catch (error) { await close(); throw error; }

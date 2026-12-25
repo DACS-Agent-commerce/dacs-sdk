@@ -1,4 +1,4 @@
-import { canonicalize, decodeDemosUnknownTransactionStatus, observePayDemTransferCore } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosUnknownTransactionStatus, observePayDemTransferCore, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
@@ -9,6 +9,8 @@ const INTENT_PREFIX = 'devnet/native-transfer/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
 // The whole dispatch history of a signed transaction this process kept to itself: signed, and at most marked as held.
 const KEPT_HISTORIES = ['signed', 'signed,signed-held'];
+/** The proof of a payment that its host must close before it can be cancelled (paymentToClose). */
+export const CLOSE_REQUIRED = 'close-required';
 
 // Inspect only original signed CREATEs already retained by this source.
 // Adapter reads authenticate the projection, transaction and inclusion block.
@@ -139,18 +141,30 @@ export async function findIssuedNativeTransfer({ sourceCapability, signedLane, o
  * answers or null: it must be the one saved at the handoff, and no other write of this payer may still be unread. `earlier` is
  * the decision the cancel took before the lane lock: no node is asked under that lock, because a send takes the connection first
  * and the lock second, and only the earlier proof of the same bytes is accepted.
+ *
+ * `closing`, `{ approval, original }`, is given only by a cancel whose host can close a payment that its relay began. The reader's
+ * answer `signed` then passes too, and when no row here signed, claimed or sent the payment it resolves the
+ * `{ proof: 'close-required', status, identity }` of paymentToClose, which frees nothing by itself: the host must close it first.
+ * Both passes must get the same answer from the reader, which is asked before the payer nonce is judged.
  */
-export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier }) {
+export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier, closing }) {
   const fail = uncertainty(operation), { from, nonceFence, expectedNonce } = coordinates;
   if (purchaseShowsPayment(coordinates, events)) throw fail('the purchase\'s own records show a sign of a payment');
-  if (payerNonce !== undefined) assertNonceUnused(payerNonce, nonceFence, fail);
-  assertNoOtherSender({ sourceCapability, signedLane, operation, fail });
+  // The caller keeps a used number it could not decide about as `usedNonce`: an older answer of the node, or none, decides nothing after it.
+  if (!(payerNonce > nonceFence) && events.some(({ data }) => data?.usedNonce > nonceFence)) throw fail('the payer nonce was read as used before');
+  const judgeNonce = () => { if (payerNonce !== undefined) assertNonceUnused(payerNonce, nonceFence, fail); };
+  if (!closing) judgeNonce();
+  const begun = readRelayLane({ sourceCapability, signedLane, operation, fail, closing }) === 'signed';
+  if (closing) judgeNonce();
+  if (earlier && begun !== (earlier.proof === CLOSE_REQUIRED)) throw fail('the relay reader changed its answer between the two passes');
+  const toClose = begun ? paymentToClose({ sourceCapability, operation, coordinates, events, ...closing }) : null;
   await assertUnclaimed({ sourceCapability, coordinates, fail });
   const { rows, intents, laneMatches } = await readTransferRows({ sourceCapability, coordinates, fail });
   if (intents.length || laneMatches) throw fail('a journal row names this transfer');
   if (payerNonce !== undefined && payerWriteUnread(rows, from, expectedNonce)) throw fail('another write of this payer is not read back yet');
   const { records, signed } = await readTransferHistory({ sourceCapability, coordinates, fail });
-  if (signed.length === 0) return { proof: 'nothing-signed' };
+  if (toClose && signed.length) throw fail('a signed record carries this transfer');
+  if (signed.length === 0) return toClose ?? { proof: 'nothing-signed' };
   const artifacts = new Set(signed.map(({ record }) => record.artifactHash)), { hash } = signed[0].transaction;
   const own = records.filter((record) => artifacts.has(record.artifactHash));
   if (own.some((record) => record.pinVersion !== sourceCapability.pins.pinVersion)) throw fail('this transfer was signed under another pin version');
@@ -164,6 +178,30 @@ export async function decideWalletRelease({ sourceCapability, signedLane, operat
     await assertUnclaimed({ sourceCapability, coordinates, fail });
   }
   return { proof: 'signed-never-released', hash };
+}
+
+/**
+ * Names the handed-over payment that a host closes before its cancellation: `{ proof: 'close-required', status, identity }`, whose
+ * `identity` holds `operationId`, `accountId`, `payer`, `network`, `chainIdentity`, `payloadHash` and `nonceFence`. Synchronous; it
+ * reads only the rows it is given. Throws OperationError(payment_recovery_uncertain) unless they hold the coordinates `original`
+ * that the cancel began with, an unbroken history with one handoff of exactly that payment, and the buyer's approval of its terms,
+ * all bound to this source's network, chain and transport.
+ */
+export function paymentToClose({ sourceCapability, operation, coordinates, events, approval, original }) {
+  const { id: operationId, accountId, status, terms } = operation, payer = terms.buyer.wallet, { pins, transportBinding } = sourceCapability;
+  const { network, payload, payloadHash, nonceFence, expectedNonce } = coordinates, { chainIdentity } = pins;
+  const need = (condition, doubt) => { if (!condition) throw uncertainty(operation)(doubt); };
+  need(canonicalize(coordinates) === canonicalize(original), 'its saved payment is not the one the cancel began with');
+  need(events.every(({ seq, data }, index) => seq === index + 1 && isRecord(data)), 'its history is broken');
+  const [handoff, ...more] = events.filter(({ type }) => type === 'payment_handoff');
+  need(handoff && more.length === 0 && handoff.data.payloadHash === payloadHash && handoff.data.nonceFence === nonceFence
+    && handoff.data.expectedNonce === expectedNonce, 'its handoff event is not of this payment');
+  need(approval?.terms_hash === operation.termsHash && approval.signer_address === payer, 'the buyer\'s approval is not of its terms');
+  need(payloadHash === sha256Hex(canonicalize(payload)) && payload.content.nonce === expectedNonce && payload.content.from === payer
+    && payload.content.to === terms.seller.payee && nativeTransferTerms(payload.content).amountOs === terms.price.amountOs, 'its saved payload is not the payment of its terms');
+  need(network === pins.network && terms.network === network && terms.domain?.chainIdentity === chainIdentity
+    && canonicalize(terms.protocol.transportBinding) === canonicalize(transportBinding), 'it is bound to another network or source');
+  return { proof: CLOSE_REQUIRED, status, identity: { operationId, accountId, payer, network, chainIdentity, payloadHash, nonceFence } };
 }
 
 /**
@@ -189,15 +227,15 @@ function assertNonceUnused(nonce, nonceFence, fail) {
 
 // A source with `rpc` sends its purchases' payments itself, so its own journal shows every send. Any other source leaves the
 // sending to a relay it cannot see, and only the host's reader of that relay can say that it never took the signed payment. A
-// reader the host gives is always asked, and only the answer `unsigned` itself passes.
-function assertNoOtherSender({ sourceCapability, signedLane, operation, fail }) {
+// reader the host gives is always asked, and only the answer `unsigned` itself passes, or `signed` for a cancel that is `closing`.
+function readRelayLane({ sourceCapability, signedLane, operation, fail, closing }) {
   if (signedLane === undefined) {
-    if (typeof sourceCapability.rpc === 'function') return;
+    if (typeof sourceCapability.rpc === 'function') return 'unsigned';
     throw fail('this source does not send its payments and no relay reader answers for the one that does');
   }
   let answer;
   try { answer = signedLane({ operationId: operation.id, kind: 'native' }); } catch (cause) { throw fail('the relay reader failed', cause); }
-  if (answer === 'unsigned') return;
+  if (answer === 'unsigned' || (closing && answer === 'signed')) return answer;
   Promise.resolve(answer).catch(() => {}); // a promise is no answer, and its own rejection must not end this process
   throw fail('the relay reader does not answer that the payment is unsigned');
 }

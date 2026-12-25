@@ -2,6 +2,7 @@
 // lock and builds its capabilities through the start capability factory; a stop drains the host, gives committed work a drain
 // period, then closes it within one deadline. A stop that does not settle in time keeps the lock and every journal for the next
 // start and ends the process.
+import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
@@ -33,7 +34,7 @@ async function testnetAdmissionFor(sessionAdmission, hook, config, stdout) {
   const published = (await readListingPublication(hook.lease.dataDirectory, config.listing.listingId)).find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) throw listingRefusal('seller_listing_unpublished');
   const { endpoint, fetchImpl } = sellerNodeConnection(config);
-  const reader = createPassiveListingReader({ endpoint, fetchImpl });
+  const reader = createPassiveListingReader({ endpoint, fetchImpl, keptBy: keptCreatesIn(hook.lease.dataDirectory) });
   hook.lease.register(() => reader.close());
   return createTestnetAdmission({ sessionAdmission, chainIdentity: hook.binding.profile.chainIdentity, observeIdentity: hook.observeIdentity, reader,
     logicalAddress: published.logicalAddress, listing: published.listing, reference: published.reference, signedProjection: published.signedProjection,

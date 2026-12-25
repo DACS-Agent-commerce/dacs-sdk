@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attestationBundleHash, canonicalize, contentHash, decodeDemosAnchorReceiptProof, identityBundleHash, isAnchorReceipt, sha256Hex } from '@kynesyslabs/dacs';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
 import { DEMOS_SR2_FIXTURE_RECEIPT } from '../src/dacs/demos-sr2-adapter.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { buyer, seller } from './helpers/protocol-fixture.mjs';
+import { fakeNode, silentStderr } from './helpers/rig-test-fixture.mjs';
+import { makeProfile } from '../../../scripts/rig/make-profile.mjs';
 import { nodeInclusionAnswer, nodeInclusionForms, unreadableInclusions } from '../../../test/helpers/node-transaction-answer.mjs';
 const read = f => f.adapter.read(f.logicalAddress, { expectedWriter: f.expectedWriter });
 const TWIN = `stor-${'b'.repeat(40)}`;
@@ -126,6 +129,31 @@ for (const [name, block, bareVerdict] of [['the block before A', 99, 'present'],
     await assert.rejects(read(other), refusedAuthorization, 'a signature over another message is refused in every block');
   });
 }
+test('under a selected network profile, readback leaves a bare signature undecided across A to A+50 and refuses it at A-1 and A+51', async (t) => {
+  const node = await fakeNode(t, {}, { generate: false });
+  node.info.forks.signatureDomain.activationHeight = 100;
+  await makeProfile(node.options);
+  await withRigProfile(node.options.out, async () => {
+    const statusEnvelope = (_url, init, state) => {
+      if (init?.body && JSON.parse(init.body).params?.[0]?.message === 'getTransactionStatus') {
+        return new Response(JSON.stringify({ result: 200, response: nodeInclusionAnswer(state.tx), require_reply: false, extra: '' }), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
+      }
+    };
+    for (const [name, block, bareVerdict] of [['A-1', 99, refusedAuthorization], ['A', 100, undecidedInWindow], ['A+49', 149, undecidedInWindow], ['A+50', 150, undecidedInWindow], ['A+51', 151, refusedAuthorization]]) {
+      const included = message => {
+        const f = readbackFixture({ networkInfo: activeFork(7, 100), respond: statusEnvelope });
+        signOver(f, message(f.signed.hash));
+        f.tx.blockNumber = f.block.number = block;
+        return f;
+      };
+      const bare = included(hash => hash), bound = included(hash => `demos-tx:v1:7:${hash}`), other = included(hash => `demos-tx:v1:8:${hash}`);
+      await assert.rejects(read(bare), bareVerdict, `${name}: bare`);
+      if (block < 100) await assert.rejects(read(bound), refusedAuthorization, `${name}: bound`);
+      else assert.equal((await read(bound)).status, 'present', `${name}: bound`);
+      await assert.rejects(read(other), refusedAuthorization, `${name}: other chain`);
+    }
+  }, silentStderr());
+});
 test('readback verifies nothing when the node network answer is malformed or has an unsafe chain id', async () => {
   for (const networkInfo of [null, {}, { forks: {} }, activeFork(null), activeFork(-1), activeFork(2 ** 53), activeFork('7'), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true } }, chainId: 7 }, activeFork(7, null), activeFork(7, -1), activeFork(7, '0'), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: 'yes' } } }]) {
     const f = readbackFixture({ networkInfo });

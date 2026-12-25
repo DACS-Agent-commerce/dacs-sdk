@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign } from "node:crypto";
 import { mock } from "node:test";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs";
 import { createInstalledPurchaseNode } from "./qualification-installed-purchase-node.mjs";
@@ -73,6 +75,24 @@ async function makeRequest(wallet, amount = "2500000000", write = site) {
     network: networkBinding.network, owner, artifactKind: "Agreement", jobId, logicalAddress, contentHash, envelopeHash, transaction }] };
 }
 
+function seedSavedPaymentWindow(payload) {
+  const { durableStoreDir } = JSON.parse(readFileSync(configPath, "utf8"));
+  const db = new DatabaseSync(join(durableStoreDir, "purchases.sqlite"));
+  try {
+    const accountId = `local:${payload.content.from}`, at = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+    db.prepare("INSERT OR IGNORE INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, ?, ?, ?)")
+      .run(accountId, "local-wallet", payload.content.from, at);
+    db.prepare(`INSERT OR REPLACE INTO operations (id, account_id, kind, idempotency_key, request_hash, status, subject_id, terms, terms_hash, state,
+        handoff_token_hash, expires_at, created_at, updated_at, handoff_expires_at, job_id)
+      VALUES ('pur_fixture00000001', ?, 'purchase', 'TEST-fix-key', 'TEST-fix-req', 'payment_handoff', NULL, ?, 'TEST-fix-terms', '{}', 'TEST-fix-tok', ?, ?, ?, ?, NULL)`)
+      .run(accountId, JSON.stringify({ approvalExpiresAt: expiresAt }), expiresAt, at, at, expiresAt);
+    db.prepare(`INSERT OR REPLACE INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at)
+      VALUES ('pur_fixture00000001', 'dem-transfer', 'testnet', ?, 0, ?, ?, ?, ?, ?, ?)`)
+      .run(payload.content.from, payload.content.nonce, payload.content.to, payload.content.amount, JSON.stringify(payload), sha256Hex(canonicalize(payload)), at);
+  } finally { db.close(); }
+}
+
 async function exercise({ session, owner, journal, walletForCall, walletFactoryForBridge, authorizeForCall, obtainPaidWritePermit }) {
   countSignatures();
   const options = { anchorJournal: journal };
@@ -80,6 +100,7 @@ async function exercise({ session, owner, journal, walletForCall, walletFactoryF
   const direct = mode === "no-pass" ? session.wallet : walletForCall;
   const fromBridge = site === "agreement" || mode === "reverse", view = fromBridge ? bridge : direct;
   const request = await makeRequest(view);
+  if (site === "payment") seedSavedPaymentWindow(request.params[0]);
   const permitFor = (onBridge, write, limitOs) => {
     givenLimitOs = limitOs;
     return onBridge ? obtainPaidWritePermit(write, { ...bridge, feeCeilingOs: limitOs }) : authorizeForCall(write, { feeCeilingOs: limitOs });

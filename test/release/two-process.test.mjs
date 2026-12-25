@@ -133,7 +133,7 @@ caseTest("listing-read", async () => {
   });
 });
 
-/** The buyer's seven requests to its operator, in order. Both paid ones show exactly the write that then executed. */
+/** The buyer's seven requests to its operator, in order. Both paid ones show the write that then executed, without its block height, which is chosen at the signature. */
 function assertAsked(h, history, jobId) {
   const asked = h.asked(), contentOf = key => history.find(row => row.transaction.hash === hashesOf(history, h.parties, key)[0]).transaction.content;
   const messages = ["dacs-session-begin:v1:", "dacs-seller-http:v1:delegation:", "dacs-bundle-presentation:v1:", "dacs-payee-bound-agreement:v1:", null, "buyer.example.invalid requests a DACS wallet signature\n", null];
@@ -142,7 +142,8 @@ function assertAsked(h, history, jobId) {
   for (const line of ["amount: 25 DEM", "dacs-job: " + jobId, "payee: " + h.parties.seller]) assert.ok(asked[5].message.split("\n").includes(line), line);
   const [create, payment] = [asked[4].content, asked[6].content], [createContent, paymentContent] = [contentOf("agreement"), contentOf("payment")];
   assert.deepEqual([JSON.parse(create.exactCreate), create.nonce, create.jobId], [createContent.data[1], createContent.nonce, jobId]);
-  assert.deepEqual([payment.to, payment.amountOs, payment.nonce, payment.referenceBlock], [paymentContent.to, paymentContent.amount, paymentContent.nonce, paymentContent.reference_block]);
+  assert.deepEqual([payment.to, payment.amountOs, payment.nonce], [paymentContent.to, paymentContent.amount, paymentContent.nonce]);
+  for (const content of [create, payment]) assert.ok(!Object.hasOwn(content, "referenceBlock"), "an approval names a block height");
 }
 
 // The enrollment reader and both wallet sessions observe the chain's first blocks before they act. Block zero is the node's error answer.

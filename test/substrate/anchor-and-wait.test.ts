@@ -2438,8 +2438,12 @@ describe("DemosAdapter.anchorAndWait", () => {
   it("keeps polling an unknown write until the node has accepted its broadcast", async () => {
     const { adapter, raw } = await makeAdapter();
     const broadcast = deferred<unknown>();
+    let sentHash = "";
     const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
-    raw.tx.broadcast.mockReturnValue(broadcast.promise);
+    raw.tx.broadcast.mockImplementation((validity: any) => {
+      sentHash = validity.response.data.transaction.hash;
+      return broadcast.promise;
+    });
     raw.nodeCall.mockImplementation(async (message: string) =>
       message === "getAddressNonce" ? getAddressNonce
         : message === "getLastBlockNumber" ? getLastBlockNumber
@@ -2457,12 +2461,50 @@ describe("DemosAdapter.anchorAndWait", () => {
     await vi.waitFor(() =>
       expect(raw.getTxByHash.mock.calls.length).toBeGreaterThan(3));
     expect(settled).toBe(false);
-    broadcast.resolve(pendingWrite.broadcast);
+    broadcast.resolve(nodeBroadcastAnswer(sentHash));
 
     const error = asAnchorError(await operation);
     expect(error.code).toBe("demos-write-unresolved");
     expect(error.receipt).toMatchObject({ state: "accepted", lastObservedState: "unknown" });
     expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps an unknown write open when the node's broadcast answer does not name it", async () => {
+    const { adapter, raw } = await makeAdapter();
+    const rowOf = raw.getTxByHash.getMockImplementation()!;
+    const { L, getAddressNonce, getLastBlockNumber } = lateWrite.rounds.B1;
+    let included = false;
+    // The recorded answer has `result` 200 and no `extra`, so it proves no acceptance.
+    raw.tx.broadcast.mockResolvedValue(pendingWrite.broadcast);
+    raw.nodeCall.mockImplementation(async (message: string) =>
+      message === "getAddressNonce" ? getAddressNonce
+        : message === "getLastBlockNumber" ? getLastBlockNumber
+          : included ? { state: "included", blockNumber: 42 } : L.getTransactionStatus);
+    raw.getTxByHash.mockImplementation(async (hash: string) =>
+      included ? rowOf(hash) : L.getTxByHash);
+    const failureOf = async (name: string, value: number) => asAnchorError(
+      await adapter
+        .anchorAndWait(name, { value }, { completion: "included", timeoutMs: 60, pollMs: 2 })
+        .catch((caught: unknown) => caught),
+    );
+
+    try {
+      const error = await failureOf("unknown-unnamed", 1);
+      expect(error.code).toBe("timeout");
+      expect(error.receipt).toMatchObject({
+        state: "broadcast-unknown",
+        lastObservedState: "unknown",
+        txRef: expect.any(String),
+      });
+      expect(error.receipt.timings.acceptedAt).toBeUndefined();
+
+      // The write may still land, so the wallet signs and sends nothing else.
+      expect((await failureOf("after-unknown-unnamed", 2)).code).toBe("timeout");
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    } finally {
+      included = true;
+    }
   });
 
   it("refuses a late same-nonce write at confirm and keeps the wallet blocked", async () => {
@@ -2838,4 +2880,519 @@ describe("DemosAdapter storage write failed row verification", () => {
       await lease.release();
     }
   });
+
+  it.each([
+    ["inactive signature domain", { activated: false, activationHeight: null }, (hash: string) => hash],
+    ["active signature domain", { activated: true, activationHeight: 40 }, (hash: string) => `demos-tx:v1:7:${hash}`],
+  ] as const)(
+    "ends a kept broadcast-intent write as canonical-failed when a failed row carries the signed reference block in attrs (%s) and refuses unproved answers",
+    async (_label, signatureDomain, messageFor) => {
+      const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+      const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
+      const { adapter, raw } = await makeAdapter({ wallet });
+      raw.getNetworkInfo = vi.fn(async () => ({
+        chainId: 7,
+        forks: {
+          osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+          signatureDomain,
+        },
+      }));
+
+      const logicalName = "dacs4:agreement:failed-row-attrs-ref";
+      const nativeAddress = "storage:failed-row-attrs-ref";
+      const data = { value: "kept-with-ref-block" };
+      const payload = {
+        operation: "CREATE_STORAGE_PROGRAM",
+        programName: logicalName,
+        storageAddress: nativeAddress,
+        encoding: "json",
+        data,
+      };
+      const content = {
+        type: "storageProgram",
+        from: wallet,
+        to: nativeAddress,
+        amount: "0",
+        data: ["storageProgram", payload],
+        nonce: 8,
+        timestamp: 123,
+        transaction_fee: { network_fee: "1000", rpc_fee: "0", additional_fee: "0", rpc_address: null },
+        from_ed25519_address: wallet,
+        gcr_edits: [{ type: "nonce", amount: 1, txhash: "" }],
+        reference_block: 40,
+      };
+      const txRef = sha256Hex(JSON.stringify(content));
+      const signed = {
+        hash: txRef,
+        content,
+        signature: {
+          type: "ed25519",
+          data: `0x${sign(null, Buffer.from(messageFor(txRef)), privateKey).toString("hex")}`,
+        },
+      };
+      const failedRow = nodeTransactionAnswer(signed, { status: "failed", blockNumber: 46 });
+      expect(Object.hasOwn(failedRow.content, "reference_block")).toBe(false);
+      expect(failedRow.attrs).toEqual({ reference_block: 40 });
+
+      const lease = await writeJournal.acquire({
+        chainIdentity: "test-chain",
+        wallet: wallet.toLowerCase(),
+      });
+      const keptRecord: DemosWriteJournalRecord = {
+        writeId: `write-${txRef}`,
+        generation: lease.generation,
+        kind: "mutable",
+        operation: "create",
+        stage: "broadcast-intent",
+        logicalName,
+        programName: logicalName,
+        owner: wallet,
+        nativeAddress,
+        valueHash: sha256Hex(canonicalize(data)),
+        nonce: 8,
+        txRef,
+        signedTransaction: canonicalize(signed),
+        signedTransactionHash: demosSignedTransactionProofHash(signed),
+        updatedAt: Date.now(),
+      };
+      try {
+        await lease.put(keptRecord);
+        raw.nodeCall.mockResolvedValue({ state: "failed", blockNumber: 46 });
+
+        const unproved = {
+          ...unprovedReferenceBlocks(failedRow, 40),
+          "another signature": { signature: { type: "ed25519", data: `0x${"11".repeat(64)}` } },
+        };
+        for (const [caseName, mutation] of Object.entries(unproved)) {
+          raw.getTxByHash.mockResolvedValue({ ...failedRow, ...mutation });
+          const error = asAnchorError(
+            await adapter
+              .reconcileWalletJournal(lease, 1_000, { pollMs: 1, requireNonceVisibility: false })
+              .catch((caught: unknown) => caught),
+          );
+          expect(error.code, caseName).toBe("demos-write-unresolved");
+          expect(error.receipt.state, caseName).not.toBe("failed");
+          expect(lease.snapshot.records, caseName).toMatchObject([{
+            txRef,
+            stage: "broadcast-intent",
+            signedTransaction: keptRecord.signedTransaction,
+            signedTransactionHash: keptRecord.signedTransactionHash,
+          }]);
+        }
+
+        raw.getTxByHash.mockResolvedValue(failedRow);
+        await adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1, requireNonceVisibility: false });
+        expect(lease.snapshot.records).toMatchObject([{ txRef, stage: "canonical-failed" }]);
+        expect(raw.storagePrograms.sign).not.toHaveBeenCalled();
+        expect(raw.tx.broadcast).not.toHaveBeenCalled();
+      } finally {
+        await lease.release();
+      }
+    },
+  );
+
+  it("settles a live write as failed when the failed row holds the signed reference block in attrs and keeps it unresolved when attrs omits it", async () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const wallet = `0x${publicKey.export({ format: "der", type: "spki" }).subarray(12).toString("hex")}`;
+    const { adapter, raw, recordSignedPayload } = await makeAdapter({ wallet });
+    const signedByHash = new Map<string, { hash: string; content: Record<string, unknown>; signature: unknown }>();
+    raw.storagePrograms.sign.mockImplementation(
+      async (payload: Record<string, unknown>, options: { nonce: number }) => {
+        const content = {
+          type: "storageProgram",
+          from: wallet,
+          to: payload.storageAddress,
+          amount: "0",
+          data: ["storageProgram", payload],
+          nonce: options.nonce,
+          timestamp: 123,
+          transaction_fee: { network_fee: "1000", rpc_fee: "0", additional_fee: "0", rpc_address: null },
+          from_ed25519_address: wallet,
+          gcr_edits: [{ type: "nonce", amount: 1, txhash: "" }],
+          reference_block: 40,
+        };
+        const hash = sha256Hex(JSON.stringify(content));
+        const signed = {
+          hash,
+          content,
+          signature: {
+            type: "ed25519",
+            data: `0x${sign(null, Buffer.from(hash), privateKey).toString("hex")}`,
+          },
+        };
+        signedByHash.set(hash, structuredClone(signed));
+        recordSignedPayload(hash, payload, options.nonce);
+        return signed;
+      },
+    );
+    let attrsOverride: Record<string, unknown> | undefined = {};
+    raw.nodeCall.mockResolvedValue({ state: "included", blockNumber: 46 });
+    raw.getTxByHash.mockImplementation(async (hash: string) => {
+      const signed = signedByHash.get(hash);
+      if (!signed) return NO_ROW_YET;
+      return {
+        ...nodeTransactionAnswer(signed, { status: "failed", blockNumber: 46 }),
+        ...(attrsOverride === undefined ? {} : { attrs: attrsOverride }),
+      };
+    });
+
+    try {
+      const unresolved = asAnchorError(
+        await adapter
+          .anchorAndWait("live-failed-attrs-ref", { value: 1 }, { completion: "included", timeoutMs: 1_000, pollMs: 1 })
+          .catch((caught: unknown) => caught),
+      );
+      expect(unresolved.code).toBe("demos-write-unresolved");
+      expect(unresolved.receipt.state).not.toBe("failed");
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+
+      attrsOverride = undefined;
+      const settled = asAnchorError(
+        await adapter
+          .anchorAndWait("live-failed-attrs-ref-after", { value: 2 }, { completion: "included", timeoutMs: 1_000, pollMs: 1 })
+          .catch((caught: unknown) => caught),
+      );
+      expect(settled.code).toBe("inclusion-failed");
+      expect(settled.receipt.state).toBe("failed");
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(2);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(2);
+    } finally {
+      attrsOverride = undefined;
+    }
+  });
+});
+
+describe("DemosAdapter broadcast acceptance", () => {
+  const OTHER_HASH = "f".repeat(64);
+  type BroadcastAnswerFactory = (hash: string) => unknown;
+
+  const TAKEN_ANSWERS: readonly (readonly [string, BroadcastAnswerFactory])[] = [
+    ["standard mempool answer", (hash) => nodeBroadcastAnswer(hash)],
+    ["handler message in response", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { message: "Transaction applied, waiting for confirmation" },
+    })],
+    ["matching hash in response and extra.txHash", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { hash, txHash: hash },
+      extra: { ...nodeBroadcastAnswer(hash).extra, txHash: hash },
+    })],
+    ["unpublished mempool answer without confirmationBlock", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, published: false, confirmationBlock: null },
+    })],
+  ];
+
+  const UNKNOWN_RESULT_200_ANSWERS: readonly (readonly [string, BroadcastAnswerFactory])[] = [
+    ["result 200 without extra and null response", () => ({ result: 200, response: null })],
+    ["result 200 without extra and hash in response", (hash) => ({ result: 200, response: { hash } })],
+    ["another hash in extra.hash", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, hash: OTHER_HASH },
+    })],
+    ["another hash in extra.txHash", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, txHash: OTHER_HASH },
+    })],
+    ["another hash in response.hash beside valid extra", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { hash: OTHER_HASH },
+    })],
+    ["another hash in response.txHash beside valid extra", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { txHash: OTHER_HASH },
+    })],
+    ["another disposition in extra", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, disposition: "relay" },
+    })],
+    ["missing disposition in extra", (hash) => {
+      const taken = nodeBroadcastAnswer(hash);
+      return {
+        ...taken,
+        extra: Object.fromEntries(
+          Object.entries(taken.extra).filter(([key]) => key !== "disposition"),
+        ),
+      };
+    }],
+    ["error on the envelope beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      error: "TEST envelope failure",
+    })],
+    ["error in response beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { hash, error: "TEST response failure" },
+    })],
+    ["error in extra beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, error: "TEST extra failure" },
+    })],
+    ["success false on the envelope beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      success: false,
+    })],
+    ["success false in response beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { success: false },
+    })],
+    ["success false in extra beside result 200", (hash) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, success: false },
+    })],
+  ];
+
+  it.each(TAKEN_ANSWERS)(
+    "accepts an accepted-completion write on a taken broadcast answer (%s)",
+    async (_label, buildAnswer) => {
+      const { adapter, raw } = await makeAdapter();
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+
+      const receipt = await adapter.anchorAndWait(
+        "taken-accepted",
+        { value: 1 },
+        { completion: "accepted", timeoutMs: 1_000, pollMs: 1 },
+      );
+
+      expect(receipt).toMatchObject({
+        state: "accepted",
+        completion: "accepted",
+        txRef: expect.stringMatching(/^tx-/),
+      });
+      expect(receipt.timings.acceptedAt).toEqual(expect.any(Number));
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(UNKNOWN_RESULT_200_ANSWERS)(
+    "keeps an accepted-completion write in broadcast-unknown and holds the wallet on %s",
+    async (_label, buildAnswer) => {
+      const { adapter, raw } = await makeAdapter();
+      const rowOf = raw.getTxByHash.getMockImplementation()!;
+      let included = false;
+      raw.nodeCall.mockImplementation(async () =>
+        included ? { state: "included", blockNumber: 42 } : { state: "pending" });
+      raw.getTxByHash.mockImplementation(async (hash: string) =>
+        included ? rowOf(hash) : NO_ROW_YET);
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+
+      try {
+        const error = asAnchorError(
+          await adapter
+            .anchorAndWait(
+              "unknown-accepted",
+              { value: 1 },
+              { completion: "accepted", timeoutMs: 1_000, pollMs: 1 },
+            )
+            .catch((caught: unknown) => caught),
+        );
+
+        expect(error).toMatchObject({
+          code: "broadcast-failed",
+          receipt: { state: "broadcast-unknown" },
+        });
+        expect(error.receipt.timings.acceptedAt).toBeUndefined();
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+
+        // The wallet remains held while the outcome is unknown, so a later write signs and sends nothing.
+        const blocked = asAnchorError(
+          await adapter
+            .anchorAndWait(
+              "blocked-after-unknown-accepted",
+              { value: 2 },
+              { completion: "accepted", timeoutMs: 25, pollMs: 1 },
+            )
+            .catch((caught: unknown) => caught),
+        );
+        expect(blocked.code).toBe("timeout");
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+      } finally {
+        included = true;
+      }
+    },
+  );
+
+  it.each(TAKEN_ANSWERS)(
+    "marks an inclusion wait accepted on a taken broadcast answer while pending (%s)",
+    async (_label, buildAnswer) => {
+      const { adapter, raw } = await makeAdapter();
+      const rowOf = raw.getTxByHash.getMockImplementation()!;
+      let included = false;
+      raw.nodeCall.mockImplementation(async () =>
+        included ? { state: "included", blockNumber: 42 } : { state: "pending" });
+      raw.getTxByHash.mockImplementation(async (hash: string) =>
+        included ? rowOf(hash) : NO_ROW_YET);
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+
+      try {
+        const error = asAnchorError(
+          await adapter
+            .anchorAndWait(
+              "taken-included-pending",
+              { value: 1 },
+              { completion: "included", timeoutMs: 60, pollMs: 2 },
+            )
+            .catch((caught: unknown) => caught),
+        );
+
+        expect(error).toMatchObject({
+          code: "timeout",
+          receipt: { state: "accepted", completion: "accepted" },
+        });
+        expect(error.receipt.timings.acceptedAt).toEqual(expect.any(Number));
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+      } finally {
+        included = true;
+      }
+    },
+  );
+
+  it.each(UNKNOWN_RESULT_200_ANSWERS)(
+    "keeps an inclusion wait in broadcast-unknown and holds the wallet on %s",
+    async (_label, buildAnswer) => {
+      const { adapter, raw } = await makeAdapter();
+      const rowOf = raw.getTxByHash.getMockImplementation()!;
+      let included = false;
+      raw.nodeCall.mockImplementation(async () =>
+        included ? { state: "included", blockNumber: 42 } : { state: "pending" });
+      raw.getTxByHash.mockImplementation(async (hash: string) =>
+        included ? rowOf(hash) : NO_ROW_YET);
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+
+      try {
+        const error = asAnchorError(
+          await adapter
+            .anchorAndWait(
+              "unknown-included-pending",
+              { value: 1 },
+              { completion: "included", timeoutMs: 60, pollMs: 2 },
+            )
+            .catch((caught: unknown) => caught),
+        );
+
+        expect(error).toMatchObject({
+          code: "timeout",
+          receipt: { state: "broadcast-unknown" },
+        });
+        expect(error.receipt.timings.acceptedAt).toBeUndefined();
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+
+        const blocked = asAnchorError(
+          await adapter
+            .anchorAndWait(
+              "blocked-after-unknown-included",
+              { value: 2 },
+              { completion: "included", timeoutMs: 25, pollMs: 1 },
+            )
+            .catch((caught: unknown) => caught),
+        );
+        expect(blocked.code).toBe("timeout");
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+      } finally {
+        included = true;
+      }
+    },
+  );
+
+  it.each([
+    ["taken answer control", (hash: string) => nodeBroadcastAnswer(hash), true],
+    ["result 200 without extra", () => ({ result: 200, response: null }), false],
+    ["another hash in extra", (hash: string) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, hash: OTHER_HASH },
+    }), false],
+    ["another disposition in extra", (hash: string) => ({
+      ...nodeBroadcastAnswer(hash),
+      extra: { ...nodeBroadcastAnswer(hash).extra, disposition: "relay" },
+    }), false],
+    ["failure reported beside result 200", (hash: string) => ({
+      ...nodeBroadcastAnswer(hash),
+      response: { hash, error: "TEST failure" },
+    }), false],
+  ] as const)(
+    "anchorWriteOnce transitions to accepted only on a taken broadcast answer (%s)",
+    async (_label, buildAnswer, expectsAccepted) => {
+      const { adapter, raw } = await makeAdapter();
+      const rowOf = raw.getTxByHash.getMockImplementation()!;
+      let included = false;
+      raw.nodeCall.mockImplementation(async () =>
+        included ? { state: "included", blockNumber: 42 } : { state: "pending" });
+      raw.getTxByHash.mockImplementation(async (hash: string) =>
+        included ? rowOf(hash) : NO_ROW_YET);
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+      const states: string[] = [];
+
+      try {
+        const error = asAnchorError(
+          await adapter
+            .anchorWriteOnce(
+              "write-once-broadcast-acceptance",
+              { value: 1 },
+              {
+                timeoutMs: 60,
+                pollMs: 2,
+                onProgress: (receipt) => {
+                  states.push(receipt.state);
+                },
+              },
+            )
+            .catch((caught: unknown) => caught),
+        );
+
+        expect(error.code).toBe("timeout");
+        expect(states.includes("accepted")).toBe(expectsAccepted);
+        expect(states).not.toContain("failed");
+        expect(states).not.toContain("not-broadcast");
+        expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+        expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+
+        if (!expectsAccepted) {
+          const blocked = asAnchorError(
+            await adapter
+              .anchorAndWait(
+                "blocked-after-write-once-unknown",
+                { value: 2 },
+                { completion: "accepted", timeoutMs: 25, pollMs: 1 },
+              )
+              .catch((caught: unknown) => caught),
+          );
+          expect(blocked.code).toBe("timeout");
+          expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+          expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+        }
+      } finally {
+        included = true;
+      }
+    },
+  );
+
+  it.each(UNKNOWN_RESULT_200_ANSWERS.slice(0, 5))(
+    "still settles on canonical inclusion after an unknown result-200 broadcast answer (%s)",
+    async (_label, buildAnswer) => {
+      const { adapter, raw } = await makeAdapter();
+      raw.tx.broadcast.mockImplementation(async (validity: any) =>
+        buildAnswer(validity.response.data.transaction.hash));
+
+      const receipt = await adapter.anchorAndWait(
+        "included-after-unknown-200",
+        { value: 1 },
+        { completion: "included", timeoutMs: 1_000, pollMs: 1 },
+      );
+
+      expect(receipt).toMatchObject({ state: "included", completion: "included" });
+      expect(raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(raw.tx.broadcast).toHaveBeenCalledTimes(1);
+    },
+  );
 });

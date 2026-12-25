@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
+import { canonicalize } from '@kynesyslabs/dacs';
 import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
@@ -266,9 +267,49 @@ test('with less than five minutes of the permission left nothing is planned or s
   await p.call('agreementSubmit', { agreementSignature });
   assert.deepEqual([stored().signatures.agreement, w.commandSends().length > sends], [agreementSignature, true]);
 });
+// Gives a seeded purchase the saved times of a seller session: its permission, its capability, and the approval it began under.
+const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800_000 }) => {
+  const approvalSnapshot = { purchaseId: p.operationId, buyer: w.wallet.address, bindingDigest: '1'.repeat(64), originalDeadline: NOW + 1_800_000, currentDeadline: NOW + 1_800_000, expiresAt: NOW + 1_800_000, signedRev: null, approved: null };
+  w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json(?), '$.protocol.sessionCommandCapability', json(?), '$.protocol.sessionBegin', json(?)) WHERE id = ?`)
+    .run(...[{ payload: { expiresAt: permission } }, { expiresAt: session }, { scope: { expiresAt: session }, approvalSnapshot }].map((value) => JSON.stringify(value)), p.operationId);
+};
+test('no payment is approved or handed to the wallet from one minute before the seller session ends though its approval is still valid, and the purchase ends unpaid', async (t) => {
+  const TIME_RAN_OUT = 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.';
+  for (const left of [60_000, 1, 0]) for (const when of ['before the approval is asked for', 'after it was signed', 'while the handoff reads the chain', 'while the handoff reads the account number']) {
+    const why = `${left} ms left ${when}`;
+    const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-session-end'), request = { operationId: p.operationId, token: p.token }, end = NOW + 600_000;
+    seedSession(w, p, { session: end });
+    const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+    if (when === 'before the approval is asked for') {
+      w.clock = end - left;
+      await assert.rejects(ask(), { code: 'session_key_expired', message: TIME_RAN_OUT }, why);
+      assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
+    } else {
+      w.clock = end - 60_001;
+      const { challengeId, message } = await ask(), signature = w.wallet.signHex(message), value = w.chainNonce;
+      if (when === 'after it was signed') w.clock = end - left;
+      else if (when === 'while the handoff reads the account number') Object.defineProperty(w, 'chainNonce', { configurable: true, get() { w.clock = end - left; Object.defineProperty(w, 'chainNonce', { configurable: true, writable: true, value }); return value; } });
+      else standIns.commitments.get = (jobId) => { w.clock = end - left; delete standIns.commitments.get; return standIns.commitments.get(jobId); };
+      for (const refused of [await w.service.approve({ ...request, challengeId, signature }), await w.service.prepareHandoff(request)]) {
+        assert.deepEqual([refused.refused, refused.refusal, refused.payload, w.operation(p).status], ['session_key_expired', TIME_RAN_OUT, null, 'approved'], why);
+      }
+    }
+    assert.deepEqual([w.coordinates.get(p.operationId), w.sends()], [null, 0], why);
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true, why);
+    await w.handOff('TEST-after-session-end');
+  }
+});
+test('with more than a minute of the seller session left a payment is approved and handed to the wallet', async (t) => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-session-open'), request = { operationId: p.operationId, token: p.token }, end = NOW + 600_000;
+  seedSession(w, p, { session: end });
+  w.clock = end - 60_001;
+  const { challengeId, message } = await w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+  const { refused, payload } = await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) });
+  assert.deepEqual([refused, payload.content.nonce], [undefined, NUMBER]);
+});
 test('with less than five minutes of the permission left no payment is approved or handed to the wallet, and with five minutes it is', async (t) => {
   const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-expiring'), request = { operationId: p.operationId, token: p.token };
-  const leave = (ms) => w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json_object('payload', json_object('expiresAt', ?))) WHERE id = ?`).run(NOW + ms, p.operationId);
+  const leave = (ms) => seedSession(w, p, { permission: NOW + ms });
   const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
   leave(MARGIN_MS - 1);
   await assert.rejects(ask(), expiring);
@@ -280,4 +321,65 @@ test('with less than five minutes of the permission left no payment is approved 
   assert.deepEqual([refusal.refused, refusal.payload, w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], ['seller_delegation_expiring', null, 'approved', null, 0]);
   leave(MARGIN_MS);
   assert.equal((await w.service.prepareHandoff(request)).payload.content.nonce, NUMBER);
+});
+test('a payment that was handed out is read while the permission lasts, and after its end the purchase stays held, recoverable and ready for its payment', async (t) => {
+  const handedOut = async (key) => {
+    const w = await retainedLaneWorld(t, standIns), p = await w.handOff(key, { createNonce: 1 }), request = { operationId: p.operationId, token: p.token, key: p.key };
+    seedSession(w, p, { permission: NOW + 600_000 });
+    return { w, p, end: NOW + 600_000, read: () => w.service.nativePaymentLane(request), saved: () => canonicalize([w.operation(p).status, w.operation(p).state, w.coordinates.get(p.operationId)]) };
+  };
+  for (const left of [240_000, 1]) {
+    const { w, p, end, read } = await handedOut('TEST-permission-open');
+    w.clock = end - left;
+    assert.equal((await read()).record.hash, p.txHash, `${left} ms left`);
+  }
+  const MAY_BE_SENT = { code: 'session_key_expired', message: "The seller session has ended, or the wallet's permission for it. This payment was already handed out and may have been sent: do not pay again. Cancelling the purchase ends it only when the wallet's records prove that nothing was sent." };
+  for (const [when, late] of [['before the read', false], ['during the chain reads', true]]) {
+    const { w, p, end, read, saved } = await handedOut('TEST-permission-ended'), before = saved();
+    if (late) standIns.commitments.get = (jobId) => { w.clock = end; delete standIns.commitments.get; return standIns.commitments.get(jobId); };
+    else w.clock = end;
+    await assert.rejects(read(), MAY_BE_SENT, when);
+    await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), code('unresolved_payment'), when);
+    assert.deepEqual([w.operation(p).status, saved(), w.sends()], ['payment_handoff', before, 0], when);
+    // The wallet had signed and sent it after all: the purchase is not cancelled, and its payment counts once it is read.
+    await w.sendRecorded(p, { hash: OWN });
+    w.node.set(p, { hash: OWN, mode: 'pending' });
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, false, when);
+    w.node.set(p, { hash: OWN, mode: 'executed' });
+    await w.reportPortal(p, OWN).catch(() => { /* the seller of this world answers no payment command */ });
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.history(p).filter(({ type }) => type === 'settled_verified').length], ['settled_verified', OWN, 1], when);
+  }
+});
+test('no refusal of the recheck says that a payment which was handed out was not sent', async (t) => {
+  for (const [refusal, change] of [
+    ['commitment_required', (w, p) => w.db.prepare("UPDATE operations SET state = json_remove(state, '$.protocol.commitment') WHERE id = ?").run(p.operationId)],
+    ['agreement_terms_mismatch', (w, p) => w.db.prepare("UPDATE operations SET state = json_set(state, '$.protocol.agreement.terms.price.amountOs', '7') WHERE id = ?").run(p.operationId)],
+    ['commitment_unverified', () => { standIns.commitments.get = () => { delete standIns.commitments.get; return undefined; }; }],
+  ]) for (const handedOut of [true, false]) {
+    const w = await retainedLaneWorld(t, standIns), p = await w[handedOut ? 'handOff' : 'seedCommitted']('TEST-refused', { createNonce: 1 }), request = { operationId: p.operationId, token: p.token };
+    change(w, p);
+    await assert.rejects(handedOut ? w.service.nativePaymentLane({ ...request, key: p.key }) : w.service.issueApprovalChallenge({ ...request, address: w.wallet.address }), (error) => {
+      assert.equal(error.code, refusal);
+      assert.match(error.message, handedOut ? /; this payment was already handed out and may have been sent: do not pay again$/ : /; nothing was signed or sent$/);
+      return true;
+    }, `${refusal}, ${handedOut ? 'handed out' : 'not handed out'}`);
+  }
+});
+test('a recheck takes no payment from the journal of the wallet that a cancelled purchase with the same transfer could own', async (t) => {
+  for (const [why, shared, lost] of [['another purchase saved the same transfer', true], ['another purchase was handed out with the same transfer, which is no longer saved', true, true], ['a purchase was handed out with another number, which is no longer saved', false, true], ['this purchase alone saved it', false]]) {
+    const w = await retainedLaneWorld(t, standIns), earlier = await w.handOff('TEST-earlier', { createNonce: 1 });
+    w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled'); // with no record of it at the source
+    if (!shared) w.chainNonce += 1;
+    const p = await w.handOff('TEST-later', { createNonce: shared ? 1 : w.chainNonce }), saved = (one) => w.coordinates.get(one.operationId);
+    assert.equal(saved(p).expectedNonce === saved(earlier).expectedNonce, shared, why);
+    if (lost) w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(earlier.operationId);
+    await w.sendRecorded(p, { hash: OWN });
+    w.node.set(p, { hash: OWN, mode: 'executed' });
+    if (shared) {
+      await assert.rejects(w.recheck(p), code('payment_recovery_uncertain'), why);
+      assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, false, why);
+      await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), code('unresolved_payment'), why);
+    } else await w.recheck(p).catch(() => { /* the seller of this world answers no payment command */ });
+    assert.deepEqual([w.operation(p).status, saved(p).reportedTxHash, w.operation(earlier).status, saved(earlier)?.reportedTxHash ?? null], [...(shared ? ['payment_uncertain', null] : ['settled_verified', OWN]), 'cancelled', null], why);
+  }
 });

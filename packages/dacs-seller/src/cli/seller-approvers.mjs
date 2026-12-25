@@ -15,6 +15,7 @@ import { askTerminalApproval, terminalApprovalAvailable } from '../devnet-demo/t
 import { TESTNET_ADMISSION_KINDS, createTestnetListingAdmission, createTestnetListingAdmissionLog } from '../devnet-demo/testnet-listing-admission.mjs';
 import { openApprovalChannel } from './approval-channel.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE } from './config.mjs';
+import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal } from './listing-publication-record.mjs';
 
 /**
@@ -143,7 +144,8 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
     }
     admissionBound = true;
     if (mode !== 'policy') return;
-    policyInputs.testnetListingAdmission = createTestnetListingAdmission({ stage5, session, binding, observeIdentity, admissionLog });
+    policyInputs.testnetListingAdmission = createTestnetListingAdmission({ stage5, session, binding, observeIdentity, admissionLog,
+      keptBy: keptCreatesIn(dataDirectory) });
   };
   const stop = async () => {
     stopped = true;

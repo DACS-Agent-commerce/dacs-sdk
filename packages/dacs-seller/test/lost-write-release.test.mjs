@@ -117,7 +117,7 @@ test('a write that landed under its own number and is shown late is never signed
   }
 });
 
-test('a landed write frees the wallet once the node shows it included, in the status answer of older and of newer nodes', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+test('a landed write frees the wallet once the node shows it included, and not before a newer node shows its recorded result', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   // Older nodes name the block alone, some with the last checked one; newer nodes also the next block, once that has recorded the result.
   const { withoutResult: [block, checked], pending, committed } = nodeInclusionForms(1);
   for (const [form, included] of Object.entries({ block, checked, committed })) {
@@ -126,10 +126,11 @@ test('a landed write frees the wallet once the node shows it included, in the st
     assert.equal((await w.held()).write.hash, lost.hash, `${form}: the node does not show it`);
     w.control.hidden.clear();
     if (included === committed) {
-      // The write is in a block, so it holds the wallet no longer; its Listing counts once the result is recorded.
+      // The write is in a block whose result is not recorded yet, so it still holds the wallet and its Listing does not count.
       shows(pending);
-      await assert.rejects(w.publish(), { code: 'indeterminate', message: 'the result of the including block is not recorded yet' });
-      assert.deepEqual(await w.held(), { state: 'free' }, 'its result is not recorded');
+      assert.equal((await w.publish()).status, 'indeterminate', 'its result is not recorded');
+      assert.equal((await w.held()).write.hash, lost.hash, 'its result is not recorded: the write still holds the wallet');
+      assert.deepEqual([w.effects(), w.approvals(), w.programs()], [[1, 1], 1, [lost.hash]], 'its result is not recorded: nothing is asked, signed or sent');
     }
     shows(included);
     assert.equal((await w.publish()).status, 'present', form);

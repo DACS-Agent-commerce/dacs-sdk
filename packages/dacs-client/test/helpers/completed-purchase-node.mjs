@@ -11,7 +11,8 @@ const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads
 /** One deterministic RPC ledger for both wallets. Reusing an occupied nonce throws. A block's time is the first whole second of `now`
  * at or after its transaction arrived, so no block is older than what it holds. */
 export function scriptedNode({ now = () => WORLD_TIME } = {}) {
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', intercept: null };
+  // `arrivals` holds the hash of every transaction sent here, a repeated one again.
+  const node = { calls: [], broadcasts: [], confirms: [], arrivals: [], applied: new Map(), mode: 'accept', intercept: null };
   const nonces = new Map(), blocks = new Map(), bytes = new Map();
   const blockTime = () => Math.ceil(now() / 1000) * 1000;
   node.chainIdentity = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
@@ -21,6 +22,7 @@ export function scriptedNode({ now = () => WORLD_TIME } = {}) {
   node.transactionState = hash => node.applied.has(hash) ? 'applied' : 'absent';
   node.receive = text => {
     const tx = JSON.parse(text), { content, hash } = tx;
+    node.arrivals.push(hash);
     if (bytes.has(hash)) {
       assert.equal(bytes.get(hash), text);
       return;

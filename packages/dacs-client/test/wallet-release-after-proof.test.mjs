@@ -5,6 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
+import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
@@ -110,8 +111,9 @@ test('a failed payment blocks the wallet until a cancel proves its nonce unused,
   assert.equal(w.sends(), 0);
 });
 
-test('a failed payment is not cancelled and keeps the wallet blocked once the wallet nonce has moved', async (t) => {
+test('while the fork is not active a failed payment is not cancelled and keeps the wallet blocked once the wallet nonce has moved', async (t) => {
   const { w, p } = await failedPayment(t);
+  w.networkInfo = networkInfoBeforeNonceFork();
   w.chainNonce = p.expectedNonce;
   const { cancelled, operation } = await cancel(w, p);
   assert.deepEqual([cancelled, operation.status, times(w, p, 'cancel_refused')], [false, 'payment_uncertain', 1]);

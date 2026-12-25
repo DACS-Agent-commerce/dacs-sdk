@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
-/** Reads the challenge and signed node artifacts independently. Throws for incomplete or duplicate effects. */
-export function observeCompletedPurchase({ seller, node, jobId }) {
+/**
+ * Reads the challenge and signed node artifacts independently. Throws for incomplete or duplicate effects.
+ * `declinedApprovals` is how many approval challenges the buyer declined before the one it signed.
+ */
+export function observeCompletedPurchase({ seller, node, jobId }, { declinedApprovals = 0 } = {}) {
   const { events } = seller;
   const steps = ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
-    'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'nativePaymentLane', 'reportWalletResult'];
+    'agreementContextAccept', 'agreementPlan', 'agreementSubmit', ...Array(declinedApprovals + 1).fill('issueApprovalChallenge'), 'approve', 'nativePaymentLane', 'reportWalletResult'];
   assert.deepEqual(events.calls.filter(name => steps.includes(name)), steps);
   assert.equal(events.signatures.length, 5);
   const transactions = [...node.applied.values()];

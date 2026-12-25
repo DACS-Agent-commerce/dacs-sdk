@@ -22,8 +22,10 @@ const PASSIVE_LISTING_READER_AUTHORITY = 'dacs-passive-listing-reader';
  * rejects with the SR-2 adapter's `DemosSr2Error` (`writer-required`, `invalid`, or `indeterminate` with its cause, also for a node
  * on another chain), with `signal`'s reason once it is aborted, and with transport_closed after `close()`. Identity replies are limited
  * to 4 MiB, adapter replies to 1 MiB, name-index pages to 50 rows and the storage history to 2,000 rows in pages of 50 rows and 4 MiB. One 10 s deadline covers the read. Closing releases the reader.
+ *
+ * `keptBy(signedProjection, logicalAddress)` (optional) gives the adapter's `isKept` for a given `signedProjection`, from the host's journals.
  */
-export function createPassiveListingReader({ endpoint, fetchImpl } = {}) {
+export function createPassiveListingReader({ endpoint, fetchImpl, keptBy } = {}) {
   // The observer's identity reads go through the same marker check as the adapter's later reads. A missing `fetchImpl`, or
   // one that is not a function, becomes `null`, which the owner refuses (it would otherwise fall back to the global `fetch`).
   const readFetch = typeof fetchImpl === 'function'
@@ -43,7 +45,7 @@ export function createPassiveListingReader({ endpoint, fetchImpl } = {}) {
     signal?.throwIfAborted();
     owner.currentLocal();
     const { artifact, receipt, signedProjection: proven, demosEvidence, evidenceMode } = await adapter.read(logicalAddress,
-      { expectedWriter: writer, expectedArtifactKind: 'Listing', signedProjection, nativeAddress, signal });
+      { expectedWriter: writer, expectedArtifactKind: 'Listing', signedProjection, nativeAddress, signal, isKept: keptBy?.(signedProjection, logicalAddress) });
     return Object.freeze({ status: 'present', listing: artifact, receipt, signedProjection: proven, demosEvidence, evidenceMode, finality: 'not-established' });
   }
 

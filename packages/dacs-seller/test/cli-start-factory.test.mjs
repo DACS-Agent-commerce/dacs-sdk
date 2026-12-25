@@ -357,6 +357,26 @@ test('start refuses without a published Listing confirmed by chain readback', as
   assert.equal(lockPresent(world.dataDirectory), false);
 });
 
+test('start confirms the seller\'s own Listing CREATE signed over the hash alone in the activation window by the seller\'s journals, and refuses it without them', async (t) => {
+  const world = await startWorld(t, { node: { observe: ({ node }) => { node.blockOf = () => 120; } } }), { hash } = world.published.projection;
+  const activated = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 100 } }, chainId: 1337 };
+  const fetchImpl = async (url, init) => (String(init?.body).includes('getNetworkInfo') ? jsonResponse(ok(activated)) : world.node.fetch(url, init));
+  // The enrollment source comes after the Listing: its refusal ends a start that confirmed it.
+  const start = () => refusalOf(startHost(world, { fetchImpl, enrollmentSourceFactory: () => { throw new TypeError('TEST enrollment source refused'); } }));
+  assert.equal((await start()).code, 'listing_publication_unconfirmed');
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const input = { logicalAddress: world.published.logicalAddress, artifact: world.listing, artifactKind: 'Listing', writer: world.listing.seller.identity.presentedBy };
+  const rows = [['TEST/source', { hash, signedTransaction: world.published.projection }], ['demo/artifact/TEST-listing', { stage: 'verified', hash, input }]];
+  for (const [index, name] of ISSUANCE_JOURNALS.entries()) {
+    const journal = openDurableWalletJournal({ path: join(world.dataDirectory, name), mode: 'create' });
+    try { await journal.put(...rows[index]); } finally { await journal.close(); }
+  }
+  const confirmed = await start();
+  assert.notEqual(confirmed.code, 'listing_publication_unconfirmed', confirmed.message);
+  assert.equal(world.node.broadcasts.length, 0);
+  assert.equal(lockPresent(world.dataDirectory), false);
+});
+
 test('start accepts manual approval mode: the factory opens the private approval channel, a stop closes it with no approval or ledger line, and an approver that cannot be built leaves its opened channel closed', async (t) => {
   const world = await publishedWorld(t), manual = { ...world.config, sellerApproval: { mode: 'manual' } };
   writeConfig(world.dataDirectory, manual);

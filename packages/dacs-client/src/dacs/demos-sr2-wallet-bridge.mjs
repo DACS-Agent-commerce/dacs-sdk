@@ -184,7 +184,8 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false }
       if (row.stage === 'key-called') return 'called';
       if (row.requestHash !== requestHash(plan)) return 'none';
       // An earlier release may have closed this row after recording its proof but before saving the plan. For the wallet's own session the row
-      // stays its proof. A keyless host asks the host again, only with that recorded proof; a signed copy still blocks the retry.
+      // stays its proof. For a keyless source the row proves nothing by itself: it counts as none, so the host's record is asked again. With a
+      // signed copy in the journal it does not, and the retry is refused.
       if (retryUnfetched && row.stage === 'key-closed') {
         if (typeof sourceCapability.rpc === 'function') return 'closed';
         if (!await signedInJournal(plan)) return 'none';

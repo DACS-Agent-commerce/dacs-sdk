@@ -1,11 +1,12 @@
 import { fixtureApproval } from './approval-reader.mjs';
 import { channel } from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { withSeller } from './seller-stand-in.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
 
@@ -50,6 +51,17 @@ function closers() {
     if (errors.length) throw new AggregateError(errors, 'closing purchase world');
   }
   return { after, close: () => closing ??= dispose() };
+}
+
+// Copies the seller's files, private as they are. Left out are its process locks, which end with a process, and the buyer's
+// databases and earlier copies beside them.
+function copySellerFiles(from, to) {
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (/^(?:(?:buyer|wallet)\.sqlite|stopped-|holders$|seller-state\.lock)/.test(entry.name)) continue;
+    const source = join(from, entry.name), target = join(to, entry.name);
+    if (!entry.isDirectory()) copyFileSync(source, target);
+    else { mkdirSync(target, { mode: 0o700 }); copySellerFiles(source, target); }
+  }
 }
 
 function buyerWallet({ events, node, source, journal, now, after }) {
@@ -262,11 +274,26 @@ async function build(options = {}) {
     const forward = fetchAsHost();
     const sent = [];
     events.sent = sent;
+    // The seller's files and wallet journals as they were when it stopped; null while it runs. What the old host still does after
+    // that reaches neither this copy nor, because the call that stopped it throws, the node.
+    let stopped = null;
+    events.reach = point => {
+      if (stopped || events.stopAt !== point) return;
+      const copy = mkdtempSync(join(directory, 'stopped-'));
+      copySellerFiles(seller.dataDirectory, copy);
+      // A starting seller releases the job locks of a process that ended. Here the next host is in the same process, which
+      // reads as still running, so the copy is made without those rows.
+      const state = new DatabaseSync(join(copy, 'seller', 'seller-state.sqlite'));
+      try { state.exec('DELETE FROM seller_locks'); } finally { state.close(); }
+      stopped = { directory: copy, rows: seller.kept.copyRows() };
+      throw failure('seller stopped');
+    };
     const cuts = { agreementBeginAccept: 'proof', agreementDelegation: 'delegation', agreementIdentityAccept: 'bundle',
       agreementContextAccept: 'context', agreementSubmit: 'proposal' };
     const reachHost = async (url, init) => {
       const path = new URL(url).pathname;
       const route = path.split('/').pop();
+      if (stopped) throw failure('ECONNREFUSED');
       if (init.method === 'POST') {
         if (events.holdDelivery && ['reportWalletResult', 'protocolRecheck'].includes(events.step)) throw failure('seller offline');
         const body = JSON.parse(init.body);
@@ -284,6 +311,10 @@ async function build(options = {}) {
       }
       events.paths.push(path);
       const response = await forward(url.replace(sellerOrigin, host.url), init);
+      if (route === 'commands' && JSON.parse(init.body).body.route === DACS_SELLER_HTTP_PATHS.commitments && response.ok) {
+        try { events.reach('after'); } catch { /* the answer is lost below */ }
+      }
+      if (stopped) throw failure('ECONNRESET');
       if (route === 'bootstrap') events.challenge = (await response.clone().json()).sessionNonce;
       if (events.lose === events.step && init.method === 'POST') {
         delete events.lose;
@@ -313,6 +344,25 @@ async function build(options = {}) {
       expireToken() { advance += 86400001; },
       advanceTime(ms) { advance += ms; },
       withholdPayment(setting = {}) { events.withholdPayment = setting; },
+      // Stops the seller as a killed process stops: `before` it writes its commitment, `during` the write (the node has it, the
+      // seller does not know that yet) or `after` it, with the answer lost.
+      stopSeller(point) { events.stopAt = point; },
+      get sellerStopped() { return stopped !== null; },
+      // A new host over the files the stopped one left. It serves the same Listing and starts with the same wallet journals.
+      async restartSeller() {
+        assert.ok(stopped, 'the seller has not stopped');
+        await host.close();
+        assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse());
+        Object.assign(seller.resources, { opened: [], closed: [] });
+        Object.assign(events, { leaseOpened: seller.resources.opened, leaseClosed: seller.resources.closed });
+        const { directory: dataDirectory, rows } = stopped;
+        seller.kept.rows = rows;
+        host = await startSellerHost({ dataDirectory, delegatedSessions: { encryptionKey: seller.resources.encryptionKey },
+          buildCapabilities: async lease => ({ ...await seller.buildCapabilities(lease), ...options.hostChanges }) });
+        Object.assign(seller, { host, dataDirectory });
+        delete events.stopAt;
+        stopped = null;
+      },
       async nextListing(version = 2) {
         await host.close();
         assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse());
