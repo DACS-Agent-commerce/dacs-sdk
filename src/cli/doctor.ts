@@ -1,11 +1,50 @@
-import { VERSION } from "../version.js";
+import { isRecord } from "../internal/isRecord.js";
+import { DACS_STANDARD_PIN, VERSION } from "../version.js";
 import { PAY_D402_AVAILABILITY } from "../rails/index.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
+import { capture } from "../ingress/v1/bytes/capture.js";
+import type { Cause, NextStep } from "../ingress/v1/contract/types.js";
+import { profileGate } from "../ingress/v1/profile/gate.js";
+import {
+  MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_PROFILE_ID, PHASE1_PROFILE_REVISION,
+  type ModuleVersions, type Profile,
+} from "../ingress/v1/profile/policy.js";
+import {
+  TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
+} from "../wire/profile.js";
 import nodeBuildPin from "../substrate/demosNodeBuild.json" with { type: "json" };
 import { readFileSync } from "node:fs";
 
-export type DoctorStatus = "pass" | "warn" | "fail" | "skip" | "blocked";
+export type DoctorStatus = "pass" | "warn" | "fail" | "skip" | "blocked" | "unsupported";
 export type DoctorMode = "offline" | "read-only";
+
+export interface DoctorProfileRefusal {
+  readonly code: string;
+  readonly cause: Cause;
+  readonly effect: "none";
+  readonly next: NextStep;
+  readonly field?: string;
+}
+
+export interface DoctorProfileSummary {
+  readonly id: string;
+  readonly revision: string;
+  readonly standardRevision: string;
+  readonly versions: Readonly<Record<string, string>>;
+  readonly state: "candidate" | "qualified-testnet" | "refused";
+  readonly enabled: boolean;
+  readonly refusal?: DoctorProfileRefusal;
+}
+
+export interface DoctorProfileInput {
+  readonly id?: unknown;
+  readonly revision?: unknown;
+  readonly standardRevision?: unknown;
+  readonly documentVersions?: unknown;
+  readonly chainIdentity?: unknown;
+  readonly policyDigest?: unknown;
+  readonly enabled?: unknown;
+}
 
 export interface DoctorCheck {
   id: string;
@@ -21,6 +60,7 @@ export interface DoctorReport {
   sdkVersion: string;
   generatedAt: string;
   mode: DoctorMode;
+  profile: DoctorProfileSummary;
   checks: DoctorCheck[];
   exitCode: number;
 }
@@ -41,9 +81,20 @@ export interface DoctorOptions {
   adapterFactory?: (config: { rpc: string; secret?: string }) => DoctorAdapter;
   /** Fetch used for the node build read; defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
+  /** Optional local profile settings to compare against the compiled active profile. Never overrides it. */
+  profile?: DoctorProfileInput;
+  /** Optional peer profile input evaluated by the profile gate. */
+  peerProfile?: Uint8Array;
+  /** Optional pair/list of local component policy digests; any disagreement refuses with next="operator". */
+  localPolicyDigests?: readonly unknown[];
+  /** When true, asks whether the active profile may be enabled for live use; a candidate profile refuses. */
+  enable?: boolean;
+  /** Optional kind label when evaluating an ingress record kind; unread kinds report status "unsupported". */
+  profileKind?: string;
 }
 
 const RUNTIME_NODE = "runtime.node";
+const PROFILE_ACTIVE = "profile.active";
 const RPC_REACHABLE = "rpc.reachable";
 const SUBSTRATE_ADAPTER_LOAD = "substrate.adapter-load";
 const NODE_BUILD = "node.build";
@@ -53,6 +104,20 @@ const NODE_BUILD_MAX_BYTES = 4 * 1024;
 const COMMIT_SHA_SUFFIX_RE = /([0-9a-f]{40})$/i;
 /** The Node range `supportsNode` enforces; the package engines admit a wider range for installation. */
 const SUPPORTED_NODE_RANGE = "^22.22.2 || ^24.15.0";
+const SUPPORTED_PROFILE_KINDS = new Set(["profile"]);
+const PROFILE_INPUT_KEYS = new Set(["id", "revision", "standardRevision", "documentVersions", "chainIdentity", "policyDigest", "enabled"]);
+const VISIBLE_ASCII_RE = /^[!-~]{1,160}$/;
+const HEX40_RE = /^[0-9a-f]{40}$/;
+const HEX64_RE = /^[0-9a-f]{64}$/;
+const REFUSED_CHAIN_IDENTITIES = new Set([...TP1_REFUSED_CHAIN_IDENTITIES, ...TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES, ...PHASE1_POLICY.refusedChainIdentities]);
+const PROFILE_REMEDIATION: Readonly<Record<NextStep, string>> = {
+  stop: "Stop until local settings and peer profile match this SDK's active profile.",
+  "read-only": "Continue in read-only mode only; do not start a new purchase.",
+  wait: "Wait for the blocking condition to clear before retrying.",
+  "fresh-consent": "Obtain fresh consent before retrying.",
+  "new-unpaid-job": "Start a new unpaid job under the active profile.",
+  operator: "Have the operator align the local profile and policy settings with this SDK.",
+};
 
 function check(
   id: string,
@@ -171,10 +236,153 @@ function sanitizeError(err: unknown, secrets: Array<string | undefined> = []): s
 }
 
 function exitCodeFor(checks: DoctorCheck[]): number {
-  if (checks.some((c) => c.status === "fail" && c.id !== RPC_REACHABLE)) return 1;
+  if (checks.some((c) => (c.status === "fail" && c.id !== RPC_REACHABLE) || c.status === "unsupported")) return 1;
   if (checks.some((c) => c.id === RPC_REACHABLE && c.status === "fail")) return 3;
   if (checks.some((c) => c.status === "blocked")) return 5;
   return 0;
+}
+
+interface ActiveProfileDescriptor {
+  readonly id: string;
+  readonly revision: string;
+  readonly enabled: boolean;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function profileRefusal(
+  active: ActiveProfileDescriptor,
+  refusal: DoctorProfileRefusal,
+  status: "fail" | "unsupported" = "fail",
+): { readonly summary: DoctorProfileSummary; readonly check: DoctorCheck; readonly passed: boolean } {
+  const summary: DoctorProfileSummary = {
+    id: active.id, revision: active.revision, standardRevision: DACS_STANDARD_PIN,
+    versions: PHASE1_MODULE_VERSIONS, state: "refused", enabled: false, refusal,
+  };
+  const detail = `code=${refusal.code} cause=${refusal.cause} effect=none next=${refusal.next}${refusal.field ? ` field=${refusal.field}` : ""}`;
+  const data = summary as unknown as Record<string, unknown>;
+  return status === "unsupported"
+    ? { summary, check: check(PROFILE_ACTIVE, "unsupported", "Profile kind is unsupported in this release", { detail, data }), passed: false }
+    : { summary, check: check(PROFILE_ACTIVE, "fail", `Profile refused (${refusal.code})`, { detail, remediation: PROFILE_REMEDIATION[refusal.next], data }), passed: false };
+}
+
+function checkLocalProfileBlock(
+  input: unknown,
+  active: ActiveProfileDescriptor,
+  expectedPolicyDigest: string | undefined,
+): DoctorProfileRefusal | null {
+  const invalid = (field: string): DoctorProfileRefusal => ({ code: "seller_config_invalid", cause: "invalid", effect: "none", next: "stop", field });
+  const conflict = (code: string, field: string, next: NextStep = "stop"): DoctorProfileRefusal => ({ code, cause: "conflict", effect: "none", next, field });
+  if (!isPlainObject(input) || Object.keys(input).some((k) => !PROFILE_INPUT_KEYS.has(k))) return invalid("profile");
+  const get = (key: string): unknown => (Object.hasOwn(input, key) ? input[key] : undefined);
+  const strFields: readonly [string, RegExp][] = [
+    ["id", VISIBLE_ASCII_RE], ["revision", VISIBLE_ASCII_RE], ["standardRevision", HEX40_RE],
+  ];
+  for (const [key, re] of strFields) {
+    const val = get(key);
+    if (val !== undefined && (typeof val !== "string" || !re.test(val))) return invalid(`profile.${key}`);
+  }
+  const documentVersions = get("documentVersions");
+  if (documentVersions !== undefined) {
+    const ok = isPlainObject(documentVersions)
+      && Object.keys(documentVersions).length === MODULE_NAMES.length
+      && MODULE_NAMES.every((name) => Object.hasOwn(documentVersions, name) && typeof documentVersions[name] === "string" && VISIBLE_ASCII_RE.test(documentVersions[name]));
+    if (!ok) return invalid("profile.documentVersions");
+  }
+  for (const key of ["chainIdentity", "policyDigest"]) {
+    const val = get(key);
+    if (val !== undefined && (typeof val !== "string" || !HEX64_RE.test(val))) return invalid(`profile.${key}`);
+  }
+  const enabled = get("enabled");
+  if (enabled !== undefined && typeof enabled !== "boolean") return invalid("profile.enabled");
+
+  const id = get("id"), revision = get("revision"), standardRevision = get("standardRevision");
+  const chainIdentity = get("chainIdentity") as string | undefined;
+  const policyDigest = get("policyDigest") as string | undefined;
+  if (id !== undefined && id !== active.id) return conflict("profile_id_mismatch", "profile.id");
+  if (revision !== undefined && revision !== active.revision) return conflict("profile_revision_mismatch", "profile.revision");
+  if (standardRevision !== undefined && standardRevision !== DACS_STANDARD_PIN) return conflict("profile_standard_revision_mismatch", "profile.standardRevision");
+  if (documentVersions !== undefined && MODULE_NAMES.some((name) => (documentVersions as Record<string, string>)[name] !== PHASE1_MODULE_VERSIONS[name])) {
+    return conflict("profile_versions_mismatch", "profile.documentVersions");
+  }
+  if (chainIdentity !== undefined && (REFUSED_CHAIN_IDENTITIES.has(chainIdentity) || chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity)) {
+    return conflict("profile_chain_mismatch", "profile.chainIdentity");
+  }
+  if (policyDigest !== undefined && expectedPolicyDigest !== undefined && policyDigest !== expectedPolicyDigest) {
+    return conflict("profile_policy_mismatch", "profile.policyDigest", "operator");
+  }
+  if (enabled === true && !active.enabled) {
+    return { code: "profile_candidate_not_enabled", cause: "denied", effect: "none", next: "stop", field: "profile.enabled" };
+  }
+  return null;
+}
+
+export function evaluateDoctorProfile(
+  options: Pick<DoctorOptions, "profile" | "peerProfile" | "localPolicyDigests" | "enable" | "profileKind">,
+  testActiveProfile?: Readonly<{ id: string; revision: string; enabled: boolean }>,
+): { readonly summary: DoctorProfileSummary; readonly check: DoctorCheck; readonly passed: boolean } {
+  const active: ActiveProfileDescriptor = testActiveProfile ?? {
+    id: PHASE1_PROFILE_ID,
+    revision: PHASE1_PROFILE_REVISION,
+    enabled: PHASE1_POLICY.declared.some((e) => e.id === PHASE1_PROFILE_ID && e.revision === PHASE1_PROFILE_REVISION),
+  };
+
+  if (options.profileKind !== undefined && (typeof options.profileKind !== "string" || !SUPPORTED_PROFILE_KINDS.has(options.profileKind))) {
+    return profileRefusal(active, { code: "unsupported-kind", cause: "unsupported", effect: "none", next: "stop" }, "unsupported");
+  }
+
+  let expectedPolicyDigest: string | undefined;
+  if (options.localPolicyDigests !== undefined) {
+    if (!Array.isArray(options.localPolicyDigests) || !options.localPolicyDigests.every((d) => typeof d === "string" && HEX64_RE.test(d))) {
+      return profileRefusal(active, { code: "profile_policy_invalid", cause: "invalid", effect: "none", next: "operator" });
+    }
+    const digests = new Set(options.localPolicyDigests as string[]);
+    if (digests.size > 1) return profileRefusal(active, { code: "profile_policy_mismatch", cause: "conflict", effect: "none", next: "operator" });
+    if (digests.size === 1) expectedPolicyDigest = options.localPolicyDigests[0] as string;
+  }
+
+  if (options.profile !== undefined) {
+    const localRefusal = checkLocalProfileBlock(options.profile, active, expectedPolicyDigest);
+    if (localRefusal !== null) return profileRefusal(active, localRefusal);
+  }
+
+  if (options.peerProfile !== undefined) {
+    const captured = capture(options.peerProfile);
+    if (!captured.ok) {
+      return profileRefusal(active, { code: captured.error.code, cause: captured.error.cause, effect: "none", next: captured.error.next });
+    }
+    const expected: Profile = {
+      id: active.id, revision: active.revision, base: DACS_STANDARD_PIN,
+      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity,
+      pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+      modules: PHASE1_MODULE_VERSIONS as ModuleVersions,
+    };
+    const peerRes = profileGate.checkPeer(captured.value, expected);
+    if (!peerRes.ok) {
+      return profileRefusal(active, { code: peerRes.error.code, cause: peerRes.error.cause, effect: "none", next: peerRes.error.next });
+    }
+  }
+
+  if (options.enable === true && !active.enabled) {
+    return profileRefusal(active, { code: "PROFILE-CANDIDATE-NOT-ENABLED", cause: "denied", effect: "none", next: "stop" });
+  }
+
+  const summary: DoctorProfileSummary = {
+    id: active.id, revision: active.revision, standardRevision: DACS_STANDARD_PIN,
+    versions: PHASE1_MODULE_VERSIONS,
+    state: active.enabled ? "qualified-testnet" : "candidate",
+    enabled: active.enabled,
+  };
+  const label = active.enabled ? "Active profile is qualified-testnet (enabled)" : "Active profile is candidate (not enabled)";
+  return {
+    summary,
+    check: check(PROFILE_ACTIVE, active.enabled ? "pass" : "warn", label, { data: summary as unknown as Record<string, unknown> }),
+    passed: true,
+  };
 }
 
 async function defaultAdapterFactory(config: {
@@ -330,6 +538,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     }),
   );
 
+  const profileEvaluation = evaluateDoctorProfile(options);
+  checks.push(profileEvaluation.check);
+
   checks.push(
     options.walletSecret
       ? check("config.secrets", "pass", "Wallet secret was provided and redacted", {
@@ -339,75 +550,84 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   );
 
   let adapter: DoctorAdapter | null = null;
-  if (options.offline) {
-    checks.push(check(RPC_REACHABLE, "skip", "Offline mode skips RPC reachability"));
-  } else if (!options.rpc) {
-    checks.push(check(RPC_REACHABLE, "skip", "No RPC URL provided"));
+  if (!profileEvaluation.passed) {
+    const skipSummary =
+      profileEvaluation.check.status === "unsupported"
+        ? "Profile unsupported; network and wallet checks not run"
+        : "Profile refused; network and wallet checks not run";
+    checks.push(check(RPC_REACHABLE, "skip", skipSummary));
+    checks.push(check("wallet.identity", "skip", skipSummary));
   } else {
-    let made: DoctorAdapter | null = null;
-    try {
-      made = options.adapterFactory
-        ? options.adapterFactory({
-            rpc: options.rpc,
-            secret: options.walletSecret,
-          })
-        : await defaultAdapterFactory({
-            rpc: options.rpc,
-            secret: options.walletSecret,
-          });
-      checks.push(check(SUBSTRATE_ADAPTER_LOAD, "pass", "Demos adapter loaded"));
-    } catch (err) {
-      checks.push(
-        check(SUBSTRATE_ADAPTER_LOAD, "fail", "Demos adapter could not be loaded", {
-          detail: sanitizeError(err, [options.walletSecret, ...rpcSensitiveNeedles(options.rpc)]),
-          remediation: "Check the installed demosdk package and ESM compatibility.",
-        }),
-      );
-    }
-
-    if (made) {
+    if (options.offline) {
+      checks.push(check(RPC_REACHABLE, "skip", "Offline mode skips RPC reachability"));
+    } else if (!options.rpc) {
+      checks.push(check(RPC_REACHABLE, "skip", "No RPC URL provided"));
+    } else {
+      let made: DoctorAdapter | null = null;
       try {
-        await made.connect();
-        adapter = made;
-        checks.push(
-          check(RPC_REACHABLE, "pass", "Demos RPC is reachable", {
-            data: { rpc: redactRpcUrl(options.rpc) },
-          }),
-        );
+        made = options.adapterFactory
+          ? options.adapterFactory({
+              rpc: options.rpc,
+              secret: options.walletSecret,
+            })
+          : await defaultAdapterFactory({
+              rpc: options.rpc,
+              secret: options.walletSecret,
+            });
+        checks.push(check(SUBSTRATE_ADAPTER_LOAD, "pass", "Demos adapter loaded"));
       } catch (err) {
         checks.push(
-          check(RPC_REACHABLE, "fail", "Demos RPC check failed", {
+          check(SUBSTRATE_ADAPTER_LOAD, "fail", "Demos adapter could not be loaded", {
             detail: sanitizeError(err, [options.walletSecret, ...rpcSensitiveNeedles(options.rpc)]),
-            remediation: "Check the RPC URL and network reachability.",
+            remediation: "Check the installed demosdk package and ESM compatibility.",
           }),
         );
       }
+
+      if (made) {
+        try {
+          await made.connect();
+          adapter = made;
+          checks.push(
+            check(RPC_REACHABLE, "pass", "Demos RPC is reachable", {
+              data: { rpc: redactRpcUrl(options.rpc) },
+            }),
+          );
+        } catch (err) {
+          checks.push(
+            check(RPC_REACHABLE, "fail", "Demos RPC check failed", {
+              detail: sanitizeError(err, [options.walletSecret, ...rpcSensitiveNeedles(options.rpc)]),
+              remediation: "Check the RPC URL and network reachability.",
+            }),
+          );
+        }
+      }
     }
-  }
 
-  if (!options.offline && options.rpc) {
-    checks.push(
-      await nodeBuildCheck(options.rpc, options.fetchImpl ?? fetch, [
-        options.walletSecret,
-        ...rpcSensitiveNeedles(options.rpc),
-      ]),
-    );
-  }
+    if (!options.offline && options.rpc) {
+      checks.push(
+        await nodeBuildCheck(options.rpc, options.fetchImpl ?? fetch, [
+          options.walletSecret,
+          ...rpcSensitiveNeedles(options.rpc),
+        ]),
+      );
+    }
 
-  if (!options.walletSecret) {
-    checks.push(check("wallet.identity", "skip", "No wallet secret provided"));
-  } else if (options.offline) {
-    checks.push(check("wallet.identity", "skip", "Offline mode skips wallet connection"));
-  } else if (!adapter) {
-    checks.push(
-      check("wallet.identity", "skip", "Wallet identity skipped because RPC did not connect"),
-    );
-  } else {
-    checks.push(
-      check("wallet.identity", "pass", "Wallet address derived from connected adapter", {
-        data: { address: adapter.getAddress() },
-      }),
-    );
+    if (!options.walletSecret) {
+      checks.push(check("wallet.identity", "skip", "No wallet secret provided"));
+    } else if (options.offline) {
+      checks.push(check("wallet.identity", "skip", "Offline mode skips wallet connection"));
+    } else if (!adapter) {
+      checks.push(
+        check("wallet.identity", "skip", "Wallet identity skipped because RPC did not connect"),
+      );
+    } else {
+      checks.push(
+        check("wallet.identity", "pass", "Wallet address derived from connected adapter", {
+          data: { address: adapter.getAddress() },
+        }),
+      );
+    }
   }
 
   checks.push(
@@ -453,7 +673,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
   } else {
     checks.push(
       check("rail.availability", "fail", "Unknown rail selected", {
-        data: { rail: options.rail },
+        data: { code: "unknown_rail", field: "rail" },
         remediation: "Use x402, evm-erc20, or pay-d402.",
       }),
     );
@@ -470,9 +690,23 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorRepo
     sdkVersion: VERSION,
     generatedAt,
     mode: options.offline ? "offline" : "read-only",
+    profile: profileEvaluation.summary,
     checks,
     exitCode: exitCodeFor(checks),
   };
+}
+
+function formatProfileLines(profile: DoctorProfileSummary): string[] {
+  const versions = MODULE_NAMES.map((name) => `${name}:${profile.versions[name]}`).join(",");
+  const lines = [
+    `profile: ${profile.id}@${profile.revision} state=${profile.state} enabled=${profile.enabled} standard=${profile.standardRevision} versions=${versions}`,
+  ];
+  if (profile.refusal) {
+    const { code, cause, effect, next, field } = profile.refusal;
+    const fieldPart = field ? ` field=${field}` : "";
+    lines.push(`refusal: code=${code} cause=${cause} effect=${effect} next=${next}${fieldPart}`);
+  }
+  return lines;
 }
 
 export function formatDoctorText(report: DoctorReport): string {
@@ -480,6 +714,7 @@ export function formatDoctorText(report: DoctorReport): string {
     "dacs doctor",
     `mode: ${report.mode}`,
     `sdk: ${report.sdkVersion}`,
+    ...formatProfileLines(report.profile),
     ...report.checks.flatMap((c) => [
       `${c.id}: ${c.status} - ${c.summary}`,
       ...(c.detail ? [`  detail: ${c.detail}`] : []),

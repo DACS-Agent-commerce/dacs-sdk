@@ -203,6 +203,7 @@ describe("dacs bin", () => {
 
     expect(code).toBe(2);
     expect(stderr).toContain("unknown option");
+    expect(stderr).not.toContain("--wat");
   });
 
   it("returns usage error for missing option values", async () => {
@@ -247,7 +248,8 @@ describe("dacs bin", () => {
     });
 
     expect(code).toBe(2);
-    expect(stderr).toContain("DACS_DOCTOR_MISSING is not set");
+    expect(stderr).toContain("--wallet-secret-env variable is not set");
+    expect(stderr).not.toContain("DACS_DOCTOR_MISSING");
   });
 
   it("returns usage error for missing RPC env", async () => {
@@ -260,7 +262,65 @@ describe("dacs bin", () => {
     });
 
     expect(code).toBe(2);
-    expect(stderr).toContain("DACS_RPC_MISSING is not set");
+    expect(stderr).toContain("--rpc-env variable is not set");
+    expect(stderr).not.toContain("DACS_RPC_MISSING");
+  });
+
+  it("returns fixed usage errors for unreadable secret files without echoing paths", async () => {
+    const missingWallet = "/no/such/wallet-path-f00dfeed";
+    const missingRpc = "/no/such/rpc-path-f00dfeed";
+    for (const [flag, path, expected] of [
+      ["--wallet-secret-file", missingWallet, "--wallet-secret-file could not be read"],
+      ["--rpc-file", missingRpc, "--rpc-file could not be read"],
+    ] as const) {
+      let stderr = "";
+      const code = await runCli(["doctor", "--offline", flag, path], {
+        stdout: () => {},
+        stderr: (chunk) => {
+          stderr += chunk;
+        },
+      });
+      expect(code).toBe(2);
+      expect(stderr).toContain(expected);
+      expect(stderr).not.toContain(path);
+      expect(stderr).not.toContain("f00dfeed");
+      expect(stderr).not.toContain("ENOENT");
+    }
+  });
+
+  it("does not read secret files or env vars when the profile check refuses", async () => {
+    let readCalls = 0;
+    const rpcEnvName = "DACS_TRAP_RPC_ENV_F00DFEED";
+    const previous = process.env[rpcEnvName];
+    delete process.env[rpcEnvName];
+    try {
+      let stdout = "";
+      let stderr = "";
+      const code = await runCli(
+        ["doctor", "--json", "--wallet-secret-file", "/trap/secret-f00dfeed", "--rpc-env", rpcEnvName],
+        {
+          stdout: (chunk) => {
+            stdout += chunk;
+          },
+          stderr: (chunk) => {
+            stderr += chunk;
+          },
+        },
+        {
+          profile: { revision: "wrong-revision" },
+          readFile: () => {
+            readCalls += 1;
+            throw new Error("secret file should not be read");
+          },
+        },
+      );
+      expect(code).toBe(1);
+      expect(readCalls).toBe(0);
+      expect(stdout).not.toContain("f00dfeed");
+      expect(stderr).toBe("");
+    } finally {
+      if (previous !== undefined) process.env[rpcEnvName] = previous;
+    }
   });
 
   it("rejects reading both RPC and wallet secret from stdin", async () => {
