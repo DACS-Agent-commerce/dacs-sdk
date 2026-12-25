@@ -1,8 +1,11 @@
 // Child process of the seller Node wallet's crash and restart tests. It builds the wallet in DATA_DIRECTORY under the real
 // seller state lock, over the chain and approval ledger files in STATE_DIRECTORY, then acts by MODE and is killed (SIGKILL):
-//   anchor:<cut>   anchors one payment evidence inside an effect pass, killed at the cut: `signed` (the inner signature made,
-//                  nothing stored), `bound` (the adapter stored the signed bytes, the journal has not kept them), `kept` (the
-//                  journal kept them, nothing sent) or `sent` (the broadcast applied, before its answer).
+//   anchor:<cut>   anchors one payment evidence inside an effect pass, killed at the cut: `reserved` (the signer reserved, at the
+//                  planning read of the fees), `asked` (the approval written, its answer not given), `answered` (its id bound, at the
+//                  library's own fee read), `gate` (at the gate's block height read, after the pass's authority), `signed` (the inner
+//                  signature made, nothing stored), `signed-after-block` (the same, with a new block during the question), `bound` (the
+//                  adapter stored the signed bytes, the journal has not kept them), `kept` (the journal kept them, nothing sent) or
+//                  `sent` (the broadcast applied, before its answer).
 //   guarded:<n>    sends one artifact CREATE whose authorize is killed during its n-th call (1: as the approval answer returns,
 //                  2: at the signature), after writing `killed.json` with the call and the node reads so far.
 //   hold-locks     holds the signer's reservation lock and an artifact-journal lane lock, prints `ready`, and waits.
@@ -41,7 +44,11 @@ const node = replayNode(join(stateDirectory, 'chain.json')), approval = persiste
 const connection = await nodeConnection(node), lock = await acquireSellerStateLock(directory);
 let checks = 0;
 const stateLock = action === 'recovery' ? { path: lock.path, held: () => { if (++checks === Number(cut)) process.kill(process.pid, 'SIGKILL'); return lock.held(); } } : lock;
-if (mode === 'anchor:signed') await spyTransactionSignatures(mock, transaction => { writeFileSync(join(stateDirectory, 'signed.json'), JSON.stringify({ nonce: transaction.content.nonce })); return die(); });
+if (['anchor:signed', 'anchor:signed-after-block'].includes(mode)) {
+  await spyTransactionSignatures(mock, ({ content }) => { writeFileSync(join(stateDirectory, 'signed.json'), JSON.stringify({ nonce: content.nonce, height: content.reference_block })); return die(); });
+}
+if (mode === 'anchor:signed-after-block') approval.script.push(() => { node.head += 1; });
+if (mode === 'anchor:asked') approval.script.push(() => { approval.save(); return die(); });
 if (mode === 'anchor:bound') {
   const prepare = DatabaseSync.prototype.prepare;
   DatabaseSync.prototype.prepare = function prepareOrDie(sql, ...rest) {
@@ -66,7 +73,15 @@ if (action === 'qualify') {
 }
 const wallet = await createSellerNodeWallet(options);
 const world = { owner: connection.owner, wallet, node, directory, options };
-if (action === 'anchor' || action === 'qualify') await inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(evidenceInput(world)));
+// The node read at which each of these cuts dies, counted from here: the wallet is built and nothing is reserved yet.
+const readCuts = { 'anchor:reserved': ['getNetworkParameters', 1], 'anchor:answered': ['getNetworkParameters', 2], 'anchor:gate': ['getLastBlockNumber', 1] };
+let authorityRead = false;
+if (readCuts[mode]) {
+  const [message, count] = readCuts[mode];
+  let reads = 0;
+  node.reply = row => (row.body.params[0].message === message && (mode !== 'anchor:gate' || authorityRead) && ++reads === count ? die() : undefined);
+}
+if (action === 'anchor' || action === 'qualify') await inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(evidenceInput(world)), { refreshAuthority() { authorityRead = true; } });
 if (action === 'guarded') {
   const write = await preparedWrite(world);
   let calls = 0;

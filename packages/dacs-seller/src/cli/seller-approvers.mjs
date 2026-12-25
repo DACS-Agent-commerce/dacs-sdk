@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
-import { SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval, operatorClosingError } from '../devnet-demo/operator-approval.mjs';
+import { PAYMENT_EVIDENCE_CREATE_KIND, SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval, operatorClosingError } from '../devnet-demo/operator-approval.mjs';
 import { sellerRecordsPurchaseResolver } from '../devnet-demo/seller-purchase-source.mjs';
 import { askTerminalApproval, terminalApprovalAvailable } from '../devnet-demo/terminal-approval-prompt.mjs';
 import { TESTNET_ADMISSION_KINDS, createTestnetListingAdmission, createTestnetListingAdmissionLog } from '../devnet-demo/testnet-listing-admission.mjs';
@@ -30,6 +30,10 @@ export function capabilityUnavailable(capability, cause) {
 const terminalAsks = (signal) => ({ approvalHash, request, notice, operation }) => (operation
   ? askTerminalApproval({ approvalHash, request, notice, operation, signal, input: process.stdin, output: process.stderr })
   : Promise.reject(operatorClosingError('operation_closed')));
+
+// The line shown with a payment evidence's request, on the terminal and in the channel's summary. It is no part of the approved bytes.
+const HEIGHT_NOTICE = 'Only the block height is not in this approval. The wallet fills it in when it signs. Everything else stays as shown.';
+const sellerNotice = (request) => (request?.content?.kind === PAYMENT_EVIDENCE_CREATE_KIND ? HEIGHT_NOTICE : null);
 
 // The one diagnostic line a request refused by the same-job fence writes; it names no part of the request.
 const IN_FLIGHT_LINE = 'seller-testnet-admission refused: {"reason":"testnet-admission-in-flight"}\n';
@@ -96,7 +100,7 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
   // Every start opens the channel; an interactive one takes its asks on the terminal instead.
   const authorize = terminalApprovalAvailable({ input: process.stdin, output: process.stderr })
     ? terminalAsks(AbortSignal.any([manualApprovalSignal, askEnd.signal])) : (record) => channel.authorize(record);
-  const manual = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: { mode: 'manual' }, authorize, signal: manualApprovalSignal, now });
+  const manual = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: { mode: 'manual' }, authorize, sellerNotice, signal: manualApprovalSignal, now });
   const composed = composeSellerApproval({ mode, policy, manual });
   let bound = false, stopped = false, admissionBound = false;
   const gated = (member) => async (...args) => {

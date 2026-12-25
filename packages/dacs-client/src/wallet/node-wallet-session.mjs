@@ -5,30 +5,30 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { assertTp1Binding, bindTp1Profile } from '@kynesyslabs/dacs/wire';
-import { activeRig, networkIdentityRecord, rememberNetwork, selectedNodeEndpoint, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
+import { activeRig, rememberNetwork, selectedNodeEndpoint, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token } from '../dacs/tp1-authority-token.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
 import { claimForAddress } from '../signatures.mjs';
-import { observeWithDeadline, OutboundError, RESPONSE_BYTE_LIMIT, settleOnAbort } from '../util/http.mjs';
+import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
 import { createAuthorityReader } from './authority-reader.mjs';
 import { registerWalletBinding } from './journal-identity.mjs';
-import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport, createSourceObserver } from './devnet-native-transport.mjs';
+import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
+import { createNodeAuthorityCapability } from './node-authority-capability.mjs';
 import { createObservedSignatureDomain, hasTransactionHashShape, isDacsProof, namesTransactionHash, signsTransactionHash } from './node-signing-inputs.mjs';
 import { loadNodeDemos } from './node-demos-loading.mjs';
 import { createNodeObserver, withinAuthorityDeadline } from './node-observer.mjs';
 import { createPaymentEvidenceCreateAdapter } from './node-payment-evidence-adapter.mjs';
 import { assertCurrentAuthorization, isPassContext, passContext, runInPassContext } from './pass-context.mjs';
-import { createReadQueue } from './read-queue.mjs';
 import { createSignerReservations } from './signer-reservation.mjs';
 import { createKeystoreWalletOpener } from './keystore-wallet-opener.mjs';
-import { createPaidApproval, createRequestFeeLimit } from './paid-approval.mjs';
+import { createPaidApproval, createRequestFeeLimit, readSigningHead, startApprovalTimer } from './paid-approval.mjs';
 import { confirmationTransaction as projectConfirmationTransaction } from './payload-helpers.mjs';
 import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport, createSdkWalletSession, EmbeddedWalletError, normalizeMnemonic, projectPaidWrite } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 
@@ -37,9 +37,6 @@ import { createDevnetAgreementWalletTransport, createRigAgreementWalletTransport
 const NODE_WALLET_RELAY_ORIGIN = 'https://node-wallet.invalid';
 const TRANSPORT_AUTHORITY = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
 const PASSIVE_METHODS = ['getPublicAccount', 'getWriteProfile', 'isLocked', 'lock'];
-const AUTHORITY_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getNetworkInfo']);
-const AUTHORITY_READ_MAX_LIST_ENTRIES = 1024;
-const AUTHORITY_READ_CONCURRENCY = 4;
 const PAYMENT_EVIDENCE_APPROVAL_MEMBERS = ['prepare', 'open', 'reopen', 'confirm', 'settle'];
 const RPC_FAILED = 'node_wallet_rpc_failed';
 const RPC_INVALID = 'node_wallet_rpc_invalid';
@@ -174,46 +171,7 @@ export function createNodeTransportOwner({ endpoint, transportAuthority, fetchIm
 /** The fence-free, read-only observer of a node owner's connection; see `node-observer.mjs`. */
 export { createNodeObserver } from './node-observer.mjs';
 
-/** True when no array or object anywhere in `value` has more than `limit` entries; iterative, so deep or wide input cannot overflow the stack. */
-export function listsWithin(value, limit) {
-  const pending = [value];
-  while (pending.length > 0) {
-    const next = pending.pop();
-    if (next === null || typeof next !== 'object') continue;
-    const members = Object.values(next);
-    if (members.length > limit) return false;
-    for (const member of members) pending.push(member);
-  }
-  return true;
-}
-
-/**
- * Returns the session's stage-one authority capability for a node owner: `{authorityRpc(body, {signal}), claim(), context(),
- * connectionGeneration()}`, with no sign or send. `authorityRpc` sends one node read over the owner's current transport and resolves
- * the decoded reply. Only `getBlockByNumber` and `getNetworkInfo` are sent (readonly_only for anything else). It takes no connection fence,
- * journal lock or signer, so it works while an effect pass holds the fence. A reply is limited to 4 MiB before decoding (authority_reply_too_large,
- * byte-limit OutboundError as cause) and 1024 entries per array or object after (authority_list_too_large). At most four reads run at once; the rest
- * queue inside the same 10 s deadline (tp1_authority_timeout, cause kept). A caller's abort rejects with its own reason. Any other failed fetch, body
- * read or decode rejects with its original error. `claim` is read synchronously by the production reader; `connectionGeneration()` is the owner's connection id.
- * Throws TypeError for an owner the observer refuses or a `claim` that is not a function.
- */
-export function createNodeAuthorityCapability({ owner, claim } = {}) {
-  if (typeof claim !== 'function') throw new TypeError('the wallet claim reader must be a function');
-  const network = rememberNetwork();
-  const source = createSourceObserver({ record: networkIdentityRecord(), owner, timeoutMs: AUTHORITY_READ_DEADLINE_MS });
-  const runQueued = createReadQueue(AUTHORITY_READ_CONCURRENCY);
-  async function authorityRpc(body, { signal } = {}) {
-    network.assertSame();
-    const request = body?.method === 'nodeCall' && body.params?.length === 1 ? body.params[0] : undefined;
-    if (!AUTHORITY_READ_MESSAGES.includes(request?.message) && !(activeRig() && request?.message === 'getChainIdentity')) fail('readonly_only');
-    const read = { method: 'nodeCall', params: [{ message: request.message, data: request.data }] };
-    const answer = await withinAuthorityDeadline(({ signal: stop }) => runQueued(() => source.post(read, {}, { signal: stop }), stop), signal)
-      .catch((error) => (error instanceof OutboundError && error.code === RESPONSE_BYTE_LIMIT ? fail('authority_reply_too_large', error) : Promise.reject(error)));
-    if (!listsWithin(answer, AUTHORITY_READ_MAX_LIST_ENTRIES)) fail('authority_list_too_large');
-    return answer;
-  }
-  return Object.freeze({ authorityRpc, claim, context: () => { network.assertSame(); return owner.getContext(); }, connectionGeneration: () => { network.assertSame(); return owner.currentLocal().connectionId; } });
-}
+export { createNodeAuthorityCapability, listsWithin } from './node-authority-capability.mjs';
 
 /**
  * Returns the label `TP1-` plus the first 32 hex digits of `binding.recordDigest`, which is stable across restarts and connections.
@@ -324,9 +282,9 @@ const executeStageOf = body => {
  * The composition's one effect gate: `{effectPass, runInEffectPass, pass, currentPassRequestRefusal}`. A pass may carry `onRequestRefusal(error)`, which the
  * wallet's `request` awaits with the original error of a failed answer made in that pass, before it returns that answer; `currentPassRequestRefusal()` reads it
  * for the current pass. `pass({phase, signal, checkContent}, inner)` finds the current pass and, after
- * SDK preparation, awaits `qualify`, the pass's refreshAuthority and its finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
+ * SDK preparation, awaits `qualify`, the pass's refreshAuthority, at the signature of a paid write or a payment evidence its height read (`signing`), and finalStop on the pass's remaining deadline. Then, in the same synchronous run, it
  * checks the hold, the connection, the lease, the pass's synchronous checks and (when given) the final content against the fee ceiling, and invokes
- * `inner()`. A synchronous check takes `{phase}`, and at the signature also the `nonce` and `referenceBlock` of the transaction the key is asked for (`signing`, read in this same run, in which `checkContent` then compares the whole content with the message). Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
+ * `inner()`. A synchronous check takes `{phase}`, and at the signature also the `nonce` and `referenceBlock` of the transaction the key is asked for (`askedTransaction`, read in this same run, in which `checkContent` then compares the whole content with the message). Any refusal throws before `inner`; the host's local admission refusal alone is marked not sent (markNotSent), so the boundary and
  * the transport record that stage withheld, and every other refusal keeps the unknown record. With no pass the awaits are skipped, and `passRequired` (the seller's composition and the keystore
  * entry's) refuses that case `effect_pass_required`.
  * A pass may carry a `context` made by `passContext`: `runInEffectPass` runs its work in that context, which is where the native transport reads the
@@ -370,23 +328,24 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     if (clock.now() > deadline) throw late();
     return result;
   }
-  // Returns the connection generation `qualify` observed, or undefined when none is installed.
-  async function awaitSteps(pass, { phase, signal }) {
+  // Returns the connection generation `qualify` observed, or undefined when none is installed, and the chain height read for a signature that names one.
+  async function awaitSteps(pass, { phase, signal, signing }) {
     const run = (step, timeoutCode) => awaitStep(step, { deadline: pass.deadline, phase, signal, timeoutCode });
     const generation = qualify ? await run(qualify, 'deployment_unqualified') : undefined;
     await run(pass.refreshAuthority, 'tp1_authority_timeout');
+    const head = signing && await run(() => signing.readHead(), 'upstream_unavailable');
     await run(pass.finalStop, 'stop_check_timeout');
-    return generation;
+    return { generation, head };
   }
-  function admitSynchronously(pass, generation, { phase, signing, checkContent }) {
+  function admitSynchronously(pass, { generation, head }, { phase, askedTransaction, checkContent }) {
     network.assertWrite();
     if (!purchaseActionsAdmitted()) throw notAdmittedError();
     const local = owner.currentLocal();
     if (canonicalize(local) !== canonicalize(expectedLocal) || (qualify && generation !== local.connectionId)) fail('tp1_local_binding_changed');
     if (pass && !liveFence(pass.fence)) fail('effect_pass_invalid');
-    for (const check of pass?.synchronousChecks ?? []) assertSynchronousCheck(check({ phase, ...signing?.() }));
+    for (const check of pass?.synchronousChecks ?? []) assertSynchronousCheck(check({ phase, ...askedTransaction?.() }));
     if (pass) assertCurrentAuthorization(pass.context);
-    const debit = checkContent?.();
+    const debit = checkContent?.(head);
     // An approved paid write names its pass ceiling; any other pass ceiling, higher or lower, is refused.
     if (debit?.requiredCeilingOs !== undefined && debit.requiredCeilingOs !== pass?.feeCeilingOs) throw refuseGate('paid_approval_mismatch', 'the effect pass fee ceiling is not the approved one; nothing was signed');
     if (pass && debit) assertFeeWithinCeiling(debit, pass.feeCeilingOs);
@@ -398,8 +357,17 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
       const handle = scope.getStore(), current = passes.get(handle);
       if (handle === undefined && passRequired) throw refuseGate('effect_pass_required', 'an effect pass is required; nothing was signed or sent');
       if (handle !== undefined && !(current && liveFence(current.fence))) throw refuseGate('effect_pass_invalid', 'the effect pass is not registered to this composition or its fence is no longer live');
-      const generation = current ? await awaitSteps(current, request) : undefined;
-      admitSynchronously(current, generation, request);
+      const observed = current ? await awaitSteps(current, request) : {};
+      admitSynchronously(current, observed, request);
+      const { signing, content } = request;
+      if (signing?.saveKeyCall && content.type === 'storageProgram') {
+        // The write is an await, so every synchronous check runs again after it, now with the pass's deadline.
+        try {
+          await signing.saveKeyCall(content);
+          if (current && clock.now() > current.deadline) throw refuseGate('stop_check_timeout', 'the effect pass deadline passed');
+          admitSynchronously(current, observed, request);
+        } catch (error) { await signing.abandon(content); throw error; }
+      }
     } catch (error) { throw gateRefusal(error); }
     return trackNetworkWrite(network, rigSelection, () => inner());
   }
@@ -415,8 +383,12 @@ function guardedCrypto(inner, signScope, gate, approvedContent = (_content, debi
   const sign = (algorithm, message) => {
     const scope = signScope.getStore();
     if (!scope) { gate.admitWrite(); gate.admitLocal(); return inner.sign(algorithm, message); }
-    const checkContent = () => { try { return approvedContent(scope.transaction.content, checkFinalContent(scope, message, refuseForm), { hash: scope.transaction.hash, message }); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
-    return gate.pass({ phase: 'sign', signing: () => ({ nonce: scope.transaction?.content?.nonce, referenceBlock: scope.transaction?.content?.reference_block }), checkContent }, () => { keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
+    const { signing, transaction: { content } } = scope;
+    // Both read the transaction again in the gate's synchronous run: the pass's checks get its numbers, then its whole content is compared with the message.
+    const askedTransaction = () => ({ nonce: scope.transaction.content?.nonce, referenceBlock: scope.transaction.content?.reference_block });
+    const approved = head => { const { transaction } = scope, debit = approvedContent(transaction.content, checkFinalContent(scope, message, refuseForm)); return signing ? signing.checkContent(transaction.content, debit, head, { hash: transaction.hash, message }) : debit; };
+    const checkContent = head => { try { return approved(head); } catch (cause) { throw cause instanceof EmbeddedWalletError ? cause : refuseContent(cause); } };
+    return gate.pass({ phase: 'sign', askedTransaction, checkContent, signing, content }, () => { signing?.keyCallStarts(); keyCallStarts(scope.transaction.content); return inner.sign(algorithm, message); });
   };
   const wrapper = new Proxy(inner, { get(target, key) {
     if (key === 'sign') return sign;
@@ -445,7 +417,7 @@ function routeCryptoThroughAccessor(demos) {
   assertCryptoGuarded(demos);
 }
 
-function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts, refuseForm }) {
+function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boundary, pinVersion, approvedContent, keyCallStarts, refuseForm, paidSigning }) {
   const signScope = new AsyncLocalStorage(), guards = new WeakMap(), domains = createObservedSignatureDomain();
   return class NodeDemos extends Demos {
     constructor() {
@@ -458,9 +430,16 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
     // A wrapper handed back (an SDK that hides the field after assigning it reads it through this getter) is unwrapped, so the gate runs once.
     set crypto(inner) { guards.set(this, inner && guardedCrypto(guardedInner.get(inner) ?? inner, signScope, gate, approvedContent, keyCallStarts, refuseForm)); }
 
-    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content and the signed preimage matches the verified node signature domain. */
-    sign(transaction, { finalContent, signatureDomain, ...sdkOptions } = {}) {
-      return signScope.run({ transaction, finalContent, signatureDomain: domains.resolve(this, signatureDomain) }, async () => { assertCryptoGuarded(this, true); return super.sign(transaction, sdkOptions); });
+    /** Signs like the SDK, but refuses before the inner signature unless `options.finalContent(content)` accepts the finalized content and the signed preimage
+     *  matches `options.signatureDomain`, or without it the signature domain this instance last read from the node.
+     *  `options.signing` gives one call its own height read, content check and key-call check, in place of the paid approval's; the payment
+     *  evidence passes it. A write whose height was too old at the key call is signed once more from an untouched copy, for which the SDK
+     *  reads the height again. */
+    async sign(transaction, { finalContent, signatureDomain, signing = paidSigning, ...sdkOptions } = {}) {
+      const signOnce = tx => signScope.run({ transaction: tx, finalContent, signing, signatureDomain: domains.resolve(this, signatureDomain) }, async () => { assertCryptoGuarded(this, true); return super.sign(tx, sdkOptions); });
+      const untouched = signing && structuredClone(transaction);
+      try { return await signOnce(transaction); } catch (error) { if (!signing?.maySignAgain(error)) throw error; }
+      return signOnce(untouched);
     }
 
     /**
@@ -746,15 +725,17 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     const anchorJournal = Object.fromEntries(['get', 'put', 'withWalletLock'].map(name => [name, (...args) => (selectedJournal.getStore() ?? journal)[name](...args)]));
     // The keystore's paid writes are checked against the host's one-use approval at the wallet's approval step and before the inner signature.
     const requestLimit = createRequestFeeLimit({ EmbeddedWalletError });
-    const paidChecks = requirePass ? { approvedContent: (content, debit, signed) => paidApproval.signedContentCheck(content, debit, signed), paidApprovalCheck: (callback, networkInfo) => paidApproval.approvalCheck(callback, networkInfo), keyCallStarts: content => paidApproval.keyCallStarts(content), refuseForm: cause => paidApproval.refuseForm(cause) } : { approvedContent: requestLimit.signedContentCheck };
-    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts, refuseForm: paidChecks.refuseForm });
+    // `paidApproval` is made after the class that asks it, so each member looks it up when it is called.
+    const paidSigning = requirePass ? Object.freeze(Object.fromEntries(['readHead', 'checkContent', 'saveKeyCall', 'keyCallStarts', 'abandon', 'maySignAgain'].map(name => [name, (...args) => paidApproval.paidSigning[name](...args)]))) : null;
+    const paidChecks = requirePass ? { paidApprovalCheck: (callback, networkInfo) => paidApproval.approvalCheck(callback, networkInfo), keyCallStarts: content => paidApproval.keyCallStarts(content), refuseForm: cause => paidApproval.refuseForm(cause) } : { approvedContent: requestLimit.signedContentCheck };
+    const NodeDemos = nodeDemosClass(Demos, { transport, rpcUrl: transactionTransport.rpcUrl, stamps, attempts, gate, boundary: effectBoundary, pinVersion: expected.pinVersion, approvedContent: paidChecks.approvedContent, keyCallStarts: paidChecks.keyCallStarts, refuseForm: paidChecks.refuseForm, paidSigning });
     session = createSdkWalletSession({ DemosCtor: NodeDemos, approve, isDacsProof, paidApprovalCheck: paidChecks.paidApprovalCheck, transactionTransport,
       validateMnemonic, anchorJournal, relayOrigin: NODE_WALLET_RELAY_ORIGIN, bindingRelay: createBindingRelay(transport), stamp: identity => stamps.next(identity), recordCause });
     const mnemonic = decodeMnemonic(keyCopy);
     await session.importMnemonic(mnemonic);
     // Routing identity outlives signing custody, which passive wallet.lock() clears.
     if (seller) sellerAddress = session.getPublicAccount().address;
-    paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, projectPaidWrite, EmbeddedWalletError }) : null;
+    paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, clock, journal: anchorJournal, projectPaidWrite, EmbeddedWalletError }) : null;
     const walletFactory = ({ anchorJournal: selected = journal } = {}) => admitPublicFactory(() => {
       // A failed answer's original error goes to the current pass's request-refusal callback, which is awaited before the answer is returned.
       const send = async request => {
@@ -778,7 +759,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     }
     paymentEvidenceAdapter = seller ? createHeldAdapter(admission, createPaymentEvidenceCreateAdapter({ reservations, approval: paymentEvidenceApproval,
       demos: evidenceDemos, observer, journal, pins: expected, transportBinding: transport.transportBinding, clock, rpcUrl: transactionTransport.rpcUrl, isWalletLocked: () => session.isLocked(),
-      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild })) : null;
+      owner, fetchImpl, stamps, stopped, recordCause, readQualifiedBuild, readHead: () => readSigningHead(transport), approvalTimer: () => startApprovalTimer(clock) })) : null;
     const wallet = walletFactory();
     network.assertSame();
     const composition = Object.freeze({ wallet, walletFactory, ...(paidApproval ? { preparePaidWrite: (...args) => wallet.preparePaidWrite(...args), authorizePaidWrite: (...args) => wallet.authorizePaidWrite(...args) } : {}), internalCauseOf, effectPass: gate.effectPass, runInEffectPass: gate.runInEffectPass, effectBoundary,

@@ -11,6 +11,7 @@ import { nodeTransactionAnswer, signedCreateContent, unprovedReferenceBlocks } f
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
+import { createEffectHistory } from '../src/wallet/effect-history.mjs';
 import { createPurchaseService } from '../src/purchases.mjs';
 import { isUniqueViolation, openDatabase, transaction } from './helpers/purchase-integrity-database.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
@@ -30,9 +31,11 @@ function signedPayment() {
 
 /**
  * The transport over a fresh journal that holds `signed` as an accepted broadcast on its wallet's lane, and a node that answers with
- * `reads`. The test changes `reads` to change an answer.
+ * `reads`. The test changes `reads` to change an answer. With `laneOnly` there is no intent row, `rowBinding` overrides the rows'
+ * binding, and `extraRow` (`[key, value]`) is stored under the pinned binding before the lane row. With `historyOnly` there is no row, and
+ * the wallet's history holds the signed bytes.
  */
-async function paidWorld(t, signed, reads = structuredClone(recorded.reads)) {
+async function paidWorld(t, signed, reads = structuredClone(recorded.reads), { laneOnly = false, rowBinding, extraRow, historyOnly = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reference-block-'));
   const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
   t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -45,8 +48,16 @@ async function paidWorld(t, signed, reads = structuredClone(recorded.reads)) {
   } });
   const payer = signed.content.from, key = `devnet/native-transfer/${signed.hash}`;
   const { binding } = await world.capability.binding({ phase: 'bind', address: payer });
-  for (const held of [key, nativeWalletLaneKey(binding, payer)]) {
-    await journal.put(held, { hash: signed.hash, nonce: signed.content.nonce, stage: 'broadcast-accepted', signedTransaction: structuredClone(signed), networkBinding: binding });
+  const heldBinding = { ...binding, ...rowBinding };
+  if (extraRow) await journal.put(extraRow[0], { ...extraRow[1], networkBinding: binding });
+  for (const held of historyOnly ? [] : [...(laneOnly ? [] : [key]), nativeWalletLaneKey(heldBinding, payer)]) {
+    await journal.put(held, { hash: signed.hash, nonce: signed.content.nonce, stage: 'broadcast-accepted', signedTransaction: structuredClone(signed),
+      networkBinding: heldBinding });
+  }
+  if (historyOnly) {
+    const text = JSON.stringify(signed);
+    await createEffectHistory({ journal }).append({ lane: nativeWalletLaneKey(binding, payer), artifactHash: sha(text), passId: 'p1', state: 'signed', operationId: 'TEST-lease',
+      pinVersion: binding.pinVersion, bytes: Buffer.from(text).toString('base64') });
   }
   asked.length = 0;
   return { reads, asked, sent: world.sent, capability: world.capability, row: () => journal.get(key),
@@ -205,6 +216,25 @@ for (const [name, past] of [['A-1', -1], ['A', 0], ['A+49', 49], ['A+50', 50], [
     bound.reads.getTxByHash.signature = forms.domain;
     assert.equal((await bound.readback()).disposition, 'included', 'signed in the chain-bound form');
   });
+
+  test(`a payment only the wallet's history holds is read in the form of its own signature in block ${name}`, async (t) => {
+    const { hash, content, forms } = paymentOfNewSender(), block = recorded.reads.getTxByHash.blockNumber, signatureDomain = { activated: true, activationHeight: block - past };
+    const readOf = async (signature, served) => {
+      const reads = structuredClone(recorded.reads);
+      reads.getTxByHash = nodeTransactionAnswer({ hash, content, signature: served }, { blockNumber: block });
+      reads.getBlockByNumber.content.ordered_transactions = [hash];
+      Object.assign(reads.getNetworkInfo, { chainId: 1, forks: { ...reads.getNetworkInfo.forks, signatureDomain } });
+      const world = await paidWorld(t, { hash, content, signature }, reads, { historyOnly: true });
+      assert.deepEqual([await world.row(), await world.pending()], [undefined, null], 'no row holds the payment');
+      const answer = await world.capability.chainReader().observeRetainedTransfer({ from: content.from, payload: { content } }).then(({ sourceDisposition }) => sourceDisposition, ({ code }) => code);
+      assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'nothing is signed or sent');
+      return answer;
+    };
+    assert.equal(await readOf(forms.hash, forms.hash), 'included', 'signed over the hash alone');
+    assert.equal(await readOf(forms.hash, forms['another chain']), 'readback_unverified', 'served over another chain id');
+    assert.equal(await readOf(forms.domain, forms.domain), past < 0 ? 'readback_unverified' : 'included', 'signed in the chain-bound form');
+    if (past >= 0) assert.equal(await readOf(forms.domain, forms.hash), 'readback_unverified', 'signed in the chain-bound form, served over the hash alone');
+  });
 }
 
 test('a payment stays retained when the signature domain cannot be read', async (t) => {
@@ -339,6 +369,42 @@ test('a purchase keeps its payment as sent when an answer that is not proved cal
     assert.deepEqual(purchase.kept(), failed);
     assert.equal((await world.pending()).hash, signed.hash);
     assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+  }
+});
+
+test('a purchase whose signed payment only the lane row holds acts on an answer that calls it failed or invalid only when that answer is of the signed bytes', async (t) => {
+  const signed = signedPayment(), { content } = recorded.reads.getTxByHash, { from_ed25519_address: payer, ...noPayer } = content, [method, call] = content.data;
+  const sent = { status: 'broadcast_reported', hash: signed.hash, verified: false, usedNumber: false }, failed = { ...sent, status: 'payment_uncertain' };
+  const unproved = {
+    'failed, with the payer and no block in attrs': { status: 'failed', attrs: {} }, 'failed, with the payer and another nonce': { status: 'failed', content: { ...content, nonce: '2' } },
+    'failed, without a payer': { status: 'failed', content: noPayer }, 'failed, with a malformed payer': { status: 'failed', content: { ...content, from_ed25519_address: 'TEST' } },
+    'failed, with another payer': { status: 'failed', content: { ...content, from_ed25519_address: content.to } },
+    'placed in its block, with the payer, and no transfer': { content: { ...content, data: [method, { ...call, nativeOperation: 'TEST' }] } },
+    'placed in its block, without a payer, and no transfer': { content: { ...noPayer, data: [method, { ...call, nativeOperation: 'TEST' }] } },
+  };
+  assert.equal(payer, signed.content.from);
+  const world = await paidWorld(t, signed, undefined, { laneOnly: true, extraRow: ['devnet/non-lane/test', { hash: signed.hash }] }), served = world.reads.getTxByHash, purchase = sentPurchase(t, world, signed);
+  assert.equal(await world.row(), undefined, 'no intent row');
+  for (const [name, change] of Object.entries(unproved)) {
+    world.reads.getTxByHash = { ...served, ...change };
+    assert.equal(await purchase.verify(), 'chain_unavailable', name);
+    assert.deepEqual(purchase.kept(), sent, name);
+    assert.equal((await world.pending()).hash, signed.hash, `${name}: the wallet still waits for it`);
+  }
+  world.reads.getTxByHash = { ...served, status: 'failed' };
+  assert.equal(await purchase.verify(), 'execution_failed', 'a proved failure is reported');
+  assert.deepEqual(purchase.kept(), failed);
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+
+  // This source cannot read a row of another pin version, network or chain identity back, so those rows decide nothing about the answer.
+  for (const [name, rowBinding] of [
+    ['another pin version', { pinVersion: 'TEST-earlier-pin' }],
+    ['another network', { network: 'devnet' }],
+    ['another chain identity', { chainIdentity: 'a'.repeat(64) }],
+  ]) {
+    const other = await paidWorld(t, signed, undefined, { laneOnly: true, rowBinding }), otherPurchase = sentPurchase(t, other, signed);
+    other.reads.getTxByHash = { ...served, status: 'failed' };
+    assert.equal(await otherPurchase.verify(), 'execution_failed', `a lane row of ${name}`);
   }
 });
 

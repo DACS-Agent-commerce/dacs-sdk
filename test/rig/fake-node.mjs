@@ -15,7 +15,7 @@ export const operatorPin = operator.publicKey.export({ format: 'jwk' }).x;
 export async function fakeNode(t, origins = {}, { enrollmentKey, generate = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
   const chain = { chainId: 7, genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
-  const nodeVersion = { version: 'test build', commit: sha256Hex('commit').slice(0, 40), dirty: false };
+  const nodeVersion = { version: '0.9.8', commit: sha256Hex('commit').slice(0, 40), dirty: false };
   const info = { chainId: 7, nodeVersion, forks: { signatureDomain: { activated: true, activationHeight: 0 } } };
   const block = (number, previousHash) => ({
     number, id: number + 1, status: 'confirmed', hash: sha256Hex('block ' + number), proposer: null, next_proposer: null,

@@ -16,8 +16,9 @@ const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs')
 const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 
-const ACTIVE_INFO = () => ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-const INACTIVE_INFO = () => ok({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1 });
+const nodeVersion = { version: '0.9.8' };
+const ACTIVE_INFO = () => ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion });
+const INACTIVE_INFO = () => ok({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion });
 
 function attachNetworkInfoControl(w) {
   const reads = readableNode(w.node, w.session.transport.pins.chainIdentity);

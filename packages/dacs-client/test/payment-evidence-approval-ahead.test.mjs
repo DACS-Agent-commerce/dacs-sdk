@@ -11,6 +11,9 @@ import { installNoEgress } from './helpers/no-egress.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { signerReservationKey } from '../src/wallet/signer-reservation.mjs';
 
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { PAID_APPROVAL_MS } = await import('../src/wallet/paid-approval.mjs');
+
 const egress = installNoEgress();
 test.after(() => egress.restore());
 
@@ -68,7 +71,7 @@ const movesAfterApproval = {
   'signer nonce': { textMoves: true, feeForm: 'string', move: w => { w.node.nonce += 1; } },
   'network fee': { textMoves: true, feeForm: 'string', move: w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 2, rpcFee: 0, additionalFee: 0 }) : undefined); } },
   'denomination fork': { textMoves: false, feeForm: 'number', move: w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkInfo'
-    ? answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1 }) : undefined); } },
+    ? answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } }) : undefined); } },
 };
 for (const [change, { textMoves, feeForm, move }] of Object.entries(movesAfterApproval)) {
   test(`a ${change} that moves between the approval and the pass refuses approval_mismatch inside the pass before the inner signature, with nothing signed or sent, the authorization released and the next approval asked again`, async t => {
@@ -87,6 +90,177 @@ for (const [change, { textMoves, feeForm, move }] of Object.entries(movesAfterAp
     assert.equal(typeof content.transaction_fee.network_fee, feeForm, 'the signed fee has the form the chain now reads');
   });
 }
+
+// Key calls inside `sign`, confirmations and broadcasts.
+const countsOf = w => [w.signsInsideSign, w.node.confirms.length, w.node.broadcasts.length];
+const NONE = [0, 0, 0], ONE_SEND = [1, 1, 1];
+// The reads of one try: the library's height read, then the gate's.
+const READS_PER_TRY = 2;
+const KNOWN_RULES = [['0.9.8', null], ['1.0.0-rc.33', false], ['1.0.0-rc.33', true]];
+const send = (w, signed) => inPass(w, () => w.adapter.broadcast(signed));
+// One question without a height, one send at `height`, and no row of a paid write's key call.
+async function assertSentOnceAt(w, height, label) {
+  assert.deepEqual([countsOf(w), w.node.broadcasts[0]?.content.reference_block], [ONE_SEND, height], label);
+  assert.equal(w.approval.prepared.length, 1, `${label}: one question`);
+  assert.equal('referenceBlock' in w.approval.prepared[0].content, false, `${label}: the request has no height`);
+  assert.deepEqual((await w.journal().entries()).filter(([key]) => key.startsWith('sr2/wallet/')), [], `${label}: no key-call row`);
+}
+
+test('a new block between the approval and the signature sends the evidence once', async t => {
+  for (const manual of [false, true]) {
+    const w = await replayWorld(t, { approval: recordingApproval({ manual }) }), input = evidenceInput(w);
+    // The node counts its height answers only while a hook is set.
+    w.node.afterHeadRead = () => {};
+    const { approval: hold } = await w.adapter.approveAhead(input), readsBefore = w.node.headReads;
+    w.node.head = 2;
+    assert.deepEqual(await send(w, await signWith(w, input, hold)), { status: 'accepted', txHash: w.node.broadcasts[0].hash });
+    await assertSentOnceAt(w, 2, `manual ${manual}`);
+    assert.deepEqual([readsBefore, w.node.headReads], [0, READS_PER_TRY], 'the question reads no height, the signature makes one try, and the send reads none');
+  }
+  // With no hold the ledger answers inside the pass, and the block comes with its answer.
+  const w = await replayWorld(t), input = evidenceInput(w);
+  w.approval.script.push(() => { w.node.head = 2; });
+  await send(w, await signWith(w, input));
+  await assertSentOnceAt(w, 2, 'no hold');
+});
+
+test('ten new blocks between the approval and the signature send the evidence once', async t => {
+  for (const [version, room10] of KNOWN_RULES) {
+    const w = await replayWorld(t), input = evidenceInput(w);
+    Object.assign(w.node, { version, room10 });
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    for (let block = 0; block < 10; block += 1) {
+      w.node.head += 1;
+      assert.equal(hold.revision(), hold.approvalHash, 'a block does not end the approval');
+    }
+    await send(w, await signWith(w, input, hold));
+    await assertSentOnceAt(w, 11, `${version}, room 10 ${room10}`);
+  }
+});
+
+const changesWithABlock = {
+  'the signer nonce': w => { w.node.nonce += 1; },
+  'the network fee': w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 2, rpcFee: 0, additionalFee: 0 }) : undefined); },
+  'the RPC fee': w => { w.node.intercept = row => (row.body?.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee: 1, rpcFee: 1, additionalFee: 0 }) : undefined); },
+  'the denomination fork': movesAfterApproval['denomination fork'].move,
+  'the input': (w, input) => ({ ...input, artifact: { TEST: 'changed-evidence' } }),
+};
+test('one changed value after the approval refuses and needs a new approval', async t => {
+  for (const [name, change] of Object.entries(changesWithABlock)) {
+    const w = await adapterWorld(t), input = evidenceInput(w);
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    w.node.head += 1;
+    const asked = change(w, input) ?? input;
+    await assert.rejects(signWith(w, asked, hold), { code: 'approval_mismatch' }, name);
+    assert.deepEqual([countsOf(w), w.innerSigns.length], [NONE, 0], name);
+    await assertRetired(w, name); assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], `${name}: released once`);
+    const { approval: again } = await w.adapter.approveAhead(asked);
+    assert.equal(w.approval.prepared.length, 2, `${name}: the ledger is asked again`);
+    await signWith(w, asked, again);
+    assert.deepEqual(countsOf(w), [1, 0, 0], `${name}: the new approval signs once`);
+  }
+});
+
+test('a height that is not surely accepted at the key call is read again once and then refused', async t => {
+  const rows = [
+    ['room 1, one block between the reads', false, count => (count === 1 ? 1 : 0), { sent: 11, tries: 2 }], ['room 1, a block after every read', false, () => 1, { tries: 2 }],
+    ['room 10, five behind', true, count => (count === 1 ? 5 : 0), { sent: 10, tries: 1 }], ['room 10, six behind', true, count => (count === 1 ? 6 : 0), { sent: 16, tries: 2 }],
+    ['room 1, a height above the one read at the key', false, count => (count === 1 ? -1 : 0), { sent: 9, tries: 2 }],
+    // The node's rule is read again after the approval, and that later rule decides.
+    ['room 10 when approved and room 1 when signed, one block between the reads', true, count => (count === 1 ? 1 : 0), { sent: 11, tries: 2, room10AtSignature: false }],
+  ];
+  for (const [name, room10, blocks, { sent, tries, room10AtSignature = room10 }] of rows) {
+    const w = await replayWorld(t), input = evidenceInput(w);
+    Object.assign(w.node, { version: '1.0.0-rc.33', room10, head: 10 });
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    w.node.room10 = room10AtSignature;
+    w.node.afterHeadRead = count => { w.node.head += blocks(count); };
+    if (sent === undefined) {
+      await assert.rejects(signWith(w, input, hold), { code: 'paid_approval_height', message: /not surely accepted by the node/ }, name);
+      assert.deepEqual([countsOf(w), w.innerSigns.length], [NONE, 0], name);
+      await assertRetired(w, name); assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], `${name}: released once`);
+    } else {
+      await send(w, await signWith(w, input, hold));
+      await assertSentOnceAt(w, sent, name);
+    }
+    assert.equal(w.node.headReads, tries * READS_PER_TRY, `${name}: reads`);
+  }
+});
+
+const MINUTE = 60 * 1000, HOUR = 60 * MINUTE;
+// The session's two clocks, moved by `by(wall, steady)` from their start; a value that is no number is given as it is.
+function movedClocks(w) {
+  const at = { wall: T0, steady: 1_000 };
+  Object.assign(w.clock, { now: () => at.wall, monotonicNow: () => at.steady });
+  const moved = (start, value) => (Number.isFinite(value) ? start + value : value);
+  return (wall, steady) => { at.wall = moved(T0, wall); at.steady = moved(1_000, steady); };
+}
+test('an evidence approval ends exactly at its time limit on either clock', async t => {
+  const rows = [
+    ['one millisecond left on both', [PAID_APPROVAL_MS - 1, PAID_APPROVAL_MS - 1], false], ['the wall clock at the end', [PAID_APPROVAL_MS, 0], true], ['the steady clock at the end', [0, PAID_APPROVAL_MS], true],
+    ['the wall clock set back an hour', [-HOUR, PAID_APPROVAL_MS], true], ['the wall clock set back in time', [-HOUR, 1], false], ['a machine that slept', [PAID_APPROVAL_MS, 1], true],
+    ['a wall clock without a number', [NaN, 1], true], ['a steady clock without a number', [1, undefined], true],
+    ['an answer after nine minutes, one millisecond left', [PAID_APPROVAL_MS - 1, PAID_APPROVAL_MS - 1], false, 9 * MINUTE], ['an answer after nine minutes, at the end', [PAID_APPROVAL_MS, PAID_APPROVAL_MS], true, 9 * MINUTE],
+  ];
+  for (const [name, [wall, steady], ended, answerAfter = 0] of rows) {
+    const w = await replayWorld(t), input = evidenceInput(w), move = movedClocks(w);
+    w.approval.script.push(() => { move(answerAfter, answerAfter); });
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    w.node.head += 1;
+    if (!ended) {
+      move(wall, steady);
+      await send(w, await signWith(w, input, hold));
+      await assertSentOnceAt(w, 2, name);
+      continue;
+    }
+    const pass = await openPass(w);
+    move(wall, steady);
+    assert.equal(hold.revision(), null, `${name}: the hold is not current`);
+    await assert.rejects(pass.run(() => w.adapter.signCreate(input, { approval: hold })), { code: 'approval_required' }, name);
+    assert.deepEqual([countsOf(w), w.innerSigns.length], [NONE, 0], name);
+    // Released with the clocks as they are at the end. The ledger here is a double; the seller's own test of a wall clock that is
+    // still behind (node-wallet-approval.test.mjs) runs over the real one.
+    assert.deepEqual(await hold.release(), { released: true }, name); assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID], `${name}: released once`);
+    await assertRetired(w, name);
+    if (![wall, steady].every(Number.isFinite)) move(HOUR, HOUR); // a new approval needs two readable clocks
+    await signWith(w, input, (await w.adapter.approveAhead(input)).approval);
+    assert.deepEqual([w.approval.prepared.length, countsOf(w)], [2, [1, 0, 0]], `${name}: the signer is free for a new approval`);
+  }
+  // The time ends during the gate's height read, the last read before the key.
+  const w = await adapterWorld(t), input = evidenceInput(w), move = movedClocks(w), { approval: hold } = await w.adapter.approveAhead(input);
+  w.node.afterHeadRead = count => { if (count === READS_PER_TRY) move(0, PAID_APPROVAL_MS); };
+  await assert.rejects(signWith(w, input, hold), { code: 'approval_required' });
+  assert.deepEqual([w.node.headReads, countsOf(w), w.innerSigns.length], [READS_PER_TRY, NONE, 0], 'the end during the last read');
+  await assertRetired(w, 'the end during the last read'); assert.deepEqual(releasedIds(w), [FIRST_LEDGER_ID]);
+  // Bytes that are already signed are not under the limit.
+  const kept = await replayWorld(t), moveKept = movedClocks(kept), signed = await inPass(kept, () => kept.adapter.signCreate(evidenceInput(kept)));
+  const { approval: sendHold } = await kept.adapter.approveSendAhead(signed);
+  moveKept(PAID_APPROVAL_MS, PAID_APPROVAL_MS);
+  assert.equal(sendHold.revision(), sendHold.approvalHash, 'the send hold is still current');
+  assert.deepEqual(await (await openPass(kept)).run(() => kept.adapter.broadcast(signed, { approval: sendHold })), { status: 'accepted', txHash: signed.txHash });
+  await assertSentOnceAt(kept, 1, 'a send hold after the limit');
+});
+
+const cutsAfterABlock = {
+  'a stop': { code: 'approval_required', cut: (w, hold, flag) => { flag.on = true; } },
+  'a ledger withdrawal': { code: 'approval_required', cut: w => { void w.approval.settle(w.approval.bindingOf(FIRST_LEDGER_ID), 'released', 'TEST-operator'); } },
+  'an operator withdrawal': { manual: true, code: 'approval_required', cut: (w, hold) => { w.approval.withdraw(hold.requestText); } },
+  'a wallet lock': { code: 'locked', cut: w => { w.session.wallet.lock(); } },
+};
+test('a stop, a withdrawal or a lock after a new block still refuses', async t => {
+  for (const [name, { manual = false, code, cut }] of Object.entries(cutsAfterABlock)) for (const when of ['before the pass', "during the gate's height read"]) {
+    const label = `${name} ${when}`, flag = { on: false }, w = await adapterWorld(t, { stopped: () => flag.on, approval: recordingApproval({ manual }) }), input = evidenceInput(w);
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    w.node.head += 1;
+    if (when === 'before the pass') cut(w, hold, flag);
+    else w.node.afterHeadRead = count => { if (count === READS_PER_TRY) cut(w, hold, flag); };
+    await assert.rejects(signWith(w, input, hold), { code }, label);
+    assert.deepEqual([countsOf(w), w.innerSigns.length], [NONE, 0], label);
+    if (when === 'before the pass') assert.deepEqual(await hold.release(), { released: true }, label);
+    else assert.equal(w.node.headReads, READS_PER_TRY, `${label}: no second try`);
+    await assertRetired(w, label);
+  }
+});
 
 const unusedApprovals = {
   'a refused approval': {

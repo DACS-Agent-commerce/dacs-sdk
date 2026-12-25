@@ -2,10 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
-import { mnemonicBytes } from './helpers/tp1-node-fixture.mjs';
+import { mnemonicBytes, networkInfo, scriptedNode } from './helpers/tp1-node-fixture.mjs';
 const names = ["a fresh child with no NODE_OPTIONS, loaders or helper imports constructs the source node-wallet entry, imports a generated valid mnemonic, completes an offline native-send and storage-CREATE control, and writes nothing to stdout or stderr, also when preparation fails or answers malformed", "a fresh child speaking a JSON-RPC line protocol on stdout answers a request, makes an offline native send, then answers a second request; every stdout line parses as a frame"];
 const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs',import.meta.url),'utf8');
-const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode('),fixture.indexOf('export async function world')).replace('export ','');
+// The child's node by name: each function's own source text, scriptedNode and the networkInfo it calls.
+const nodeSource = [networkInfo,scriptedNode].map(String).join('\n');
 const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json',import.meta.url),'utf8');
 const agreementSource = fixture.slice(fixture.indexOf('export async function agreementRequest')).replace('export ','').replace("'../../src/dacs/wallet-transactions.mjs'",JSON.stringify(new URL('../src/dacs/wallet-transactions.mjs',import.meta.url).href));
 const source = `

@@ -4,6 +4,7 @@ import { cpSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { copyWithAdmission, installPackedPair, lockMissingEntries, sdkDir } from './helpers/packed-install.mjs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
+import { networkInfo, scriptedNode } from './helpers/tp1-node-fixture.mjs';
 
 let installed;
 const cleanups = [];
@@ -41,8 +42,8 @@ test('the packed client, dacs-node and core installed outside the checkout with 
 test('the packed client subpath exposes the held createDevnetDeliveryTransport; while held, active rpc and recovery reject profile_not_admitted with node calls 0; missing admission or wrong SettlementEvidence or Deliverable policy and authority refuses before any write; the broad private source path remains unexported', t => {
   // The held state is the packed client re-held: a copy whose purchase hold constant is 'held'.
   const held = installPackedPair(t, { clientDir: copyWithAdmission(t, 'held'), installedDependencyGraph: true });
-  const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
+  // The child's node by name: each function's own source text, scriptedNode and the networkInfo it calls.
+  const nodeSource = [networkInfo, scriptedNode].map(String).join('\n');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';
     import {writeFileSync} from 'node:fs';
@@ -99,8 +100,8 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
   const { app } = installed;
   for (const name of ['purchase-admission-hook.mjs', 'purchase-admission-double.mjs']) cpSync(new URL('./helpers/' + name, import.meta.url), join(app, name));
   cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
-  const fixture = readFileSync(new URL('./helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const nodeSource = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
+  // The child's node by name: each function's own source text, scriptedNode and the networkInfo it calls.
+  const nodeSource = [networkInfo, scriptedNode].map(String).join('\n');
   const recordedReads = readFileSync(new URL('./helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   const child = runFreshChild(t, `
     import assert from 'node:assert/strict';

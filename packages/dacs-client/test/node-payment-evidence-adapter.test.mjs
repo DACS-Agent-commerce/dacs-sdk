@@ -18,6 +18,7 @@ const { recordingApproval } = await import('./helpers/payment-evidence-approval-
 const { installNoEgress } = await import('./helpers/no-egress.mjs');
 const { rpcEnvelope, storageWriteConfirmationMatches } = await import('../src/devnet-demo/storage-write-recovery.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { loadNodeDemos } = await import('../src/wallet/node-demos-loading.mjs');
 const { createSignerReservations, signerReservationKey } = await import('../src/wallet/signer-reservation.mjs');
 const { spawnJournalChild } = await import('./helpers/journal-child-process.mjs');
 
@@ -136,8 +137,8 @@ test("the approval request is stored before prepare, the returned id before the 
   const [request] = w.approval.prepared, { requestText } = w.approval.entries[0], content = JSON.parse(signed.signedTransaction).content;
   assert.equal(requestText, JSON.stringify(request), 'the kit compares the exact text unchanged');
   assert.equal(request.content.exactCreate, JSON.stringify(content.data[1]), 'the exact CREATE is shown');
-  assert.equal(request.content.referenceBlock, 1);
-  assert.equal(content.reference_block, 1);
+  assert.equal('referenceBlock' in request.content, false, 'the request has no height');
+  assert.equal(content.reference_block, 1, 'the signed CREATE has its own');
   assert.deepEqual([request.content.wallet, request.content.nonce, request.content.timestamp, request.content.debit.totalOs], [content.from, signed.nonce, content.timestamp, FULL_DEBIT_OS]);
   assert.deepEqual([snapshots.atPrepare.approvalIntent, snapshots.atPrepare.approvalId], [requestText, null], 'the request text is stored before prepare returns');
   assert.deepEqual([snapshots.atSign.approvalId, snapshots.atSign.signed], ['TEST-ledger-1', null], 'the returned id is bound before signing');
@@ -217,22 +218,158 @@ test("a failed store of the signed bytes returns nothing: a read-back that prove
   assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
 });
 
-test('a malformed reference block cannot reach payment-evidence approval', async t => {
+test('a malformed block height at the gate signs nothing and releases the approval', async t => {
   const w = await adapterWorld(t);
-  for (const height of [-1, 0.5, '1', null, Number.MAX_SAFE_INTEGER + 1]) {
-    sdkMessage(w, 'getLastBlockNumber', () => answerWith(height));
-    const code = height > Number.MAX_SAFE_INTEGER ? 'NUMBER-OUTSIDE-DACS-MAGNITUDE' : 'node_reply_invalid';
-    await assert.rejects(signIn(w, evidenceInput(w)), { code });
-    assert.equal((await recordOf(w)).active, null);
+  // The library reads a good height first, and the gate gets the malformed one.
+  for (const height of [-1, 0.5, '1', null]) {
+    let reads = 0;
+    sdkMessage(w, 'getLastBlockNumber', () => (++reads === 2 ? answerWith(height) : undefined));
+    await assert.rejects(signIn(w, evidenceInput(w)), { code: 'upstream_unavailable' }, String(height));
+    assert.equal(reads, 2, `${height}: no second try`);
+    assert.equal((await recordOf(w)).active, null); assert.equal(releasedIds(w).length, w.approval.prepared.length);
   }
-  assert.deepEqual(w.approval.prepared, []);
+  // Malformed from the first read on: the library refuses it before the gate reads, and the transport a number JSON cannot carry exactly.
+  const byLibrary = /the node returned no valid block height/, unsafe = Number.MAX_SAFE_INTEGER + 1;
+  for (const height of [-1, 0.5, '1', null, unsafe]) {
+    let reads = 0;
+    sdkMessage(w, 'getLastBlockNumber', () => { reads += 1; return answerWith(height); });
+    await assert.rejects(signIn(w, evidenceInput(w)), height === unsafe ? { code: 'node_wallet_rpc_failed' } : byLibrary, String(height));
+    assert.equal(reads, 1, `${height}: no second try`);
+    assert.equal((await recordOf(w)).active, null); assert.equal(releasedIds(w).length, w.approval.prepared.length);
+  }
   assert.equal(w.innerSigns.length, 0);
   assertNothingSent(w);
 });
 
-test("a block, fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
+// Key calls inside `sign`, confirmations and broadcasts.
+const countsOf = w => [w.signsInsideSign, w.node.confirms.length, w.node.broadcasts.length];
+const NONE = [0, 0, 0], ONE_SEND = [1, 1, 1];
+const withOperation = (content, change) => ({ ...content, data: [content.data[0], { ...content.data[1], ...change }] });
+const withMetadata = (content, change) => withOperation(content, { metadata: { ...content.data[1].metadata, ...change } });
+const changedMembers = {
+  to: content => ({ ...content, to: `stor-${'0'.repeat(40)}` }),
+  from: content => ({ ...content, from: `0x${'2'.repeat(64)}` }),
+  from_ed25519_address: content => ({ ...content, from_ed25519_address: `0x${'2'.repeat(64)}` }),
+  amount: content => ({ ...content, amount: '1' }),
+  type: content => ({ ...content, type: 'native' }),
+  'a stored byte': content => withOperation(content, { data: { ...content.data[1].data, TEST: 'changed' } }),
+  'the content hash': content => withMetadata(content, { contentHash: '0'.repeat(64) }),
+  'the envelope hash': content => withMetadata(content, { envelopeHash: '0'.repeat(64) }),
+  nonce: content => ({ ...content, nonce: content.nonce + 1 }),
+  timestamp: content => ({ ...content, timestamp: content.timestamp + 1 }),
+  transaction_fee: content => ({ ...content, transaction_fee: { ...content.transaction_fee, network_fee: '2000000000' } }),
+  gcr_edits: content => ({ ...content, gcr_edits: [{ ...content.gcr_edits[0], amount: '2000000000' }, ...content.gcr_edits.slice(1)] }),
+  network: content => ({ ...content, network: 'TEST-other-network' }),
+  chainIdentity: content => ({ ...content, chainIdentity: '0'.repeat(64) }),
+  'an extra member': content => ({ ...content, custom_charges: { burn: 1 } }),
+  'a missing height': content => Object.fromEntries(Object.entries(content).filter(([name]) => name !== 'reference_block')),
+  'a height that is text': content => ({ ...content, reference_block: '1' }),
+  'a negative height': content => ({ ...content, reference_block: -1 }),
+};
+test('the finalized content may differ from the approved one in its height only', async t => {
+  const w = await adapterWorld(t), sign = w.nodeDemosPrototype.sign;
+  let change = null, planned = null, accepted = null;
+  t.mock.method(w.nodeDemosPrototype, 'sign', function signChanged(transaction, options) {
+    assert.equal(Object.hasOwn(transaction.content, 'reference_block'), false, 'the library alone gives the height');
+    planned = options.finalContent;
+    return Reflect.apply(sign, this, [transaction, { ...options, finalContent: content => (accepted = planned(change(content))) }]);
+  });
+  for (const [name, changed] of Object.entries(changedMembers)) {
+    change = content => { const next = changed(content); assert.notDeepEqual(next, content, `${name} changes the content`); return next; };
+    await assert.rejects(signIn(w, evidenceInput(w)), { code: 'payload_mismatch' }, name);
+    assert.deepEqual([accepted, w.innerSigns.length], [null, 0], name); assertNothingSent(w);
+    assert.equal((await recordOf(w)).active, null, name); assert.equal(releasedIds(w).length, w.approval.prepared.length, `${name}: the approval is released`);
+  }
+  // Another height is no change of what was approved; the gate alone judges it.
+  const debit = { totalDebitOs: FULL_DEBIT_OS, feeDebitOs: FULL_DEBIT_OS };
+  change = content => {
+    for (const height of [0, 2, Number.MAX_SAFE_INTEGER]) assert.deepEqual(planned({ ...content, reference_block: height }), debit, String(height));
+    return content;
+  };
+  await signIn(w, evidenceInput(w));
+  assert.deepEqual([accepted, w.innerSigns.length], [debit, 1]);
+});
+
+test('the evidence height is compared with the source the library signs with', async t => {
+  for (const reportedHeight of [4, 6, 5000]) for (const [version, room10] of [['0.9.8', null], ['1.0.0-rc.33', false], ['1.0.0-rc.33', true]]) {
+    const label = `${version}, room 10 ${room10}, reported ${reportedHeight}`, w = await replayWorld(t), input = evidenceInput(w);
+    // The node counts its height answers only while a hook is set.
+    Object.assign(w.node, { version, room10, reportedHeight, head: 5, afterHeadRead: () => {} });
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    assert.equal(w.node.headReads, 0, `${label}: no height read before the question`);
+    const signed = await signIn(w, input, { approval: hold });
+    assert.equal(w.node.headReads, 2, `${label}: the library's read and one of the gate`);
+    await broadcastIn(w, signed);
+    assert.deepEqual([countsOf(w), w.node.broadcasts[0].content.reference_block], [ONE_SEND, 5], label);
+    assert.equal(w.node.headReads, 2, `${label}: a send reads no height`);
+  }
+});
+
+test('a node with an unknown height rule is refused before anyone is asked', async t => {
+  const unknown = [{ version: '1.0.0-rc.34' }, { version: undefined }, { version: '0.9.8', room10: true }, { version: '1.0.0-rc.33', room10: null }];
+  for (const rule of unknown) {
+    const label = JSON.stringify(rule), w = await adapterWorld(t), input = evidenceInput(w);
+    Object.assign(w.node, rule);
+    for (const ask of [() => w.adapter.approveAhead(input), () => signIn(w, input)]) {
+      await assert.rejects(ask(), { code: 'node_window_unknown' }, label);
+      assert.equal((await recordOf(w)).active, null, `${label}: no open reservation`);
+    }
+    assert.deepEqual([w.approval.prepared, w.approval.settlements, countsOf(w), w.innerSigns.length], [[], [], NONE, 0], label);
+    // Known when the question was asked, unknown at the read before the signature.
+    Object.assign(w.node, { version: '0.9.8', room10: null });
+    const { approval: hold } = await w.adapter.approveAhead(input);
+    Object.assign(w.node, rule);
+    await assert.rejects(signIn(w, input, { approval: hold }), { code: 'node_window_unknown' }, label);
+    assert.deepEqual([countsOf(w), w.innerSigns.length, releasedIds(w), (await recordOf(w)).active], [NONE, 0, ['TEST-ledger-1'], null], label);
+  }
+});
+
+test('one evidence approval makes one key call even when the library asks twice', async t => {
+  const { Demos } = await loadNodeDemos(), sign = Demos.prototype.sign;
+  for (const ahead of [false, true]) {
+    const w = await adapterWorld(t), input = evidenceInput(w), heights = [];
+    const options = ahead ? { approval: (await w.adapter.approveAhead(input)).approval } : undefined;
+    const twice = t.mock.method(Demos.prototype, 'sign', async function signsTwice(transaction, sdkOptions) {
+      const unsigned = structuredClone(transaction), signed = structuredClone(await Reflect.apply(sign, this, [transaction, sdkOptions]));
+      heights.push(transaction.content.reference_block);
+      w.node.head += 1;
+      Object.assign(transaction, unsigned);
+      try { await Reflect.apply(sign, this, [transaction, sdkOptions]); } finally { heights.push(transaction.content.reference_block); }
+      return signed;
+    });
+    await assert.rejects(signIn(w, input, options), { code: 'approval_required' }, `ahead ${ahead}`);
+    twice.mock.restore();
+    assert.deepEqual([heights, countsOf(w), w.innerSigns.length], [[1, 2], [1, 0, 0], 1], `ahead ${ahead}: the second height reaches no key`);
+    assert.deepEqual([(await recordOf(w)).active, releasedIds(w)], [null, ['TEST-ledger-1']], `ahead ${ahead}`);
+  }
+});
+
+test('an ended attempt never reaches the key', async t => {
+  for (const ahead of [false, true]) for (const blocks of [0, 1]) {
+    const label = `ahead ${ahead}, ${blocks} new blocks`, w = await adapterWorld(t), input = evidenceInput(w), stop = new AbortController();
+    const approval = ahead ? (await w.adapter.approveAhead(input)).approval : undefined;
+    let answer, reads = 0;
+    const answered = new Promise(resolve => { answer = resolve; });
+    sdkMessage(w, 'getLastBlockNumber', async () => { if (++reads === 2) { stop.abort(new Error('TEST-deadline')); await answered; } });
+    // The pass stays open while the read is answered, so only the ended attempt stands before the key.
+    await (await openPass(w)).run(async () => {
+      await assert.rejects(w.adapter.signCreate(input, { signal: stop.signal, approval }), error => causeChain(error).some(link => /TEST-deadline/.test(link.message)), label);
+      assert.deepEqual([(await recordOf(w)).active, releasedIds(w)], [null, ['TEST-ledger-1']], `${label}: retired`);
+      w.node.head += blocks;
+      answer();
+      await assert.rejects(w.nodeDemosPrototype.sign.mock.calls.at(-1).result, { code: blocks === 0 || ahead ? 'approval_required' : 'paid_approval_height' }, label);
+    });
+    assert.deepEqual([reads, w.innerSigns.length, countsOf(w)], [2, 0, NONE], `${label}: no key call and no second try`);
+    w.node.intercept = null;
+    assert.equal((await signIn(w, input)).nonce, FIRST_NONCE);
+    assert.deepEqual([w.approval.prepared.length, countsOf(w)], [2, [1, 0, 0]], `${label}: the next approval signs once`);
+  }
+});
+
+test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
+  const preForkInfo = { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, nodeVersion: { version: '0.9.8' } };
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
-    ['getNetworkInfo', { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }], ['getLastBlockNumber', 2]]) {
+    ['getNetworkInfo', preForkInfo]]) {
     const w = await adapterWorld(t); let reads = 0;
     sdkMessage(w, message, () => (++reads > 1 ? answerWith(answer) : undefined));
     await assert.rejects(signIn(w, evidenceInput(w)), error => codes(error).includes('payload_mismatch'), message);
@@ -241,12 +378,12 @@ test("a block, fee, storage-edit or denomination change at a barrier inside the 
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
   const preFork = await adapterWorld(t);
-  sdkMessage(preFork, 'getNetworkInfo', () => answerWith({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } } }));
+  sdkMessage(preFork, 'getNetworkInfo', () => answerWith(preForkInfo));
   const signed = await signIn(preFork, evidenceInput(preFork));
   assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
   t.mock.method(w.nodeDemosPrototype, 'sign', async function captureSign(rawTx, options) {
-    assert.equal(rawTx.content.reference_block, 1, 'the planned transaction already contains the approved height');
+    assert.equal(Object.hasOwn(rawTx.content, 'reference_block'), false, 'the planned transaction has no height');
     const result = await Reflect.apply(original, this, [rawTx, options]);
     captured.push({ finalContent: options.finalContent, content: result.content });
     return result;
@@ -1327,7 +1464,7 @@ test("a broadcast that reaches its send while another holder has the signer lock
 
 const withoutMembers = (record, ...names) => Object.fromEntries(Object.entries(record).filter(([key]) => !names.includes(key)));
 const APPROVAL_CONTENT_KEYS = ['kind', 'action', 'artifactKind', 'jobId', 'owner', 'wallet', 'logicalAddress', 'storageAddress', 'programName', 'contentHash', 'envelopeHash',
-  'exactCreate', 'nonce', 'timestamp', 'referenceBlock', 'network', 'chainIdentity', 'debit'];
+  'exactCreate', 'nonce', 'timestamp', 'network', 'chainIdentity', 'debit'];
 
 test("the payment-evidence CREATE metadata carries the session's networkBinding", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w), binding = w.session.transport.transportBinding;
@@ -1401,6 +1538,24 @@ test("a retained pre-change plan is replayed byte for byte", async t => {
   assert.equal(w.signsInsideSign, signaturesBefore, 'nothing was signed again');
   assert.equal(w.approval.prepared.length, preparedBefore, 'no new plan was asked for');
   assert.equal((await recordOf(w)).active.signed.projectionText, legacyText, 'the reservation still holds the retained bytes');
+});
+
+test('kept bytes without a usable block height are not covered by their approval and are not sent', async t => {
+  const heights = { 'the kept height': [undefined, true], 'no height': [null, false], 'a height that is text': ['1', false], 'a negative height': [-1, false], 'a broken height': [0.5, false] };
+  for (const [name, [height, sent]] of Object.entries(heights)) {
+    const w = await replayWorld(t), current = await signIn(w, evidenceInput(w)), wallet = await signingWallet(w);
+    const [[key, record]] = (await w.journal().entries()).filter(([entry]) => entry.startsWith(RECORD_KEY_PREFIX));
+    const { reference_block: signedHeight, ...rest } = JSON.parse(current.signedTransaction).content;
+    const content = height === null ? rest : { ...rest, reference_block: height ?? signedHeight }, txHash = sha(JSON.stringify(content));
+    const kept = JSON.stringify({ hash: txHash, content, signature: { type: 'ed25519', data: `0x${wallet.signBytes(Buffer.from(txHash)).toString('hex')}` } });
+    await w.journal().put(key, { ...record, revision: record.revision + 1, active: { ...record.active, signed: { ...record.active.signed, txHash, projectionText: kept } } });
+    await w.restart();
+    const sending = broadcastIn(w, { signedTransaction: kept, txHash });
+    if (sent) assert.deepEqual(await sending, { status: 'accepted', txHash }, name);
+    else await assert.rejects(sending, error => error.code === 'approval_required' && error.cause?.code === 'approval_mismatch', name);
+    assert.deepEqual([w.node.confirms.length, w.node.broadcasts.length], sent ? [1, 1] : [0, 0], name);
+    assert.equal((await recordOf(w)).active.signed.projectionText, kept, `${name}: the reservation still holds the kept bytes`);
+  }
 });
 
 test("the payment-evidence readback admits a node that omits network and chain identity and refuses one that changes them", async t => {

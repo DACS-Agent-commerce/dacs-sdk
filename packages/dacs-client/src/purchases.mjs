@@ -76,6 +76,7 @@ const MAX_TRANSFER_IDENTIFIER_LENGTH = 66; // 32-byte hex, optionally prefixed w
 const MAX_CHAIN_READ_TIMEOUT_MS = 60000;
 const PASSIVE_STAGES = new Set(['anchor', 'payment']);
 const PASSIVE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'stage', 'signal', 'timeoutMs']);
+const SETTLE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'signal']);
 function errorText(error) {
   let text = 'chain reader failed';
   try {
@@ -122,8 +123,8 @@ export const OBSERVATION_LIMITS = Object.freeze({
 export const BLOCKS_PURCHASE = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'publication_handoff'];
 // An uncertain publication no longer blocks handoff, but still reserves its old nonce.
 const SUPERSESSION_STATES = [...BLOCKS_PURCHASE, 'publication_uncertain'];
-// The statuses of a payment handed out and not yet settled. protocolRecheck recovers a native one from them, with the source it
-// records for a pointer it attaches; a purchase of any other kind is only read back in them.
+// The statuses of a payment handed out and not yet settled. protocolRecheck and settleRetainedPayment recover a native one from them,
+// with the source they record for a pointer they attach; a purchase of any other kind is only read back in them.
 const RECOVERABLE = new Set(['payment_handoff', 'payment_uncertain', 'broadcast_reported']);
 const RECOVERED_SOURCE = 'retained-native-journal';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; nothing was written or sent`);
@@ -1296,6 +1297,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const passiveNotFound = () => new OperationError('not_found', 'purchase not found for this account');
+  // A request with only `keys` as members, then its two ids, then its signal. The answer is its `timeoutMs`, which counts only as
+  // an own enumerable value.
+  function assertPassiveRequest(request, keys) {
+    if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !keys.has(key))) throw new TypeError('passive_request_invalid');
+    const timeoutMs = Object.getOwnPropertyDescriptor(request, 'timeoutMs');
+    if (timeoutMs ? (!Object.hasOwn(timeoutMs, 'value') || !timeoutMs.enumerable) : 'timeoutMs' in request) throw new TypeError('passive_request_invalid');
+    const { accountId, operationId, signal } = request;
+    if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId) throw passiveNotFound();
+    if (signal !== undefined && !(signal instanceof AbortSignal)) throw new TypeError('passive_request_invalid');
+    return timeoutMs?.value;
+  }
   // The purchase a passive stage read answers for, with no chain read: `accounts` is this package's local account for `accountId`, whose
   // one wallet is the purchase's buyer wallet, and the protocol's buyer access holds (its refusal propagates). Else not_found.
   function passiveOwner(accountId, operationId) {
@@ -1319,28 +1331,54 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return amount.status === 'readable' && amount.amountOs === amountOs;
   }
 
-  // The included transfer `hash`, read passively, when its canonical body is the wallet's confirmed transaction at `nonce`, in
-  // the observed block, paying the observed payee and amount; null otherwise.
-  async function passiveSlotTransfer(hash, { wallet, nonce, allowUnretained, signal }) {
+  // The included transfer `hash`, read passively or given as `observation`, when its canonical body is the wallet's confirmed
+  // transaction at `nonce`, in the observed block, paying the observed payee and amount; null otherwise.
+  async function passiveSlotTransfer(hash, { wallet, nonce, allowUnretained, signal, observation }) {
     signal.throwIfAborted();
-    const seen = transferObservationRecord(await chain.observePassiveTransfer(hash, { signal, allowUnretained }), hash);
+    const seen = transferObservationRecord(observation ?? await chain.observePassiveTransfer(hash, { signal, allowUnretained }), hash);
     if (seen.status !== 'included') return null;
     signal.throwIfAborted();
     const body = await chain.getTransaction(hash, { signal });
     return slotBodyAgrees(body, seen, { hash, wallet, nonce }) && same(body.content.to, seen.payee) && slotBodyAmountAgrees(body.content, seen.amountOs) ? seen : null;
   }
 
-  // The payment stage's decisive answer, or null. `verified` needs the reported transfer itself (a native payment also its retained signed
-  // transfer); `unused` needs account nonce-slot proof that another confirmed transaction took the reserved nonce, never this payment.
-  async function passivePaymentRead(operation, { signal }) {
+  // The canonical text of the purchase's rows, for the comparison after a read, and of its retained native proof (`proof`, null without one).
+  function retainedRows(accountId, operationId) {
+    let proof = null;
+    try {
+      proof = readRetainedNativeLaneProof({ approvalFor: (id) => approvalFor.get(id), ops, coordinates, assertBuyerAccess: protocol?.assertBuyerAccess, accountId, id: operationId, statuses: [...RECOVERABLE] }).snapshot;
+    } catch { /* no approved handoff whose every record holds: there is no proof */ }
+    return { proof, snapshot: canonicalize({ operation: ops.get(accountId, operationId) ?? null, coords: coordinates.get(operationId) ?? null, proof }) };
+  }
+
+  // The payment stage's decisive answer, or null. `verified` needs this purchase's own transfer: the exact signed one the wallet's journal
+  // kept for its saved payload, or the reported one (a native payment also its retained signed transfer). The first needs the retained
+  // `proof` or a settlement from that journal. `unused` needs account nonce-slot proof that another confirmed transaction took the
+  // reserved nonce, never this payment.
+  async function passivePaymentRead(operation, { signal }, proof) {
     const t = operation.terms, coords = coordinates.get(operation.id), wallet = t.buyer.wallet;
     if (!coords || !same(coords.from, wallet) || !same(coords.target, t.seller.payee) || coords.amountOs !== t.price.amountOs || coords.network !== t.network) return null;
     const { chainIdentity } = await assertBoundDomain(operation, { signal });
     signal.throwIfAborted();
-    if (typeof chain.observePassiveTransfer !== 'function') return null;
     const nonce = coords.expectedNonce, pays = (seen) => same(seen.payee, t.seller.payee) && seen.amountOs === t.price.amountOs;
-    if (coords.reportedTxHash) {
-      const hash = canonicalHash(coords.reportedTxHash), native = usesNativeAgreementPayment(operation);
+    const native = usesNativeAgreementPayment(operation), saved = coords.reportedTxHash ? canonicalHash(coords.reportedTxHash) : null;
+    const recovered = native && saved !== null && attachSource(ops.history(operation.id), saved) === RECOVERED_SOURCE;
+    const unsettled = operation.status !== 'settled_verified';
+    // Asked by the saved payload, never by a hash: while the proof holds, or for the hash this purchase settled from the same journal.
+    if (native && typeof chain.observeRetainedTransfer === 'function'
+      && ((proof !== null && (saved === null || recovered)) || (!unsettled && Boolean(coords.verifiedAt) && recovered))) {
+      let observation = null;
+      try { observation = await chain.observeRetainedTransfer({ from: coords.from, payload: coords.payload }, { signal }); } catch { signal.throwIfAborted(); }
+      if (observation?.status === 'included') {
+        const hash = canonicalHash(observation.txHash);
+        const seen = saved === null || saved === hash ? await passiveSlotTransfer(hash, { wallet, nonce, signal, observation }) : null;
+        if (seen && pays(seen) && seen.sourceDisposition === 'included') return { status: 'verified', evidence: { txHash: hash, nonce, chainIdentity } };
+      }
+    }
+    if (typeof chain.observePassiveTransfer !== 'function') return null;
+    // An unsettled hash recovered from the journal counts only through the read above, which compares the whole saved payload.
+    if (saved !== null && !(unsettled && recovered)) {
+      const hash = saved;
       const seen = await passiveSlotTransfer(hash, { wallet, nonce, allowUnretained: !native, signal });
       const disposed = Object.hasOwn(seen ?? {}, 'sourceDisposition') ? seen.sourceDisposition === 'included' : !native;
       if (seen && pays(seen) && disposed) return { status: 'verified', evidence: { txHash: hash, nonce, chainIdentity } };
@@ -1369,27 +1407,50 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // service's `chainReadTimeoutMs`); it writes and sends nothing. A held and a passive-only service answer unavailable after
   // authentication with no chain read; so does any read failure, deadline, abort, hold landing or retained row change during the reads.
   async function verifyDealPassive(request) {
-    if (!request || typeof request !== 'object' || Array.isArray(request) || Object.keys(request).some((key) => !PASSIVE_REQUEST_KEYS.has(key))) throw new TypeError('passive_request_invalid');
-    const timeoutDescriptor = Object.getOwnPropertyDescriptor(request, 'timeoutMs');
-    if (timeoutDescriptor ? (!Object.hasOwn(timeoutDescriptor, 'value') || !timeoutDescriptor.enumerable) : 'timeoutMs' in request) throw new TypeError('passive_request_invalid');
-    const timeoutMs = timeoutDescriptor?.value;
+    const timeoutMs = assertPassiveRequest(request, PASSIVE_REQUEST_KEYS);
     const { accountId, operationId, stage, signal } = request;
-    if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId) throw passiveNotFound();
-    if (!PASSIVE_STAGES.has(stage) || (signal !== undefined && !(signal instanceof AbortSignal))
+    if (!PASSIVE_STAGES.has(stage)
       || (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_CHAIN_READ_TIMEOUT_MS))) throw new TypeError('passive_request_invalid');
     const operation = passiveOwner(accountId, operationId);
     const unavailable = Object.freeze({ status: 'unavailable', stage, operationId });
     if (diagnostic()) return unavailable;
-    const readRows = () => ({ snapshot: canonicalize({ operation: ops.get(accountId, operationId) ?? null, coords: coordinates.get(operationId) ?? null }) });
+    const readRows = () => retainedRows(accountId, operationId);
     try {
       const before = readRows();
-      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead : passivePaymentRead)(operation, options), { timeoutMs: timeoutMs ?? chainReadTimeoutMs, signal });
+      const answer = await raceWithDeadline((options) => (stage === 'anchor' ? passiveAnchorRead(operation, options) : passivePaymentRead(operation, options, before.proof)), { timeoutMs: timeoutMs ?? chainReadTimeoutMs, signal });
       if (!answer || diagnostic()) return unavailable;
       assertRetainedProofUnchanged(readRows, before);
       return Object.freeze({ status: answer.status, stage, operationId, evidence: Object.freeze(answer.evidence) });
     } catch {
       return unavailable;
     }
+  }
+
+  // Settles a native payment that left the wallet before the process stopped, only on the passive read's `verified` for this purchase
+  // while its retained proof holds. It signs and sends nothing, asks the seller nothing and does not continue the seller's work. The
+  // proven hash is saved first, with every row read again under the payer's lane lock; the settlement's own read then decides. A stop
+  // between the two saves leaves the proven hash, and the next call finishes it.
+  async function settleRetainedPayment(request) {
+    assertPurchaseOpen();
+    assertPassiveRequest(request, SETTLE_REQUEST_KEYS);
+    const { accountId, operationId, signal } = request;
+    const operation = passiveOwner(accountId, operationId);
+    if (operation.status === 'settled_verified') return verifySettlement(operation);
+    const readRows = () => retainedRows(accountId, operationId), before = readRows();
+    let answer = null;
+    if (before.proof !== null) {
+      try { answer = await raceWithDeadline((options) => passivePaymentRead(operation, options, before.proof), { timeoutMs: chainReadTimeoutMs, signal }); } catch { /* a read that fails, is aborted or runs out of time proves nothing */ }
+    }
+    if (answer?.status !== 'verified') return { operation, verification: { outcome: 'chain_unavailable' } };
+    const { txHash } = answer.evidence;
+    const reported = await protocol.withNativePaymentLane(operation, () => transaction(db, () => {
+      assertPurchaseOpen();
+      assertRetainedProofUnchanged(readRows, before);
+      const current = ops.get(accountId, operationId);
+      if (!coordinates.get(operationId).reportedTxHash && !coordinates.reportHash(operationId, txHash)) throw new OperationError('hash_conflict', 'a different transaction already occupies this purchase');
+      return ['payment_handoff', 'payment_uncertain'].includes(current.status) ? move(current, 'broadcast_reported', { txHash, source: RECOVERED_SOURCE }) : current;
+    }));
+    return verifySettlement(reported);
   }
 
   // The chain reader's bounded observation of `hash` and, unless that already leaves the transaction open, the node's body of it.
@@ -2062,7 +2123,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const service = {
-    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
+    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
     agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, agreementPlan,
     planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };

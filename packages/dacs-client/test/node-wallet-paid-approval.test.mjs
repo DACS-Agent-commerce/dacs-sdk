@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { agreementRequest, ok, scriptedNode, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
+import { agreementRequest, networkInfo, ok, scriptedNode, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import { agreementConfiguration, agreementInput, readableNode, reply as jsonReply, SECOND_JOB } from './helpers/agreement-bridge-world.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
@@ -20,7 +20,7 @@ const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transact
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { passContext, runInPassContext } = await import('../src/wallet/pass-context.mjs');
 const { createPaidSendAuthorizer } = await import('../src/host/paid-send-authorizer.mjs');
-const { createPaidApproval } = await import('../src/wallet/paid-approval.mjs');
+const { createPaidApproval, PAID_APPROVAL_MS, startApprovalTimer } = await import('../src/wallet/paid-approval.mjs');
 const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { bindRequestFeeCeiling } = await import('../src/wallet/signed-write-fees.mjs');
 const { createDevnetAgreementWalletTransport, EmbeddedWalletError, projectPaidWrite } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
@@ -34,13 +34,13 @@ const FEE = Object.freeze({ feeCeilingOs: '50000000000' });
 const DEBIT_NOTE = 'Everything this transaction commits to taking from this wallet: the seller amount, the SDK gas edit and the node fees. The wallet does not send if the signed or node-confirmed transaction differs.';
 const CREATE_NOTE = 'Complete debit: storage fee, SDK gas, network fee, RPC fee and zero additional fee. Exact CREATE bytes, signed fields and every edit are checked before one broadcast.';
 const SENDING = 'Signed in this page, validated by the node, then broadcast exactly once. Never retried automatically; the server confirms the result from its own chain readback.';
-const KEYSTORE_ONLY = (nonceSource) => ({ nonceSource, observedNonce: 1, referenceBlock: 1, feeCeilingOs: '50000000000' });
+const KEYSTORE_ONLY = (nonceSource) => ({ nonceSource, observedNonce: 1, feeCeilingOs: '50000000000' });
 const hasCode = code => error => { assert.equal(error?.code, code, error?.stack); return true; };
 
 /** The scripted node answers that the denomination fork is not active yet. */
 function preFork(node) {
   node.intercept = row => (row.body?.params?.[0]?.message === 'getNetworkInfo'
-    ? new Response(JSON.stringify(ok({ forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, chainId: 1 })), { headers: { 'content-type': 'application/json' } }) : null);
+    ? Response.json(networkInfo(node, { osDenomination: { activated: false } })) : null);
   return node;
 }
 const demRequest = () => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: SENDER, to: PAYEE, amountOs: '2000000000', nonce: 1, timestamp: T0, encoding: 'dem-number' })] });
@@ -88,7 +88,7 @@ function createVector(request, postFork) {
       edit('balance', 'remove', SENDER, wire(postFork, '1000000000', 1)), edit('nonce', 'add', SENDER, 1)] };
 }
 
-// The approval request, in the provider's member order; the keystore preview adds its four members at the end of the content.
+// The approval request, in the provider's member order; the keystore preview adds its three members at the end of the content.
 const nativeApproval = (connectionId, extra = {}) => ({ method: 'sendTransaction', address: SENDER,
   purpose: `Send 2.5 DEM from this embedded wallet to ${PAYEE}. Total debit 4.5 DEM: the amount, the SDK's 1 DEM gas and the node fees (explicit independently supplied transport pin; single node, not finality).`,
   content: { action: 'native DEM transfer', from: SENDER, to: PAYEE, amountOs: '2500000000', amountDem: '2.5', nonce: 1,
@@ -169,14 +169,16 @@ test('native and CREATE previews match independent complete approval-content vec
   w.clock.advance(1000);
   const later = await w.session.preparePaidWrite(w.request(), FEE);
   assert.equal(canonicalize(later.content), canonicalize(first.content));
-  assert.doesNotMatch(JSON.stringify([first, later]), /observedAt|expiresAt|block-zero-hash|confirmed-block-one-predecessor/);
+  // The time an approval ends stands beside both projections, never inside them.
+  assert.equal(later.expiresAt - first.expiresAt, 1000);
+  assert.doesNotMatch(JSON.stringify([first, later].map(({ content, signedContent }) => [content, signedContent])), /observedAt|expiresAt|referenceBlock|block-zero-hash|confirmed-block-one-predecessor/);
   assert.equal('source' in first.content.content.networkBinding, false);
   const createRequest = await agreementRequest(w), create = await w.session.preparePaidWrite(createRequest, FEE);
   assert.deepEqual(create.content, createApproval(createRequest, declaration, KEYSTORE_ONLY('anchor-plan-plus-chain')));
   assert.equal(create.content.content.networkBinding.source, 'devnet-agreement-transport/v1', 'the static declaration keeps its source');
   // Deeply frozen public data; the handle is an empty frozen object; a caller's later change reaches neither projection.
   for (const preview of [first, create]) {
-    assert.deepEqual(Object.keys(preview).sort(), ['content', 'prepared', 'signedContent']);
+    assert.deepEqual(Object.keys(preview).sort(), ['content', 'expiresAt', 'prepared', 'signedContent']);
     assert.ok(isDeeplyFrozen(preview));
     assert.deepEqual([Reflect.ownKeys(preview.prepared), Object.getPrototypeOf(preview.prepared)], [[], Object.prototype]);
   }
@@ -231,9 +233,9 @@ test('unqualified or non-testnet bindings refuse preview without a handle key ca
   const native = w.request(), create = await agreementRequest(w), observed = await w.session.transport.observeBinding();
   const before = await snapshot(w);
   const relayOrigin = 'https://node-wallet.invalid', transactionTransport = createDevnetAgreementWalletTransport(w.session.transport.profile(relayOrigin), { relayOrigin });
-  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 } };
+  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: networkInfo(scriptedNode()).response };
   const seen = { keyCalls: 0 };
-  const preview = binding => createPaidApproval({ projectPaidWrite, EmbeddedWalletError, transactionTransport, relayOrigin, feeCeilingOs: FEE.feeCeilingOs,
+  const preview = binding => createPaidApproval({ projectPaidWrite, EmbeddedWalletError, transactionTransport, relayOrigin, feeCeilingOs: FEE.feeCeilingOs, clock: w.clock, journal: w.journal,
     session: { getPublicAccount: () => ({ address: SENDER }), isLocked: () => false, request: async () => { seen.keyCalls += 1; } },
     transport: { pins: { network: 'demos-testnet', chainIdentity: CHAIN }, inspectWalletNonceLane: async () => null, observeBinding: async () => binding,
       readRpc: async (_path, body) => ({ result: 200, response: answers[body.params[0].message] }) } }).viewFor(w.journal, async () => { seen.keyCalls += 1; }).preparePaidWrite;
@@ -377,15 +379,15 @@ function changeNextBinding(t, change) {
   });
 }
 
-/** createPaidApproval over stand-in reads and a stand-in planner whose approval content is `content`; `send` stands for the wallet provider. */
-const STAND_IN_SIGNED = Object.freeze({ nonce: 1, amount: '1', transaction_fee: { network_fee: '1', rpc_fee: '0', additional_fee: '0', rpc_address: null }, gcr_edits: [] });
-function standInApproval(content, send) {
-  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 } };
-  const approval = createPaidApproval({ EmbeddedWalletError, feeCeilingOs: FEE.feeCeilingOs, transactionTransport: null, relayOrigin: null, session: { getPublicAccount: () => ({ address: SENDER }) },
-    transport: { pins: { network: 'demos-testnet', chainIdentity: CHAIN }, inspectWalletNonceLane: async () => null, observeBinding: async () => ({}),
+/** createPaidApproval over stand-in reads and a stand-in planner whose approval content is `content` and the observed binding; `send` stands for the wallet provider. */
+const STAND_IN_SIGNED = Object.freeze({ nonce: 1, amount: '1', transaction_fee: { network_fee: '1', rpc_fee: '0', additional_fee: '0', rpc_address: null }, gcr_edits: [], reference_block: 1 });
+function standInApproval(content, send, clock = { now: () => T0 }) {
+  const answers = { getLastBlockNumber: 1, getAddressNonce: 0, getNetworkParameters: { networkFee: 1, rpcFee: 0 }, getNetworkInfo: networkInfo(scriptedNode()).response, binding: { connectionId: 'TEST-connection' } };
+  const approval = createPaidApproval({ EmbeddedWalletError, clock, feeCeilingOs: FEE.feeCeilingOs, transactionTransport: null, relayOrigin: null, session: { getPublicAccount: () => ({ address: SENDER }) },
+    transport: { pins: { network: 'demos-testnet', chainIdentity: CHAIN }, inspectWalletNonceLane: async () => null, observeBinding: async () => answers.binding,
       readRpc: async (_path, body) => ({ result: 200, response: answers[body.params[0].message] }) },
-    projectPaidWrite: async () => ({ callback: { method: 'sendTransaction', address: SENDER, purpose: 'TEST-purpose', content }, signedContent: STAND_IN_SIGNED }) });
-  return { approval, view: approval.viewFor(null, request => send(approval, request)) };
+    projectPaidWrite: async ({ binding }) => ({ callback: { method: 'sendTransaction', address: SENDER, purpose: 'TEST-purpose', content: { ...content, networkBinding: binding } }, signedContent: STAND_IN_SIGNED }) });
+  return { approval, answers, view: approval.viewFor(null, request => send(approval, request)) };
 }
 const standInRequest = () => ({ method: 'sendTransaction', params: [{ content: { type: 'native', nonce: 1 } }] });
 
@@ -497,29 +499,34 @@ test('each changed native or CREATE approval field refuses with zero inner signa
   assert.equal(typeof await view.authorizePaidWrite(preview.prepared, preview.content), 'object');
 });
 
-test('a stale height recheck spends the preview handle even though no permit was issued', async t => {
+/** The scripted node reports this network fee from now on. */
+const changeFee = (node, networkFee) => { node.intercept = row => (messageOf(row) === 'getNetworkParameters' ? Response.json(ok({ networkFee, rpcFee: 0, additionalFee: 0 })) : null); };
+/** [key calls inside the SDK's sign, effects, broadcasts]. */
+const countsOf = w => [w.counts.inSign, w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra), w.node.broadcasts.length];
+const NONE = [0, [], 0], ONE_SEND = [1, ['confirmTx', 'broadcastTx'], 1];
+
+test('a failed recheck spends the preview handle even though no permit was issued', async t => {
   const w = await paidWorld(t), view = w.session.wallet;
   const { prepared, content } = await view.preparePaidWrite(w.request(), FEE);
-  assert.equal(content.content.referenceBlock, 1);
-  w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? Response.json(ok(0)) : null;
+  changeFee(w.node, 2);
   await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'));
+  w.node.intercept = null;
   await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_used'));
 });
 
-test('native approval returns a permit only if writes stay enabled through the height recheck', async t => {
+test('native approval returns a permit only if writes stay enabled through the recheck', async t => {
   for (const stopAt of ['approval', 'recheck', 'never']) {
     let stopped = false, reads = 0;
     const isStopped = () => stopped;
     const w = await previewWorld(t, { stopped: isStopped });
     const started = deferred(), release = deferred(), asked = [];
     w.node.intercept = row => {
-      if (messageOf(row) !== 'getLastBlockNumber') return null;
-      if (++reads !== 2) return Response.json(ok(1));
+      if (messageOf(row) !== 'getNetworkInfo' || ++reads !== 2) return null;
       started.resolve();
       return release.promise;
     };
     const authorize = createPaidSendAuthorizer({ stopped: isStopped, approval: preview => {
-      asked.push(preview.content.referenceBlock);
+      asked.push(preview.content.debit.networkFeeDem);
       if (stopAt === 'approval') stopped = true;
       return true;
     } });
@@ -529,65 +536,208 @@ test('native approval returns a permit only if writes stay enabled through the h
       await Promise.race([started.promise, pending]);
       if (stopAt === 'recheck') stopped = true;
     }
-    release.resolve(Response.json(ok(1)));
+    release.resolve(Response.json(networkInfo(w.node)));
     if (stopAt === 'never') {
       const permit = await pending;
       assert.equal(reads, 2);
       const sent = await sendInPass(w, view, request, { paidApproval: permit });
       assert.equal(sent.success, true, JSON.stringify(sent));
-      assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [1, ['confirmTx', 'broadcastTx'], 1]);
+      assert.deepEqual(countsOf(w), ONE_SEND);
     } else {
       await assert.rejects(pending, hasCode('writes_stopped'));
       assert.equal(reads, stopAt === 'approval' ? 1 : 2);
       assert.deepEqual(marks(w), { keys: 0, signed: 0, effects: 0, broadcasts: 0 });
     }
-    assert.deepEqual(asked, [1]);
+    assert.deepEqual(asked, ['1']);
   }
 });
 
-test('a head change requires a fresh preview and approval before any native or CREATE signature', async t => {
+test('an answer given before ten new blocks sends once at the height of the key call', async t => {
   for (const create of [false, true]) {
-    const w = await paidWorld(t), view = w.session.wallet, request = create ? await agreementRequest(w) : w.request();
-    const effects = () => w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra);
-    let height = 1;
-    const asked = [];
-    w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? new Response(JSON.stringify(ok(height)), { headers: { 'content-type': 'application/json' } }) : null;
-    const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => {
-      asked.push(preview.content.referenceBlock);
-      if (height === 1) height++;
-      return true;
-    } });
+    const w = await paidWorld(t), view = w.session.wallet, request = create ? await agreementRequest(w) : w.request(), asked = [];
+    const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => { asked.push(preview); w.node.head = 11; return true; } });
     const permit = await authorize(view, request, FEE);
-    assert.deepEqual(asked, [1, 2]);
-    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [0, [], 0]);
-    // The head moves again after the permit is issued. The final gate must still stop it.
-    height++;
-    const stale = await sendInPass(w, view, request, { paidApproval: permit });
-    assert.equal(stale.error?.code, 'paid_approval_mismatch');
-    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [0, [], 0]);
-    const fresh = await authorize(view, request, FEE);
-    assert.deepEqual(asked, [1, 2, 3]);
-    const sent = await sendInPass(w, view, request, { paidApproval: fresh });
+    w.node.head = 12;
+    const sent = await sendInPass(w, view, request, { paidApproval: permit });
     assert.equal(sent.success, true, JSON.stringify(sent));
-    assert.deepEqual([w.counts.inSign, effects(), w.node.broadcasts.length], [1, ['confirmTx', 'broadcastTx'], 1]);
-    assert.equal(w.node.broadcasts[0].content.reference_block, 3);
+    assert.equal(asked.length, 1);
+    assert.equal('referenceBlock' in asked[0].content, false);
+    assert.deepEqual([countsOf(w), w.node.broadcasts[0].content.reference_block], [ONE_SEND, 12]);
   }
 });
 
-test('a declined refresh or a second head change stops without signing or sending', async t => {
+test('a height that is too old at the key call is read again once and then refused', async t => {
+  const rows = [
+    ['room 1, one block between the reads', false, count => (count === 1 ? 1 : 0), { sent: 11, reads: 4 }], ['room 1, a block after every read', false, () => 1, { reads: 4 }],
+    ['room 10, five behind', true, count => (count === 1 ? 5 : 0), { sent: 10, reads: 2 }], ['room 10, six behind', true, count => (count === 1 ? 6 : 0), { sent: 16, reads: 4 }],
+  ];
+  for (const create of [false, true]) for (const [name, room10, blocks, expected] of rows) {
+    const w = await paidWorld(t);
+    Object.assign(w.node, { version: '1.0.0-rc.33', room10, head: 10 });
+    const request = create ? await agreementRequest(w) : w.request(), { permit } = await permitFor(w.session.wallet, request), before = w.node.headReads;
+    w.node.afterHeadRead = count => { w.node.head += blocks(count - before); };
+    const answer = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+    assert.equal(w.node.headReads - before, expected.reads, name);
+    if (expected.sent === undefined) assert.deepEqual([answer.error?.code, countsOf(w)], ['paid_approval_height', NONE], name);
+    else assert.deepEqual([answer.success, countsOf(w), w.node.broadcasts[0]?.content.reference_block], [true, ONE_SEND, expected.sent], `${name}: ${JSON.stringify(answer)}`);
+  }
+});
+
+test('the height rule read before the permit applies when room 10 became active during approval', async t => {
+  const w = await paidWorld(t), view = w.session.wallet, request = w.request();
+  Object.assign(w.node, { version: '1.0.0-rc.33', room10: false, head: 10 });
+  const preview = await view.preparePaidWrite(request, FEE);
+  w.node.room10 = true;
+  const permit = await view.authorizePaidWrite(preview.prepared, preview.content), before = w.node.headReads;
+  w.node.afterHeadRead = count => { if (count === before + 1) w.node.head += 5; };
+  const answer = await sendInPass(w, view, request, { paidApproval: permit });
+  assert.deepEqual([answer.success, countsOf(w), w.node.headReads - before, w.node.broadcasts[0]?.content.reference_block], [true, ONE_SEND, 2, 10]);
+});
+
+test('a changed fee asks again also when a new block came with it', async t => {
+  const w = await paidWorld(t), asked = [];
+  const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => {
+    asked.push(preview.content.debit.networkFeeDem);
+    changeFee(w.node, 2); w.node.head += 1;
+    return asked.length === 1;
+  } });
+  await assert.rejects(authorize(w.session.wallet, w.request(), FEE), hasCode('paid_send_declined'));
+  assert.deepEqual([asked, countsOf(w)], [['1', '2'], NONE]);
+  // Nonce and fork change in the node's answers, the binding in the source's own observation.
+  for (const [name, change] of [['the nonce', node => { node.nonce = 4; }], ['the fork', preFork]]) for (const create of [false, true]) {
+    const v = await paidWorld(t), request = create ? await agreementRequest(v) : v.request(), { prepared, content } = await v.session.preparePaidWrite(request, FEE);
+    change(v.node); v.node.head += 1;
+    await assert.rejects(v.session.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'), `${name}, CREATE ${create}`);
+    assert.deepEqual(countsOf(v), NONE, name);
+  }
+  const { view, answers } = standInApproval({ amountOs: '1' }, () => assert.fail('nothing is sent'));
+  const { prepared, content } = await view.preparePaidWrite(standInRequest(), FEE);
+  answers.binding = { connectionId: 'TEST-other-connection' };
+  await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_stale'), 'the binding');
+});
+
+test('a declined refresh or a second changed fee stops without signing or sending', async t => {
   for (const decline of [true, false]) {
     const w = await paidWorld(t);
-    let height = 1;
     const asked = [];
-    w.node.intercept = row => messageOf(row) === 'getLastBlockNumber' ? new Response(JSON.stringify(ok(height)), { headers: { 'content-type': 'application/json' } }) : null;
     const authorize = createPaidSendAuthorizer({ stopped: () => false, approval: preview => {
-      asked.push(preview.content.referenceBlock);
-      height++;
+      asked.push(preview.content.debit.networkFeeDem);
+      changeFee(w.node, asked.length + 1);
       return !decline || asked.length === 1;
     } });
     await assert.rejects(authorize(w.session.wallet, w.request(), FEE), hasCode(decline ? 'paid_send_declined' : 'paid_approval_stale'));
-    assert.deepEqual(asked, [1, 2]);
-    assert.deepEqual([w.counts.inSign, w.effects(), w.node.broadcasts.length], [0, [], 0]);
+    assert.deepEqual([asked, countsOf(w)], [['1', '2'], NONE]);
+  }
+});
+
+test('an answer ends exactly at its time limit on either clock', async t => {
+  const HOUR = 60 * 60 * 1000, rows = [
+    ['one millisecond left on both', PAID_APPROVAL_MS - 1, PAID_APPROVAL_MS - 1, false], ['the wall clock at the end', PAID_APPROVAL_MS, 0, true], ['the steady clock at the end', 0, PAID_APPROVAL_MS, true],
+    ['the wall clock set back', -HOUR, PAID_APPROVAL_MS, true], ['the wall clock set back in time', -HOUR, 1, false], ['a machine that slept', PAID_APPROVAL_MS, 1, true],
+    ['a wall clock without a number', NaN, 1, true], ['a steady clock without a number', 1, undefined, true], ['a wall clock with a text', '1', 1, true],
+  ];
+  for (const [name, wall, steady, ended] of rows) {
+    const at = { now: T0, steady: 1000 }, clock = { now: () => at.now, monotonicNow: () => at.steady };
+    const pass = () => { at.now = typeof wall === 'number' ? T0 + wall : wall; at.steady = steady === undefined ? undefined : 1000 + steady; };
+    const { view } = standInApproval({ amountOs: '1' }, () => assert.fail('nothing is sent'), clock), { prepared, content, expiresAt } = await view.preparePaidWrite(standInRequest(), FEE);
+    assert.equal(expiresAt, T0 + PAID_APPROVAL_MS);
+    pass();
+    if (ended) await assert.rejects(view.authorizePaidWrite(prepared, content), hasCode('paid_approval_expired'), name);
+    else assert.equal(typeof await view.authorizePaidWrite(prepared, content), 'object', name);
+  }
+  assert.equal(startApprovalTimer({ now: () => T0 }).expired(), false, 'the steady clock has a default');
+  // The time ends while the recheck reads, before the request, and during the last read before the key.
+  for (const create of [false, true]) for (const endsAt of ['the recheck', 'the request', 'the last read', 'never']) {
+    let steady = 0;
+    const w = await paidWorld(t), end = () => { steady = PAID_APPROVAL_MS; };
+    w.clock.monotonicNow = () => steady;
+    const request = create ? await agreementRequest(w) : w.request(), { prepared, content } = await w.session.preparePaidWrite(request, FEE);
+    if (endsAt === 'the recheck') {
+      w.node.intercept = row => { if (messageOf(row) === 'getNetworkInfo') end(); return null; };
+      await assert.rejects(w.session.authorizePaidWrite(prepared, content), hasCode('paid_approval_expired'));
+    } else {
+      const permit = await w.session.authorizePaidWrite(prepared, content), before = w.node.headReads;
+      if (endsAt === 'the request') end();
+      if (endsAt === 'the last read') w.node.afterHeadRead = count => { if (count === before + 2) end(); };
+      const answer = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+      if (endsAt === 'never') { assert.deepEqual([answer.success, countsOf(w)], [true, ONE_SEND]); continue; }
+      assert.deepEqual([answer.error?.code, w.node.headReads - before], ['paid_approval_expired', endsAt === 'the request' ? 0 : 2], endsAt);
+    }
+    assert.deepEqual(countsOf(w), NONE, endsAt);
+  }
+});
+
+test('a node with an unknown height rule gets no preview and no permit', async t => {
+  const w = await paidWorld(t), request = w.request(), long = 'x'.repeat(10_000);
+  const refused = shown => error => { assert.deepEqual([error.code, error.message], ['node_window_unknown', `this wallet does not know the block height rule of node version ${shown}, nothing was signed`]); return true; };
+  for (const [version, shown] of [['1.0.0-rc.34', '"1.0.0-rc.34"'], [undefined, 'no readable version'], [long, `"${'x'.repeat(64)}"`], ['\u001b[2J\u202e"', '"?[2J?\\""']]) {
+    w.node.version = version;
+    await assert.rejects(w.session.preparePaidWrite(request, FEE), refused(shown));
+  }
+  w.node.version = '0.9.8';
+  const { prepared, content } = await w.session.preparePaidWrite(request, FEE);
+  w.node.version = '1.0.0-rc.34';
+  await assert.rejects(w.session.authorizePaidWrite(prepared, content), refused('"1.0.0-rc.34"'));
+  assert.deepEqual(countsOf(w), NONE);
+});
+
+test('one permit makes one key call even when the library asks twice', async t => {
+  const { Demos } = await loadNodeDemos(), sign = Demos.prototype.sign;
+  for (const create of [false, true]) {
+    const w = await paidWorld(t), request = create ? await agreementRequest(w) : w.request(), { permit } = await permitFor(w.session.wallet, request);
+    const twice = t.mock.method(Demos.prototype, 'sign', async function signsTwice(...args) {
+      const signed = await Reflect.apply(sign, this, args);
+      await this.crypto.sign('ed25519', new TextEncoder().encode(signed.hash));
+      return signed;
+    });
+    const refused = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+    twice.mock.restore();
+    assert.deepEqual([refused.error?.code, countsOf(w)], ['paid_approval_used', [1, [], 0]]);
+  }
+});
+
+test('a second try happens only when the first one made no signature', async t => {
+  const { Demos } = await loadNodeDemos(), sign = Demos.prototype.sign;
+  const rows = [
+    ['the first height was too old', { tries: 2, counts: ONE_SEND }], ['the answer of the key call was lost', { tries: 1, code: 'sdk_error', counts: [1, [], 0], error: () => new Error('TEST-lost') }],
+    ['the library gives the same code after the key call', { tries: 1, code: 'paid_approval_height', counts: [1, [], 0], error: () => new EmbeddedWalletError('paid_approval_height', 'TEST') }],
+    ['the confirmation was refused', { tries: 1, code: 'confirm_rejected', counts: [1, ['confirmTx'], 0] }],
+  ];
+  for (const create of [false, true]) for (const [name, { tries, code, counts, error }] of rows) {
+    const w = await paidWorld(t), request = create ? await agreementRequest(w) : w.request(), { permit } = await permitFor(w.session.wallet, request), before = w.node.headReads;
+    if (tries === 2) w.node.afterHeadRead = count => { if (count === before + 1) w.node.head += 1; };
+    if (code === 'confirm_rejected') w.node.mode = 'confirm-refuse';
+    const spy = t.mock.method(Demos.prototype, 'sign', async function signs(...args) { const signed = await Reflect.apply(sign, this, args); if (error) throw error(); return signed; });
+    const answer = await sendInPass(w, w.session.wallet, request, { paidApproval: permit }), calls = spy.mock.callCount();
+    spy.mock.restore();
+    assert.deepEqual([answer.error?.code, calls, countsOf(w)], [code, tries, counts], `${name}: ${JSON.stringify(answer)}`);
+  }
+});
+
+test("the height is compared with the library's own source, never with the reported one", async t => {
+  // The node reads from the library's height read to the confirmation. A wallet without paid approvals makes the same ones but the gate's one height read.
+  const readsToConfirm = calls => {
+    const from = calls.findIndex(row => messageOf(row) === 'getLastBlockNumber'), names = calls.slice(from, calls.findIndex(row => row.body?.params?.[0]?.extra === 'confirmTx')).map(messageOf);
+    return ['getLastBlockNumber', 'getNetworkInfo'].map(name => names.filter(read => read === name).length);
+  };
+  const control = await approvingControl(t);
+  assert.equal((await control.send()).success, true);
+  const [heights, infos] = readsToConfirm(control.node.calls);
+  for (const [version, room10] of [['0.9.8', null], ['1.0.0-rc.33', false], ['1.0.0-rc.33', true]]) {
+    for (const reportedHeight of [4, 6, 5000]) {
+      const w = await paidWorld(t), request = w.request();
+      Object.assign(w.node, { version, room10, reportedHeight, head: 5 });
+      const { permit } = await permitFor(w.session.wallet, request), before = w.node.calls.length;
+      const sent = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
+      assert.deepEqual([sent.success, countsOf(w), w.node.broadcasts[0]?.content.reference_block], [true, ONE_SEND, 5], JSON.stringify(sent));
+      assert.deepEqual([heights, readsToConfirm(w.node.calls.slice(before))], [1, [2, infos]]);
+    }
+    // A reported height that agrees with the old signed one does not help it.
+    const w = await paidWorld(t), request = w.request();
+    Object.assign(w.node, { version, room10, head: 5 });
+    const { permit } = await permitFor(w.session.wallet, request);
+    w.node.afterHeadRead = () => { w.node.reportedHeight = w.node.head; w.node.head += 6; };
+    assert.deepEqual([(await sendInPass(w, w.session.wallet, request, { paidApproval: permit })).error?.code, countsOf(w)], ['paid_approval_height', NONE]);
   }
 });
 
@@ -691,11 +841,11 @@ test('the signer refuses a changed finalized field after the approval callback w
 });
 
 test('a second approval callback in one request refuses before another inner signature', async () => {
-  const callback = { method: 'sendTransaction', address: SENDER, purpose: 'TEST-purpose', content: { amountOs: '1' } }, signatures = [];
+  const callback = { method: 'sendTransaction', address: SENDER, purpose: 'TEST-purpose', content: { amountOs: '1', networkBinding: { connectionId: 'TEST-connection' } } }, signatures = [];
   const { view } = standInApproval(callback.content, async approval => {
     for (let call = 0; call < 2; call += 1) {
       try { approval.approvalCheck(callback); } catch (error) { return { refused: error.code, signatures: signatures.length }; }
-      signatures.push(approval.signedContentCheck(STAND_IN_SIGNED, { totalDebitOs: '1', feeDebitOs: '1' }));
+      signatures.push(approval.paidSigning.checkContent(STAND_IN_SIGNED, { totalDebitOs: '1', feeDebitOs: '1' }, 1));
     }
     return { refused: null };
   });
@@ -785,8 +935,8 @@ test('higher and lower valid pass ceilings than the prepared ceiling refuse befo
 });
 
 test('signature domain changing between permit and request refuses paid_approval_mismatch with zero signatures', async t => {
-  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId, nodeVersion: { version: '0.9.8' } });
   const transitions = [
     ['inactive to active', inactiveDomain(), activeDomain(7)],
     ['active chainId 7 to chainId 8', activeDomain(7), activeDomain(8)],
@@ -812,9 +962,9 @@ test('signature domain changing between permit and request refuses paid_approval
 });
 
 test('bridge permit path retires the handoff when the signature domain changed or cannot be read at the request', async t => {
-  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
-  const malformedDomain = () => ({ forks: { osDenomination: { activated: true } }, chainId: 1 });
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId, nodeVersion: { version: '0.9.8' } });
+  const malformedDomain = () => ({ forks: { osDenomination: { activated: true } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
   const cases = [
     ['changed domain closes handoff via paid_approval_mismatch', activeDomain(7), 'paid_approval_mismatch', 'denied-unsigned'],
     ['unreadable domain closes handoff via paid_approval_mismatch', malformedDomain(), 'paid_approval_mismatch', 'denied-unsigned'],
@@ -855,32 +1005,32 @@ test('bridge permit path retires the handoff when the signature domain changed o
 });
 
 test('signature domain changing between enter check and provider read refuses paid_approval_mismatch with zero signatures for payment and CREATE', async t => {
-  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId, nodeVersion: { version: '0.9.8' } });
 
-  // 1. Native payment: prepare (read 1) and enter (read 2) see inactive; provider's read (read 3+) sees active.
+  // 1. Native payment: prepare (read 1), the check before the permit (read 2) and enter (read 3) see inactive; provider's read (read 4+) sees active.
   {
     const w = await paidWorld(t);
     let infoReads = 0;
     w.node.intercept = row => {
       if (row.body?.params?.[0]?.message !== 'getNetworkInfo') return null;
       infoReads += 1;
-      return jsonReply(ok(infoReads <= 2 ? inactiveDomain() : activeDomain(7)));
+      return jsonReply(ok(infoReads <= 3 ? inactiveDomain() : activeDomain(7)));
     };
     const request = w.request();
     const { permit } = await permitFor(w.session.wallet, request);
-    assert.equal(infoReads, 1, 'preparePaidWrite performed one getNetworkInfo read');
+    assert.equal(infoReads, 2, 'preparePaidWrite and authorizePaidWrite performed one getNetworkInfo read each');
     const refused = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
     assert.equal(refused.success, false, `payment: ${JSON.stringify(refused)}`);
     assert.equal(refused.error?.code, 'paid_approval_mismatch', `payment: ${JSON.stringify(refused)}`);
     assert.equal(w.counts.inSign, 0, 'payment: 0 signatures');
     assert.equal(w.effects().length, 0, 'payment: 0 execute calls');
     assert.equal(w.node.broadcasts.length, 0, 'payment: 0 broadcasts');
-    assert.ok(infoReads >= 3, 'provider read getNetworkInfo after enter');
+    assert.ok(infoReads >= 4, 'provider read getNetworkInfo after enter');
   }
 
-  // 2. Storage CREATE through the bridge: bridge pre-check (read 1), prepare (read 2) and enter (read 3) see inactive;
-  //    provider's read (read 4+) sees active. Must refuse paid_approval_mismatch with 0 signatures and retire the handoff.
+  // 2. Storage CREATE through the bridge: bridge pre-check (read 1), prepare (read 2), the check before the permit (read 3) and enter (read 4) see inactive;
+  //    provider's read (read 5+) sees active. Must refuse paid_approval_mismatch with 0 signatures and retire the handoff.
   {
     const w = await paidWorld(t);
     readableNode(w.node, w.session.transport.pins.chainIdentity);
@@ -889,7 +1039,7 @@ test('signature domain changing between enter check and provider read refuses pa
     w.node.intercept = async row => {
       if (row.body?.params?.[0]?.message === 'getNetworkInfo') {
         infoReads += 1;
-        return jsonReply(ok(infoReads <= 3 ? inactiveDomain() : activeDomain(7)));
+        return jsonReply(ok(infoReads <= 4 ? inactiveDomain() : activeDomain(7)));
       }
       return baseIntercept(row);
     };
@@ -912,7 +1062,7 @@ test('signature domain changing between enter check and provider read refuses pa
     assert.equal(w.counts.inSign, 0, 'CREATE: 0 signatures');
     assert.equal(w.effects().length, 0, 'CREATE: 0 execute calls');
     assert.equal(w.node.broadcasts.length, 0, 'CREATE: 0 broadcasts');
-    assert.ok(infoReads >= 4, 'provider read getNetworkInfo after enter');
+    assert.ok(infoReads >= 5, 'provider read getNetworkInfo after enter');
     const plan = (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
     assert.equal(plan.stage, 'denied-unsigned', 'CREATE handoff retired by existing proof');
     assert.deepEqual(plan.retirement, { reason: 'refused-before-signature', observedAccountNonce: 0 });
@@ -924,8 +1074,8 @@ test('signature domain changing between enter check and provider read refuses pa
 });
 
 test('stale cached demosdk signature domain with fresh active approval refuses paid_approval_mismatch right before the key with zero new signatures', async t => {
-  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
+  const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
+  const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId, nodeVersion: { version: '0.9.8' } });
   const w = await paidWorld(t);
   let currentInfo = inactiveDomain();
   w.node.intercept = row => (row.body?.params?.[0]?.message === 'getNetworkInfo'
@@ -941,7 +1091,7 @@ test('stale cached demosdk signature domain with fresh active approval refuses p
   await w.session.transport.binding({ phase: 'readback', address: SENDER, hash: firstSent.data.hash });
 
   // Node activates signatureDomain: every fresh getNetworkInfo read (prepare, enter, approvalCheck, recheck) sees active,
-  // while demosdk's stored cache still holds inactive so only the pre-key message check in signedContentCheck can refuse.
+  // while demosdk's stored cache still holds inactive so only the pre-key message check in checkContent can refuse.
   currentInfo = activeDomain(7);
   const secondRequest = {
     method: 'sendTransaction',
@@ -963,17 +1113,17 @@ test('stale cached demosdk signature domain with fresh active approval refuses p
  * is what the host hands the bridge in place of a permit, and `hooks.refused` runs after the wallet's answer.
  */
 async function staleFormWorld(t) {
-  const networkInfo = signatureDomain => ({ forks: { osDenomination: { activated: true }, signatureDomain }, chainId: 7 });
+  const infoOf = signatureDomain => ({ forks: { osDenomination: { activated: true }, signatureDomain }, chainId: 7, nodeVersion: { version: '0.9.8' } });
   const w = await paidWorld(t);
   readableNode(w.node, w.session.transport.pins.chainIdentity);
   const answer = w.node.intercept;
-  let info = networkInfo({ activated: false });
+  let info = infoOf({ activated: false });
   w.node.intercept = async row => (row.body?.params?.[0]?.message === 'getNetworkInfo' ? jsonReply(ok(info)) : answer(row));
   const payment = w.request(), { permit } = await permitFor(w.session.wallet, payment);
   const paid = await sendInPass(w, w.session.wallet, payment, { paidApproval: permit });
   assert.equal(paid.success, true, JSON.stringify(paid));
   await w.session.transport.binding({ phase: 'readback', address: SENDER, hash: paid.data.hash });
-  info = networkInfo({ activated: true, activationHeight: 0 });
+  info = infoOf({ activated: true, activationHeight: 0 });
   const bridge = ({ permit: handed = given => given, refused = () => {} } = {}) => {
     const permits = new Map();
     return createDemosSr2WalletBridge({ ...agreementConfiguration(w),

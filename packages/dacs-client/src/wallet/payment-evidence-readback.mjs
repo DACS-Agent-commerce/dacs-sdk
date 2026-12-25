@@ -2,7 +2,6 @@
 // can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
 // write is stored, in its reservation.
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
-import { OperationError } from '../client-errors.mjs';
 import { createDemosChainReader } from '../dacs/chain.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
@@ -11,6 +10,7 @@ import { rpcEnvelope, storageWriteAccountNonce, storageWriteIdentityMatches } fr
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { activeRig, committedRigInclusion, validInclusionHeight } from '../util/network-selection.mjs';
 import { hasKeys } from './payload-helpers.mjs';
+import { SHA256_HEX, isObject, refuse, sameJson } from './payment-evidence-intake.mjs';
 import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
 import { provenUsedNumberContent } from './used-number-proof.mjs';
 
@@ -18,15 +18,11 @@ import { provenUsedNumberContent } from './used-number-proof.mjs';
 export const NOT_EXECUTED = 'transaction_not_executed';
 /** The chain's answer does not show the execution of exactly these bytes. */
 export const READBACK_UNVERIFIED = 'readback_unverified';
-export const SHA256_HEX = /^[0-9a-f]{64}$/;
 const RETAINED_INVALID = 'retained_transaction_invalid';
 const MAX_BLOCK_TRANSACTIONS = 10_000;
 // How much of the account's history is searched for the transaction that used a number.
 const NUMBER_SEARCH = { limit: 20, pages: 25 };
 
-export const refuse = (code, cause) => new OperationError(code, code, undefined, cause === undefined ? undefined : { cause });
-export const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
-export const sameJson = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 // Under a selected profile an inclusion counts only when the profile accepts its height and its result as committed.
 const isCommitted = (status, blockNumber) => !activeRig() || committedRigInclusion(status, blockNumber);
 

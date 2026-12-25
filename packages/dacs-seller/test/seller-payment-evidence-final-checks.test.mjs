@@ -29,8 +29,8 @@ async function keepUnsent(node, call) {
   node.reply = null;
 }
 
-for (const [advance, refusal] of [[null, null], ['at approval', 'approval_mismatch'], ['after the recheck', 'payload_mismatch']]) {
-  test(`a payment-evidence CREATE ${advance ? `requires fresh approval when the head moves ${advance}` : 'signs once at the approved block'}`, async t => {
+for (const [advance, signedHeight] of [[null, 41], ['at approval', 42], ['after the library read it', 42]]) {
+  test(`a payment-evidence CREATE ${advance ? `is asked once and sent once when the head moves ${advance}` : 'signs once at the current block'}`, async t => {
     const counted = await innerTransactionSignatures(t), directory = privateDataDirectory(t), requests = [];
     let height = 41;
     const operator = request => {
@@ -43,29 +43,24 @@ for (const [advance, refusal] of [[null, null], ['at approval', 'approval_mismat
     const { journal } = journalOverPass(world), input = evidenceInput(world);
     replyTo(world.node, 'getLastBlockNumber', () => {
       const answer = jsonResponse(ok(height));
-      if (advance === 'after the recheck' && requests.length) height = 42;
+      if (advance === 'after the library read it' && requests.length) height = 42;
       return answer;
     });
     const effects = () => [counted.signatures, world.node.confirms.length, world.node.broadcasts.length];
-    if (advance) {
-      await assert.rejects(ensure(journal, input), error => causeCodes(error).includes(refusal));
-      assert.deepEqual(requests.map(r => r.content.referenceBlock), [41]);
-      assert.deepEqual(effects(), [0, 0, 0]);
-      assert.equal(await journal.readSignedProjection(input), null);
-    }
     const result = await ensure(journal, input);
     assert.equal(result.status, 'submitted');
-    assert.deepEqual(requests.map(r => r.content.referenceBlock), advance ? [41, 42] : [41]);
-    const approved = requests.at(-1).content, signed = await journal.readSignedProjection(input);
+    assert.equal(requests.length, 1, 'one question');
+    const approved = requests[0].content, signed = await journal.readSignedProjection(input);
     assert.equal(approved.kind, 'payment-evidence-storage-create');
-    assert.equal(approved.nonce, requests[0].content.nonce);
-    assert.equal(signed.content.reference_block, approved.referenceBlock);
+    assert.equal('referenceBlock' in approved, false, 'the question names no height');
+    assert.deepEqual([signed.content.nonce, signed.content.timestamp], [approved.nonce, approved.timestamp]);
+    assert.equal(signed.content.reference_block, signedHeight);
     assert.equal(JSON.stringify(signed.content.data[1]), approved.exactCreate);
     assert.deepEqual(world.node.confirms, [signed]);
     assert.deepEqual(world.node.broadcasts, [signed]);
     height++;
     assert.deepEqual(await ensure(journal, input), { status: 'applied', txHash: result.txHash });
-    assert.equal(requests.length, advance ? 2 : 1);
+    assert.equal(requests.length, 1);
     assert.deepEqual(effects(), [1, 1, 1]);
   });
 }

@@ -295,6 +295,18 @@ test("payment changes state the merged rule and leave recovery wording to the re
   assert.notDeepEqual(paymentFindings(`${notesSource}\nInclusion alone settles a payment.\n`), []);
 });
 
+const SELLER_DATA_HEADING = "Seller data made by an earlier version";
+const SELLER_DATA_NOTE = "The approval of a payment evidence no longer names a block height. After a seller of this release has written to its data " +
+  "directory, there is no way back to an older seller version. The two versions do not accept the approval records of each other, and nothing here " +
+  "converts them. Before you install this release, finish every open order and every open write with the version that made it. Do not switch while an " +
+  "order is paid and not delivered. Keep the old data directory: it holds the seller key and the records of its orders, and a new directory gets a new " +
+  "key. Then start with a new data directory.";
+test("the notes say that there is no way back to an older seller version", () => {
+  const sellerData = source => collapse(section(source, "Payment changes").split("\n### ").find(part => part.startsWith(`${SELLER_DATA_HEADING}\n`)) ?? "").trim();
+  assert.equal(sellerData(notesSource), `${SELLER_DATA_HEADING} ${SELLER_DATA_NOTE}`);
+  for (const sentence of [/no way\s+back/, /paid and\s+not\s+delivered/]) assert.notEqual(sellerData(notesSource.replace(new RegExp(`[^.]*${sentence.source}[^.]*\\.`), "")), `${SELLER_DATA_HEADING} ${SELLER_DATA_NOTE}`);
+});
+
 test("the gate section names the strict gate, both consumers and the gated publish workflow, and no release page link", () => {
   assert.deepEqual(gateFindings(notesSource), []);
   assert.deepEqual(gateFindings(`${notesSource}\nThe qualification manifest is linked from the published release.\n`), ["a release page claim"]);

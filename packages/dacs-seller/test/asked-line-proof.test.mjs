@@ -7,6 +7,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
+import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { JOBS, NONCE, REFERENCE_BLOCK, askedLineSeller, toldLines, walletKey } from './helpers/asked-line-world.mjs';
 import { T0 } from './helpers/d5-policy-fixtures.mjs';
 import { recordWalletAsk } from '../src/devnet-demo/wallet-asks.mjs';
@@ -458,6 +459,21 @@ test('a number used by another transaction of the wallet ends the line once that
   assert.equal(state, 'ended');
   assert.ok(says.includes(`Transaction ${hash} in block ${REFERENCE_BLOCK} used account number ${NONCE}, and it is another write of this wallet`), says);
   assert.doesNotMatch(says, /is free/, 'a used number is not free');
+});
+
+// The member orders the wallet signs its other writes in: a payment it approved, with its members sorted, and a payment evidence.
+for (const [label, order] of [
+  ['an approved payment', ['amount', 'data', 'from', 'nonce', 'timestamp', 'to', 'transaction_fee', 'type', 'from_ed25519_address', 'gcr_edits', 'reference_block']],
+  ['a payment evidence', ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity', 'from_ed25519_address', 'gcr_edits', 'reference_block']],
+]) test(`a number used by ${label} of the wallet ends the line, and a changed answer about it ends nothing`, async (t) => {
+  const seller = await askedLineSeller(t), { network, chainIdentity } = seller.request.content;
+  const members = { ...seller.otherWrite().content, network, chainIdentity, reference_block: REFERENCE_BLOCK };
+  const tx = signedTransaction(Object.fromEntries(order.map((member) => [member, members[member]])), seller.key.signHex);
+  seller.chain.include({ ...tx, content: { ...tx.content, reference_block: REFERENCE_BLOCK + 1 } }, REFERENCE_BLOCK);
+  await assertHeld(seller, 'number-used');
+  assert.deepEqual(await endsOf(seller), []);
+  seller.chain.include(tx, REFERENCE_BLOCK);
+  await assertEnds(seller);
 });
 
 test('a number used by exactly the approved write ends the line as spent, and nothing is released', async (t) => {

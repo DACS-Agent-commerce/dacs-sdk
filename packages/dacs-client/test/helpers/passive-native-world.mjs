@@ -1,9 +1,12 @@
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
+import { networkInfo } from './network-info.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
 
 export const NOW = 1_900_000_000_000, HASH = 'a'.repeat(64), IDENTITY = 'f'.repeat(64);
 export const PAYER = '0x' + 'b'.repeat(64), PAYEE = '0x' + 'c'.repeat(64);
 export const INTENT = `devnet/native-transfer/${HASH}`;
+// The denomination fork active and the signature domain inactive, so a signature covers the hash alone.
+const NETWORK_INFO = { ...networkInfo(), forks: { osDenomination: { activated: true }, ...networkInfo().forks } };
 const json = (response) => new Response(JSON.stringify({ result: 200, response, require_reply: false, extra: null }), { headers: { 'content-type': 'application/json' } });
 
 // The passive contract's fetch: a request held by onFetch rejects with its
@@ -65,6 +68,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
       if (message === 'getTxByHash') return json(world.transaction);
       if (message === 'getAddressNonce') return json(Number(world.transaction.content.nonce) + 1);
       if (message === 'getTransactionHistory') return json([world.transaction]);
+      if (message === 'getNetworkInfo') return json(NETWORK_INFO);
       throw new Error(`TEST-unexpected ${message}`);
     }) });
   return world;

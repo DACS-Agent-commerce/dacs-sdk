@@ -84,16 +84,17 @@ function assertHandoff(operation, coords, handoff) {
  * Reads the retained proof that this native purchase's one-time wallet guard was issued after an approved, verified
  * handoff: `approvalFor(id)` returns the approval row, and `ops` and `coordinates` are the purchase stores. With
  * `sourcePins` ({network, chainIdentity, transportBinding} of the protocol's own source) the terms must match them exactly.
+ * `statuses` are the purchase statuses it holds for, by default only payment_handoff.
  * Returns {operation, create: {hash, nonce}, snapshot}, where snapshot is the canonical text of every row and event read.
  * Throws not_found, the buyer access refusal, native_payment_lane_held (no approved native handoff, or no guard issued)
  * or native_payment_lane_unverified (a retained record is missing, stale or does not match).
  */
-export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, assertBuyerAccess, accountId, id, sourcePins = null }) {
+export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, assertBuyerAccess, accountId, id, sourcePins = null, statuses = ['payment_handoff'] }) {
   const operation = ops.get(accountId, id);
   if (!operation) throw new OperationError('not_found', 'purchase not found');
   assertBuyerAccess(operation.terms.buyer.wallet, operation);
   const approval = approvalFor(id) ?? null, coords = coordinates.get(id), history = ops.history(id);
-  if (!usesNativeAgreementPayment(operation) || operation.status !== 'payment_handoff' || !coords || !approval
+  if (!usesNativeAgreementPayment(operation) || !statuses.includes(operation.status) || !coords || !approval
     || approval.terms_hash !== operation.termsHash || approval.signer_address !== operation.terms.buyer.wallet) throw held();
   if (operation.state.protocol?.stage !== 'seller-committed') throw unverified('protocol stage');
   if (operation.state.protocol.nativePaymentLaneIssued !== true) throw held();

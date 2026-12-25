@@ -174,12 +174,23 @@ async function endUnused({ line, signedBlocks, beside, reads, connection, pins, 
   return { outcome: 'released', reason: 'never-executed', says: `the chain proves that nothing signed for it can run: the number is unused and every block from ${closingBlock.number} to ${closingBlock.number + PROOF_BLOCKS} was read. The entry is released and account number ${content.nonce} is free. Nothing is signed for it by itself; a new write is approved as usual.` };
 }
 
+// The members of a payment-evidence CREATE in the order the wallet signs them; its reference block comes last and is in the answer's `attrs`.
+const EVIDENCE_MEMBERS = ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity', 'from_ed25519_address', 'gcr_edits'];
+const EVIDENCE_ORDER = Object.fromEntries(EVIDENCE_MEMBERS.map((member) => [member, undefined]));
+
+// The content the answer `transaction` shows, as it was signed, or undefined when it does not have `hash`. The rebuild tries the answer's own
+// member order, so the answer is also given in the order of a payment evidence, with nothing of it changed; the hash alone decides.
+function signedContentOf(hash, transaction, { network, chainIdentity }) {
+  const rebuild = (answer) => rebuildDemosSignedTransaction({ hash, transaction: answer, network, chainIdentity })?.content;
+  return rebuild(transaction) ?? rebuild({ ...transaction, content: { ...EVIDENCE_ORDER, network, chainIdentity, ...transaction?.content } });
+}
+
 // The proven content and block of the transaction that used the line's number; throws when any part of it is not shown.
 async function numberUsedBy({ reads, pins, address, nonce }) {
   const found = await reads.transactionAt(nonce);
   if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) throw unproven('the wallet\'s history does not show which transaction used the number');
   const { hash } = found, status = await reads.node('getTransactionStatus', { hash }), body = await reads.node('getTxByHash', { hash });
-  const content = rebuildDemosSignedTransaction({ hash, transaction: body, network: pins.network, chainIdentity: pins.chainIdentity })?.content;
+  const content = signedContentOf(hash, body, pins);
   if (content === undefined || !usedAccountNumber({ hash, status, body, address, nonce, pins }) || content.nonce !== nonce) throw unproven('the transaction that used the number cannot be rebuilt to its hash');
   const { blockNumber } = status, domain = signatureDomainFromNetworkInfo(await reads.node('getNetworkInfo', {}));
   if (body.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address, hash, signature: body.signature.data, domain, blockNumber })) throw unproven('the transaction that used the number is not shown to be signed by this wallet');

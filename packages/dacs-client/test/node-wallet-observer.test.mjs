@@ -175,7 +175,8 @@ test('without reviewedNodeReplies the observer applies no Node2 reply policy: a 
 
 test('readNodeInfo admits only getNetworkInfo and getNetworkParameters, bounded the same way', async () => {
   const w = observerWorld();
-  assert.deepEqual(await w.observer.readNodeInfo('getNetworkInfo', {}), { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
+  assert.deepEqual(await w.observer.readNodeInfo('getNetworkInfo', {}), { forks: { osDenomination: { activated: true, currentHeight: 7 }, signatureDomain: { activated: false, currentHeight: 7 } },
+    chainId: 1, nodeVersion: { version: '0.9.8' } });
   assert.deepEqual(await w.observer.readNodeInfo('getNetworkParameters'), { networkFee: 1, rpcFee: 0, additionalFee: 0 });
   const answered = w.node.calls.length;
   for (const message of ['getTxByHash', 'getAddressNonce', 'broadcastTx', 'constructor', undefined]) {
@@ -195,6 +196,7 @@ test('createNodeObserver observe and readNodeInfo keep working when getChainIden
     const msg = row.body?.params?.[0]?.message;
     if (msg === 'getChainIdentity') return new Response(JSON.stringify({ result: 404, response: 'Not Found', require_reply: false, extra: null }), { status: 404, headers: { 'content-type': 'application/json' } });
     if (msg === 'getBlockByNumber') return heightOf(row) === '0' ? recordedGenesis() : recordedAnswers[heightOf(row)]?.(row);
+    if (msg === 'getNetworkInfo') return Response.json({ result: 200, response: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 }, require_reply: false, extra: null });
     return prev?.(row);
   };
   const observed = await w.observer.observe({});

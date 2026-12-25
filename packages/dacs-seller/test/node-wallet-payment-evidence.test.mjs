@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { api, createSellerNodeWallet, evidenceInput, inWalletPass, jsonResponse, keyRecordBytes, nodeConnection, ok, privateDataDirectory, replayNode,
+import { api, COMPOSITION_JOURNAL, createSellerNodeWallet, evidenceInput, inWalletPass, jsonResponse, keyRecordBytes, nodeConnection, ok, privateDataDirectory, replayNode,
   replyTo, restartedWorld, runWalletChild, sellerWalletWorld, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { losingNode } from './helpers/lost-write-node.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
@@ -15,6 +15,7 @@ import { journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs
 const { ARTIFACT_SEPARATORS, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
 const { createDemosSr2WalletBridge } = await import('../../dacs-client/src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createPaymentEvidenceWalletJournal, isPaymentEvidenceWalletJournalPair } = await import('../src/dacs/payment-evidence-wallet-journal.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 
 const JOURNAL_READ_TIMEOUT_MS = 10_000;
 const anchor = (world, input = evidenceInput(world)) => inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(input));
@@ -58,6 +59,52 @@ test('killed after the binding, after keeping or after broadcast, restart recove
       assert.equal(world.node.broadcasts[0].hash, answer.txHash, `${cut}: the restart answers for the CREATE the killed process signed`);
     }
     assert.deepEqual(await anchor(world), { status: 'applied', txHash: answer.txHash });
+    await world.wallet.close();
+  }
+});
+
+// The signer reservation a killed child left in the composition's journal: whether it holds the request, the approval's id and signed bytes.
+async function leftReservation(directory) {
+  const journal = openDurableWalletJournal({ path: join(directory, COMPOSITION_JOURNAL), mode: 'open' });
+  try {
+    const { active } = (await journal.entries()).find(([key]) => key.startsWith('devnet/signer-reservation/'))[1];
+    return [active.approvalIntent, active.approvalId, active.signed].map(value => value !== null);
+  } finally { journal.close(); }
+}
+const NOT_SIGNED = { newSignatures: 1, childSent: [0, 0] }, KEPT = { newSignatures: 0, childSent: [0, 0] };
+// Where each child dies and what it leaves: its reservation (request, approval id, signed bytes) and its confirmations and broadcasts.
+const EVIDENCE_CUTS = {
+  'anchor:reserved': { ...NOT_SIGNED, left: [false, false, false] },
+  'anchor:asked': { ...NOT_SIGNED, left: [true, false, false] },
+  'anchor:answered': { ...NOT_SIGNED, left: [true, true, false] },
+  'anchor:gate': { ...NOT_SIGNED, left: [true, true, false] },
+  'anchor:signed-after-block': { ...NOT_SIGNED, left: [true, true, false], signedAt: 2 },
+  'anchor:bound': { ...KEPT, left: [true, true, true] },
+  'anchor:kept': { ...KEPT, left: [true, true, true] },
+  'qualify:3': { ...KEPT, left: [true, true, true], childSent: [1, 0] },
+  'anchor:sent': { ...KEPT, left: [true, true, true], childSent: [1, 1] },
+};
+test('a process killed at any point of an evidence write leaves at most one signature that can be used', { timeout: 600_000 }, async t => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  for (const [mode, { newSignatures, childSent, left, signedAt }] of Object.entries(EVIDENCE_CUTS)) {
+    const directory = privateDataDirectory(t), stateDirectory = privateDataDirectory(t), child = await runWalletChild(mode, directory, stateDirectory);
+    assert.equal(child.signal, 'SIGKILL', `${mode}: ${child.code} ${child.stderr}`);
+    const chain = replayNode(join(stateDirectory, 'chain.json')), before = signatures.length;
+    assert.deepEqual([await leftReservation(directory), [chain.confirms.length, chain.broadcasts.length]], [left, childSent], `${mode}: what the killed process left`);
+    if (signedAt) assert.deepEqual(JSON.parse(readFileSync(join(stateDirectory, 'signed.json'), 'utf8')), { nonce: 1, height: signedAt }, `${mode}: it signed after the new block`);
+    const world = await restartedWorld(t, directory, stateDirectory), asked = world.approval.entries.length;
+    assert.deepEqual([signatures.length - before, world.approval.prepared.length], [0, 0], `${mode}: the start signs and asks nothing`);
+    assert.deepEqual([...world.approval.settled.values()], newSignatures === 1 ? Array(asked).fill('released') : [], `${mode}: an approval without bytes is released`);
+    // A block came before the next call.
+    const height = world.node.head = (signedAt ?? 1) + 1;
+    const answer = await anchor(world), sent = world.node.broadcasts[0];
+    assert.ok(['submitted', 'rebroadcast', 'applied'].includes(answer.status), `${mode}: ${JSON.stringify(answer)}`);
+    assert.deepEqual([signatures.slice(before), world.approval.prepared.length], [Array(newSignatures).fill(1), newSignatures], `${mode}: asked and signed again only with no kept bytes, at the same nonce`);
+    assert.deepEqual([sent.hash, sent.content.reference_block], [answer.txHash, newSignatures === 1 ? height : 1], mode);
+    assert.deepEqual(await anchor(world), { status: 'applied', txHash: answer.txHash }, mode);
+    assert.equal(new Set([...world.node.confirms, ...world.node.broadcasts].map(tx => JSON.stringify(tx))).size, 1, `${mode}: one signed CREATE ever reached the node`);
+    assert.equal(signatures.length - before, newSignatures, `${mode}: no later signature`);
+    assert.deepEqual([spentIds(world).length, world.approval.settled.size], [1, world.approval.entries.length], `${mode}: one approval is spent and none stays open`);
     await world.wallet.close();
   }
 });

@@ -21,8 +21,6 @@ export { demosCurrentSignedMessage, demosSignedMessage };
 const SIGNED_MEMBER_ORDERS: readonly (readonly string[])[] = [
   // A native transfer, and a storage write prepared by demosdk.
   ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee", "from_ed25519_address", "gcr_edits", "reference_block"],
-  // A native transfer a buyer's wallet approved: its approval holds the prepared content with sorted members.
-  ["amount", "data", "from", "nonce", "timestamp", "to", "transaction_fee", "type", "from_ed25519_address", "gcr_edits", "reference_block"],
   // A storage CREATE prepared with sorted members, by a seller and by a buyer.
   ["amount", "chainIdentity", "data", "from", "from_ed25519_address", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "gcr_edits", "reference_block"],
   ["amount", "chainIdentity", "data", "from", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "from_ed25519_address", "gcr_edits", "reference_block"],
@@ -32,6 +30,12 @@ const SIGNED_MEMBER_ORDERS: readonly (readonly string[])[] = [
   ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee", "from_ed25519_address", "gcr_edits"],
   ["amount", "chainIdentity", "data", "from", "from_ed25519_address", "network", "nonce", "timestamp", "to", "transaction_fee", "type", "gcr_edits"],
 ];
+/**
+ * A native transfer a wallet approved: its approval holds the prepared content with sorted members. `rebuildDemosSignedTransaction`
+ * knows this order too, so a transaction shown only by its hash can be read. `withSignedReferenceBlock` needs the caller's signed copy.
+ */
+const APPROVED_NATIVE_ORDER: readonly string[] = ["amount", "data", "from", "nonce", "timestamp", "to", "transaction_fee", "type", "from_ed25519_address", "gcr_edits", "reference_block"];
+const REBUILT_MEMBER_ORDERS = [...SIGNED_MEMBER_ORDERS, APPROVED_NATIVE_ORDER];
 const DECIMAL_TEXT = /^(?:0|[1-9][0-9]*)$/;
 
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
@@ -40,10 +44,10 @@ const signedCount = (value: unknown): unknown =>
 const signedAmount = (value: unknown): unknown => (isCount(value) ? String(value) : value);
 
 /**
- * The signed form of `content` when it hashes to `hash` in the member order of `like`, in its own or in one of the signed member
- * orders, else null.
+ * The signed form of `content` when it hashes to `hash` in the member order of `like`, in its own or in one of the member `orders`,
+ * else null.
  */
-function rebuildSignedContent(hash: string, content: Record<string, unknown>, like: Record<string, unknown> = content): Record<string, unknown> | null {
+function rebuildSignedContent(hash: string, content: Record<string, unknown>, like: Record<string, unknown>, orders: readonly (readonly string[])[]): Record<string, unknown> | null {
   const { transaction_fee: fee, gcr_edits: edits } = content;
   const signed: Record<string, unknown> = {
     ...content,
@@ -57,7 +61,7 @@ function rebuildSignedContent(hash: string, content: Record<string, unknown>, li
       ? edits.map((edit: unknown) => (isRecord(edit) && edit.txhash === hash ? { ...edit, txhash: "" } : edit))
       : edits,
   };
-  for (const order of [Object.keys(like), Object.keys(signed), ...SIGNED_MEMBER_ORDERS]) {
+  for (const order of [Object.keys(like), Object.keys(signed), ...orders]) {
     if (order.length !== Object.keys(signed).length || !order.every((member) => Object.hasOwn(signed, member))) continue;
     const ordered = Object.fromEntries(order.map((member) => [member, signed[member]]));
     if (sha256Hex(JSON.stringify(ordered)) === hash) return ordered;
@@ -94,7 +98,7 @@ export function rebuildDemosSignedTransaction({
   for (const form of forms) {
     const withBlock = Object.hasOwn(form, "reference_block") || !isCount(beside) ? [] : [{ ...form, reference_block: beside }];
     for (const candidate of [form, ...withBlock]) {
-      const signed = rebuildSignedContent(hash, candidate);
+      const signed = rebuildSignedContent(hash, candidate, candidate, REBUILT_MEMBER_ORDERS);
       if (signed !== null) return { hash, content: signed, signature };
     }
   }
@@ -142,7 +146,7 @@ export async function withSignedReferenceBlock({
   }
   if (beside !== signedContent.reference_block) return content;
   const completed = { ...content, reference_block: beside };
-  if (rebuildSignedContent(hash, completed, signedContent) === null) return content;
+  if (rebuildSignedContent(hash, completed, signedContent, SIGNED_MEMBER_ORDERS) === null) return content;
   const message = await signedMessage();
   return message !== null && demosSignedBy(sender, message, transaction.signature) ? completed : content;
 }

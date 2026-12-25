@@ -40,6 +40,8 @@ const PURCHASE_ENDED = 'purchase-ended-before-handoff';
 const PURCHASE_ENDED_UNFETCHED = 'purchase-ended-before-fetch';
 // The request was fetched. The host's record, this journal and the chain prove that it was never signed and can never be included.
 const PURCHASE_ENDED_UNSIGNED = 'purchase-ended-before-signature';
+// Its purchase ended after the handoff, and the wallet's own row proved that its key was never called for it.
+const PURCHASE_ENDED_KEY_NEVER_CALLED = 'purchase-ended-key-never-called';
 // The wallet refused the write in the call that handed it over, before its key was called.
 const REFUSED_BEFORE_SIGNATURE = 'refused-before-signature';
 // Terminal stage for an unsigned plan retired after wallet denial or before handoff.
@@ -479,7 +481,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // With `hostRecord`, `recordNotIssued` gets the plan of an issued handoff and must throw unless the host's record proves it unfetched. It
   // saves nothing and answers false for a fetched one that the host proves unsigned; then it is called again after assertNeverIncluded.
   // A plan its own refused call already retired is kept as it is; the answer still needs every other condition, on each call.
-  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false }) {
+  // With `keyCallRow`, the wallet's own row of an issued handoff is asked before the host. A row for this plan decides alone: it frees only when the key was
+  // never called and `signedInHistory` finds no signed copy. The row is closed before the plan is freed, so no permit signs afterwards.
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false, keyCallRow, signedInHistory }) {
     return journal.withWalletLock(walletKey(writer), async () => {
       const planId = exactHash([scope, writer, logicalAddress]);
       const current = await journal.get(planId);
@@ -489,15 +493,18 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         || !object(current.artifact) || contentHash(current.artifact) !== agreementHash) {
         reject('agreement_plan_missing', 'no matching Agreement plan for this wallet');
       }
-      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_UNSIGNED].includes(current.retirement?.reason)) return { retired: true };
-      const heldByHost = hostRecord && current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create'
+      if (current.stage === DENIED_UNSIGNED && [PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_UNSIGNED, PURCHASE_ENDED_KEY_NEVER_CALLED].includes(current.retirement?.reason)) return { retired: true };
+      const issued = current.stage === 'handoff-issued' && current.authorizationProfile === 'embedded-storage-anchor-create'
         && !('authorizedTransaction' in current);
+      const row = issued && keyCallRow ? await keyCallRow.read(current) : 'none';
+      if (row === 'unknown') reject('agreement_handoff_unproven', 'the key-call row of this wallet has another shape');
+      const neverCalled = ['never-called', 'closed'].includes(row) && !await signedInHistory(current), heldByHost = hostRecord && issued && row === 'none';
       const refused = current.stage === DENIED_UNSIGNED && current.retirement?.reason === REFUSED_BEFORE_SIGNATURE && !('authorizedTransaction' in current);
-      if (!heldByHost && !refused && (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
+      if (!neverCalled && !heldByHost && !refused && (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
         || 'authorizationProfile' in current || 'authorizedTransaction' in current)) {
         reject('agreement_handoff_issued', 'the Agreement handoff has already been issued');
       }
-      if ((!heldByHost && !refused && current.stage !== 'prepared') || current.handoffMark !== HANDOFF_MARK) {
+      if ((!neverCalled && !heldByHost && !refused && current.stage !== 'prepared') || current.handoffMark !== HANDOFF_MARK) {
         reject('agreement_handoff_unproven', 'the saved plan cannot prove that no handoff was issued');
       }
       const record = await walletRecord(current.owner);
@@ -506,12 +513,15 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       const open = async () => (await ownRecords()).filter(plan => holdsLane(plan, writer));
       if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
-      const issued = heldByHost ? clone(current) : undefined, fetched = recordNotIssued(issued, refused) === false;
+      if (neverCalled) await keyCallRow.close(current);
+      const heldPlan = heldByHost || (hostRecord && row === 'closed') ? clone(current) : undefined, unsigned = refused || neverCalled, fetched = recordNotIssued(heldPlan, unsigned) === false;
       if (fetched) {
         await assertNeverIncluded(current, signedInJournal);
-        recordNotIssued(issued, refused, true);
+        recordNotIssued(heldPlan, unsigned, true);
       }
-      const reason = fetched ? PURCHASE_ENDED_UNSIGNED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
+      // Closed only after the chain's answers: a retry finds the row `closed` and reads the chain again only for a request the host retired.
+      if (heldByHost) await keyCallRow?.close(current);
+      const reason = fetched ? PURCHASE_ENDED_UNSIGNED : neverCalled ? PURCHASE_ENDED_KEY_NEVER_CALLED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
       if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason } });
       if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
       return { retired: true };
@@ -715,16 +725,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (open) reject('agreement_handoff_issued', 'the chain does not show that the fetched Agreement request can never be included');
   }
 
-  // Terminal retirement of one explicitly denied, never-authorized embedded
-  // handoff; `refusedInCall` says that the call which issued it saw the refusal. Under the writer's lane lock it requires: the exact retained plan
-  // at `handoff-issued` with no adopted authorization, the caller's proof that
-  // no signed wallet record exists for it (read inside this lock), an exact
-  // name index of at most 32 programs, each read and none of this owner, and an account nonce that has not
-  // consumed the plan's nonce (a later plan reuses that nonce, so the two can
-  // never both apply). Any
-  // other state, or any unavailable observation, rejects and stays fenced. The
-  // record is kept (never deleted) and can never issue, adopt or write again.
-  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned, refusedInCall = false }) {
+  // Terminal retirement of one explicitly denied, never-authorized embedded handoff; `refusedInCall` says that the call which issued it saw the
+  // refusal. Under the writer's lane lock it requires: the exact retained plan at `handoff-issued` with no adopted authorization, the caller's
+  // proof that no signed wallet record exists for it (read inside this lock), a `keyCallRow` that shows no key call for it, an exact name index
+  // of at most 32 programs, each read and none of this owner, and an account nonce that has not consumed the plan's nonce (a later plan reuses
+  // that nonce, so the two can never both apply). Any other state, or any unavailable observation, rejects and stays fenced. The record is
+  // kept (never deleted) and can never issue, adopt or write again.
+  async function retireDeniedHandoff({ logicalAddress, writer, walletAddress, provesUnsigned, refusedInCall = false, keyCallRow }) {
     if (typeof provesUnsigned !== 'function') reject('invalid', 'an unsigned-lane proof is required');
     return journal.withWalletLock(walletKey(writer), async () => {
       const current = await retained(logicalAddress, writer);
@@ -732,10 +739,14 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (current.stage === DENIED_UNSIGNED) return descriptor(current);
       if (current.stage !== 'handoff-issued' || current.authorizationProfile !== 'embedded-storage-anchor-create' || current.authorizedTransaction) reject('authorization-required', 'only an unauthorized issued handoff can be retired');
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
+      if (keyCallRow && ['called', 'unknown'].includes(await keyCallRow.read(current))) reject('authorization-required', 'the key may have been called for this handoff');
       await chainIdentity();
       await assertNoneListed(current);
       const nonce = await nodeCall('getAddressNonce', { address: current.owner });
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
+      // Closed only after the node's answers. A used nonce or a present program is a sign that the CREATE was sent, and where there was no row,
+      // a closed one would then free this plan after the purchase ended.
+      await keyCallRow?.close(current);
       current.stage = DENIED_UNSIGNED;
       current.retirement = { reason: refusedInCall ? REFUSED_BEFORE_SIGNATURE : 'explicit-wallet-denial-without-signed-record', observedAccountNonce: nonce };
       await persist(current);

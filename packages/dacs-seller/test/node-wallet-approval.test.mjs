@@ -14,11 +14,14 @@ import { JOBS, ledgerWorld } from './helpers/seller-node-wallet-ledger-world.mjs
 import { artifactAuthority, confirmationFor, deliveredHashFor, PAYMENT_TX_REF, pin, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { liveAdapter } from './helpers/sr2-live-fixture.mjs';
 
-const { OPERATOR_CLOSING, confirmedWriteOs, createExactOperatorApproval } = await import('../src/devnet-demo/operator-approval.mjs');
+const { OPERATOR_CLOSING, confirmedWriteOs, createExactOperatorApproval, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
 const { deriveWalletIdentity } = await import('../src/cli/node-identity.mjs');
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const { sellerDiagnostic } = await import('../src/seller-diagnostics.mjs');
 
+const HOUR_MS = 60 * 60 * 1000;
+/** How long an evidence hold lasts, by the wall or the steady clock (the client's PAID_APPROVAL_MS). */
+const HOLD_MS = 15 * 60 * 1000;
 // The transport's inclusion poll sleeps 500 ms between reads, up to 240 times.
 const CLOCK_STEP_MS = 500;
 const CLOCK_STEPS = 2_000;
@@ -533,8 +536,6 @@ test('the ledger refuses a payment-evidence-storage-create request whose values 
     'a program name that is not the logical address\'s': inContent({ programName: 'TEST-program' }),
     'a nonce of zero': inContent({ nonce: 0 }),
     'a timestamp that is text': inContent({ timestamp: '7' }),
-    'a negative reference block': inContent({ referenceBlock: -1 }),
-    'a reference block that is text': inContent({ referenceBlock: '1' }),
     'another network': inContent({ network: 'TEST-network' }),
     'another chain identity': inContent({ chainIdentity: '1'.repeat(64) }),
     'another content hash': inContent({ contentHash: '1'.repeat(64) }),
@@ -603,6 +604,119 @@ test('a payment-evidence request approved at one OS debit and confirmed with a c
   assertSent(await world.anchor(input));
   assert.equal((await world.reconcile(input)).status, 'applied');
   assert.deepEqual((await world.ledger.completions(id)).map(line => line.outcome), ['spent'], 'the original authorization is the one that settled');
+});
+
+/** `world`'s evidence signed and confirmed by the node, with no answer of the ledger yet: its open binding, request and signed CREATE, and `at(height)`,
+ * the node's confirmation of that CREATE at another height with the hash of that content. */
+async function signedAndUnconfirmed(world) {
+  world.faults.confirm = () => { throw CUT; };
+  await assert.rejects(world.anchor(world.evidenceInput()));
+  delete world.faults.confirm;
+  const [signed] = world.node.confirms, requestText = (await world.ledger.signLines())[0].requestBytes;
+  const confirmationOf = transaction => ({ result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction } } });
+  const withContent = content => confirmationOf({ ...signed, hash: sha256(JSON.stringify(content)), content });
+  return { binding: { ledgerId: await onlyAuthorization(world), requestText }, request: JSON.parse(requestText), signed, confirmationOf, withContent,
+    at: height => withContent({ ...signed.content, reference_block: height }) };
+}
+const ledgerText = world => readFile(world.ledger.path, 'utf8');
+
+test('the ledger takes only a request without a block height and wants one in the signed content', async t => {
+  const world = await ledgerWorld(t), { binding, request, signed, withContent, at } = await signedAndUnconfirmed(world), { confirm } = world.approve.retained;
+  assert.equal('referenceBlock' in request.content, false, 'the request the ledger took has no height');
+  const before = await ledgerText(world);
+  for (const height of [signed.content.reference_block, 0, -1, '1', null]) {
+    await assert.rejects(prepareRetained(world, { ...request, content: { ...request.content, referenceBlock: height } }), { code: 'invalid_params' }, String(height));
+  }
+  const refused = { 'no height': withContent(without(signed.content, 'reference_block')), 'a negative height': at(-1), 'a height that is text': at('1'), 'a broken height': at(0.5), 'an unsafe height': at(Number.MAX_SAFE_INTEGER + 1) };
+  for (const [label, confirmation] of Object.entries(refused)) assert.equal(await confirm(binding, confirmation), false, label);
+  assert.equal(await ledgerText(world), before, 'no line for any of them');
+  const debitOs = confirmedWriteOs(at(signed.content.reference_block), request);
+  assert.ok(debitOs > 0n);
+  for (const height of [0, 1, 2, Number.MAX_SAFE_INTEGER]) assert.equal(confirmedWriteOs(at(height), request), debitOs, String(height));
+  assert.equal(await confirm(binding, at(0)), true, 'a height of 0 is confirmed');
+  assert.equal((await world.ledger.linked(binding.ledgerId)).length, 1);
+});
+
+test('a repeated confirmation must be for the recorded transaction', async t => {
+  const world = await ledgerWorld(t), { binding, signed, confirmationOf, at } = await signedAndUnconfirmed(world), { confirm } = world.approve.retained;
+  const transactionAt = height => at(height).response.data.transaction;
+  assert.equal(await confirm(binding, at(2)), true, 'the first confirmation is recorded');
+  const recorded = await ledgerText(world);
+  const others = { 'the next height with its own hash': at(3), 'the next height under the recorded hash': confirmationOf({ ...transactionAt(3), hash: transactionAt(2).hash }),
+    'another hash at the recorded height': confirmationOf({ ...transactionAt(2), hash: transactionAt(3).hash }), 'no hash': confirmationOf(without(transactionAt(2), 'hash')),
+    'a malformed hash': confirmationOf({ ...transactionAt(2), hash: 'TEST-hash' }), 'the bytes that were signed': confirmationOf(signed) };
+  for (const [label, other] of Object.entries(others)) {
+    assert.equal(await confirm(binding, other), false, label);
+    assert.equal(await ledgerText(world), recorded, `${label}: the ledger file is unchanged`);
+  }
+  // Also with a policy that refuses now: another transaction gets no line, not even a refusal's.
+  world.purchaseState.purchase = { ...world.purchaseState.paid, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true };
+  assert.equal(await confirm(binding, at(3)), false);
+  assert.equal(await ledgerText(world), recorded, 'a refusing policy: the ledger file is unchanged');
+  world.purchaseState.purchase = world.purchaseState.paid;
+  assert.equal(await confirm(binding, at(2)), true, 'the recorded transaction again');
+  assert.equal(await ledgerText(world), recorded, 'still one line');
+  assert.equal((await world.ledger.linked(binding.ledgerId)).length, 1);
+});
+
+test('a repeated confirmation of one recorded without a hash may leave the hash out too, but not give one', async t => {
+  const world = await ledgerWorld(t), { binding, signed, confirmationOf } = await signedAndUnconfirmed(world), { confirm } = world.approve.retained;
+  const withoutHash = confirmationOf(without(signed, 'hash'));
+  assert.equal(await confirm(binding, withoutHash), true, 'the first confirmation is recorded');
+  const recorded = await ledgerText(world);
+  for (const [label, hash, accepted] of [['no hash again', undefined, true], ['a malformed hash', 'TEST-hash', false], ['the hash of the signed bytes', signed.hash, false]]) {
+    assert.equal(await confirm(binding, hash === undefined ? withoutHash : confirmationOf({ ...signed, hash })), accepted, label);
+    assert.equal(await ledgerText(world), recorded, `${label}: the ledger file is unchanged`);
+  }
+});
+
+test('an ended evidence hold frees the signer in the real ledger while the wall clock is still an hour behind its sign line', async t => {
+  const world = await ledgerWorld(t), input = world.evidenceInput(), ahead = () => world.wallet.paymentEvidenceAdapter.approveAhead(input);
+  const steady = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => steady() + elapsed);
+  world.options.clock.now = () => world.purchaseState.now;
+  const { approval: ended } = await ahead(), endedId = await onlyAuthorization(world);
+  // The wall clock is set back, and the steady clock ends the hold.
+  world.purchaseState.now = T0 - HOUR_MS;
+  elapsed = HOLD_MS;
+  assert.equal(ended.revision(), null, 'the hold has ended');
+  assert.deepEqual(await ended.release(), { released: true });
+  const [completion, ...more] = await world.ledger.completions(endedId);
+  assert.deepEqual([completion.outcome, completion.recordedAt, more], ['released', T0, []], 'one completion, at the time of its sign line');
+
+  // A process that stops with an open hold: the next start releases it, also with the clock still behind.
+  world.purchaseState.now = T0;
+  await ahead();
+  const [{ reservationId: leftId }] = await world.ledger.open();
+  world.purchaseState.now = T0 - HOUR_MS;
+  await world.reopen();
+  assert.deepEqual((await world.ledger.completions(leftId)).map(line => [line.outcome, line.recordedAt]), [['released', T0]]);
+  const behind = () => ({ deadline: world.purchaseState.now + 10_000 });
+  assertSent(await world.anchor(input, behind()));
+  const [{ reservationId: sentId, recordedAt }] = await world.ledger.open();
+  assert.equal(recordedAt, T0 - HOUR_MS, 'the clock is still behind');
+  world.purchaseState.now = recordedAt - HOUR_MS;
+  assert.equal((await world.reconcile(input, behind())).status, 'applied');
+  assert.deepEqual((await world.ledger.completions(sentId)).map(line => [line.outcome, line.recordedAt]), [['spent', recordedAt]]);
+
+  // A stored completion that is earlier than its sign line is malformed.
+  const lines = await world.ledger.lines(), stored = recordedAtOfRelease => lines.map(line => JSON.stringify(line.reservationId === endedId && line.outcome ? { ...line, recordedAt: recordedAtOfRelease } : line)).join('\n');
+  assert.equal(parsePolicyLedger(stored(T0)).rows.length, 3);
+  assert.throws(() => parsePolicyLedger(stored(T0 - 1)), /seller approval evidence is malformed/);
+});
+
+test('the ledger logs the exact request and the exact signed content with their hashes', async t => {
+  const world = await ledgerWorld(t);
+  world.faults.prepare = async (prepare, args) => { const handle = await prepare(...args); world.node.head = 2; return handle; };
+  assertSent(await world.anchor(world.evidenceInput()));
+  const [sign, ...moreSigns] = await world.ledger.signLines(), [linked, ...moreLinked] = await world.ledger.linked(sign.reservationId), [sent] = world.node.broadcasts;
+  assert.deepEqual([moreSigns, moreLinked, world.node.confirms.length, world.node.broadcasts.length], [[], [], 1, 1], 'one question, one confirmation, one send');
+  assert.equal(sign.approvalHash, sha256(sign.requestBytes), 'the sign line has the hash of its bytes');
+  assert.deepEqual([/reference_?block/i.test(sign.requestBytes), linked.requestBytes, linked.approvalHash], [false, sign.requestBytes, sign.approvalHash], 'and they have no height');
+  assert.equal(linked.confirmation.content.reference_block, 2, 'the confirmation line has the signed height');
+  assert.equal(JSON.stringify(linked.confirmation.content), JSON.stringify(sent.content), 'in the exact signed content');
+  assert.deepEqual([linked.confirmation.hash, sha256(JSON.stringify(linked.confirmation.content))], [sent.hash, sent.hash], 'with its transaction hash');
 });
 
 test('under the L4 testnet policy a payment-evidence-storage-create decision is logged with its exact bytes and hash, and no auto-approve path exists for the kind', async t => {
@@ -740,9 +854,12 @@ test('policy mode refuses a missing buyer binding', async t => {
 test('policy confirmation of a payment-evidence CREATE checks the reference block, network and chain identity', async t => {
   const world = await ledgerWorld(t), request = await adapterRequest(world), [signed] = world.node.confirms;
   const confirmed = content => ({ result: 200, response: { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: { ...signed, content } } } });
-  assert.equal(confirmedWriteOs(confirmed(signed.content), request), BigInt(request.content.debit.storageFeeOs) + BigInt(request.content.debit.gasOs));
+  const debitOs = BigInt(request.content.debit.storageFeeOs) + BigInt(request.content.debit.gasOs);
+  assert.equal(confirmedWriteOs(confirmed(signed.content), request), debitOs);
+  assert.equal(confirmedWriteOs(confirmed({ ...signed.content, reference_block: 2 }), request), debitOs, 'another reference block');
   for (const [label, content] of [['no network', without(signed.content, 'network')], ['no chain identity', without(signed.content, 'chainIdentity')],
-    ['no reference block', without(signed.content, 'reference_block')], ['another reference block', { ...signed.content, reference_block: 2 }],
+    ['no reference block', without(signed.content, 'reference_block')], ['a negative reference block', { ...signed.content, reference_block: -1 }],
+    ['a reference block that is text', { ...signed.content, reference_block: '1' }],
     ['another network', { ...signed.content, network: 'TEST-network' }], ['another chain identity', { ...signed.content, chainIdentity: 'f'.repeat(64) }]]) {
     assert.equal(confirmedWriteOs(confirmed(content), request), null, label);
   }

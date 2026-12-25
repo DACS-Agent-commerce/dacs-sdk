@@ -19,7 +19,7 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 // held protocol recheck.
 const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'retireUnsentAgreementPlan',
   'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan',
-  'agreementSubmit', 'completionRequest', 'completionCountersign'];
+  'agreementSubmit', 'completionRequest', 'completionCountersign', 'settleRetainedPayment'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
 const PROTOCOL_HELD = ['prepareTerms', 'sessionBeginRequest', 'sessionBeginAccept', 'identityRequest', 'sessionIdentityAccept', 'sessionContextAccept', 'planRequest', 'signRequest', 'submitAgreement', 'retireUnsentAgreementPlan',
   'recheckCommitment', 'recheck', 'withNativePaymentLane', 'readNativePaymentLane'];

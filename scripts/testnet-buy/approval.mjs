@@ -29,7 +29,7 @@ const isObject = (value) => value !== null && typeof value === 'object';
 
 /**
  * createTerminalApproval({ input, output, latch }) returns `{ approve, approvedWalletFactory, promptExact, stopped }`.
- * `promptExact(bytesText)` shows the text escaped and its SHA-256, then resolves true only for the line
+ * `promptExact(bytesText, note)` shows the text escaped, the note and the text's SHA-256, then resolves true only for the line
  * `APPROVE <hash>`; any other line, end of input, an input error or a latch stop resolves false, once per prompt.
  * `approve(request)` is the wallet's approval callback: it prompts on the canonical request for `sign` and resolves
  * false without a prompt for every other method. `approvedWalletFactory({ session })` returns a synchronous
@@ -38,7 +38,7 @@ const isObject = (value) => value !== null && typeof value === 'object';
  * `latch.stopped` itself.
  */
 export function createTerminalApproval({ input, output, latch }) {
-  function promptExact(bytesText) {
+  function promptExact(bytesText, note = '') {
     return new Promise((resolve) => {
       if (latch.stopped() || input.readableEnded) { resolve(false); return; }
       const hash = sha256Hex(bytesText);
@@ -65,7 +65,7 @@ export function createTerminalApproval({ input, output, latch }) {
       unsubscribe = latch.subscribe(() => settle(false));
       // A stop between the first check and the subscription has already settled the prompt.
       if (settled || latch.stopped()) { settle(false); unsubscribe(); return; }
-      output.write(`${escapeForTerminal(bytesText)}\nSHA-256 ${hash}\nType APPROVE ${hash} to approve; anything else refuses: `);
+      output.write(`${escapeForTerminal(bytesText)}\n${note && `${note}\n`}SHA-256 ${hash}\nType APPROVE ${hash} to approve; anything else refuses: `);
       input.on('data', onData);
       input.on('end', onClosed);
       input.on('close', onClosed);
@@ -201,7 +201,8 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs }));
     if (preview.refused) return preview.refused;
     const { content, prepared } = preview.value;
-    if (!(await approval.promptExact(canonicalize(content)))) return refusal('user_rejected', DECLINED_MESSAGE);
+    const note = `Highest fee: ${feeCeilingOs} OS. Only the current block height is still filled in when the wallet signs; everything else stays as shown.`;
+    if (!(await approval.promptExact(canonicalize(content), note))) return refusal('user_rejected', DECLINED_MESSAGE);
     const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
     if (authorized.refused) return authorized.refused;
     return sendInPass(view, request, authorized.value, feeCeilingOs);

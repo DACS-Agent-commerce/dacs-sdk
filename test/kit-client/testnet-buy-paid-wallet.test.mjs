@@ -3,6 +3,7 @@
 // and the members the returned wallet forwards. The node is the client's scripted TP-1 node; the clock is injected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { PAID_WRITE_FEE_CEILING_OS, canonicalize } from '@kynesyslabs/dacs-client';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
@@ -104,6 +105,11 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
   assert.deepEqual(request.option, { paidApproval: authorize.permit });
   assert.equal(w.terminal.prompts.length, 1);
   assert.ok(w.terminal.prompts[0].startsWith(canonicalize(prepare.preview.content)), 'the prompt shows the complete frozen content');
+  const [shownContent, note, hashLine] = w.terminal.prompts[0].split('\n');
+  assert.equal(note, `Highest fee: ${PAID_WRITE_FEE_CEILING_OS} OS. Only the current block height is still filled in when the wallet signs; everything else stays as shown.`);
+  assert.equal(hashLine, 'SHA-256 ' + createHash('sha256').update(shownContent).digest('hex'), 'the typed hash is of the content alone');
+  assert.equal(prepare.preview.content.content.feeCeilingOs, PAID_WRITE_FEE_CEILING_OS);
+  assert.doesNotMatch(w.terminal.prompts[0], /reference_?block|"height"/i, 'no height is shown as approved');
   assert.ok(BigInt(prepare.preview.content.content.debit.totalOs) > BigInt(PAID_WRITE_FEE_CEILING_OS), 'the total debit is above the fee ceiling');
   assert.ok(w.terminal.prompts[0].includes('"networkBinding":{'));
   const [pass] = w.passes;
