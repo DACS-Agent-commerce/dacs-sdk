@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import net from "node:net";
 import { Identities } from "@kynesyslabs/demosdk/abstraction";
+import type { Demos } from "@kynesyslabs/demosdk/websdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from "../../src/canonical/index.js";
@@ -73,6 +74,12 @@ interface SavedNode {
   readonly forbidden: Readonly<ForbiddenCounts>;
   readonly journal: DemosWriteJournal;
   readonly restore: () => void;
+}
+
+interface SpyableRawClient {
+  rpc_url: string | null;
+  _doPost: (url: unknown, request: unknown, headers?: unknown, opts?: unknown) => Promise<unknown>;
+  call: (method: unknown, message?: unknown, data?: unknown, extra?: unknown) => Promise<unknown>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -474,10 +481,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
   ];
   await adapter.initialize();
   Object.assign(adapter, { connected: true });
-  const raw = adapter.raw as unknown as {
-    rpc_url: string | null;
-    _doPost: (url: unknown, request: unknown, headers?: unknown, opts?: unknown) => Promise<unknown>;
-  };
+  const raw = adapter.raw as unknown as SpyableRawClient;
   const previousRpcUrl = raw.rpc_url;
   raw.rpc_url = SAVED_RPC_URL;
 
@@ -542,7 +546,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
       }
       return refuseForbidden("doPost", sub ? `_doPost:${method}:${sub}` : `_doPost:${method}`);
     }),
-    vi.spyOn(adapter.raw, "call").mockImplementation(async (method: unknown, message: unknown, _data?: unknown, extra?: unknown) => {
+    vi.spyOn(raw, "call").mockImplementation(async (method: unknown, message: unknown, _data?: unknown, extra?: unknown) => {
       const label = method === "nodeCall" && typeof message === "string" && message.length > 0
         ? `call:${method}:${message}`
         : typeof extra === "string" && extra.length > 0
@@ -818,8 +822,9 @@ describe("node evidence comparison", () => {
         .rejects.toThrow("forbidden call: nodeCall:getStorageProof");
       expect(node.forbidden.credentialRead).toBe(2);
 
+      const fullRaw = node.adapter.raw as unknown as Demos;
       const identityReply = await new Identities().getIdentities(
-        node.adapter.raw,
+        fullRaw,
         "getIdentities",
         WRITER_HEX,
       );
@@ -828,15 +833,15 @@ describe("node evidence comparison", () => {
       expect(node.forbidden.doPost).toBe(1);
       expect(node.forbidden.credentialRead).toBe(3);
 
-      await expect(node.adapter.raw.getStorageProof([NATIVE]))
+      await expect(fullRaw.getStorageProof([NATIVE]))
         .rejects.toThrow("forbidden call: _doPost:nodeCall:getStorageProof");
       expect(node.calls.get("_doPost:nodeCall:getStorageProof")).toBe(1);
       expect(node.forbidden.doPost).toBe(2);
       expect(node.forbidden.credentialRead).toBe(4);
 
       await expect(
-        node.adapter.raw.broadcast(
-          { response: { data: { valid: true } } } as Parameters<typeof node.adapter.raw.broadcast>[0],
+        fullRaw.broadcast(
+          { response: { data: { valid: true } } } as Parameters<Demos["broadcast"]>[0],
         ),
       ).rejects.toThrow("forbidden call: call:execute:broadcastTx");
       expect(node.calls.get("call:execute:broadcastTx")).toBe(1);
