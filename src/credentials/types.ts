@@ -18,6 +18,20 @@ export const CREDENTIAL_REASONS = Object.freeze([
 ] as const);
 export type CredentialReason = (typeof CREDENTIAL_REASONS)[number];
 
+/** Why a checked LEI credential has its result. No reason carries any text from outside. */
+export const LEI_REASONS = Object.freeze([
+  "current", // ISSUED
+  "not-current", // LAPSED, RETIRED, PENDING_TRANSFER, PENDING_ARCHIVAL
+  "invalid-or-replaced", // ANNULLED, DUPLICATE, MERGED, CANCELLED
+  "not-in-register", // the register answered 404
+  "status-unknown", // a status that the table doesn't have
+  "register-unavailable", // another answer than 200 or 404, or no answer
+  "answer-unreadable", // not JSON, or an `errors` answer
+  "read-not-provable", // the network's read can't be proven
+  "recipe-not-usable",
+] as const);
+export type LeiReason = (typeof LEI_REASONS)[number];
+
 /** How old a check may be in this purchase, in seconds. Saved with the purchase. */
 export interface AgeLimits {
   readonly domain: number;

@@ -3,10 +3,16 @@ import { types as nodeTypes } from "node:util";
 import { isCanonicalDomainHostname } from "../identity/domainHost.js";
 import { DAY_SEC } from "../ingress/v1/contract/compatibility.js";
 import { isRecord } from "../internal/isRecord.js";
+import { isLeiClaim, leiWords, type LeiCredential } from "./lei.js";
 import { formatUtcDate, isDisplayableTimestamp } from "./ownClaims.js";
 import { recipePhaseSentence } from "./recipes.js";
 import { credentialAt } from "./saved.js";
-import { CREDENTIAL_REASONS, type Credential, type CredentialReason } from "./types.js";
+import {
+  CREDENTIAL_REASONS,
+  type CheckedCredential,
+  type Credential,
+  type CredentialReason,
+} from "./types.js";
 
 const HEX_32 = /^[0-9a-f]{64}$/;
 const DECISIONS = new Set(["pass", "fail", "indeterminate", "error"]);
@@ -114,7 +120,7 @@ function hasValidPassDates(
 
 /** The words for one credential at one time. `side` is the party that presented it. */
 export function credentialWords(
-  credential: Credential,
+  credential: Credential | LeiCredential,
   side: "seller" | "buyer",
   at: number,
 ): Readonly<{ words: string; detail: string | null }> {
@@ -126,6 +132,12 @@ export function credentialWords(
   }
 
   if (credential.standing === "claimed") {
+    if (isLeiClaim(credential.claim)) {
+      return Object.freeze({
+        words: "Claimed only. It wasn't looked up.",
+        detail: null,
+      });
+    }
     const base = `Claimed only. The ${side} says this is its account. There is no check for it yet.`;
     if (credential.note === "listed") {
       return Object.freeze({
@@ -142,8 +154,13 @@ export function credentialWords(
     return Object.freeze({ words: base, detail: null });
   }
 
+  if (credential.standing === "checked" && isLeiClaim(credential.claim)) {
+    return leiWords(credential as LeiCredential, side, at);
+  }
+
   if (
     credential.standing !== "checked" ||
+    !("rules" in credential) ||
     typeof credential.decision !== "string" ||
     !DECISIONS.has(credential.decision) ||
     typeof credential.reason !== "string" ||
@@ -152,33 +169,34 @@ export function credentialWords(
     return Object.freeze({ words: "Couldn't be checked now.", detail: null });
   }
 
-  const host = canonicalDomainHost(credential.claim);
-  const rulesValid = isValidRules(credential.rules);
+  const checked = credential as CheckedCredential;
+  const host = canonicalDomainHost(checked.claim);
+  const rulesValid = isValidRules(checked.rules);
   const effective = credentialAt(
     {
-      decision: credential.decision,
-      reason: credential.reason as CredentialReason,
-      validUntil: credential.validUntil,
-      countsUntil: credential.countsUntil,
+      decision: checked.decision,
+      reason: checked.reason as CredentialReason,
+      validUntil: checked.validUntil,
+      countsUntil: checked.countsUntil,
     },
     at,
   );
-  const detail = formatDetail(credential, false);
+  const detail = formatDetail(checked, false);
 
   if (effective.decision === "pass") {
     if (
       host === null ||
-      credential.reason !== "authenticated" ||
-      credential.controlled !== true ||
+      checked.reason !== "authenticated" ||
+      checked.controlled !== true ||
       !rulesValid ||
-      !hasValidPassDates(credential, at)
+      !hasValidPassDates(checked, at)
     ) {
       return Object.freeze({ words: "Couldn't be checked now.", detail });
     }
-    const date = formatUtcDate(credential.verifiedAt);
+    const date = formatUtcDate(checked.verifiedAt);
     return Object.freeze({
       words: `Proven. ${host} was linked to this Demos account on ${date}. The Demos network checked it then.`,
-      detail: formatDetail(credential, true),
+      detail: formatDetail(checked, true),
     });
   }
 
@@ -186,10 +204,10 @@ export function credentialWords(
     effective.decision === "fail" &&
     (effective.reason === "proof-out-of-date" || effective.reason === "older-than-limit")
   ) {
-    if (host === null || !isDisplayableTimestamp(credential.verifiedAt)) {
+    if (host === null || !isDisplayableTimestamp(checked.verifiedAt)) {
       return Object.freeze({ words: "Couldn't be checked now.", detail });
     }
-    const date = formatUtcDate(credential.verifiedAt);
+    const date = formatUtcDate(checked.verifiedAt);
     return Object.freeze({
       words: `Proof is out of date. ${host} was linked on ${date}. The owner has to link it again.`,
       detail,
