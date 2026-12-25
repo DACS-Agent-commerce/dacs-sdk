@@ -2,7 +2,6 @@
 // node's canonical JSON (sorted keys, no Unicode normalization, any finite number); validator sets are hashed over
 // its JCS form (RFC 8785 with string values NFC-normalized and only safe integers). Both throw a fixed short message
 // for a value the node refuses.
-import { EVIDENCE_HARD_LIMITS } from "./types.js";
 
 const CANONICAL_JSON_UNSUPPORTED = "canonical_json_unsupported";
 const JCS_UNSUPPORTED = "jcs_unsupported";
@@ -32,7 +31,7 @@ function canonicalText(value: unknown, ancestors: object[]): string | undefined 
     default:
       return undefined;
   }
-  if (!isPlainContainer(value) || ancestors.includes(value) || ancestors.length >= EVIDENCE_HARD_LIMITS.maxJsonDepth) {
+  if (!isPlainContainer(value) || ancestors.includes(value)) {
     throw new TypeError(CANONICAL_JSON_UNSUPPORTED);
   }
   ancestors.push(value);
@@ -77,7 +76,7 @@ function jcsText(value: unknown, ancestors: object[]): string {
     default:
       throw new TypeError(JCS_UNSUPPORTED);
   }
-  if (!isPlainContainer(value) || ancestors.includes(value) || ancestors.length >= EVIDENCE_HARD_LIMITS.maxJsonDepth) {
+  if (!isPlainContainer(value) || ancestors.includes(value)) {
     throw new TypeError(JCS_UNSUPPORTED);
   }
   ancestors.push(value);

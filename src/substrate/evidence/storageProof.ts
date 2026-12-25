@@ -58,8 +58,14 @@ function recordValueHash(record: Record<string, unknown>): string | null {
 }
 
 function parseSiblings(siblings: unknown): Uint8Array[] | null {
-  if (!Array.isArray(siblings) || siblings.length > MAX_SIBLINGS || !siblings.every(isHex64)) return null;
-  return siblings.map(hexBytes);
+  if (!Array.isArray(siblings) || siblings.length > MAX_SIBLINGS) return null;
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < siblings.length; i += 1) {
+    const entry: unknown = siblings[i];
+    if (!isHex64(entry)) return null;
+    out.push(hexBytes(entry));
+  }
+  return out;
 }
 
 function parseTerminal(terminal: unknown): Terminal | null {

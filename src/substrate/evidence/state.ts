@@ -110,12 +110,16 @@ function buildStateFacts(raw: unknown, signing: unknown): { readonly facts: Stat
         ...(typeof rec.lastModifiedByTx === "string" ? { latestMutationTx: rec.lastModifiedByTx } : {}),
       });
     } else {
+      const rawTerminal = entry.terminal as Record<string, unknown>;
+      const terminalCore = rawTerminal.kind === "empty"
+        ? { kind: "empty" }
+        : { kind: "leaf", key: rawTerminal.key, valueHash: rawTerminal.valueHash };
       proofs.push({
         key: entry.storageAddress,
         nativeAddress: entry.storageAddress,
         stateRoot,
         proofKind: "sparse-merkle-empty-address",
-        proofHash: sha256Hex(nodeCanonicalJson([stateRoot, entry.storageAddress, entry.siblings, entry.terminal])),
+        proofHash: sha256Hex(nodeCanonicalJson([stateRoot, entry.storageAddress, entry.siblings, terminalCore])),
       });
     }
   }
@@ -247,6 +251,7 @@ export async function checkedBlocks(
   trust: Readonly<TrustedStart>,
 ): Promise<readonly CheckedBlock[] | StopResult> {
   if (trust.checkpoint === null) return { verdict: "unknown", reason: "proof-unverified" };
+  if (!isRecord(raw)) return { verdict: "invalid", reason: "input-malformed" };
   try {
     const history = readHistory(raw.blocks, raw.validatorLists);
     const first = history.blocks[0]!;

@@ -1,4 +1,5 @@
 import { deepFreeze } from "../../internal/deepFreeze.js";
+import { isRecord } from "../../internal/isRecord.js";
 import type { ExpectedDemosChainIdentity } from "../SubstrateAdapter.js";
 import { checkedBlocks } from "./state.js";
 import type { RawStateProofBundle } from "./state.js";
@@ -90,6 +91,19 @@ export async function catchUp(input: Readonly<{
       };
     }
     if (input.signal?.aborted) throw input.signal.reason;
+    if (!isRecord(batch)) {
+      return {
+        checkpoint: current,
+        reachedTip: false,
+        stopped: { verdict: "unknown", reason: "evidence-unavailable" },
+      };
+    }
+    if (batch.reachedTip === true && Array.isArray(batch.blocks) && batch.blocks.length === 1) {
+      const only: unknown = batch.blocks[0];
+      if (isRecord(only) && only.number === current.height && only.hash === current.hash) {
+        return { checkpoint: current, reachedTip: true };
+      }
+    }
     const checked = await checkedBlocks(batch, { ...input.start, checkpoint: current });
     if (!Array.isArray(checked)) {
       return { checkpoint: current, reachedTip: false, stopped: checked as { readonly verdict: "unknown" | "invalid" | "unsupported"; readonly reason: EvidenceReason } };
@@ -108,7 +122,7 @@ export async function catchUp(input: Readonly<{
     }
     current = next;
     if (input.signal?.aborted) throw input.signal.reason;
-    if (batch.reachedTip) {
+    if (batch.reachedTip === true) {
       return { checkpoint: current, reachedTip: true };
     }
   }
