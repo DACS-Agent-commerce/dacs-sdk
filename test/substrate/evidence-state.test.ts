@@ -250,13 +250,13 @@ describe("evidence state verification", () => {
     expect(stateResult).toMatchObject({ verdict: "present" });
 
     const badRaw = structuredClone(chain.raw);
-    const anchorSigs = badRaw.blocks[badRaw.blocks.length - 1]!.signatures as Record<string, string>;
-    for (const key of Object.keys(anchorSigs)) {
-      const sig = anchorSigs[key]!;
-      anchorSigs[key] = `${sig[0] === "0" ? "1" : "0"}${sig.slice(1)}`;
+    const middleSigs = badRaw.blocks[1]!.signatures as Record<string, string>;
+    for (const key of Object.keys(middleSigs)) {
+      const sig = middleSigs[key]!;
+      middleSigs[key] = `${sig[0] === "0" ? "1" : "0"}${sig.slice(1)}`;
     }
     const badStateResult = await lib.verifyStateEvidence(vmInput, inVm(badRaw), inVm(chain.trust));
-    expect(badStateResult).toMatchObject({ verdict: "invalid" });
+    expect(badStateResult).toMatchObject({ verdict: "invalid", reason: "evidence-contradictory" });
   });
 
   it("refuses every question when the profile revision is null and refuses account-identity reads", async () => {
