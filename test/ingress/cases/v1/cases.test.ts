@@ -5,10 +5,19 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
+import { ARTIFACT_SEPARATORS } from "../../../../src/artifacts/registry.js";
+import { isIdentityBundle } from "../../../../src/artifacts/validators.js";
+import { contentHash } from "../../../../src/canonical/hash.js";
+import { canonicalize } from "../../../../src/canonical/jcs.js";
+import { ed25519Verify, publicKeyFromRaw } from "../../../../src/crypto/ed25519Verify.js";
 import { SIGNATURE_DOMAIN_SEPARATORS } from "../../../../src/crypto/signedBytes.js";
+import { autoAcceptInstanceBytes, sessionBindingBytes } from "../../../../src/crypto/signing.js";
+import { identityBundleHash } from "../../../../src/identity/bundle.js";
+import { checkPresentation } from "../../../../src/identity/presentationControl.js";
 import { REFUSALS } from "../../../../src/ingress/v1/contract/refusals.js";
 import { CAUSES, NEXT_STEPS } from "../../../../src/ingress/v1/contract/types.js";
 import { DACS_STANDARD_PIN } from "../../../../src/version.js";
+import { DACS_SELLER_HTTP_DOMAINS } from "../../../../src/wire/routes.js";
 
 // @ts-expect-error stand-in.mjs is a plain Node ESM test helper without a separate declaration file
 import * as rawStandIn from "./stand-in.mjs";
@@ -35,6 +44,7 @@ interface SharedExample {
   readonly input: Readonly<Record<string, unknown>>;
   readonly expected: "accepted" | "refused";
   readonly word: string | null;
+  readonly wordOpen?: true;
   readonly wordList?: string;
   readonly cause?: string;
   readonly next?: string;
@@ -262,6 +272,7 @@ describe("shared ingress example set", () => {
 
       if (row.expected === "accepted") {
         expect(row.word, row.id).toBeNull();
+        expect(row.wordOpen, row.id).toBeUndefined();
         expect(row.wordList, row.id).toBeUndefined();
         expect(row.cause, row.id).toBeUndefined();
         expect(row.next, row.id).toBeUndefined();
@@ -281,9 +292,14 @@ describe("shared ingress example set", () => {
         expect(row.expected, row.id).toBe("refused");
         expect(causeSet.has(row.cause ?? ""), row.id).toBe(true);
         expect(nextSet.has(row.next ?? ""), row.id).toBe(true);
-        if (row.word === null || row.word in REFUSALS) {
+        if (row.word === null) {
+          expect(row.wordOpen, row.id).toBe(true);
+          expect(row.wordList, row.id).toBeUndefined();
+        } else if (row.word in REFUSALS) {
+          expect(row.wordOpen, row.id).toBeUndefined();
           expect(row.wordList, row.id).toBeUndefined();
         } else {
+          expect(row.wordOpen, row.id).toBeUndefined();
           expect(EXTERNAL_WORD_LISTS.has(row.wordList ?? ""), row.id).toBe(true);
         }
       }
@@ -671,5 +687,267 @@ describe("shared ingress example set", () => {
     expect(ageDefault.want).toStrictEqual({ domainSec: 7_776_000, leiSec: 7_776_000 });
     expect(typeof ageDefault.note).toBe("string");
     expect((ageDefault.note ?? "").length).toBeGreaterThan(0);
+  });
+
+  it("two-part signing examples match sessionBindingBytes and autoAcceptInstanceBytes", () => {
+    const sb = example("sign.two-part/session-binding");
+    const sbBytes = sessionBindingBytes(
+      sb.input.sessionKeyHex as string,
+      sb.input.bundleHash as string,
+    );
+    expect(sb.want?.signedBytesHex).toBe(Buffer.from(sbBytes).toString("hex"));
+    expect(sb.want?.recordHash).toBeUndefined();
+    expect(sb.note).toContain("Two framed 64-hex values, never one hash");
+    const sbSignerKey = (sb.want?.signer as string).slice("did:demos:agent:".length);
+    expect(
+      ed25519Verify(
+        sbBytes,
+        Buffer.from(sb.want?.signature as string, "base64url"),
+        publicKeyFromRaw(Buffer.from(sbSignerKey, "hex")),
+      ),
+    ).toBe(true);
+
+    const aa = example("sign.two-part/auto-accept-instance");
+    const aaBytes = autoAcceptInstanceBytes(
+      aa.input.agreementHash as string,
+      aa.input.autoAcceptCommitmentHash as string,
+    );
+    expect(aa.want?.signedBytesHex).toBe(Buffer.from(aaBytes).toString("hex"));
+    expect(aa.want?.recordHash).toBeUndefined();
+    expect(aa.note).toContain("Two framed 64-hex values, never one hash");
+    const aaSignerKey = (aa.want?.signer as string).slice("did:demos:agent:".length);
+    expect(
+      ed25519Verify(
+        aaBytes,
+        Buffer.from(aa.want?.signature as string, "base64url"),
+        publicKeyFromRaw(Buffer.from(aaSignerKey, "hex")),
+      ),
+    ).toBe(true);
+  });
+
+  it("signing pairs, hashes, wire envelopes, and recorded signatures recompute cleanly", () => {
+    const actorByClaim = new Map<string, PublicTestActor>(
+      Object.values(actors()).map((a) => [a.claim, a]),
+    );
+    const sellerKey = publicKeyFromRaw(Buffer.from(actors()["actor-seller"]!.publicKeyHex, "hex"));
+    const separators = ARTIFACT_SEPARATORS as Readonly<Record<string, string>>;
+
+    for (const row of examples("sign.pair")) {
+      if (!row.input.record) continue;
+      const rt = row.input.recordType as string;
+      const dom = row.input.domain as string;
+      if (Object.hasOwn(separators, rt)) {
+        expect(dom, `${row.id} domain mismatch for ${rt}`).toBe(separators[rt]);
+      }
+      const record = row.input.record as Record<string, unknown>;
+      const rHash = rt === "IdentityBundle"
+        ? identityBundleHash(record as never)
+        : contentHash(record);
+      expect(row.want?.recordHash, row.id).toBe(rHash);
+      const signedBuf = Buffer.from(dom + rHash, "utf8");
+      expect(row.want?.signedBytesHex, row.id).toBe(signedBuf.toString("hex"));
+      expect(
+        ed25519Verify(signedBuf, Buffer.from(row.want?.signature as string, "base64url"), sellerKey),
+        row.id,
+      ).toBe(true);
+    }
+
+    const policyRow = example("contract.policy/one-valid-complete");
+    const found = (policyRow.input.found as readonly Record<string, unknown>[])[0]!;
+    expect(policyRow.want?.digest).toBe(sha256Hex(canonicalize(found)));
+
+    const verifyEnvelope = (env: { payload: Record<string, unknown>; signature: string }, label: string) => {
+      expect(Object.keys(env).sort(), label).toEqual(["payload", "signature"]);
+      const buyer = actorByClaim.get(env.payload.buyer as string);
+      expect(buyer, `${label} buyer actor`).toBeDefined();
+      const signed = Buffer.from(DACS_SELLER_HTTP_DOMAINS.request + canonicalize(env.payload), "utf8");
+      expect(
+        ed25519Verify(
+          signed,
+          Buffer.from(env.signature, "base64url"),
+          publicKeyFromRaw(Buffer.from(buyer!.publicKeyHex, "hex")),
+        ),
+        label,
+      ).toBe(true);
+    };
+
+    for (const row of [...examples("profile.peer"), ...examples("profile.job"), example("admission.record/own-statement-only")]) {
+      const peer = row.input.peer ?? row.input.peerRequest;
+      if (peer !== undefined && peer !== null) {
+        expect(typeof row.input.jobId === "string" || row.id.startsWith("admission.record/"), row.id).toBe(true);
+        const env = typeof (peer as { rawUtf8Text?: unknown }).rawUtf8Text === "string"
+          ? JSON.parse((peer as { rawUtf8Text: string }).rawUtf8Text)
+          : peer;
+        verifyEnvelope(env as { payload: Record<string, unknown>; signature: string }, row.id);
+      }
+      if (row.input.saved !== undefined && row.input.saved !== null) {
+        const saved = row.input.saved as { bytes: { rawUtf8Text: string }; hash: string; policyDigest: string };
+        expect(sha256Hex(saved.bytes.rawUtf8Text), `${row.id} saved.hash`).toBe(saved.hash);
+        expect(typeof saved.policyDigest, `${row.id} saved.policyDigest`).toBe("string");
+        verifyEnvelope(JSON.parse(saved.bytes.rawUtf8Text), `${row.id}:saved`);
+      }
+    }
+
+    for (const id of [
+      "vet.presentation/good",
+      "vet.presentation/unknown-field-kept",
+      "vet.presentation/unknown-claim-beside-seller",
+      "vet.presentation/unknown-claim-beside-buyer",
+    ]) {
+      const row = example(id);
+      expect(row.want?.bundleHash, id).toBe(identityBundleHash(row.input.bundle as never));
+    }
+  });
+
+  it("vet.presentation rows match checkPresentation and expected consumer lists", () => {
+    const expectedCheck: Readonly<Record<string, "ok" | string>> = {
+      "vet.presentation/good": "ok",
+      "vet.presentation/unknown-field-kept": "ok",
+      "vet.presentation/wrong-separator": "signature-wrong",
+      "vet.presentation/changed-after-signing": "signature-wrong",
+      "vet.presentation/signed-by-another-key": "signature-wrong",
+      "vet.presentation/missing-nonce": "other-nonce",
+      "vet.presentation/wrong-nonce": "other-nonce",
+      "vet.presentation/unsupported-kind": "unsupported-kind",
+      "vet.presentation/wrong-presenter-party": "wrong-presenter",
+      "vet.presentation/hex-signature-no-0x": "signature-malformed",
+      "vet.presentation/hex-signature-with-0x": "signature-malformed",
+      "vet.presentation/presenter-listed-twice-claims": "presenter-listed-twice",
+      "vet.presentation/presenter-listed-twice-signatures": "signature-malformed",
+      "vet.presentation/unreadable-claim": "malformed",
+      "vet.presentation/claim-unreadable": "claim-unreadable",
+      "vet.presentation/presenter-key-under-other-kind-key": "wrong-presenter",
+      "vet.presentation/presenter-key-under-other-kind-demos": "wrong-presenter",
+      "vet.presentation/off-curve-public-key": "signature-wrong",
+      "vet.presentation/small-order-public-key": "signature-wrong",
+      "vet.presentation/unknown-claim-beside-seller": "ok",
+      "vet.presentation/unknown-claim-beside-buyer": "ok",
+      "vet.presentation/unknown-claim-never-satisfies": "ok",
+    };
+
+    for (const row of examples("vet.presentation")) {
+      if (!row.input.bundle || !row.input.expectedNonce) continue;
+      const result = checkPresentation(row.input.bundle, {
+        nonce: row.input.expectedNonce as string,
+        for: { subject: row.input.expectedParty as string },
+      });
+      const actual = result.ok ? "ok" : result.refusal;
+      expect(actual, row.id).toBe(expectedCheck[row.id]);
+    }
+
+    expect(isIdentityBundle(example("vet.presentation/unsupported-kind").input.bundle)).toBe(true);
+    expect(isIdentityBundle(example("vet.presentation/unreadable-claim").input.bundle)).toBe(false);
+    expect(isIdentityBundle(example("vet.presentation/claim-unreadable").input.bundle)).toBe(true);
+
+    const expectedConsumers: Readonly<Record<string, readonly string[]>> = {
+      "vet.presentation/presenter-listed-twice-claims": ["identity-presentation"],
+      "vet.presentation/presenter-listed-twice-signatures": ["identity-presentation"],
+      "vet.presentation/unreadable-claim": ["identity-presentation", "bytes"],
+      "vet.presentation/presenter-key-under-other-kind-key": ["identity-presentation"],
+      "vet.presentation/presenter-key-under-other-kind-demos": ["identity-presentation"],
+      "vet.presentation/off-curve-public-key": ["identity-presentation"],
+      "vet.presentation/small-order-public-key": ["identity-presentation"],
+      "vet.presentation/member-without-canonical-form-magnitude": ["identity-presentation", "bytes"],
+      "vet.presentation/member-without-canonical-form-surrogate": ["identity-presentation", "bytes"],
+      "vet.presentation/unknown-claim-beside-seller": ["identity-presentation"],
+      "vet.presentation/unknown-claim-beside-buyer": ["identity-presentation"],
+      "vet.presentation/unknown-claim-never-satisfies": ["identity-presentation"],
+    };
+    for (const [id, consumers] of Object.entries(expectedConsumers)) {
+      expect(example(id).consumers, id).toStrictEqual(consumers);
+    }
+  });
+
+  it("domain credential metadata and age border rows match their timestamps", () => {
+    for (const id of ["credential.result/domain-proven", "credential.result/domain-other-account"]) {
+      const bundle = example(id).input.bundle as { claims: { ref: string; metadata?: { demosGcrDomain?: Record<string, unknown> } }[] };
+      const meta = bundle.claims[1]?.metadata?.demosGcrDomain;
+      expect(meta, id).toBeDefined();
+      expect(meta?.context, id).toBe("web2.domain");
+      expect(meta?.hostname, id).toBe("shop.example");
+      expect(/^[0-9a-f]{64}$/.test(meta?.account as string), id).toBe(true);
+      expect(meta?.proofUrl, id).toBe("https://shop.example/.well-known/demos-cci.txt");
+      expect(typeof meta?.recordedAt, id).toBe("number");
+    }
+
+    const atLimit = example("credential.result/domain-at-age-limit");
+    expect(atLimit.input.atMs).toBe((atLimit.input.verifiedAt as number) + (atLimit.input.recipeMaxAgeSec as number) * 1000);
+    expect(atLimit.want?.decision).toBe("pass");
+
+    const overLimit = example("credential.result/domain-over-age-limit");
+    expect(overLimit.input.atMs).toBeGreaterThan((overLimit.input.verifiedAt as number) + (overLimit.input.recipeMaxAgeSec as number) * 1000);
+    expect(overLimit.want?.decision).toBe("fail");
+    expect(overLimit.want?.reason).toBe("proof-out-of-date");
+
+    const lastSec = example("credential.result/domain-last-second-of-limit");
+    expect(lastSec.input.atMs).toBe((lastSec.input.verifiedAt as number) + (lastSec.input.limitSec as number) * 1000);
+    expect((lastSec.want?.counts as { decision?: string })?.decision).toBe("pass");
+
+    const afterSec = example("credential.result/domain-first-second-after-limit");
+    expect(afterSec.input.atMs).toBeGreaterThan((afterSec.input.verifiedAt as number) + (afterSec.input.limitSec as number) * 1000);
+    expect((afterSec.want?.counts as { decision?: string; reason?: string })?.decision).toBe("fail");
+    expect((afterSec.want?.counts as { decision?: string; reason?: string })?.reason).toBe("older-than-limit");
+
+    const kept = example("credential.result/kept-pass-used");
+    expect(kept.input.atMs).toBeLessThanOrEqual((kept.input.verifiedAt as number) + (kept.input.limitSec as number) * 1000);
+    expect(kept.want?.decision).toBe("pass");
+    expect(kept.want?.fetched).toBe(false);
+  });
+
+  it("stand-in refuses lone surrogates, getters, hidden members, extra array members, and deep inputs without throwing", () => {
+    const unrecorded = {
+      ok: false,
+      error: { code: "STAND-IN-UNRECORDED-INPUT", cause: "unsupported", effect: "none", next: "stop" },
+    };
+
+    expect(answerFor("bytes.raw", { rawUtf8Text: "\uD800" })).toStrictEqual(unrecorded);
+    expect(answerFor("bytes.raw", { rawUtf8Text: '{"s":"\uD800"}' })).toStrictEqual(unrecorded);
+    expect(answerFor("job.id", { jobId: "01ARZ3NDEKTSV4RRFFQ69G5FAV\uD800" })).toStrictEqual(unrecorded);
+
+    let getterRan = false;
+    const withGetter = {};
+    Object.defineProperty(withGetter, "jobId", {
+      enumerable: true,
+      get() {
+        getterRan = true;
+        return "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+      },
+    });
+    expect(answerFor("job.id", withGetter)).toStrictEqual(unrecorded);
+    expect(getterRan).toBe(false);
+
+    const throwingGetter = {};
+    Object.defineProperty(throwingGetter, "jobId", {
+      enumerable: true,
+      get() {
+        throw new Error("getter must not run");
+      },
+    });
+    expect(answerFor("job.id", throwingGetter)).toStrictEqual(unrecorded);
+
+    const withHidden = { jobId: "01ARZ3NDEKTSV4RRFFQ69G5FAV" };
+    Object.defineProperty(withHidden, "hidden", { value: 1, enumerable: false });
+    expect(answerFor("job.id", withHidden)).toStrictEqual(unrecorded);
+
+    const row = example("credential.result/fifth-domain");
+    const domainsWithExtra = [...(row.input.domains as string[])];
+    (domainsWithExtra as unknown as Record<string, unknown>).extra = 1;
+    expect(answerFor(row.rule, { domains: domainsWithExtra })).toStrictEqual(unrecorded);
+
+    let arrayGetterRan = false;
+    const domainsWithGetter = [...(row.input.domains as string[])];
+    Object.defineProperty(domainsWithGetter, 0, {
+      enumerable: true,
+      get() {
+        arrayGetterRan = true;
+        return "domain:one.example";
+      },
+    });
+    expect(answerFor(row.rule, { domains: domainsWithGetter })).toStrictEqual(unrecorded);
+    expect(arrayGetterRan).toBe(false);
+
+    let deep: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 20_000; i += 1) deep = { n: deep };
+    expect(answerFor("job.id", deep)).toStrictEqual(unrecorded);
   });
 });
