@@ -299,6 +299,9 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
   const secondCreate = { ...signedRow[1], artifactHash: sha(secondBytes), bytes: secondBytes.toString('base64') };
   const otherOperation = { ...signedRow[1], passId: 'TEST-other-pass', operationId: 'demo/artifact/TEST-other' };
   const keyOf = (record) => `eb/${encodeURIComponent(record.lane)}/${record.artifactHash}/${encodeURIComponent(record.passId)}/${encodeURIComponent(record.state)}`;
+  const nullBytes = Buffer.from('null'), nullHash = sha(nullBytes);
+  const nonListingBytes = Buffer.from(JSON.stringify({ hash: 'e'.repeat(64), content: { type: 'storageProgram', from: session.address, nonce: 2, data: ['storageProgram', { operation: 'CREATE_STORAGE_PROGRAM', metadata: { logicalAddress: `${logicalAddress}-other`, artifactKind: 'Deliverable' } }] } }));
+  const nonListingHash = sha(nonListingBytes);
   const refused = {
     'unreadable journal': { entries: async () => { throw new Error('TEST-journal-closed'); } },
     'malformed answer pair': { entries: async () => [...rows, pair('broadcast-answered', 'unknown')[0]] },
@@ -306,6 +309,10 @@ test('the Listing CREATE history read returns the one signed Listing CREATE of t
     'two Listing CREATEs': { entries: async () => [...rows, [keyOf(secondCreate), secondCreate]] },
     'two operations': { entries: async () => [...rows, [keyOf(otherOperation), otherOperation]] },
     'malformed record key': { entries: async () => [...rows, [`eb/${encodeURIComponent(lane)}/${history.signed.artifactHash}/TEST-extra/part/signed`, signedRow[1]]] },
+    'corrupt lane key': { entries: async () => [['eb/badkey', { state: 'signed' }]] },
+    'undecodable signed bytes': { entries: async () => [[signedRow[0], { ...signedRow[1], bytes: '!!!not-base64!!!' }]] },
+    'non-object signed JSON': { entries: async () => [[`eb/${encodeURIComponent(lane)}/${nullHash}/TEST-null/signed`, { lane, artifactHash: nullHash, passId: 'TEST-null', state: 'signed', operationId: 'op-null', bytes: nullBytes.toString('base64') }]] },
+    'mismatched non-Listing record': { entries: async () => [[`eb/${encodeURIComponent(lane)}/${nonListingHash}/TEST-other/signed`, { lane: 'other-lane', artifactHash: nonListingHash, passId: 'TEST-other', state: 'signed', operationId: 'op-other', bytes: nonListingBytes.toString('base64') }]] },
   };
   for (const [label, journal] of Object.entries(refused)) {
     await assert.rejects(read({ journal }), (error) => error.code === 'listing_publication_unresolved' && error.detail === 'history-unavailable' && error.cause !== undefined, label);

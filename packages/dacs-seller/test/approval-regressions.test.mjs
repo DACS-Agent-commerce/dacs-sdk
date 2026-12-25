@@ -585,6 +585,27 @@ test('a manual yes for a fee-cap hold with room under the hourly limit is signed
  const f=await fixture(t,purchase);await spentWrites(f,1);const p=policyWith(f,{maxWritesPerHour:2,maxWriteTotalOs:'1000000000'}),r=payDem();
  assert.equal((await p.decide(r)).reason,'write-fee-cap');assert.equal(await p.authorizeHeld(r,true),'signed');
 });
+for(const [label,limits,expected] of [
+ ['hourly write limit',{maxWritesPerHour:1},'hourly-write-limit'],
+ ['hourly DEM limit',{maxWritesPerHour:2,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-dem-limit']])
+ test(`a commitment at the ${label} is deferred with operator_closing and approved once the hour clears`,async t=>{
+  let currentNow=T0,prompts=0;
+  const f=await fixture(t,purchase);await spentWrites(f,1);
+  const commitment=requestFor({artifactKind:'FinalityCommitmentRecord',job:JOBS[1],nonce:2});
+  const p=createExactOperatorApproval({...f.settings,now:()=>currentNow,sellerApproval:{mode:'policy',...limits},
+   policy:policyInputs(jobId=>jobId===JOBS[1]?{...unpaid(),jobId:JOBS[1],paymentObserved:false,paymentTxRef:null,prePaymentOpen:true}:purchase())});
+  const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
+  const signedBefore=await signLines(f);
+  await assert.rejects(a(commitment),{code:'operator_closing',detail:expected});
+  await assert.rejects(a(commitment),{code:'operator_closing',detail:expected});
+  assert.deepEqual([prompts,await signLines(f),(await f.read()).attempts.size],[0,signedBefore,0]);
+  assert.equal((await lastLine(f)).policyReason,expected);
+  const refusals=(await f.read()).rows.filter(row=>row.decision==='rejected'&&row.jobId===JOBS[1]).length;
+  assert.equal(refusals,1,'repeated waits log once');
+  currentNow=T0+3_600_000;
+  assert.equal(await a(commitment),true);
+  assert.equal(await signLines(f),signedBefore+1);
+ });
 
 // stop() ends every wait on injected code inside a policy operation, with nothing decided or written.
 function hangingResolver(answer=()=>null){

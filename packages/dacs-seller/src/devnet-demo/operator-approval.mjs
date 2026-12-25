@@ -27,15 +27,21 @@ const ASKED_FORMAT='dacs-node2-seller-policy-wallet-asked/v1';
 const CLOSED_FORMAT='dacs-node2-seller-policy-wallet-closed/v1';
 export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
+// Writes kept in the rolling hourly budget for one paid order's post-payment
+// writes: payment evidence, Deliverable and delivery evidence.
+const AFTER_PAYMENT_RESERVE_WRITES=3;
 // Policy-mode limits, all configurable. maxWriteTotalOs caps one write's
 // complete debit at 50 DEM, the wallet journals' per-write ceiling. It is a
 // ceiling, not the expected debit. Count the larger of the request's declared
 // debit and the confirmed sender removals.
 // The hourly limits are a budget across all jobs in a rolling hour: 24
 // policy-approved writes and 1,200 DEM, which is 24 writes at the 50 DEM cap.
-// Each context start holds two writes, 100 DEM, so twelve starts fill the
-// hour. Outstanding attempts hold their full debit; completed attempts count
-// for an hour after completion.
+// When the hourly limit fits a full purchase (6 writes / 300 DEM at the cap),
+// pre-payment writes and context holds leave 3 writes (150 DEM at the cap) for
+// post-payment writes, so each context start holds two writes (100 DEM) and ten
+// starts fit before payment. Post-payment writes use the full hourly limit.
+// Outstanding attempts hold their full debit; completed attempts count for an
+// hour after completion.
 export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const count=(value)=>Number.isSafeInteger(value)&&value>=0;
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
@@ -56,9 +62,10 @@ const MANUAL_REASONS=Object.freeze({before:HOLD_REASONS,after:new Set(['write-fe
 const HELD_REASONS=new Set([...MANUAL_REASONS.before,...MANUAL_REASONS.after]);
 const paymentPhase=(kind)=>BEFORE_PAYMENT.has(kind)?'before':'after';
 const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason);
-// The refusals of a write the buyer paid for that hold only for now: another write's open sign line has the wallet nonce, or a
-// limit has no room. Nothing was signed, so the write is left undecided and is decided again later.
-const notNow=(kind,reason)=>paymentPhase(kind)==='after'&&(reason==='sign-authorization-open'||manualReason(kind,reason));
+// Refusals that hold only for now: nothing was signed, so the write is left undecided and is decided again later.
+// Hourly write and DEM limits defer writes in either phase; open sign lines and manual limits defer writes after payment.
+const HOURLY_LIMITS=new Set(['hourly-write-limit','hourly-dem-limit']);
+const notNow=(kind,reason)=>HOURLY_LIMITS.has(reason)||(paymentPhase(kind)==='after'&&(reason==='sign-authorization-open'||manualReason(kind,reason)));
 // Validates the optional operator config field. Absent, it is seller policy
 // with the limits above. Manual stays exactly {mode:'manual'}; policy may set
 // its limits, each defaulting as above. purchaseSource is validated on its own
@@ -356,8 +363,12 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   if(waived!=='job-write-limit'&&jobRows.filter(row=>!row.attemptId).length+new Set(jobRows.map(row=>row.attemptId).filter(Boolean)).size+writes>SELLER_POLICY_MAX_WRITES)return 'job-write-limit';
   // Old approvals lack completion proof and remain held, as do unknown outcomes.
   const recent=heldPolicyBudget(live,at);
-  if(waived!=='hourly-write-limit'&&recent.writes+writes>limits.maxWritesPerHour)return 'hourly-write-limit';
-  if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(limits.maxTotalOsPerHour))return 'hourly-dem-limit';
+  const beforePayment=converting===null||paymentPhase(converting.artifactKind)==='before';
+  const reserveWrites=beforePayment&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?AFTER_PAYMENT_RESERVE_WRITES:0;
+  const reserveOs=beforePayment&&BigInt(limits.maxTotalOsPerHour)>=BigInt(limits.maxWriteTotalOs)*BigInt(SELLER_POLICY_MAX_WRITES)
+    ?BigInt(limits.maxWriteTotalOs)*BigInt(AFTER_PAYMENT_RESERVE_WRITES):0n;
+  if(waived!=='hourly-write-limit'&&recent.writes+writes>limits.maxWritesPerHour-reserveWrites)return 'hourly-write-limit';
+  if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(limits.maxTotalOsPerHour)-reserveOs)return 'hourly-dem-limit';
   return null;
 }
 
@@ -831,7 +842,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     const record={bytes,attemptId:null,reason:null,reservation:null};
     const reason=await testnetWaiver(copy,bytes,await signRefusal(copy,snapshot),'sign-refusal')
       ??await testnetWaiver(copy,bytes,await reread(request,record),'sign-reread');
-    if(reason===null){await appendSign(request,record);return{outcome:'approved'};}
+    if(reason===null){waitsTold.delete(waitOf(copy?.content));await appendSign(request,record);return{outcome:'approved'};}
     const kind=copy?.content?.artifactKind,attemptId=attempt&&manualReason(kind,reason)?randomUUID():null;
     // A yes waives one limit. While another one has no room it could not be used, so nobody is asked yet: the operator is
     // told, and the refusal logged, once for each thing the write waits for.
@@ -839,6 +850,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(full){
       if(waitsTold.get(waitOf(copy.content))!==full){appendRefusal(bytes,copy,full);tellNotNow(copy.content,full);}
       return{outcome:'refused',reason:full,attemptId:null};
+    }
+    if(!attemptId&&paymentPhase(kind)==='before'&&HOURLY_LIMITS.has(reason)){
+      if(waitsTold.get(waitOf(copy.content))!==reason){appendRefusal(bytes,copy,reason);tellNotNow(copy.content,reason);}
+      return{outcome:'refused',reason,attemptId:null};
     }
     waitsTold.delete(waitOf(copy?.content));
     appendRefusal(bytes,copy,reason,attemptId);

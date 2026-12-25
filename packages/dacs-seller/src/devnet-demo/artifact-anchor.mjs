@@ -37,6 +37,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, unsignedProofOf, withheldCreatesOf } from './retained-resume.mjs';
 import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
@@ -250,6 +251,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // The reader's `isKept` for a signed CREATE, answered from this seller's own two journals.
   const keptBy=keptCreates(async()=>{const {sourceRows,walletRows}=await snapshot();return [...sourceRows,...walletRows];});
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
+  const hasOperationHistory=async(operationId)=>{
+    try {
+      const rows=await sourceCapability.journal.entries(),lane=nativeWalletLaneKey(sourceCapability.pins,owner),reader=createEffectHistoryReader({entries:async()=>rows}),lanes=new Set([lane]);
+      for(const[k]of rows)if(k.startsWith('eb/')){const s=k.indexOf('/',3),enc=s>3?k.slice(3,s):'',l=enc?decodeURIComponent(enc):'';if(!l||encodeURIComponent(l)!==enc)throw new TypeError(`invalid history key ${k}`);lanes.add(l);}
+      for(const l of lanes){const recs=await reader.readOperation({lane:l,operationId});for(const r of recs)if(r.state==='signed'){const b=typeof r.bytes==='string'?Buffer.from(r.bytes,'base64'):null;const p=b&&b.toString('base64')===r.bytes&&sha256Hex(b)===r.artifactHash?JSON.parse(b.toString('utf8')):null;if(!p||typeof p!=='object'||Array.isArray(p))throw new TypeError('invalid signed history record');}if(recs.length>0)return true;}
+      return false;
+    } catch(cause) { throw Object.assign(new Error('it is unknown whether this operation has a dispatch history; nothing was signed',{cause}),{code:'indeterminate'}); }
+  };
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {
@@ -627,7 +636,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // the wallet kept under this operation, the pass clears the suspension that says the same. Any other CREATE, and one that was
         // signed, stays suspended.
         const operation=operationOf(keyFor(logicalAddress),intent.supersedes), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
-          &&!(await sourceCapability.journal.entries()).some(([key,row])=>key.startsWith('eb/')&&row?.operationId===operation.operationId);
+          &&!(await hasOperationHistory(operation.operationId));
         networkGuard.assertWrite();
         answer=await runCreate({...operation,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
           ()=>{networkGuard.assertWrite();return wallet.request(createWalletRequest(transaction),{approval:ahead.approval});});

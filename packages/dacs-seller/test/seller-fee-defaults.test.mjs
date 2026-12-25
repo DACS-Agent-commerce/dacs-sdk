@@ -1,5 +1,6 @@
-// The seller's default fee limits: 50 DEM per write, 1,200 DEM per hour, 24 writes per hour. A context start holds two writes at the
-// per-write limit, so each start holds 100 DEM and twelve starts fill the hour.
+// The seller's default fee limits: 50 DEM per write, 1,200 DEM per hour, 24 writes per hour. Pre-payment writes and context holds
+// reserve 3 writes (150 DEM) for one paid order's post-payment writes, so ten starts fit before payment and post-payment writes use
+// the full hourly limit.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -37,16 +38,37 @@ test('the per-write default is 50 DEM and the hourly default 1,200 DEM; a 50 DEM
   assert.equal(await refusal('47.000000001'), 'write-fee-cap', 'one OS more is refused');
 });
 
-test('the 1,200 DEM hourly default admits a 100 DEM two-Vet hold that 96 DEM would refuse; the 13th hold in an hour refuses', async (t) => {
+test('the 1,200 DEM hourly default admits a 100 DEM two-Vet hold that 96 DEM would refuse; the 11th hold in an hour refuses to keep room for paid writes', async (t) => {
   const narrow = createSellerContextAdmission({ evidencePath: await ledgerPath(t), sellerApproval: { mode: 'policy', maxTotalOsPerHour: '96000000000' }, now: () => T0 });
   assert.equal(await startOf(narrow, 0), 'hourly-dem-limit', 'a 96 DEM hour cannot hold 100 DEM');
   const evidencePath = await ledgerPath(t);
   const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy' }, now: () => T0 });
   assert.equal(await startOf(admission, 0), null, 'the default hour holds 100 DEM');
   assert.equal((await heldAfterRestart(evidencePath)).totalOs, 100n * DEM);
-  for (let index = 1; index < 12; index++) assert.equal(await startOf(admission, index), null, `start ${index + 1} fits`);
-  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 24, totalOs: 1200n * DEM }, 'twelve starts fill the hour');
-  assert.match(await startOf(admission, 12), /^hourly-/, 'the 13th start in the hour refuses');
+  for (let index = 1; index < 10; index++) assert.equal(await startOf(admission, index), null, `start ${index + 1} fits`);
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 20, totalOs: 1000n * DEM }, 'ten starts use the pre-payment portion');
+  assert.match(await startOf(admission, 10), /^hourly-/, 'the 11th start in the hour refuses to reserve post-payment room');
+});
+
+test('ten unrelated starts leave room for one paid order\'s payment evidence, Deliverable and delivery evidence', async (t) => {
+  const evidencePath = await ledgerPath(t);
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy' }, now: () => T0 });
+  for (let index = 0; index < 10; index++) assert.equal(await startOf(admission, index), null, `start ${index + 1} fits`);
+  assert.equal(await startOf(admission, 10), 'hourly-write-limit', 'additional starts cannot consume post-payment room');
+  const job = jobNumber(20);
+  const policy = createExactOperatorApproval({ maxTotalOs: '50000000000', evidencePath, now: () => T0, sellerApproval: { mode: 'policy' },
+    policy: policyInputs(() => ({ ...paidJob(), jobId: job })) });
+  const approval = composeSellerApproval({ mode: 'policy', policy, manual: () => { throw new Error('manual must not be asked'); } });
+  for (const request of [
+    requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job, nonce: 1 }),
+    requestFor({ artifactKind: 'Deliverable', job, nonce: 2 }),
+    requestFor({ artifactKind: 'SettlementEvidence', phase: 'deliver-storage-program', job, nonce: 3 }),
+  ]) {
+    assert.equal(await approval(request), true, `${request.content.artifactKind} fits in reserved room`);
+    assert.equal(await approval.confirm(confirmationFor(request)), true);
+    await approval.settle(request, 'spent');
+  }
+  assert.equal((await heldAfterRestart(evidencePath)).writes, 23, 'total stays within 24 writes');
 });
 
 test('ADMISSION.md states the 50 DEM and 1,200 DEM defaults', async () => {
@@ -72,5 +94,5 @@ test('a restart between the two-Vet hold and either write keeps the outstanding 
   const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy' }, now: () => T0 });
   let admitted = 0;
   while (await startOf(admission, admitted + 1) === null) admitted++;
-  assert.equal(admitted, 11, 'eleven more starts fit beside the first; an unknown write freed nothing');
+  assert.equal(admitted, 9, 'nine more starts fit beside the first while preserving post-payment room; an unknown write freed nothing');
 });

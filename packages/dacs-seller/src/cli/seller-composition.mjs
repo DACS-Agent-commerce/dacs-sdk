@@ -255,7 +255,10 @@ function signedTransactionOf(record) {
   if (typeof record?.bytes !== 'string') return null;
   const bytes = Buffer.from(record.bytes, 'base64');
   if (bytes.toString('base64') !== record.bytes || sha256Hex(bytes) !== record.artifactHash) return null;
-  try { return JSON.parse(bytes.toString('utf8')); } catch { return null; }
+  try {
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch { return null; }
 }
 
 // Whether `tx` is a Listing storage CREATE from `address` at `logicalAddress`.
@@ -291,12 +294,25 @@ function submissionOf(rows, lane, tx) {
 export async function readListingCreateHistory({ transport, address, logicalAddress }) {
   let rows;
   try { rows = await transport.journal.entries(); } catch (cause) { throw historyUnavailable(cause); }
+  const reader = createEffectHistoryReader({ entries: async () => rows }), lanes = new Set();
+  for (const [key] of rows) {
+    if (!key.startsWith('eb/')) continue;
+    const slash = key.indexOf('/', 3), encoded = slash > 3 ? key.slice(3, slash) : '';
+    let lane;
+    try { lane = encoded ? decodeURIComponent(encoded) : ''; } catch (cause) { throw historyUnavailable(cause); }
+    if (!lane || encodeURIComponent(lane) !== encoded) throw historyUnavailable(new TypeError(`the key ${key} is not a history record key`));
+    lanes.add(lane);
+  }
+  for (const lane of lanes) {
+    try { await reader.readOperation({ lane, operationId: '-' }); } catch (cause) { throw historyUnavailable(cause); }
+  }
   const signed = new Map(), kept = new Map(rows), publications = new Map();
   // A CREATE whose account number another transaction used can never land: it is left out, and its replacement has its own history.
   const released = ({ hash }) => isReleasedRow(kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`));
   for (const [key, record] of rows) {
     if (!key.startsWith('eb/') || record?.state !== 'signed') continue;
     const tx = signedTransactionOf(record);
+    if (tx === null) throw historyUnavailable(new TypeError('a signed history record cannot be decoded'));
     if (!isListingCreateOf(tx, address, logicalAddress)) continue;
     if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);
     else signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
@@ -305,7 +321,7 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   if (signed.size > 1) throw historyUnavailable(new TypeError('the journal holds more than one Listing CREATE for this address'));
   const [{ tx, lane, artifactHash }] = signed.values();
   let records;
-  try { records = await createEffectHistoryReader({ entries: async () => rows }).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
+  try { records = await reader.read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
   const operations = new Set(records.map((record) => record.operationId));
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
   const { operationId } = records[0], publication = publications.get(operationId), submission = submissionOf(kept, lane, tx);
