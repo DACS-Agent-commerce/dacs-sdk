@@ -4,8 +4,7 @@ import { isIdentityBundle } from "../artifacts/validators.js";
 import { ed25519Verify, publicKeyFromRaw } from "../crypto/ed25519Verify.js";
 import { signedBytes } from "../crypto/signedBytes.js";
 import { identityBundleHash } from "./bundle.js";
-import { isCanonicalClaimReference, parseCanonicalClaimReference, sameCanonicalClaimIdentity } from "./claimReference.js";
-import { canonicalDemosAgentPublicKey } from "./demos.js";
+import { parseCanonicalClaimReference, type CanonicalClaimReferenceParts } from "./claimReference.js";
 import { CONTROL_PROVED, isSupportedKind, type Challenge, type Evaluation } from "./presentationContract.js";
 
 /** Why a presentation is refused, in the order the checks run. For the evaluator's own records. */
@@ -31,12 +30,10 @@ export type PresentationCheck =
 const PRESENTATION_SEPARATOR = "dacs-bundle-presentation:v1:";
 const HEX_SIGNATURE = /^(0x)?[0-9a-f]+$/i;
 const KEY_HEX = /^[0-9a-f]{64}$/;
+const DEMOS_AGENT_KEY = /^demos:agent:([0-9a-f]{64})$/;
 
 const refuse = (refusal: PresentationRefusal): PresentationCheck => ({ ok: false, refusal });
-const claimKey = (ref: string): string | null => {
-  const parts = parseCanonicalClaimReference(ref);
-  return parts ? `${parts.identity.scheme}\0${parts.identity.identifier}` : null;
-};
+const partsKey = (parts: CanonicalClaimReferenceParts): string => `${parts.identity.scheme}\0${parts.identity.identifier}`;
 
 /**
  * The Ed25519 key written in a claim, or null when the claim has none.
@@ -44,11 +41,12 @@ const claimKey = (ref: string): string | null => {
  * For `key:` this is the Standard's rule. For `did:demos:agent:` it is this SDK's own exception: the DACS Standard
  * does not say that a signature controls that claim. Show "control proved" and never call it conformance.
  */
-function writtenKey(claim: string): Uint8Array | null {
-  const agentKey = canonicalDemosAgentPublicKey(claim);
-  if (agentKey !== null) return agentKey;
-  const parts = parseCanonicalClaimReference(claim);
-  if (parts?.identity.scheme === "key" && KEY_HEX.test(parts.identity.identifier)) return Buffer.from(parts.identity.identifier, "hex");
+function writtenKey(parts: CanonicalClaimReferenceParts): Uint8Array | null {
+  if (parts.identity.scheme === "did") {
+    const match = DEMOS_AGENT_KEY.exec(parts.identity.identifier);
+    return match ? Buffer.from(match[1]!, "hex") : null;
+  }
+  if (parts.identity.scheme === "key" && KEY_HEX.test(parts.identity.identifier)) return Buffer.from(parts.identity.identifier, "hex");
   return null;
 }
 
@@ -65,34 +63,56 @@ export function checkPresentation(
   try { message = presentationSignedBytes(bundle); } catch { return refuse("malformed"); }
   // Only `per-claim` is read. This is a limit of this SDK, not a reading of the Standard, where all four kinds are valid.
   if (!isSupportedKind(bundle) || bundle.presentation.kind !== "per-claim") return refuse("unsupported-kind");
-  if (bundle.sessionNonce !== challenge.nonce) return refuse("other-nonce");
-  if (!sameCanonicalClaimIdentity(bundle.presentedBy, challenge.for.subject)) return refuse("wrong-presenter");
-  if (bundle.claims.some((claim) => !isCanonicalClaimReference(claim.ref))) return refuse("claim-unreadable");
-  if (bundle.presentation.signatures.some((entry) => !isCanonicalClaimReference(entry.ref))) return refuse("claim-unreadable");
-  if (bundle.presentation.signatures.some((entry) => !bundle.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, entry.ref)))) return refuse("signature-not-listed");
-  if (bundle.claims.filter((claim) => sameCanonicalClaimIdentity(claim.ref, bundle.presentedBy)).length !== 1) return refuse("presenter-listed-twice");
+  if (!bundle.sessionNonce || bundle.sessionNonce !== challenge.nonce) return refuse("other-nonce");
+  const parsedCache = new Map<string, CanonicalClaimReferenceParts | null>();
+  const parseClaim = (ref: string): CanonicalClaimReferenceParts | null => {
+    const cached = parsedCache.get(ref);
+    if (cached !== undefined) return cached;
+    const parts = parseCanonicalClaimReference(ref);
+    parsedCache.set(ref, parts);
+    return parts;
+  };
+  const presenter = parseClaim(bundle.presentedBy);
+  const subject = parseClaim(challenge.for.subject);
+  if (presenter === null || subject === null || partsKey(presenter) !== partsKey(subject)) return refuse("wrong-presenter");
+  const presenterKey = partsKey(presenter);
+  const parsedClaims: { readonly parts: CanonicalClaimReferenceParts; readonly key: string }[] = [];
+  const listed = new Set<string>();
+  let presenterCount = 0;
+  for (const claim of bundle.claims) {
+    const parts = parseClaim(claim.ref);
+    if (parts === null) return refuse("claim-unreadable");
+    const key = partsKey(parts);
+    parsedClaims.push({ parts, key });
+    listed.add(key);
+    if (key === presenterKey) presenterCount += 1;
+  }
+  const parsedSignatures: { readonly parts: CanonicalClaimReferenceParts; readonly key: string; readonly signature: string }[] = [];
   for (const entry of bundle.presentation.signatures) {
+    const parts = parseClaim(entry.ref);
+    if (parts === null) return refuse("claim-unreadable");
+    parsedSignatures.push({ parts, key: partsKey(parts), signature: entry.signature });
+  }
+  if (parsedSignatures.some((entry) => !listed.has(entry.key))) return refuse("signature-not-listed");
+  if (presenterCount !== 1) return refuse("presenter-listed-twice");
+  for (const entry of parsedSignatures) {
     if (!isCanonicalBase64Url(entry.signature)) return refuse("signature-malformed");
     if (HEX_SIGNATURE.test(entry.signature)) return refuse("signature-malformed");
   }
   const verified = new Set<string>();
-  for (const entry of bundle.presentation.signatures) {
-    const raw = writtenKey(entry.ref);
+  for (const entry of parsedSignatures) {
+    const raw = writtenKey(entry.parts);
     if (raw === null) continue;
     let ok: boolean;
     try { ok = ed25519Verify(message, Buffer.from(entry.signature, "base64url"), publicKeyFromRaw(raw)); } catch { ok = false; }
     if (!ok) return refuse("signature-wrong");
-    const id = claimKey(entry.ref);
-    if (id !== null) verified.add(id);
+    verified.add(entry.key);
   }
-  const presenterId = claimKey(bundle.presentedBy);
-  if (presenterId === null || !verified.has(presenterId)) return refuse("not-controlled");
-  const claims: JudgedClaim[] = bundle.claims.map((claim) => {
-    const parts = parseCanonicalClaimReference(claim.ref)!;
-    const id = `${parts.identity.scheme}\0${parts.identity.identifier}`;
-    if (verified.has(id)) return { ref: claim.ref, standing: CONTROL_PROVED };
-    if (parts.schemeStatus === "unknown") return { ref: claim.ref, standing: "unverified" };
-    return { ref: claim.ref, standing: "present" };
+  if (!verified.has(presenterKey)) return refuse("not-controlled");
+  const claims: JudgedClaim[] = parsedClaims.map(({ parts, key }) => {
+    if (verified.has(key)) return { ref: parts.reference, standing: CONTROL_PROVED };
+    if (parts.schemeStatus === "unknown") return { ref: parts.reference, standing: "unverified" };
+    return { ref: parts.reference, standing: "present" };
   });
   return { ok: true, claims };
 }

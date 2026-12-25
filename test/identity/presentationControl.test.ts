@@ -1,9 +1,10 @@
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { IdentityBundle } from "../../src/artifacts/types.js";
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
 import { rawPublicKey } from "../../src/crypto/ed25519Verify.js";
+import * as claimReference from "../../src/identity/claimReference.js";
 import {
   CHECK_OUTCOMES,
   CONTROL_PROVED,
@@ -326,6 +327,52 @@ for (const direction of DIRECTIONS) {
         signatures: [{ ref: mine, signer: subjectParty }],
       });
       expectRefused(checkPresentation(bundle, challengeFor()), "other-nonce");
+    });
+
+    it(`an answer and a challenge both missing a nonce are refused (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        includeNonce: false,
+        signatures: [{ ref: mine, signer: subjectParty }],
+      });
+      expectRefused(
+        checkPresentation(bundle, {
+          nonce: undefined as unknown as string,
+          for: { subject: mine },
+        }),
+        "other-nonce",
+      );
+    });
+
+    it(`an answer and a challenge both with an empty nonce are refused (${label})`, () => {
+      const bundle = buildBundle({
+        presentedBy: mine,
+        sessionNonce: "",
+        signatures: [{ ref: mine, signer: subjectParty }],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor(mine, "")), "other-nonce");
+    });
+
+    it(`an answer with a nonce when the challenge has none is refused (${label})`, () => {
+      expectRefused(
+        checkPresentation(goodBundle(), {
+          nonce: undefined as unknown as string,
+          for: { subject: mine },
+        }),
+        "other-nonce",
+      );
+    });
+
+    it(`an answer with a nonce in capitals against small letters is refused (${label})`, () => {
+      const upper = NONCE.toUpperCase();
+      expect(upper).not.toBe(NONCE);
+      const bundle = buildBundle({
+        presentedBy: mine,
+        sessionNonce: upper,
+        signatures: [{ ref: mine, signer: subjectParty }],
+      });
+      expectRefused(checkPresentation(bundle, challengeFor(mine, NONCE)), "other-nonce");
+      expectRefused(checkPresentation(goodBundle(), challengeFor(mine, upper)), "other-nonce");
     });
 
     it(`a good bundle of the evaluator itself is refused (${label})`, () => {
@@ -1020,5 +1067,75 @@ describe("known values", () => {
     expect(Buffer.from(presentationSignedBytes(AGENT_BUNDLE))).toEqual(
       Buffer.from(presentationSignedBytes(AGENT_UNSIGNED)),
     );
+  });
+});
+
+describe("claim parse count", () => {
+  it("parses each claim and each signature at most once for a bundle around 256 KB", () => {
+    const claimCount = 5_120;
+    const signatureCount = 5_120;
+    const claims = Array.from({ length: claimCount }, (_, i) => `x:c${i}`);
+    const lastClaim = claims[claims.length - 1]!;
+    const bundle = {
+      ...unsignedBundle({ presentedBy: claims[0]!, claims }),
+      presentation: {
+        kind: "per-claim",
+        signatures: Array.from({ length: signatureCount }, () => ({
+          ref: lastClaim,
+          signature: "A",
+        })),
+      },
+    };
+    const byteLength = Buffer.byteLength(JSON.stringify(bundle), "utf8");
+    expect(byteLength).toBeGreaterThanOrEqual(240_000);
+    expect(byteLength).toBeLessThanOrEqual(280_000);
+
+    const spy = vi.spyOn(claimReference, "parseCanonicalClaimReference");
+    try {
+      const result = checkPresentation(bundle, {
+        nonce: NONCE,
+        for: { subject: claims[0]! },
+      });
+      expectRefused(result, "signature-malformed");
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(claimCount + signatureCount);
+      const counts = new Map<unknown, number>();
+      for (const [arg] of spy.mock.calls) {
+        counts.set(arg, (counts.get(arg) ?? 0) + 1);
+      }
+      for (const count of counts.values()) {
+        expect(count).toBe(1);
+      }
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("parses each claim and each signature at most once when verifying signed claims", () => {
+    const mine = `did:demos:agent:${SELLER.publicHex}`;
+    const otherKey = `key:${OTHER.publicHex}`;
+    const bundle = buildBundle({
+      presentedBy: mine,
+      claims: [mine, otherKey, LEI, UNKNOWN],
+      signatures: [
+        { ref: mine, signer: SELLER },
+        { ref: otherKey, signer: OTHER },
+      ],
+    });
+    const spy = vi.spyOn(claimReference, "parseCanonicalClaimReference");
+    try {
+      expect(
+        checkPresentation(bundle, { nonce: NONCE, for: { subject: mine } }).ok,
+      ).toBe(true);
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(4 + 2);
+      const counts = new Map<unknown, number>();
+      for (const [arg] of spy.mock.calls) {
+        counts.set(arg, (counts.get(arg) ?? 0) + 1);
+      }
+      for (const count of counts.values()) {
+        expect(count).toBe(1);
+      }
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
