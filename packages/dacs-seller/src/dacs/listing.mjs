@@ -19,7 +19,6 @@ import {
   ed25519Verify,
   publicKeyFromRaw,
   canonicalDemosAgentPublicKey,
-  sameCanonicalClaimIdentity,
   identityBundleHash,
   isIdentityBundle,
   isListingDraft,
@@ -30,7 +29,7 @@ import {
   DACS_STANDARD_PIN,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
-import { addressForClaim, claimForAddress, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
+import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
 import { OperationError } from '../operations.mjs';
@@ -215,10 +214,14 @@ export async function validateListing(listing, { now, revocationSurfaces, readMa
     nowMs: () => now(),
     verifyListingSignature: verifyComponent,
     verifyIdentityPresentation: ({ bundle, signedBytes: bytes }) => {
-      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => sameCanonicalClaimIdentity(entry.ref, bundle.presentedBy));
+      const isPresenter = claimIdentityMatcher(bundle.presentedBy);
+      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => isPresenter(entry.ref));
       return Boolean(proof && verifyComponent({ signedBytes: bytes, signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature } }));
     },
-    verifySellerControl: ({ bundle, signer }) => sameCanonicalClaimIdentity(bundle.presentedBy, signer) && bundle.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, signer)),
+    verifySellerControl: ({ bundle, signer }) => {
+      const isSigner = claimIdentityMatcher(signer);
+      return isSigner(bundle.presentedBy) && bundle.claims.some((claim) => isSigner(claim.ref));
+    },
     revocation: { surfaces: revocationSurfaces, readMarker, verifyMarkerSignature: verifyComponent },
     loadRailResolution,
   });
