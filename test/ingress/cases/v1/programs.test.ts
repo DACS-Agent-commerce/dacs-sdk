@@ -1,7 +1,9 @@
+import { generateKeyPairSync, sign as nodeSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import {
+  aggregatePresenceAwareCompositeVerification,
   presenceRequirementPreflight,
   type CompositeBundleRequirement,
 } from "../../../../src/agent/compositeVerification.js";
@@ -20,6 +22,7 @@ import {
   isComponentSignatureAlgorithm,
 } from "../../../../src/artifacts/signaturePredicates.js";
 import { listingEnvelopeRefusal } from "../../../../src/artifacts/validators.js";
+import type { VerificationDecision } from "../../../../src/artifacts/types.js";
 import {
   listingAddress,
   paymentEvidenceAddress,
@@ -30,14 +33,31 @@ import { canonicalize } from "../../../../src/canonical/jcs.js";
 import { ageLimits, DEFAULT_AGES, readAgeSetting } from "../../../../src/credentials/ages.js";
 import { leiCredential } from "../../../../src/credentials/lei.js";
 import {
+  readCredentials,
+  type CredentialReadDeps,
+} from "../../../../src/credentials/read.js";
+import {
+  IN_CODE_RECIPES,
+  inCodeDomainRecipe,
+  type DomainRecipe,
+} from "../../../../src/credentials/recipes.js";
+import {
   describeRequirement,
   requirementFor,
   type CheckableNow,
   type CredentialChoice,
 } from "../../../../src/credentials/requirement.js";
 import { credentialAt, usablePass } from "../../../../src/credentials/saved.js";
-import type { SavedPass } from "../../../../src/credentials/types.js";
-import { ed25519Verify, publicKeyFromRaw } from "../../../../src/crypto/ed25519Verify.js";
+import type {
+  CheckedCredential,
+  ClaimedCredential,
+  SavedPass,
+} from "../../../../src/credentials/types.js";
+import { ed25519Verify, publicKeyFromRaw, rawPublicKey } from "../../../../src/crypto/ed25519Verify.js";
+import type {
+  DemosGcrDomainMetadata,
+  DemosGcrResolution,
+} from "../../../../src/identity/domainClaimVerification.js";
 import { signedBytes } from "../../../../src/crypto/signedBytes.js";
 import {
   autoAcceptInstanceBytes,
@@ -138,25 +158,7 @@ const NON_RUN_REASONS: Readonly<Record<string, string>> = {
   "prompt.approval/terms-mismatch": "no program: C02.browser is not on this line",
   "prompt.approval/profile-mismatch": "no program: C02.browser is not on this line",
   "prompt.approval/listing-signature-invalid": "no program: C02.browser is not on this line",
-  "credential.result/account-listed": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/account-not-read": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-linked-again": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-no-answer": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-not-provable": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-other-account": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-proven": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-read-again": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-record-differs": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-unlinked": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/domain-without-recipe": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/fifth-domain": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.result/kept-other-not-used": "no program: src/credentials/read.ts (CRED.read) is not on this line",
-  "credential.requirement/asked-and-missing": "no program: bundle requirement evaluator (CRED.require) is not on this line",
-  "credential.requirement/asked-and-not-readable": "no program: bundle requirement evaluator (CRED.require) is not on this line",
-  "credential.requirement/asked-and-too-old": "no program: bundle requirement evaluator (CRED.require) is not on this line",
-  "credential.requirement/base-controlled": "no program: bundle requirement evaluator (CRED.require) is not on this line",
-  "credential.requirement/base-not-controlled": "no program: bundle requirement evaluator (CRED.require) is not on this line",
-  "credential.requirement/not-asked-changes-nothing": "no program: bundle requirement evaluator (CRED.require) is not on this line",
+  "credential.requirement/asked-and-too-old": "no program emits fault counterparty on stale maxAge without a signed CompositeVerificationRecord (CRED.require); verifyCompositeVerificationRecord only turns mixedEntries effectiveDecision to fail",
 };
 
 const KNOWN_DIFFERENCES: Readonly<Record<string, string>> = {
@@ -721,11 +723,150 @@ function runCredentialRequirement(ex: SharedExample): void {
     expectResultMatch(ex, res);
     return;
   }
+  if (
+    ex.id === "credential.requirement/base-controlled" ||
+    ex.id === "credential.requirement/base-not-controlled" ||
+    ex.id === "credential.requirement/asked-and-missing" ||
+    ex.id === "credential.requirement/asked-and-not-readable" ||
+    ex.id === "credential.requirement/not-asked-changes-nothing"
+  ) {
+    const bundle = inp.bundle as IdentityBundle;
+    const requirement = inp.requirement as CompositeBundleRequirement;
+    const controlled = inp.controlled === true;
+    const domainReq = requirement.required.find((m) => m.scheme === "domain" && m.verificationRequired);
+    if (ex.id === "credential.requirement/not-asked-changes-nothing") {
+      const decisions = inp.domainDecisions as VerificationDecision[];
+      const got = decisions.map((decision) =>
+        aggregatePresenceAwareCompositeVerification({
+          bundle,
+          requirement,
+          evaluatedAt: bundle.presentedAt,
+          presentedClaimControlled: controlled,
+          verified: [{ requirement: { scheme: "domain", verificationRequired: true }, decision, claimRef: "domain:shop.example" }],
+        }),
+      );
+      expect(got, ex.id).toStrictEqual(ex.want?.decisions);
+      return;
+    }
+    const verified = domainReq && typeof inp.domainDecision === "string"
+      ? [{ requirement: domainReq, decision: inp.domainDecision as VerificationDecision, claimRef: "domain:shop.example" }]
+      : [];
+    const decision = aggregatePresenceAwareCompositeVerification({
+      bundle,
+      requirement,
+      evaluatedAt: bundle.presentedAt,
+      presentedClaimControlled: controlled,
+      verified,
+    });
+    expect(decision, ex.id).toBe(ex.want?.decision);
+    return;
+  }
   throw new Error(`unexpected credential.requirement row: ${ex.id}`);
 }
 
-function runCredentialResult(ex: SharedExample): void {
+const CRED_KEYPAIR = (() => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const hex = Buffer.from(rawPublicKey(publicKey)).toString("hex");
+  return {
+    hex,
+    signRaw: (message: Uint8Array): Uint8Array => nodeSign(null, message, privateKey),
+  };
+})();
+
+const CRED_OTHER_KEYPAIR = (() => {
+  const { publicKey } = generateKeyPairSync("ed25519");
+  return { hex: Buffer.from(rawPublicKey(publicKey)).toString("hex") };
+})();
+
+const LIVE_DOMAIN_RECIPE: DomainRecipe = {
+  recipe: { ...IN_CODE_RECIPES.domain, availability: "live" },
+  source: "in-code",
+  signedBy: CRED_KEYPAIR.hex,
+};
+
+function makeProofPayload(hostname: string, account: string): string {
+  const message = Buffer.from(`dacs-domain:v1:${hostname}:${account}`, "utf8");
+  return `demos:dw2p:ed25519:${Buffer.from(CRED_KEYPAIR.signRaw(message)).toString("hex")}`;
+}
+
+function makeDomainBundle(
+  account: string,
+  domains: readonly { claim: string; metadata?: DemosGcrDomainMetadata }[],
+  presentedAt = 1790000000000,
+): IdentityBundle {
+  const did = `did:demos:agent:${account}`;
+  return {
+    bundleVersion: "1",
+    presentedBy: did,
+    presentedAt,
+    sessionNonce: "1".repeat(64),
+    claims: [
+      { ref: did },
+      ...domains.map((d) => (d.metadata ? { ref: d.claim, metadata: { demosGcrDomain: d.metadata } } : { ref: d.claim })),
+    ],
+    presentation: { kind: "per-claim", signatures: [] },
+  };
+}
+
+function domainMeta(hostname: string, account: string, txHash: string, blockNumber: number, recordedAt: number): DemosGcrDomainMetadata {
+  return {
+    context: "web2.domain",
+    hostname,
+    account,
+    proofUrl: `https://${hostname}/.well-known/demos-cci.txt`,
+    sourceTransaction: { txHash, blockNumber },
+    recordedAt,
+  };
+}
+
+function authenticatedDomainResolution(
+  hostname: string,
+  account: string,
+  txHash: string,
+  blockNumber: number,
+  recordedAt: number,
+): DemosGcrResolution {
+  return {
+    status: "authenticated",
+    record: domainMeta(hostname, account, txHash, blockNumber, recordedAt),
+    sourceAuthentication: {
+      inclusionProofCoversTransaction: true,
+      blockFinalized: true,
+    },
+    writerAuthorization: {
+      writer: account,
+      authorizedAccount: account,
+    },
+    validationProfile: {
+      profile: "demos-web2-domain-v1",
+      proofPayload: makeProofPayload(hostname, account),
+    },
+  };
+}
+
+async function runCredentialResult(ex: SharedExample): Promise<void> {
   const inp = ex.input;
+  const SELLER_HEX = CRED_KEYPAIR.hex;
+  const baseDeps = (overrides: Partial<CredentialReadDeps> = {}): CredentialReadDeps => ({
+    listedLinks: async () => ({}),
+    provenLink: async () => ({ status: "indeterminate", reason: "record-unavailable" }),
+    savedPass: () => null,
+    domainRecipe: LIVE_DOMAIN_RECIPE,
+    ...overrides,
+  });
+  const baseInput = (bundle: IdentityBundle, signedBy: string, evaluatedAt: number, overrides: Record<string, unknown> = {}) => ({
+    jobId: JOB_ID,
+    checkedBy: SELLER,
+    bundle,
+    signedBy,
+    requiredDomainMethod: "demos-gcr-domain" as string | null,
+    limits: { domain: 7776000, lei: 7776000 },
+    earlier: null,
+    evaluatedAt,
+    acceptInCode: true,
+    ...overrides,
+  });
+
   if (ex.id.startsWith("credential.result/lei-")) {
     const recipe = {
       recipeVersion: 1,
@@ -813,6 +954,226 @@ function runCredentialResult(ex: SharedExample): void {
     expect(used?.readFor, ex.id).toBe(ex.want?.readFor);
     return;
   }
+  if (ex.id === "credential.result/account-listed" || ex.id === "credential.result/account-not-read") {
+    const claim = inp.claim as string;
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim }]);
+    const listed = inp.nodeListsClaim === true;
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, 1790000000000, { requiredDomainMethod: null }),
+      baseDeps({
+        listedLinks: async () => {
+          if (!listed) throw new Error("offline");
+          const [, platform, username] = claim.split(":");
+          return {
+            result: 200,
+            response: { web2: { [platform!]: [{ username: username! }] } },
+          };
+        },
+      }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as ClaimedCredential;
+    expect(entry.standing, ex.id).toBe(ex.want?.standing);
+    expect(entry.note, ex.id).toBe(ex.want?.note);
+    expect("decision" in entry, ex.id).toBe(false);
+    return;
+  }
+  if (ex.id === "credential.result/domain-proven" || ex.id === "credential.result/domain-other-account") {
+    const rawBundle = inp.bundle as IdentityBundle;
+    const claim = inp.claim as string;
+    const rawSignedBy = rawBundle.presentedBy.slice("did:demos:agent:".length);
+    const rawMeta = (rawBundle.claims.find((c) => c.ref === claim)?.metadata as { demosGcrDomain: DemosGcrDomainMetadata }).demosGcrDomain;
+    const rawRecAccount = typeof inp.recordAccount === "string" ? inp.recordAccount.replace(/^0x/, "") : rawMeta.account;
+    const sameAccount = rawSignedBy === rawRecAccount;
+    expect(sameAccount, ex.id).toBe(ex.id === "credential.result/domain-proven");
+    // Swap the actor's public key for the ephemeral test keypair so proofPayload verifies locally.
+    const signedBy = sameAccount ? CRED_KEYPAIR.hex : CRED_OTHER_KEYPAIR.hex;
+    const recAccount = CRED_KEYPAIR.hex;
+    const meta: DemosGcrDomainMetadata = { ...rawMeta, account: recAccount };
+    const bundle = makeDomainBundle(signedBy, [{ claim, metadata: meta }], rawBundle.presentedAt);
+    const limitSec = typeof inp.limitSec === "number" ? inp.limitSec : 7776000;
+    const atMs = typeof inp.atMs === "number" ? inp.atMs : meta.recordedAt + 1000;
+    const answer = await readCredentials(
+      baseInput(bundle, signedBy, atMs, { limits: { domain: limitSec, lei: 7776000 } }),
+      baseDeps({
+        provenLink: async (src) => authenticatedDomainResolution(meta.hostname, recAccount, src.txHash, src.blockNumber, meta.recordedAt),
+      }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(entry.decision, ex.id).toBe(ex.want?.decision);
+    expect(entry.reason, ex.id).toBe(ex.want?.reason);
+    expect(entry.controlled, ex.id).toBe(ex.want?.controlled);
+    if (ex.want?.verifiedAt !== undefined) expect(entry.verifiedAt, ex.id).toBe(ex.want.verifiedAt);
+    if (ex.want?.validUntil !== undefined) expect(entry.validUntil, ex.id).toBe(ex.want.validUntil);
+    if (ex.want?.countsUntil !== undefined) expect(entry.countsUntil, ex.id).toBe(ex.want.countsUntil);
+    return;
+  }
+  if (ex.id === "credential.result/domain-record-differs") {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const claimedTx = inp.claimedTx as string;
+    const recordedTx = inp.recordedTx as string;
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, claimedTx, 10, 1790000000000) }]);
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, 1790000001000),
+      baseDeps({ provenLink: async () => authenticatedDomainResolution(host, SELLER_HEX, recordedTx, 10, 1790000000000) }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(entry.decision, ex.id).toBe(ex.want?.decision);
+    expect(entry.reason, ex.id).toBe(ex.want?.reason);
+    expect(entry.controlled, ex.id).toBe(ex.want?.controlled);
+    return;
+  }
+  if (
+    ex.id === "credential.result/domain-no-answer" ||
+    ex.id === "credential.result/domain-not-provable" ||
+    ex.id === "credential.result/domain-unlinked"
+  ) {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const tx = "c".repeat(64);
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, tx, 10, 1790000000000) }]);
+    const resolution: DemosGcrResolution = ex.id === "credential.result/domain-unlinked"
+      ? { status: "indeterminate", reason: "no-longer-recorded" }
+      : ex.id === "credential.result/domain-not-provable"
+        ? { status: "indeterminate", reason: "record-not-provable" }
+        : { status: "indeterminate", reason: "record-unavailable" };
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, 1790000001000),
+      baseDeps({
+        provenLink: async () => {
+          if (ex.id === "credential.result/domain-no-answer") throw new Error("offline");
+          return resolution;
+        },
+      }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(entry.decision, ex.id).toBe(ex.want?.decision);
+    expect(entry.reason, ex.id).toBe(ex.want?.reason);
+    expect(entry.controlled, ex.id).toBe(ex.want?.controlled);
+    return;
+  }
+  if (ex.id === "credential.result/domain-without-recipe") {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, "c".repeat(64), 10, 1790000000000) }]);
+    let fetched = false;
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, 1790000001000),
+      baseDeps({
+        domainRecipe: inCodeDomainRecipe(null),
+        provenLink: async () => {
+          fetched = true;
+          return authenticatedDomainResolution(host, SELLER_HEX, "c".repeat(64), 10, 1790000000000);
+        },
+      }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(entry.decision, ex.id).toBe(ex.want?.decision);
+    expect(entry.reason, ex.id).toBe(ex.want?.reason);
+    expect(entry.controlled, ex.id).toBe(ex.want?.controlled);
+    expect(fetched, ex.id).toBe(ex.want?.fetched);
+    return;
+  }
+  if (ex.id === "credential.result/domain-read-again") {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const tx = "c".repeat(64);
+    const verifiedAt = inp.verifiedAt as number;
+    const limitSec = inp.limitSec as number;
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, tx, 10, verifiedAt) }]);
+    const deps = baseDeps({ provenLink: async () => authenticatedDomainResolution(host, SELLER_HEX, tx, 10, verifiedAt) });
+    const first = (await readCredentials(baseInput(bundle, SELLER_HEX, inp.firstReadAtMs as number, { limits: { domain: limitSec, lei: 7776000 } }), deps))
+      .read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    const second = (await readCredentials(baseInput(bundle, SELLER_HEX, inp.secondReadAtMs as number, { limits: { domain: limitSec, lei: 7776000 } }), deps))
+      .read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(first.decision, ex.id).toBe(ex.want?.decision);
+    expect(second.decision, ex.id).toBe(ex.want?.decision);
+    expect(second.fetchedAt !== first.fetchedAt, ex.id).toBe(ex.want?.fetchedAtDiffers);
+    expect(second.verifiedAt === first.verifiedAt, ex.id).toBe(ex.want?.sameVerifiedAt);
+    expect(second.countsUntil === first.countsUntil, ex.id).toBe(ex.want?.sameCountsUntil);
+    return;
+  }
+  if (ex.id === "credential.result/domain-linked-again") {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const newTx = inp.newTx as string;
+    const newVerifiedAt = inp.newVerifiedAt as number;
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, newTx, 20, newVerifiedAt) }]);
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, newVerifiedAt + 1000),
+      baseDeps({ provenLink: async () => authenticatedDomainResolution(host, SELLER_HEX, newTx, 20, newVerifiedAt) }),
+    );
+    const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+    expect(entry.decision, ex.id).toBe(ex.want?.decision);
+    expect(entry.verifiedAt, ex.id).toBe(ex.want?.verifiedAt);
+    return;
+  }
+  if (ex.id === "credential.result/fifth-domain") {
+    const domains = inp.domains as readonly string[];
+    const bundle = makeDomainBundle(
+      SELLER_HEX,
+      domains.map((claim, idx) => ({
+        claim,
+        metadata: domainMeta(claim.slice("domain:".length), SELLER_HEX, (idx + 1).toString(16).repeat(64), 10 + idx, 1790000000000),
+      })),
+    );
+    const answer = await readCredentials(
+      baseInput(bundle, SELLER_HEX, 1790000001000),
+      baseDeps({
+        provenLink: async (src) => {
+          const idx = src.blockNumber - 10;
+          const host = domains[idx]!.slice("domain:".length);
+          return authenticatedDomainResolution(host, SELLER_HEX, src.txHash, src.blockNumber, 1790000000000);
+        },
+      }),
+    );
+    const domainCreds = answer.read.credentials.filter((c) => domains.includes(c.claim)) as CheckedCredential[];
+    const fifth = domainCreds[ex.want?.index as number]!;
+    expect(fifth.decision, ex.id).toBe(ex.want?.decision);
+    expect(fifth.reason, ex.id).toBe(ex.want?.reason);
+    return;
+  }
+  if (ex.id === "credential.result/kept-other-not-used") {
+    const claim = inp.claim as string;
+    const host = claim.slice("domain:".length);
+    const tx = "c".repeat(64);
+    const keptDecisions = inp.keptDecisions as readonly string[];
+    const jobId = inp.jobId as string;
+    const bundle = makeDomainBundle(SELLER_HEX, [{ claim, metadata: domainMeta(host, SELLER_HEX, tx, 10, 1790000000000) }]);
+    for (const keptDecision of keptDecisions) {
+      let fetched = false;
+      const forgedSaved = {
+        checkedBy: SELLER,
+        claim,
+        method: "demos-gcr-domain",
+        recipeVersion: 1,
+        recipeSource: "in-code",
+        account: SELLER_HEX,
+        data: { hostname: host },
+        decision: keptDecision,
+        verifiedAt: 1790000000000,
+        validUntil: 1821536000000,
+        fetchedAt: 1790000000000,
+        readFor: inp.keptFromJob as string,
+        result: null,
+      } as unknown as SavedPass;
+      const answer = await readCredentials(
+        baseInput(bundle, SELLER_HEX, 1790000001000, { jobId }),
+        baseDeps({
+          savedPass: () => forgedSaved,
+          provenLink: async () => {
+            fetched = true;
+            return authenticatedDomainResolution(host, SELLER_HEX, tx, 10, 1790000000000);
+          },
+        }),
+      );
+      const entry = answer.read.credentials.find((c) => c.claim === claim) as CheckedCredential;
+      expect(entry.decision, `${ex.id}:${keptDecision}`).toBe(ex.want?.decision);
+      expect(entry.readFor, `${ex.id}:${keptDecision}`).toBe(ex.want?.readFor);
+      expect(fetched, `${ex.id}:${keptDecision}`).toBe(ex.want?.fetched);
+    }
+    return;
+  }
   throw new Error(`unexpected credential.result row: ${ex.id}`);
 }
 
@@ -876,8 +1237,9 @@ describe("shared examples v1 against finished programs", () => {
     }
 
     expect(ran.length + notRun.length).toBe(allExamples.length);
-    expect(ran.length).toBe(345);
-    expect(notRun.length).toBe(30);
+    // 376 total: 364 run, 12 unrun (11 prompt.approval + credential.requirement/asked-and-too-old)
+    expect(ran.length).toBe(364);
+    expect(notRun.length).toBe(12);
     expect(notRun.sort()).toStrictEqual(Object.keys(NON_RUN_REASONS).sort());
     expect(Object.keys(differences).sort()).toStrictEqual(Object.keys(KNOWN_DIFFERENCES).sort());
   });
