@@ -264,13 +264,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     return snapshot;
   }
   const accountNonce=async()=>(await accountNonceSnapshot()).nonce;
-  async function createReferenceBlock() {
-    let answer;
-    try { answer=await resolveWithDeadline(limits=>sourceCapability.readRpc('/',{method:'nodeCall',params:[{message:'getLastBlockNumber',data:{}}]},limits),NONCE_READ_LIMITS); }
-    catch(cause) { throw Object.assign(new Error('seller CREATE reference block read failed',{cause}),{code:'indeterminate'}); }
-    if(!rpcEnvelope(answer,200,extra=>extra===null || extra==='') || !Number.isSafeInteger(answer.response) || answer.response<0) fail('indeterminate','seller CREATE reference block is unavailable');
-    return answer.response;
-  }
   async function liveSourceRows() {
     const sourceRows=await sourceCapability.journal.entries();
     const state=publicationSnapshot(sourceRows,await journal.entries());
@@ -558,7 +551,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       transaction.content.from_ed25519_address=owner;
       transaction.content.network=network;
       transaction.content.chainIdentity=sourceCapability.pins.chainIdentity;
-      if(activeRig()) transaction.content.reference_block=await createReferenceBlock();
       const metadata=transaction.content.data[1].metadata;
       metadata.contentHash=receiptContentHash;
       metadata.envelopeHash=exactHash(value);
