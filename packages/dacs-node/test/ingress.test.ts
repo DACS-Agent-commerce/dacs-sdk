@@ -42,6 +42,17 @@ const HTTP_TABLES = [
   "dacs_http_lifecycle",
 ] as const;
 
+const HTTP_TABLE_ORDER: Readonly<Record<(typeof HTTP_TABLES)[number], string>> = {
+  dacs_http_clock: "singleton",
+  dacs_http_inbox: "sender, audience, envelope_id",
+  dacs_http_inbox_history: "sequence",
+  dacs_http_outbox: "envelope_id",
+  dacs_http_outbox_history: "sequence",
+  dacs_http_policy: "singleton",
+  dacs_http_usage: "dimension, dimension_key",
+  dacs_http_lifecycle: "singleton",
+};
+
 interface Actor {
   readonly privateKey: ReturnType<typeof privateKeyFromSeed>;
   readonly publicKey: Uint8Array;
@@ -108,7 +119,7 @@ function snapshotHttpTables(databasePath: string): Record<string, unknown[]> {
   try {
     const snapshot: Record<string, unknown[]> = {};
     for (const table of HTTP_TABLES) {
-      snapshot[table] = raw.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all();
+      snapshot[table] = raw.prepare(`SELECT * FROM ${table} ORDER BY ${HTTP_TABLE_ORDER[table]}`).all();
     }
     return snapshot;
   } finally {
