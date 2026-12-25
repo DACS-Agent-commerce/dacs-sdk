@@ -1744,7 +1744,7 @@ test('a payment is refused while the saved binding is missing or different, afte
   const before = paymentEffects(b, p);
   const refused = (leg) => {
     const { outcome, code, reason } = lastEvent(b, p, 'native-evidence');
-    assert.deepEqual([outcome, code, reason], ['held', 'invalid_state', UNBOUND], `${leg}: the payment is refused`);
+    assert.deepEqual([outcome, code, reason], ['held', 'invalid_state', `paid, delivery not confirmed yet; do not pay again (${UNBOUND})`], `${leg}: the payment is refused`);
     assert.deepEqual(paymentEffects(b, p), before, `${leg}: nothing was admitted, saved or sent`);
   };
   b.seedProtocol(p.id, { agreementBinding: undefined });
@@ -2015,7 +2015,7 @@ const withdraw = (b, p) => b.writeStore('INSERT INTO approval_withdrawals VALUES
 const beginMethods = (b, p) => b.control.calls.filter(call => call.id === p.id).map(call => call.method);
 
 test('begin checks withdrawal before recording and again before writing', async t => {
-  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 30000 }), local = b.admission.currentLocal();
+  const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 600_000 }), local = b.admission.currentLocal();
   for (const [point, code, reads] of [
     ['before', 'approval_withdrawn', 1], ['write', 'approval_withdrawn', 2], ['stop', 'writes_stopped', 1],
     ['local', 'tp1_local_binding_changed', 2], ['expiry', 'session_key_expired', 1], ['terminal', 'approval_terminal', 1],
@@ -2027,7 +2027,7 @@ test('begin checks withdrawal before recording and again before writing', async 
       if (point === 'write') b.beforeConnect(() => withdraw(b, p));
       if (point === 'stop') b.beforeConnect(() => b.setStopped(true));
       if (point === 'local') b.beforeConnect(() => b.setLocal(OTHER_LOCAL));
-      if (point === 'expiry') b.advanceBoth(30000);
+      if (point === 'expiry') b.advanceBoth(600_000);
       if (point === 'terminal') b.seedProtocol(p.id, { sellerSessionFinalAt: b.now() });
       if (point === 'return') b.control.change = (method, id, answer) => beginMethods(b, p).length === 3 ? withdrawn : answer;
     } });
@@ -2141,7 +2141,7 @@ test('delegated requests check the selected approval before writing and returnin
   });
 
   await t.test('bootstrap stops at exact scope expiry while both approval deadlines are live', async t => {
-    const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 360_000 }), { p, call } = await bootstrapCall(b);
+    const b = await delegatedBuyerWorld(t, { sessionLifetimeMs: 660_000 }), { p, call } = await bootstrapCall(b);
     const { expiresAt, originalDeadline, currentDeadline } = snapshotOf(b, p);
     assert.ok(expiresAt < Math.min(originalDeadline, currentDeadline));
     b.beforeConnect(() => b.advanceBoth(expiresAt - b.now()));

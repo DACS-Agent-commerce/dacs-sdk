@@ -130,8 +130,9 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: CHAIN } };
   const buy = (key: string) => {
     const protocolTerms = key !== 'one' ? NATIVE_PROTOCOL : o.sellerRecheck ? SELLER_PROTOCOL : null;
+    const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
     return ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: { k: key }, status: 'approved', state: { protocol: { commitment: { contentHash: CHAIN }, ...(protocolTerms === NATIVE_PROTOCOL ? { agreement: AGREEMENT } : {}) } },
-      terms: { ...terms, ...(protocolTerms ? { protocol: protocolTerms } : {}) }, termsHash: CHAIN, expiresAt: new Date(Date.now() + 3_600_000).toISOString() }).operation;
+      terms: { ...terms, approvalExpiresAt: expiresAt, ...(protocolTerms ? { protocol: protocolTerms } : {}) }, termsHash: CHAIN, expiresAt }).operation;
   };
   // Saves the coordinates and status the first purchase's row holds once its payment was handed to the wallet.
   const seedHandedOut = async (op: any) => {

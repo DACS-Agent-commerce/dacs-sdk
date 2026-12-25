@@ -307,7 +307,7 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, exp
       sellerAgent: 'https://seller.invalid', sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER, sellerAgreementProjection: 'public-signed-create', sellerTransport: sellerTransport.declaration } };
   // The retained Listing names the seller endpoint the seller client is built for.
   const protocol = { stage: 'agreement-signing', signatures: { agreement: 'TEST-retained-signature' }, planned: { plan: { agreementHash }, draft: artifact, anchorAddress: logicalAddress },
-    sessionDelegation: { payload: { sessionPublicKey: sessionKey }, signature: 'TEST-delegation' },
+    sessionDelegation: { payload: { sessionPublicKey: sessionKey, expiresAt: T0 + 1_800_000 }, signature: 'TEST-delegation' },
     listing: { seller: { publicEndpoint: 'https://seller.invalid' } },
     sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
     sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),

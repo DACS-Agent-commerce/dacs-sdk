@@ -138,6 +138,28 @@ for (const [name, withdrawnAt] of [['a withdrawal', new Date().toISOString()], [
   });
 }
 
+const TOO_LATE = "too little time is left for the seller's commitment or the payment: cancel this purchase and prepare a new one";
+for (const [name, change] of [
+  ['less than eight minutes of the approval left', (w, id) => { w.clock.skewMs = Date.parse(w.row(id).expiresAt) - 480_000 + 1_000 - Date.now(); }],
+  ['less than a minute of the seller session key left', (w, id) => { w.db.prepare("UPDATE operations SET state = json_set(state, '$.protocol.sessionCommandCapability.expiresAt', ?) WHERE id = ?").run(Date.now() + 59_000, id); }],
+]) {
+  test(`${name} during the question makes a late yes issue nothing; the purchase stays open, and a cancel frees the wallet for the next one`, async (t) => {
+    const w = agreementCreateWorld(t), first = w.purchase();
+    w.host.answer = () => { change(w, first); return true; };
+    await w.submit(first);
+    assert.deepEqual(spent(w), { questions: 1, requests: 0, broadcasts: 0 });
+    const { status, claimed, claims } = await unused(w, first);
+    assert.deepEqual({ status, claimed, claims }, { status: 'agreement_pending', claimed: undefined, claims: 0 });
+    assert.equal(w.row(first).state.protocol.attempts.at(-1).reason, `anchor: wallet anchor: create-not-claimed: ${TOO_LATE}; the Agreement CREATE was not issued`);
+    // The next check drops the unused intent; the one after it sees that it is too late before it plans a CREATE, so the host is asked nothing.
+    for (let check = 0; check < 2; check++) await w.submit(first);
+    assert.deepEqual([spent(w), w.row(first).state.protocol.attempts.at(-1).reason], [{ questions: 1, requests: 0, broadcasts: 0 }, `anchor: ${TOO_LATE}; nothing was sent`]);
+    w.clock.skewMs = 0;
+    await w.cancel(first);
+    await laterPurchaseReachesItsGuard(w, name);
+  });
+}
+
 for (const [answer, name, status] of [[true, 'yes', 'cancelled'], [true, 'yes', 'expired'], [false, 'no', 'cancelled'], [false, 'no', 'expired']]) {
   test(`a late ${name} on a purchase that is ${status} and claimed its CREATE before is not told that nothing was sent`, async (t) => {
     const w = agreementCreateWorld(t), id = w.purchase();

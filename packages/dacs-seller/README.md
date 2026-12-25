@@ -316,7 +316,10 @@ runs at startup and when a store reader observes a terminal session through
 `contextSessionState`, and the host's 60-second sweep repeats it while the host
 runs. With no `contextSessionState` the units a purchase keeps after its context
 step are given back once it reads as abandoned (above; one that retains commitment work or holds a payment stays allocated); with an operator's
-`contextSessionState` they stay allocated until that reader names a terminal state.
+`contextSessionState` they stay allocated until that reader names a terminal state. A late payment
+report that ends with a final answer gives the order's unspent units back either way. A terminal name closes a job to new work, but
+not a committed order to its own payment: the cleanup keeps the order's purchase details, and a payment made
+inside the approval is still taken when the buyer reports it late (see "Late payment reports").
 
 The first terminal DACS-5 name any reader sees (challenge issuance and reclamation,
 the store's reservation accounting, startup cleanup and the coordinator) is kept as
@@ -2596,11 +2599,36 @@ delegation. The ends of the session, the capability and the delegation don't cou
 refusal or `payment_in_progress`, signed for the archived request. It accepts no payment, signs and sends no transaction and writes
 nothing. A command the seller has no record of is refused 503 `operation_uncertain`, or 408 `seller_session_expired` after the session.
 
+#### Late payment reports
+
+A buyer who paid in time may report the payment after its access has ended: the same payment command without that header. Every
+other check of the capability, the delegation, the parties, the scope and the endpoint still applies. The seller reads the transfer
+from the chain now and checks its payer, payee and amount. The time of its block must lie before the `expiresAt` of the delegation
+that the buyer's wallet signed; the seller's clock is not asked. It then does only the work that is still missing: the payment evidence and
+the delivery, or the exact bytes of a CREATE that was signed and never sent. A finished order is only read back. No order is delivered twice.
+
+- The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
+  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order and 8 per host.
+- The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
+  `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
+- A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and
+  starts no work for the order. The reason goes only to stderr, as the `code` of a refusal line: `late_payment_after_end` (included at or after the
+  end), `late_payment_unproven`, `late_payment_other_order` (the transfer is another order's), `late_payment_withheld`,
+  `late_payment_read_timeout`, `late_payment_busy`, or the code of the check that failed.
+
+Two cases wait for a person. For `late_payment_after_end`, look the transfer up on the chain by the hash the buyer kept, then settle the
+order with the buyer or take it through the agent's `submitPayment`, which has no such limit. For `late_payment_withheld`, a stop or
+the send approval held the order's CREATE back, and no late report sends it. Once the order is delivered, the buyer's next report reads
+the delivery.
+
+#### Session answers
+
 `completeSessionAnswer` (`src/dacs/seller-session-answer.mjs`) signs the stored answer of a session request (begin, bootstrap
-or identity) and returns it with its `x-dacs-session-answer` proof. The proof is canonical JSON of `version`, `seller`,
+or identity) and returns it with its `x-dacs-session-answer` proof. The answer of a late payment report carries the same proof, signed by
+`signSessionAnswer` on every ask and stored nowhere. The proof is canonical JSON of `version`, `seller`,
 `endpoint`, `path`, `requestId`, `requestHash`, `status`, `bodyHash`, `issuedAt` and `expiresAt`, plus `signature`: the seller
 key's base64url Ed25519 signature over `dacs-session-answer:v1:` and the canonical JSON of those ten members. The two hashes are
-SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. An answer is signed once and its proof stored in
+SHA-256 of the exact request and answer bytes, and the proof lasts 30 seconds. The answer of a session request is signed once and its proof stored in
 its row; a repeat of the request ID gets the same status, body and proof bytes without a new signature. The seller key signs a
 session success only while the kit operation guard admits, and may sign a refusal under a hold. Begin and identity precede
 job admission: their signatures recheck the seller's discovery authority after the routes authenticate the buyer's request.

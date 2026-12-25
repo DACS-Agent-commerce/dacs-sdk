@@ -11,6 +11,8 @@ import { fixedPriceAgreementLogicalAddress, plainJson } from './purchase-protoco
 const CREATE_CLAIMED = 'protocol_wallet_anchor_claimed';
 // The event that records why a closed purchase's plan was not released. The trigger does not try that plan again; the host still can.
 const RELEASE_REFUSED = 'protocol_wallet_anchor_release_refused';
+// Why an Agreement is not written though its purchase is still open.
+export const TOO_LATE_FOR_AGREEMENT = "too little time is left for the seller's commitment or the payment: cancel this purchase and prepare a new one";
 const recordedRefusal = (error) => error instanceof OperationError && (error.code === 'invalid_state' || error.code.startsWith('agreement_'));
 
 /**
@@ -23,11 +25,11 @@ export const createReadbackDue = ({ status, state }, withdrawn = false) => (with
 /**
  * Creates the claim, release and readback steps of the protocol factory's Agreement CREATEs over its own store. `pins` are the native
  * source's network and chain identity, `isStopped()` and `isEnded(row)` say whether purchases are stopped and whether a purchase is
- * over, `sameProgress(a, b)` and `nextProgress(row)` compare and move on a row's saved progress, `bridgeFor(operation)` gives the
+ * over, `isTooLate(row)` whether an Agreement written now would leave no time for its commitment or payment, `sameProgress(a, b)` and `nextProgress(row)` compare and move on a row's saved progress, `bridgeFor(operation)` gives the
  * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's prepared Agreement plans, and `retire(row, currentId)` releases
  * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
+export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const latest = (operation) => ops.get(operation.accountId, operation.id);
   const saveStep = (row, patch, event, data) => ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch, ...nextProgress(row) } }, event, data });
   // The saved claim's data, or null when this CREATE was never claimed. The event is saved with the row's walletAnchorClaimed mark.
@@ -49,7 +51,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   const suspended = (row) => checkRefuses(isSuspended, row);
 
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
-  // purchase must still be able to ask: purchases open, purchase open, inside its approval window, its approval not withdrawn, not
+  // purchase must still be able to ask: purchases open, purchase open, inside its approval window with time left to pay, its approval not withdrawn, not
   // suspended and never claimed before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
   function claim(operation, { planId, nonce, nativeAddress, requestHash, feeCeilingOs, scope }) {
     return transaction(db, () => {
@@ -60,6 +62,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
         : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
         : db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(row.id).withdrawn_at !== null ? 'the approval was withdrawn'
         : suspended(row) ? 'the purchase is suspended'
+        : checkRefuses(isTooLate, row) ? TOO_LATE_FOR_AGREEMENT
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
           : !saved || canonicalize(scope) !== canonicalize(saved) ? 'it differs from the saved intent' : null;
       if (refusal) throw new DemosSr2BridgeError('create-not-claimed', `${refusal}; the Agreement CREATE was not issued`);

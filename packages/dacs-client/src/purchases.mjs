@@ -47,7 +47,7 @@ import { OutboundError } from './util/http.mjs';
 import { ADDITIONAL_FEE_UNSUPPORTED, nodeProjectedNonce, OS_INTEGER, OS_DIGITS_MAX } from './dacs/chain.mjs';
 import { normalizeDemosAddress } from './signatures.mjs';
 import { projectDiagnostic, projectDiagnosticOperation, DIAGNOSTIC_LIMITS } from './diagnostic-projection.mjs';
-import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, approvalRenewalOf, createSellerRequestRecords, BUYER_CANCEL, closesPayments, finishPaymentClose } from './dacs/protocol-purchases.mjs';
+import { OFFLINE_AGREEMENT_MODE, isOfflineWalletAgreement, assertAgreementPaymentHeld, buildAnchorWrite, protocolApprovalFields, protocolStageHelp, protocolView, diagnosticProtocolView, planRunningOf, approvalRenewalOf, paymentSoFar, createSellerRequestRecords, BUYER_CANCEL, closesPayments, finishPaymentClose } from './dacs/protocol-purchases.mjs';
 import { usesNativeAgreementPayment } from './dacs/native-agreement-payment-consumer.mjs';
 import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
@@ -127,7 +127,7 @@ const SUPERSESSION_STATES = [...BLOCKS_PURCHASE, 'publication_uncertain'];
 // with the source they record for a pointer they attach; a purchase of any other kind is only read back in them.
 const RECOVERABLE = new Set(['payment_handoff', 'payment_uncertain', 'broadcast_reported']);
 const RECOVERED_SOURCE = 'retained-native-journal';
-const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; nothing was written or sent`);
+const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which on this network does not show that the approved payment can never land';
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
 const TERMINAL = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
@@ -395,35 +395,39 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return wallets[0];
   }
 
+  // What a refusal says about the payment: saved coordinates show a handoff in every status, also after a cancel.
+  const paidSoFar = (operation, before) => paymentSoFar(operation && coordinates.get(operation.id) ? { status: 'payment_handoff' } : operation, before);
+
   // The payment domain of the configured RPC now: a simulated loopback fixture
   // (no real chain identity), or a chain reporting the source-pinned genesis
   // identity. Unpinned or mismatched chains are refused; an unreachable RPC
-  // propagates as unavailable.
-  async function currentDomain(options) {
+  // propagates as unavailable. `operation` is the purchase it is read for, if there is one.
+  async function currentDomain(options, operation) {
+    const soFar = paidSoFar(operation, 'nothing was prepared, signed or sent');
     let observed;
     try {
       observed = await chain.networkIdentity(options);
     } catch (error) {
       if (error instanceof OutboundError && error.kind === 'invalid') {
-        throw new OperationError('network_identity_unverified', 'the configured Demos RPC did not report a chain identity; nothing was prepared, signed or sent');
+        throw new OperationError('network_identity_unverified', `the configured Demos RPC did not report a chain identity; ${soFar}`);
       }
       throw error;
     }
     if (observed.mode === 'simulated-fixture') throw new OperationError('network_identity_mismatch', 'simulated purchase profiles are not supported');
     if (!chain.pinnedIdentity) {
-      throw new OperationError('network_identity_unpinned', `no chain identity is pinned for network "${chain.network}" in this build, so payments on it are held; nothing was prepared, signed or sent`, { network: chain.network });
+      throw new OperationError('network_identity_unpinned', `no chain identity is pinned for network "${chain.network}" in this build, so payments on it are held; ${soFar}`, { network: chain.network });
     }
     if (observed.identity !== chain.pinnedIdentity) {
-      throw new OperationError('network_identity_mismatch', 'the configured Demos RPC reports a different chain than the one pinned for this network; nothing was prepared, signed or sent', { network: chain.network, pinned: chain.pinnedIdentity, observed: observed.identity });
+      throw new OperationError('network_identity_mismatch', `the configured Demos RPC reports a different chain than the one pinned for this network; ${soFar}`, { network: chain.network, pinned: chain.pinnedIdentity, observed: observed.identity });
     }
     return { network: chain.network, rail: PURCHASE_RAIL, mode: 'public-chain-read', chainIdentity: observed.identity };
   }
 
   // The configured RPC must still be the domain this purchase was bound to.
   async function assertBoundDomain(operation, options) {
-    const current = await currentDomain(options);
+    const current = await currentDomain(options, operation);
     if (!sameDomain(operation.terms.domain, current)) {
-      throw new OperationError('network_identity_mismatch', 'the configured Demos RPC is not the network this purchase is bound to; nothing was signed or sent', { bound: operation.terms.domain ?? null, current });
+      throw new OperationError('network_identity_mismatch', `the configured Demos RPC is not the network this purchase is bound to; ${paidSoFar(operation)}`, { bound: operation.terms.domain ?? null, current });
     }
     return current;
   }
@@ -738,9 +742,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return challenges.issue({ purpose: PURPOSES.APPROVE_PURCHASE, address, accountId: operation.accountId, binding: { ...approvalBinding(operation), ...renewal } });
   }
 
-  const protocolUnavailable = () => new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server; nothing was signed or sent');
+  const protocolUnavailable = (operation) => new OperationError('dacs_protocol_unavailable', `DACS protocol purchases are not configured on this server; ${paidSoFar(operation)}`);
   async function protocolGate(operation, stage) {
-    if (!protocol?.available) throw protocolUnavailable();
+    if (!protocol?.available) throw protocolUnavailable(operation);
     try {
       await protocol.recheckCommitment(operation, { reuseVerified: stage === 'pre-approval' });
     } catch (error) {
@@ -794,7 +798,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // Nothing was handed out: the purchase stays as it is. Only the refusal for time has a text for the buyer.
   function refusedToHandOut(operation, { code, message }) {
     ops.record(operation.id, 'handoff_refused', { reason: code });
-    return { operation, payload: null, refused: code, ...(code === 'session_key_expired' ? { refusal: message } : {}) };
+    return { operation, payload: null, refused: code, ...(code === 'payment_time_too_short' ? { refusal: message } : {}) };
   }
   async function prepareHandoffCore({ operationId, token }) {
     let operation = portalOperation(operationId, token);
@@ -881,7 +885,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
       return saved;
     }); } catch (error) {
-      if (error?.code !== 'session_key_expired') throw error;
+      if (error?.code !== 'payment_time_too_short') throw error;
       return refusedToHandOut(operation, error); // the time ran out during the reads above
     }
     return { operation: ops.get(operation.accountId, operation.id), payload: issued ? coords.payload : null, expectedNonce,
@@ -907,7 +911,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // are checked before the one journal read, and every row and event is read again after it. Nothing is rechecked or saved.
   async function nativePaymentLaneRead({ operationId, token, key }) {
     const found = authorizedPortalPurchase(operationId, token);
-    if (!protocol?.available) throw protocolUnavailable();
+    if (!protocol?.available) throw protocolUnavailable(found);
     const read = () => readRetainedNativeLaneProof({ approvalFor: (id) => approvalFor.get(id), ops, coordinates, assertBuyerAccess: protocol.assertBuyerAccess,
       accountId: found.accountId, id: found.id });
     const before = read(), t = before.operation.terms, binding = t.protocol.transportBinding;
@@ -1859,7 +1863,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         }
         return { operation: move(operation, 'payment_uncertain', { reason: 'buyer nonce advanced; transaction hash unknown', nonce }), verification: { outcome: 'hash_required' } };
       }
-      return { operation, verification: { outcome: 'not_broadcast', detail: 'buyer nonce unchanged since handoff' } };
+      return { operation, verification: { outcome: 'not_broadcast', detail: 'the buyer nonce is unchanged since the handoff, so no payment has taken it yet; a payment that was sent may still be on its way: do not pay again' } };
     }
     return continueProtocol(await verifySettlement(operation));
   }

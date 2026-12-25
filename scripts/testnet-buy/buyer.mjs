@@ -325,7 +325,9 @@ function parseSavedIso(value) {
   return typeof value === 'string' && Number.isSafeInteger(ms) && new Date(ms).toISOString() === value ? ms : null;
 }
 
-// Checks synchronously before a payment signature that the purchase's saved payment time and seller session are still open.
+// Checks synchronously before a payment signature that no end of the purchase's saved approval has been reached. The payment was handed out
+// by then, so the seven minutes that the client asks for before a handoff no longer count. The seller session's own key can end earlier;
+// that holds no payment back, because a payment made in time is reported late.
 function createPaymentWindowCheck({ db, now }) {
   const select = db.prepare(`SELECT o.terms, o.state, o.expires_at FROM write_coordinates w
     JOIN operations o ON o.id = w.operation_id
@@ -360,9 +362,9 @@ function createPaymentWindowCheck({ db, now }) {
       || protocol?.sessionBegin !== undefined || protocol?.sessionDelegation !== undefined || protocol?.sessionCommandCapability !== undefined;
     let sessionLimit = null;
     if (delegated) {
-      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt, protocol?.sessionCommandCapability?.expiresAt];
+      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt];
       if (snapshot !== undefined) limits.push(snapshot.expiresAt);
-      if (!limits.every(isEpoch)) throw unreadable('the saved seller session time is missing or malformed; nothing was signed');
+      if (![...limits, protocol?.sessionCommandCapability?.expiresAt].every(isEpoch)) throw unreadable('the saved seller session time is missing or malformed; nothing was signed');
       sessionLimit = Math.min(...limits);
     }
     const time = typeof now === 'function' ? now() : NaN;

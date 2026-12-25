@@ -141,6 +141,10 @@ function withheldAnswer(bytes) {
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
  * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`.
+ * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
+ * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer
+ * proof, which must verify over those bytes and name this command's request ID, route, job and body hash; the call resolves with these four
+ * as `request`. Without `late` that proof is never taken for an answer.
  * `finish()` stores the answer for replay; the caller calls it once, after its own save. A command's `finish` also takes
  * `{answerClass: 'suspended', cause: 'explicit_resume_required'}`, only for a payment answer that was sent now (not replayed) and is
  * the seller's signed 503 `seller_stopped` with exactly the members error, message and cause `explicit_resume_required`: the
@@ -169,8 +173,9 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
 
   // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
-  // `readback` sends the stored bytes of a payment again for a lookup, also when its ID has a stored answer, which is left as it is.
-  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false) {
+  // `readback` sends the stored bytes of a payment again for a lookup, and `late` for a late report, also when its ID has a stored
+  // answer, which is left as it is.
+  async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false) {
     const attempt = requestRecords.start(path, body);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;
     const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
@@ -179,7 +184,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       throw commandRefused();
     }
 
-    if (attempt.replay && !readback) return { answer: attempt.replay, attempt, route, replayed: true };
+    if (attempt.replay && !readback && !late) return { answer: attempt.replay, attempt, route, replayed: true };
     const policy = SELLER_REQUEST_POLICY[path];
     if (Buffer.byteLength(attempt.text) > policy.maxRequestBodyBytes) {
       attempt.finish(SELLER_ANSWER_CLASS.NOT_SENT);
@@ -231,15 +236,26 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     };
   }
 
-  async function command({ body, expected, timeoutMs, explicitResumeScope, replayOnly = false }) {
+  // The answer of a late report. No session key signed a request for it, so the seller key's proof and the four named members stand for it.
+  function lateAnswer(path, sent, body, route) {
+    const { answer, attempt } = sent, { requestId, bodyHash, body: { jobId } } = body;
+    const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
+      requestBytes: Buffer.from(attempt.text), requestId, path, endpoint, seller, now });
+    const request = { requestId, route, jobId, bodyHash };
+    if (answer.status !== 200 || bodyHash !== outerHash(body) || !outerCarries(bodyBytes, request)) throw commandRefused();
+    return verified(path, sent, { bodyBytes, request });
+  }
+
+  async function command({ body, expected, timeoutMs, explicitResumeScope, replayOnly = false, late = false }) {
     if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs < MIN_TIMEOUT_MS || timeoutMs > MAX_TIMEOUT_MS)) {
       throw new TypeError('timeoutMs must be an integer from 1000 through 300000');
     }
-    if (replayOnly && (explicitResumeScope !== undefined || body?.body?.route !== DACS_SELLER_HTTP_PATHS.payments)) throw new OperationError('seller_request_invalid', 'only a payment command that resumes nothing can be looked up; nothing was sent');
+    if ((replayOnly || late) && (explicitResumeScope !== undefined || body?.body?.route !== DACS_SELLER_HTTP_PATHS.payments)) throw new OperationError('seller_request_invalid', 'only a payment command that resumes nothing can be looked up or reported late; nothing was sent');
     const headers = { ...SENT_HEADERS, ...(explicitResumeScope === undefined ? {} : { [EXPLICIT_RESUME_SCOPE_HEADER]: scopeHeader(explicitResumeScope, body) }), ...(replayOnly ? { [REPLAY_ONLY_HEADER]: '1' } : {}) };
     const path = DACS_SELLER_SESSION_PATHS.commands;
-    const sent = await exchange(path, body, timeoutMs, headers, replayOnly);
+    const sent = await exchange(path, body, timeoutMs, headers, replayOnly, late);
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
+    if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') throw commandRefused({ unsignedStatus: answer.status });
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;

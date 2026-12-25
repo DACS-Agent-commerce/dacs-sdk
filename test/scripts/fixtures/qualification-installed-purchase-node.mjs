@@ -54,6 +54,9 @@ export function createInstalledPurchaseNode({ feeForm }) {
   };
   node.fetch = async (url, init, child = false) => {
     const call = init.body && JSON.parse(init.body).params[0];
+    // The seller takes a payment that is reported after its session only when its own node shows it: a refused continuation has a seller whose node does not.
+    if (!child && node.refuseContinuation && ["getTxByHash", "getTransactionStatus"].includes(call?.message)
+      && node.applied.get(call.data.hash)?.content.type === "native") throw new Error("payment not shown to the seller");
     const response = await send(url, init);
     if (child && call?.message === "getNetworkParameters") {
       const quote = await response.clone().json();

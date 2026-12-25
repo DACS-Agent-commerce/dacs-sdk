@@ -8,11 +8,14 @@
 // A completed answer is sent again only after its route's replay checks pass on the current agent.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
-import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
+import { isFinalPaymentAnswer, paymentTxHash } from './seller-agent.mjs';
+import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
-import { isPaymentInProgress, PAYMENT_IN_PROGRESS } from './seller-payment-dispatch.mjs';
+import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, PAYMENT_IN_PROGRESS, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
+import { signSessionAnswer } from './seller-session-answer.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
 const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
@@ -30,6 +33,8 @@ const STAND_IN_SIGNATURE = 'A'.repeat(86);
 const STAND_IN_HASH = '0'.repeat(64);
 // How long a replayed 200 waits for the agent's credit check, as a Base route waits before it sends a 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
+// How long a late payment report may take until the chain has proven its payment; one that needs longer is refused and starts nothing.
+const LATE_PAYMENT_READ_MAX_MS = 8000;
 // The effect routes whose completed answer the agent reads again from its retained sources before it is replayed.
 const REVALIDATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 const SCHEMA_ID = 'delegated-command-requests';
@@ -264,6 +269,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  * `registerSchema`), `hostLease` the lease token, `sessions` its `{ state(jobId) }`, `sessionStore` the host's session store (its
  * `delegatedDigest`), `capabilities` the host's capability store (its `requireDelegatedCapability`), `listing` the host's admitted
  * Listing, `now()` the host clock and `endpointProof` the host's createSellerEndpointProof, the only signer of an internal request.
+ * `trackWork(start)` starts a late payment report as the host's own work, which the host waits for before it closes, and
+ * `releaseUnits(jobId)` gives back the purchase units of an order that such a report finished.
  * `rows` holds the host's other command rows by command label (seller-delegated-context.mjs), each with these optional members:
  * - `path`, the exact Base path a command names as `body.route` to reach the row;
  * - `shape(payload)`, which runs before the capability gate on the caller's payload alone and throws a SellerTransportError;
@@ -303,6 +310,13 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   reason: 'payment_in_progress' }`; `peerHeader` is null when the mount has to sign. It accepts, dispatches, signs for the chain
  *   and writes nothing. Without a stored answer it is refused operation_uncertain (503), after the session
  *   seller_session_expired (408), and with a pointer or for another route session_scope_refused (403).
+ *   A payment command without a pointer whose capability or delegation has ended is the buyer's late report, and it alone goes on after
+ *   that end. It passes every other capability check, and then the chain decides: the transfer must lie in a block before the end the
+ *   buyer's wallet signed. The agent then does the work of the payment that is still missing (`agent.submitLatePayment`), once per job at a
+ *   time and at most SELLER_BACKGROUND_PAYMENTS_MAX at once; the same report made meanwhile is answered `payment_in_progress`. It
+ *   resolves with `{ status, text, sessionAnswer }`: `text` is the canonical `{ request: { requestId, route, jobId, bodyHash }, result: { answer } }`
+ *   and `sessionAnswer` the seller key's own proof of it (signSessionAnswer), made on every ask and never stored. A report that is not
+ *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -319,7 +333,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
-export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof, rows }) {
+export function createDelegatedCommand({ handle, hostLease, sessions, sessionStore, capabilities, listing, now, endpointProof, rows, trackWork = (start) => start(), releaseUnits = () => {} }) {
   if (typeof listing?.seller?.publicEndpoint !== 'string') throw new TypeError('the delegated command needs the host\'s Listing');
   if (typeof endpointProof?.current !== 'function' || typeof endpointProof.signEnvelope !== 'function') throw new TypeError('the delegated command needs the endpoint proof');
   if (!isPlainObject(rows) || OWN_LABELS.some((label) => Object.hasOwn(rows, label)) || Object.values(rows).some((row) => Object.hasOwn(REBUILDS, row.path))) {
@@ -486,6 +500,61 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     return text === row.text ? stored : { status: 200, text, derivedHeader: encoded({ envelope: JSON.parse(row.envelope), request }), peerHeader: null };
   };
 
+  // The late reports running in this host, by job: each run's claim and whether its caller has stopped waiting for the chain.
+  const lateRuns = new Map();
+  const lateDiagnostic = createRefusalDiagnostics(new Set([DELEGATED_COMMANDS_PATH]), now);
+  const logLate = (error) => { const line = lateDiagnostic(DELEGATED_COMMANDS_PATH, 408, error); if (line) writeDiagnosticLine(JSON.stringify(line)); };
+  // Starts the late payment work of `input` and resolves with its answer, or that it is in progress once PAYMENT_ANSWER_WAIT_MS has passed.
+  // Both waits are real time. Work whose payment is not proven within its limit never claims anything, however late its chain read ends.
+  const runLatePayment = async (ctx, input) => {
+    const { agent } = ctx, { jobId } = input, run = { claim: canonicalize(input), givenUp: false }, timers = [];
+    const after = (ms, act) => new Promise((resolve, reject) => { timers.push(setTimeout(() => { try { resolve(act()); } catch (error) { reject(error); } }, ms)); });
+    const unproven = after(LATE_PAYMENT_READ_MAX_MS, () => { run.givenUp = true; refuse('late_payment_read_timeout', 408); });
+    const waited = after(PAYMENT_ANSWER_WAIT_MS, () => PAYMENT_IN_PROGRESS);
+    let answered = false;
+    lateRuns.set(jobId, run);
+    const work = trackWork(async () => {
+      const answer = await agent.submitLatePayment({ ...input, claimable: () => { clearTimeout(timers[0]); return !run.givenUp; } });
+      // The place of a finished order is given back also when its command was already answered; one that fails is left to the next ask.
+      if (isFinalPaymentAnswer(answer)) try { releaseUnits(jobId); } catch (error) { logLate(error); }
+      return answer;
+    }).finally(() => lateRuns.delete(jobId));
+    work.catch((error) => { if (answered) logLate(error); });
+    try { return await Promise.race([work, unproven, waited]); } catch (error) {
+      // The job's own payment is still running in this host, started in time. Before its claim is recorded, the lookup knows this command's.
+      if (error?.code === 'seller_state_busy' && (agent.retainsPaymentClaim(jobId, input) || (await readPayment(ctx).catch(() => null))?.status === 200)) return PAYMENT_IN_PROGRESS;
+      throw error;
+    } finally { answered = true; timers.forEach(clearTimeout); }
+  };
+  // A payment command whose capability has ended (`ended`, the gate's refusal): the buyer's late report of a payment it made in time.
+  const lateReport = async (ctx, ended) => {
+    const { rawBody, body: sent, wire, agent } = ctx, { capability, requestId, bodyHash, scope, delegation, body: { route, payload } } = sent;
+    try {
+      const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route, bodyHash, now: now(), lease: hostLease }), { jobId } = gate;
+      assertSuppliedScope(sent, gate);
+      if (gate.scope.endpoint !== listing.seller.publicEndpoint || payload.jobId !== jobId || payload.payerPayingKey !== gate.scope.buyer
+        || scope.expiresAt !== Math.min(sessions.state(jobId).expiresAt, delegation.payload.expiresAt)) scopeRefused();
+      const input = { jobId, txHash: paymentTxHash(payload.txHash), payerPayingKey: payload.payerPayingKey, nativePaymentEvidence: payload.nativePaymentEvidence,
+        includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
+      if (running === undefined ? lateRuns.size >= SELLER_BACKGROUND_PAYMENTS_MAX : running.givenUp || running.claim !== canonicalize(input)) refuse('late_payment_busy', 408);
+      const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
+      // The payment row's own afterEffect adds the job's signed CREATEs, as it does for an answer in time.
+      const outcome = { status: 200, text: JSON.stringify(paid) }, decorated = await hookRowOf(route)?.afterEffect?.({ jobId, payload }, outcome) ?? outcome;
+      if (decorated.status !== 200) refuse('late_payment_withheld', 408);
+      await creditHeld(agent, jobId);
+      const text = canonicalize({ request: { requestId, route, jobId, bodyHash }, result: { answer: withSignedCreateTexts(JSON.parse(decorated.text)) } });
+      // The seller key signs only for the two parties of the job, whom the buyer's wallet delegation names.
+      const parties = wire.bootstrap?.enter(encoded({ delegation }));
+      try {
+        return { status: 200, text, sessionAnswer: await signSessionAnswer({ wire, publicEndpoint: listing.seller.publicEndpoint, path: DELEGATED_COMMANDS_PATH, requestId,
+          requestBytes: Buffer.from(rawBody), status: 200, bodyBytes: Buffer.from(text, 'utf8'), jobId, buyer: gate.scope.buyer, now }) };
+      } finally { parties?.end(); }
+    } catch (error) {
+      logLate(error);
+      throw ended;
+    }
+  };
+
   const command = async (ctx) => {
     admitCommandForm(ctx.rawBody, ctx.body);
     const { capability, requestId, bodyHash, scope, delegation, body } = ctx.body;
@@ -493,7 +562,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     hookRowOf(body.route)?.shape?.(body.payload);
     if (ctx.replayOnly) return body.route === DACS_SELLER_HTTP_PATHS.payments && pointerOf(ctx) === null ? readPayment(ctx) : scopeRefused();
     const requireCapability = () => capabilities.requireDelegatedCapability({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
-    const gate = requireCapability();
+    let gate;
+    try { gate = requireCapability(); } catch (refusal) {
+      if (refusal?.code !== 'seller_session_capability_expired' || body.route !== DACS_SELLER_HTTP_PATHS.payments || pointerOf(ctx) !== null) throw refusal;
+      return lateReport(ctx, refusal);
+    }
     assertSuppliedScope(ctx.body, gate);
     if (gate.scope.endpoint !== listing.seller.publicEndpoint) scopeRefused();
     // Only a payment resumes a withheld CREATE.

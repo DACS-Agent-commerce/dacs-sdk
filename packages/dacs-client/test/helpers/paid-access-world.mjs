@@ -1,0 +1,194 @@
+// A paid purchase of the delegated buyer world with the limits a real host sets: a 30-minute approval, a session and a delegation that
+// end with it, and an Agreement deadline of one hour. "Minute" counts from the purchase's preparation, on the one clock both sides share.
+import '../../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+
+const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
+const { effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
+const { protocolView } = await import('../../src/dacs/protocol-purchases.mjs');
+const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
+
+export const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
+export const COMMANDS = DACS_SELLER_SESSION_PATHS.commands;
+export const MINUTE = 60_000, APPROVAL_MINUTES = 30, APPROVAL_MS = APPROVAL_MINUTES * MINUTE;
+/** The one answer of a late report the seller does not take, whatever the reason: the status and the exact bytes. */
+export const REFUSED = Object.freeze({ status: 408, text: '{"error":"seller_session_capability_expired","message":"seller_session_capability_expired"}', proof: null, peer: null });
+// The host's own timer, whose callback ends what is over.
+const CLEAN_UP_MS = 60_000;
+
+/** What `act` did: 'answered', or the code it was refused with. */
+export const outcomeOf = async (act) => { try { await act(); return 'answered'; } catch (error) { return error?.code ?? error?.message; } };
+
+/**
+ * One world with a purchase the seller committed at minute 0. Options: `world`, more options of `delegatedBuyerWorld`; `ownReader`, true for
+ * a seller host with its own `contextSessionState`, which names each job in `ended`; `maxJobs`, that host's job limit; `hold`, true for a
+ * hold of the payment work right after its chain read. Returns `{ b, p, start, minute(at), cleanUp(), ended, hold(), purchaseAgain() }`: `minute`
+ * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase.
+ */
+export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false } = {}) {
+  const ended = new Set(), observation = observationHold(), cleanUps = [], { setInterval } = globalThis;
+  t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === CLEAN_UP_MS) cleanUps.push(callback); return setInterval(callback, ms, ...rest); });
+  const paidHost = { deadlineSecAfterCommit: 3600, ...(ownReader || maxJobs !== undefined || hold ? { capabilities: (built) => ({ ...(hold ? observation.capabilities(built) : built),
+    ...(ownReader ? { contextSessionState: ({ jobId }) => (ended.has(jobId) ? 'finalised' : null) } : {}), ...(maxJobs === undefined ? {} : { maxJobs }) }) } : {}) };
+  const b = await delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: APPROVAL_MS, ...world, paidHost: { ...paidHost, ...world.paidHost } });
+  // The purchase service also reads the wall clock, so the world's clock starts from it, at a whole second like a block's time.
+  b.advanceBoth(Math.ceil((Date.now() + MINUTE) / 1000) * 1000 - b.now());
+  const start = b.now();
+  // The world approves for four hours; the row gets the 30 minutes that `prepare` writes.
+  const limited = Object.create(b, { purchase: { value: (options) => {
+    const p = b.purchase(options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
+    b.writeStore('UPDATE operations SET terms = ?, terms_hash = ?, expires_at = ? WHERE id = ?', JSON.stringify(terms), contentHash(terms), approvalExpiresAt, p.id);
+    return p;
+  } } });
+  const purchaseAgain = async () => {
+    const { p, signature } = await plannedPaidPurchase(limited);
+    await p.call('agreementSubmit', signature);
+    // A step can outlast its real-time limit on a loaded machine; the buyer then checks again.
+    for (let turn = 0; turn < 10 && b.stored(p.id).status === 'agreement_pending'; turn++) { await pause(); await p.call('protocolRecheck'); }
+    assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['awaiting_approval', 'seller-committed'], 'the seller committed');
+    return p;
+  };
+  const p = await purchaseAgain();
+  const minute = (at) => { const ms = start + Math.round(at * MINUTE) - b.now(); assert.ok(ms >= 0, `minute ${at} is not in the past`); b.advanceBoth(ms); };
+  const cleanUp = async () => { cleanUps.at(-1)(); for (let turn = 0; turn < 50; turn++) await new Promise(setImmediate); };
+  return { b, p, start, minute, cleanUp, ended, hold: observation.hold, purchaseAgain };
+}
+
+/** Approved at minute `approved` and paid on the chain at minute `paid`; the buyer's report never reaches the seller. */
+export async function paidReportLost(t, { approved = 20, paid = 21, ...options } = {}) {
+  const world = await committedPurchase(t, options);
+  return { ...world, txHash: await loseReport(world, world.p, { approved, paid }) };
+}
+export async function loseReport({ b, minute }, p, { approved, paid }) {
+  minute(approved);
+  await b.handOff(p);
+  minute(paid);
+  const txHash = b.buyerPays(p);
+  b.gate(PAYMENTS, 'lose-request');
+  await outcomeOf(() => p.call('reportWalletResult', { txHash }));
+  assert.deepEqual([b.stored(p.id).status, effectsOf(b, p).evidenceSigned], ['settled_verified', 0], 'paid on the chain and unknown to the seller');
+  return txHash;
+}
+
+/**
+ * Paid and reported at minute `at`; the seller recorded the payment, but the node hides its payment evidence, so it answered without a
+ * delivery. `nodeAnswers()` lets the node show the evidence again.
+ */
+export const paidAndRecorded = async (t, { at, ...options } = {}) => recordPayment(await committedPurchase(t, options), at);
+export async function recordPayment(world, at = 3) {
+  const { b, p, minute } = world, { script } = b.native.node;
+  minute(at);
+  await b.handOff(p);
+  script.programRead = (record) => { if (record?.metadata.logicalAddress.startsWith('dacs4:payment:')) throw new Error('TEST the node does not answer'); return record; };
+  const txHash = b.buyerPays(p);
+  await p.call('reportWalletResult', { txHash });
+  assert.deepEqual([b.stored(p.id).status, b.host.agent().retainsPaymentClaim(p.jobId, { txHash, payerPayingKey: payloadOf(savedReport(b)).payerPayingKey }), effectsOf(b, p).deliverable], ['settled_verified', true, 0],
+    'recorded and not delivered');
+  return { ...world, txHash, nodeAnswers: () => { script.programRead = null; } };
+}
+
+/** The exact bytes of the newest payment command the buyer sent, `nth` from the end. */
+export const savedReport = (b, nth = 1) => b.sent(COMMANDS).filter(({ body }) => JSON.parse(body.toString('utf8')).body.route === PAYMENTS).at(-nth).body.toString('utf8');
+export const payloadOf = (text) => JSON.parse(text).body.payload;
+/** `text`, a saved command, after `change(command)`, as the canonical bytes a buyer would send for it. */
+export function altered(text, change) {
+  const command = JSON.parse(text);
+  change(command);
+  delete command.bodyHash;
+  return canonicalize({ ...command, bodyHash: sha256Hex(canonicalize(command)) });
+}
+/** The seller's answer to the exact command `text`: its status, bytes, session proof and in-time signature. */
+export async function ask(b, text) {
+  const response = await b.post(COMMANDS, text);
+  return { status: response.status, text: await response.text(), proof: response.headers.get('x-dacs-session-answer'), peer: response.headers.get('x-dacs-seller-peer') };
+}
+export const answerOf = ({ text }) => JSON.parse(text).result?.answer;
+export const IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
+const isInProgress = (answer) => isDeepStrictEqual(answer, IN_PROGRESS);
+// A second, so that a buyer asking again on a slow machine stays under the seller's request limit.
+const pause = () => new Promise((resolve) => { setTimeout(resolve, 1000); });
+/** `ask`, again while the work is in progress: the work can outlast the one wait of a command, which is real time. */
+export async function askToEnd(b, text) {
+  for (;;) {
+    const answer = await ask(b, text);
+    if (answer.status !== 200 || !isInProgress(answerOf(answer))) return answer;
+    await pause();
+  }
+}
+/** The buyer's own recheck of `p`, again while the seller answers that the payment is in progress. */
+export async function recheck(b, p) {
+  for (;;) {
+    await p.call('protocolRecheck');
+    if (protocolOf(b, p).attempts.at(-1).reason !== IN_PROGRESS.reason) return;
+    await pause();
+  }
+}
+/** Asserts that `answer` is the finished payment with its delivery, under the seller's session proof and no in-time signature. */
+export function assertLateDelivery(answer, label = '') {
+  assert.deepEqual([answer.status, answer.peer], [200, null], `${label} ${answer.text}`);
+  assert.equal(typeof answer.proof, 'string', label);
+  assert.equal(answerOf(answer).delivery?.status, 'delivered', `${label} ${answer.text}`);
+}
+
+/** What the buyer's own tools show of purchase `p` now. */
+export const viewOf = (b, p) => protocolView(b.stored(p.id), { now: b.now });
+/** The order's units, its place and its purchase details as the seller keeps them. */
+export function placeOf(b, jobId) {
+  const db = new DatabaseSync(transportPath(b.host.native.dataDirectory), { readOnly: true });
+  try {
+    return { units: db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(jobId)?.state ?? null,
+      retired: db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').get(jobId)?.job_retired ?? 0,
+      details: Boolean(db.prepare('SELECT 1 FROM kit_purchase_profiles WHERE job = ?').get(jobId)) };
+  } finally { db.close(); }
+}
+
+// Every file below the seller's directory: each table's rows of a database, and the hash of any other file. A job's row counts as the
+// session it holds: the readback of the commitment saves the same session again under a new save number.
+function filesBelow(directory, prefix = '') {
+  return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+    const path = join(directory, entry.name), name = `${prefix}${entry.name}`;
+    if (entry.isDirectory()) return filesBelow(path, `${name}/`);
+    if (/-(wal|shm|journal)$/.test(entry.name)) return [];
+    if (!entry.name.endsWith('.sqlite')) return [[name, sha256Hex(readFileSync(path))]];
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      return db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+        .map((table) => [`${name}:${table.name}`, JSON.stringify(db.prepare(`SELECT * FROM "${table.name}"`).all().map((row) => (table.name === 'seller_jobs' ? { job: row.job, session: JSON.parse(row.value).payload.body.session } : row)), (_key, value) => (value instanceof Uint8Array ? Buffer.from(value).toString('hex') : value))]);
+    } finally { db.close(); }
+  });
+}
+// A seller that has started looks at its open payments once, and holds the lock of its receipt store for a moment while it reads.
+const RECEIPT_LOCK = /\/seller-receipts\.(lock|reclaim)/;
+async function filesAtRest(directory) {
+  for (;;) {
+    try {
+      const files = Object.fromEntries(filesBelow(directory));
+      if (!Object.keys(files).some((name) => RECEIPT_LOCK.test(name))) return files;
+    } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+    await new Promise((resolve) => { setTimeout(resolve, 20); });
+  }
+}
+/** Everything a refused report must leave as it was: the seller's files and databases while nobody reads its receipts, what it signed and sent, and the chain. */
+export const traceOf = async (b, p) => ({ files: await filesAtRest(b.host.native.dataDirectory), effects: effectsOf(b, p),
+  signed: [b.host.counts.delegatedSignatures, b.host.counts.responseSignatures, b.host.counts.evidenceSignatures], runs: b.host.counts.baseCalls.submitDelegatedPayment });
+/** Asserts that `after` differs from `before` in nothing, and names what changed. */
+export function assertNoTrace(before, after, label) {
+  const names = new Set([...Object.keys(before.files), ...Object.keys(after.files)]);
+  assert.deepEqual([...names].filter((name) => before.files[name] !== after.files[name]), [], `${label}: the seller's files`);
+  assert.deepEqual([after.effects, after.signed, after.runs], [before.effects, before.signed, before.runs], label);
+}
+/** What the buyer reads, word for word, of a payment whose block came at or after the end of the approval. */
+const HELD_TEXT = 'paid; the payment has arrived and the seller is checking it (its block came at or after the end of this approval, so a person at the seller releases the delivery; send no second payment, keep the transaction hash and ask the seller)';
+/** Asserts that purchase `p` shows that text and no other, in `next` and in its last attempt. */
+export function assertHeldText(b, p, label) {
+  const { next, lastAttempt, layers } = viewOf(b, p);
+  assert.deepEqual([next, lastAttempt.reason, layers.service], [HELD_TEXT, HELD_TEXT, 'not-confirmed'], label);
+  assert.doesNotMatch(next, /fail|pay again|refund|minute|hour|soon/i, label);
+}
+export { effectsOf, ONE_OF_EACH, protocolOf };
