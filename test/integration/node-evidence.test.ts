@@ -1409,6 +1409,23 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
       }
     });
 
+    it("rejects a transaction row from another sender as evidence-contradictory", async () => {
+      const base = CASES[0]!;
+      const foreignRowAnswers: SavedAnswers = {
+        ...base,
+        transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { from: OTHER_WRITER }) },
+      };
+      const node = await savedNode(foreignRowAnswers);
+      try {
+        expect(await nextStatement(node, foreignRowAnswers)).toEqual({
+          did: "unknown",
+          reason: "evidence-contradictory",
+        });
+      } finally {
+        node.restore();
+      }
+    });
+
     it("sends, signs and records nothing while comparing", async () => {
       const ran: string[] = [];
       for (const answers of CASES) {
