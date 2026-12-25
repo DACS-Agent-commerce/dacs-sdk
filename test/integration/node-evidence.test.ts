@@ -93,6 +93,7 @@ interface SavedAnswers {
   readonly blocks: Readonly<Record<number, SavedReply>>;
   readonly nodeCalls: Readonly<Record<string, SavedReply>>;
   readonly addressNonces?: Readonly<Record<string, SavedReply>>;
+  readonly finalResultFrom?: WriteFacts["finalResultFrom"];
   readonly raw: RawStateProofBundle;
   readonly trust: TrustedStart;
   readonly clock: TrustedClockReading;
@@ -176,6 +177,7 @@ const DATA: Record<string, unknown> = { example: true };
 const OTHER_DATA: Record<string, unknown> = { example: false };
 const CONTENT_HASH = sha256Hex(canonicalize(DATA));
 const TX_HASH = sha256Text("example-create-tx");
+const OLDER_TX_HASH = sha256Text("example-older-tx");
 const OTHER_TX_HASH = sha256Text("example-update-tx");
 const BLOCK_99_SEC = FIXTURE_BASE_TIMESTAMP_SEC;
 const CREDENTIAL_LINK_AT = Date.UTC(2026, 10, 3, 12, 0, 0);
@@ -248,6 +250,7 @@ const makeTx = (
 });
 
 const OUR_CREATE_TX = makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100);
+const OLDER_CREATE_TX = makeTx(OLDER_TX_HASH, "CREATE_STORAGE_PROGRAM", OTHER_DATA, 99, { nonce: 6 });
 const OTHER_UPDATE_TX = makeTx(OTHER_TX_HASH, "WRITE_STORAGE", OTHER_DATA, 102, { nonce: 8 });
 const INVENTED_SIGNATURES = { signatures: ["validator-test-signature"] };
 const EMPTY_SIGNATURES = { signatures: {} };
@@ -327,9 +330,10 @@ function buildGoodChain(options: {
   absenceLabel?: string;
   txsFor?: (height: number) => string[];
   genesisHash?: string;
+  tree?: ReturnType<typeof makeTree>;
 } = {}): MutableChain {
   const owner = options.owner ?? WRITER;
-  const tree = makeTree(owner, [{
+  const tree = options.tree ?? makeTree(owner, [{
     label: "example",
     value: options.value ?? DATA,
     createdByTx: options.createdByTx ?? TX_HASH,
@@ -363,6 +367,18 @@ function buildCases(): readonly SavedAnswers[] {
     txsFor: (height) => height === 100 ? [TX_HASH] : height === 102 ? [OTHER_TX_HASH] : [],
   });
   const absentChain = buildGoodChain({ absenceLabel: "example" });
+  const trulyAbsentChain = buildGoodChain({
+    tree: makeTree(WRITER, [{ label: "other", value: DATA }]),
+    absenceLabel: "example",
+  });
+  const olderChain = buildGoodChain({
+    startHeight: 98,
+    blockCount: 4,
+    value: OTHER_DATA,
+    createdByTx: OLDER_TX_HASH,
+    lastModifiedByTx: OLDER_TX_HASH,
+    txsFor: (height) => height === 99 ? [OLDER_TX_HASH] : height === 100 ? [TX_HASH] : [],
+  });
 
   const badSigRaw: RawStateProofBundle = {
     ...goodChain.raw,
@@ -431,7 +447,7 @@ function buildCases(): readonly SavedAnswers[] {
       inlineValue: DATA,
     },
     {
-      name: "row failed, status included",
+      name: "row failed, status included, record names this write",
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
       blocks: { 100: rpcBlockFromFixture(block100) },
@@ -518,6 +534,53 @@ function buildCases(): readonly SavedAnswers[] {
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
     },
+    {
+      name: "row failed, status included, record absent",
+      storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
+      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
+      blocks: { 100: rpcBlockFromFixture(findBlock(trulyAbsentChain, 100)) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: trulyAbsentChain.raw,
+      trust: trulyAbsentChain.trust,
+      clock: trulyAbsentChain.input.clock!,
+    },
+    {
+      name: "row failed, status included, older record unchanged",
+      storageReads: {
+        [NATIVE]: {
+          ...GOOD_STORAGE_READ,
+          data: OTHER_DATA,
+          createdByTx: OLDER_TX_HASH,
+          lastModifiedByTx: OLDER_TX_HASH,
+          interactionTxs: [OLDER_TX_HASH],
+        },
+      },
+      transactions: {
+        [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }),
+        [OLDER_TX_HASH]: OLDER_CREATE_TX,
+      },
+      blocks: {
+        99: rpcBlockFromFixture(findBlock(olderChain, 99)),
+        100: rpcBlockFromFixture(findBlock(olderChain, 100)),
+      },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: olderChain.raw,
+      trust: olderChain.trust,
+      clock: olderChain.input.clock!,
+      inlineValue: OTHER_DATA,
+    },
+    {
+      name: "good create, final result rule active",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(block100) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      finalResultFrom: 100,
+      raw: goodChain.raw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
   ];
 }
 
@@ -529,6 +592,7 @@ const FINISH_ALLOWED_DIFFERENCES: readonly Difference[] = [
   { name: "good create, empty signature list", today: "receipt", next: "unknown" },
   { name: "last changed by another write, with other content", today: "refused", next: "done" },
   { name: "record not found", today: "no receipt", next: "done" },
+  { name: "good create, final result rule active", today: "receipt", next: "included" },
 ];
 
 function digestSaved(answers: SavedAnswers): string {
@@ -853,7 +917,7 @@ async function nextStatement(node: SavedNode, saved: SavedAnswers): Promise<Writ
     row = undefined;
   }
   const write = makeExpectedWrite();
-  const facts: WriteFacts = { status, row, finalResultFrom: "not-active" };
+  const facts: WriteFacts = { status, row, finalResultFrom: saved.finalResultFrom ?? "not-active" };
   const input = stateInputFromRaw(saved.raw, saved.trust, saved.clock, saved.inlineValue);
   const evidence: WriteEvidence = { input, raw: saved.raw, trust: saved.trust };
   return whatWriteDid(write, facts, evidence);
@@ -1192,22 +1256,40 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
       expect(sourceTypes.PHASE1_PROFILE_REVISION).toBeNull();
 
       const found: Difference[] = [];
+      const statements = new Map<string, WriteStatement>();
       for (const answers of CASES) {
         const before = digestSaved(answers);
         const node = await savedNode(answers);
         try {
           const today = await todayAnswer(node, LOOKUP);
-          const next = await nextAnswer(node, answers);
-          found.push({ name: answers.name, today, next });
+          const statement = await nextStatement(node, answers);
+          statements.set(answers.name, statement);
+          found.push({ name: answers.name, today, next: statement.did });
           assertZeroForbidden(node, before, answers);
         } finally {
           node.restore();
         }
       }
 
-      expect(CASES).toHaveLength(11);
-      expect(found).toHaveLength(11);
+      expect(CASES).toHaveLength(14);
+      expect(found).toHaveLength(14);
       expect(found.map((entry) => entry.name)).toEqual(CASES.map((entry) => entry.name));
+      expect(statements.get("row failed, status included, record names this write"))
+        .toEqual({ did: "unknown", reason: "evidence-contradictory" });
+      expect(statements.get("row failed, status included, record absent"))
+        .toEqual({ did: "included", ran: "failed", block: 100, reason: "execution-failed" });
+      expect(statements.get("row failed, status included, older record unchanged"))
+        .toEqual({ did: "included", ran: "failed", block: 100, reason: "execution-failed" });
+      expect(statements.get("good create, final result rule active"))
+        .toEqual({ did: "included", ran: "not-known", block: 100, reason: "receipt-not-final" });
+      expect(found.find((entry) => entry.name === "row failed, status included, record names this write"))
+        .toEqual({ name: "row failed, status included, record names this write", today: "refused", next: "unknown" });
+      expect(found.find((entry) => entry.name === "row failed, status included, record absent"))
+        .toEqual({ name: "row failed, status included, record absent", today: "no receipt", next: "included" });
+      expect(found.find((entry) => entry.name === "row failed, status included, older record unchanged"))
+        .toEqual({ name: "row failed, status included, older record unchanged", today: "refused", next: "included" });
+      expect(found.find((entry) => entry.name === "good create, final result rule active"))
+        .toEqual({ name: "good create, final result rule active", today: "receipt", next: "included" });
       const extra = unexpected(found, FINISH_ALLOWED_DIFFERENCES);
       expect(extra.map(formatDifference)).toEqual([]);
       const gone = missingListed(found, FINISH_ALLOWED_DIFFERENCES);
@@ -1264,7 +1346,7 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
           node.restore();
         }
       }
-      expect(ran).toHaveLength(11);
+      expect(ran).toHaveLength(14);
       expect(ran).toEqual(CASES.map((entry) => entry.name));
     });
 
