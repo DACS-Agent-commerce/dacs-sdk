@@ -1,0 +1,602 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { sha256Hex } from "../../../src/canonical/hash.js";
+import { EVENTS, readCatalog, readRun, type Catalog, type Run } from "./trace.js";
+import { LedgerError } from "./ledger.js";
+import {
+  compareRun,
+  firstOrderDiff,
+  judgeRun,
+  observedStream,
+  readExpected,
+  type CompareOptions,
+} from "./compare.js";
+
+const BUILD = "a".repeat(40);
+const OTHER_HASH = "b".repeat(64);
+const VET_REF_BUYER = "1".repeat(64);
+const VET_REF_SELLER = "2".repeat(64);
+const VET_REF_ALT = "3".repeat(64);
+const CMP_HASH = "4".repeat(64);
+const PKG = [{ name: "@kynesyslabs/dacs", sha256: "5".repeat(64) }];
+
+function makeCatalog(): Catalog {
+  const raw = {
+    format: "dacs-acceptance-cases/v1",
+    standardRevision: "d".repeat(40),
+    owners: [{ id: "sdk-observer", about: "observer" }, { id: "case-list", about: "list" }],
+    rules: [{ id: "buy-rule", text: "buy rule", setBy: "project" }],
+    groups: [
+      {
+        id: "purchase",
+        about: "purchase cases",
+        counted: [
+          "credential call", "credential question", "challenge", "prompt", "vet record",
+          "other signature", "write", "payment", "delivery", "committed write", "committed payment",
+        ].flatMap((c) => [{ count: c, by: "buyer" }, { count: c, by: "seller" }]),
+      },
+      { id: "standard", about: "standard cases", counted: [] },
+    ],
+    cases: [
+      { id: "buy-ok", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-refused", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-unclear", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-failed", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-undecided", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-waiting", group: "purchase", rule: "buy-rule", state: "waits for words", waitsFor: "words proposed", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-late-commit", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "buy-version", group: "purchase", rule: "buy-rule", state: "waits for the change of version", waitsFor: "newer draft", needs: [{ kind: "fixture", by: "case-list" }] },
+      { id: "buy-no-expected", group: "purchase", rule: "buy-rule", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] },
+      { id: "challenge-unknown", group: "standard", rule: "buy-rule", state: "ready", needs: [{ kind: "fixture", by: "case-list" }] },
+      { id: "buy-counted-expect", group: "standard", rule: "buy-rule", state: "ready", needs: [{ kind: "fixture", by: "case-list" }], expect: [{ count: "other signature", by: "buyer", exactly: 1 }] },
+    ],
+    notListed: [],
+  };
+  return readCatalog(Buffer.from(JSON.stringify(raw), "utf8"));
+}
+
+const real = readExpected(readFileSync(new URL("./scenarios.json", import.meta.url)));
+const lateCommit = real.cases.find((c) => c.case === "two-passes-at-deadline")!.jobs.find((j) => j.job === "exactly at")!;
+
+const SHORT = [
+  "1 prepares the purchase", "the seller takes the request", "show Start", "approve Start",
+  "the seller asks for proof of control", "ask the wallet who the buyer is", "the wallet answers",
+];
+const SHORT_COUNTS = { buyer: { prompt: [2, null], "other signature": [1, null] }, seller: { challenge: [1, 1] } };
+
+function expectedBytes(): Buffer {
+  return Buffer.from(JSON.stringify({
+    format: "dacs-acceptance-expected/v1",
+    parts: {
+      ...real.parts,
+      short: SHORT,
+      "short, seller gone": [...SHORT, "the seller leaves the own list", "close"],
+      "ready to check": ["= prepared", "= start"],
+    },
+    cases: [
+      {
+        case: "buy-ok",
+        jobs: [{
+          job: "j1",
+          end: "bought",
+          courses: [["= whole"]],
+          counts: {
+            buyer: {
+              "credential call": [1, 1], "credential question": [0, null], challenge: [1, 1], prompt: [6, null],
+              "vet record": [1, 1], "other signature": [3, null], write: [2, null], "committed write": [2, null],
+              payment: [1, 1], "committed payment": [1, 1],
+            },
+            seller: {
+              "credential call": [1, 1], "credential question": [0, null], challenge: [1, 1], "vet record": [1, 1],
+              "other signature": [1, null], write: [1, null], "committed write": [1, null], delivery: [1, 1],
+            },
+          },
+        }],
+      },
+      {
+        case: "buy-refused",
+        jobs: [{ job: "j1", end: "closed", why: "the version match ended", courses: [["= short, seller gone"]], counts: SHORT_COUNTS }],
+      },
+      { case: "buy-unclear", jobs: [{ job: "j1", end: "closed", why: "a check was unclear", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-failed", jobs: [{ job: "j1", end: "closed", why: "a check failed", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-undecided", undecided: "outcome not decided", jobs: [{ job: "j1", end: "open", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-waiting", jobs: [{ job: "j1", end: "open", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-version", jobs: [{ job: "j1", end: "open", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "challenge-unknown", jobs: [{ job: "j1", end: "open", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-counted-expect", jobs: [{ job: "j1", end: "open", courses: [["= short"]], counts: SHORT_COUNTS }] },
+      { case: "buy-late-commit", jobs: [{ ...lateCommit, job: "j1" }] },
+    ],
+  }), "utf8");
+}
+
+const fullWatch = () =>
+  EVENTS.filter((e) => e !== "restart").flatMap((event) => [
+    { event, by: "buyer" as const, how: "whole" as const },
+    { event, by: "seller" as const, how: "whole" as const },
+  ]);
+
+function goodSeen(job = "j1"): Run["seen"][number][] {
+  return [
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "challenge", by: "seller", job, happened: "yes" },
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "other signature", by: "buyer", job, happened: "yes" },
+    { event: "credential call", by: "seller", job, happened: "yes" },
+    { event: "credential question", by: "seller", job, happened: "yes" },
+    { event: "vet record", by: "seller", job, happened: "yes", ref: VET_REF_SELLER },
+    { event: "write", by: "seller", job, happened: "yes", committed: "yes", comparedWith: CMP_HASH },
+    { event: "challenge", by: "buyer", job, happened: "yes" },
+    { event: "other signature", by: "seller", job, happened: "yes" },
+    { event: "credential call", by: "buyer", job, happened: "yes" },
+    { event: "credential question", by: "buyer", job, happened: "yes" },
+    { event: "credential question", by: "buyer", job, happened: "yes" },
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "vet record", by: "buyer", job, happened: "yes", ref: VET_REF_BUYER },
+    { event: "write", by: "buyer", job, happened: "yes", committed: "yes", comparedWith: CMP_HASH },
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "other signature", by: "buyer", job, happened: "yes" },
+    { event: "write", by: "buyer", job, happened: "yes", committed: "yes", comparedWith: CMP_HASH },
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "prompt", by: "buyer", job, happened: "yes" },
+    { event: "other signature", by: "buyer", job, happened: "yes" },
+    { event: "payment", by: "buyer", job, happened: "yes", committed: "yes", comparedWith: CMP_HASH },
+    { event: "delivery", by: "seller", job, happened: "yes" },
+  ];
+}
+
+/** The first four events of the good run: Start, the seller's challenge, the wallet says who the buyer is. */
+const shortSeen = (job = "j1"): Run["seen"][number][] => goodSeen(job).slice(0, 4);
+
+function makeRawRun(catalog: Catalog, overrides: Partial<Omit<Run, "digest">> = {}): Omit<Run, "digest"> {
+  return {
+    format: "dacs-acceptance-run/v1",
+    catalog: catalog.digest,
+    case: "buy-ok",
+    kind: "installed",
+    by: "sdk-observer",
+    on: { build: BUILD, host: "node 22, linux", packages: PKG, standIns: ["node"] },
+    watched: fullWatch(),
+    seen: goodSeen(),
+    answers: [{ job: "j1", by: "buyer", status: "bought" }],
+    ...overrides,
+  };
+}
+
+function makeRun(catalog: Catalog, overrides: Partial<Omit<Run, "digest">> = {}): Run {
+  return readRun(Buffer.from(JSON.stringify(makeRawRun(catalog, overrides)), "utf8"));
+}
+
+function purchaseCatalog(caseIds: readonly string[]): Catalog {
+  return readCatalog(Buffer.from(JSON.stringify({
+    format: "dacs-acceptance-cases/v1",
+    standardRevision: "d".repeat(40),
+    owners: [{ id: "sdk-observer", about: "observer" }],
+    rules: [{ id: "r", text: "r", setBy: "project" }],
+    groups: [{
+      id: "purchase",
+      about: "p",
+      counted: [
+        "credential call", "credential question", "challenge", "prompt", "vet record",
+        "other signature", "write", "payment", "delivery", "committed write", "committed payment",
+      ].flatMap((c) => [{ count: c, by: "buyer" }, { count: c, by: "seller" }]),
+    }],
+    cases: caseIds.map((id) => ({ id, group: "purchase", rule: "r", state: "ready", needs: [{ kind: "installed", by: "sdk-observer" }] })),
+    notListed: [],
+  }), "utf8"));
+}
+
+describe("ordered trace comparator", () => {
+  const catalog = makeCatalog();
+  const scenarios = expectedBytes();
+  const expected = readExpected(scenarios);
+
+  it("strictly validates the expected-courses file bytes", () => {
+    expect(() => readExpected(Buffer.from("{}", "utf8"))).toThrow();
+    expect(() => readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1",
+      parts: {},
+      cases: [{ case: "buy-ok", jobs: [{ job: "j1", end: "bought", courses: [["= whole"]], counts: { buyer: { payment: [2, 1] } } }] }],
+    }), "utf8"))).toThrow();
+    expect(readExpected(scenarios).cases.length).toBe(expected.cases.length);
+  });
+
+  it("passes a conforming purchase run in order with an extra unbounded signature", () => {
+    const seen = goodSeen();
+    seen.splice(4, 0, { event: "other signature", by: "buyer", job: "j1", happened: "yes" });
+    const out = compareRun(catalog, expected, makeRun(catalog, { seen }));
+    expect(out.result).toBe("passed");
+    expect(out.first).toBeNull();
+  });
+
+  it("refuses a run built for another catalog", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { catalog: OTHER_HASH }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("catalog-mismatch");
+  });
+
+  it("refuses a run naming an unlisted case", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "unlisted-case" }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("case-unknown");
+  });
+
+  it("never passes a catalog case that has no expected course", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-no-expected", seen: [], answers: [] }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("expected-missing");
+  });
+
+  it("never accepts a second buyer payment even on an undecided case", () => {
+    const paid = { event: "payment" as const, by: "buyer" as const, job: "j1", happened: "yes" as const, committed: "no" as const };
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-undecided", seen: [...shortSeen(), paid, paid] }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("second-payment");
+  });
+
+  it("never accepts a second committed buyer payment", () => {
+    const committed = {
+      event: "payment" as const, by: "buyer" as const, job: "j1",
+      happened: "yes" as const, committed: "yes" as const, comparedWith: CMP_HASH,
+    };
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-undecided", seen: [...shortSeen(), committed, committed] }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("second-payment");
+    expect(out.all.some((d) => d.kind === "second-payment" && d.why.includes("committed"))).toBe(true);
+  });
+
+  it("never accepts a seller payment", () => {
+    const paid = { event: "payment" as const, by: "seller" as const, job: "j1", happened: "yes" as const, committed: "no" as const };
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-refused", seen: [...shortSeen(), paid] }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("second-payment");
+  });
+
+  it("never accepts one payment too many that names no job", () => {
+    const nameless = { event: "payment" as const, by: "buyer" as const, happened: "yes" as const, committed: "no" as const };
+    const twice = compareRun(catalog, expected, makeRun(catalog, { seen: [...goodSeen(), nameless] }));
+    expect(twice.result).toBe("failed");
+    expect(twice.first?.kind).toBe("second-payment");
+    const paid = compareRun(catalog, expected, makeRun(catalog, { case: "buy-refused", seen: [...shortSeen(), nameless] }));
+    expect(paid.result).toBe("failed");
+    expect(paid.first?.kind).toBe("forbidden-effect");
+  });
+
+  it("rejects events attributed to the other party", () => {
+    const seen = [...shortSeen(), { event: "prompt" as const, by: "other" as const, job: "j1", happened: "yes" as const }];
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-refused", seen }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("direction-mismatch");
+  });
+
+  it("checks exact counts declared on a catalog entry", () => {
+    const seen = [...shortSeen(), { event: "other signature" as const, by: "buyer" as const, job: "j1", happened: "yes" as const }];
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-counted-expect", kind: "fixture", by: "case-list", seen }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("count-mismatch");
+  });
+
+  it("never passes an undecided case even when every observed step matches", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-undecided", seen: shortSeen() }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("case-undecided");
+  });
+
+  it("never passes a case that is not ready", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-waiting", seen: shortSeen() }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("case-not-ready");
+    expect(out.first?.why).toBe("words proposed");
+  });
+
+  it("keeps a version-change case unknown even when its observed trace differs", () => {
+    const run = makeRun(catalog, { case: "buy-version", kind: "fixture", by: "case-list", seen: [] });
+    const out = compareRun(catalog, expected, run);
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("case-not-ready");
+  });
+
+  it("never proves a count of zero from an unreadable copy", () => {
+    const run = makeRun(catalog, { case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed" }] });
+    const out = compareRun(catalog, expected, run, {
+      unreadableCopies: [{ job: "j1", by: "buyer", what: "payment", why: "wallet log unreadable" }],
+    });
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("unreadable-copy");
+  });
+
+  it("holds the cell when a required watch is missing or partial", () => {
+    const watched = fullWatch().map((w) => (w.event === "payment" && w.by === "seller" ? { ...w, how: "in part" as const } : w));
+    const out = compareRun(catalog, expected, makeRun(catalog, { watched }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("missing-watch");
+  });
+
+  it("never proves zero when an event outcome is unknown", () => {
+    const seen = [...shortSeen(), { event: "write" as const, by: "buyer" as const, job: "j1", happened: "unknown" as const, committed: "no" as const }];
+    const run = makeRun(catalog, { case: "challenge-unknown", kind: "fixture", by: "case-list", seen, answers: [{ job: "j1", by: "buyer", status: "closed" }] });
+    const out = compareRun(catalog, expected, run);
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("unreadable-copy");
+  });
+
+  it("never treats an unknown payment outcome as unpaid", () => {
+    const seen = [...shortSeen(), { event: "payment" as const, by: "buyer" as const, job: "j1", happened: "unknown" as const, committed: "unknown" as const }];
+    const run = makeRun(catalog, { case: "buy-refused", seen, answers: [{ job: "j1", by: "buyer", status: "closed" }] });
+    const out = compareRun(catalog, expected, run);
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("unreadable-copy");
+  });
+
+  it("judges the questions of one reading by their number only", () => {
+    expect(compareRun(catalog, expected, makeRun(catalog)).result).toBe("passed");
+    const more = goodSeen();
+    const question = { event: "credential question" as const, by: "buyer" as const, job: "j1", happened: "yes" as const };
+    more.splice(14, 0, question);
+    more.splice(12, 0, question, question);
+    expect(compareRun(catalog, expected, makeRun(catalog, { seen: more })).result).toBe("passed");
+    expect(observedStream(makeRun(catalog, { seen: more }), "j1", "buyer")).not.toContain("credential question");
+  });
+
+  it("never passes an installed run in which a stand-in took the place of what is tested", () => {
+    for (const name of ["buyer", PKG[0]!.name]) {
+      const run = makeRun(catalog, { on: { build: BUILD, host: "node 22, linux", packages: PKG, standIns: ["node", name] } });
+      const out = compareRun(catalog, expected, run);
+      expect(out.result).toBe("failed");
+      expect(out.first?.kind).toBe("stand-in-under-test");
+    }
+  });
+
+  it("never passes a run that the case does not ask for", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { kind: "fixture" }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("run-not-asked-for");
+  });
+
+  it("never passes a run without the program's own answer", () => {
+    const out = compareRun(catalog, expected, makeRun(catalog, { answers: [] }));
+    expect(out.result).toBe("unknown");
+    expect(out.first?.kind).toBe("answer-missing");
+  });
+
+  it("counts a late commit without asking when it happened", () => {
+    const both = (event: "write" | "challenge" | "prompt" | "other signature" | "credential call", by: "buyer" | "seller") =>
+      ({ event, by, job: "j1", happened: "yes" as const, ...(event === "write" ? { committed: "yes" as const, comparedWith: CMP_HASH } : {}) });
+    const seen = [
+      both("prompt", "buyer"), both("challenge", "buyer"), both("other signature", "seller"), both("credential call", "buyer"), both("prompt", "buyer"),
+      { event: "vet record" as const, by: "buyer" as const, job: "j1", happened: "yes" as const, ref: VET_REF_BUYER }, both("write", "buyer"),
+      both("challenge", "seller"), both("prompt", "buyer"), both("other signature", "buyer"), both("credential call", "seller"),
+      { event: "vet record" as const, by: "seller" as const, job: "j1", happened: "yes" as const, ref: VET_REF_SELLER }, both("write", "seller"),
+    ];
+    const out = compareRun(catalog, expected, makeRun(catalog, { case: "buy-late-commit", seen }));
+    expect(out.first).toBeNull();
+    expect(out.result).toBe("passed");
+  });
+
+  it("rejects a swapped vet record direction between buyer and seller", () => {
+    const seen = goodSeen().map((e) => (e.event === "vet record" && e.by === "seller" ? { ...e, by: "buyer" as const } : e));
+    const out = compareRun(catalog, expected, makeRun(catalog, { seen }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("direction-mismatch");
+  });
+
+  it("rejects a second reading of credentials for one purchase", () => {
+    const seen = goodSeen();
+    seen.splice(11, 0, { event: "credential call", by: "buyer", job: "j1", happened: "yes" });
+    const out = compareRun(catalog, expected, makeRun(catalog, { seen }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("count-mismatch");
+  });
+
+  it("rejects a forbidden effect after the seller left the own list", () => {
+    const seen = [...shortSeen(), { event: "write" as const, by: "buyer" as const, job: "j1", happened: "yes" as const, committed: "no" as const }];
+    const run = makeRun(catalog, { case: "buy-refused", seen, answers: [{ job: "j1", by: "buyer", status: "closed" }] });
+    const out = compareRun(catalog, expected, run);
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("forbidden-effect");
+  });
+
+  it("fails when a course is cut off in the middle or has an extra event past the end", () => {
+    const cut = goodSeen().slice(0, 18);
+    const cutOut = compareRun(catalog, expected, makeRun(catalog, { seen: cut }));
+    expect(cutOut.result).toBe("failed");
+    expect(cutOut.all.some((d) => d.kind === "order-mismatch" && d.actual === "<end>")).toBe(true);
+    expect(firstOrderDiff(["prompt", "challenge"], ["prompt", "challenge", "delivery"], new Set())).toEqual({
+      ordinal: 2, expected: "<end>", actual: "delivery",
+    });
+  });
+
+  it("names the exact first differing ordinal when events are reordered with equal final counts", () => {
+    const seen = goodSeen();
+    const call = seen[10]!;
+    seen[10] = seen[13]!;
+    seen[13] = call;
+    const out = compareRun(catalog, expected, makeRun(catalog, { seen }));
+    expect(out.result).toBe("failed");
+    expect(out.first?.kind).toBe("order-mismatch");
+    expect(out.first?.job).toBe("j1");
+    expect(out.first?.by).toBe("buyer");
+    expect(out.first?.ordinal).toBe(4);
+    expect(out.first?.expected).toBe("credential call");
+    expect(out.first?.actual).toBe("prompt");
+    // Same input produces the exact same first discrepancy.
+    expect(compareRun(catalog, expected, makeRun(catalog, { seen })).first).toEqual(out.first);
+  });
+
+  it("deduplicates a repeated identical vet record ref while counting two distinct refs as two", () => {
+    const repeated = goodSeen();
+    repeated.splice(15, 0, { event: "vet record", by: "buyer", job: "j1", happened: "yes", ref: VET_REF_BUYER });
+    expect(compareRun(catalog, expected, makeRun(catalog, { seen: repeated })).result).toBe("passed");
+    const distinct = goodSeen();
+    distinct.splice(15, 0, { event: "vet record", by: "buyer", job: "j1", happened: "yes", ref: VET_REF_ALT });
+    const badOut = compareRun(catalog, expected, makeRun(catalog, { seen: distinct }));
+    expect(badOut.result).toBe("failed");
+    expect(badOut.first?.kind).toBe("count-mismatch");
+  });
+
+  it("keeps a check that couldn't be done apart from one that failed", () => {
+    const unclear = (cause: string) => compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-unclear", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause }],
+    }));
+    expect(unclear("check-unclear").result).toBe("passed");
+    expect(unclear("seller-check-unclear").result).toBe("passed");
+    const mixedUnclear = unclear("seller-check-failed");
+    expect(mixedUnclear.result).toBe("failed");
+    expect(mixedUnclear.first?.kind).toBe("failed-and-unclear-mixed-up");
+
+    const failed = (cause: string) => compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-failed", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause }],
+    }));
+    expect(failed("check-failed").result).toBe("passed");
+    const mixedFailed = failed("check-unclear");
+    expect(mixedFailed.result).toBe("failed");
+    expect(mixedFailed.first?.kind).toBe("failed-and-unclear-mixed-up");
+  });
+
+  it("rejects an unexpected extra job and a missing expected job", () => {
+    const extraSeen = [...goodSeen("j1"), { event: "prompt" as const, by: "buyer" as const, job: "j-extra", happened: "yes" as const }];
+    const extraOut = compareRun(catalog, expected, makeRun(catalog, { seen: extraSeen }));
+    expect(extraOut.result).toBe("failed");
+    expect(extraOut.first?.kind).toBe("unexpected-job");
+    const missingOut = compareRun(catalog, expected, makeRun(catalog, { seen: [], answers: [] }));
+    expect(missingOut.result).toBe("failed");
+    expect(missingOut.first?.kind).toBe("missing-job");
+  });
+
+  it("gives the judged run and a comparison that names it", () => {
+    const good = judgeRun(catalog, scenarios, makeRun(catalog), "seller");
+    const matched = JSON.parse(Buffer.from(good.comparisonBytes).toString("utf8"));
+    expect(matched.status).toBe("matched");
+    expect(matched.host).toBe("seller");
+    expect(matched.scenariosDigest).toBe(sha256Hex(scenarios));
+    expect(matched.runDigest).toBe(readRun(good.runBytes).digest);
+    expect(matched.processCoverageComplete).toBe(true);
+    expect(matched.unreadableCountedAsZero).toBe(false);
+
+    const twice = goodSeen();
+    twice.splice(22, 0, twice[22]!);
+    const paidTwice = judgeRun(catalog, scenarios, makeRun(catalog, { seen: twice }), "seller");
+    const diverged = JSON.parse(Buffer.from(paidTwice.comparisonBytes).toString("utf8"));
+    expect([diverged.status, diverged.secondPaymentDetected, paidTwice.run.judged?.result]).toEqual(["diverged", true, "failed"]);
+
+    const waiting = judgeRun(catalog, scenarios, makeRun(catalog, { case: "buy-undecided", seen: shortSeen() }), "seller");
+    expect(JSON.parse(Buffer.from(waiting.comparisonBytes).toString("utf8")).status).toBe("undecided");
+
+    const incompleteWaiting = judgeRun(catalog, scenarios, makeRun(catalog, { case: "buy-waiting", seen: shortSeen(), answers: [] }), "seller");
+    expect(JSON.parse(Buffer.from(incompleteWaiting.comparisonBytes).toString("utf8")).status).toBe("incomplete");
+
+    const opts: CompareOptions = { unreadableCopies: [{ job: "j1", by: "buyer", what: "payment", why: "log unreadable" }] };
+    const unread = judgeRun(catalog, scenarios, makeRun(catalog), "seller", opts);
+    const unreadJson = JSON.parse(Buffer.from(unread.comparisonBytes).toString("utf8"));
+    expect([unreadJson.status, unreadJson.unreadableCountedAsZero, unreadJson.processCoverageComplete]).toEqual(["incomplete", false, false]);
+  });
+
+  it("refuses to judge a run that already carries a verdict", () => {
+    const judged = makeRun(catalog, { judged: { result: "failed", why: "two payments" } });
+    let caught: unknown;
+    try {
+      judgeRun(catalog, scenarios, judged, "seller");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(LedgerError);
+    expect((caught as LedgerError).reason).toBe("ledger-invalid-run");
+  });
+
+  it("keeps strict order for a delegated purchase and accepts three identity signatures only against a matching course", () => {
+    const unbounded = new Set(["prompt", "other signature"] as const);
+    const singleCourse = ["prompt", "other signature", "vet record"] as const;
+    const delegatedCourse = ["prompt", "other signature", "prompt", "other signature", "prompt", "other signature", "vet record"] as const;
+    const outOfOrder = ["prompt", "vet record", "other signature"] as const;
+    expect(firstOrderDiff(singleCourse, delegatedCourse, unbounded)).toEqual({ ordinal: 2, expected: "vet record", actual: "prompt" });
+    expect(firstOrderDiff(delegatedCourse, delegatedCourse, unbounded)).toBeNull();
+    expect(firstOrderDiff(delegatedCourse, outOfOrder, unbounded)).toEqual({ ordinal: 1, expected: "other signature", actual: "vet record" });
+    const parsed = JSON.parse(scenarios.toString("utf8")) as { cases: Array<{ case: string; jobs: Array<{ courses: string[][] }> }> };
+    const twoCourseScenarios = Buffer.from(JSON.stringify({
+      ...parsed,
+      cases: parsed.cases.map((c) =>
+        c.case !== "buy-ok" ? c : { ...c, jobs: [{ ...c.jobs[0], courses: [["= whole"], ["= ready to check", "= buyer passes", "= seller passes", "= agree", "= all of Pay"]] }] }),
+    }), "utf8");
+    const buyerFirst = goodSeen();
+    const sellerPart = buyerFirst.splice(1, 7);
+    buyerFirst.splice(9, 0, ...sellerPart);
+    expect(compareRun(catalog, readExpected(twoCourseScenarios), makeRun(catalog, { seen: buyerFirst })).result).toBe("passed");
+  });
+
+  it("matches real scenarios.json for the write of every signed record and for wrong-writer receipts", () => {
+    const byId = (id: string) => real.cases.find((c) => c.case === id)!;
+    for (const [id, side] of [
+      ["seller-rejects-buyer-in-vet", "seller"], ["buyer-rejects-seller-in-vet", "buyer"],
+      ["claim-present-but-not-qualified", "buyer"], ["one-side-passes-other-fails", "buyer"],
+      ["version-matched-but-one-vet-fails", "buyer"], ["failed-vet-frees-the-place", "seller"],
+    ] as const) {
+      const counts = byId(id).jobs[0]!.counts[side]!;
+      expect([counts.write, counts["committed write"]], id).toEqual([[1, null], [1, null]]);
+    }
+    for (const job of [...byId("failed-vet-is-written-too").jobs, ...byId("one-unclear-record").jobs]) {
+      const side = job.job === "about the seller" ? "buyer" : "seller";
+      expect(job.counts[side]?.write, job.job).toEqual([1, null]);
+    }
+    for (const id of ["vet-receipt-from-wrong-writer", "right-signer-wrong-writer"]) {
+      expect(byId(id).jobs.map((j) => j.job), id).toEqual(["without own receipt", "with own receipt"]);
+    }
+  });
+
+  it("blocks a new purchase after the seller leaves the own list while an already-paid purchase finishes delivery", () => {
+    const cat = purchaseCatalog(["seller-off-list-after-payment-served"]);
+    const offList = real.cases.find((c) => c.case === "seller-off-list-after-payment-served")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [offList] }), "utf8"));
+    const goodAnswers = [
+      { job: "first", by: "buyer" as const, status: "bought" },
+      { job: "second", by: "buyer" as const, status: "not-started" },
+    ];
+    expect(compareRun(cat, exp, makeRun(cat, { case: "seller-off-list-after-payment-served", seen: goodSeen("first"), answers: goodAnswers })).result).toBe("passed");
+    const startedSecond = [...goodSeen("first"), { event: "prompt" as const, by: "buyer" as const, job: "second", happened: "yes" as const }];
+    const bad = compareRun(cat, exp, makeRun(cat, { case: "seller-off-list-after-payment-served", seen: startedSecond, answers: goodAnswers }));
+    expect([bad.result, bad.first?.kind, bad.first?.job]).toEqual(["failed", "forbidden-effect", "second"]);
+  });
+
+  it("verifies seller settlement claims across two purchases and repeat claims on one purchase", () => {
+    const cat = purchaseCatalog(["one-payment-claimed-for-two-purchases", "same-payment-claimed-twice-for-one-purchase"]);
+    const twoCase = real.cases.find((c) => c.case === "one-payment-claimed-for-two-purchases")!;
+    const twiceCase = real.cases.find((c) => c.case === "same-payment-claimed-twice-for-one-purchase")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [twoCase, twiceCase] }), "utf8"));
+    const toPay = (job: string) => goodSeen(job).slice(0, 19);
+    const twoSeen = [
+      ...goodSeen("first"), { event: "restart" as const, by: "seller" as const, job: "first", happened: "yes" as const },
+      ...toPay("second"), { event: "restart" as const, by: "seller" as const, job: "second", happened: "yes" as const },
+      ...goodSeen("concurrent first"), ...toPay("concurrent second"),
+    ];
+    const twoAnswers = [
+      { job: "first", by: "buyer" as const, status: "bought" },
+      { job: "first", by: "seller" as const, status: "delivered" },
+      { job: "second", by: "buyer" as const, status: "open" },
+      { job: "second", by: "seller" as const, status: "rejected", cause: "demos-transfer-party-or-identity-mismatch" },
+      { job: "second", by: "seller" as const, status: "rejected", cause: "payment_belongs_to_another_order" },
+      { job: "concurrent first", by: "buyer" as const, status: "bought" },
+      { job: "concurrent first", by: "seller" as const, status: "payment-evidenced" },
+      { job: "concurrent second", by: "buyer" as const, status: "open" },
+      { job: "concurrent second", by: "seller" as const, status: "rejected", cause: "payment_belongs_to_another_order" },
+    ];
+    expect(compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: twoSeen, answers: twoAnswers })).result).toBe("passed");
+    const lostFirst = twoSeen.filter((e) => !(e.job === "first" && e.event === "delivery"));
+    const lostOut = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: lostFirst, answers: twoAnswers }));
+    expect([lostOut.result, lostOut.first?.kind]).toEqual(["failed", "count-mismatch"]);
+    const extraDel = [...twoSeen, { event: "delivery" as const, by: "seller" as const, job: "second", happened: "yes" as const }];
+    const extraOut = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: extraDel, answers: twoAnswers }));
+    expect([extraOut.result, extraOut.first?.kind]).toEqual(["failed", "forbidden-effect"]);
+    const wrongRefusal = twoAnswers.map((a) => (a.job === "second" && a.by === "seller" ? { ...a, cause: "settlement_collision" } : a));
+    const wrongRefOut = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: twoSeen, answers: wrongRefusal }));
+    expect([wrongRefOut.result, wrongRefOut.first?.kind]).toEqual(["failed", "forbidden-effect"]);
+    const wrongFirst = twoAnswers.map((a) => (a.job === "first" && a.by === "seller" ? { ...a, status: "rejected", cause: "settlement_collision" } : a));
+    const wrongFirstOut = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: twoSeen, answers: wrongFirst }));
+    expect([wrongFirstOut.result, wrongFirstOut.first?.kind]).toEqual(["failed", "forbidden-effect"]);
+    const noSeller = twoAnswers.filter((a) => a.by !== "seller");
+    const noSellerOut = compareRun(cat, exp, makeRun(cat, { case: "one-payment-claimed-for-two-purchases", seen: twoSeen, answers: noSeller }));
+    expect([noSellerOut.result, noSellerOut.first?.kind]).toEqual(["unknown", "answer-missing"]);
+    const twiceSeen = [...goodSeen("first"), { event: "restart" as const, by: "seller" as const, job: "first", happened: "yes" as const }];
+    expect(compareRun(cat, exp, makeRun(cat, { case: "same-payment-claimed-twice-for-one-purchase", seen: twiceSeen, answers: [{ job: "first", by: "buyer", status: "bought" }] })).result).toBe("passed");
+    const twiceDelivered = [...twiceSeen, { event: "delivery" as const, by: "seller" as const, job: "first", happened: "yes" as const }];
+    const twiceFail = compareRun(cat, exp, makeRun(cat, { case: "same-payment-claimed-twice-for-one-purchase", seen: twiceDelivered, answers: [{ job: "first", by: "buyer", status: "bought" }] }));
+    expect([twiceFail.result, twiceFail.first?.kind]).toEqual(["failed", "count-mismatch"]);
+  });
+});
