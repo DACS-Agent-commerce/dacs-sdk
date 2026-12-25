@@ -227,8 +227,11 @@ export function openPartyVetStore({ path, mode, busyTimeoutMs = 1000, ...options
       }
       let meta;
       try { meta = Object.fromEntries(db.prepare('SELECT key, value FROM meta').all().map((row) => [row.key, row.value])); } catch (error) { fail('journal-integrity', 'the party Vet store schema is absent or changed', { cause: error }); }
-      const expectedKeys = networkStamp() ? 'format,network_profile,store_id,totals,version' : 'format,store_id,totals,version';
-      if (Object.keys(meta).sort().join() !== expectedKeys || meta.format !== PARTY_VET_STORE_FORMAT || !matchesNetworkStamp(meta.network_profile) || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
+      // An own-network store written before the network mark had its own row holds the mark as its format; it opens as it is.
+      const underProfile = networkStamp() !== undefined, markAsFormat = underProfile && matchesNetworkStamp(meta.format);
+      const expectedKeys = underProfile && !markAsFormat ? 'format,network_profile,store_id,totals,version' : 'format,store_id,totals,version';
+      const knownFormat = markAsFormat || (meta.format === PARTY_VET_STORE_FORMAT && matchesNetworkStamp(meta.network_profile));
+      if (Object.keys(meta).sort().join() !== expectedKeys || !knownFormat || meta.version !== String(PARTY_VET_STORE_VERSION) || !/^[a-f0-9]{32}$/.test(meta.store_id ?? '')) fail('journal-integrity', 'the party Vet store format, version or identity is not recognized');
       return meta.store_id;
     });
   } catch (error) { try { db?.close(); } catch { /* already failed */ } closed = true; throw translate(error); }

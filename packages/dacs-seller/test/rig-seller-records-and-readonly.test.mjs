@@ -20,7 +20,7 @@ import { publishListingStage, readListingPublication } from '../src/cli/listing-
 import { buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
 import { readOpenOrders } from '../src/cli/doctor-reports.mjs';
 import { TESTNET_ADMISSION_LOG_FILE, createTestnetListingAdmissionLog } from '../src/devnet-demo/testnet-listing-admission.mjs';
-import { openPartyVetStore } from '../src/devnet-demo/party-vet-store.mjs';
+import { openPartyVetStore, PARTY_VET_STORE_FORMAT } from '../src/devnet-demo/party-vet-store.mjs';
 import { openSellerIssuanceJournals } from '../src/devnet-demo/seller-issuance.mjs';
 import { SELLER_CONFIG_FILE, SELLER_CONFIG_FORMAT, SELLER_KEY_FILE } from '../src/cli/config.mjs';
 import { main } from '../src/cli/main.mjs';
@@ -360,14 +360,20 @@ test('an open party Vet store is not changed after its profile ended, and stays 
   assert.deepEqual(await after(async () => store.read('job')), { checkpoint: 'planned' });
 });
 
-// Reads and replaces the network mark in the metadata table `meta` of the SQLite file at `path`, as another program would.
-function savedMark(path, meta) {
+// Reads and changes the metadata table `table` of the SQLite file at `path`, as another program would.
+function metadataOf(path, table) {
   const withFile = (work) => { const db = new Database(path); try { return work(db); } finally { db.close(); } };
   return {
-    read: () => withFile((db) => db.prepare(`SELECT value FROM ${meta} WHERE key = 'network_profile'`).get()?.value),
-    write: (value) => withFile((db) => db.prepare(`INSERT OR REPLACE INTO ${meta} (key, value) VALUES ('network_profile', ?)`).run(value)),
-    remove: () => withFile((db) => db.prepare(`DELETE FROM ${meta} WHERE key = 'network_profile'`).run()),
+    rows: () => withFile((db) => Object.fromEntries(db.prepare(`SELECT key, value FROM ${table}`).all().map((row) => [row.key, row.value]))),
+    write: (key, value) => withFile((db) => db.prepare(`INSERT OR REPLACE INTO ${table} (key, value) VALUES (?, ?)`).run(key, value)),
+    remove: (key) => withFile((db) => db.prepare(`DELETE FROM ${table} WHERE key = ?`).run(key)),
   };
+}
+
+// The network mark in that table.
+function savedMark(path, table) {
+  const metadata = metadataOf(path, table);
+  return { read: () => metadata.rows().network_profile, write: (value) => metadata.write('network_profile', value), remove: () => metadata.remove('network_profile') };
 }
 
 test('a party Vet store works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
@@ -401,6 +407,90 @@ test('a party Vet store works with its network mark in either member order, keep
   assert.throws(open, integrity, 'a mark without a profile');
   mark.remove();
   open().close();
+});
+
+// A private copy of the party Vet store in fixtures/party-vet-store-mark-as-format.sqlite, and `under(work)` to run work under the test profile
+// it is marked for. An earlier own-network build of this SDK, which is not in this repository's history, wrote that file: under a test profile
+// openPartyVetStore({ path, mode: 'create' }) made the store, update() saved TEST-job-1, TEST-job-2 and TEST-job-1 again, and close() ended it.
+// The copy differs from it in one value: the profile hash in the `format` row is that of a profile made at run time. The totals row and both
+// jobs stay as the earlier build wrote them; their digests do not cover the mark.
+async function storeWithMarkAsFormat(t) {
+  const node = await fakeNode(t), path = join(makeTempDir(t), 'party-vet.sqlite'), metadata = metadataOf(path, 'meta');
+  const under = (work) => withRigProfile(node.options.out, work, silentStderr());
+  writeFileSync(path, readFileSync(new URL('./fixtures/party-vet-store-mark-as-format.sqlite', import.meta.url)), { mode: 0o600 });
+  await under((rig) => metadata.write('format', metadata.rows().format.replace(/[0-9a-f]{64}/, rig.hash)));
+  return { path, metadata, under };
+}
+// Opening `path` is refused as an unknown layout and leaves the metadata as it was.
+function assertLayoutRefused({ path, metadata }, what) {
+  const before = metadata.rows();
+  assert.throws(() => openPartyVetStore({ path, mode: 'open' }), { code: 'journal-integrity', message: 'the party Vet store format, version or identity is not recognized' }, what);
+  assert.deepEqual(metadata.rows(), before, what);
+}
+
+test('a party Vet store with its network mark as the format opens under its profile, reads and saves jobs, and keeps that layout', async (t) => {
+  const { path, metadata, under } = await storeWithMarkAsFormat(t);
+  const jobs = [['TEST-job-1', { checkpoint: 'signed' }], ['TEST-job-2', { checkpoint: 'planned', note: 'second test job' }]];
+  await under(async (rig) => {
+    const written = metadata.rows(), [first, second] = acceptedMarks(rig.hash);
+    assert.deepEqual(Object.keys(written).sort(), ['format', 'store_id', 'totals', 'version']);
+    assert.equal(written.format, first);
+    for (const format of [first, second]) {
+      metadata.write('format', format);
+      const bytes = readFileSync(path);
+      openPartyVetStore({ path, mode: 'open' }).close();
+      assert.deepEqual(readFileSync(path), bytes, 'opening leaves the file as it is');
+      const before = metadata.rows(), store = openPartyVetStore({ path, mode: 'open' });
+      try {
+        assert.deepEqual(await store.entries(), jobs);
+        for (const [key, row] of jobs) assert.deepEqual(await store.read(key), row);
+        assert.deepEqual(metadata.rows(), before, 'opening writes nothing');
+        const saved = `TEST-job-${jobs.length + 1}`;
+        await store.update(saved, () => ({ checkpoint: 'planned' }));
+        jobs.push([saved, { checkpoint: 'planned' }]);
+        assert.deepEqual(await store.entries(), jobs);
+      } finally { store.close(); }
+      const { totals, ...kept } = metadata.rows(), { totals: earlier, ...others } = before;
+      assert.deepEqual(kept, others);
+      assert.notEqual(totals, earlier);
+    }
+  });
+});
+
+test('a party Vet store with another network\'s mark as the format is refused', async (t) => {
+  const store = await storeWithMarkAsFormat(t);
+  await store.under((rig) => {
+    for (const [what, text] of refusedMarks(rig.hash)) {
+      store.metadata.write('format', text);
+      assertLayoutRefused(store, what);
+    }
+  });
+});
+
+test('a party Vet store with its network mark both as the format and in its own row is refused', async (t) => {
+  const store = await storeWithMarkAsFormat(t);
+  await store.under((rig) => {
+    for (const mark of acceptedMarks(rig.hash)) {
+      store.metadata.write('network_profile', mark);
+      assertLayoutRefused(store, mark);
+    }
+  });
+});
+
+test('a party Vet store with the fixed format name and no network mark is refused under a profile', async (t) => {
+  const store = await storeWithMarkAsFormat(t);
+  store.metadata.write('format', PARTY_VET_STORE_FORMAT);
+  await store.under(() => assertLayoutRefused(store));
+});
+
+test('a party Vet store with a network mark as the format is refused without a profile', async (t) => {
+  assertLayoutRefused(await storeWithMarkAsFormat(t));
+});
+
+test('a party Vet store with its network mark as the format and any further metadata row is refused', async (t) => {
+  const store = await storeWithMarkAsFormat(t);
+  store.metadata.write('TEST-row', 'TEST-value');
+  await store.under(() => assertLayoutRefused(store));
 });
 
 test('a payment-evidence journal works with its network mark in either member order, keeps that text, and refuses any other mark', async (t) => {
