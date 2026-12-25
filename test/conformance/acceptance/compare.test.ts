@@ -1127,7 +1127,7 @@ describe("ordered trace comparator", () => {
     const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
 
     const sellerSrc = readFileSync(new URL("../../../packages/dacs-seller/src/dacs/seller-agent.mjs", import.meta.url), "utf8");
-    const refusedBlock = sellerSrc.match(/const refusedPayment = [\s\S]*?\n  \};/)?.[0];
+    const refusedBlock = sellerSrc.match(/const refusedPayment = [\s\S]*?\n {2}\};/)?.[0];
     expect(refusedBlock).toBeDefined();
     const handedOn = [...new Set([...refusedBlock!.matchAll(/reason: '([^']+)'/g)].map((m) => m[1]!))];
     expect(handedOn).toContain("payment_belongs_to_another_order");
