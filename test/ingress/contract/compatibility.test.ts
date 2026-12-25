@@ -115,11 +115,16 @@ describe("compatibility", () => {
 
   it("refuses a policy list containing a hole or non-record with POLICY-MISSING", () => {
     const missing = policyError("POLICY-MISSING", "missing", "stop");
-    const holeOnly = new Array<Policy>(1);
-    const holeFirst = [, POLICY] as unknown as readonly Policy[];
-    const holeSecond = [POLICY, ,] as unknown as readonly Policy[];
-    const holeBetween = [POLICY, , POLICY] as unknown as readonly Policy[];
-    const holeThird = [POLICY, { ...POLICY }, ,] as unknown as readonly Policy[];
+    const sparse = (length: number, entries: readonly (readonly [number, Policy])[]): readonly Policy[] => {
+      const list = new Array<Policy>(length);
+      for (const [index, value] of entries) list[index] = value;
+      return list;
+    };
+    const holeOnly = sparse(1, []);
+    const holeFirst = sparse(2, [[1, POLICY]]);
+    const holeSecond = sparse(2, [[0, POLICY]]);
+    const holeBetween = sparse(3, [[0, POLICY], [2, POLICY]]);
+    const holeThird = sparse(3, [[0, POLICY], [1, { ...POLICY }]]);
 
     for (const [label, found] of [
       ["hole only", holeOnly],
