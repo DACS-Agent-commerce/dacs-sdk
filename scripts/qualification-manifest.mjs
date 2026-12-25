@@ -400,8 +400,10 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 
 /**
  * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`. Both
- * installs hold the same five packages and external peers with optional dependencies omitted, so their locks agree entry
- * for entry: the seller's mandatory native driver is in both without a root dependency, and the driver's rebuild changes
+ * installs hold the same five packages and external peers with optional dependencies omitted. Admitted archives resolve
+ * to different URLs in the two locks, but their normalized graph identities agree, including optional flags, because
+ * dependencyGraphIdentity replaces each admitted resolution with `admitted:<name>@<version>`. The seller's mandatory
+ * native driver is in both without a root dependency, and the driver's rebuild changes
  * no lock. The without-native receipt holds only core, dacs-node and the client. Returns the observed identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
