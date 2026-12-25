@@ -471,7 +471,7 @@ test('observes seller delivery and payment_belongs_to_another_order across a res
     const obs = createAcceptanceObserver(baseOpts({ caseId: 'one-payment-claimed-for-two-purchases' }));
     const s1 = obs.startProcess('seller', { watchedEvents: ['delivery'] });
     obs.recordEvent({ event: 'delivery', by: 'seller', job: 'first', happened: 'yes' });
-    obs.recordAnswer({ job: 'first', by: 'seller', status: 'delivered' });
+    obs.recordAnswer({ status: 'delivered', by: 'seller', job: 'first' });
     obs.recordAnswer({ job: 'second', by: 'seller', status: 'rejected', cause: 'demos-transfer-party-or-identity-mismatch' });
     obs.recordAnswer({ job: 'second', by: 'seller', status: 'rejected', cause: 'payment_belongs_to_another_order' });
     obs.endProcess(s1);
@@ -489,5 +489,6 @@ test('observes seller delivery and payment_belongs_to_another_order across a res
   assert.deepEqual(good.seen.filter((e) => e.event === 'delivery').map((e) => e.job), ['first', 'concurrent first']);
   assert.equal(good.seen.some((e) => e.event === 'restart' && e.by === 'seller' && e.job === 'second'), true);
   assert.equal(good.answers.filter((a) => a.by === 'seller' && a.cause === 'payment_belongs_to_another_order').length, 3);
+  assert.deepEqual(Object.keys(good.answers[0]), ['job', 'by', 'status']);
   assert.deepEqual(watchRun(false).watched, [{ event: 'delivery', by: 'seller', how: 'in part' }]);
 });
