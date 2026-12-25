@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from "@kynesyslabs/dacs/wire";
 import { checkDriverOutput } from "../../scripts/qualification-two-process.mjs";
 import { withHarness } from "./two-process/child-launchers.mjs";
 import { assertEffectCounts, assertRestartOpened, beforePayment, everyEffectOnce, hashesOf } from "./two-process/effect-history.mjs";
@@ -95,8 +96,11 @@ caseTest("commitment-cut", () => withHarness({}, async h => {
   const { code, message } = await refusedStart(h);
   assert.deepEqual([code, /cannot be proven gone/.test(message), readFileSync(lock, "utf8")], ["seller_state_locked", true, other]);
   writeFileSync(lock, own);
-  const second = await h.startKit();
-  retainEvidence("repeated-request.json", (await h.deliverAgain(client.lastRequest())).body);
+  const second = await h.startKit(), request = client.lastRequest(), again = await h.deliverAgain(request), answer = Buffer.from(again.body).toString();
+  retainEvidence("repeated-request.json", answer);
+  assert.deepEqual([request.path, JSON.parse(request.body).body.route], [DACS_SELLER_SESSION_PATHS.commands, DACS_SELLER_HTTP_PATHS.commitments]);
+  // The seller took this request before it stopped. It leaves the outcome open and says so without a signature.
+  assert.deepEqual([again.status, JSON.parse(answer).error, again.headers[DACS_SELLER_HTTP_HEADER]], [503, "operation_uncertain", undefined], answer);
   assert.deepEqual(hashesOf(await assertPurchase(h, beforePayment, BEFORE_PAYMENT), h.parties, "commitment"), sent);
   const stopped = await second.stop();
   assert.equal(stopped.exitCode, 0, h.describe(stopped));
