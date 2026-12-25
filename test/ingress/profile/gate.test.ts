@@ -915,4 +915,39 @@ describe("profile gate", () => {
       }
     }
   });
+
+  it("freezes issued sessions and refuses non-canonical jobId, buyer, and seller", () => {
+    const identified = newGate.verify(
+      baseInput("buyer", NEW_PROFILE, { admission: makeAdmission("buyer", NEW_PROFILE, false) }),
+    );
+    expect(identified.ok).toBe(true);
+    if (identified.ok) {
+      expect(identified.value.scope).toBe("identify");
+      expect(Object.isFrozen(identified.value)).toBe(true);
+      expect(() => {
+        (identified.value as { scope: Session["scope"] }).scope = "admit";
+      }).toThrow(TypeError);
+      expect(identified.value.scope).toBe("identify");
+      const enabled = newGate.enable(identified.value);
+      expect(enabled.ok).toBe(false);
+      if (!enabled.ok) expect(enabled.error.code).toBe("ADMISSION-MISSING");
+    }
+
+    const badJob = newGate.verify(
+      baseInput("buyer", NEW_PROFILE, {
+        jobId: "job 1",
+        admission: makeAdmission("buyer", NEW_PROFILE, true, { jobId: "job 1" }),
+      }),
+    );
+    expect(badJob.ok).toBe(false);
+    if (!badJob.ok) expect(badJob.error.code).toBe("job.id_noncanonical");
+
+    const badBuyer = newGate.verify(baseInput("buyer", NEW_PROFILE, { buyer: undefined }));
+    expect(badBuyer.ok).toBe(false);
+    if (!badBuyer.ok) expect(badBuyer.error.code).toBe("identity.claim_reference_noncanonical");
+
+    const badSeller = newGate.verify(baseInput("seller", NEW_PROFILE, { seller: undefined }));
+    expect(badSeller.ok).toBe(false);
+    if (!badSeller.ok) expect(badSeller.error.code).toBe("identity.claim_reference_noncanonical");
+  });
 });
