@@ -124,6 +124,19 @@ jobs:
       - name: Run the two-process fixture purchases
         timeout-minutes: 21
         run: npm run release:qualification:test
+      # A run that registered only the install and its imports also ends with 0. Its record then says another scope.
+      - name: Require a run with every case
+        run: grep -F '"scope":"full"' /tmp/release-fixture-evidence-*/runs/*/two-process-run.json
+      # The folder holds records, case results, the offline node's write history and the processes' logs. The run's keys, passphrase and
+      # tokens are random, stay in its scratch folder and are not in it.
+      - name: Keep the evidence of a failed run
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: two-process-fixture-evidence-${{ github.run_attempt }}
+          path: /tmp/release-fixture-evidence-*/
+          if-no-files-found: warn
+          retention-days: 30
 
   # Manual dispatch with releaseCandidate only. A retry is a new dispatch: the artifact name carries no run attempt, and
   # the upload refuses a name already used in the same run.

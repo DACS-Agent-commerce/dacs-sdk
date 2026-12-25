@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "yaml";
 
@@ -22,10 +25,28 @@ test("the fixture purchase runs in a job without credentials, on the release's N
   const last = prepared.findIndex(step => step.name === "Build workspace packages"), built = pin + last - first;
   assert.equal(pin, setups.at(-1) + 1);
   assert.deepEqual(runs.slice(pin, built + 1), prepared.slice(first, last + 1).map(step => step.run));
-  assert.deepEqual(job.steps.slice(built + 1).map(step => [step.run, step["timeout-minutes"]]), [[FIXTURE_RUN, 21]]);
+  assert.deepEqual(job.steps.slice(built + 1, -2).map(step => [step.run, step["timeout-minutes"]]), [[FIXTURE_RUN, 21]]);
   // The installed buyer driver's own test takes 15 minutes, so it runs in release-packages only.
   assert.ok(prepared.some(step => step.run === "npm run release:test"));
   assert.ok(scripts["release:test"].includes(" test/scripts/release-*.test.mjs "));
+});
+
+test("after the fixture purchases the job requires a record that says full, and a failed job uploads the run's evidence folder", () => {
+  const [scope, upload] = workflow.jobs["two-process-fixture"].steps.slice(-2), written = scope.run.split(" ").at(-1);
+  assert.deepEqual([scope.if, written], [undefined, "/tmp/release-fixture-evidence-*/runs/*/two-process-run.json"]);
+  const directory = mkdtempSync(join(tmpdir(), "fixture-scope-"));
+  try {
+    const run = join(directory, "release-fixture-evidence-a/runs/fixture-b"), check = () => spawnSync("bash", ["-e", "-c", scope.run.replace("/tmp/", directory + "/")]).status;
+    assert.notEqual(check(), 0, "no record");
+    mkdirSync(run, { recursive: true });
+    for (const [record, passes] of [[{ scope: "full" }, true], [{ scope: "imports-only" }, false], [{ cause: '"scope":"full"', scope: "imports-only" }, false]]) {
+      writeFileSync(join(run, "two-process-run.json"), JSON.stringify(record));
+      assert.equal(check() === 0, passes, JSON.stringify(record));
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+  const { name: _, ...step } = upload;
+  assert.deepEqual(step, { if: "${{ failure() }}", uses: "actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f",
+    with: { name: "two-process-fixture-evidence-${{ github.run_attempt }}", path: "/tmp/release-fixture-evidence-*/", "if-no-files-found": "warn", "retention-days": 30 } });
 });
 
 test("no workflow runs the production qualification command, and the package file defines it beside the fixture run", () => {
