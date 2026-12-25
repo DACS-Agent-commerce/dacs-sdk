@@ -11,6 +11,7 @@ import type {
   MutableChain,
 } from "./fixtures/evidence-state/builder.js";
 import {
+  absenceProofHash,
   FIXTURE_ACTIVE_STATUS,
   fixtureCanonicalJson,
   fixtureJcs,
@@ -329,7 +330,10 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       } else if (row.name === "malformed-row11-content-number-mismatch") {
         expect(sha256(blocks[2]!.contentBytes)).toBe(blocks[2]!.hash);
         const parsed = JSON.parse(blocks[2]!.contentBytes) as { number: number };
+        expect(parsed.number).toBe(built.baseline.blocks[2]!.number);
         expect(parsed.number).not.toBe(blocks[2]!.number);
+        const next = JSON.parse(blocks[3]!.contentBytes) as { previousHash: string };
+        expect(next.previousHash).toBe(blocks[2]!.hash);
       } else if (row.name === "malformed-row13-bad-signature-form") {
         const values = Object.values(blocks[2]!.signatures!);
         expect(values.some((s) => !HEX128.test(s))).toBe(true);
@@ -405,6 +409,12 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       } else if (row.name === "start-walk-late-floor-trusted") {
         expect(raw.blocks[0]!.number).toBe(trust.checkpoint!.height + 1);
         expect(input.clock!.floorHeight).toBe(trust.checkpoint!.height);
+      } else if (row.name === "start-floor-differs-from-checkpoint") {
+        expect(raw.blocks[0]!.number).toBe(trust.checkpoint!.height);
+        expect(raw.blocks[0]!.hash).toBe(trust.checkpoint!.hash);
+        expect(input.clock!.floorHeight).not.toBe(trust.checkpoint!.height);
+        expect(input.clock!.floorHeight).toBe(raw.blocks[1]!.number);
+        expect(input.clock!.floorHash).toBe(raw.blocks[1]!.hash);
       } else if (row.name === "start-state-block-below-as-of") {
         expect(raw.asOfBlock).toBe(built.baseline.stateBlockNumber + 1);
       } else if (row.name === "state-entry-other-tree") {
@@ -453,6 +463,17 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       } else if (row.name === "absence-record-removed-from-leaf") {
         expect(raw.entries[0]!.record).toBeNull();
         expect(raw.entries[0]!.terminal.kind).toBe("leaf");
+        expect(input.packet.value.status).toBe("absent");
+        if (input.packet.value.status === "absent") {
+          expect(input.packet.value.proofs[0]!.proofHash).toBe(
+            absenceProofHash(
+              input.packet.point!.stateBlock.stateRoot,
+              raw.entries[0]!.storageAddress,
+              raw.entries[0]!.siblings,
+              raw.entries[0]!.terminal,
+            ),
+          );
+        }
       } else if (row.name === "record-is-deleted-true") {
         expect(raw.entries[0]!.record!.isDeleted).toBe(true);
         const anchorParsed = JSON.parse(raw.blocks[raw.blocks.length - 1]!.contentBytes) as {
@@ -474,6 +495,12 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       } else if (row.name === "entries-mixed-present-and-absent") {
         expect(raw.entries.some((e) => e.record !== null)).toBe(true);
         expect(raw.entries.some((e) => e.record === null)).toBe(true);
+        expect(input.expect.selectedKeys).toHaveLength(2);
+        expect(input.expect.nativeAddress).toBeUndefined();
+        expect(input.packet.value.status).toBe("present");
+        if (input.packet.value.status === "present") {
+          expect(input.packet.value.cells.map((c) => c.key)).toEqual(input.expect.selectedKeys);
+        }
       } else if (row.name === "malformed-row17-no-entry") {
         expect(raw.entries).toHaveLength(0);
       } else if (row.name === "malformed-row17-too-many-entries") {

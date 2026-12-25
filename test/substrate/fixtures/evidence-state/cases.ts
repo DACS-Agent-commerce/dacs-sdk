@@ -5,6 +5,7 @@ import type { EvidenceReason, PermissibleEffect } from "../../../../src/substrat
 import { EVIDENCE_HARD_LIMITS } from "../../../../src/substrate/evidence/types.js";
 import type { FixtureBlock, FixtureStateCaseInput, FixtureValidatorRow, MutableChain } from "./builder.js";
 import {
+  absenceProofHash,
   buildNestedArray,
   buildSignedChain,
   FIXTURE_BASE_HEIGHT,
@@ -868,6 +869,23 @@ const stateCases: EvidenceStateCase[] = [
     },
   },
   {
+    name: "start-floor-differs-from-checkpoint",
+    group: 15,
+    kind: "state",
+    what: "Walk starts at trust.checkpoint while clock floor names a later block on the history",
+    change: "set clock.floorHeight and clock.floorHash to history[1] while raw.blocks[0] stays trust.checkpoint",
+    expected: { verdict: "unknown", reason: "freshness-unverified" },
+    source: "tests row 15; refusal row 22b; DACS-4 FV-8",
+    build: () => {
+      const baseline = buildSignedChain();
+      const copy = cloneStateCase(baseline);
+      const later = baseline.blocks[1]!;
+      (copy.input.clock as Record<string, unknown>).floorHeight = later.number;
+      (copy.input.clock as Record<string, unknown>).floorHash = later.hash;
+      return { kind: "state", baseline, mutated: asStateInput(copy) };
+    },
+  },
+  {
     name: "start-state-block-below-as-of",
     group: 15,
     kind: "state",
@@ -1171,7 +1189,12 @@ const stateCases: EvidenceStateCase[] = [
             nativeAddress: item.storageAddress,
             stateRoot: baseline.input.packet.point!.stateBlock.stateRoot,
             proofKind: "sparse-merkle-empty-address",
-            proofHash: sha256Hex("empty-claim"),
+            proofHash: absenceProofHash(
+              baseline.input.packet.point!.stateBlock.stateRoot,
+              item.storageAddress,
+              entry.siblings as string[],
+              entry.terminal as { kind: "empty" } | { kind: "leaf"; key: string; valueHash: string },
+            ),
           },
         ],
       };
@@ -1246,17 +1269,27 @@ const stateCases: EvidenceStateCase[] = [
     group: 23,
     kind: "state",
     what: "Two queried addresses where one holds a record and one is empty",
-    change: "add an absence entry for a second address to raw.entries",
+    change: "add both addresses to expect and packet.value.cells and an absence entry for the second address to raw.entries",
     expected: { verdict: "invalid", reason: "coverage-mismatch" },
     source: "tests row 23; refusal row 21",
     build: () => {
       const baseline = buildSignedChain();
       const secondAddr = storageAddressFor("empty-slot");
       const copy = cloneStateCase(baseline);
-      (copy.input.expect as Record<string, unknown>).selectedKeys = [
-        baseline.tree.items[0]!.storageAddress,
-        secondAddr,
-      ];
+      const expectObj = copy.input.expect as Record<string, unknown>;
+      expectObj.selectedKeys = [baseline.tree.items[0]!.storageAddress, secondAddr];
+      delete expectObj.nativeAddress;
+      const packetValue = (copy.input.packet as Record<string, unknown>).value as {
+        status: "present";
+        cells: Record<string, unknown>[];
+      };
+      const firstCell = packetValue.cells[0]!;
+      packetValue.cells.push({
+        ...firstCell,
+        key: secondAddr,
+        nativeAddress: secondAddr,
+        valueBytes: new Uint8Array(firstCell.valueBytes as Uint8Array),
+      });
       (copy.raw.entries as unknown[]).push(baseline.tree.absenceEntryFor("dacs1:listing:empty-slot", secondAddr));
       return { kind: "state", baseline, mutated: asStateInput(copy) };
     },
@@ -1449,16 +1482,14 @@ const stateCases: EvidenceStateCase[] = [
     name: "malformed-row11-content-number-mismatch",
     group: 27,
     kind: "walk",
-    what: "Block content.number differs from outer block.number while contentBytes hash matches",
-    change: "set content.number = outer number + 1 on blocks[2] and resign",
+    what: "Outer block.number differs from content.number while contentBytes hash and chain links match",
+    change: "set outer blocks[2].number = blocks[2].number + 1 without changing contentBytes",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
     source: "tests row 27; refusal row 11; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
-      const parsed = JSON.parse(blocks[2]!.contentBytes) as Record<string, unknown>;
-      parsed.number = blocks[2]!.number + 1;
-      blocks[2] = resignBlock(blocks[2]!, parsed, baseline.validators, baseline.signing);
+      blocks[2] = { ...blocks[2]!, number: blocks[2]!.number + 1 };
       return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
     },
   },

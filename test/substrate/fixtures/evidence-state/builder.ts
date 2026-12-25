@@ -289,6 +289,15 @@ export function storageAddressFor(label: string): string {
   return `stor-${sha256Hex(`fixture-storage:${label}`).slice(0, 40)}`;
 }
 
+export function absenceProofHash(
+  stateRoot: string,
+  storageAddress: string,
+  siblings: readonly string[],
+  terminal: FixtureStorageEntry["terminal"],
+): string {
+  return sha256Hex(fixtureCanonicalJson([stateRoot, storageAddress, siblings, terminal]));
+}
+
 export function makeTree(owner: string, specs: ReadonlyArray<{
   readonly label: string;
   readonly value: Record<string, unknown>;
@@ -613,12 +622,12 @@ export function buildSignedChain(options: BuildChainOptions = {}): MutableChain 
             nativeAddress: absentStorageAddress,
             stateRoot: headers[stateIndex]!.stateRoot,
             proofKind: "sparse-merkle-empty-address",
-            proofHash: sha256Hex(fixtureCanonicalJson([
+            proofHash: absenceProofHash(
               headers[stateIndex]!.stateRoot,
               absentStorageAddress,
               entry.siblings,
               entry.terminal,
-            ])),
+            ),
           } satisfies AbsenceProof,
         ],
       };
