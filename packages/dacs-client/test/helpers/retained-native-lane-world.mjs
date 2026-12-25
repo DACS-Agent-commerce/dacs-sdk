@@ -74,7 +74,7 @@ const closeOnce = (close) => { let closing = null; return () => (closing ??= Pro
 /**
  * Builds the world. `handoffTtlMs` is the operations store's handoff lifetime; with `fileBacked` the purchase database is a
  * file beside the journal, so `restart()` reopens both. `pinVersion` is the source's pin label, `ownRpc: false` gives the purchase
- * flow a source without `rpc`, and `signedLane` is the protocol's relay reader. Returns the stores, `verifier`, both public factories, counters (stop reads,
+ * flow a source without `rpc`, `signedLane` is the protocol's relay reader and `nonceSlotProof` the service's config member. Returns the stores, `verifier`, both public factories, counters (stop reads,
  * buyer access, seller lookups, identity reads, journal gets, source journal `entries()` calls, broadcasts), the authority
  * fixture, `seedCommitted`, `handOff` (approval and handoff) and `issue(key, {createNonce})` (also the one-time guard),
  * `compose(options)` and `serviceWith(protocol)` for other compositions over the same stores, `holdJournalGet()`,
@@ -83,7 +83,7 @@ const closeOnce = (close) => { let closing = null; return () => (closing ??= Pro
  * source's node answers when it differs from the service's chain) are read live, and so is `clock`, the time the stores and both
  * factories read. `deadline` of `seedCommitted`, `handOff` and `issue` is the deadline of the purchase's signed Agreement.
  */
-export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false, pinVersion, ownRpc = true, signedLane } = {}) {
+export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false, pinVersion, ownRpc = true, signedLane, nonceSlotProof } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const authority = createAuthorityFixture();
@@ -161,12 +161,13 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       observePurchaseTransfer: async (hash, options) => answers.get(hash)?.observation ?? reader.observePurchaseTransfer(hash, options),
       observeTransfer: async (hash, options) => answers.get(hash)?.observation ?? reader.observeTransfer(hash, options),
       getTransaction: async (hash, options) => answers.get(hash)?.body ?? reader.getTransaction(hash, options),
+      observePassiveTransfer: reader.observePassiveTransfer, observeRetainedTransfer: reader.observeRetainedTransfer,
       findTransferAtNonce: (address, nonce, options) => reader.findTransferAtNonce(address, nonce, options) };
     const factoryOptions = ({ passiveOnly, withStop }) => ({ db, ops, coordinates, store, admission, now, ...(withStop ? { stopped } : {}),
       ...(passiveOnly ? { passiveOnly } : { feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS }) });
     // The public purchase service over these stores with `protocol`, which may be any object or null.
     const serviceWith = (protocol, { passiveOnly = false, withStop = true } = {}) => client.createPurchaseService({ ...factoryOptions({ passiveOnly, withStop }), accounts, verifier, chain, protocol,
-      challenges, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN } });
+      challenges, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, nonceSlotProof } });
     // Both public factories over these stores; `passiveOnly` omits the fee ceiling and the protocol's chain.
     const composeFactories = ({ passiveOnly = false, withStop = true } = {}) => {
       const protocol = client.createProtocolPurchases({ ...factoryOptions({ passiveOnly, withStop }), ...(passiveOnly ? {} : { chain }), ...RECEIPT_LIMITS, buyerAccess: { assertWallet() { counters.buyerAccess++; } },

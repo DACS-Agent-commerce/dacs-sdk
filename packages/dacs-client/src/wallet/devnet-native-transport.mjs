@@ -16,7 +16,7 @@ import { chainIdentityRead } from './chain-identity-read.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
-import { canonicalChainIdentity, createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
+import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, isSignedHeldSendHistory, nothingSent, withheldBroadcast } from './native-dispatch-history.mjs';
 import { wasNotSent } from './not-sent-refusal.mjs';
@@ -1813,9 +1813,47 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const stop=AbortSignal.any([closing.signal,...(options.signal?[options.signal]:[])]);
     return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
   }
-  async function passiveRead(hash, signal, allowUnretained) {
+  // The same read for the one transfer whose exact signed bytes the dispatch
+  // history on `from`'s lane kept for this saved payload; no hash is given. It
+  // rejects readback_unverified unless every signed record of the payload is
+  // one artifact under this source's pin version, and a lane or intent row
+  // under its hash holds the same bytes on the pinned network and chain.
+  async function observeRetainedTransfer({ from, payload }, options={}) {
+    const stop=AbortSignal.any([closing.signal,...(options.signal?[options.signal]:[])]);
+    return tracked(()=>observeWithDeadline(async({signal})=>{
+      signal.throwIfAborted();
+      const tx=await retainedTransaction(from,payload);
+      return passiveRead(tx.hash,signal,false,tx);
+    },{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
+  }
+  async function retainedTransaction(from, payload) {
+    const refuse=(why,cause)=>{ throw Object.assign(new Error(`the retained signed transfer cannot be read: ${why}`,{cause}),{code:'readback_unverified'}); };
+    // The digest covers the payload's own payer, not the address asked for.
+    const transfer=await identityOf(payload?.content).catch((cause)=>refuse('its payload is not readable',cause));
+    if(!transfer?.readable || payload.content.from!==from) refuse('no exact native transfer by this payer is named');
+    const records=await createEffectHistory({ journal }).readLane({ lane:lane(from) }).catch((cause)=>refuse('its history is unavailable',cause));
+    const signed=[];
+    for(const record of records.filter((r)=>r.state==='signed')) {
+      let tx, same;
+      try { tx=decodeSignedTransaction(record.bytes); same=samePayload(await identityOf(tx?.content),transfer); } catch(cause) { refuse('a signed record is not a transaction',cause); }
+      if(same) signed.push({ record,tx });
+    }
+    if(!signed.length) refuse('nothing signed carries this payload');
+    const { tx, record:{ artifactHash } }=signed[0];
+    if(signed.some(({ record })=>record.artifactHash!==artifactHash || record.pinVersion!==pinned.pinVersion)) refuse('its signed records are not one artifact under this pin version');
+    if(!HASH.test(tx.hash ?? '') || sha(JSON.stringify(tx))!==artifactHash) refuse('its bytes do not match their record');
+    const held=await journal.get(lane(from));
+    for(const row of [await journal.get(intent(tx.hash)),held?.hash===tx.hash ? held : null]) {
+      if(row && (row.hash!==tx.hash || JSON.stringify(row.signedTransaction)!==JSON.stringify(tx)
+        || ['network','chainIdentity','pinVersion'].some((k)=>row.networkBinding?.[k]!==pinned[k]))) refuse('a retained row under its hash differs');
+    }
+    return tx;
+  }
+  // `original` is the signed transaction observeRetainedTransfer found; without it the retained intent holds the original.
+  async function passiveRead(hash, signal, allowUnretained, original) {
     const issued=await journal.get(intent(hash));
     const retained=Boolean(issued?.hash===hash && issued.signedTransaction?.hash===hash && issued.signedTransaction.content?.type==='native' && issued.networkBinding);
+    const signed=original ?? (retained ? issued.signedTransaction : null);
     const reads=[]; let body, compared, nestedEnvelope=false;
     const refuseEnvelope=()=>fail('readback_unverified','the passive observation has an additional response envelope');
     const read=(message,data)=>{ const answer=(message==='getTransactionStatus'
@@ -1838,7 +1876,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       await (retained ? binder.recover(issued.networkBinding) : binder.bind());
       // The core reads body and block together; the fence is held until both settle.
       const observation=await observePayDemTransferCore(hash,client).finally(()=>Promise.allSettled(reads));
-      if(retained && observation.status==='included') compared=await comparedContent(body,body?.content,issued.signedTransaction,hash,read);
+      if(signed && observation.status==='included') compared=await comparedContent(body,body?.content,signed,hash,read);
       signal.throwIfAborted();
       if(!sameContext(await context(),c)) fail('connection_changed','the connection changed during passive observation');
       return observation;
@@ -1848,10 +1886,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(result.status!=='included') return result;
     if(!validInclusionHeight(result.blockNumber)) fail('readback_unverified','the transfer inclusion height is outside the signature domain');
     if(allowUnretained && issued==null) return result;
-    if(!retained || body===undefined) fail('readback_unverified','the included native transfer has no retained original signed transaction');
+    if(!signed || body===undefined) fail('readback_unverified','the included native transfer has no retained original signed transaction');
     // node() removed the RPC envelope; the core must interpret this same body.
     if(Object.hasOwn(body,'response')) fail('readback_unverified','the included native transfer has an additional response envelope');
-    if(!executedMatches(compared,issued.signedTransaction.content,hash)) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
+    if(!executedMatches(compared,signed.content,hash)) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
     return {...result,sourceDisposition:'included'};
   }
   const capability = Object.freeze({
@@ -1975,7 +2013,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const included=result.status==='included';
           if(included && !validInclusionHeight(result.blockNumber)) fail('readback_unverified','the transfer inclusion height is outside the signature domain');
           if(included || (purchase && ['invalid','failed'].includes(result.status))){
-            const issued=await journal.get(intent(hash));
+            // A stop between the two row writes leaves only the payer's lane row; readback accepts it and finishes it. A row
+            // under another pin version, network or chain is left alone, because readback refuses it. An answer that calls the payment invalid or
+            // failed carries no payer, so its lane row is found by the hash, whatever payer the node's body names.
+            let issued=await journal.get(intent(hash));
+            if(!issued){
+              const rows=included ? [await journal.get(lane(nativeAddress(result.payer)))] : (await journal.entries()).filter(([key])=>isNativeWalletLaneKey(key)).map(([,row])=>row);
+              issued=rows.find((row)=>row?.hash===hash && row.networkBinding?.network===pinned.network && row.networkBinding?.chainIdentity===pinned.chainIdentity && row.networkBinding?.pinVersion===pinned.pinVersion);
+            }
             if(issued?.signedTransaction?.content?.type==='native'){
               if(!included && result.blockNumber===undefined){
                 if(!(await retainedBodyMatches(issued,hash,options?.signal)))fail('readback_unverified','the answer about the retained payment is not of its original signed transfer');
@@ -1990,7 +2035,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         }
         // Only buyer verification may inspect a failed execution's included slot;
         // it carries the source verdict so a later body read cannot outrank it.
-        return {...reader,observeTransfer:(hash,options)=>observeTransfer(hash,false,options),observePurchaseTransfer:(hash,options)=>observeTransfer(hash,true,options),observePassiveTransfer};
+        return {...reader,observeTransfer:(hash,options)=>observeTransfer(hash,false,options),observePurchaseTransfer:(hash,options)=>observeTransfer(hash,true,options),observePassiveTransfer,observeRetainedTransfer};
       }}:{}),
     onPurchaseStep(listener) { if(typeof listener!=='function')throw new TypeError('timeline listener required');stepListeners.add(listener);return()=>stepListeners.delete(listener); },
     profile:implementation.profile,

@@ -524,7 +524,7 @@ test('pre-signature checks refuse ended scope, switched profile, and node identi
     await session.importMnemonic('test mnemonic');
     paid = createPaidApproval({
       session, transport: h.transport, transactionTransport: h.walletTransport,
-      relayOrigin: RELAY_ORIGIN, feeCeilingOs: '50000000000', projectPaidWrite, EmbeddedWalletError,
+      relayOrigin: RELAY_ORIGIN, feeCeilingOs: '50000000000', clock: { now: Date.now }, journal: h.journal, projectPaidWrite, EmbeddedWalletError,
     });
     const view = paid.viewFor(h.journal, (req) => session.request(req));
     const req = { method: 'sendTransaction', params: [heldTx] };

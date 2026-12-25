@@ -14,12 +14,14 @@ const recorded = JSON.parse(readFileSync(new URL(
 const answer = recorded.reads.getTxByHash;
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 
-// The orders the wallets sign in: a native transfer, a seller's CREATE, a buyer's CREATE, a payment-evidence CREATE and an approved native transfer.
+// The orders the wallets sign in: a native transfer, a seller's CREATE, a buyer's CREATE, a payment-evidence CREATE prepared with its reference
+// block and without it, and an approved native transfer.
 const SIGNED_ORDERS = [
   "type,from,to,amount,data,nonce,timestamp,transaction_fee,from_ed25519_address,gcr_edits,reference_block",
   "amount,chainIdentity,data,from,from_ed25519_address,network,nonce,timestamp,to,transaction_fee,type,gcr_edits,reference_block",
   "amount,chainIdentity,data,from,network,nonce,timestamp,to,transaction_fee,type,from_ed25519_address,gcr_edits,reference_block",
   "type,from,to,amount,data,nonce,timestamp,transaction_fee,network,chainIdentity,reference_block,from_ed25519_address,gcr_edits",
+  "type,from,to,amount,data,nonce,timestamp,transaction_fee,network,chainIdentity,from_ed25519_address,gcr_edits,reference_block",
   "amount,data,from,nonce,timestamp,to,transaction_fee,type,from_ed25519_address,gcr_edits,reference_block",
 ];
 
@@ -57,6 +59,16 @@ describe("withSignedReferenceBlock", () => {
   it.each(SIGNED_ORDERS)("rebuilds a transaction signed in the order %s", async (order) => {
     const signed = signedInOrder(order);
     expect(await compared(signed, nodeTransactionAnswer(signed))).toHaveProperty("reference_block", 9);
+  });
+
+  it.each([
+    ["an approved native transfer", SIGNED_ORDERS[5]!],
+    ["a payment-evidence CREATE prepared without its reference block", SIGNED_ORDERS[4]!],
+  ])("reads the reference block of %s only with the caller's signed copy", async (_name, order) => {
+    const signed = signedInOrder(order), { from, network, chainIdentity } = signed.content, transaction = nodeTransactionAnswer(signed);
+    const unordered = { from, reference_block: 9, ...(network === undefined ? {} : { network, chainIdentity }) };
+    expect(await compared({ ...signed, content: unordered }, transaction)).not.toHaveProperty("reference_block");
+    expect(await compared(signed, transaction)).toHaveProperty("reference_block", 9);
   });
 
   it("needs the caller's signed content, the served order or a known order to rebuild one signed in any other order", async () => {
@@ -186,14 +198,14 @@ describe("rebuildDemosSignedTransaction", () => {
     expect(rebuild(answer)!.content).toHaveProperty("reference_block", answer.attrs.reference_block);
   });
 
-  it.each([...SIGNED_ORDERS, without(SIGNED_ORDERS[0]!), without(SIGNED_ORDERS[1]!)])("rebuilds the exact bytes signed in the order %s", (order) => {
+  it.each([...SIGNED_ORDERS.slice(0, 4), SIGNED_ORDERS[5]!, without(SIGNED_ORDERS[0]!), without(SIGNED_ORDERS[1]!)])("rebuilds the exact bytes signed in the order %s", (order) => {
     const signed = signedInOrder(order), attrs = { reference_block: 9 };
     expect(JSON.stringify(rebuild(nodeTransactionAnswer(signed, { attrs })))).toBe(JSON.stringify(signed));
   });
 
   it("rebuilds nothing signed in any other order", () => {
-    const [native, seller, buyer, evidence, approved] = SIGNED_ORDERS.map((order) => order.split(","));
-    for (const order of [without(buyer!.join()), without(evidence!.join()), without(approved!.join()), [...native!].reverse().join(), [...seller!].sort().join(), ["gcr_edits", ...native!.filter((member) => member !== "gcr_edits")].join()]) {
+    const [native, seller, buyer, evidence, evidenceWithoutBlock, approved] = SIGNED_ORDERS.map((order) => order.split(","));
+    for (const order of [evidenceWithoutBlock!.join(), without(buyer!.join()), without(evidence!.join()), without(approved!.join()), [...native!].reverse().join(), [...seller!].sort().join(), ["gcr_edits", ...native!.filter((member) => member !== "gcr_edits")].join()]) {
       expect(rebuild(nodeTransactionAnswer(signedInOrder(order), { attrs: { reference_block: 9 } }))).toBeNull();
     }
   });

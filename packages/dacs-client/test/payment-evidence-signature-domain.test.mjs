@@ -7,9 +7,11 @@ const { assertNothingSent, evidenceInput, RECORD_KEY_PREFIX, recordOf, replayWor
 const activeInfo = (chainId = 1337, activationHeight = 0) => ({
   forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } },
   chainId,
+  nodeVersion: { version: '0.9.8' },
 });
 const inactiveInfo = () => ({
   forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } },
+  nodeVersion: { version: '0.9.8' },
 });
 
 const signIn = (w, input, options) => inPass(w, () => w.adapter.signCreate(input, options));

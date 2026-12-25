@@ -10,10 +10,11 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installNoEgress } from '../../dacs-client/test/helpers/no-egress.mjs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { finalizedWorld } from '../../dacs-client/test/helpers/finalized-node-world.mjs';
 import { api, ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, createSellerNodeWallet, evidenceInput, FIXTURE_MNEMONIC, inWalletPass, keyRecordBytes, nodeConnection,
   privateDataDirectory, restartedWorld, runWalletChild, sellerWalletWorld, setPurchaseAdmission, walletOptions } from './helpers/seller-node-wallet-world.mjs';
 import { productionObserveIdentity } from './helpers/sr2-live-fixture.mjs';
-import { journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
+import { causeCodes, journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const egress = installNoEgress();
@@ -262,6 +263,40 @@ test('a storage CREATE for an artifact and for payment evidence signs under the 
     assert.equal(world.node.broadcasts.length, 2);
     assert.deepEqual(world.node.broadcasts[1], world.node.confirms.at(-1), 'the artifact CREATE sent is the one confirmed');
     assert.equal(world.approve.confirmed.length, approvalMode === 'policy' ? 1 : 0, `${approvalMode}: the confirmed-write policy runs only in policy mode`);
+  }
+});
+
+test('a wallet without paid approvals signs with the same reads as before', async t => {
+  const keyRows = entries => entries.filter(([key]) => key.startsWith('sr2/wallet/') && JSON.parse(key.slice('sr2/wallet/'.length)).length === 4);
+  // The node reads and sends in order, without the genesis reads that prove the connection. Demos itself reads the height. The gate reads it once
+  // more for a payment evidence, whose signed height it compares, and adds no read to any other write.
+  const calls = names => names.filter(name => name !== 'getBlockByNumber').join(' ');
+  const PREPARED = 'getNetworkInfo getAddressNonce getNetworkParameters getNetworkInfo getAddressNonce getNetworkParameters getLastBlockNumber getNetworkInfo';
+  const SENT = 'getNetworkInfo getNetworkInfo';
+  const world = await sellerWalletWorld(t, { options: { approvalMode: 'manual' } }), { reads } = world.node;
+  await anchor(world);
+  assert.equal(calls(reads), 'getAddressNonce getNetworkInfo getNetworkParameters getNetworkParameters getLastBlockNumber getNetworkInfo getNetworkInfo getLastBlockNumber getNetworkInfo confirmTx getNetworkInfo broadcastTx');
+  const unknown = await sellerWalletWorld(t, { options: { approvalMode: 'manual' } });
+  unknown.node.version = '9.9.9';
+  await assert.rejects(anchor(unknown), error => causeCodes(error).includes('node_window_unknown'));
+  assert.deepEqual([unknown.approval.prepared.length, unknown.node.confirms.length, unknown.node.broadcasts.length], [0, 0, 0], 'nobody is asked and nothing is sent');
+  const wallet = world.wallet.walletFactory({ anchorJournal: world.wallet.artifactJournal });
+  const request = await agreementRequest({ session: { wallet }, node: world.node });
+  reads.length = 0;
+  assert.equal((await inWalletPass(world, () => wallet.request(request), { context: api.passContext({ operationClass: 'job-create', currentAuthorization: () => true }) })).success, true);
+  assert.equal(calls(reads), `${PREPARED} ${SENT} getNetworkInfo confirmTx getNetworkInfo getAddressNonce getAddressNonce getNetworkInfo broadcastTx getTransactionStatus getTxByHash`);
+  assert.deepEqual(keyRows(await world.wallet.artifactJournal.entries()), []);
+  // A buyer's session without paid approvals signs on a node whose height rule is unknown.
+  const answers = [[{ feeCeilingOs: '1' }, 'write-fee-cap', PREPARED],
+    [undefined, undefined, `${PREPARED} getNetworkInfo confirmTx getNetworkInfo broadcastTx getTransactionStatus getTxByHash readback`]];
+  for (const [version, [limit, code, expected]] of ['0.9.8', '9.9.9'].flatMap(name => answers.map(row => [name, row]))) {
+    const w = await finalizedWorld(t);
+    w.node.version = version;
+    await w.build();
+    const create = await agreementRequest(w);
+    const before = w.node.calls.length, answer = await w.session.wallet.request(create, limit);
+    assert.deepEqual([answer.error?.code, calls(w.node.calls.slice(before).map(({ body }) => (body ? body.params[0].message || body.params[0].extra : 'readback')))], [code, expected], version);
+    assert.deepEqual(keyRows(await w.journal.entries()), [], version);
   }
 });
 

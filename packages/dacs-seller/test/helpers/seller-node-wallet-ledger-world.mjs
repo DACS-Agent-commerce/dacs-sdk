@@ -50,8 +50,9 @@ export function policyApprovalFor({ t, evidencePath, inputs, now = () => T0, lim
  * ledger's policy limits. The world adds `purchaseState` (`purchase` is the scripted purchase, `paid` the valid one to restore,
  * `purchaseError` makes the purchase read throw, `now` is the ledger's clock),
  * `confirmations` (how many times the confirmation gate ran, shared and retained), `retainedCalls` (the names of the retained calls
- * made, in order), `faults` (`faults[name] = (real, args) => ...` replaces a retained call), `anchor(input)`, `reconcile(input)`,
- * `reopen()` (the process dies and starts again over the same files: a new ledger object and a new wallet) and `ledger`, the readers.
+ * made, in order), `faults` (`faults[name] = (real, args) => ...` replaces a retained call), `anchor(input, pass)`,
+ * `reconcile(input, pass)` (`pass` as inWalletPass takes it), `reopen()` (the process dies and starts again over the same files: a
+ * new ledger object and a new wallet) and `ledger`, the readers.
  */
 export async function ledgerWorld(t, { limits = {}, node = replayNode(), directory = privateDataDirectory(t) } = {}) {
   const claim = await fixtureClaim(), address = `0x${claim.slice(CLAIM_PREFIX.length)}`;
@@ -77,7 +78,7 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
       if (name === 'confirm') state.confirmations.retained++;
       return state.faults[name] ? state.faults[name](retained[name], args) : retained[name](...args);
     };
-    approve.retained = Object.fromEntries(RETAINED_CALLS.map(name => [name, retainedCall(name)]));
+    approve.retained = { ...Object.fromEntries(RETAINED_CALLS.map(name => [name, retainedCall(name)])), revocationGeneration: retained.revocationGeneration };
     return approve;
   };
 
@@ -112,8 +113,8 @@ export async function ledgerWorld(t, { limits = {}, node = replayNode(), directo
   Object.assign(world, {
     claim, address, sourceBinding: sellerBinding, ledger, evidenceInput: job => evidenceInputFor(claim, job), purchaseState: state, confirmations: state.confirmations, retainedCalls: state.retainedCalls,
     faults: state.faults,
-    anchor: input => inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(input)),
-    reconcile: input => inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(input)),
+    anchor: (input, pass) => inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(input), pass),
+    reconcile: (input, pass) => inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(input), pass),
     reopen: async () => {
       for (const journal of world.journals.splice(0)) journal.close();
       await world.wallet.close();

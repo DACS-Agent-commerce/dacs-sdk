@@ -19,12 +19,22 @@ export const T0 = 1793102400000;
 export const finalization = Object.freeze({ stopped: () => false, feeCeilingOs: '50000000000' });
 export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(new Uint8Array(32).fill(3), wordlist));
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
+/** The scripted node's getNetworkInfo answer, with `forks` over its own fork rows. */
+export function networkInfo({ version, room10, reportedHeight }, forks = {}) {
+  const rows = { osDenomination: { activated: true }, signatureDomain: { activated: false }, ...(room10 === null ? {} : { referenceBlockRoom10: { activated: room10 } }), ...forks };
+  return ok({ forks: Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, { ...row, currentHeight: reportedHeight }])), chainId: 1, nodeVersion: { version } });
+}
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
-/** `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain. */
+/**
+ * `head` answers getLastBlockNumber and `reportedHeight` is the height beside each fork, always apart from it; `afterHeadRead(count)` runs after each head
+ * answer is made. `version` is the node's version, and `room10` lists its referenceBlockRoom10 fork with that state (null: not listed).
+ * `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain.
+ */
 export function scriptedNode(own = null) {
   // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1 };
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1,
+    head: 1, headReads: 0, reportedHeight: 7, afterHeadRead: null, version: '0.9.8', room10: null };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
@@ -67,8 +77,8 @@ export function scriptedNode(own = null) {
       else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
-      else if (message === 'getLastBlockNumber') answer = ok(1);
-      else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
+      else if (message === 'getLastBlockNumber') { answer = ok(node.head); node.afterHeadRead?.(++node.headReads); }
+      else if (message === 'getNetworkInfo') answer = networkInfo(node);
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
       else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error' };
       else if (message === 'getTransactionHistory') answer = ok(nodeHistoryPage(storageHistory(data.address), data));

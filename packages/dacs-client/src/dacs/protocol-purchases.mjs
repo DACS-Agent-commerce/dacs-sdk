@@ -2258,19 +2258,22 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       || (recorded ? intent !== null : intent?.logicalAddress !== logicalAddress || intent.receiptContentHash !== agreementHash)) {
       throw new OperationError('agreement_anchor_unproven', 'the stored wallet intent and anchor history do not establish this Agreement');
     }
-    return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded };
+    // `unfetched`: the event was saved on the host's record, which a retry whose plan is still open reads again.
+    return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded,
+      unfetched: recorded && ['request-not-fetched', 'handoff-never-signed'].includes(events.at(-1).data.reason) };
   }
 
   // Passes only when the host's record, read in this transaction, says the request of this ended purchase never left the host, or that it
   // was fetched and retired: never signed, with no signature possible any more. For a retired one it returns `confirmed`, whether the
-  // wallet journal and the chain agreed.
-  function assertRequestUnfetched({ accountId, id }, requestHash, confirmed) {
+  // wallet journal and the chain agreed. With `closed`, the wallet's own closed row is the proof, unless the host retired this request.
+  function assertRequestUnfetched({ accountId, id }, requestHash, confirmed, closed) {
     let record, cause;
     try { record = readAgreementDelivery({ accountId, operationId: id }); } catch (error) { cause = error; }
     if (typeof record?.then === 'function') Promise.resolve(record).catch(() => {});
     const delivery = hasExactly(record, DELIVERY_RECORD_NAMES) && record.complete === true && record.operationId === id ? record.delivery : undefined;
-    if (delivery === null) return;
     const matches = hasExactly(delivery, DELIVERY_NAMES);
+    if (closed && !(matches && delivery.state === 'retired' && delivery.requestHash === requestHash)) return true;
+    if (delivery === null) return;
     if (matches && delivery.state === 'claimed') throw new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host');
     if (!matches || !['issued', 'retired'].includes(delivery.state) || delivery.requestHash !== requestHash) {
       throw new OperationError('agreement_delivery_unproven', 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause });
@@ -2279,7 +2282,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
 
   // `requestHash` is given for an issued handoff only. The host's record is then read on every call, also when the event is already saved.
-  // `refused` is true for a handoff that the refused call itself retired: the wallet's proof stands, and no host record is read.
+  // `refused` is true for a handoff that the refused call itself retired or the wallet's own row proves unsigned: that proof stands, and no host record is read.
   // Returns false, with nothing saved, for a request the host retired until `confirmed` is true.
   function recordMissingAnchor(current, proof, requestHash, refused, confirmed = false) {
     assertPurchaseOpen();
@@ -2292,7 +2295,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (logicalAddress !== proof.logicalAddress || agreementHash !== proof.agreementHash || writer !== proof.writer) {
         throw new OperationError('agreement_anchor_unproven', 'the stored Agreement changed before retirement');
       }
-      const unsigned = requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed);
+      const unsigned = requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed, refused);
       if (requestHash !== undefined && unsigned === false) return false;
       if (!recorded) save(latest, { walletAnchor: null }, {
         event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason: unsigned ? 'handoff-never-signed' : requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched' },
@@ -2503,12 +2506,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const told = (cause) => (closedUnsent && cause?.code === 'invalid_state'
       ? new OperationError('invalid_state', closedUnsent.message, { status: closedUnsent.status }, { cause }) : cause);
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
-    // Set by a result whose plan was retired on the proof that this CREATE was never signed.
+    // Set by a result that proves that this CREATE was never signed: its plan was retired on that proof, or the wallet closed its own row.
+    const isUnsigned = (result) => result.plan?.stage === DENIED_UNSIGNED || result.neverSigned === true;
     let provenUnsigned = false;
-    const withProof = (result) => { provenUnsigned = result.plan?.stage === DENIED_UNSIGNED; return result; };
-    // Why a CREATE is not there. Its plan is retired only on the proof that this CREATE was never signed, so the buyer is told that; the
-    // purchase keeps its claim and never asks for this CREATE again.
-    const createReason = (result) => (result.plan?.stage === DENIED_UNSIGNED ? `the Agreement CREATE was refused and nothing was signed (${result.code})` : result.code);
+    const withProof = (result) => { provenUnsigned = isUnsigned(result); return result; };
+    // Why a CREATE is not there. With that proof the buyer is told it; the purchase keeps its claim and never asks for this CREATE again.
+    const createReason = (result) => (isUnsigned(result) ? `the Agreement CREATE was refused and nothing was signed (${result.code})` : result.code);
     function nativeResult(result) {
       if (result.status !== ('native-read-visible')) return { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: createReason(result) ?? 'native readback is unavailable' };
       return { disposition: 'present', value: { artifact: result.artifact, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: result.receipt.contentHash }, anchorReceipt: result.receipt } };

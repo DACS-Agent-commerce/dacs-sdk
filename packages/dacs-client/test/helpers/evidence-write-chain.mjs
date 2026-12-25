@@ -7,6 +7,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createReferenceBlockNode } from '../../../../test/helpers/reference-block-node.mjs';
 import { recordingApproval } from './payment-evidence-approval-double.mjs';
 import { createPaymentEvidenceCreateAdapter } from '../../src/wallet/node-payment-evidence-adapter.mjs';
+import { readSigningHead, startApprovalTimer } from '../../src/wallet/paid-approval.mjs';
 import { createSignerReservations } from '../../src/wallet/signer-reservation.mjs';
 
 const { network, chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
@@ -51,25 +52,28 @@ export function evidenceAdapter({ chain, journal = memoryJournal(), approval = r
   const wallet = { signatures: 0, causes: [], approval, journal };
   const demos = { rpc_url: ENDPOINT, getAddress: () => address, connect: async () => {}, signMessage: async text => ({ type: 'ed25519', data: signText(text) }),
     nodeCall: async (message, data) => (await handle({ method: 'nodeCall', params: [{ message, data }] })).response,
-    async sign({ content }, { finalContent, signatureDomain }) {
-      const operation = content.data[1], os = dem => String(BigInt(dem) * OS_PER_DEM);
+    // Like the SDK behind the effect gate: the block height is read for the signature and is the last member, and the gate's own head read
+    // and every check come before the one key call.
+    async sign({ content }, { finalContent, signatureDomain, signing }) {
+      const operation = content.data[1], os = dem => String(BigInt(dem) * OS_PER_DEM), height = await readSigningHead({ rpc: handle });
       const signed = { ...content, amount: '0', from_ed25519_address: address, transaction_fee: { network_fee: os(NETWORK_FEE), rpc_fee: os(RPC_FEE), additional_fee: '0', rpc_address: null },
         gcr_edits: [{ type: 'balance', operation: 'remove', isRollback: false, account: address, txhash: '', amount: os(1) },
           { type: 'storageProgram', target: content.to, isRollback: false, txhash: '', context: { operation: 'CREATE_STORAGE_PROGRAM', sender: address, data: { variables: operation, metadata: operation.metadata } } },
           { type: 'balance', account: address, operation: 'remove', amount: os(1), txhash: '', isRollback: false },
-          { type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }] };
-      finalContent(signed);
+          { type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }], reference_block: height };
+      const hash = digest(JSON.stringify(signed)), message = `${signatureDomain.activated ? `demos-tx:v1:${signatureDomain.chainId}:` : ''}${hash}`;
+      signing.checkContent(signed, finalContent(signed), await signing.readHead(), { hash, message });
+      signing.keyCallStarts();
       wallet.signatures += 1;
-      const hash = digest(JSON.stringify(signed));
-      const prefix = signatureDomain.activated ? `demos-tx:v1:${signatureDomain.chainId}:` : '';
-      return { hash, content: signed, signature: { type: 'ed25519', data: signText(`${prefix}${hash}`) } };
+      return { hash, content: signed, signature: { type: 'ed25519', data: signText(message) } };
     } };
   let stamp = 0, time = 1_793_102_400_000;
+  const clock = { now: () => { time += 1; return time; } };
   const reservations = createSignerReservations({ journal, pins, openApproval: text => approval.open(text), settleApproval: (ledgerId, outcome, reason, requestText) => approval.settle({ ledgerId, requestText }, outcome, reason) });
   const observer = { observe: async () => {}, readNodeInfo: async message => (await handle({ method: 'nodeCall', params: [{ message, data: {} }] })).response };
-  const adapter = createPaymentEvidenceCreateAdapter({ reservations, approval, demos, observer, journal, pins, transportBinding: { TEST: 'binding' }, clock: { now: () => { time += 1; return time; } }, rpcUrl: ENDPOINT,
+  const adapter = createPaymentEvidenceCreateAdapter({ reservations, approval, demos, observer, journal, pins, transportBinding: { TEST: 'binding' }, clock, rpcUrl: ENDPOINT,
     isWalletLocked: () => false, owner: { getContext: async () => ({ ...pins, connectionId: chain.connection }) }, fetchImpl, stamps: { next: () => { stamp += 1; return stamp; } }, stopped: () => false,
-    recordCause: (_answer, error) => { wallet.causes.push(error); }, readQualifiedBuild });
+    recordCause: (_answer, error) => { wallet.causes.push(error); }, readQualifiedBuild, readHead: () => readSigningHead({ rpc: handle }), approvalTimer: () => startApprovalTimer(clock) });
   return Object.assign(wallet, { adapter, reservations, reservation: () => reservations.current(address), readNetworkInfo: () => observer.readNodeInfo('getNetworkInfo') });
 }
 

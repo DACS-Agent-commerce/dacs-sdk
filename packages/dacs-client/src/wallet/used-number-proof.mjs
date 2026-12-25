@@ -4,6 +4,17 @@ import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 
+// The members of a payment-evidence CREATE in the order the wallet signs them; its reference block comes last and is in the answer's `attrs`.
+const EVIDENCE_MEMBERS = ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity', 'from_ed25519_address', 'gcr_edits'];
+const EVIDENCE_ORDER = Object.fromEntries(EVIDENCE_MEMBERS.map((member) => [member, undefined]));
+
+// The content the answer `transaction` shows, as it was signed, or undefined when it does not have `hash`. The rebuild tries the answer's own
+// member order, so the answer is also given in the order of a payment evidence, with nothing of it changed; the hash alone decides.
+function signedContentOf(hash, transaction, pins) {
+  const rebuild = (answer) => rebuildDemosSignedTransaction({ hash, transaction: answer, ...pins })?.content;
+  return rebuild(transaction) ?? rebuild({ ...transaction, content: { ...EVIDENCE_ORDER, ...pins, ...transaction?.content } });
+}
+
 // The signature domain the node names, or null when its answer does not say. A failed read is the caller's.
 async function namedDomain(readNetworkInfo) {
   const info = await readNetworkInfo();
@@ -38,7 +49,7 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * to read from the content.
  */
 export async function provenUsedNumberContent({ transaction, hash, blockNumber, held, address, pins: { network, chainIdentity }, rows, readNetworkInfo }) {
-  const content = rebuildDemosSignedTransaction({ hash, transaction, network, chainIdentity })?.content;
+  const content = signedContentOf(hash, transaction, { network, chainIdentity });
   const kept = rows.filter(Boolean);
   if (content === undefined || kept.some((row) => sha256Hex(JSON.stringify(row.signedTransaction?.content ?? null)) !== hash)) return null;
   const sameBinding = ({ networkBinding }) => networkBinding?.network === network && networkBinding.chainIdentity === chainIdentity;

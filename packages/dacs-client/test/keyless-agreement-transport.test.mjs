@@ -209,7 +209,8 @@ test('keyless relay forwards exactly four preparation reads through its owner', 
   const address = walletOf(w);
   w.node.nonce = 41;
   const { relay, watch } = await openRelay(t, w);
-  const reads = [[nodeCall('getNetworkInfo'), ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 })],
+  const reads = [[nodeCall('getNetworkInfo'), ok({ forks: { osDenomination: { activated: true, currentHeight: 7 }, signatureDomain: { activated: false, currentHeight: 7 } },
+      chainId: 1, nodeVersion: { version: '0.9.8' } })],
     [nodeCall('getLastBlockNumber'), ok(1)], [nodeCall('getNetworkParameters'), ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 })], [nodeCall('getAddressNonce', { address }), ok(41)]];
   for (const [body, answer] of reads) {
     const before = w.node.calls.length;

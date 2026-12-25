@@ -2,6 +2,17 @@
 // saved and `claimed` once handed out. Saving and handing out each run in one transaction that refuses a purchase that has ended.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { transaction } from './purchase-integrity-database.mjs';
+import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
+
+// The server that holds the request can read the journal but cannot sign or send.
+export async function keylessSource(journal) {
+  const { createKeylessPurchaseSource } = await import('../../src/wallet/keyless-purchase-source.mjs');
+  const { binding, currentLocal } = await bindFixture();
+  const offline = () => { throw new Error('retirement reached the node'); };
+  const owner = { currentLocal, acquireConnectionFence: offline, getContext: offline, fetchImpl: offline };
+  const { sourceCapability } = await createKeylessPurchaseSource({ admission: { binding, currentLocal }, owner, journal, stopped: () => false, feeCeilingOs: '1' });
+  return sourceCapability;
+}
 
 const refuse = code => { throw Object.assign(new Error(code), { code }); };
 

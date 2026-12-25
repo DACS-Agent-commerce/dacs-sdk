@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { compositeVerificationAddress, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { approverCalls, installFactoryStandIns, resolutions, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 import Database from 'better-sqlite3';
 import { PAYMENT_EVIDENCE_JOURNAL, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
@@ -27,6 +27,9 @@ const { abortPath, abortServer, channelWorld, privateDirectory, requestAbort, un
 const { approveAsk, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
 const { contextWireWorld, deferred, JOB } = await import('./helpers/context-wire-world.mjs');
 const { createOperatorAbort } = await import('../src/dacs/operator-abort.mjs');
+const { runAheadOperation } = await import('../src/devnet-demo/create-operation.mjs');
+const { requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
+const { HEIGHT_NOTICE, manualSellerApprovers, requestsWithoutNotice } = await import('./helpers/manual-seller-approvers.mjs');
 const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 
 // The prototype every fs/promises file handle shares, taken from a handle on this file.
@@ -410,6 +413,28 @@ test('a payment-evidence ask made ahead of its pass through the kit pass and the
   await declined.answer.done;
   assert.equal(declined.answer.error?.code, 'user_rejected');
   assert.equal(signatures.length, 0, 'neither case signs');
+});
+
+test('the person sees the exact request, its hash and the line about the block height', async (t) => {
+  const dataDirectory = privateDirectory(t), approvers = await manualSellerApprovers(dataDirectory), operator = operatorOf({ dataDirectory });
+  t.after(() => approvers.stop());
+  const world = await sellerWalletWorld(t, { directory: dataDirectory, options: { approve: approvers.approve, approvalMode: 'manual' } });
+  approvers.bindSourceBinding(world.wallet.sourceCapability.transportBinding);
+  const pass = createPaymentEvidencePass({ runCreate: () => assert.fail('TEST no pass runs'), adapter: world.wallet.paymentEvidenceAdapter });
+  const asking = pass.approveAhead(evidenceInput(world), { signal: new AbortController().signal, authorize: () => true });
+  const evidence = await operator.approvingAll(asking);
+  assert.equal(evidence.error, undefined, `the evidence is approved: ${evidence.error?.message}`);
+  const { approval } = evidence.value, [shown] = evidence.asked, asked = [shown.approvalId];
+  assert.deepEqual([evidence.asked.length, shown.notice], [1, HEIGHT_NOTICE]);
+  assert.deepEqual([shown.approvalHash, shown.approvalHash], [approval.approvalHash, sha256Hex(approval.requestText)], 'the summary has the hash of the exact request');
+  assert.equal(approval.requestText.includes(HEIGHT_NOTICE), false, 'which does not hold the line');
+  assert.deepEqual(await approval.release(), { released: true });
+  for (const request of requestsWithoutNotice(requestFor)) {
+    const answered = await operator.approvingAll(runAheadOperation({ operationId: 'TEST-operation', operationClass: 'job-create', currentAuthorization: () => true }, () => approvers.approve(request)), () => {}, asked);
+    asked.push(...answered.asked.map((summary) => summary.approvalId));
+    assert.equal(answered.value, true);
+    assert.deepEqual(answered.asked.map((summary) => [summary.artifactKind, summary.approvalHash, summary.notice]), [[request.content.artifactKind, sha256Hex(JSON.stringify(request)), null]]);
+  }
 });
 
 // The policy's hold of a seller Vet record asked before the seller holds an Agreement, and how its attempt ended.

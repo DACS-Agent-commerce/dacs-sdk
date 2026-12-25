@@ -22,6 +22,8 @@ const { runStartChild, startChildWorld } = await import('./helpers/cli-start-chi
 const { promptedHashes, shownRequests, spawnOnTerminal } = await import('./helpers/terminal-approval-child.mjs');
 const { watched } = await import('./helpers/approval-channel-world.mjs');
 const { requestFor, T0 } = await import('./helpers/d5-policy-fixtures.mjs');
+const { evidenceInput, sellerWalletWorld } = await import('./helpers/seller-node-wallet-world.mjs');
+const { HEIGHT_NOTICE, requestsWithoutNotice } = await import('./helpers/manual-seller-approvers.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { APPROVAL_ASK_MAX_LIFETIME_MS, APPROVAL_POLL_INTERVAL_MS, approvalPaths } = await import('../src/cli/approval-files.mjs');
 const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
@@ -266,9 +268,9 @@ test('cancelling a held public terminal operation leaves its answer undecided an
 
 // Runs direct-terminal-approval-child.mjs on a pseudo-terminal for `scene`, over a new ledger. Returns `{ evidencePath, output(),
 // type(text), exited, results() }`; `results()` lists the child's RESULT lines.
-function directChild(t, scene) {
+function directChild(t, scene, requests = []) {
   const evidencePath = join(privateDirectory(t), SELLER_APPROVAL_LEDGER_FILE);
-  const child = spawnOnTerminal(process.execPath, [DIRECT_CHILD], { cwd: PACKAGE_DIRECTORY, env: { ...process.env, DACS_SELLER_TEST_DIRECT_TERMINAL: JSON.stringify({ evidencePath, scene }) } });
+  const child = spawnOnTerminal(process.execPath, [DIRECT_CHILD], { cwd: PACKAGE_DIRECTORY, env: { ...process.env, DACS_SELLER_TEST_DIRECT_TERMINAL: JSON.stringify({ evidencePath, scene, requests }) } });
   let text = '';
   child.stdout.setEncoding('utf8').on('data', (chunk) => { text += chunk.replaceAll('\r', ''); });
   const exited = new Promise((resolve) => { child.once('exit', (code) => resolve(code)); });
@@ -289,6 +291,27 @@ test('a direct manual approver without a callback uses the real terminal for exa
   assert.deepEqual(direct.results(), [{ answer: true }, { answer: false }], 'A is approved and A\'s line does not approve B');
   assert.deepEqual(linesOf(direct.evidencePath).map(({ approvalHash, decision, requestBytes }) => [approvalHash, decision, sha256(requestBytes)]),
     [[first, 'approved', first], [second, 'rejected', second]]);
+});
+
+test('the person sees the exact request, its hash and the line about the block height', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
+  // The request the wallet's own adapter makes, then two writes whose approval says nothing about a height.
+  const world = await sellerWalletWorld(t), { approval } = await world.wallet.paymentEvidenceAdapter.approveAhead(evidenceInput(world));
+  const requests = [JSON.parse(approval.requestText), ...requestsWithoutNotice(requestFor)], hashes = requests.map((request) => sha256(JSON.stringify(request)));
+  assert.deepEqual([requests[0].content.kind, hashes[0]], ['payment-evidence-storage-create', approval.approvalHash]);
+  const direct = directChild(t, 'seller-approvers', requests);
+  for (const [index, hash] of hashes.entries()) {
+    const prompted = await eventually(() => promptedHashes(direct.output()).length === index + 1 && promptedHashes(direct.output()), `request ${index} prompted`);
+    assert.equal(prompted[index], hash, 'prompted for the hash of its exact bytes');
+    direct.type(`APPROVE ${hash}${ENTER}`);
+  }
+  assert.equal(await direct.exited, 0);
+  assert.deepEqual(direct.results(), requests.map(() => ({ answer: true })));
+  assert.deepEqual(shownRequests(direct.output()), requests.map((request, index) => ({ approvalHash: hashes[index], request })), 'the exact requests, each with its hash');
+  const [beforeEvidence, ...others] = direct.output().split('{"approvalHash":');
+  assert.ok(beforeEvidence.endsWith(`${HEIGHT_NOTICE}\n`), 'the line stands right above the evidence');
+  assert.equal(others.join('').includes(HEIGHT_NOTICE), false, 'and with no other write');
+  const lines = linesOf(direct.evidencePath);
+  assert.deepEqual(lines.map(({ approvalHash, decision, requestBytes }) => [approvalHash, decision, sha256(requestBytes)]), hashes.map((hash) => [hash, 'approved', hash]), 'the approved bytes do not hold the line');
 });
 
 test('stopping a direct Listing prompt returns false without a ledger line', { timeout: CHILD_TIMEOUT_MS }, async (t) => {

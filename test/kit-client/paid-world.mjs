@@ -150,7 +150,7 @@ function approvingTerminal(prompts) {
   const terminal = createScriptedTerminal();
   const write = terminal.output.write;
   terminal.output.write = (chunk) => {
-    const match = /^(.*)\nSHA-256 ([0-9a-f]{64})\nType APPROVE/m.exec(chunk);
+    const match = /^(.*)\n(?:Highest fee: \d+ OS\. [^\n]*\n)?SHA-256 ([0-9a-f]{64})\nType APPROVE/m.exec(chunk);
     if (match) {
       prompts.push(JSON.parse(match[1]));
       assert.equal(sha256Hex(match[1]), match[2]);

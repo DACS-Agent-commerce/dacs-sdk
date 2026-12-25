@@ -743,6 +743,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(operationId!==null)linkSignLine(request,ids.reservationId,({nonce,referenceBlock})=>{
       if(records.get(request)!==record||record.reservation!==ids)throw new Error('seller policy reservation is unavailable');
       const named=count(nonce)&&nonce===request.content.nonce&&count(referenceBlock)?{nonce,referenceBlock}:null;
+      record.walletAsked=true;
       appendApprovalLedgerLine(evidencePath,{format:ASKED_FORMAT,reservationId:ids.reservationId,approvalHash:ids.approvalHash,...named,recordedAt:clock()});
       return named;
     });
@@ -918,9 +919,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(row?.outcome!==null)throw new Error('seller policy reservation is unavailable');
     return row;
   };
+  // Never earlier than its sign line, which the parser refuses: with a wall clock that was set back it gets the sign line's time, so an
+  // end its caller has proven is always recorded, and a spent write counts for at least an hour after its approval. Returns that time.
   const appendCompletion=(row,outcome,reason,ids)=>{
-    const at=clock();
-    if(at<row.recordedAt)throw new RangeError('seller policy completion cannot predate its sign authorization');
+    const at=Math.max(clock(),row.recordedAt);
     appendAttempt({...ids,outcome,...(outcome==='released'?{reason:RELEASE_REASONS.has(reason)?reason:'wallet-released'}:{}),recordedAt:at});
     return at;
   };
@@ -1011,8 +1013,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(outcome==='unknown')return;
     return fly(serializedPolicy(evidencePath,async()=>{
       const record=records.get(request),row=record?.reservation?await openSignLine(record):null;
-      // The next write's approval proves nothing about an earlier one whose key was asked.
-      if(row?.walletAsked&&reason==='replaced')return;
+      // The next write's approval proves nothing about an earlier one whose key was asked, also when that was saved while the ledger was read.
+      if((row?.walletAsked||record?.walletAsked)&&reason==='replaced')return;
       if(row)completeReservation(request,record,row,outcome,reason);
       else if(record&&outcome==='released')await endRecord(request,record,reason);
     }));
@@ -1118,15 +1120,22 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     freezeRequest(request);
     return{ledgerId,requestText,request};
   });
+  // The request names no block height, so the recorded confirmation says which transaction the authorization is for: a repeat
+  // must have its hash (both without one are equal, a malformed one never is) and its signed height.
+  const isRecordedTransaction=({confirmation},validity)=>{
+    const executed=executedTransaction(validity),answered=validity.response.data.transaction.hash;
+    return (executed.hash!==null||answered==null)&&executed.hash===confirmation?.hash&&executed.content.reference_block===confirmation.content?.reference_block;
+  };
   // Resolves true when the node's executed CREATE of exactly this request passes the current checks, whatever an
-  // earlier confirmation said; the linked confirmation line is appended once. A falsy or oversized confirmation, or one
-  // that is not this request's, resolves false with nothing appended; a refusal by current policy appends an unlinked
-  // decision line. A false answer leaves the authorization open.
+  // earlier confirmation said; the linked confirmation line is appended once. A falsy or oversized confirmation, one
+  // that is not this request's, or one of another transaction than the recorded one resolves false with nothing appended;
+  // a refusal by current policy appends an unlinked decision line. A false answer leaves the authorization open.
   const confirmRetained=(ledgerId,validity,requestText=null)=>locked(async()=>{
     const row=openRetainedRow((await retainedLedger()).rows,ledgerId,requestText);
     if(!validity||!withinConfirmationBound(validity))return false;
     const bytes=retainedBytes(row),copy=JSON.parse(bytes),checks=await confirmationChecks(copy,validity);
-    if(checks.reason){if(checks.confirmed!==null)appendRefusal(bytes,copy,checks.reason);return false;}
+    if(checks.confirmed===null||(row.confirmed!==null&&!isRecordedTransaction(row,validity)))return false;
+    if(checks.reason){appendRefusal(bytes,copy,checks.reason);return false;}
     if(row.confirmed===null)appendConfirmation(bytes,copy,row,validity,checks);
     return true;
   });
@@ -1346,9 +1355,9 @@ async function releaseContextRows({evidencePath,rows,openHolds,now}){
 // the Agreement's own claim spellings (p.buyer, p.seller), as the addresses
 // and records derived from them do; the seller signs with policy.seller.
 const SETTLEMENT_EVIDENCE_KIND='devnet-settlement-evidence-storage-create';
-// The request the client's payment-evidence adapter sends for the same write. It names the CREATE and a debit in OS and
-// carries none of the display members or the stored text the other kinds add.
-const PAYMENT_EVIDENCE_CREATE_KIND='payment-evidence-storage-create';
+/** The request kind the client's payment-evidence adapter sends for the same write. It names the CREATE and a debit in OS, no block
+ * height, and carries none of the display members or the stored text the other kinds add. */
+export const PAYMENT_EVIDENCE_CREATE_KIND='payment-evidence-storage-create';
 // The only request a retained authorization may hold: payment-phase SettlementEvidence in one of the two payment-evidence
 // shapes, with exactly that shape's members (a delivery-phase one is the artifact-create kind). Values are checked by
 // requestShapeValid.
@@ -1418,9 +1427,9 @@ function admittedJson(text){
 // The request as the packaged wallet shows it, before any member is used:
 // exact members, this seller's wallet and network, and well-typed coordinates.
 // purpose, evidence, sending and debit.note are display text.
-// Only a selected rig CREATE can carry referenceBlock, pinned to the active rig genesis.
+// Only a selected rig CREATE can carry referenceBlock, pinned to the active rig genesis; a payment-evidence request never does.
 function hasRigReference(c){
-  return Number.isSafeInteger(c?.referenceBlock) && c.referenceBlock>=0
+  return c?.kind!==PAYMENT_EVIDENCE_CREATE_KIND && Number.isSafeInteger(c?.referenceBlock) && c.referenceBlock>=0
     && typeof c.chainIdentity==='string' && activeRig()?.chain.genesisHash===c.chainIdentity;
 }
 // With {listing:true} the request is a Listing's, which belongs to no job and names `listing:<listingId>` instead.
@@ -1434,7 +1443,7 @@ function requestShapeValid(request,policy,{listing=false}={}){
     &&typeof c.logicalAddress==='string'&&c.logicalAddress.length>0&&c.logicalAddress.length<=256&&c.programName===c.logicalAddress.replace(/:/g,'%3A')
     &&Number.isSafeInteger(c.nonce)&&c.nonce>=1&&Number.isSafeInteger(c.timestamp)&&c.timestamp>=0
     &&c.network===policy.sourceBinding.network&&c.chainIdentity===policy.sourceBinding.chainIdentity
-    &&(adapter?c.artifactKind==='SettlementEvidence'&&Number.isSafeInteger(c.referenceBlock)&&c.referenceBlock>=0
+    &&(adapter?c.artifactKind==='SettlementEvidence'
       :c.contentHashProfile===CONTENT_HASH_PROFILE&&typeof c.evidence==='string'&&typeof c.sending==='string'&&same(c.networkBinding,policy.sourceBinding));
 }
 
@@ -1618,16 +1627,17 @@ function feeReaders(c,fees,hashBound){
 
 /** The sender debit in OS (declared storage fee plus SDK gas) of a CREATE transaction `content` that is exactly the one the
  * wallet-displayed `request` declares (members, sender, storage address, nonce and timestamp, or with `hashBound` their decimal
- * strings, network, chain, exactCreate data and fees), else null. Never throws. */
+ * strings, network, chain, exactCreate data and fees), else null. A payment evidence's content must name a block height, which its
+ * request does not; a request that names one under a selected rig is matched by exactly that height. Never throws. */
 export function signedContentDebitOs(c,request,{hashBound=false}={}){
   const r=request?.content,fees=declaredFees(r);
   if(fees===null)return null;
   const{postFork,integer,feesMatch}=feeReaders(c,fees,hashBound);
   const reference=hasRigReference(r);
   const hasHeight=c!=null&&Object.hasOwn(c,'reference_block');
-  if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
+  if(r.kind===PAYMENT_EVIDENCE_CREATE_KIND&&!hasHeight)return null;
   if(reference&&(!hasHeight||c.reference_block!==r.referenceBlock))return null;
-  if(Object.hasOwn(r,'referenceBlock')&&r.kind!==PAYMENT_EVIDENCE_CREATE_KIND&&!reference)return null;
+  if(Object.hasOwn(r,'referenceBlock')&&!reference)return null;
   if(hasHeight&&(!Number.isSafeInteger(c.reference_block)||c.reference_block<0))return null;
   if(!exact(c,hasHeight?[...CONFIRMED_CONTENT_KEYS,'reference_block']:CONFIRMED_CONTENT_KEYS)||c.type!=='storageProgram'||!(postFork||c.amount===0)||c.from!==r.wallet||c.from_ed25519_address!==r.wallet
     ||c.to!==r.storageAddress||!integer(c.nonce,r.nonce)||!integer(c.timestamp,r.timestamp)||c.network!==r.network||c.chainIdentity!==r.chainIdentity
@@ -1703,7 +1713,7 @@ const REQUEST_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wall
 
 // The members of the payment-evidence adapter's request content and of its debit (OS strings).
 const PAYMENT_EVIDENCE_CONTENT_KEYS=['kind','action','artifactKind','jobId','owner','wallet','logicalAddress','storageAddress','programName','contentHash','envelopeHash',
-  'exactCreate','nonce','timestamp','referenceBlock','network','chainIdentity','debit'];
+  'exactCreate','nonce','timestamp','network','chainIdentity','debit'];
 const PAYMENT_EVIDENCE_DEBIT_KEYS=['storageFeeOs','gasOs','networkFeeOs','rpcFeeOs','additionalFeeOs','totalOs'];
 
 // Exact pay-dem and delivery SettlementEvidence members, as the packaged wallet admits them.

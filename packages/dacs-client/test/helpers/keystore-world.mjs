@@ -49,11 +49,12 @@ export const knownFixtureAddress = () => fixtureAddress;
 /**
  * A finalized world whose session is composed by openKeystoreWalletSession over `keystorePath`, with a synchronous stop check. Its owner is
  * the exported transport owner over the world's scripted node (`passOwner`), because an effect pass needs a lease the composition's own owner made.
+ * `options` are further options of `finalizedWorld`.
  */
-export async function keystoreWorld(t, keystorePath, input = {}) {
-  const expectedAddress = await addressOfFixture(t), node = scriptedNode();
+export async function keystoreWorld(t, keystorePath, input = {}, options = {}) {
+  const expectedAddress = input.expectedAddress ?? await addressOfFixture(t), node = scriptedNode();
   const passOwner = api.createNodeTransportOwner({ endpoint: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY, fetchImpl: node.fetch });
-  const w = await finalizedWorld(t, { node, input: { owner: passOwner, keystorePath, passphrase: PASSPHRASE, expectedAddress, stopped: () => false, ...input },
+  const w = await finalizedWorld(t, { ...options, node, input: { owner: passOwner, keystorePath, passphrase: PASSPHRASE, expectedAddress, stopped: () => false, ...input },
     compose: options => api.openKeystoreWalletSession(Object.fromEntries(Object.entries(options).filter(([name]) => name !== 'key'))) });
   t.after(() => passOwner.close());
   return Object.assign(w, { passOwner });
@@ -61,7 +62,8 @@ export async function keystoreWorld(t, keystorePath, input = {}) {
 
 /**
  * Counts the key signatures of the session's SDK instance (`inner`, source authentication included) and those made inside its SDK sign (`inSign`).
- * While `held` is a pending promise, an SDK sign that has signed returns only once it resolves.
+ * While `held` is a pending promise, an SDK sign that has signed returns only once it resolves. `atKey()` runs at each key call inside an SDK sign, and
+ * `afterKey()` once it has signed.
  */
 export async function buildCountingSigns(t, w) {
   const { Demos } = await (await import('../../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
@@ -71,20 +73,29 @@ export async function buildCountingSigns(t, w) {
   await w.build();
   const sdkCrypto = Object.getPrototypeOf(instance.crypto), innerSign = sdkCrypto.sign, proto = Object.getPrototypeOf(instance), sign = proto.sign;
   const counts = { inner: 0, inSign: 0 };
-  t.mock.method(sdkCrypto, 'sign', function spyInner(...args) { counts.inner += 1; return Reflect.apply(innerSign, this, args); });
+  let signing = false;
+  t.mock.method(sdkCrypto, 'sign', function spyInner(...args) {
+    counts.inner += 1;
+    if (!signing) return Reflect.apply(innerSign, this, args);
+    counts.atKey?.();
+    const signature = Reflect.apply(innerSign, this, args);
+    counts.afterKey?.();
+    return signature;
+  });
   t.mock.method(proto, 'sign', async function spySign(...args) {
     const before = counts.inner;
-    try { return await Reflect.apply(sign, this, args); } finally { counts.inSign += counts.inner - before; await counts.held; }
+    signing = true;
+    try { return await Reflect.apply(sign, this, args); } finally { signing = false; counts.inSign += counts.inner - before; await counts.held; }
   });
   return counts;
 }
 
-/** Runs `work` in a plain effect pass (passContext(), no job class) on the owner's fence, with the pass fee ceiling `feeCeilingOs`. */
-export async function inPlainPass(w, work, feeCeilingOs = '50000000000') {
+/** Runs `work` in a plain effect pass (passContext(), no job class) on the owner's fence, with the pass fee ceiling `feeCeilingOs` and its `synchronousChecks`. */
+export async function inPlainPass(w, work, feeCeilingOs = '50000000000', synchronousChecks = []) {
   const lease = await w.passOwner.acquireConnectionFence();
   try {
     const handle = w.session.effectPass({ fence: lease, deadline: w.clock.now() + 5000, refreshAuthority: () => {}, finalStop: () => {},
-      synchronousChecks: [], feeCeilingOs, context: passContext() });
+      synchronousChecks, feeCeilingOs, context: passContext() });
     return await w.session.runInEffectPass(handle, work);
   } finally { lease.release(); }
 }

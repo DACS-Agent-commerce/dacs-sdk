@@ -59,6 +59,23 @@ async function assertHeld({ c, tx }, consumedByHash, message, code = 'readback_u
   assert.deepEqual(c.world.sent, { confirms: [], broadcasts: [] }, `${message}: nothing is sent`);
 }
 
+// The member orders the wallet signs its other writes in: a payment it approved, with its members sorted, and a payment evidence.
+const APPROVED_ORDER = ['amount', 'data', 'from', 'nonce', 'timestamp', 'to', 'transaction_fee', 'type', 'from_ed25519_address', 'gcr_edits', 'reference_block'];
+const EVIDENCE_ORDER = ['type', 'from', 'to', 'amount', 'data', 'nonce', 'timestamp', 'transaction_fee', 'network', 'chainIdentity', 'from_ed25519_address', 'gcr_edits', 'reference_block'];
+const inOrder = (order, content) => Object.fromEntries(order.map((member) => [member, content[member]]));
+// Proves the retained write finished by the other transaction, and held while the node shows that one with another receiver, another reference
+// block or none. `kept`: the wallet keeps the other transaction itself.
+async function assertFinishedOnlyByItself(world, kept, message) {
+  const { c, tx, node } = world;
+  if (kept) await keepOwn(world, node.signed());
+  for (const change of [contentChange(() => ({ to: `0x${'6'.repeat(64)}` })), (answer) => ({ ...answer, attrs: { reference_block: 6 } }), (answer) => ({ ...answer, attrs: {} })]) {
+    node.serve = change;
+    await assertHeld(world, node.hash, message);
+  }
+  node.serve = (answer) => answer;
+  await assertReleased(c, tx, node.hash, message);
+}
+
 const WRONG_ANSWERS = {
   'no signature': (answer) => ({ ...answer, signature: null }),
   'a signature without its bytes': (answer) => ({ ...answer, signature: { type: 'ed25519' } }),
@@ -108,6 +125,14 @@ for (const write of Object.keys(WRITES)) {
       const { c, tx, node } = await retained(t, write, { held: prefix });
       await assertReleased(c, tx, node.hash, form);
       assert.deepEqual(node.requests.slice(0, 5), ['identity', 'status other', 'body other', 'block', 'network'], form);
+    }
+  });
+
+  test(`${write} is finished by an approved payment the wallet signed at its number, kept or not, and never by a changed answer about it`, async (t) => {
+    for (const held of [BARE, PREFIXED]) for (const kept of [false, true]) {
+      const world = await retained(t, write, { held }), { node } = world;
+      node.content = inOrder(APPROVED_ORDER, { ...node.content, reference_block: 5 });
+      await assertFinishedOnlyByItself(world, kept, `held '${held}', kept ${kept}`);
     }
   });
 
@@ -246,6 +271,16 @@ test('a storage CREATE is finished by a later storage CREATE of the wallet as a 
     Object.assign(create.data[1], { programName: 'TEST-other', storageAddress: to, metadata: { logicalAddress: 'TEST-other' } });
     node.content = signedCreateContent({ ...create, to }, { referenceBlock: 5, addressLast });
     await assertReleased(c, tx, node.hash, `the address last: ${addressLast}`);
+  }
+});
+
+test('a storage CREATE is finished by a payment evidence the wallet signed at its number, kept or not, and never by a changed answer about it', async (t) => {
+  for (const held of [BARE, PREFIXED]) for (const kept of [false, true]) {
+    const world = await retained(t, 'a storage CREATE', { held }), { c, tx, node } = world, [{ networkBinding: { network, chainIdentity } }] = await rowsOf(c, tx);
+    const create = structuredClone(tx.content), to = `stor-${'5'.repeat(40)}`;
+    Object.assign(create.data[1], { programName: 'TEST-other', storageAddress: to, metadata: { logicalAddress: 'TEST-other' } });
+    node.content = inOrder(EVIDENCE_ORDER, { ...signedCreateContent({ ...create, to }, { referenceBlock: 5 }), network, chainIdentity });
+    await assertFinishedOnlyByItself(world, kept, `held '${held}', kept ${kept}`);
   }
 });
 

@@ -337,7 +337,7 @@ test('paid-approval preparePaidWrite refuses pre-fork, missing, malformed, error
     const w = await denomWorld(t, { networkInfoReply: reply });
     const approval = createPaidApproval({
       session: w.wallet, transport: w.transport, transactionTransport: w.transactionTransport,
-      relayOrigin: ORIGIN, feeCeilingOs: '50000000000', projectPaidWrite, EmbeddedWalletError,
+      relayOrigin: ORIGIN, feeCeilingOs: '50000000000', clock: { now: Date.now }, journal: w.journal, projectPaidWrite, EmbeddedWalletError,
     });
     const view = approval.viewFor(w.journal, (req) => w.wallet.request(req));
     await assert.rejects(

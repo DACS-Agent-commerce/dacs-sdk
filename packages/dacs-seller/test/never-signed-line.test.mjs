@@ -4,7 +4,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -153,6 +155,25 @@ test('a request is saved as asked at most once, under its own open line, and nev
   assert.throws(() => recordWalletAsk(ended), /reservation is unavailable/);
   assert.throws(() => recordWalletAsk(ended), /nothing was signed/);
   assert.equal(await l.text(), before);
+});
+
+test('a line whose key is asked while the next write\'s approval reads the ledger stays open', async (t) => {
+  const l = await ledger(t), policy = l.policy(), request = requestFor({ nonce: NONCE }), { readFile: read } = fs.promises;
+  announceWalletAsk(request);
+  await inOperation(() => policy.prepare(request));
+  const restore = () => { fs.promises.readFile = read; syncBuiltinESMExports(); };
+  t.after(restore);
+  let asked = false;
+  fs.promises.readFile = async (path, ...options) => {
+    const text = await read(path, ...options);
+    if (path === l.path && !asked) asked = recordWalletAsk(request);
+    return text;
+  };
+  syncBuiltinESMExports();
+  await policy.settle(request, 'released', 'replaced');
+  restore();
+  const line = await l.line();
+  assert.deepEqual([asked, line.walletAsked, line.outcome], [true, true, null]);
 });
 
 test('the ledger refuses a wallet-asked line for an unknown, ended, unnamed or retained sign line, a second one and one with other members', async (t) => {

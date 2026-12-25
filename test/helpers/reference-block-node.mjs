@@ -236,6 +236,7 @@ export function createReferenceBlockNode({
               referenceBlockRoom10: { activated: chain.room10 },
             },
             chainId: CHAIN_ID,
+            nodeVersion: { version: '1.0.0-rc.33' },
           }),
       getNetworkParameters: () => ({ networkFee, rpcFee }),
       getLastBlockNumber: () => chain.head,

@@ -937,7 +937,9 @@ function consumerWalletPrelude(app, endpoint = 'https://rpc.example.invalid/') {
   }
   cpSync(new URL('../../../test/helpers/node-transaction-answer.mjs', import.meta.url), join(app, 'node-transaction-answer.mjs'));
   const fixture = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-fixture.mjs', import.meta.url), 'utf8');
-  const scriptedNode = fixture.slice(fixture.indexOf('export function scriptedNode('), fixture.indexOf('export async function world')).replace('export ', '');
+  // Two functions by name: the scripted node and the getNetworkInfo answer it calls.
+  const scriptedNode = [['export function networkInfo(', '/** One answer of the public testnet node'], ['export function scriptedNode(', 'export async function world']]
+    .map(([from, to]) => fixture.slice(fixture.indexOf(from), fixture.indexOf(to)).replace('export ', '')).join('\n');
   const recordedReads = readFileSync(new URL('../../dacs-client/test/helpers/tp1-node-recorded-reads.json', import.meta.url), 'utf8');
   return `import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';

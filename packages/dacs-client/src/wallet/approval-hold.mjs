@@ -24,17 +24,17 @@ function readGeneration(revocationGeneration) {
 /**
  * Returns a frozen hold `{approvalHash, requestText, revision(), release()}` for the exact approved `requestText`, carrying the
  * private `attempt`. It records `revocationGeneration()` once. `revision()` answers `approvalHash` while the hold is `held` or
- * `taken`, `stopped()` answers exactly false, and `revocationGeneration()` still answers the recorded count; otherwise null. It
- * never throws. `release()` ends a hold still `held` and returns `settle(attempt)`'s promise; a repeat returns that same promise,
- * and a hold already `taken` or `ended` without a release resolves a frozen `{ released: false }`. `settle` must never reject, so
- * neither does `release()`.
+ * `taken`, `stopped()` and `expired()` answer exactly false, and `revocationGeneration()` still answers the recorded count; otherwise
+ * null. It never throws. Without `expired` the hold has no time limit. `release()` ends a hold still `held` and returns
+ * `settle(attempt)`'s promise; a repeat returns that same promise, and a hold already `taken` or `ended` without a release resolves a
+ * frozen `{ released: false }`. `settle` must never reject, so neither does `release()`.
  */
-export function createApprovalHold({ requestText, attempt, stopped, revocationGeneration, settle }) {
+export function createApprovalHold({ requestText, attempt, stopped, revocationGeneration, expired = () => false, settle }) {
   const recorded = readGeneration(revocationGeneration), approvalHash = sha256Hex(requestText);
   const entry = { state: 'held', attempt, released: undefined };
   entry.current = () => {
     if (entry.state === 'ended' || recorded === null || readGeneration(revocationGeneration) !== recorded) return false;
-    try { assertNotStoppedNow(stopped); return true; } catch { return false; }
+    try { assertNotStoppedNow(stopped); return expired() === false; } catch { return false; }
   };
   const hold = Object.freeze({ approvalHash, requestText, revision: () => (entry.current() ? approvalHash : null),
     release() {
