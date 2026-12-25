@@ -19,14 +19,14 @@ export const UNSUPPORTED_CAUSE = "unsupported-kind";
 // - PINNED_DIRECTORY_COMMIT: stays all-zero until the external Directory build commit is pinned for the all-consumer join.
 export const PINNED_COUNTS = Object.freeze({
   rules: 34,
-  examples: 376,
+  examples: 379,
   ingressRules: 26,
-  ingressExamples: 274,
+  ingressExamples: 277,
   nonIngressRules: 8,
   nonIngressExamples: 102,
 });
-export const PINNED_MANIFEST_SHA256 = "13512f2ce884f5f265b8de9307d6c2943fc9e355ba8fdce075ff10ceeb087f88";
-export const PINNED_COVERAGE_SHA256 = "095d206a27f740e318dfcf5aacc4c9c7d321922a2fb6ee554dcf9c375eb948d3";
+export const PINNED_MANIFEST_SHA256 = "c80a276e3fc0ec933ef990b68cef9744199d782cb7256747ab1134bf75ff3e66";
+export const PINNED_COVERAGE_SHA256 = "04ee11c7ca8922589ee0f0f3b48249e51b18968ebb623682fc616f5013566aa4";
 export const PINNED_CONTRACT_SHA256 = "886c141eaae661eeedb5d6940ae92c7304e63be5683363e4ca22acc0e6bb4804";
 export const PINNED_DIRECTORY_COMMIT = "0000000000000000000000000000000000000000";
 
@@ -130,6 +130,7 @@ export const NO_CANONICAL_OUTPUT_CASES = Object.freeze({
   "profile.job/paid-finish-paid": "scope decision with no canonical output bytes",
   "profile.job/payment-other-job-proof": "scope decision with no canonical output bytes",
   "profile.job/payment-other-job-started": "scope decision with no canonical output bytes",
+  "profile.job/payment-other-job-started-with-proof": "scope decision with no canonical output bytes",
   "profile.job/proof-short-hash-63": "scope decision with no canonical output bytes",
   "profile.job/proof-without-start": "scope decision with no canonical output bytes",
   "profile.job/seller-new-unpaid-admit": "scope decision with no canonical output bytes",

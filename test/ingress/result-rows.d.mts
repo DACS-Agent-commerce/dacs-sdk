@@ -6,11 +6,11 @@ export const MAX_RESULT_FILE_BYTES: 1048576;
 export const UNSUPPORTED_CAUSE: "unsupported-kind";
 export const PINNED_COUNTS: Readonly<{
   rules: 34;
-  examples: 375;
+  examples: 379;
   ingressRules: 26;
-  ingressExamples: 274;
+  ingressExamples: 277;
   nonIngressRules: 8;
-  nonIngressExamples: 101;
+  nonIngressExamples: 102;
 }>;
 export const PINNED_MANIFEST_SHA256: string;
 export const PINNED_COVERAGE_SHA256: string;

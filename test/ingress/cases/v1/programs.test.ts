@@ -199,7 +199,6 @@ const BUYER = allActors["actor-revised-buyer"]!.claim;
 const SELLER = allActors["actor-revised-seller"]!.claim;
 const DIGEST = "f5bff1c0814027005c0e38ba48546272aa56b2bcd8fedf80ad7f1722bcb9e366";
 const PAID: PaymentRecords = { started: { jobId: JOB_ID }, proof: { jobId: JOB_ID, txHash: "b".repeat(64) } };
-const UNPAID: PaymentRecords = { started: null, proof: null };
 const UNKNOWN_PAY: PaymentRecords = { started: { jobId: JOB_ID }, proof: null };
 
 function expectResultMatch(ex: SharedExample, res: Result<unknown>): void {
@@ -215,25 +214,9 @@ function expectResultMatch(ex: SharedExample, res: Result<unknown>): void {
   }
 }
 
-function makeCaptured(payload: unknown): Captured {
-  const res = capture(enc({ payload }));
-  if (!res.ok) throw new Error(`capture failed: ${res.error.code}`);
-  return res.value;
-}
-
 function savedFrom(profile: Profile, extra: Record<string, unknown> = {}): SavedRequest {
   const bytes = enc(canonicalize({ payload: { jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile, ...extra } }));
   return { bytes, hash: sha256Hex(bytes), policyDigest: DIGEST };
-}
-
-function makeAdmission(role: JobRole, profile: Profile): AdmissionRecord {
-  return {
-    jobId: JOB_ID,
-    role: role === "buyer" ? "seller" : "buyer",
-    party: role === "buyer" ? SELLER : BUYER,
-    pin: { base: profile.base, revision: profile.revision, modules: profile.modules },
-    admittedAt: 1790000000000,
-  };
 }
 
 function nonBytesValue(kind: string, value: unknown): unknown {
@@ -464,23 +447,18 @@ function runProfileRule(ex: SharedExample): void {
     };
   };
   const localObj = inp.local as { profile: Profile; policyDigest: unknown };
-  const localProf = localObj.profile ?? CANDIDATE_PROFILE;
-  const peerObj = inp.peer && typeof inp.peer === "object" ? (inp.peer as Record<string, unknown>) : undefined;
-  const savedObj = inp.saved && typeof inp.saved === "object" ? (inp.saved as Record<string, unknown>) : undefined;
-  const peerSource = peerObj && "rawUtf8Text" in peerObj ? (JSON.parse(peerObj.rawUtf8Text as string) as Record<string, unknown>) : peerObj;
-  const admObj = inp.admission && typeof inp.admission === "object" ? (inp.admission as Record<string, unknown>) : undefined;
-  const role: JobRole = (inp.role as JobRole | undefined) ?? (admObj?.role === "buyer" ? "seller" : "buyer");
+  const role: JobRole = ex.rule === "profile.local" ? "buyer" : (inp.role as JobRole);
   const gateInput: ProfileGateInput = {
     role,
-    jobId: (inp.jobId as string | undefined) ?? (peerSource?.jobId as string | undefined) ?? (savedObj?.jobId as string | undefined) ?? JOB_ID,
-    buyer: (inp.buyer as string | undefined) ?? (peerSource?.buyer as string | undefined) ?? (savedObj?.buyer as string | undefined) ?? BUYER,
-    seller: (inp.seller as string | undefined) ?? (peerSource?.seller as string | undefined) ?? (savedObj?.seller as string | undefined) ?? SELLER,
+    jobId: inp.jobId,
+    buyer: inp.buyer,
+    seller: inp.seller,
     local: localObj,
-    jobSaved: "jobSaved" in inp ? (inp.jobSaved as boolean | undefined) : false,
-    saved: "saved" in inp ? wrapSaved(inp.saved) : null,
-    payment: "payment" in inp ? (inp.payment as PaymentRecords | undefined) : UNPAID,
-    peer: "peer" in inp ? wrapRaw(inp.peer) : makeCaptured({ profile: localProf }),
-    admission: "admission" in inp ? (inp.admission as AdmissionRecord | null | undefined) : makeAdmission(role, localProf),
+    jobSaved: inp.jobSaved as boolean | undefined,
+    saved: wrapSaved(inp.saved),
+    payment: inp.payment as PaymentRecords | undefined,
+    peer: "peer" in inp ? wrapRaw(inp.peer) : undefined,
+    admission: inp.admission as AdmissionRecord | null | undefined,
   };
   const verified = profileGate.verify(gateInput);
   const res = inp.call === "enable" && verified.ok ? profileGate.enable(verified.value) : verified;
@@ -1238,8 +1216,8 @@ describe("shared examples v1 against finished programs", () => {
     }
 
     expect(ran.length + notRun.length).toBe(allExamples.length);
-    // 376 total: 364 run, 12 unrun (11 prompt.approval + credential.requirement/asked-and-too-old)
-    expect(ran.length).toBe(364);
+    // 379 total: 367 run, 12 unrun (11 prompt.approval + credential.requirement/asked-and-too-old)
+    expect(ran.length).toBe(367);
     expect(notRun.length).toBe(12);
     expect(notRun.sort()).toStrictEqual(Object.keys(NON_RUN_REASONS).sort());
     expect(Object.keys(differences).sort()).toStrictEqual(Object.keys(KNOWN_DIFFERENCES).sort());

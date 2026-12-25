@@ -725,8 +725,8 @@ describe("profile gate", () => {
 
   it("matches all shared profile.* examples directly", () => {
     const profileExamples = standIn.examples().filter((e) => e.rule.startsWith("profile."));
-    // 5 profile.act, 21 profile.job, 6 profile.local, 1 profile.parties, 9 profile.peer
-    expect(profileExamples.length).toBe(42);
+    // 5 profile.act, 24 profile.job, 6 profile.local, 1 profile.parties, 9 profile.peer
+    expect(profileExamples.length).toBe(45);
 
     const wrapRaw = (raw: unknown): Captured => {
       const text = raw && typeof raw === "object" && "rawUtf8Text" in raw && typeof raw.rawUtf8Text === "string"
@@ -781,26 +781,18 @@ describe("profile gate", () => {
         continue;
       }
       const localObj = inp.local as { profile: Profile; policyDigest: unknown };
-      const localProf = localObj.profile ?? CANDIDATE_PROFILE;
-      const peerObj = inp.peer && typeof inp.peer === "object" ? (inp.peer as Record<string, unknown>) : undefined;
-      const savedObj = inp.saved && typeof inp.saved === "object" ? (inp.saved as Record<string, unknown>) : undefined;
-      const peerSource = peerObj && "rawUtf8Text" in peerObj ? (JSON.parse(peerObj.rawUtf8Text as string) as Record<string, unknown>) : peerObj;
-      const admObj = inp.admission && typeof inp.admission === "object" ? (inp.admission as Record<string, unknown>) : undefined;
-      const role: JobRole = (inp.role as JobRole | undefined) ?? (admObj?.role === "buyer" ? "seller" : "buyer");
-      const jobId = (inp.jobId as string | undefined) ?? (peerSource?.jobId as string | undefined) ?? (savedObj?.jobId as string | undefined) ?? JOB_ID;
-      const buyer = (inp.buyer as string | undefined) ?? (peerSource?.buyer as string | undefined) ?? (savedObj?.buyer as string | undefined) ?? BUYER;
-      const seller = (inp.seller as string | undefined) ?? (peerSource?.seller as string | undefined) ?? (savedObj?.seller as string | undefined) ?? SELLER;
+      const role: JobRole = ex.rule === "profile.local" ? "buyer" : (inp.role as JobRole);
       const gateInput: ProfileGateInput = {
         role,
-        jobId,
-        buyer,
-        seller,
+        jobId: inp.jobId,
+        buyer: inp.buyer,
+        seller: inp.seller,
         local: localObj,
-        jobSaved: "jobSaved" in inp ? (inp.jobSaved as boolean | undefined) : false,
-        saved: "saved" in inp ? wrapSaved(inp.saved) : null,
-        payment: "payment" in inp ? (inp.payment as PaymentRecords | undefined) : UNPAID,
-        peer: "peer" in inp ? wrapRaw(inp.peer) : envelope(localProf),
-        admission: "admission" in inp ? (inp.admission as AdmissionRecord | null | undefined) : makeAdmission(role, localProf),
+        jobSaved: inp.jobSaved as boolean | undefined,
+        saved: wrapSaved(inp.saved),
+        payment: inp.payment as PaymentRecords | undefined,
+        peer: "peer" in inp ? wrapRaw(inp.peer) : undefined,
+        admission: inp.admission as AdmissionRecord | null | undefined,
       };
       const verified = profileGate.verify(gateInput);
       const res = inp.call === "enable" && verified.ok ? profileGate.enable(verified.value) : verified;

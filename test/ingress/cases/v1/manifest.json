@@ -10,15 +10,15 @@
   },
   "files": {
     "cases.json": {
-      "sha256": "826922922bc1425daa76fb7eb0dab3e6b11dd4288d03059ed52338dbd00b99e0",
-      "bytes": 3485078
+      "sha256": "e1fc4b4dfba18156650416fbfb4e3eae37e1474e61fc8e64366f34d7d411b6c6",
+      "bytes": 3495226
     },
     "stand-in.mjs": {
       "sha256": "450653ad2adbe5fb8c3d961229761e4a940991061f46e530689b1260a8f37c8f",
       "bytes": 10294
     }
   },
-  "count": 376,
+  "count": 379,
   "rules": {
     "account.spelling": {
       "count": 5,
@@ -105,8 +105,8 @@
       "sha256": "6705f285af08070077054654741350424da93fec4395a0054013b929f1318ad3"
     },
     "profile.job": {
-      "count": 21,
-      "sha256": "6fd2880a558926efddeb58450b09c0dcb242a3da7f1e66a0ba7dda4dd597f8a6"
+      "count": 24,
+      "sha256": "166e8eff16b7bb35829f87ebb63dce5fae1cafec53f2bcb725e791adcbb52cbb"
     },
     "profile.local": {
       "count": 6,
@@ -114,11 +114,11 @@
     },
     "profile.parties": {
       "count": 1,
-      "sha256": "a1e2c9c9a8cc4a4fd7dd0f8a1f58dffa51f848d04f1c2923db893736170ad295"
+      "sha256": "0a46fb75e212ef87190d3b51bbfec9811f368dff09690755aa186a1d602e7210"
     },
     "profile.peer": {
       "count": 9,
-      "sha256": "996dc725f9faef427653774b02763370f46e64d60e53688f210019b919806b5f"
+      "sha256": "af00f300d3a4105c8d5bd05aa21c4c7e64d73ed710221137c552c2b1f1fe1e42"
     },
     "prompt.approval": {
       "count": 11,
@@ -157,5 +157,5 @@
       "sha256": "d138c8dc690a9995728f15fbeec840e4c4585939986eb4524f773dbe5281da33"
     }
   },
-  "examplesSha256": "13512f2ce884f5f265b8de9307d6c2943fc9e355ba8fdce075ff10ceeb087f88"
+  "examplesSha256": "c80a276e3fc0ec933ef990b68cef9744199d782cb7256747ab1134bf75ff3e66"
 }

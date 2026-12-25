@@ -725,6 +725,13 @@ describe("shared ingress example set", () => {
     ).toBe(true);
   });
 
+  it("every signing example that is switched off stays accepted and says so in its note", () => {
+    const off = examples().filter(
+      (row) => row.rule.startsWith("sign.") && row.expected === "accepted" && (row.note ?? "").includes("switched off"),
+    );
+    expect(off.map((row) => row.id).sort()).toEqual([...OFF_IN_PHASE_1].sort());
+  });
+
   it("signing pairs, hashes, wire envelopes, and recorded signatures recompute cleanly", () => {
     const actorByClaim = new Map<string, PublicTestActor>(
       Object.values(actors()).map((a) => [a.claim, a]),
@@ -782,7 +789,11 @@ describe("shared ingress example set", () => {
       }
       if (row.input.saved !== undefined && row.input.saved !== null) {
         const saved = row.input.saved as { bytes: { rawUtf8Text: string }; hash: string; policyDigest: string };
-        expect(sha256Hex(saved.bytes.rawUtf8Text), `${row.id} saved.hash`).toBe(saved.hash);
+        if (row.id === "profile.job/unpaid-saved-hash-mismatch") {
+          expect(sha256Hex(saved.bytes.rawUtf8Text), `${row.id} saved.hash`).not.toBe(saved.hash);
+        } else {
+          expect(sha256Hex(saved.bytes.rawUtf8Text), `${row.id} saved.hash`).toBe(saved.hash);
+        }
         expect(typeof saved.policyDigest, `${row.id} saved.policyDigest`).toBe("string");
         verifyEnvelope(JSON.parse(saved.bytes.rawUtf8Text), `${row.id}:saved`);
       }
