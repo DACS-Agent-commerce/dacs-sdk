@@ -28,6 +28,7 @@ interface RuleEntry {
   readonly source: string;
 }
 
+// "accepted" says that the rule gives an answer, and want holds that answer.
 interface SharedExample {
   readonly id: string;
   readonly rule: string;
@@ -643,5 +644,32 @@ describe("shared ingress example set", () => {
     expect(example("sign.value/ecdsa-secp256k1-value-96").expected).toBe("accepted");
     expect(example("sign.value/ecdsa-secp256k1-value-over-96").expected).toBe("refused");
     expect(example("sign.value/sr1-aggregate-long-value").expected).toBe("accepted");
+  });
+
+  it("profile modules spacing and default age setting examples match their rules", () => {
+    const exactModules = '"modules":{"CORE":"0.3","DACS-1":"0.7","DACS-2":"0.6","DACS-3":"0.5","DACS-4":"0.8","DACS-5":"0.5"}';
+    const outerExact = example("profile.peer/noncanonical-outer-exact-modules");
+    const outerExactText = (outerExact.input.peer as { rawUtf8Text: string }).rawUtf8Text;
+    expect(outerExact.expected).toBe("accepted");
+    expect(outerExactText).toContain("\n");
+    expect(outerExactText).toContain(exactModules);
+
+    const spacedModules = example("profile.peer/spaces-inside-modules");
+    const spacedText = (spacedModules.input.peer as { rawUtf8Text: string }).rawUtf8Text;
+    expect(spacedModules.expected).toBe("refused");
+    expect(spacedModules.word).toBe("PROFILE-PEER-UNKNOWN");
+    expect(spacedModules.cause).toBe("unsupported");
+    expect(spacedModules.next).toBe("stop");
+    expect(spacedText).not.toContain(exactModules);
+    expect(spacedText).toContain('"modules": {\n');
+    expect(JSON.parse(spacedText)).toStrictEqual(JSON.parse(outerExactText));
+
+    const ageDefault = example("credential.requirement/age-default");
+    expect(ageDefault.expected).toBe("accepted");
+    expect("setting" in ageDefault.input).toBe(false);
+    expect(ageDefault.input).toStrictEqual({ settingSaved: false });
+    expect(ageDefault.want).toStrictEqual({ domainSec: 7_776_000, leiSec: 7_776_000 });
+    expect(typeof ageDefault.note).toBe("string");
+    expect((ageDefault.note ?? "").length).toBeGreaterThan(0);
   });
 });
