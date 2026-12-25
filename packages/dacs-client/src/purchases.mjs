@@ -324,6 +324,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     SELECT 1 FROM named LEFT JOIN write_coordinates other ON other.operation_id = named.id LEFT JOIN write_coordinates own ON own.operation_id = @id
     WHERE named.id != @id AND (other.operation_id IS NULL OR own.operation_id IS NULL OR (other.network = own.network AND other.expected_nonce = own.expected_nonce
       AND lower(other.from_address) = lower(own.from_address) AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os)) LIMIT 1`);
+  // Whether another operation of this store saved the same transfer: an entry of the wallet's journal that carries it could belong to either.
+  const sameTransferElsewhere = db.prepare(`SELECT 1 FROM write_coordinates own JOIN write_coordinates other ON other.operation_id != own.operation_id
+    AND other.network = own.network AND other.expected_nonce = own.expected_nonce AND lower(other.from_address) = lower(own.from_address)
+    AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os WHERE own.operation_id = ? LIMIT 1`);
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
   function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
@@ -1974,7 +1978,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // A saved pointer with a stored source event is verified as it is. Otherwise the wallet's journal decides: with no saved
   // pointer its issued transfer is attached only where no pointer is recorded (a pointer saved meanwhile wins and is the one
-  // verified); a hash the readback already rejected is never attached again.
+  // verified); a hash the readback already rejected, or a transfer another purchase saved too, is never attached.
   async function recoverFromRecords(operation, coords) {
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
@@ -1982,6 +1986,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
     if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
+    if (sameTransferElsewhere.get(operation.id)) throw recoveryUncertain('another purchase of this wallet saved the same transfer, so the journal does not show whose payment it holds');
     const attached = await attachHashAndVerify(operation, found.hash, RECOVERED_SOURCE, { attachOnly: true });
     return attached ?? verifySettlement(ops.get(operation.accountId, operation.id));
   }
