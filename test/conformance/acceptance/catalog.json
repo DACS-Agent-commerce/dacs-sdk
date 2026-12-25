@@ -57,7 +57,7 @@
   ],
   "rules": [
     {"id":"one-answer","text":"Each purchase saves one credential answer and one version match of its own, and uses a fresh identity challenge. A kept pass within the buyer's limit asks zero credential questions; a failed or unclear answer is read again. Changed input or another job's evidence is refused.","setBy":"project"},
-    {"id":"after-restart","text":"After a restart a saved credential answer is used as it was saved, and nothing is read again. A credential read that was cut off before its answer was saved leaves nothing behind and is made again, because it only reads. A control check whose challenge was sent and whose answer was not saved ends the job unpaid.","setBy":"project"},
+    {"id":"after-restart","text":"After a restart a saved credential answer is used as it was saved, and nothing is read again. A credential read that was cut off before its answer was saved leaves nothing behind and is made again, because it only reads. A challenge that was sent and not answered yet stays open with the same nonce. A control check that was cut off after its nonce was used up ends the job unpaid.","setBy":"project"},
     {"id":"pending-step","text":"After a pause only the pending step resumes, and earlier records are kept.","setBy":"project"},
     {"id":"payment-once","text":"Once a payment may have happened, the funds are held until the evidence is conclusive and nothing is paid again. A proven payment and an unfinished delivery are shown separately.","setBy":"project"},
     {"id":"trust-changed","text":"A changed trust setting stops the job unpaid.","setBy":"project"},
