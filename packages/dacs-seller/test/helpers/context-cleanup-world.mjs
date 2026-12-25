@@ -1,6 +1,6 @@
 // Unshipped test helper: the production seller host whose context request fails during one of its two Vet record CREATEs. The admission
-// row, the wallet-session port and the artifact anchor are the real ones over the scripted node, and each job's buyer is read from its
-// admission row as the CLI's composition reads it.
+// row, the wallet-session port, the artifact anchor and the approval ledger are the real ones over the scripted node, and each job's buyer is
+// read from its admission row as the CLI's composition reads it.
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,11 +12,13 @@ import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 const { createSellerSessionHostWorld } = await import('./seller-session-host-world.mjs');
 const { hostBuyer } = await import('./host-context-client.mjs');
 const { fetchAsHost } = await import('./listener-host.mjs');
+const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
+const { SELLER_APPROVAL_LEDGER_FILE } = await import('../../src/cli/config.mjs');
 
 export const JOB = '01J8N4YV7YVYQ4DB7M8TWWWWWW', NEXT_JOB = '01J8N4YV7YVYQ4DB7M8TXXXXXX';
 /** Another buyer than the one whose request fails. */
 export const nextBuyer = testWallet(41);
-const SWEEP_INTERVAL_MS = 60_000;
+const SWEEP_INTERVAL_MS = 60_000, APPROVAL_MAX_TOTAL_OS = '100000000000';
 // The last statement of a sweep pass: its slot retirement read.
 const SWEEP_END_SQL = /SELECT job FROM \(SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled'/;
 
@@ -37,6 +39,14 @@ function sweepDriver(t) {
   };
 }
 
+// The kit's manual approval over the real ledger in the host's data directory; the operator answers yes to every write.
+function manualApproval(t, dataDirectory) {
+  const manual = createExactOperatorApproval({ maxTotalOs: APPROVAL_MAX_TOTAL_OS, evidencePath: join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), now: () => T0,
+    sellerApproval: { mode: 'manual' }, authorize: async () => true });
+  t.after(() => manual.stop());
+  return { approve: composeSellerApproval({ mode: 'manual', manual }), approvalMode: 'manual' };
+}
+
 /**
  * Starts the host and resolves the world:
  * - `request()`: the test buyer's challenge and context request for `JOB`; `nextPurchase()`: `nextBuyer`'s for `NEXT_JOB`, answering the
@@ -52,7 +62,7 @@ export async function contextCleanupWorld(t) {
   const sweep = sweepDriver(t), files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' };
   let port = null;
   const world = await createSellerSessionHostWorld(t, { files, rowBuyers: [nextBuyer.claim], onPortOpen: (opened) => { port = opened.port; },
-    readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) });
+    approval: (dataDirectory) => manualApproval(t, dataDirectory), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) });
   let host = { url: world.url, close: world.stopHost };
   const { listingPin } = world.driver.http.scopeFor(JOB);
   // Each file is opened with the SQLite library the host opens it with: two libraries in one process do not see each other's file locks.
