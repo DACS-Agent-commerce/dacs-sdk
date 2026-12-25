@@ -308,6 +308,18 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       } else if (row.name === "ancestry-other-chain") {
         const parsed = JSON.parse(blocks[1]!.contentBytes) as { previousHash: string };
         expect(parsed.previousHash).not.toBe(blocks[0]!.hash);
+      } else if (row.name === "ancestry-height-gap-linked-hash") {
+        const parsed = JSON.parse(blocks[3]!.contentBytes) as { previousHash: string; number: number };
+        expect(parsed.previousHash).toBe(blocks[2]!.hash);
+        expect(parsed.number).toBe(blocks[2]!.number + 2);
+        expect(blocks[3]!.number).toBe(blocks[2]!.number + 2);
+        expect(countValidEligibleSigs(blocks[3]!, lists[0]!, true)).toEqual({ valid: 4, invalid: 0, totalEntries: 4 });
+      } else if (row.name === "content-number-all-shifted") {
+        for (let i = 0; i < blocks.length; i += 1) {
+          const parsed = JSON.parse(blocks[i]!.contentBytes) as { number: number };
+          expect(blocks[i]!.number).toBe(parsed.number + 1);
+          expect(sha256(blocks[i]!.contentBytes)).toBe(blocks[i]!.hash);
+        }
       } else if (row.name === "block-tampered-timestamp" || row.name === "block-lone-surrogate") {
         expect(sha256(blocks[3]!.contentBytes)).not.toBe(blocks[3]!.hash);
         if (row.name === "block-lone-surrogate") {
@@ -493,6 +505,15 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
             ),
           );
         }
+      } else if (row.name === "absence-entry-other-tree") {
+        const anchorParsed = JSON.parse(raw.blocks[raw.blocks.length - 1]!.contentBytes) as {
+          native_tables_hashes: { native_storage_programs: string };
+        };
+        const root = anchorParsed.native_tables_hashes.native_storage_programs;
+        expect(raw.entries[0]!.record).toBeNull();
+        expect(raw.entries[0]!.terminal).toEqual({ kind: "empty" });
+        expect(verifySmtEntryWithCrypto(raw.entries[0]!, root)).toBe(false);
+        expect(input.packet.value.status).toBe("absent");
       } else if (row.name === "record-is-deleted-true") {
         expect(raw.entries[0]!.record!.isDeleted).toBe(true);
         const anchorParsed = JSON.parse(raw.blocks[raw.blocks.length - 1]!.contentBytes) as {

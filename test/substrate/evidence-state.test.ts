@@ -306,7 +306,7 @@ describe("evidence state verification", () => {
           return;
         }
         case "recorded": {
-          const result = await runWalk([built.block, built.block], [], { shardSize: 4, commitLock: true });
+          const result = await runWalk(built.blocks, built.validatorLists, { shardSize: 4, commitLock: true });
           expect(result).toEqual(expected);
           return;
         }
@@ -544,5 +544,43 @@ describe("evidence state verification", () => {
   it("runs a real startFor selection from RELEASE_BLOCKS without mocking", () => {
     const started = startFor({ genesisHash: sha256Hex("any-chain") }, { shardSize: 4, commitLock: true }, null);
     expect(started.checkpoint).toBeNull();
+  });
+
+  it("refuses invalid checkedBlocks calls directly", async () => {
+    const chain = buildSignedChain({ blockCount: 6 });
+    expect(await checkedBlocks({ blocks: chain.raw.blocks, validatorLists: chain.raw.validatorLists }, { ...chain.trust, checkpoint: null }))
+      .toEqual({ verdict: "unknown", reason: "proof-unverified" });
+    expect(await checkedBlocks({ blocks: chain.raw.blocks.slice(1), validatorLists: chain.raw.validatorLists }, chain.trust))
+      .toEqual({ verdict: "invalid", reason: "ancestry-broken" });
+    const listA = makeValidators(4);
+    const listB = makeValidators(4);
+    const rotated = buildSignedChain({
+      validators: listA,
+      blockCount: 6,
+      listAt: (i) => (i >= 5 ? listB : listA),
+    });
+    expect(await checkedBlocks({ blocks: rotated.raw.blocks, validatorLists: [rotated.validatorLists[0]!] }, rotated.trust))
+      .toEqual({ verdict: "unknown", reason: "validator-list-changed" });
+  });
+
+  it("refuses bogus terminal kind on empty root, wrong expectedAddress, and 257 siblings in verifyStorageEntry", async () => {
+    const { verifyStorageEntry } = await import("../../src/substrate/evidence/storageProof.js");
+    const addr = `stor-${"1".repeat(40)}`;
+    expect(verifyStorageEntry(
+      { storageAddress: addr, record: null, siblings: [], terminal: { kind: "bogus" } },
+      { storageRoot: "00".repeat(32), expectedAddress: addr },
+    )).toEqual({ status: "invalid" });
+    const chain = buildSignedChain();
+    const entry = chain.raw.entries[0] as { storageAddress: string };
+    const anchor = JSON.parse(chain.raw.blocks[chain.raw.blocks.length - 1]!.contentBytes) as {
+      native_tables_hashes: { native_storage_programs: string };
+    };
+    const root = anchor.native_tables_hashes.native_storage_programs;
+    expect(verifyStorageEntry(entry, { storageRoot: root, expectedAddress: `stor-${"2".repeat(40)}` }))
+      .toEqual({ status: "invalid" });
+    expect(verifyStorageEntry(
+      { ...entry, siblings: Array.from({ length: 257 }, () => "0".repeat(64)) },
+      { storageRoot: root, expectedAddress: entry.storageAddress },
+    )).toEqual({ status: "invalid" });
   });
 });

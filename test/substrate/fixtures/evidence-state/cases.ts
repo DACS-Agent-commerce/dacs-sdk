@@ -18,6 +18,7 @@ import {
   makeTree,
   makeValidator,
   makeValidators,
+  precommitMessage,
   resignBlock,
   sha256Hex,
   signBlockMessage,
@@ -520,6 +521,26 @@ const walkCases: EvidenceStateCase[] = [
       const baseline = buildSignedChain({ validators, blockCount: 6 });
       const fork = buildSignedChain({ validators, blockCount: 6, startTimestampSec: 1_767_226_000 });
       const blocks = [structuredClone(baseline.blocks[0]!), ...structuredClone(fork.blocks.slice(1))];
+      return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
+    },
+  },
+  {
+    name: "ancestry-height-gap-linked-hash",
+    group: 8,
+    kind: "walk",
+    what: "Block height skips by two while previousHash still matches the previous block",
+    change: "shift block numbers at index 3 and later by +1 while preserving previousHash links and signatures",
+    expected: { verdict: "invalid", reason: "ancestry-broken" },
+    source: "block numbers must increase by exactly one per step; DACS-4 FV-6",
+    build: () => {
+      const baseline = buildSignedChain({ blockCount: 6 });
+      const blocks = structuredClone(baseline.blocks);
+      for (let i = 3; i < blocks.length; i += 1) {
+        const parsed = JSON.parse(blocks[i]!.contentBytes) as Record<string, unknown>;
+        parsed.number = (parsed.number as number) + 1;
+        parsed.previousHash = blocks[i - 1]!.hash;
+        blocks[i] = resignBlock({ ...blocks[i]!, number: parsed.number as number }, parsed, baseline.validators, baseline.signing);
+      }
       return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
     },
   },
@@ -1248,6 +1269,42 @@ const stateCases: EvidenceStateCase[] = [
       return { kind: "state", baseline, mutated: asStateInput(copy) };
     },
   },
+  {
+    name: "absence-entry-other-tree",
+    group: 20,
+    kind: "state",
+    what: "Empty absence entry does not fold to the authenticated storage root",
+    change: "replace raw.entries[0] with an empty absence proof and update packet value to absent with matching proofHash",
+    expected: { verdict: "invalid", reason: "evidence-contradictory" },
+    source: "absence proof must fold to the authenticated storage root; CORE 5.1 SR2-4",
+    build: () => {
+      const baseline = buildSignedChain();
+      const item = baseline.tree.items[0]!;
+      const copy = cloneStateCase(baseline);
+      const stateRoot = baseline.input.packet.point!.stateBlock.stateRoot;
+      const entry = {
+        storageAddress: item.storageAddress,
+        record: null,
+        siblings: [] as string[],
+        terminal: { kind: "empty" as const },
+      };
+      (copy.raw.entries as unknown[])[0] = entry;
+      (copy.input.packet as Record<string, unknown>).value = {
+        status: "absent",
+        proofs: [
+          {
+            key: item.storageAddress,
+            logicalAddress: item.logicalAddress,
+            nativeAddress: item.storageAddress,
+            stateRoot,
+            proofKind: "sparse-merkle-empty-address",
+            proofHash: absenceProofHash(stateRoot, item.storageAddress, entry.siblings, entry.terminal),
+          },
+        ],
+      };
+      return { kind: "state", baseline, mutated: asStateInput(copy) };
+    },
+  },
   // Test 21
   {
     name: "record-is-deleted-true",
@@ -1537,6 +1594,34 @@ const stateCases: EvidenceStateCase[] = [
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
       blocks[2] = { ...blocks[2]!, number: blocks[2]!.number + 1 };
+      return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
+    },
+  },
+  {
+    name: "content-number-all-shifted",
+    group: 27,
+    kind: "walk",
+    what: "All outer block numbers are shifted by +1 relative to content.number and re-signed with the shifted number",
+    change: "increment outer number on every block and re-sign with shifted precommit message while keeping contentBytes unchanged",
+    expected: { verdict: "invalid", reason: "ancestry-broken" },
+    source: "outer block number must equal content.number; DACS-4 FV-6",
+    build: () => {
+      const baseline = buildSignedChain({ blockCount: 6 });
+      const blocks = structuredClone(baseline.blocks);
+      for (let i = 0; i < blocks.length; i += 1) {
+        const shiftedNumber = blocks[i]!.number + 1;
+        if (i === 0) {
+          blocks[i] = { ...blocks[i]!, number: shiftedNumber };
+        } else {
+          const round = blocks[i]!.round ?? 1;
+          const signedMessage = precommitMessage(shiftedNumber, round, blocks[i]!.hash, baseline.signing.commitLock);
+          const signatures: Record<string, string> = {};
+          for (const v of baseline.validators) {
+            signatures[v.identity] = signBlockMessage(v, signedMessage);
+          }
+          blocks[i] = { ...blocks[i]!, number: shiftedNumber, round, signedMessage, signatures };
+        }
+      }
       return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
     },
   },
