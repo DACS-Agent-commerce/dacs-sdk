@@ -990,7 +990,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const receiptLimits = dacsProtocol?.nativeAgreementPayment ? receiptLimitsConfig(receiptFeeCeilings, buyerMandateCapOs) : null;
   // Synchronous and read-only: refuses unless this native composition's operation carries a seller receipt bound to its Agreement
   // that covers the Pay debit, its approved price plus `networkFeeOs` (the fee the chain reports now, a non-negative bigint), and
-  // is no more than its price plus both fee ceilings and no more than the mandate cap.
+  // is no more than its price plus both fee ceilings and no more than the mandate cap. Last it checks the time left with the seller, so
+  // that nothing is awaited between that check and the transaction that hands the payment out.
   function assertSellerReceiptReservation(operation, networkFeeOs) {
     if (!receiptLimits || !usesNativeAgreementPayment(operation) || typeof networkFeeOs !== 'bigint' || networkFeeOs < 0n) throw receiptRefusal();
     const p = operation.state?.protocol, priceOs = operation.terms.price?.amountOs;
@@ -998,6 +999,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!receipt || !isOsText(priceOs)) throw receiptRefusal();
     const reservedOs = BigInt(receipt.reservedMaximumOs), price = BigInt(priceOs);
     if (price + networkFeeOs > reservedOs || reservedOs > price + receiptLimits.payFeeOs + receiptLimits.anchorFeeOs || reservedOs > receiptLimits.capOs) throw receiptRefusal();
+    requireOpenSellerSession(operation);
   }
   const anchors = null; // No fixture substrate remains.
   const unavailable = () => new OperationError('dacs_protocol_unavailable', 'source-bound DACS protocol purchases are not configured on this server; nothing was prepared');
@@ -1649,10 +1651,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
   // The seller takes a payment's report only as a new command of its session, so a payment reported after the session's end is paid and not delivered.
+  // The margin holds back an approval and a handoff. A payment that was handed out is held back only by the end of the session itself.
   function requireOpenSellerSession(operation) {
-    const p = operation.state?.protocol;
-    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p, PAYMENT_REPORT_MARGIN_MS))) return;
-    throw new OperationError('session_key_expired', 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.');
+    const p = operation.state?.protocol, handedOut = operation.status === 'payment_handoff';
+    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p, handedOut ? 0 : PAYMENT_REPORT_MARGIN_MS))) return;
+    throw new OperationError('session_key_expired', handedOut
+      ? 'The seller session has ended. This payment was already handed out and may have been sent: do not pay again. Cancelling the purchase ends it only when the wallet\'s records prove that nothing was sent.'
+      : 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.');
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
   // Each wallet message is saved before it is returned, and a repeat or restart returns the saved bytes.

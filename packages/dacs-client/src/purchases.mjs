@@ -768,6 +768,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertNativeAgreement(operation);
     return protocol.withNativePaymentLane(operation, () => prepareHandoffCore({ operationId, token }));
   }
+  // Nothing was handed out: the purchase stays as it is. Only the refusal for time has a text for the buyer.
+  function refusedToHandOut(operation, { code, message }) {
+    ops.record(operation.id, 'handoff_refused', { reason: code });
+    return { operation, payload: null, refused: code, ...(code === 'session_key_expired' ? { refusal: message } : {}) };
+  }
   async function prepareHandoffCore({ operationId, token }) {
     let operation = portalOperation(operationId, token);
     const t = operation.terms;
@@ -803,16 +808,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       await protocolGate(operation, 'handoff');
     } catch (error) {
       if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
-      ops.record(operation.id, 'handoff_refused', { reason: error.code });
-      return { operation, payload: null, refused: error.code, ...(error.code === 'session_key_expired' ? { refusal: error.message } : {}) };
+      return refusedToHandOut(operation, error);
     }
     // The payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
     try {
       protocol.assertSellerReceiptReservation(operation, networkFeeOs);
     } catch (error) {
       if (!(error instanceof OperationError)) throw error;
-      ops.record(operation.id, 'handoff_refused', { reason: error.code });
-      return { operation, payload: null, refused: error.code };
+      return refusedToHandOut(operation, error);
     }
     const nonceFence = await chain.getAddressNonce(t.buyer.wallet);
     const expectedNonce = nonceFence + 1;
@@ -836,8 +839,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
-    let issued = false;
-    const coords = transaction(db, () => {
+    let issued = false, coords;
+    try { coords = transaction(db, () => {
       // A concurrent handoff may have saved first; its coordinates win.
       const existing = coordinates.get(operation.id);
       if (existing) return existing;
@@ -854,7 +857,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const witness = sellerCommitmentWitness(ops.get(operation.accountId, operation.id).state.protocol.commitment);
       ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
       return saved;
-    });
+    }); } catch (error) {
+      if (error?.code !== 'session_key_expired') throw error;
+      return refusedToHandOut(operation, error); // the time ran out during the reads above
+    }
     return { operation: ops.get(operation.accountId, operation.id), payload: issued ? coords.payload : null, expectedNonce,
       ...(issued ? { paymentFeeCeilingOs: limit } : {}) };
   }

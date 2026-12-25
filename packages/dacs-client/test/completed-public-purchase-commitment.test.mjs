@@ -43,7 +43,7 @@ async function refusedRun(w, code, message, inputs = w.inputs) {
   assert.deepEqual(w.events.calls.slice(calls), RECHECK);
 }
 
-const ENDS = String.raw`; its seller session ends at \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
+const ENDS = String.raw`; a payment is possible before \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
 const UNREAD = told('could not be read: the answer is missing or unclear, which is not a refusal by the seller; run again after five minutes');
 
 test("a purchase whose seller stopped at its commitment goes on after restarts with one Agreement, one commitment and one payment", async t => {
@@ -155,7 +155,10 @@ test("the message of a recheck names the seller's last answer by its code and sa
     ['no saved attempt', 'commitment_unverified', UNREAD, p => { p.attempts = []; }],
     ['the end of the session scope', 'session_key_expired', /has ended/, at(end, end + 1, end)],
     ['the end of the session capability', 'session_key_expired', /has ended/, at(end + 1, end, end)],
-    ['just before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 1)],
+    ['one minute before both ends', 'session_key_expired', /has ended for a payment: .* Nothing was paid$/, at(end, end, end - 60000)],
+    ['just more than one minute before both ends', 'commitment_required', told('run again now'), at(end, end, end - 60001)],
+    ['six minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 360000)],
+    ['just more than six minutes before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 360001)],
     ['a suspended purchase', 'invalid_state', /is suspended, so its seller is asked nothing until it is resumed by name$/, p => { p.sellerSuspension = { id: 'TEST' }; }],
   ]) await t.test(name, async () => {
     let rechecked = false;
@@ -192,6 +195,28 @@ test("a purchase that has one minute of its seller session left before its payme
     assert.ok(Date.parse(expiresAt) > state.protocol.sessionCommandCapability.expiresAt, 'the approval is still valid');
     assert.equal(w.db.prepare('SELECT count(*) AS n FROM write_coordinates').get().n, 0, 'no payment is held');
     assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true);
+    await w.nextListing();
+    await drive(w.inputs);
+    assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
+  });
+});
+
+test("a payment that was handed out goes on in the last minute of the seller session, and after its end the wallet is not asked and the buyer is told not to pay again", async t => {
+  for (const [name, wait, payments] of [['in the last minute', 1, 1], ['at the end', 60001, 0]]) await t.test(name, async row => {
+    const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
+    const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(CAPABILITY_MS - 60001); return challenge(...args); }),
+      authorizePaidSend: async (request, ...rest) => { if (request.params[0].content.type === 'native') w.advanceTime(wait); return authorize(request, ...rest); } };
+    if (payments) await drive(inputs);
+    else {
+      await assert.rejects(drive(inputs), { code: 'session_key_expired', message: /may have been sent: do not pay again/ });
+      assert.equal(w.operation().status, 'payment_handoff');
+      await w.reopen();
+      await assert.rejects(drive(w.inputs), { code: 'payment_unresolved', message: /may have been sent, so do not pay again/ });
+    }
+    assert.equal(effects(w).payments, payments);
+    if (payments) return;
+    const { id } = w.operation(), { accountId, purchaseService } = w.inputs;
+    assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true, 'the wallet proves that it signed nothing');
     await w.nextListing();
     await drive(w.inputs);
     assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');

@@ -4,7 +4,7 @@ import { OperationError } from './client-errors.mjs';
 import { refusedWithoutResult, routeEntries } from './dacs/delegated-commands.mjs';
 import { walletLane } from './wallet/wallet-lane.mjs';
 import { deepFreeze } from './util/deep-freeze.mjs';
-import { usesAgreementContext, OFFLINE_AGREEMENT_MODE } from './dacs/protocol-purchases.mjs';
+import { usesAgreementContext, OFFLINE_AGREEMENT_MODE, PAYMENT_REPORT_MARGIN_MS } from './dacs/protocol-purchases.mjs';
 import { normalizeDemosAddress } from './dacs/read-only-address.mjs';
 import { sellerEndpointOrigin } from './dacs/seller-http.mjs';
 import { POSITIVE_OS_AMOUNT } from './public-admission.mjs';
@@ -193,6 +193,9 @@ const lastAttempt = ({ state: { protocol: { attempts = [] } } }) => canonicalize
 
 // Tells why the recheck of `before` left the purchase, now `operation`, without the seller's commitment. Only an answer the purchase
 // saved as the seller's signed one is told as the seller's, by its status and code; any other is unread or unclear, never a refusal.
+// How long the seller may hold a request it did not finish.
+const SELLER_HOLD_MS = 5 * 60 * 1000;
+
 function commitmentMissing(before, operation) {
   const { id, state: { protocol } } = operation, purchase = 'purchase ' + id, last = protocol.attempts?.at(-1);
   if (protocol.sellerSuspension) refuse('invalid_state', purchase + ' is suspended, so its seller is asked nothing until it is resumed by name', last);
@@ -200,10 +203,15 @@ function commitmentMissing(before, operation) {
     refuse('commitment_unverified', 'this run asked the seller of ' + purchase + ' nothing; if its approval was withdrawn, it goes no further', last);
   }
   const end = Math.min(protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability.expiresAt);
-  if (Date.parse(last?.at) >= end) {
+  const asked = Date.parse(last?.at), payBefore = end - PAYMENT_REPORT_MARGIN_MS;
+  if (asked >= end) {
     refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended, so the current purchase approval does not authorize another seller request', last);
   }
-  const again = when => '; run again ' + when + '; its seller session ends at ' + new Date(end).toISOString();
+  if (asked >= payBefore) {
+    refuse('session_key_expired', 'the seller session of ' + purchase + ' has ended for a payment: too little time is left for the seller to take its report. Nothing was paid', last);
+  }
+  // Five minutes are named only when a payment is still possible after them.
+  const again = when => '; run again ' + (when === 'now' || asked + SELLER_HOLD_MS >= payBefore ? 'now' : when) + '; a payment is possible before ' + new Date(payBefore).toISOString();
   const [latest] = last?.step === 'commitment' ? routeEntries(protocol, DACS_SELLER_HTTP_PATHS.commitments) : [];
   const answer = latest?.[1].refusal;
   if (answer) {
@@ -280,7 +288,8 @@ async function settle(session, operation) {
   const verification = result.verification ?? sent?.report.verification;
   if (!verification && result.operation.status === 'settled_verified') return { result: await verify(), sent };
   if (verification?.outcome !== 'verified' && READBACK.includes(result.operation.status)) {
-    refuse('payment_unresolved', 'payment is pending readback', sent?.cause ?? verification);
+    refuse('payment_unresolved', 'payment is pending readback: the payment of purchase ' + operation.id + ' may have been sent, so do not pay again; run again to read it. '
+      + 'Cancelling the purchase ends it only when the wallet\'s records prove that nothing was sent', sent?.cause ?? verification);
   }
   return { result: { operation: result.operation, verification }, sent };
 }

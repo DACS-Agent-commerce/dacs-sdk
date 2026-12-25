@@ -274,7 +274,7 @@ const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800
 };
 test('no payment is approved or handed to the wallet from one minute before the seller session ends though its approval is still valid, and the purchase ends unpaid', async (t) => {
   const TIME_RAN_OUT = 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.';
-  for (const left of [60_000, 1, 0]) for (const when of ['before the approval is asked for', 'after it was signed', 'while the handoff reads the chain']) {
+  for (const left of [60_000, 1, 0]) for (const when of ['before the approval is asked for', 'after it was signed', 'while the handoff reads the chain', 'while the handoff reads the account number']) {
     const why = `${left} ms left ${when}`;
     const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-session-end'), request = { operationId: p.operationId, token: p.token }, end = NOW + 600_000;
     seedSession(w, p, { session: end });
@@ -285,8 +285,9 @@ test('no payment is approved or handed to the wallet from one minute before the 
       assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
     } else {
       w.clock = end - 60_001;
-      const { challengeId, message } = await ask(), signature = w.wallet.signHex(message);
+      const { challengeId, message } = await ask(), signature = w.wallet.signHex(message), value = w.chainNonce;
       if (when === 'after it was signed') w.clock = end - left;
+      else if (when === 'while the handoff reads the account number') Object.defineProperty(w, 'chainNonce', { configurable: true, get() { w.clock = end - left; Object.defineProperty(w, 'chainNonce', { configurable: true, writable: true, value }); return value; } });
       else standIns.commitments.get = (jobId) => { w.clock = end - left; delete standIns.commitments.get; return standIns.commitments.get(jobId); };
       for (const refused of [await w.service.approve({ ...request, challengeId, signature }), await w.service.prepareHandoff(request)]) {
         assert.deepEqual([refused.refused, refused.refusal, refused.payload, w.operation(p).status], ['session_key_expired', TIME_RAN_OUT, null, 'approved'], why);
