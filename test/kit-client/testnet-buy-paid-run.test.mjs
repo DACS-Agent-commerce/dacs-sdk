@@ -62,7 +62,7 @@ test('the fees, gas and storage the buyer really signs over one whole purchase n
   // After the payment the fee is 1 DEM, so the seller can write its own records. It reserves enough for the largest payment.
   const receiptFeeCeilings = { payFeeCeilingOs: '9000000000', anchorFeeCeilingOs: '9000000000' };
   for (const [name, over, code] of [['the payment uses all that is left', null], ['one DEM more before the preview', 'preview', 'write-fee-cap'],
-    ['one DEM more after the approval', 'approval', 'paid_approval_mismatch']]) {
+    ['one DEM more after the approval', 'approval', 'paid_approval_stale']]) {
     await t.test(name, async (t) => {
       const world = await createPaidWorld(t, { seams, receiptFeeCeilings }), limit = 18n * OS_PER_DEM;
       stampBlocks(world);
