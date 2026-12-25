@@ -132,7 +132,7 @@ function refusedBeforeSending(question: unknown, limits: EvidencePolicyLimits): 
     if (!Number.isSafeInteger(maxBlocks) || question.count < 1 || question.count > maxBlocks) {
       return invalid("history-too-long");
     }
-    if (!isNonNegSafeInt(question.from + question.count - 1)) return invalid("input-malformed");
+    if (question.from > Number.MAX_SAFE_INTEGER - (question.count - 1)) return invalid("input-malformed");
     return null;
   }
   if (question.ask === "validators") {
