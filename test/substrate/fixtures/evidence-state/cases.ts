@@ -82,6 +82,7 @@ export type BuiltCase =
       readonly mutatedBlocks: unknown[];
       readonly mutatedValidatorLists: unknown[];
       readonly mutatedSigning?: MutableChain["signing"];
+      readonly mutatedTrust?: MutableChain["trust"];
       readonly extraChecks?: Record<string, unknown>;
     }
   | {
@@ -210,7 +211,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Six signed blocks with commit lock enabled",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 3; rules: Signatures 4; DACS-4 FV-7",
+    source: "precommit message format with and without commit lock; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6, commitLock: true });
       return { kind: "walk", baseline, mutatedBlocks: structuredClone(baseline.blocks), mutatedValidatorLists: structuredClone(baseline.validatorLists) };
@@ -223,7 +224,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Six signed blocks with commit lock disabled (bare hash)",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 3; rules: Signatures 4; DACS-4 FV-7",
+    source: "precommit message format with and without commit lock; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6, commitLock: false });
       return { kind: "walk", baseline, mutatedBlocks: structuredClone(baseline.blocks), mutatedValidatorLists: structuredClone(baseline.validatorLists) };
@@ -237,7 +238,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has an empty signatures object",
     change: "blocks[3].signatures = {}",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 4; refusal row 12; CORE 5.1 SR2-4",
+    source: "missing or empty signatures on non-trusted block; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -252,7 +253,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Last block has an empty signatures object",
     change: "blocks[5].signatures = {}",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 4; refusal row 12; CORE 5.1 SR2-4",
+    source: "missing or empty signatures on non-trusted block; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -267,7 +268,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block omits the signatures member",
     change: "delete blocks[3].signatures",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 4; refusal row 12; CORE 5.1 SR2-4",
+    source: "missing or empty signatures on non-trusted block; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -282,7 +283,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has signedMessage set to null",
     change: "blocks[3].signedMessage = null",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 4; refusal row 12; rules: Signatures 4",
+    source: "commit-lock precommit requires signedMessage and round",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -297,11 +298,27 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has round set to null while commit lock is active",
     change: "blocks[3].round = null",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 4; refusal row 12; rules: Signatures 4",
+    source: "commit-lock precommit requires a round number",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6, commitLock: true });
       const blocks = structuredClone(baseline.blocks);
       blocks[3]!.round = null;
+      return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
+    },
+  },
+  {
+    name: "sig-round-non-positive-commit-lock",
+    group: 4,
+    kind: "walk",
+    what: "Middle block has non-positive round 0 while commit lock is active and signedMessage matches it",
+    change: "resign blocks[3] with round = 0 and matching demos-precommit signedMessage",
+    expected: { verdict: "invalid", reason: "evidence-contradictory" },
+    source: "commit-lock precommit requires a positive integer round; DACS-4 FV-7",
+    build: () => {
+      const baseline = buildSignedChain({ blockCount: 6, commitLock: true });
+      const blocks = structuredClone(baseline.blocks);
+      const parsed = JSON.parse(blocks[3]!.contentBytes) as Record<string, unknown>;
+      blocks[3] = resignBlock(blocks[3]!, parsed, baseline.validators, baseline.signing, 0);
       return { kind: "walk", baseline, mutatedBlocks: blocks, mutatedValidatorLists: structuredClone(baseline.validatorLists) };
     },
   },
@@ -312,7 +329,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Trusted first block carries empty signatures while later blocks are signed",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 4; refusal row 12 (exempts trusted block); DACS-4 FV-6",
+    source: "trusted start block requires no signatures; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -328,7 +345,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has two valid signatures out of four (below quorum of three)",
     change: "keep only 2 signatures on blocks[3]",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 5; refusal row 27; DACS-4 FV-7",
+    source: "valid eligible signer count below quorum; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -344,7 +361,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has two valid signatures and one forged eligible signature",
     change: "corrupt one signature on blocks[3] and drop the fourth",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 5; refusal row 28; DACS-4 FV-7",
+    source: "forged signature of eligible signer below quorum; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -362,7 +379,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block repeats one signer (0x and bare) plus one other signer",
     change: "replace signatures on blocks[3] with signer 0 twice and signer 1 once",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 5; refusal row 27; rules: Signatures 5",
+    source: "each eligible signer counts at most once toward quorum",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -384,7 +401,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block has exactly quorum (three valid signatures out of four)",
     change: "keep 3 valid signatures on blocks[3]",
     expected: { verdict: "accepted" },
-    source: "tests row 5; rules: Signatures 5; DACS-4 FV-7",
+    source: "distinct eligible signers reach quorum; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -400,7 +417,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block signed by two active validators and one stranger",
     change: "replace signatures on blocks[3] with 2 active and 1 non-member key",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 6; refusal row 27; rules: Signatures 2 and 5",
+    source: "only active eligible signers with validAt at or below height count",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const stranger = makeValidator();
@@ -421,7 +438,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block signed by two active validators and one with non-active status",
     change: "keep 3 signers while validator 2 has status '1'",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 6; refusal row 27; rules: Signatures 2 and 5",
+    source: "only active eligible signers with validAt at or below height count",
     build: () => {
       const validators = makeValidators(4);
       validators[2] = makeValidator({ status: "1" });
@@ -443,7 +460,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block signed by two active validators and one with validAt above block height",
     change: "keep 3 signers while validator 2 has validAt above blocks[3].number",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 6; refusal row 27; rules: Signatures 2 and 5",
+    source: "only active eligible signers with validAt at or below height count",
     build: () => {
       const validators = makeValidators(4);
       validators[2] = makeValidator({ validAt: FIXTURE_BASE_HEIGHT + 20 });
@@ -466,7 +483,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Middle block carries the signatures from the next block",
     change: "blocks[3].signatures = blocks[4].signatures",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 7; refusal row 28; DACS-4 FV-7",
+    source: "signature must verify against the signed block itself; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -482,7 +499,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "One middle block is omitted from the walk",
     change: "remove blocks[2] from history",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
-    source: "tests row 8; refusal row 14; DACS-4 FV-6",
+    source: "contiguous block numbers and matching previousHash links; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -497,7 +514,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Blocks after the trusted block belong to another chain",
     change: "replace blocks[1..] with a separately built chain sharing the same validator set",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
-    source: "tests row 8; refusal row 14; DACS-4 FV-6",
+    source: "contiguous block numbers and matching previousHash links; DACS-4 FV-6",
     build: () => {
       const validators = makeValidators(4);
       const baseline = buildSignedChain({ validators, blockCount: 6 });
@@ -514,7 +531,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Timestamp in contentBytes is changed without updating the block hash",
     change: "increment timestamp in blocks[3].contentBytes",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 9; refusal row 8; DACS-4 FV-6",
+    source: "SHA-256 of contentBytes must equal block hash; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -531,7 +548,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "contentBytes contains an unpaired UTF-16 surrogate",
     change: "set lone surrogate in blocks[3].contentBytes",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 9; refusal row 8; DACS-4 FV-6",
+    source: "SHA-256 of contentBytes must equal block hash; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -547,7 +564,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Validator list rotates at block 102 and takes effect at block 103 with both lists supplied",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 10; rules: Signatures 1; DACS-4 FV-7",
+    source: "validator list is taken from the previous block hash; DACS-4 FV-7",
     build: () => {
       const listA = makeValidators(4);
       const listB = makeValidators(4);
@@ -566,7 +583,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Validator list rotates at block 102 but the new list is omitted from validatorLists",
     change: "drop second validator list from validatorLists",
     expected: { verdict: "unknown", reason: "validator-list-changed" },
-    source: "tests row 10; refusal row 16; rules: Signatures 1",
+    source: "every validator list named by a block must be supplied",
     build: () => {
       const listA = makeValidators(4);
       const listB = makeValidators(4);
@@ -590,7 +607,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "New list's validators sign block 102 instead of waiting until block 103",
     change: "replace blocks[2].signatures with signatures from listB",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 10; refusal row 27; rules: Signatures 1",
+    source: "new validator list applies only from the block after naming it",
     build: () => {
       const listA = makeValidators(4);
       const listB = makeValidators(4);
@@ -615,7 +632,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Six active eligible validators with shardSize four",
     change: "eligible validator pool (6) exceeds shardSize (4)",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 11; refusal row 24; CORE 5.1 SR2-4",
+    source: "eligible signer pool must not exceed shardSize; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain({ validatorCount: 4, shardSize: 4, blockCount: 6 });
       const six = makeValidators(6);
@@ -626,6 +643,7 @@ const walkCases: EvidenceStateCase[] = [
         mutatedBlocks: structuredClone(oversize.blocks),
         mutatedValidatorLists: structuredClone(oversize.validatorLists),
         mutatedSigning: { shardSize: 4, commitLock: true },
+        mutatedTrust: structuredClone(oversize.trust),
       };
     },
   },
@@ -637,7 +655,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Recorded public test network block 1 (paired with recorded block 2) lacks content.number, storage root, and validator_set_hash",
     change: null,
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 12; refusal row 10; unsupported-cases note 1",
+    source: "conformance/tp1-node-observations/block1-2026-10-20.json and block2-2026-11-08.json lack required header fields",
     build: () => {
       const block1 = loadRecordedBlock("conformance/tp1-node-observations/block1-2026-10-20.json");
       const block2 = loadRecordedBlock("conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json");
@@ -657,7 +675,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Recorded public test network block 2 (paired with a synthetic block 3) lacks content.number, storage root, and validator_set_hash",
     change: null,
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 12; refusal row 10; unsupported-cases note 1",
+    source: "conformance/tp1-node-observations/block1-2026-10-20.json and block2-2026-11-08.json lack required header fields",
     build: () => {
       const block2 = loadRecordedBlock("conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json");
       const chain = buildSignedChain({ blockCount: 2, startHeight: block2.number, startTimestampSec: 1_792_496_207 });
@@ -682,7 +700,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Longest accepted walk of 256 signed blocks",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 13; limits (maxHistoryBlocks = 256)",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxHistoryBlocks = 256)",
     build: () => {
       const baseline = buildSignedChain({ blockCount: EVIDENCE_HARD_LIMITS.maxHistoryBlocks });
       return { kind: "walk", baseline, mutatedBlocks: structuredClone(baseline.blocks), mutatedValidatorLists: structuredClone(baseline.validatorLists) };
@@ -695,7 +713,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Walk of 257 signed blocks exceeds maxHistoryBlocks",
     change: "append block 257",
     expected: { verdict: "invalid", reason: "history-too-long" },
-    source: "tests row 13; refusal row 4; limits (maxHistoryBlocks = 256)",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxHistoryBlocks = 256)",
     build: () => {
       const validators = makeValidators(4);
       const baseline = buildSignedChain({ validators, blockCount: EVIDENCE_HARD_LIMITS.maxHistoryBlocks + 1 });
@@ -724,7 +742,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Walk whose block contentBytes total exactly 1,048,576 UTF-8 bytes",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 13; limits (maxInputBytes = 1,048,576)",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxInputBytes = 1,048,576)",
     build: () => {
       const baseline = buildSignedChain({
         blockCount: 18,
@@ -740,7 +758,7 @@ const walkCases: EvidenceStateCase[] = [
     what: "Walk whose block contentBytes total 1,048,577 UTF-8 bytes",
     change: "add 1 byte to final block contentBytes padding",
     expected: { verdict: "invalid", reason: "input-too-large" },
-    source: "tests row 13; refusal row 7; limits (maxInputBytes = 1,048,576)",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxInputBytes = 1,048,576)",
     build: () => {
       const baseline = buildSignedChain({
         blockCount: 18,
@@ -757,6 +775,35 @@ const walkCases: EvidenceStateCase[] = [
 ];
 
 const stateCases: EvidenceStateCase[] = [
+  // Account identity reads have no state proof yet
+  {
+    name: "account-identity-unsupported",
+    group: 1,
+    kind: "state",
+    what: "An account-identity state question passes contract form checks but has no supported proof",
+    change: "set expect.kind to account-identity naming the owner account and clear cell programName",
+    expected: { verdict: "unsupported", reason: "unsupported-capability" },
+    source: "account-identity proof root is not defined yet; src/substrate/evidence/contract.ts",
+    build: () => {
+      const baseline = buildSignedChain();
+      const copy = cloneStateCase(baseline);
+      const account = baseline.owner;
+      const expectObj = copy.input.expect as Record<string, unknown>;
+      expectObj.kind = "account-identity";
+      expectObj.logicalAddress = account;
+      expectObj.expectedOwner = account;
+      expectObj.selectedKeys = [account];
+      expectObj.requireInlineValue = true;
+      expectObj.requirePublicVisibility = true;
+      delete expectObj.nativeAddress;
+      delete expectObj.expectedProgramName;
+      const cells = ((copy.input.packet as Record<string, unknown>).value as { cells: Record<string, unknown>[] }).cells;
+      cells[0]!.key = account;
+      cells[0]!.nativeAddress = account;
+      cells[0]!.programName = "";
+      return { kind: "state", baseline, mutated: asStateInput(copy) };
+    },
+  },
   // Test 14
   {
     name: "state-present-record",
@@ -765,7 +812,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Valid signed chain with a proven stored record at the queried address",
     change: null,
     expected: { verdict: "present", effects: BOTH_EFFECTS },
-    source: "tests row 14; refusal table end; CORE 5.1 SR2-4",
+    source: "complete verified state proof yields present or absent; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain();
       return { kind: "state", baseline, mutated: asStateInput(cloneStateCase(baseline)) };
@@ -778,7 +825,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Valid signed chain with a proven empty queried address",
     change: null,
     expected: { verdict: "absent", effects: BOTH_EFFECTS },
-    source: "tests row 14; refusal table end; CORE 5.1 SR2-4",
+    source: "complete verified state proof yields present or absent; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain({ absenceLabel: "empty-slot" });
       return { kind: "state", baseline, mutated: asStateInput(cloneStateCase(baseline)) };
@@ -792,7 +839,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Trusted start holds no checkpoint block",
     change: "trust.checkpoint = null",
     expected: { verdict: "unknown", reason: "proof-unverified" },
-    source: "tests row 15; refusal row 3; DACS-4 FV-6",
+    source: "state check requires a trusted start checkpoint; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -807,7 +854,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Trusted start names another chain genesisHash",
     change: "trust.chain.genesisHash = other genesis",
     expected: { verdict: "invalid", reason: "wrong-chain" },
-    source: "tests row 15; refusal row 2; DACS-4 FV-4",
+    source: "trusted start chain must match requested chain; DACS-4 FV-4",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -822,7 +869,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Walk starts one block after trust.checkpoint with clock floor at the walk's first block",
     change: "trust.checkpoint shifted one block earlier while walk and clock floor start at block 101",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
-    source: "tests row 15; refusal row 22; DACS-4 FV-6",
+    source: "walk must begin at trusted checkpoint height and hash; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const copy = cloneStateCase(baseline);
@@ -852,7 +899,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Walk starts one block after trust.checkpoint with clock floor at trust.checkpoint",
     change: "drop blocks[0] from walk while clock floor stays at blocks[0]",
     expected: { verdict: "unknown", reason: "freshness-unverified" },
-    source: "tests row 15; refusal row 1 (floorOnHistory); DACS-4 FV-8",
+    source: "src/substrate/evidence/contract.ts (floorOnHistory); DACS-4 FV-8",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const copy = cloneStateCase(baseline);
@@ -875,7 +922,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Walk starts at trust.checkpoint while clock floor names a later block on the history",
     change: "set clock.floorHeight and clock.floorHash to history[1] while raw.blocks[0] stays trust.checkpoint",
     expected: { verdict: "unknown", reason: "freshness-unverified" },
-    source: "tests row 15; refusal row 22b; DACS-4 FV-8",
+    source: "clock floor height and hash must match trusted checkpoint; DACS-4 FV-8",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -892,7 +939,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Walk state block is one below raw.asOfBlock",
     change: "raw.asOfBlock += 1",
     expected: { verdict: "unknown", reason: "evidence-unavailable" },
-    source: "tests row 15; refusal row 16b",
+    source: "state block height must equal raw asOfBlock",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -908,7 +955,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Storage entry comes from another Merkle tree root",
     change: "replace raw.entries[0] sibling hash with another tree's sibling",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 16; refusal row 18; CORE 5.1 SR2-4",
+    source: "storage entry must fold to the authenticated storage root; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain();
       const otherTree = makeTree(baseline.owner, [
@@ -928,7 +975,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Storage entry proves another address than expect.selectedKeys",
     change: "replace raw.entries[0] and cell with item-2 while expect asks for item-1",
     expected: { verdict: "invalid", reason: "coverage-mismatch" },
-    source: "tests row 16; refusal row 1 (coverage); CORE 5.1 SR2-5",
+    source: "src/substrate/evidence/contract.ts (key coverage); CORE 5.1 SR2-5",
     build: () => {
       const baseline = buildSignedChain();
       const second = baseline.tree.items[1]!;
@@ -951,7 +998,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet cell owner uses bare 64-hex spelling instead of the raw 0x spelling",
     change: "strip 0x prefix from packet cell.owner",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; CORE 5.1 SR2-5",
+    source: "packet fields must match facts derived from raw proofs; CORE 5.1 SR2-5",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -967,7 +1014,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet cell owner and expect.expectedOwner are both changed to another key",
     change: "set cell.owner and expect.expectedOwner to another account",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; CORE 5.1 SR2-5",
+    source: "packet fields must match facts derived from raw proofs; CORE 5.1 SR2-5",
     build: () => {
       const baseline = buildSignedChain();
       const otherOwner = makeValidator().identity;
@@ -985,7 +1032,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet cell valueHash differs from the proven record dataHash (inline value omitted)",
     change: "change cell.valueHash and omit valueBytes with requireInlineValue false",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; CORE 5.1 SR2-5",
+    source: "packet fields must match facts derived from raw proofs; CORE 5.1 SR2-5",
     build: () => {
       const baseline = buildSignedChain({ requireInlineValue: false });
       const copy = cloneStateCase(baseline);
@@ -1002,7 +1049,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet cell latestMutationTx differs from the proven record",
     change: "set cell.latestMutationTx to another tx hash",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; CORE 5.1 SR2-5",
+    source: "packet fields must match facts derived from raw proofs; CORE 5.1 SR2-5",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1018,7 +1065,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet rosters claim a lower quorumWeight than the signing rules",
     change: "set pinnedRoster.quorumWeight and activeRoster.quorumWeight to 1",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; DACS-4 FV-7",
+    source: "packet quorumWeight must match local signing rules; DACS-4 FV-7",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1038,7 +1085,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet comes from a different valid chain reply sharing the trusted block",
     change: "replace packet.point and packet.validators from a second chain that shares the trusted block",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 17; refusal row 23; CORE 5.1 SR2-4",
+    source: "packet point and validators must match raw block proofs; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain();
       const other = buildSignedChain({
@@ -1064,7 +1111,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet valueBytes holds a different JSON value than the proven dataHash",
     change: "replace cell.valueBytes with different JSON bytes",
     expected: { verdict: "unknown", reason: "evidence-unavailable" },
-    source: "tests row 18; refusal row 1 (ordinary-read hash mismatch)",
+    source: "src/substrate/evidence/contract.ts (ordinary-read valueHash mismatch)",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1080,7 +1127,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Stored value uses NFD characters while packet valueBytes uses composed NFC form",
     change: "replace cell.valueBytes with NFC-normalized equivalent text",
     expected: { verdict: "unknown", reason: "evidence-unavailable" },
-    source: "tests row 18; rules: Binding; refusal row 1 (ordinary-read hash mismatch)",
+    source: "src/substrate/evidence/contract.ts (exact byte binding without Unicode normalization)",
     build: () => {
       const owner = makeValidator().identity;
       const nfdValue = { label: "cafe\u0301" };
@@ -1100,7 +1147,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "State block age is maxAgeMs - 1 millisecond",
     change: null,
     expected: { verdict: "present", effects: BOTH_EFFECTS },
-    source: "tests row 19; DACS-4 FV-8",
+    source: "age measured from verified state block timestamp; DACS-4 FV-8",
     build: () => {
       const baseline = buildSignedChain({ evaluatedAtOffsetMs: FIXTURE_MAX_AGE_MS - 1 });
       return { kind: "state", baseline, mutated: asStateInput(cloneStateCase(baseline)) };
@@ -1113,7 +1160,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "State block age equals maxAgeMs exactly",
     change: "clock.evaluatedAtMs = stateBlock.timestampMs + maxAgeMs",
     expected: { verdict: "invalid", reason: "evidence-too-old" },
-    source: "tests row 19; refusal row 1 (age limit); DACS-4 FV-8",
+    source: "src/substrate/evidence/contract.ts (effectiveAgeMs >= maxAgeMs); DACS-4 FV-8",
     build: () => {
       const baseline = buildSignedChain({ evaluatedAtOffsetMs: FIXTURE_MAX_AGE_MS - 1 });
       const copy = cloneStateCase(baseline);
@@ -1129,7 +1176,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Checked block is past maxAgeMs while packet claims a newer timestampMs",
     change: "advance packet stateBlock/history timestamps so packet passes age check while raw stays old",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 19; refusal row 23; DACS-4 FV-8",
+    source: "packet block timestamp must match verified block content; DACS-4 FV-8",
     build: () => {
       const baseline = buildSignedChain({ evaluatedAtOffsetMs: FIXTURE_MAX_AGE_MS + 10_000 });
       const copy = cloneStateCase(baseline);
@@ -1149,7 +1196,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Raw block timestamp is encoded in milliseconds instead of seconds",
     change: "multiply block timestamp by 1000 and resign blocks",
     expected: { verdict: "invalid", reason: "evidence-future-skew" },
-    source: "tests row 19; rules: Facts (timestampMs); DACS-4 FV-8",
+    source: "block content timestamps are seconds multiplied by 1,000; DACS-4 FV-8",
     build: () => {
       const validators = makeValidators(4);
       const baseline = buildSignedChain({ validators, timestampUnit: "seconds" });
@@ -1173,7 +1220,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Present storage entry has its record replaced with null while terminal leaf names the same key",
     change: "set raw.entries[0].record = null and switch packet value to absent",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 20; refusal row 18",
+    source: "absence proof terminal leaf must name a different key",
     build: () => {
       const baseline = buildSignedChain();
       const item = baseline.tree.items[0]!;
@@ -1209,7 +1256,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Proven storage record has isDeleted set to true",
     change: "rebuild tree with isDeleted: true on item-1",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 21; refusal row 19",
+    source: "present storage record must carry isDeleted: false",
     build: () => {
       const validators = makeValidators(4);
       const owner = validators[0]!.identity;
@@ -1229,7 +1276,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Proven storage record omits the isDeleted member",
     change: "rebuild tree with isDeleted omitted on item-1",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 21; refusal row 19",
+    source: "present storage record must carry isDeleted: false",
     build: () => {
       const validators = makeValidators(4);
       const owner = validators[0]!.identity;
@@ -1250,7 +1297,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Proven storage record has encoding set to binary",
     change: "rebuild tree with encoding: 'binary' on item-1",
     expected: { verdict: "unsupported", reason: "unsupported-capability" },
-    source: "tests row 22; refusal row 20",
+    source: "non-JSON storage record encoding is unsupported",
     build: () => {
       const validators = makeValidators(4);
       const owner = validators[0]!.identity;
@@ -1271,7 +1318,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Two queried addresses where one holds a record and one is empty",
     change: "add both addresses to expect and packet.value.cells and an absence entry for the second address to raw.entries",
     expected: { verdict: "invalid", reason: "coverage-mismatch" },
-    source: "tests row 23; refusal row 21",
+    source: "storage entries must be all present or all absent",
     build: () => {
       const baseline = buildSignedChain();
       const secondAddr = storageAddressFor("empty-slot");
@@ -1302,7 +1349,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Validator row carries a 100,000-level nested array",
     change: "set validatorLists[0][0].stake to 100,000-deep nested array",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 24; refusal row 15",
+    source: "validator row must hold the four expected primitive fields",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1324,7 +1371,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Storage record carries a 100,000-level nested array",
     change: "set raw.entries[0].record.extra to 100,000-deep nested array",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "tests row 24; refusal row 18",
+    source: "storage record must match its canonical JSON proof hash",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1347,7 +1394,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Runtime lacks crypto.subtle",
     change: "globalThis.crypto.subtle is undefined",
     expected: { verdict: "unsupported", reason: "unsupported-capability" },
-    source: "tests row 25; refusal row 26",
+    source: "missing or unsupported crypto.subtle Ed25519 verification",
     build: () => ({ kind: "machine", baseline: buildSignedChain(), fault: "subtle-missing" }),
   },
   {
@@ -1357,7 +1404,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "subtle.importKey rejects with NotSupportedError",
     change: "subtle.importKey rejects with DOMException NotSupportedError",
     expected: { verdict: "unsupported", reason: "unsupported-capability" },
-    source: "tests row 25; refusal row 26",
+    source: "missing or unsupported crypto.subtle Ed25519 verification",
     build: () => ({ kind: "machine", baseline: buildSignedChain(), fault: "import-key-not-supported" }),
   },
   // Test 26
@@ -1368,7 +1415,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Complete native write transaction equals maxEncodedWriteBytes with metadata included",
     change: null,
     expected: { status: "within-limit" },
-    source: "tests row 26; rules: Size of a write",
+    source: "write capacity check measures full serialized transaction bytes",
     build: () => {
       const tx = { name: "p", value: { ok: true }, metadata: { tag: "alpha" }, acl: "public" };
       return { kind: "write-capacity", tx, maxEncodedWriteBytes: Buffer.byteLength(JSON.stringify(tx), "utf8") };
@@ -1381,7 +1428,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Complete native write transaction is one byte above maxEncodedWriteBytes",
     change: "maxEncodedWriteBytes set to encoded length minus 1",
     expected: { status: "invalid", reason: "write-limit-exceeded" },
-    source: "tests row 26; rules: Size of a write",
+    source: "write capacity check measures full serialized transaction bytes",
     build: () => {
       const tx = { name: "p", value: { ok: true }, metadata: { tag: "alpha" }, acl: "public" };
       return { kind: "write-capacity", tx, maxEncodedWriteBytes: Buffer.byteLength(JSON.stringify(tx), "utf8") - 1 };
@@ -1394,7 +1441,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "maxEncodedWriteBytes is undefined because no node limit is confirmed",
     change: "maxEncodedWriteBytes = undefined",
     expected: { status: "unsupported", reason: "unsupported-capability" },
-    source: "tests row 26; rules: Size of a write",
+    source: "write capacity check measures full serialized transaction bytes",
     build: () => ({
       kind: "write-capacity",
       tx: { name: "p", value: { ok: true } },
@@ -1408,7 +1455,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Write transaction contains a circular object reference",
     change: "tx.self = tx",
     expected: { status: "invalid", reason: "input-malformed" },
-    source: "tests row 26; rules: Size of a write",
+    source: "write capacity check measures full serialized transaction bytes",
     build: () => {
       const tx: Record<string, unknown> = { name: "p" };
       tx.self = tx;
@@ -1423,7 +1470,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Only one block supplied (fewer than STATE_COMMIT_OFFSET_BLOCKS + 1)",
     change: "keep only blocks[0]",
     expected: { verdict: "unknown", reason: "evidence-unavailable" },
-    source: "tests row 27; refusal row 5",
+    source: "walk must include at least STATE_COMMIT_OFFSET_BLOCKS + 1 blocks",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       return { kind: "walk", baseline, mutatedBlocks: [structuredClone(baseline.blocks[0]!)], mutatedValidatorLists: structuredClone(baseline.validatorLists) };
@@ -1436,7 +1483,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block carries a non-string contentBytes value",
     change: "blocks[2].contentBytes = 123",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 6",
+    source: "block entry must carry valid number, hash, and contentBytes",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks: unknown[] = structuredClone(baseline.blocks);
@@ -1451,7 +1498,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Single block contentBytes is 65,537 UTF-8 bytes",
     change: "pad blocks[2].contentBytes to 65,537 bytes and resign",
     expected: { verdict: "invalid", reason: "input-too-large" },
-    source: "tests row 27; refusal row 7; limits",
+    source: "per-block contentBytes limit is 65,536 bytes",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1469,7 +1516,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "contentBytes hashes to block.hash but parses as a JSON array instead of an object",
     change: "set blocks[2].contentBytes to '[1,2,3]' with matching hash",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 9",
+    source: "block contentBytes must parse to a JSON object",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1485,7 +1532,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Outer block.number differs from content.number while contentBytes hash and chain links match",
     change: "set outer blocks[2].number = blocks[2].number + 1 without changing contentBytes",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
-    source: "tests row 27; refusal row 11; DACS-4 FV-6",
+    source: "outer block number must equal content.number; DACS-4 FV-6",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1500,7 +1547,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Signature entry is not 128 hex characters",
     change: "set one signature on blocks[2] to 'not-hex'",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 13",
+    source: "block signatures must be 128-hex strings",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1516,7 +1563,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block contains 257 signature entries",
     change: "add 253 extra synthetic signature entries to blocks[2]",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 13; limits",
+    source: "per-block signature entry limit is 256",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1536,7 +1583,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "18 validator lists supplied (above maxRosterTransitions + 1)",
     change: "append 17 extra validator lists",
     expected: { verdict: "invalid", reason: "input-too-large" },
-    source: "tests row 27; refusal row 15; limits",
+    source: "validator list count (17) and row count (256) limits",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const lists: FixtureValidatorRow[][] = structuredClone(baseline.validatorLists);
@@ -1553,7 +1600,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Validator row is missing the validAt member",
     change: "delete validAt from validatorLists[0][0]",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 15",
+    source: "validator row must hold the four expected fields (identity, stake, status, validAt)",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const lists = structuredClone(baseline.validatorLists) as unknown as Record<string, unknown>[][];
@@ -1568,7 +1615,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Validator list contains 257 rows",
     change: "append 253 rows to validatorLists[0]",
     expected: { verdict: "invalid", reason: "input-malformed" },
-    source: "tests row 27; refusal row 15; limits",
+    source: "validator list count (17) and row count (256) limits",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const lists = structuredClone(baseline.validatorLists);
@@ -1585,7 +1632,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "raw.entries is empty",
     change: "raw.entries = []",
     expected: { verdict: "unknown", reason: "evidence-unavailable" },
-    source: "tests row 27; refusal row 17",
+    source: "raw entries must be non-empty",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1600,7 +1647,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "raw.entries contains 65 entries (above maxSelectedKeys = 64)",
     change: "repeat raw.entries[0] to 65 entries",
     expected: { verdict: "invalid", reason: "input-too-large" },
-    source: "tests row 27; refusal row 17; limits",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxSelectedKeys = 64)",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -1617,7 +1664,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Second walk of six blocks starts at the last checked block of the first walk",
     change: null,
     expected: { verdict: "present", effects: BOTH_EFFECTS },
-    source: "tests row 28; rules: More than one walk; DACS-4 FV-6",
+    source: "chained walk starts at previous walk last checked block; DACS-4 FV-6",
     build: () => {
       const validators = makeValidators(4);
       const owner = validators[0]!.identity;
@@ -1647,7 +1694,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Second walk starts one block after the first walk's last checked block",
     change: "trust.checkpoint set to blocks[5] while second walk starts at blocks[6]",
     expected: { verdict: "invalid", reason: "ancestry-broken" },
-    source: "tests row 28; refusal row 22; DACS-4 FV-6",
+    source: "chained walk must start at trusted checkpoint; DACS-4 FV-6",
     build: () => {
       const validators = makeValidators(4);
       const owner = validators[0]!.identity;
@@ -1678,7 +1725,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block ordered_transactions holds two lowercase 64-hex hashes in order",
     change: null,
     expected: { verdict: "accepted" },
-    source: "tests row 29; rules: Walk",
+    source: "block fields and ordered_transactions are read strictly from contentBytes",
     build: () => {
       const baseline = buildSignedChain({
         blockCount: 6,
@@ -1700,7 +1747,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block contentBytes omits ordered_transactions (checked block reports transactions: null)",
     change: "delete ordered_transactions from blocks[3].contentBytes, resign, and relink later blocks",
     expected: { verdict: "accepted" },
-    source: "tests row 29; exact types (CheckedBlock.transactions)",
+    source: "ordered_transactions must be an array of 64-hex hashes or null",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1724,7 +1771,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block ordered_transactions contains a word that is not 64 hex digits (transactions: null)",
     change: "set ordered_transactions to ['not-a-hash'] on blocks[3], resign, and relink later blocks",
     expected: { verdict: "accepted" },
-    source: "tests row 29; exact types (CheckedBlock.transactions)",
+    source: "ordered_transactions must be an array of 64-hex hashes or null",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks = structuredClone(baseline.blocks);
@@ -1748,7 +1795,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Outer block carries conflicting previousHash, transactions, timestamp, and validator_set_hash beside contentBytes",
     change: "attach conflicting outer fields on blocks[3] without changing contentBytes",
     expected: { verdict: "accepted" },
-    source: "tests row 29; rules: Walk",
+    source: "block fields and ordered_transactions are read strictly from contentBytes",
     build: () => {
       const baseline = buildSignedChain({ blockCount: 6 });
       const blocks: unknown[] = structuredClone(baseline.blocks);
@@ -1774,7 +1821,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Record metadataHash equals sha256('null'), so metadataHash is omitted from derived facts",
     change: null,
     expected: { verdict: "present", effects: BOTH_EFFECTS },
-    source: "tests row 30; rules: Facts (metadataHash)",
+    source: "metadataHash equal to sha256(null) is omitted from derived facts",
     build: () => {
       const baseline = buildSignedChain();
       return {
@@ -1792,7 +1839,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Record metadataHash commits a metadata object, so metadataHash is kept in derived facts",
     change: null,
     expected: { verdict: "present", effects: BOTH_EFFECTS },
-    source: "tests row 30; rules: Facts (metadataHash)",
+    source: "metadataHash equal to sha256(null) is omitted from derived facts",
     build: () => {
       const owner = makeValidator().identity;
       const tree = makeTree(owner, [{ label: "meta-item", value: { ok: true }, metadata: { note: "x" } }]);
@@ -1813,7 +1860,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Own last checked block is above the release block",
     change: null,
     expected: { selectedStart: "own" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => {
       const genesisHash = sha256Hex("chain-a");
       return {
@@ -1831,7 +1878,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Own last checked block equals the release block height",
     change: null,
     expected: { selectedStart: "release" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => {
       const genesisHash = sha256Hex("chain-a");
       return {
@@ -1849,7 +1896,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Own last checked block is below the release block",
     change: null,
     expected: { selectedStart: "release" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => {
       const genesisHash = sha256Hex("chain-a");
       return {
@@ -1867,7 +1914,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "No own last checked block exists; release block covers this chain",
     change: null,
     expected: { selectedStart: "release" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => {
       const genesisHash = sha256Hex("chain-a");
       return {
@@ -1885,7 +1932,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Release block list names only another chain and own block is null",
     change: null,
     expected: { selectedStart: "null" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => ({
       kind: "start",
       chainGenesis: sha256Hex("chain-a"),
@@ -1900,7 +1947,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Neither a release block nor an own block exists for this chain",
     change: null,
     expected: { selectedStart: "null" },
-    source: "tests row 31; rules: Which block is trusted first",
+    source: "start block selects the higher of own saved block and release block",
     build: () => ({
       kind: "start",
       chainGenesis: sha256Hex("chain-a"),
@@ -1915,7 +1962,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Three walks of six blocks stop after the second save and resume from the saved block",
     change: null,
     expected: { resumedAtHeight: "saved-second-walk" },
-    source: "tests row 32; rules: Catching up",
+    source: "background catch-up saves after each walk and resumes from saved block",
     build: () => ({ kind: "catch-up", walkLength: 6, totalWalks: 3, stopAfterSaveCount: 2 }),
   },
   {
@@ -1925,7 +1972,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Store refuses a save whose block height is below the saved height",
     change: "candidate height 199 < stored height 200",
     expected: { storeOutcome: "refused" },
-    source: "tests row 33; rules: Catching up",
+    source: "saved start block height only increases",
     build: () => ({
       kind: "store",
       current: { height: 200, hash: sha256Hex("saved-200") },
@@ -1940,7 +1987,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block named in a seller document never updates the saved start block",
     change: "external seller document names height 500",
     expected: { storeOutcome: "ignored" },
-    source: "tests row 33; rules: Which block is trusted first",
+    source: "external messages never set the trusted start block",
     build: () => ({
       kind: "store",
       current: { height: 200, hash: sha256Hex("saved-200") },
@@ -1955,7 +2002,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block named in a Directory answer never updates the saved start block",
     change: "external Directory answer names height 500",
     expected: { storeOutcome: "ignored" },
-    source: "tests row 33; rules: Which block is trusted first",
+    source: "external messages never set the trusted start block",
     build: () => ({
       kind: "store",
       current: { height: 200, hash: sha256Hex("saved-200") },
@@ -1970,7 +2017,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Block named in a node reply never updates the saved start block",
     change: "external node reply names height 500",
     expected: { storeOutcome: "ignored" },
-    source: "tests row 33; rules: Which block is trusted first",
+    source: "external messages never set the trusted start block",
     build: () => ({
       kind: "store",
       current: { height: 200, hash: sha256Hex("saved-200") },
@@ -1985,7 +2032,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Purchase caller stops after 40 walks of 256 blocks when start is 11,000 blocks back",
     change: "maxWalks = 40 over 11,000-block gap",
     expected: { catchUpStopped: "unknown", reason: "evidence-unavailable", maxWalks: 40 },
-    source: "tests row 34; rules: While a purchase waits",
+    source: "src/substrate/evidence/types.ts (EVIDENCE_HARD_LIMITS.maxHistoryWalks = 40)",
     build: () => ({
       kind: "catch-up",
       walkLength: EVIDENCE_HARD_LIMITS.maxHistoryBlocks,
@@ -2003,7 +2050,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet transitions claim a different atHeight than the intermediate history headers",
     change: "shift transitions[0].atHeight from 102 to 103 while raw and history rotate at 102 and 104",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "review note: intermediate validatorSetHash against transitions; refusal row 23; rules: Facts (transitions)",
+    source: "packet transitions must match validator_set_hash changes across history",
     build: () => {
       const listA = makeValidators(4);
       const listB = makeValidators(4);
@@ -2028,7 +2075,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "History rotates A -> B -> A while packet omits both transitions (pinnedRoster equals activeRoster)",
     change: "clear packet.validators.transitions while history rotates at blocks 102 and 104",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "review note: intermediate validatorSetHash against transitions; refusal row 23; rules: Facts (transitions)",
+    source: "packet transitions must match validator_set_hash changes across history",
     build: () => {
       const listA = makeValidators(4);
       const listB = makeValidators(4);
@@ -2049,7 +2096,7 @@ const stateCases: EvidenceStateCase[] = [
     what: "Packet rosters keep distinct member ids while copying member 0's publicKey onto member 1",
     change: "duplicate publicKey across two distinct ids in packet pinnedRoster and activeRoster",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
-    source: "review note: duplicate member publicKey across distinct ids; refusal row 23",
+    source: "packet roster members must not duplicate public keys across distinct ids",
     build: () => {
       const baseline = buildSignedChain();
       const copy = cloneStateCase(baseline);
@@ -2093,6 +2140,10 @@ const stateCases: EvidenceStateCase[] = [
         baseline,
         mutatedBlocks: blocks,
         mutatedValidatorLists: [duplicateRows],
+        mutatedTrust: {
+          ...structuredClone(baseline.trust),
+          checkpoint: { height: blocks[0]!.number, hash: blocks[0]!.hash },
+        },
         extraChecks: { duplicateIdentity: validators[0]!.identity },
       };
     },

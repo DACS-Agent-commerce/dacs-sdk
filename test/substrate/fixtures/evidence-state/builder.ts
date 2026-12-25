@@ -289,6 +289,10 @@ export function storageAddressFor(label: string): string {
   return `stor-${sha256Hex(`fixture-storage:${label}`).slice(0, 40)}`;
 }
 
+/**
+ * Provisional absence proofHash encoding: SHA-256 of canonical JSON [stateRoot, storageAddress, siblings, terminal].
+ * This layout is a guess and is not yet confirmed by a node recording.
+ */
 export function absenceProofHash(
   stateRoot: string,
   storageAddress: string,

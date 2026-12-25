@@ -253,6 +253,12 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       assertValidChainWithNodeCrypto(built.baseline);
       const blocks = built.mutatedBlocks as FixtureBlock[];
       const lists = built.mutatedValidatorLists as FixtureValidatorRow[][];
+      if (blocks[0] !== undefined && blocks[0].hash !== built.baseline.blocks[0]!.hash) {
+        expect(built.mutatedTrust?.checkpoint).toEqual({
+          height: blocks[0].number,
+          hash: blocks[0].hash,
+        });
+      }
       if (row.change === null) {
         if (row.name === "walk-max-1mib-bytes") {
           const total = blocks.reduce((sum, b) => sum + Buffer.byteLength(b.contentBytes, "utf8"), 0);
@@ -279,6 +285,11 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       else if (row.name === "sig-member-missing") expect("signatures" in blocks[3]!).toBe(false);
       else if (row.name === "sig-signed-message-null") expect(blocks[3]!.signedMessage).toBeNull();
       else if (row.name === "sig-round-null-commit-lock") expect(blocks[3]!.round).toBeNull();
+      else if (row.name === "sig-round-non-positive-commit-lock") {
+        expect(blocks[3]!.round).toBe(0);
+        expect(blocks[3]!.signedMessage).toBe(`demos-precommit:${blocks[3]!.number}:0:${blocks[3]!.hash}`);
+        expect(countValidEligibleSigs(blocks[3]!, lists[0]!, true)).toEqual({ valid: 4, invalid: 0, totalEntries: 4 });
+      }
       else if (row.name === "quorum-two-good-of-four") {
         expect(countValidEligibleSigs(blocks[3]!, lists[0]!, true)).toEqual({ valid: 2, invalid: 0, totalEntries: 2 });
       } else if (row.name === "quorum-two-good-one-forged") {
@@ -401,7 +412,15 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
         return;
       }
 
-      if (row.name === "start-no-checkpoint") expect(trust.checkpoint).toBeNull();
+      if (row.name === "account-identity-unsupported") {
+        expect(input.expect.kind).toBe("account-identity");
+        expect(input.expect.logicalAddress).toBe(input.expect.expectedOwner);
+        expect(input.expect.selectedKeys).toEqual([input.expect.expectedOwner]);
+        expect(input.packet.value.status).toBe("present");
+        if (input.packet.value.status === "present") {
+          expect(input.packet.value.cells[0]!.programName).toBe("");
+        }
+      } else if (row.name === "start-no-checkpoint") expect(trust.checkpoint).toBeNull();
       else if (row.name === "start-other-chain") expect(trust.chain.genesisHash).not.toBe(input.expect.chain.genesisHash);
       else if (row.name === "start-walk-late-floor-first") {
         expect(raw.blocks[0]!.number).toBe(trust.checkpoint!.height + 1);
@@ -568,6 +587,7 @@ describe("evidence state case table and fixture builder", () => {
       names.add(row.name);
       expect(row.what.length).toBeGreaterThan(0);
       expect(row.source.length).toBeGreaterThan(0);
+      expect(/tests row|refusal row|refusal table|review note|unsupported-cases|exact types|rules:/i.test(row.source)).toBe(false);
       if (row.expected === null) {
         expect(row.openNote && row.openNote.length > 0).toBe(true);
       }
