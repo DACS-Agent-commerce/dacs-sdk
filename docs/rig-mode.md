@@ -139,7 +139,7 @@ With a profile, use a seller enrollment file from `make-enrollment.mjs`, a purch
 - The profile is checked again directly before each signature and each send. When it has ended or another one is active, the key is not used and nothing is sent.
 - The fee ceilings, the spending limit and the approval of each exact request are the same as on the public testnet.
 
-A signed transaction names a block of its network, its reference block. No request and no approval names one, under a profile as without: the Demos SDK reads the node's height while it signs. A keystore wallet then refuses to use its key when that block is too far behind the node, and the node's confirmation must carry the signed block.
+A signed transaction names a block of its network, its reference block. No request and no approval names one, under a profile as without: the Demos SDK reads the node's height while it signs. A keystore wallet then refuses to use its key when that block is too far behind the node, and the node's confirmation must carry the signed block. The seller's ordinary CREATEs (Listing, Vet, Commitment and Deliverable) skip that comparison at the key; the node refuses one whose block is too old, and nothing is sent.
 
 ## Running the rig tests
 

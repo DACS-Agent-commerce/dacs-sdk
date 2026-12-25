@@ -152,7 +152,9 @@ async function paidStep(work) {
  * content into a one-use permit on the same view, and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
  * outcome. The pass refreshes the TP-1 binding, stops on approval.stopped and has a deadline `now() + 10_000`. An optional
  * `approval.synchronousChecks` array gives the pass its synchronous checks: each runs in the same turn as the signature and as
- * each later request, gets `{ phase }`, and must throw to refuse.
+ * each later request, and must throw to refuse; what it returns is ignored. It gets `{ phase }`, and at `sign` also the `nonce` and
+ * `referenceBlock` of the transaction. At `sign` it can run more than once for one signature. A time limit must act only at `sign`:
+ * a throw at a later phase no longer undoes the signature and can leave the payment recorded with an unknown outcome.
  *
  * Each refusal resolves `{ success: false, data: null, error: { code, message } }`: paid_approval_unavailable when an
  * input is missing or invalid (no view is made), paid_amount_mismatch, user_rejected for a declined prompt, and the
