@@ -17,6 +17,7 @@ import {
   type RfqTurnBody,
   type VerifiedListingInput,
 } from "../../src/index.js";
+import { negotiationChannelId } from "../../src/negotiate/index.js";
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
@@ -63,7 +64,7 @@ function listing(
 ): Listing {
   const parameters: Record<string, unknown> = {
     maxTurns: options.maxTurns ?? 4,
-    timeoutSec: options.timeoutSec ?? 10,
+    timeoutSec: options.timeoutSec ?? 900,
     ...(options.initiator === undefined
       ? {}
       : { rfqInitiator: options.initiator }),
@@ -132,7 +133,8 @@ function openInput(value = listing()) {
     verifiedListing: verified(value),
     buyer,
     seller,
-    channelId: "private-channel-01",
+    buyerNonce: "1".repeat(64),
+    sellerNonce: "2".repeat(64),
     startedAt: NOW,
   };
 }
@@ -286,7 +288,14 @@ describe("RFQ session opening", () => {
       expect(input).toMatchObject({
         reservationVersion: "1",
         jobId: JOB_ID,
-        channelId: "private-channel-01",
+        channelId: negotiationChannelId({
+          jobId: JOB_ID,
+          listingRef: openInput().verifiedListing.pin,
+          buyer: BUYER,
+          seller: SELLER,
+          buyerNonce: "1".repeat(64),
+          sellerNonce: "2".repeat(64),
+        }),
         members: [BUYER, SELLER],
       });
       return "pass";
@@ -299,7 +308,7 @@ describe("RFQ session opening", () => {
         initiator: "buyer",
         expectedSender: BUYER,
         maxTurns: 4,
-        timeoutMs: 10_000,
+        timeoutMs: 900_000,
         lastSequence: 0,
         turnCount: 0,
       });
@@ -317,25 +326,16 @@ describe("RFQ session opening", () => {
     },
   );
 
-  test("honours seller initiation and a Listing-pinned channel subnet", async () => {
-    const value = listing({
-      initiator: "seller",
-      channelSubnet: "private-channel-01",
-    });
-    const result = await openRfqSession(openInput(value), reserve);
-    expect(result.decision).toBe("pass");
-    if (result.decision === "pass")
-      expect(result.state.expectedSender).toBe(SELLER);
-
+  test.each([
+    { initiator: "seller" as const },
+    { channelSubnet: "private-channel-01" },
+  ])("refuses seller initiation and a Listing-pinned channel: %j", async (options) => {
     await expect(
-      openRfqSession(
-        {
-          ...openInput(value),
-          channelId: "caller-overrode-channel",
-        },
-        reserve,
-      ),
-    ).resolves.toMatchObject({ decision: "error" });
+      openRfqSession(openInput(listing(options)), reserve),
+    ).resolves.toMatchObject({
+      decision: "fail",
+      code: "negotiation.talk_limits",
+    });
   });
 
   test("fails before reservation for a forged pin, invalid pattern, or party mismatch", async () => {
@@ -508,14 +508,14 @@ describe("bounded RFQ turn reducer", () => {
   });
 
   test("uses trusted receipt time, not sender sentAt, and times out without verification", async () => {
-    const state = await opened(listing({ timeoutSec: 2 }));
+    const state = await opened(listing({ timeoutSec: 60 }));
     const verifier = vi.fn<
       ChannelMessageSignatureVerifier<RfqTurnBody, string>
     >(() => "pass");
     const result = await advanceRfqSession(
       state,
       turn(state, "offer", proposal("10"), { sentAt: NOW + 1_000_000 }),
-      NOW + 2_001,
+      NOW + 60_001,
       verifier,
     );
     expect(result).toMatchObject({

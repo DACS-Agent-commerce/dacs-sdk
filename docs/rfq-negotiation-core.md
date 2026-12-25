@@ -8,8 +8,17 @@ choose the unresolved Demos channel-signature wire for the application.
 ## Opening a session
 
 `openRfqSession()` derives all negotiation authority from the exact verified
-Listing: participants, Listing pin, pricing model, initiator, `maxTurns`,
-`timeoutSec`, and an optional pinned `channelSubnet`.
+Listing: participants, Listing pin, pricing model, `maxTurns` and
+`timeoutSec`. It opens a negotiation that the buyer starts, with 2 to 4 turns
+and 60 to 14,400 seconds per turn. A Listing outside these limits, with
+`rfqInitiator: "seller"` or with a `channelSubnet` gets the refusal
+`negotiation.talk_limits`, which carries a sentence for the user.
+
+Each side hands in one fresh value of 64 lowercase hex characters.
+`negotiationChannelId()` hashes both values together with the job, the Listing
+pin and the two main claims, so the `channelId` belongs to exactly this
+negotiation. Each side works it out itself and compares. The fresh values and
+the `channelId` stay between the two sides.
 
 The second argument must durably and idempotently reserve the channel ID. A
 reservation returns the DACS four-value decision:
@@ -21,6 +30,8 @@ reservation returns the DACS four-value decision:
 
 Only `pass` opens the session. Store the returned immutable state in an
 authenticated durable store; a process-local `Set` is not a CH-6 reservation.
+The durable client below needs no separate reservation: its record holds the
+`channelId`, and there is one record per role and job.
 
 ```ts
 const opened = await openRfqSession(
@@ -29,7 +40,8 @@ const opened = await openRfqSession(
     verifiedListing,
     buyer,
     seller,
-    channelId,
+    buyerNonce,
+    sellerNonce,
     startedAt: Date.now(),
   },
   async (reservation) => channelReservations.reserve(reservation),
@@ -101,6 +113,12 @@ agreement signers. Each exact signed turn or detached Agreement contribution
 is added to a role-local outbox in the same compare-and-swap transition as its
 new local state, before transport publication.
 
+There is one negotiation per job. `open()` with the same Listing, parties and
+fresh values returns the saved negotiation, whatever the time is; with other
+values it returns `negotiation.talk_exists`. If the record can't be saved,
+nothing is opened and the result is `negotiation.not_saved`. The record has
+version 2; a record of another version is refused and stays as it is.
+
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is
@@ -113,7 +131,6 @@ const buyerRfq = createDurableRfqLifecycleClient({
   role: "buyer",
   store: buyerAuthenticatedStore,
   transport: privateMemberTransport,
-  reserveChannelId,
   signChannelMessage: buyerChannelSigner,
   verifyChannelMessage,
   agreementSigner: buyerAgreementSigner,
@@ -126,7 +143,8 @@ await buyerRfq.open({
   verifiedListing,
   buyer,
   seller,
-  channelId,
+  buyerNonce,
+  sellerNonce,
   selectedRail,
   payoutBindings,
 });

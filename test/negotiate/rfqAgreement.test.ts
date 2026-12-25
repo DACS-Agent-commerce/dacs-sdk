@@ -120,7 +120,7 @@ function listing(
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: commitment },
       { kind: "pay-x402", parameters: { rail: rail.railId } },
@@ -162,7 +162,8 @@ async function acceptedSession(
       verifiedListing: verified(value),
       buyer: parties.buyer,
       seller: parties.seller,
-      channelId: "l2ps-rfq-channel-01",
+      buyerNonce: "1".repeat(64),
+      sellerNonce: "2".repeat(64),
       startedAt: NOW,
     },
     () => "pass",
@@ -341,7 +342,7 @@ describe("RFQ Agreement finalization (DACS-3 §8.4.2/§8.5)", () => {
       jobId: JOB_ID,
       derivedFromPattern: "rfq",
       derivedFromChannel: {
-        subnet: "l2ps-rfq-channel-01",
+        subnet: session.channelId,
         lastMessageHash: session.lastMessageHash,
       },
       terms: {

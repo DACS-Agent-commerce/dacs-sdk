@@ -23,7 +23,6 @@ import {
   openRfqSession,
   rfqSessionCheckpointHash,
   type OpenRfqSessionInput,
-  type RfqChannelReservation,
   type RfqProposal,
   type RfqSessionState,
   type RfqTurnBody,
@@ -47,9 +46,11 @@ import {
   type RfqAgreementInput,
 } from "./rfqAgreement.js";
 import type { AgreementSigner } from "./fixedPrice.js";
+import { negotiationChannelId } from "./negotiationId.js";
+import { refuseTurn, type NegotiationTurnCode } from "./negotiationRefusals.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
-export const DURABLE_RFQ_LIFECYCLE_STORE_VERSION = 1 as const;
+export const DURABLE_RFQ_LIFECYCLE_STORE_VERSION = 2 as const;
 
 export type DurableRfqLifecycleRole = "buyer" | "seller";
 
@@ -132,6 +133,8 @@ export interface DurableRfqLifecycleRecord<TSignature = unknown> {
   role: DurableRfqLifecycleRole;
   jobId: string;
   channelId: string;
+  buyerNonce: string;
+  sellerNonce: string;
   bindingHash: string;
   authority: DurableRfqAgreementAuthority;
   session: RfqSessionState;
@@ -213,6 +216,9 @@ export type DurableRfqLifecycleResult<TSignature = unknown> =
   | {
       status: "rejected" | "indeterminate" | "conflict";
       reason: string;
+      code?: NegotiationTurnCode;
+      /** What the user reads for `code`. */
+      sentence?: string;
       record?: Readonly<DurableRfqLifecycleRecord<TSignature>>;
     };
 
@@ -232,7 +238,6 @@ export interface DurableRfqLifecycleClientOptions<TSignature = unknown> {
   role: DurableRfqLifecycleRole;
   store: DurableRfqLifecycleStore<TSignature>;
   transport: DurableRfqLifecycleTransport<TSignature>;
-  reserveChannelId: RfqChannelReservation;
   signChannelMessage: RfqChannelMessageSigner<TSignature>;
   verifyChannelMessage: ChannelMessageSignatureVerifier<
     RfqTurnBody,
@@ -322,6 +327,7 @@ function snapshot<T>(value: T, subject: string): T {
   return deepFreeze(snapshotCanonicalJsonRead(value, subject));
 }
 
+/** What never changes after opening. */
 function lifecycleBindingMaterial(
   role: DurableRfqLifecycleRole,
   session: RfqSessionState,
@@ -350,9 +356,20 @@ export function durableRfqLifecycleBindingHash(
   authority: DurableRfqAgreementAuthority,
 ): string {
   rfqSessionCheckpointHash(session);
-  const ownedAuthority = snapshot(authority, "RFQ lifecycle authority");
+  const { selectedRail = null, payoutBindings = null } = snapshot(
+    authority,
+    "RFQ lifecycle authority",
+  );
+  // The channelId holds the job, the Listing, both claims and both fresh
+  // values, so opening again at another time finds the same talk.
   return sha256Hex(
-    canonicalize(lifecycleBindingMaterial(role, session, ownedAuthority)),
+    canonicalize({
+      lifecycleVersion: "2",
+      role,
+      channelId: session.channelId,
+      selectedRail,
+      payoutBindings,
+    }),
   );
 }
 
@@ -566,6 +583,8 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     "role",
     "jobId",
     "channelId",
+    "buyerNonce",
+    "sellerNonce",
     "bindingHash",
     "authority",
     "session",
@@ -587,6 +606,17 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     (record.role !== "buyer" && record.role !== "seller") ||
     record.jobId !== record.session.jobId ||
     record.channelId !== record.session.channelId ||
+    !HASH.test(record.buyerNonce) ||
+    !HASH.test(record.sellerNonce) ||
+    record.channelId !==
+      negotiationChannelId({
+        jobId: record.jobId,
+        listingRef: record.session.listingPin,
+        buyer: record.session.buyer.primaryClaim,
+        seller: record.session.seller.primaryClaim,
+        buyerNonce: record.buyerNonce,
+        sellerNonce: record.sellerNonce,
+      }) ||
     !HASH.test(record.bindingHash) ||
     record.bindingHash !==
       durableRfqLifecycleBindingHash(
@@ -802,7 +832,8 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
     next.jobId !== prior.jobId ||
     next.channelId !== prior.channelId ||
     next.bindingHash !== prior.bindingHash ||
-    canonicalize(next.authority) !== canonicalize(prior.authority) ||
+    canonicalize(lifecycleBindingMaterial(next.role, next.session, next.authority)) !==
+      canonicalize(lifecycleBindingMaterial(prior.role, prior.session, prior.authority)) ||
     next.revision !== prior.revision + 1 ||
     next.createdAt !== prior.createdAt ||
     next.updatedAt < prior.updatedAt
@@ -1178,13 +1209,26 @@ function loadFailure<TSignature>(
 function admissionFailure<TSignature>(input: {
   decision: "fail" | "indeterminate" | "error";
   reason: string;
+  code?: NegotiationTurnCode;
+  sentence?: string;
 }, record?: Readonly<DurableRfqLifecycleRecord<TSignature>>):
   DurableRfqLifecycleResult<TSignature> {
+  const { decision, ...refusal } = input;
   return {
-    status: input.decision === "indeterminate" ? "indeterminate" : "rejected",
-    reason: input.reason,
+    ...refusal,
+    status: decision === "indeterminate" ? "indeterminate" : "rejected",
     ...(record === undefined ? {} : { record }),
   };
+}
+
+/** A refusal with its code and sentence; `more.reason` is the cause for logs where one is known. */
+function refused<TSignature>(
+  code: NegotiationTurnCode,
+  status: "rejected" | "indeterminate" | "conflict" = "rejected",
+  more: { reason?: string; record?: Readonly<DurableRfqLifecycleRecord<TSignature>> } = {},
+): DurableRfqLifecycleResult<TSignature> {
+  const { sentence, reason } = refuseTurn(code);
+  return { status, code, sentence, reason, ...more };
 }
 
 function transportState(
@@ -1352,11 +1396,6 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
   const transportReconcile = bindCallable<
     DurableRfqLifecycleTransport<TSignature>["reconcile"]
   >(transport, "reconcile", "RFQ lifecycle transport.reconcile");
-  const reserveChannelId = bindCallable<RfqChannelReservation>(
-    options,
-    "reserveChannelId",
-    "RFQ lifecycle reserveChannelId",
-  );
   const signChannelMessage = bindCallable<RfqChannelMessageSigner<TSignature>>(
     options,
     "signChannelMessage",
@@ -1889,9 +1928,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           reason: cause instanceof Error ? cause.message : "RFQ clock failed",
         };
       }
+      // The record holds the channelId, and there is one record per role and
+      // job, so storeCreate below both reserves and saves in one step.
       const opened = await openRfqSession(
         { ...structuredClone(input), startedAt },
-        reserveChannelId,
+        () => "pass",
       );
       if (opened.decision !== "pass") {
         return admissionFailure(opened);
@@ -1909,6 +1950,8 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         role,
         jobId: session.jobId,
         channelId: session.channelId,
+        buyerNonce: input.buyerNonce,
+        sellerNonce: input.sellerNonce,
         bindingHash: durableRfqLifecycleBindingHash(role, session, authority),
         authority,
         session,
@@ -1923,10 +1966,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       try {
         rawCreated = await storeCreate(record);
       } catch {
-        return {
-          status: "indeterminate",
+        return refused("negotiation.not_saved", "indeterminate", {
           reason: "RFQ lifecycle store create failed",
-        };
+        });
       }
       try {
         created = captureCreateResult<TSignature>(rawCreated);
@@ -1961,10 +2003,15 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         };
       }
       if (created.status === "unavailable") {
-        return { status: "indeterminate", reason: created.reason };
+        return refused("negotiation.not_saved", "indeterminate", {
+          reason: created.reason,
+        });
+      }
+      if (created.status === "conflict") {
+        return refused("negotiation.talk_exists", "conflict");
       }
       return {
-        status: created.status === "conflict" ? "conflict" : "rejected",
+        status: "rejected",
         reason:
           "reason" in created
             ? created.reason

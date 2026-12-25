@@ -102,7 +102,7 @@ function listing(): Listing {
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
@@ -138,7 +138,8 @@ function openInput() {
     },
     buyer,
     seller,
-    channelId: "rfq-filesystem-channel-01",
+    buyerNonce: "1".repeat(64),
+    sellerNonce: "2".repeat(64),
   };
 }
 
@@ -157,7 +158,6 @@ function clientOptions(
     role: "buyer" as const,
     store,
     transport,
-    reserveChannelId: () => "pass" as const,
     signChannelMessage: sign,
     verifyChannelMessage: () => "pass" as const,
     agreementSigner: {
@@ -584,6 +584,8 @@ describe("keyed durable RFQ filesystem store", () => {
       ),
     ).resolves.toEqual({
       status: "indeterminate",
+      code: "negotiation.not_saved",
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted. Nothing was bought or paid.",
       reason: "RFQ filesystem create failed",
     });
     await expect(readFile(path, "utf8")).resolves.toBe(JSON.stringify(owner));

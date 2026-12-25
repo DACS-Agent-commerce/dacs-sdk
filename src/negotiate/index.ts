@@ -28,6 +28,8 @@ export {
   type NegotiationRefusal,
   type NegotiationReadResult,
 } from "./negotiationMessage.js";
+export { negotiationChannelId, type NegotiationSeed } from "./negotiationId.js";
+export type { NegotiationTurnCode, NegotiationTurnRefusal } from "./negotiationRefusals.js";
 export {
   deriveRfqPriceBand,
   validateRfqProposal,

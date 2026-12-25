@@ -8,7 +8,6 @@ import {
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  canonicalize,
   contentHash,
   createDurableRfqLifecycleClient,
   createFixedPriceAgreementSignatureContribution,
@@ -23,7 +22,6 @@ import {
   type DurableRfqLifecycleTransport,
   type IdentityBundle,
   type Listing,
-  type RfqChannelReservationInput,
   type RfqLifecyclePacket,
   type RfqTurnBody,
   type VerifiedListingInput,
@@ -96,7 +94,7 @@ function listing(): Listing {
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 5, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
@@ -176,37 +174,25 @@ function verifyAgreement(input: {
     : ("invalid" as const);
 }
 
-function durableReservation() {
-  const reservations = new Map<string, string>();
-  return (input: Readonly<RfqChannelReservationInput>) => {
-    const exact = canonicalize(input);
-    const prior = reservations.get(input.channelId);
-    if (prior !== undefined && prior !== exact) return "fail" as const;
-    reservations.set(input.channelId, exact);
-    return "pass" as const;
-  };
-}
-
 function openInput() {
   return {
     jobId: JOB_ID,
     verifiedListing: verified(),
     buyer,
     seller,
-    channelId: "durable-private-channel-01",
+    buyerNonce: "1".repeat(64),
+    sellerNonce: "2".repeat(64),
   };
 }
 
 function clients(
   transport: DurableRfqLifecycleTransport<string>,
-  reservation = durableReservation(),
   nowMs = () => NOW,
 ) {
   const buyerClient = createDurableRfqLifecycleClient({
     role: "buyer",
     store: createInMemoryDurableRfqLifecycleStore<string>(),
     transport,
-    reserveChannelId: reservation,
     signChannelMessage: channelSigner(buyerKeys.privateKey),
     verifyChannelMessage: verifyChannel,
     agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -217,7 +203,6 @@ function clients(
     role: "seller",
     store: createInMemoryDurableRfqLifecycleStore<string>(),
     transport,
-    reserveChannelId: reservation,
     signChannelMessage: channelSigner(sellerKeys.privateKey),
     verifyChannelMessage: verifyChannel,
     agreementSigner: agreementSigner(SELLER, sellerKeys.privateKey),
@@ -257,7 +242,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer",
       store: unavailableStore,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: channelSigner(buyerKeys.privateKey),
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -267,6 +251,8 @@ describe("durable two-agent RFQ lifecycle", () => {
 
     await expect(client.open(openInput())).resolves.toEqual({
       status: "indeterminate",
+      code: "negotiation.not_saved",
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted. Nothing was bought or paid.",
       reason: "RFQ lifecycle store create failed",
     });
     await expect(
@@ -398,7 +384,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer",
       store,
       transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: sign,
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -455,7 +440,6 @@ describe("durable two-agent RFQ lifecycle", () => {
         role: "buyer",
         store,
         transport,
-        reserveChannelId: durableReservation(),
         signChannelMessage: channelSigner(buyerKeys.privateKey),
         verifyChannelMessage: verifyChannel,
         agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -531,7 +515,6 @@ describe("durable two-agent RFQ lifecycle", () => {
           },
           reconcile,
         },
-        reserveChannelId: durableReservation(),
         signChannelMessage: channelSigner(buyerKeys.privateKey),
         verifyChannelMessage: verifyChannel,
         agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -558,7 +541,6 @@ describe("durable two-agent RFQ lifecycle", () => {
     const network = createInMemoryRfqLifecycleNetwork<string>();
     const { buyerClient, sellerClient } = clients(
       network.transport,
-      durableReservation(),
       () => now,
     );
     await buyerClient.open(openInput());
@@ -568,7 +550,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       price: { amount: "9", currency: "USDC" },
     });
     await deliver(network, SELLER, sellerClient);
-    now = NOW + 10_001;
+    now = NOW + 900_001;
     await expect(
       sellerClient.respond(JOB_ID, () => ({
         action: "counter",
@@ -602,7 +584,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer",
       store: createInMemoryDurableRfqLifecycleStore<string>(),
       transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: sign,
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -699,7 +680,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer",
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: channelSigner(buyerKeys.privateKey),
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -747,7 +727,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer" as const,
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: channelSigner(buyerKeys.privateKey),
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
@@ -795,7 +774,6 @@ describe("durable two-agent RFQ lifecycle", () => {
       role: "buyer",
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: channelSigner(buyerKeys.privateKey),
       verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),

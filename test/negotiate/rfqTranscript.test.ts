@@ -79,7 +79,7 @@ function listing(
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
@@ -123,7 +123,8 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
       verifiedListing: verified(value),
       buyer,
       seller,
-      channelId: "rfq-private-channel-01",
+      buyerNonce: "1".repeat(64),
+      sellerNonce: "2".repeat(64),
       startedAt: NOW,
     },
     () => "pass",

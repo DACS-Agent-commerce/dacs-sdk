@@ -38,7 +38,14 @@ import {
   type VerifiedListingInput,
 } from "./fixedPrice.js";
 import { requireCanonicalJobId } from "./jobId.js";
+import { negotiationChannelId } from "./negotiationId.js";
+import { refuseTurn, type NegotiationTurnRefusal } from "./negotiationRefusals.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
+
+/** What this SDK negotiates: the buyer starts, 2 to 4 turns, 1 minute to 4 hours per turn. */
+const MAX_TURNS = 4;
+const MIN_TIMEOUT_SEC = 60;
+const MAX_TIMEOUT_SEC = 14_400;
 
 export type RfqPricing = Extract<
   PricingSpec,
@@ -123,7 +130,9 @@ export interface OpenRfqSessionInput {
   verifiedListing: VerifiedListingInput;
   buyer: RfqPartyInput;
   seller: RfqPartyInput;
-  channelId: string;
+  /** One fresh value from each side. With the job, the Listing and the parties they make the `channelId`. */
+  buyerNonce: string;
+  sellerNonce: string;
   startedAt: number;
 }
 
@@ -146,6 +155,7 @@ export type RfqChannelReservation = (
 
 export type OpenRfqSessionResult =
   | { decision: "pass"; state: Readonly<RfqSessionState> }
+  | NegotiationTurnRefusal
   | ChannelMessageAdmissionFailure;
 
 export type AdvanceRfqSessionResult =
@@ -434,6 +444,7 @@ function rfqAuthority(input: OpenRfqSessionInput): {
   initiator: "buyer" | "seller";
   maxTurns: number;
   timeoutMs: number;
+  supported: boolean;
   buyer: RfqSessionPartyBinding;
   seller: RfqSessionPartyBinding;
 } {
@@ -476,9 +487,7 @@ function rfqAuthority(input: OpenRfqSessionInput): {
     (params.timeoutSec as number) <= 0 ||
     (params.rfqInitiator !== undefined &&
       params.rfqInitiator !== "buyer" &&
-      params.rfqInitiator !== "seller") ||
-    (params.channelSubnet !== undefined &&
-      params.channelSubnet !== input.channelId)
+      params.rfqInitiator !== "seller")
   ) {
     throw new DacsError("Listing RFQ parameters do not authorize this session");
   }
@@ -512,6 +521,12 @@ function rfqAuthority(input: OpenRfqSessionInput): {
     initiator: params.rfqInitiator === "seller" ? "seller" : "buyer",
     maxTurns: params.maxTurns as number,
     timeoutMs,
+    supported:
+      (params.maxTurns as number) <= MAX_TURNS &&
+      (params.timeoutSec as number) >= MIN_TIMEOUT_SEC &&
+      (params.timeoutSec as number) <= MAX_TIMEOUT_SEC &&
+      params.rfqInitiator !== "seller" &&
+      params.channelSubnet === undefined,
     buyer,
     seller,
   };
@@ -533,15 +548,22 @@ export async function openRfqSession(
   }
   let input: OpenRfqSessionInput;
   let authority: ReturnType<typeof rfqAuthority>;
+  let channelId: string;
   try {
     input = snapshotCanonicalJson(callerInput, "RFQ session input");
-    if (!isNonEmptyString(input.channelId) || !isSafeTime(input.startedAt)) {
-      return failure(
-        "error",
-        "RFQ session channelId or start time is malformed",
-      );
+    if (!isSafeTime(input.startedAt)) {
+      return failure("error", "RFQ session start time is malformed");
     }
     authority = rfqAuthority(input);
+    if (!authority.supported) return refuseTurn("negotiation.talk_limits");
+    channelId = negotiationChannelId({
+      jobId: input.jobId,
+      listingRef: authority.listingPin,
+      buyer: authority.buyer.primaryClaim,
+      seller: authority.seller.primaryClaim,
+      buyerNonce: input.buyerNonce,
+      sellerNonce: input.sellerNonce,
+    });
   } catch {
     return failure(
       "error",
@@ -553,7 +575,7 @@ export async function openRfqSession(
     reservationVersion: "1" as const,
     jobId: input.jobId,
     listingPin: authority.listingPin,
-    channelId: input.channelId,
+    channelId,
     members: [authority.buyer.primaryClaim, authority.seller.primaryClaim] as [
       string,
       string,
@@ -588,7 +610,7 @@ export async function openRfqSession(
       rfqSessionVersion: "1",
       jobId: input.jobId,
       listingPin: authority.listingPin,
-      channelId: input.channelId,
+      channelId,
       buyer: authority.buyer,
       seller: authority.seller,
       pricing: authority.pricing,
