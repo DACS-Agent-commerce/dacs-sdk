@@ -1377,6 +1377,12 @@ test('an answer to a replaced challenge is late even when the clock is set back'
   assert.deepEqual(late(), expired);
   assert.deepEqual(codes(), ['context_challenge_expired', 'issued']);
   assert.equal(answerNext().kind, 'validate');
+  // With a third challenge, an answer to the second closes the second alone.
+  const three = replacedWorld(t);
+  three.w.control.now = three.nextEnd;
+  const third = three.w.issue('one', BUYER, THIRD_SCOPE).sessionNonce;
+  assert.deepEqual(three.answerNext(), expired);
+  assert.deepEqual([...three.codes(), three.w.ledger.retained(third).state], ['issued', 'context_challenge_expired', 'issued']);
 });
 
 test('an answer after the job ended is refused and closes its challenges', (t) => {
@@ -1533,7 +1539,7 @@ test('a process killed right after it took an answer leaves the challenge used u
     [{ code: 'session_not_admitted' }, 2, 'before', 'attempted', lost],
     [{ code: 'session_not_admitted' }, 2, 'after', 'failed', refused('context_challenge_failed', 409, 'session_not_admitted')],
   ];
-  await Promise.all(cuts.map(async ([settle, step, point, state, again]) => {
+  for (const [settle, step, point, state, again] of cuts) {
     const { w, old, next, late, answerNext } = replacedWorld(t), label = `${JSON.stringify(settle)} ${step} ${point}`;
     const record = w.record(next), now = w.control.now;
     w.db.close();
@@ -1550,7 +1556,7 @@ test('a process killed right after it took an answer leaves the challenge used u
     const kept = w.ledger.retained(next);
     if (w.ledger.retained(old).state === 'issued') assert.deepEqual(late(), expired, label);
     assert.deepEqual(w.ledger.retained(next), kept, label);
-  }));
+  }
 });
 
 test('an answer that finds the store busy is not checked, and is taken when it comes again', async (t) => {
@@ -1558,10 +1564,11 @@ test('an answer that finds the store busy is not checked, and is taken when it c
   const holder = await startWorker(w.path, 'hold-store', { request: { jobId: job('one') } });
   w.db.pragma('busy_timeout = 0');
   w.control.ports = 0;
-  assert.throws(() => w.attempt(sessionNonce), /database is locked/);
-  assert.equal(w.control.ports, 0, 'nothing is read before the lock is held');
-  assert.equal(w.ledger.retained(sessionNonce).state, 'issued');
+  const errors = [];
+  try { w.attempt(sessionNonce); } catch (error) { errors.push(error.message); }
+  const { ports } = w.control, { state } = w.ledger.retained(sessionNonce);
   holder.release();
   assert.deepEqual(await holder.finish(), { code: 0, signal: null, answer: 'released' });
+  assert.deepEqual({ errors, ports, state }, { errors: ['database is locked'], ports: 0, state: 'issued' }, 'nothing is read before the lock is held');
   assert.equal(w.attempt(sessionNonce).kind, 'validate');
 });
