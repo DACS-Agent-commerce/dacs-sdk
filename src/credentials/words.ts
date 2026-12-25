@@ -214,6 +214,12 @@ export function credentialWords(
   }
 
   if (effective.decision === "fail") {
+    if (effective.reason === "claim-malformed") {
+      return Object.freeze({
+        words: "Couldn't be checked now.",
+        detail,
+      });
+    }
     const body =
       effective.reason === "other-account"
         ? "The domain is linked to another Demos account."

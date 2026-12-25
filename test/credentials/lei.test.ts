@@ -252,7 +252,7 @@ describe("leiCredential status mapping", () => {
   });
 
   test("maps HTTP errors, missing responses, and errors payloads to error", () => {
-    for (const status of [500, 429, 503, null]) {
+    for (const status of [500, 429, 503, 99, 199, 300, 600, null]) {
       const cred = leiCredential(
         LEI_CLAIM,
         makeOutcome({ decision: "error", status, data: null }),
@@ -262,6 +262,17 @@ describe("leiCredential status mapping", () => {
       expect(cred.decision).toBe("error");
       expect(cred.reason).toBe("register-unavailable");
       expect(cred.register).toBeNull();
+    }
+
+    for (const status of [201, 299]) {
+      const cred = leiCredential(
+        LEI_CLAIM,
+        makeOutcome({ decision: "pass", status }),
+        signedRecipe(),
+        LIMIT_90_SEC,
+      );
+      expect(cred.decision).toBe("pass");
+      expect(cred.reason).toBe("current");
     }
 
     const errorsBody = leiCredential(

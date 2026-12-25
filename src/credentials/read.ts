@@ -55,10 +55,20 @@ export interface CredentialReadInput {
   readonly acceptInCode: boolean;
 }
 
+/**
+ * External dependencies for reading credentials.
+ * Both `listedLinks` and `provenLink` must settle on their own within the caller's deadline;
+ * this reader imposes no timeout and waits indefinitely if a returned promise never settles.
+ * When `listedLinks` rejects or returns an unreadable, cut, error, wrong-type, or wrong-account
+ * answer, social entries stay `claimed` with `note: "not-read"`.
+ * When `provenLink` rejects, the domain entry becomes `indeterminate` with `reason: "record-unavailable"`.
+ */
 export interface CredentialReadDeps {
-  /** One node's list of this account's links, unproven. Rejects when no node answered. */
+  /** One node's list of this account's links, unproven. Must settle on its own.
+   *  Rejects when no node answered (mapped to `note: "not-read"`). */
   readonly listedLinks: (account: string) => Promise<unknown>;
-  /** The proven record behind one link. */
+  /** The proven record behind one link. Must settle on its own.
+   *  Rejects when the link could not be fetched (mapped to `indeterminate`, `record-unavailable`). */
   readonly provenLink: (source: {
     txHash: string;
     blockNumber: number;
@@ -624,6 +634,7 @@ export async function readCredentials(
     }
 
     let linkNote: "none" | "no-longer-recorded" | "record-not-provable" | "rejected" = "none";
+    let provenLinkCalled = false;
     let provenAccount: string | null = null;
     let verification: DemosGcrDomainVerification;
     try {
@@ -641,6 +652,7 @@ export async function readCredentials(
             contentHash: bundleHash,
           }),
           resolveGcr: async (source) => {
+            provenLinkCalled = true;
             try {
               const resolved = await deps.provenLink({ txHash: source.txHash, blockNumber: source.blockNumber });
               if (resolved && typeof resolved === "object") {
@@ -664,7 +676,10 @@ export async function readCredentials(
       continue;
     }
 
-    const reason = mapDiagnosticReason(verification.diagnostic.code, linkNote);
+    const reason =
+      !provenLinkCalled && verification.diagnostic.code === "source-record-mismatch"
+        ? "claim-malformed"
+        : mapDiagnosticReason(verification.diagnostic.code, linkNote);
     if (verification.verdict === "pass" && verification.data?.demosGcrDomain) {
       const record = verification.data.demosGcrDomain;
       const verifiedAt = record.recordedAt;
@@ -717,6 +732,7 @@ export async function readCredentials(
     }
 
     const contradictsSaved =
+      provenLinkCalled &&
       rawSaved !== null && isRecord(rawSaved) &&
       rawSaved.checkedBy === input.checkedBy &&
       rawSaved.claim === entry.canonical &&

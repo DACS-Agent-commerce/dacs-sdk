@@ -694,6 +694,23 @@ describe("unmetByOwnClaims", () => {
         },
       ]),
     ).toEqual(["This seller asks for domain. This program can't show that."]);
+    expect(
+      unmetByOwnClaims(domainReq, [
+        {
+          ref: "domain:example.com",
+          metadata: {
+            demosGcrDomain: {
+              context: "web2.domain",
+              hostname: "other.example",
+              account,
+              proofUrl: "https://other.example/.well-known/demos-cci.txt",
+              sourceTransaction: { txHash, blockNumber: 12 },
+              recordedAt: BASE_TIME,
+            },
+          },
+        },
+      ]),
+    ).toEqual(["This seller asks for domain. This program can't show that."]);
     expect(unmetByOwnClaims(domainReq, [{ ref: "domain:example.com" }])).toEqual([
       "This seller asks for domain. This program can't show that.",
     ]);
@@ -801,6 +818,18 @@ describe("requiredStanding", () => {
     const endedRead = makeRead([oldDomain, unreadableLei]);
     expect(requiredStanding(domainAndLei, endedRead, BASE_TIME + 20 * DAY_MS)).toBe("unknown");
     expect(requiredStanding(leiAndDomain, endedRead, BASE_TIME + 20 * DAY_MS)).toBe("unknown");
+
+    // One demanded domain with both an expired claim and an unreadable claim -> unknown.
+    const unreadableDomain = makeChecked("domain:unreadable.example", {
+      decision: "indeterminate",
+      reason: "record-unavailable",
+      controlled: false,
+      verifiedAt: null,
+      validUntil: null,
+      countsUntil: null,
+    });
+    expect(requiredStanding(domainReq, makeRead([oldDomain, unreadableDomain]), BASE_TIME + 20 * DAY_MS)).toBe("unknown");
+    expect(requiredStanding(domainReq, makeRead([unreadableDomain, oldDomain]), BASE_TIME + 20 * DAY_MS)).toBe("unknown");
   });
 
   test("handles all oneOf group combinations with unknown before ended", () => {

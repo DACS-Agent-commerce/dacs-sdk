@@ -1432,6 +1432,275 @@ describe("readCredentials", () => {
     expect(future.keep).toEqual([]);
   });
 
+  test("does not report record mismatch or drop saved pass when nothing was read", async () => {
+    const owner = makeKeypair();
+    const meta1 = domainMetadata("example.com", owner.hex, {
+      sourceTransaction: { txHash: TX_1, blockNumber: 10 },
+    });
+    const meta2 = domainMetadata("example.com", owner.hex, {
+      sourceTransaction: { txHash: TX_2, blockNumber: 20 },
+    });
+    const otherHostMeta = domainMetadata("other.example.com", owner.hex);
+    const saved: SavedPass = {
+      checkedBy: CHECKER_DID,
+      claim: "domain:example.com",
+      method: "demos-gcr-domain",
+      recipeVersion: 1,
+      recipeSource: "in-code",
+      account: owner.hex,
+      data: meta1 as unknown as Record<string, unknown>,
+      verifiedAt: LINK_AT,
+      validUntil: LINK_AT + 365 * DAY_MS,
+      fetchedAt: LINK_AT + DAY_MS,
+      readFor: "job-prev",
+      result: null,
+    };
+
+    // Direct check for claimed host vs metadata.hostname (domainClaimVerification.ts).
+    let directCalls = 0;
+    const mismatchRes = await verifyDemosGcrDomainClaims(
+      {
+        claims: [
+          { ref: owner.did },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: otherHostMeta } },
+        ],
+      },
+      {
+        selectedClaim: "domain:example.com",
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated",
+          profile: "historical-domain-alias",
+          signingPublicKey: owner.hex,
+          contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => {
+          directCalls += 1;
+          return authenticatedResolution(owner, otherHostMeta);
+        },
+      },
+    );
+    expect(directCalls).toBe(0);
+    expect(mismatchRes.verdict).toBe("fail");
+    expect(mismatchRes.diagnostic.code).toBe("source-record-mismatch");
+
+    const cases = [
+      [
+        "conflicting duplicate metadata",
+        [
+          { ref: owner.did },
+          { ref: "web2:domain:Example.com", metadata: { demosGcrDomain: meta1 } },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: meta2 } },
+        ],
+      ],
+      [
+        "metadata naming another host",
+        [
+          { ref: owner.did },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: otherHostMeta } },
+        ],
+      ],
+      [
+        "misspelt claim",
+        [
+          { ref: owner.did },
+          { ref: "domain:Example.com", metadata: { demosGcrDomain: meta1 } },
+        ],
+      ],
+    ] as const;
+
+    for (const [label, claims] of cases) {
+      let calls = 0;
+      const answer = await readCredentials(
+        {
+          jobId: `job-unread-${label}`,
+          checkedBy: CHECKER_DID,
+          bundle: makeBundle(owner.did, [...claims]),
+          signedBy: owner.hex,
+          requiredDomainMethod: null,
+          limits: DEFAULT_LIMITS,
+          earlier: null,
+          evaluatedAt: LINK_AT + 2 * DAY_MS,
+          acceptInCode: true,
+        },
+        defaultDeps({
+          savedPass: () => saved,
+          provenLink: async () => {
+            calls += 1;
+            return authenticatedResolution(owner, meta1);
+          },
+        }),
+      );
+      expect(calls, label).toBe(0);
+      expect(answer.drop, label).toEqual([]);
+      const cred = answer.read.credentials[0] as CheckedCredential;
+      expect(cred.decision, label).toBe("fail");
+      expect(cred.reason, label).toBe("claim-malformed");
+      const worded = credentialWords(cred, "seller", LINK_AT + 2 * DAY_MS);
+      expect(worded.words, label).toBe("Couldn't be checked now.");
+      expect(worded.words, label).not.toContain("doesn't match");
+    }
+  });
+
+  test("readListedSocialLinks returns null for cut, error, wrong-type, oversized, or other-account answers", async () => {
+    const owner = makeKeypair();
+    const other = makeKeypair();
+    const badAnswers: unknown[] = [
+      {},
+      { result: 200 },
+      { result: 200, response: null },
+      { result: 200, response: {} },
+      { result: 200, truncated: true, response: { web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { result: 500, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, error: "timeout", response: { web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, ok: false, response: { web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { web2: "oops" } },
+      { result: 200, response: { web2: null } },
+      { result: 200, response: { web2: [] } },
+      { result: 200, response: { web2: { twitter: 123 } } },
+      { result: 200, response: { web2: { twitter: [{ username: 123 }] } } },
+      { result: 200, response: { web2: { twitter: [""] } } },
+      { result: 200, response: { linkedSocials: { twitter: 42 } } },
+      { result: 200, response: { account: other.hex, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { pubkey: other.hex, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { publicKey: other.hex, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { address: `0x${other.hex}`, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { owner: other.hex, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { did: other.did, web2: { twitter: [{ username: "alice" }] } } },
+      { result: 200, response: { primaryClaim: other.did, web2: { twitter: [{ username: "alice" }] } } },
+      // Exceeds DEMOS_CCI_RESPONSE_LIMITS.maxStringBytes (512 KiB).
+      { result: 200, response: { web2: { twitter: [{ username: "a".repeat(512 * 1024 + 1) }] } } },
+    ];
+    for (const raw of badAnswers) {
+      expect(readListedSocialLinks(owner.hex, raw)).toBeNull();
+    }
+
+    const matching = readListedSocialLinks(owner.hex, {
+      result: 200,
+      response: { account: owner.hex, web2: { twitter: [{ username: "alice" }] } },
+    });
+    expect(matching).toEqual(new Set(["cci-web2:twitter:alice"]));
+
+    const socialRead = await readCredentials(
+      {
+        jobId: "job-social-other",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "cci-web2:twitter:alice" },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
+      },
+      defaultDeps({
+        listedLinks: async () => ({
+          result: 200,
+          response: { account: other.hex, web2: { twitter: [{ username: "alice" }] } },
+        }),
+      }),
+    );
+    expect(socialRead.read.credentials[0]).toEqual({
+      standing: "claimed",
+      claim: "cci-web2:twitter:alice",
+      note: "not-read",
+    });
+  });
+
+  test("ignores earlier read from a different jobId even with matching bundleHash", async () => {
+    const owner = makeKeypair();
+    const meta = domainMetadata("example.com", owner.hex);
+    const bundle = makeBundle(owner.did, [
+      { ref: owner.did },
+      { ref: "domain:example.com", metadata: { demosGcrDomain: meta } },
+    ]);
+    let calls = 0;
+    const provenLink = async () => {
+      calls += 1;
+      return { status: "indeterminate" as const, reason: "record-unavailable" };
+    };
+    const first = await readCredentials(
+      {
+        jobId: "job-a",
+        checkedBy: CHECKER_DID,
+        bundle,
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT + DAY_MS,
+        acceptInCode: true,
+      },
+      defaultDeps({ provenLink }),
+    );
+    expect(calls).toBe(1);
+    await readCredentials(
+      {
+        jobId: "job-b",
+        checkedBy: CHECKER_DID,
+        bundle,
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: first.read,
+        evaluatedAt: LINK_AT + DAY_MS + 1_000,
+        acceptInCode: true,
+      },
+      defaultDeps({ provenLink }),
+    );
+    expect(calls).toBe(2);
+  });
+
+  test("verifyResultOf rejects missing signer key, mismatched version, and anchoring mismatch", () => {
+    const owner = makeKeypair();
+    const recipe = liveRecipe(owner.hex).recipe;
+    const baseChecked: CheckedCredential = {
+      standing: "checked",
+      claim: "domain:example.com",
+      decision: "pass",
+      reason: "authenticated",
+      controlled: true,
+      verifiedAt: LINK_AT,
+      validUntil: LINK_AT + 365 * DAY_MS,
+      limitSec: DEFAULT_LIMITS.domain,
+      countsUntil: LINK_AT + DEFAULT_LIMITS.domain * 1_000,
+      fetchedAt: LINK_AT + DAY_MS,
+      readFor: "job-1",
+      rules: { source: "in-code", version: 1, signedBy: owner.hex },
+    };
+    expect(verifyResultOf(baseChecked, recipe, ATTESTATION)).not.toBeNull();
+    expect(verifyResultOf({ ...baseChecked, rules: { source: "in-code", version: 1, signedBy: null } }, recipe, ATTESTATION)).toBeNull();
+    expect(verifyResultOf({ ...baseChecked, rules: { source: "in-code", version: 1, signedBy: "not-hex" } }, recipe, ATTESTATION)).toBeNull();
+    expect(verifyResultOf({ ...baseChecked, rules: { source: "in-code", version: 2, signedBy: owner.hex } }, recipe, ATTESTATION)).toBeNull();
+    expect(verifyResultOf({ ...baseChecked, rules: { source: "signed", version: 1, signedBy: owner.hex } }, recipe, ATTESTATION)).toBeNull();
+  });
+
+  test("inCodeDomainRecipe rejects signature with mismatched signer DID or algorithm", async () => {
+    const owner = makeKeypair();
+    const other = makeKeypair();
+    const signed = await signRecipeWith(owner);
+    expect(
+      inCodeDomainRecipe({
+        key: owner.hex,
+        signatures: { domain: { ...signed.signature, signer: other.did }, lei: null },
+      }).signedBy,
+    ).toBeNull();
+    expect(
+      inCodeDomainRecipe({
+        key: owner.hex,
+        signatures: {
+          domain: { ...signed.signature, algorithm: "secp256k1" as unknown as "ed25519" },
+          lei: null,
+        },
+      }).signedBy,
+    ).toBeNull();
+  });
+
   test("throws TypeError on malformed caller inputs", async () => {
     const owner = makeKeypair();
     const bundle = makeBundle(owner.did, [{ ref: owner.did }]);

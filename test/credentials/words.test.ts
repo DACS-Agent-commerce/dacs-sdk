@@ -155,6 +155,9 @@ describe("credentialWords", () => {
     expect(credentialWords(checkedDomain({ decision: "error", reason: "too-many-claims", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
       "Couldn't be checked now.",
     );
+    expect(credentialWords(checkedDomain({ decision: "fail", reason: "claim-malformed", controlled: false, verifiedAt: null, validUntil: null, countsUntil: null }), "seller", LINK_AT + 10 * DAY_MS).words).toBe(
+      "Couldn't be checked now.",
+    );
   });
 
   test("formats singular day and sub-day limits without zero days", () => {
