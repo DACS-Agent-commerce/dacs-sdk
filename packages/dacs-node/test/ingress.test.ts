@@ -13,6 +13,28 @@ import {
 import BetterSqlite3 from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+const ingressSpy = vi.hoisted(() => ({ captureCount: 0, canonicalized: [] as unknown[] }));
+vi.mock("@kynesyslabs/dacs/canonical", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@kynesyslabs/dacs/canonical")>();
+  return {
+    ...actual,
+    canonicalize(value: unknown): string {
+      ingressSpy.canonicalized.push(value);
+      return actual.canonicalize(value);
+    },
+  };
+});
+vi.mock("@kynesyslabs/dacs/ingress/v1", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@kynesyslabs/dacs/ingress/v1")>();
+  return {
+    ...actual,
+    capture(...args: Parameters<typeof actual.capture>) {
+      ingressSpy.captureCount += 1;
+      return actual.capture(...args);
+    },
+  };
+});
+
 import { DACS_NODE_LIVE_PROFILE } from "../src/config.js";
 import {
   openDacsNodeSqliteDatabase,
@@ -377,5 +399,53 @@ describe("Node HTTP transport byte admission", () => {
       status: "retry-scheduled",
       reasonCode: "response-ambiguous",
     });
+  });
+
+  it("reads inbound requests and acknowledgements without writing canonical text", async () => {
+    const directory = root();
+    const sellerPath = join(directory, "seller.sqlite");
+    const buyer = makeActor();
+    const seller = makeActor();
+    const sellerDatabase = await open(sellerPath, seller.claim, "seller");
+    const buyerDatabase = await open(join(directory, "buyer.sqlite"), buyer.claim, "buyer");
+    const handled = vi.fn(async () => ({ disposition: "accepted" as const }));
+    const signAck = vi.fn((bytes: Uint8Array) => ed25519Sign(bytes, seller.privateKey));
+    const server = await start(endpointOptions(sellerDatabase, buyer, seller, handled, signAck));
+    const body = '{"x":"a\\u0301\\u0316"}';
+
+    ingressSpy.captureCount = 0;
+    ingressSpy.canonicalized.length = 0;
+    const response = await fetch(server.endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(400);
+    expect(ingressSpy.captureCount).toBe(0);
+    expect(ingressSpy.canonicalized.some((v) => v !== null && typeof v === "object" && "x" in v)).toBe(false);
+    expect(handled).not.toHaveBeenCalled();
+
+    const outbox = buyerDatabase.createHttpOutboxStore({ retryJitter: () => 0 });
+    const client = createDacsHttpMessageClientV1({
+      endpoint: server.endpoint,
+      authority: buyer.claim,
+      outbox,
+      resolveIdentity: identityResolver(buyer, seller),
+      workerId: "buyer-worker-nocanon",
+      fetch: async () => new Response(body, {
+        status: 202,
+        headers: { "content-type": "application/json" },
+      }),
+    });
+    const signed = await proposal(await outbox.readTime(), buyer, seller);
+    await client.queue(signed);
+    ingressSpy.captureCount = 0;
+    ingressSpy.canonicalized.length = 0;
+    await expect(client.dispatch(signed.envelopeId)).resolves.toEqual({
+      status: "retry-scheduled",
+      reasonCode: "response-ambiguous",
+    });
+    expect(ingressSpy.captureCount).toBe(0);
+    expect(ingressSpy.canonicalized.some((v) => v !== null && typeof v === "object" && "x" in v)).toBe(false);
   });
 });

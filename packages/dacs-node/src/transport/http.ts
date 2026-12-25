@@ -11,12 +11,11 @@ import {
 } from "node:https";
 import type { AddressInfo } from "node:net";
 
-import { canonicalize } from "@kynesyslabs/dacs/canonical";
+import { admitRawJson, canonicalize, RawJsonAdmissionError } from "@kynesyslabs/dacs/canonical";
 import {
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "@kynesyslabs/dacs/identity";
-import { capture } from "@kynesyslabs/dacs/ingress/v1";
 
 import type { DacsNodeMessageTransport } from "../contracts.js";
 import {
@@ -417,9 +416,14 @@ async function readRequestJson(
   if (contentLength !== undefined && Number(contentLength) !== length) {
     throw new HttpRequestFailure(400, "content-length-mismatch");
   }
-  const body = capture(Buffer.concat(chunks, length), { maxBytes: maximumBytes });
-  if (!body.ok) throw new HttpRequestFailure(400, "request-json-invalid");
-  return body.value.value;
+  try {
+    return admitRawJson(Buffer.concat(chunks, length), { maxBytes: maximumBytes });
+  } catch (error) {
+    if (error instanceof RawJsonAdmissionError) {
+      throw new HttpRequestFailure(400, "request-json-invalid");
+    }
+    throw error;
+  }
 }
 
 function validateDisposition(value: unknown): DacsHttpInboundDispositionV1 | undefined {
@@ -923,9 +927,7 @@ export function createDacsHttpMessageClientV1(
         if (contentType?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json") {
           throw new DacsHttpTransportError("acknowledgement-content-type-invalid", true);
         }
-        const taken = capture(await responseBytes(response, maxResponseBytes), { maxBytes: maxResponseBytes });
-        if (!taken.ok) throw new DacsHttpTransportError("acknowledgement-json-invalid", true);
-        body = taken.value.value;
+        body = admitRawJson(await responseBytes(response, maxResponseBytes), { maxBytes: maxResponseBytes });
       } catch {
         return markRetry(claimed.record, claimed.lease, "response-ambiguous");
       }

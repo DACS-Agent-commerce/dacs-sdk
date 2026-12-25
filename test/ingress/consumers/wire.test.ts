@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as jcs from "../../../src/canonical/jcs.js";
 import { peerCode, peerRefusalText } from "../../../src/ingress/v1/index.js";
-import { WireError, admitWireJson } from "../../../src/wire/validate.js";
+import { WireError, admitWireJson, isAdmittedValue } from "../../../src/wire/validate.js";
 
 const NONCE = "ab".repeat(32);
 const LONGEST_CODE = "seller_native_evidence_projection_readback_mismatch";
@@ -43,6 +44,26 @@ describe("wire ingress consumer", () => {
     expect(wireError.message).not.toContain(NONCE);
     expect(wireError.detail).not.toContain(NONCE);
     expect(JSON.stringify(wireError.cause)).not.toContain(NONCE);
+  });
+
+  it("admits wire JSON without writing canonical text", () => {
+    const spy = vi.spyOn(jcs, "canonicalize");
+    try {
+      const value = admitWireJson(
+        Buffer.from('{"text":"a\\u0301\\u0316","count":2}', "utf8"),
+        65_536,
+        "bad_json",
+      );
+      expect(value).toEqual({ text: "a\u0301\u0316", count: 2 });
+      expect(Object.isFrozen(value)).toBe(true);
+      expect(isAdmittedValue(value)).toBe(true);
+      expect(() => admitWireJson(Buffer.from('{"a":1,"a":2}', "utf8"), 65_536, "bad_json")).toThrow(WireError);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(() => admitWireJson(Buffer.from("{}", "utf8"), 0, "bad_json")).toThrow(TypeError);
+    expect(() => admitWireJson(Buffer.from("{}", "utf8"), 1_048_577, "bad_json")).toThrow(TypeError);
   });
 
   describe("a refusal another party wrote", () => {
