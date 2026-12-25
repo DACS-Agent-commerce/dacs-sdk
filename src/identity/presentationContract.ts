@@ -51,7 +51,7 @@ export interface ChallengeRecord {
   readonly state: ChallengeState;
 }
 
-/** `sender` is the party its transport authenticated, or null for nobody. `job` is the job the message names. */
+/** `sender` is the party its transport authenticated, or null for nobody. `job` is the job the message names. `nonce` is `sessionNonce` of the signed bundle and never a value beside it; this file can't check that. */
 export interface ChallengeAnswer {
   readonly sender: string | null;
   readonly job: string;
