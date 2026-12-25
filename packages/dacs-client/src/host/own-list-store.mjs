@@ -1,8 +1,8 @@
 // Per-account SQLite store for this installation's own list of parties (buyer side).
-// Uses only existing @kynesyslabs/dacs entry points until ./ingress/v1 is exported.
 import { DACS_STANDARD_PIN } from '@kynesyslabs/dacs';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
 import { parseCanonicalClaimReference, sameCanonicalClaimIdentity } from '@kynesyslabs/dacs/identity';
+import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 
 export const OWN_LIST_TABLE = `CREATE TABLE IF NOT EXISTS own_list (
   account_id TEXT NOT NULL,
@@ -12,19 +12,10 @@ export const OWN_LIST_TABLE = `CREATE TABLE IF NOT EXISTS own_list (
   PRIMARY KEY (account_id, party)
 )`;
 
-// Mirrors PHASE1_POLICY.active from src/ingress/v1/profile/policy.ts.
-const MODULE_NAMES = Object.freeze(['CORE', 'DACS-1', 'DACS-2', 'DACS-3', 'DACS-4', 'DACS-5']);
 const OWN_PIN = Object.freeze({
   base: DACS_STANDARD_PIN,
-  revision: 'PLACEHOLDER-PHASE1-REVISION',
-  modules: Object.freeze({
-    CORE: '0.3',
-    'DACS-1': '0.7',
-    'DACS-2': '0.6',
-    'DACS-3': '0.5',
-    'DACS-4': '0.8',
-    'DACS-5': '0.5',
-  }),
+  revision: PHASE1_PROFILE_REVISION,
+  modules: PHASE1_MODULE_VERSIONS,
 });
 const OWN_PIN_JSON = canonicalize(OWN_PIN);
 
