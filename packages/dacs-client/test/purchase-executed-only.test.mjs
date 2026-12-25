@@ -18,6 +18,8 @@ const store={transaction,isUniqueViolation},purposes={APPROVE_PURCHASE:'approve-
 const CHAIN='f'.repeat(64), WALLET='0x'+'a'.repeat(64), PAYEE='0x'+'7'.repeat(64), HASH='1'.repeat(64), AMOUNT='2500000000';
 const INCLUDED={status:'included',payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10};
 const NATIVE_TERMS={protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',nativePayment:'native-dem-once-after-public-agreement-and-fixture-commitment',sellerAgreementProjection:'public-signed-create'}};
+// The purchase's own payment as the node lists it: only this content, failed, proves that the payment failed.
+const OWN_PAYMENT={type:'native',from:WALLET,from_ed25519_address:WALLET,to:PAYEE,amount:AMOUNT,nonce:7,data:['native',{nativeOperation:'send',args:[PAYEE,AMOUNT]}]};
 function world(t,{observation=INCLUDED,body={},native=false,classifier,settlementError}={}) {
  const dir=mkdtempSync(join(tmpdir(),'executed-only-')),db=openDatabase(join(dir,'state.sqlite'));
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
@@ -56,7 +58,7 @@ test('executed-only control: a confirmed body in the observed block settles, att
 });
 
 for(const [name,options,outcome,status] of [
- ['failed execution',{body:{status:'failed'}},'execution_failed','payment_uncertain'],
+ ['failed execution',{body:{status:'failed',content:OWN_PAYMENT}},'execution_failed','payment_uncertain'],
  ['pending body',{body:{status:'pending'}},'awaiting_inclusion','broadcast_reported'],
  ['body without a status',{body:{status:undefined}},'transaction_unconfirmed','broadcast_reported'],
  ['unknown body status',{body:{status:'unknown'}},'transaction_unconfirmed','broadcast_reported'],
