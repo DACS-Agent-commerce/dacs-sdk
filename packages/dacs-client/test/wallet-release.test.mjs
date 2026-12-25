@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import './helpers/wire-client-fixture.mjs';
+import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
@@ -404,9 +405,10 @@ for (const status of ['broadcast_reported', 'settled_verified']) {
 
 // ---- entries that failed in their block ----
 
-test('a failed block entry of the payment is read neither as paid nor as a used nonce, and the release decision keeps the wallet blocked', async (t) => {
+test('while the fork is not active a failed block entry of the payment is read neither as paid nor as a used nonce, and the release decision keeps the wallet blocked', async (t) => {
   const { w, p, request } = await confirmedThenWithheld(t);
   w.node.set(p, { hash: request.hash, mode: 'failed', content: request.tx.content });
+  Object.assign(w, { networkInfo: networkInfoBeforeNonceFork(), chainNonce: p.createNonce });
   assert.equal((await w.protocol.readIssuedPaymentForHandoff(w.operation(p))).status, 'issued');
   assert.deepEqual(await w.protocol.cancelNativePayment(w.operation(p), w.coordinates.get(p.operationId), w.chainNonce), { cancelled: false, claimed: null });
   assert.notEqual(await recheck(w, p), 'verified');
@@ -415,16 +417,46 @@ test('a failed block entry of the payment is read neither as paid nor as a used 
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'));
 });
 
-test('a failed block entry of another transaction with the payment\'s nonce is read neither as the payment nor as a used nonce', async (t) => {
+test('while the fork is not active a failed block entry of another transaction with the payment\'s nonce is read neither as the payment nor as a used nonce', async (t) => {
   const { w, p, request } = await confirmedThenWithheld(t);
   // The node knows only the failed entry; the payer's nonce was not used by it.
   w.node.set(p, { hash: OTHER, mode: 'failed', content: { ...request.tx.content, amount: '1', data: ['native', { nativeOperation: 'send', args: [request.tx.content.to, '1'] }] } });
   w.native.statusAnswer = { state: 'unknown' };
+  Object.assign(w, { networkInfo: networkInfoBeforeNonceFork(), chainNonce: p.createNonce });
   await staysOpen(w, p);
   assert.deepEqual(eventsOf(w, p, 'payment_nonce_used'), []);
   assert.notEqual(await recheck(w, p), 'verified');
   assert.notEqual(w.operation(p).status, 'settled_verified');
 });
+
+// The failed payment used its number. Only its own hash, reported or found in the wallet's journal, can show that.
+for (const [name, report, ends] of [
+  ['a recheck finds its hash in the wallet journal', ({ w, p }) => w.recheck(p), true],
+  ['its own hash is reported', ({ w, p, request }) => verifyDeal(w, p, request.hash), true],
+  ['a hash is reported that the node does not know', ({ w, p }) => verifyDeal(w, p, OTHER), false],
+  ['the hash of another failed transaction of the same terms is reported', ({ w, p, request }) => {
+    w.node.set(p, { hash: OTHER, mode: 'failed', content: request.tx.content });
+    return verifyDeal(w, p, OTHER);
+  }, false],
+]) {
+  test(`a failed payment that used its number saves that reading, is not paid and blocks the wallet, and ${ends ? 'ends once' : 'stays held when'} ${name}`, async (t) => {
+    const { w, p, request } = await confirmedThenWithheld(t);
+    w.node.set(p, { hash: request.hash, mode: 'failed', content: request.tx.content });
+    assert.equal(w.chainNonce, p.expectedNonce);
+    await staysOpen(w, p, 'no hash is known');
+    assert.ok(w.history(p).some(({ data }) => data?.nonce === p.expectedNonce || data?.usedNonce === p.expectedNonce), 'the used number is saved');
+    assert.notEqual((await report({ w, p, request })).verification.outcome, 'verified');
+    if (ends) {
+      assert.deepEqual([w.operation(p).status, (await cancel(w, p)).cancelled, w.operation(p).status], ['payment_uncertain', true, 'cancelled']);
+      await w.handOff(nextKey(), { createNonce: w.chainNonce });
+    } else {
+      assert.equal(await cancel(w, p).then(({ cancelled }) => cancelled, (error) => { assert.notEqual(error.code, undefined); return false; }), false);
+      assert.deepEqual([w.operation(p).status === 'cancelled', eventsOf(w, p, 'cancelled')], [false, []]);
+      await assert.rejects(w.handOff(nextKey(), { createNonce: w.chainNonce }), code('unresolved_payment'));
+    }
+    assert.equal(w.table('wallet_nonce_consumptions'), '[]', 'nothing counts as paid');
+  });
+}
 
 // ---- the decision itself ----
 

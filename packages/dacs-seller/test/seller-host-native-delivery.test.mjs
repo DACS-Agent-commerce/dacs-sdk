@@ -906,7 +906,10 @@ for (const [label, fault] of [['an anchor the wallet sent', undefined], ['an anc
       const held = await p.claim(tx);
       assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], shown(held));
       if (!fault) assert.equal(held.anchorOutcome, 'sent');
-      else if (claim === 1) assert.match(held.anchorError.message, /broadcast answer lost/, 'the lost answer is named');
+      else if (claim === 1) {
+        assert.equal(held.anchorOutcome, 'unknown', 'a write whose answer was lost is not told as unsent');
+        assert.match(held.anchorError.message, /broadcast answer lost/, 'the lost answer is named');
+      }
     }
     await w.restart();
     assert.equal((await p.claim(tx)).status, 'held', 'restart preserves the one CREATE');

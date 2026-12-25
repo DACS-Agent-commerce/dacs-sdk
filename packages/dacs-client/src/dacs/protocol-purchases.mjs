@@ -4,7 +4,7 @@ import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
-import { decideWalletRelease, findIssuedNativeTransfer, observeTransferReadOnly, payerWriteUnread, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
+import { CLOSE_REQUIRED, decideWalletRelease, findIssuedNativeTransfer, observeTransferReadOnly, payerWriteUnread, paymentToClose, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { projectDiagnostic } from '../diagnostic-projection.mjs';
@@ -25,7 +25,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // Only the source-bound native Agreement profile remains. Fixture and
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
+import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, withUsedNonce } from '../wallet/devnet-native-transport.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
@@ -430,6 +430,22 @@ export function planRunningOf(protocol, operation) {
 }
 /** approvalRenewalOf(protocol, operation, challengeId) returns null unless this program needs the buyer's fresh approval to go on. Without a challenge id it returns the line that approval signs; with the consumed one's id it saves this program as the purchase's holder and returns the saved row. */
 export const approvalRenewalOf = (protocol, operation, challengeId) => flightReaders.get(protocol)?.approvalRenewal(operation, challengeId) ?? null;
+/** What the purchase service's own buyer cancel passes to `cancelNativePayment`; only with it is a payment ever closed. Package-internal. */
+export const BUYER_CANCEL = Symbol('buyer-cancel');
+/** closesPayments(protocol) returns whether the host gave that protocol its action that closes a payment its relay began. Package-internal. */
+export const closesPayments = (protocol) => flightReaders.get(protocol)?.closesPayments === true;
+// The final check of each closed payment, by the very result cancelNativePayment returned; nothing else can stand for it.
+const closedPayments = new WeakMap();
+/**
+ * finishPaymentClose(held, { operation, coordinates, events }) confirms, inside the caller's status transaction, that `held` is a
+ * payment closed here, or one its relay never took, and that the rows read in that transaction still name it, and asks the host once more. Synchronous, returns
+ * undefined, and throws for anything else. Package-internal.
+ */
+export function finishPaymentClose(held, rows) {
+  const finish = closedPayments.get(held);
+  if (!finish) throw new OperationError('payment_recovery_uncertain', 'nothing shows that this payment was closed; its wallet stays held');
+  finish(rows);
+}
 
 // Stored seller requests (DC-CW5): the transport and records share one closed route policy.
 const REPLAY_STAGES = new Set(['agreement-anchored', 'seller-committed', 'payment-observed', 'payment-evidenced', 'native-payment-evidence-held', 'delivery-ready', 'delivery-rejected', 'delivered']);
@@ -952,6 +968,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // The host's reader of a relay that takes signed payments elsewhere (decideWalletRelease).
   const signedLane = dacsProtocol?.signedLane;
   if (signedLane !== undefined && typeof signedLane !== 'function') throw new TypeError('signedLane must be a function');
+  // The host's action that closes a payment that relay began, asked only by a buyer's cancel (cancelNativePayment). Null is none.
+  const closePayment = dacsProtocol?.closePayment ?? null;
+  if (closePayment !== null && (typeof closePayment !== 'function' || !signedLane)) throw new TypeError('closePayment must be a function given with signedLane');
+  // Only the exact synchronous answer of a step counts. A throw passes on.
+  const askClose = (step, question, expected) => {
+    const answer = closePayment({ step, ...question });
+    if (answer === expected) return;
+    Promise.resolve(answer).catch(() => {}); // a promise is no answer, and its own rejection must not end this process
+    throw new OperationError('payment_recovery_uncertain', `the host did not answer that the payment is ${expected}`, { operationId: question.operationId });
+  };
   const sourceTerms = (op) => Boolean(sourceCapability && canonicalize(op.terms.protocol.transportBinding) === canonicalize(sourceCapability.transportBinding));
   const walletBridge = walletConfig && !walletConfig.bridgeFor ? createDemosSr2WalletBridge({ ...walletConfig, fetchImpl, now }) : null;
   const bridgeOf = (operation) => (walletConfig?.bridgeFor ? walletConfig.bridgeFor(operation) : walletBridge);
@@ -3065,11 +3091,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // Asks `read`, one of the source's payment readers, over the purchase's own rows as they are now. A payer nonce it saw used is
   // kept on the purchase, so an older answer of the node later never makes the payment look unsent again.
-  const askSource = async (read, operation, options) => {
+  const askSource = async (read, operation, { keepsUsed = () => true, ...options } = {}) => {
     try {
       return await read({ sourceCapability, signedLane, operation, coordinates: coordinates.get(operation.id), events: ops.history(operation.id), ...options });
     } catch (error) {
-      if (error.details?.usedNonce !== undefined) ops.record(operation.id, 'payment_nonce_used', { nonce: error.details.usedNonce });
+      if (error.details?.usedNonce !== undefined && keepsUsed()) ops.record(operation.id, 'payment_nonce_used', { nonce: error.details.usedNonce });
       throw error;
     }
   };
@@ -3179,14 +3205,52 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // payment with the same terms (approved out of order) is such a transfer:
     // its handoff refuses it before signing (nativePaymentTermsCancelled), and
     // it recovers by being cancelled and prepared again, at a new nonce.
-    cancelNativePayment: async (operation, coords, payerNonce = null) => {
-      if (!nativePayment || !sourceCapability || !usesNativeAgreementPayment(operation) || !Number.isSafeInteger(coords?.expectedNonce)) return { cancelled: false, claimed: null };
-      const decide = (earlier) => askSource(decideWalletRelease, operation, { payerNonce, earlier })
+    // For BUYER_CANCEL over a host with closePayment, a payment its relay began is decided too: when both passes name the same payment, the
+    // host closes it between the second pass and the source's record, and the result, { cancelled: true, claimed: null, proof }, still needs
+    // finishPaymentClose. Any doubt there, unless the reader was asked and answered only `unsigned`, is { cancelled: false, claimed: null,
+    // unresolved: true }. A payer nonce used by then is a doubt too, but for a payment the relay never took the result names it as
+    // `usedNonce`, saves nothing, and lets finishPaymentClose ask the reader again: the caller decides on it. A plain cancellation for this
+    // caller needs finishPaymentClose too.
+    cancelNativePayment: async (operation, coords, payerNonce = null, caller = null) => {
+      const closing = caller === BUYER_CANCEL && closePayment !== null;
+      let neverBegun = null, question = null; // neverBegun: every read of the relay so far answered `unsigned`; null before the first
+      const readLane = (query) => { const before = neverBegun; neverBegun = false; const answer = signedLane(query); neverBegun = before !== false && answer === 'unsigned'; return answer; };
+      const kept = (held) => (closing && (!neverBegun || payerNonce !== coords.nonceFence) ? { cancelled: false, claimed: null, unresolved: true } : held);
+      if (!nativePayment || !sourceCapability || !usesNativeAgreementPayment(operation) || !Number.isSafeInteger(coords?.expectedNonce)) return kept({ cancelled: false, claimed: null });
+      const saved = () => ({ approval: db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(operation.id), original: coords });
+      const closingOptions = () => ({ operation: ops.get(operation.accountId, operation.id), signedLane: readLane, closing: saved() });
+      const decide = (earlier) => askSource(decideWalletRelease, operation, { payerNonce, earlier, ...(closing ? { ...closingOptions(), keepsUsed: () => !neverBegun } : {}) })
         .catch((error) => { if (error.code !== 'payment_recovery_uncertain') throw error; return { doubt: error.details }; });
+      // Confirms, in the transaction that ends the purchase, that the relay still never took this payment.
+      const neverTaken = ({ operation: { status }, coordinates: rows }) => {
+        Promise.resolve(readLane({ operationId: operation.id, kind: 'native' })).catch(() => {}); // a promise is no answer
+        if (!neverBegun || status !== operation.status || canonicalize(rows) !== canonicalize(coords)) throw new OperationError('payment_recovery_uncertain', 'the payment is not the one the relay never took any more', { operationId: operation.id });
+      };
       const earlier = await decide();
-      if (earlier.doubt) return { cancelled: false, claimed: earlier.doubt.claimed ?? null };
-      const unissued = async () => !(await decide(earlier)).doubt;
-      return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, () => sourceCapability.cancelNativeTransfer({ address: operation.terms.buyer.wallet, operationId: operation.id, payload: coords.payload, unissued })));
+      if (closing && neverBegun && earlier.doubt?.usedNonce !== undefined) {
+        const held = { cancelled: false, claimed: null, usedNonce: earlier.doubt.usedNonce };
+        closedPayments.set(held, neverTaken);
+        return held;
+      }
+      if (earlier.doubt) return kept({ cancelled: false, claimed: earlier.doubt.claimed ?? null });
+      const toClose = earlier.proof === CLOSE_REQUIRED, unchanged = (now) => canonicalize(now) === canonicalize(earlier);
+      const unissued = async (records) => {
+        const now = await decide(earlier);
+        if (now.doubt || (toClose && !unchanged(now))) return false;
+        if (toClose) askClose('close', question = { ...now.identity, ...records }, 'closed');
+        return true;
+      };
+      const held = await nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, () => sourceCapability.cancelNativeTransfer({ address: operation.terms.buyer.wallet, operationId: operation.id, payload: coords.payload, unissued, ...(toClose ? { closing: true } : {}) })));
+      if (!toClose) {
+        if (closing && held.cancelled) closedPayments.set(held, neverTaken);
+        return held.cancelled ? held : kept(held);
+      }
+      if (!question || held.cancelled !== true || held.proof !== CLOSED_BEFORE_SIGNING) return kept({ cancelled: false, claimed: null });
+      closedPayments.set(held, (rows) => {
+        if (!unchanged(paymentToClose({ sourceCapability, ...rows, ...saved() }))) throw new OperationError('payment_recovery_uncertain', 'the closed payment is not the purchase\'s own any more', { operationId: operation.id });
+        askClose('finish', question, 'checked');
+      });
+      return held;
     },
     // Cancelling a native payment whose reported transfer failed: once the
     // source reads it back failed at the saved nonce fence (releasing its
@@ -3194,16 +3258,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // cancelNativePayment does, so it never confirms or sends a transfer with
     // them again, however it was re-signed. A source that has claimed such a
     // transfer meanwhile (a signature lease naming it, in any process) is not
-    // cancelled.
-    nativePaymentFailed: (operation, coords) => {
+    // cancelled. `numberUsed` is the highest payer nonce a check already read as used, or null:
+    // with it, or when the source reads the nonce as used, only proof that the failed payment
+    // itself used exactly its own releases anything, answered as `{ usedByFailure: true, usedNonce }`.
+    // Without that proof a nonce read as used is answered as `{ usedNonce }`, or named on the error
+    // as `details.usedNonce`, so that the purchase keeps it.
+    nativePaymentFailed: (operation, coords, { numberUsed = null } = {}) => {
       if (!nativePayment || !usesNativeAgreementPayment(operation) || coords?.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) return false;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
-        if (!sourceCapability) return true; // The fixture has no issued source-transport lane.
+        if (!sourceCapability) return numberUsed === null; // The fixture has no issued source-transport lane.
         const payer = operation.terms.buyer.wallet;
-        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence });
-        if (result.disposition !== 'failed' || result.resolved !== true) return false;
-        const held = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) });
-        return held.cancelled === true;
+        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence, ...(numberUsed === null ? {} : { numberUsed }) });
+        const { usedNonce } = result, held = usedNonce === undefined ? false : { usedNonce };
+        if (result.disposition !== 'failed' || result.resolved !== true) return held;
+        const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload, unissued: async () => !payerWriteUnread(await sourceCapability.journal.entries(), payer, coords.expectedNonce) })
+          .catch((error) => { throw withUsedNonce(error, usedNonce); });
+        if (cancelled.cancelled !== true) return held;
+        return result.usedByFailure === true ? { usedByFailure: true, usedNonce } : true;
       }));
     },
     // Releases retained source intents at this purchase's nonce once a different
@@ -3308,7 +3379,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     countersignRequest,
     countersign: endIfStale(countersign),
   };
-  flightReaders.set(purchases, { planRunning, approvalRenewal });
+  flightReaders.set(purchases, { planRunning, approvalRenewal, closesPayments: closePayment !== null });
   return bindHostStop(purchases, stopped);
 }
 

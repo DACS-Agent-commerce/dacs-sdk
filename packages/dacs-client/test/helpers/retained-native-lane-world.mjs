@@ -19,7 +19,7 @@ import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { nativeWalletLaneKey, registerHeldTransportFacade } from '../../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
 import { walletLane, walletLaneKey } from '../../src/wallet/wallet-lane.mjs';
-import { networkInfo } from './network-info.mjs';
+import { releaseNetworkInfo } from './network-info.mjs';
 import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS as RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
@@ -35,7 +35,7 @@ const PRICE = { amount: '2.5', amountOs: '2500000000' };
 const NODE_BLOCK = 7;
 // The node answers of `world.node.set(purchase, { hash, mode })`.
 const NODE_MODES = Object.freeze({ executed: { state: 'included', status: 'confirmed' }, pending: { state: 'pending', status: 'confirmed' },
-  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'included', status: 'failed' } });
+  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'failed', status: 'failed' } });
 export const DAY_MS = 24 * 60 * 60 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -62,8 +62,8 @@ function createHold() {
 }
 
 // The source as a purchase flow gets it when another process sends: every member but `rpc`, registered as the source is.
-function withoutRpc(inner) {
-  const source = Object.freeze(Object.fromEntries(Object.entries(inner).filter(([name]) => name !== 'rpc')));
+function withoutRpc(inner, members) {
+  const source = Object.freeze({ ...Object.fromEntries(Object.entries(inner).filter(([name]) => name !== 'rpc')), ...members?.(inner) });
   registerHeldTransportFacade(source, inner);
   return source;
 }
@@ -74,41 +74,43 @@ const closeOnce = (close) => { let closing = null; return () => (closing ??= Pro
 /**
  * Builds the world. `handoffTtlMs` is the operations store's handoff lifetime; with `fileBacked` the purchase database is a
  * file beside the journal, so `restart()` reopens both. `pinVersion` is the source's pin label, `ownRpc: false` gives the purchase
- * flow a source without `rpc`, `signedLane` is the protocol's relay reader and `nonceSlotProof` the service's config member. Returns the stores, `verifier`, both public factories, counters (stop reads,
+ * flow a source without `rpc`, with the members `sourceMembers(source)` replaced, and `signedLane` and `closePayment` are the protocol's relay
+ * reader and close, `nonceSlotProof` the service's config member. `existing`, `{ directory, wallet: { address } }`, opens the files of another process's file-backed world instead of
+ * making new ones, and leaves them. Returns the stores, `verifier`, both public factories, counters (stop reads,
  * buyer access, seller lookups, identity reads, journal gets, source journal `entries()` calls, broadcasts), the authority
  * fixture, `seedCommitted`, `handOff` (approval and handoff) and `issue(key, {createNonce})` (also the one-time guard),
  * `compose(options)` and `serviceWith(protocol)` for other compositions over the same stores, `holdJournalGet()`,
  * `holdEntries()`, `holdNodeRead()`, `failEntries()`, `node` (`set`, `answer`), `sendRecorded`, `recordPasses`, `claimRow`, `reportPortal`,
- * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity`, `chainNonce` and `sourceNonce` (what the
+ * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity`, `chainNonce`, `networkInfo`, `head` (the node's last block) and `sourceNonce` (what the
  * source's node answers when it differs from the service's chain) are read live, and so is `clock`, the time the stores and both
  * factories read. `deadline` of `seedCommitted`, `handOff` and `issue` is the deadline of the purchase's signed Agreement.
  */
-export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false, pinVersion, ownRpc = true, signedLane, nonceSlotProof } = {}) {
+export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false, pinVersion, ownRpc = true, sourceMembers, signedLane, closePayment, nonceSlotProof, existing = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const authority = createAuthorityFixture();
   const { binding, currentLocal } = await bindFixture({ readAuthority: async (scope) => ({ ...await authority.read(scope),
     participants: scope.participants.map((claim) => ({ claim, profile: binding.profile, modules: TESTNET_PROFILE_TP1.tuple })) }) });
   const admission = { binding, currentLocal };
-  const wallet = createEphemeralWallet(), seller = createEphemeralWallet();
-  const directory = mkdtempSync(join(tmpdir(), 'retained-native-lane-')), journalPath = join(directory, 'journal.sqlite');
+  const wallet = existing?.wallet ?? createEphemeralWallet(), seller = createEphemeralWallet();
+  const directory = existing?.directory ?? mkdtempSync(join(tmpdir(), 'retained-native-lane-')), journalPath = join(directory, 'journal.sqlite');
   const databasePath = fileBacked ? join(directory, 'purchases.sqlite') : ':memory:';
   const counters = { stopReads: 0, buyerAccess: 0, sellerLookups: 0, identityReads: 0, journalGets: 0, entries: 0, broadcasts: 0 };
   const holds = { journalGet: null, entries: null, nodeRead: null, failEntries: false };
   const answers = new Map();
   let applyNode = () => {}, handles = [];
-  const world = { accountId: null, wallet, seller, verifier: null, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, clock: NOW, authority };
+  const world = { price: PRICE, accountId: null, wallet, seller, verifier: null, directory, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, networkInfo: releaseNetworkInfo(), clock: NOW, authority };
   const closeHandles = async () => { for (const close of handles) await close(); };
   t.after(async () => {
     for (const hold of [holds.journalGet, holds.entries, holds.nodeRead]) hold?.release();
-    try { await closeHandles(); } finally { rmSync(directory, { recursive: true, force: true }); }
+    try { await closeHandles(); } finally { if (!existing) rmSync(directory, { recursive: true, force: true }); }
   });
   const stopped = () => { counters.stopReads++; return world.stop; };
   // The host's one Listing verifier, for prepare and the protocol's eligibility reads. A seller is reached only after a fresh
   // eligibility read and its discovery read, so `sellerLookups` counts the fresh reads.
   const verifier = { verify: async (query) => {
     if (query.fresh) counters.sellerLookups++;
-    return { transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, anchor: { kind: 'storage-program', locator: 'TEST-locator' }, checks: [], evidence: { chainMode: 'public-chain-read' } };
+    return { transactable: true, payee: seller.address, price: world.price, contentHash: LISTING_HASH, anchor: { kind: 'storage-program', locator: 'TEST-locator' }, checks: [], evidence: { chainMode: 'public-chain-read' } };
   } };
   world.verifier = verifier;
   const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY });
@@ -136,11 +138,12 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     } };
     const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message) => {
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
-      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: networkInfo() });
+      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: world.networkInfo });
       // The source's node reports the same payer nonce as the service's chain, unless `sourceNonce` is set.
+      if (message === 'getLastBlockNumber' && world.head !== undefined) return Response.json({ result: 200, response: world.head });
       return message === 'getAddressNonce' ? Response.json({ result: 200, response: world.sourceNonce ?? world.chainNonce }) : undefined;
     } });
-    const source = ownRpc ? native.source : withoutRpc(native.source);
+    const source = ownRpc ? native.source : withoutRpc(native.source, sourceMembers);
     applyNode(native);
     handles = [closeOnce(() => native.source.close()), closeOnce(() => durable.close()), closeOnce(() => db.close())];
     const store = client.createSqlitePurchaseStore(), now = () => world.clock;
@@ -173,12 +176,12 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       const protocol = client.createProtocolPurchases({ ...factoryOptions({ passiveOnly, withStop }), ...(passiveOnly ? {} : { chain }), ...RECEIPT_LIMITS, buyerAccess: { assertWallet() { counters.buyerAccess++; } },
         listingVerifier: verifier, service: { kind: 'fixed-text' },
         dacsProtocol: { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: source.pins.endpoint, journal, bridgeFor: () => ({}) },
-          nativeSellerCommitment: commitment, nativeAgreementPayment: source, ...(signedLane === undefined ? {} : { signedLane }) } });
+          nativeSellerCommitment: commitment, nativeAgreementPayment: source, ...(signedLane === undefined ? {} : { signedLane }), ...(closePayment === undefined ? {} : { closePayment }) } });
       return { protocol, service: serviceWith(protocol, { passiveOnly, withStop }) };
     };
     Object.assign(world, { db, ops, coordinates, accountId: accounts.accountId, native, journal, durable, chain, serviceWith, compose: composeFactories }, composeFactories());
   }
-  compose(openFiles('create'));
+  compose(openFiles(existing ? 'open' : 'create'));
 
   // Closes the source, the journal and the database, reopens both files and composes everything again over them; the
   // wallet and seller identities stay. Only with `fileBacked`.
@@ -199,16 +202,16 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       gcr_edits: [debit, { type: 'storageProgram' }, debit, { type: 'nonce', operation: 'add', amount: 1 }] };
     const txHash = sha256Hex(JSON.stringify(content));
     const receipt = anchorReceipt({ logicalAddress, writer: wallet.claim, txHash, nonce: createNonce });
-    const terms = { buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: PRICE, network: 'testnet', rail: 'demos-native:DEM',
+    const terms = { buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: world.price, network: 'testnet', rail: 'demos-native:DEM',
       listing: { listingId: 'TEST-listing', version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
       protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, jobId, transportBinding: world.native.source.transportBinding } };
     const commitmentAddress = finalityCommitmentAddress(jobId);
     const sellerCommitment = { address: commitmentAddress, contentHash: sha256Hex(`TEST-commitment:${key}`), signer: seller.claim, committedAt: iso(NOW - 90_000), verifiedAt: iso(NOW - 60_000), substrate: 'source-native-one-node' };
     const agreement = { artifact: { jobId, ...(deadline === undefined ? {} : { terms: { deadline } }) }, hash: receipt.contentHash, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: receipt.contentHash },
-      anchorReceipt: receipt, signedProjection: { hash: txHash, content }, terms: { payee: seller.address, price: { amountOs: PRICE.amountOs } } };
+      anchorReceipt: receipt, signedProjection: { hash: txHash, content }, terms: { payee: seller.address, price: { amountOs: world.price.amountOs } } };
     const state = { preparedVerification: { evidence: { chainMode: 'public-chain-read' } },
       protocol: { stage: 'seller-committed', agreement, commitment: sellerCommitment, chainReadback: { [commitmentAddress]: { hash: sha256Hex(`TEST-commit-create:${key}`) } },
-      sellerReceipt: { agreementHash: receipt.contentHash, reservedMaximumOs: String(BigInt(PRICE.amountOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.payFeeCeilingOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.anchorFeeCeilingOs)) } } };
+      sellerReceipt: { agreementHash: receipt.contentHash, reservedMaximumOs: String(BigInt(world.price.amountOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.payFeeCeilingOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.anchorFeeCeilingOs)) } } };
     const { operation } = world.ops.createIdempotent({ accountId: world.accountId, kind: 'purchase', idempotencyKey: key, request: { key }, status, terms, termsHash: sha256Hex(`TEST-terms:${key}`), state, expiresAt, jobId });
     standIns.agreements.set(logicalAddress, receipt);
     standIns.commitments.set(jobId, { contentHash: sellerCommitment.contentHash, signer: sellerCommitment.signer, committedAt: sellerCommitment.committedAt });
@@ -250,7 +253,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.signedTransfer = (purchase, change = {}) => signedTransaction({ ...transferContent(world.coordinates.get(purchase.operationId)), ...change }, signHex);
   const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
 
-  // The node answers one transfer under `hash`: executed, pending, not-found or failed. Its `content` is the purchase's saved tuple
+  // The node answers one transfer under `hash`: executed, pending, not-found or failed, as version 1.0.0-rc.33 does. Its `content` is the purchase's saved tuple
   // unless a test gives another, and its signature is the wallet's over `hash`.
   const node = {
     set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)) }) {
@@ -259,8 +262,10 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       applyNode = (native) => {
         native.transaction = { hash, content: structuredClone(content), signature: signatureOf(hash), status: answer.status, blockNumber: NODE_BLOCK };
         native.block.content.ordered_transactions = [hash];
-        native.statusAnswer = answer.state === 'included' ? { state: 'included', blockNumber: NODE_BLOCK } : { state: answer.state };
+        native.statusAnswer = ['included', 'failed'].includes(answer.state) ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
       };
+      // A payment that failed in a block used its number.
+      if (mode === 'failed') world.chainNonce = Math.max(world.chainNonce, content.nonce);
       applyNode(world.native);
     },
     // The service chain's observation and body for `hash`, in place of the source reader's.
