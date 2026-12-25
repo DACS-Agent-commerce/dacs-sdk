@@ -270,13 +270,33 @@ Run it with Node 22.22.2 from a committed checkout without local changes, after 
 and `npm run generator:build`. It takes no argument. It packs the five packages, installs them in two empty folders, and starts
 the installed seller and the installed buyer driver as two processes. Only that install uses the network. Both processes talk to
 an offline test node on loopback HTTPS with a certificate and wallets made for that run. No real key, wallet or live node is
-used. The workflow job `two-process-fixture` runs the same command.
+used. The workflow job `two-process-fixture` runs the same command and then requires a record with the scope `full`.
 
 The run buys a report, refuses changed inputs, and stops and restarts each process at set points of a purchase. It stops
 after 20 minutes at the latest. The last line names the evidence folder and the outcome. That folder stays for reading, and
 the operator removes it. Everything else the run started or wrote is gone when it ends. The folder holds one result per case
-and the records `two-process-run` and `empty-directory-install`. Both records say `fixture`, so they never count as
-qualification. On another Node version only the install and its imports run, and the record says `imports-only`.
+and the records `two-process-run` and `empty-directory-install`. Every file in it says `fixture`, the records included, so none
+counts as qualification. On another Node version only the install and its imports run, and the record says `imports-only`.
+
+When the job fails, it uploads the evidence folder and keeps it for 30 days. Beside the results and records, the folder holds:
+
+- each test node's list of the writes it executed, and the end of each process's output;
+- the packed archives' names, versions and digests, and the seller's answer to a request that was delivered twice;
+- an index of these files with their digests.
+
+It holds no secret. The run makes its own random keys, passphrase and tokens. They stay in its scratch folder, which is not
+uploaded and is removed when the run ends.
+
+What the fixture run does not show:
+
+- The seller runs without two of its rules, because the test node has no reviewed build: new orders do not end when the
+  deployment evidence gets old, and neither the node's build nor its reported version is compared with a reviewed one.
+- The buyer's HTTPS connector to the seller is replaced by one that leads to the other process on loopback. The connector's own
+  address, DNS and TLS checks do not run.
+- The test node makes a new block only for a write, and it answers a write when that block is closed. A result that is still
+  pending, or a block that moves on without a write, is never met.
+- A purchase does not yet go on by itself after the seller stops at its commitment. The run shows only that nothing is
+  committed twice and nothing is paid there.
 
 ## The buyer driver's inputs and restarts
 
