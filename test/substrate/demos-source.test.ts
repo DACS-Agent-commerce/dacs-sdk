@@ -3,19 +3,21 @@ import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { logicalToStorageProgramName } from "../../src/canonical/addressing.js";
+import { sha256Hex } from "../../src/canonical/hash.js";
 import {
   EVIDENCE_CONTRACT_VERSION,
   EVIDENCE_HARD_LIMITS,
   accountIdentityExpect,
   evaluateStateEvidence,
 } from "../../src/substrate/evidence/contract.js";
-import type { EvidencePolicyLimits, OrdinaryReadExpect } from "../../src/substrate/evidence/contract.js";
+import type { EvidencePolicyLimits, OrdinaryReadExpect, TrustedStart } from "../../src/substrate/evidence/contract.js";
 import {
   EVIDENCE_QUESTION_TIMEOUT_MS,
   EVIDENCE_REQUEST_TIMEOUT_MS,
   createDemosSource,
 } from "../../src/substrate/evidence/demosSource.js";
 import type { NodeReply, OrdinaryQuestion, SourceReading } from "../../src/substrate/evidence/demosSource.js";
+import { checkedBlocks } from "../../src/substrate/evidence/state.js";
 
 // The source sets no profile revision yet, so the test supplies one to exercise checks past step 4.
 const profile = vi.hoisted(() => ({ revision: "example-revision" as string | null }));
@@ -82,7 +84,7 @@ const headerSample = (number: number, extra: Record<string, unknown> = {}): Reco
   contentBytes: `{"number":${number}}`,
   round: 1,
   signedMessage: `demos-precommit:${number}:1:${number.toString(16).padStart(64, "0")}`,
-  signatures: [],
+  signatures: {},
   ...extra,
 });
 
@@ -753,6 +755,9 @@ describe("demosSource", () => {
       segmentReplyJson(10, 10, 10, [{ ...headerSample(10), contentBytes: undefined }]),
       segmentReplyJson(10, 10, 10, [{ ...headerSample(10), signedMessage: 123 }]),
       segmentReplyJson(10, 10, 10, [{ ...headerSample(10), signatures: "not-a-list" }]),
+      segmentReplyJson(10, 10, 10, [{ ...headerSample(10), signatures: [] }]),
+      segmentReplyJson(10, 10, 10, [{ ...headerSample(10), signatures: null }]),
+      segmentReplyJson(10, 10, 10, [{ ...headerSample(10), signatures: { [ACCOUNT]: 123 } }]),
     ];
     for (const malformed of malformedBodies) {
       body = malformed;
@@ -760,6 +765,48 @@ describe("demosSource", () => {
       expect(reading.decision).toEqual(LOOKUP);
       expect(reading.replies).toHaveLength(1);
     }
+  });
+
+  it("reads a node-form signatures object and passes the headers through checkedBlocks", async () => {
+    const vectorFile = await import("../../packages/dacs-seller/test/vectors/revocation-proof-node.json", {
+      with: { type: "json" },
+    });
+    const vector = vectorFile.default.vectors["membership-sibling"];
+    const parentHeader = {
+      ...vector.reply.anchorParent,
+      round: null,
+      signedMessage: null,
+      signatures: {},
+    };
+    const anchorHeader = vector.reply.anchor;
+    const server = await startServer((_req, res) => {
+      sendJson(res, 200, segmentReplyJson(1200, 1201, 1201, [parentHeader, anchorHeader]));
+    });
+    const source = createDemosSource({ node: server.url, limits: defaultLimits() });
+
+    const reading = await source.fetch({ ask: "blocks", from: 1200, count: 2 });
+    expect(reading.complete).toBe(true);
+    if (!reading.complete) return;
+    expect(reading.reachedTip).toBe(true);
+
+    const decoded = JSON.parse(Buffer.from(reading.replies[0]!.bytes).toString("utf8")) as {
+      response: { headers: unknown[] };
+    };
+    const trust: TrustedStart = {
+      chain: { genesisHash: sha256Hex("revocation-proof-vector") },
+      checkpoint: { height: vector.pin.checkpoint.height, hash: vector.pin.checkpoint.blockHash },
+      signing: { shardSize: vector.pin.rules.shardSize, commitLock: vector.pin.rules.commitLock },
+    };
+    const checked = await checkedBlocks(
+      { blocks: decoded.response.headers as never, validatorLists: [vector.pin.trusted.validators] },
+      trust,
+    );
+    expect(Array.isArray(checked)).toBe(true);
+    if (!Array.isArray(checked)) return;
+    expect(checked.map((b) => ({ number: b.number, hash: b.hash }))).toEqual([
+      { number: parentHeader.number, hash: parentHeader.hash },
+      { number: anchorHeader.number, hash: anchorHeader.hash },
+    ]);
   });
 
   it("treats node busy, unsynced, above-head, pruned and unrecoverable replies as evidence unavailable without repeating", async () => {

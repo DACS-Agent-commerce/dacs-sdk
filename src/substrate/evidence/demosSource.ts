@@ -100,7 +100,8 @@ const isBlockSegmentHeader = (value: unknown): value is Readonly<{ number: numbe
   typeof value.contentBytes === "string" &&
   (value.round === null || isNonNegSafeInt(value.round)) &&
   (value.signedMessage === null || typeof value.signedMessage === "string") &&
-  Array.isArray(value.signatures);
+  isRecord(value.signatures) &&
+  Object.values(value.signatures).every((entry) => typeof entry === "string");
 
 const isValidatorEntry = (value: unknown): boolean =>
   isRecord(value) &&
