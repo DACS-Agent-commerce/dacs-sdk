@@ -50,6 +50,7 @@ export const UNCHECKED_IN_STEP_1 = deepFreeze([
   "course-replay",
   "switch-proof",
   "signed-open-cases",
+  "vet-matrix",
 ] as const);
 export type UncheckedStep1Check = (typeof UNCHECKED_IN_STEP_1)[number];
 

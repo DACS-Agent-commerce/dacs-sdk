@@ -1604,6 +1604,7 @@ describe("joinHostEvidence", () => {
       "course-replay",
       "switch-proof",
       "signed-open-cases",
+      "vet-matrix",
     ];
     expect(UNCHECKED_IN_STEP_1).toEqual(expected);
     expect(Object.isFrozen(UNCHECKED_IN_STEP_1)).toBe(true);
@@ -1889,5 +1890,239 @@ describe("joinHostEvidence", () => {
       why: DUPLICATE_REPORT_ROW_WHY,
     });
     expect(summary.complete).toBe(false);
+  });
+
+  it("bars candidate on any unlisted non-matched comparison on this build and catalog", () => {
+    const b = baseline({ completeOnly: true });
+    for (const status of ["diverged", "incomplete", "undecided"] as const) {
+      const prepCmp = makeCmp(b.catalog, b.prepRun, "http-browser", { status });
+      const prepRes = joinHostEvidence(
+        b.catalog,
+        b.candidate,
+        [b.webHost, b.stdioHost],
+        [b.webRun, b.stdioRun, b.prepRun],
+        [b.webCmp, b.stdioCmp, prepCmp],
+        [],
+      );
+      expect(prepRes.complete, `prepared ${status}`).toBe(false);
+
+      const unownedCmp = makeCmp(b.catalog, b.webRun, "node", {
+        by: "no-host-owner",
+        status,
+      });
+      const unownedRes = joinHostEvidence(
+        b.catalog,
+        b.candidate,
+        [b.webHost, b.stdioHost],
+        [b.webRun, b.stdioRun, b.prepRun],
+        [b.webCmp, b.stdioCmp, unownedCmp],
+        [],
+      );
+      expect(unownedRes.complete, `unowned ${status}`).toBe(false);
+    }
+
+    const matchedPrepCmp = makeCmp(b.catalog, b.prepRun, "http-browser", { status: "matched" });
+    const otherBuildUnownedCmp = makeCmp(b.catalog, b.webRun, "node", {
+      by: "no-host-owner",
+      build: BUILD_B,
+      status: "diverged",
+    });
+    const otherCatalogUnownedCmp = makeCmp(b.catalog, b.webRun, "node", {
+      by: "no-host-owner",
+      catalog: UNKNOWN_DIGEST,
+      status: "diverged",
+    });
+    const stillComplete = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp, matchedPrepCmp, otherBuildUnownedCmp, otherCatalogUnownedCmp],
+      [],
+    );
+    expect(stillComplete.complete).toBe(true);
+  });
+
+  it("fails candidate when a failed agreement-record run is listed by another host or left out", () => {
+    const b = baseline({ completeOnly: true, includeAgreement: true, agreementGroup: "agreement-record" });
+    const agrCase = b.catalog.cases.find((c) => c.id === "c-agreement")!;
+    const webAgrRun = readRun(toBytes(runFromReport(
+      {
+        catalog: b.catalog,
+        build: BUILD_A,
+        host: "http-browser",
+        by: "web-approval",
+        kind: "installed",
+        standIns: [],
+        packages: [{ name: "@kynesyslabs/dacs", sha256: PKG_SHA_A }],
+      },
+      agrCase,
+      [{ file: "agreement.test.ts", title: "c-agreement", outcome: "passed" }],
+    )));
+    const stdioBadAgr = readRun(toBytes(runFromReport(
+      {
+        catalog: b.catalog,
+        build: BUILD_A,
+        host: "stdio",
+        by: "command-line-join",
+        kind: "installed",
+        standIns: [],
+        packages: [{ name: "@kynesyslabs/dacs", sha256: PKG_SHA_A }],
+      },
+      agrCase,
+      [{ file: "agreement.test.ts", title: "c-agreement", outcome: "failed" }],
+    )));
+    const webWithAgr = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      selectedCases: ["c-web", "c-agreement"],
+      runDigests: [b.webRun.digest, webAgrRun.digest],
+      comparisonDigests: [b.webCmp.digest],
+    }));
+    const stdioWithBadAgr = readHostEvidence(toBytes({
+      ...b.stdioHostRaw,
+      runDigests: [b.stdioRun.digest, stdioBadAgr.digest],
+    }));
+    const crossHost = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [webWithAgr, stdioWithBadAgr],
+      [b.webRun, webAgrRun, b.stdioRun, stdioBadAgr, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(crossHost.hostReports.find((r) => r.host === "stdio")).toMatchObject({
+      status: "failed",
+      reasons: ["case-failed"],
+    });
+    expect(crossHost.complete).toBe(false);
+
+    const fixtureBadAgr = readRun(toBytes(runFromReport(
+      {
+        catalog: b.catalog,
+        build: BUILD_A,
+        host: "fixture",
+        by: "case-list",
+        kind: "fixture",
+        standIns: [],
+      },
+      agrCase,
+      [{ file: "agreement.test.ts", title: "c-agreement", outcome: "failed" }],
+    )));
+    const leftOutFixture = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [webWithAgr, b.stdioHost],
+      [b.webRun, webAgrRun, b.stdioRun, b.prepRun, fixtureBadAgr],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(leftOutFixture.overallCoverage.leftOut.some((item) => item.run === fixtureBadAgr.digest)).toBe(true);
+    expect(leftOutFixture.complete).toBe(false);
+
+    const clean = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [webWithAgr, b.stdioHost],
+      [b.webRun, webAgrRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(clean.complete).toBe(true);
+  });
+
+  it("rejects runs with two payments even when judged passed", () => {
+    const b = baseline({ completeOnly: true });
+    const payYes = { event: "payment", by: "buyer", happened: "yes", committed: "no" };
+    const payCommitted = { event: "payment", by: "buyer", happened: "yes", committed: "yes", comparedWith: PKG_SHA_A };
+    const sellerPay = { event: "payment", by: "seller", happened: "yes", committed: "no" };
+    const badSeenCases: { label: string; seen: Record<string, unknown>[] }[] = [
+      { label: "same job", seen: [{ ...payYes, job: "j1" }, { ...payYes, job: "j1" }] },
+      { label: "no job", seen: [payYes, payYes] },
+      { label: "two committed", seen: [{ ...payCommitted, job: "j1" }, { ...payCommitted, job: "j1" }] },
+      { label: "seller payment", seen: [{ ...sellerPay, job: "j1" }] },
+      { label: "no job alongside named job", seen: [payYes, payYes, { ...payYes, job: "j1" }] },
+    ];
+    for (const tc of badSeenCases) {
+      const badRun = makeRun(b.catalog, { seen: tc.seen, judged: { result: "passed", why: "claimed passed" } });
+      const badCmp = makeCmp(b.catalog, badRun, "http-browser", { status: "matched", secondPaymentDetected: false });
+      const webBad = readHostEvidence(toBytes({
+        ...b.webHostRaw,
+        runDigests: [badRun.digest],
+        comparisonDigests: [badCmp.digest],
+      }));
+      const res = joinHostEvidence(
+        b.catalog,
+        b.candidate,
+        [webBad, b.stdioHost],
+        [badRun, b.stdioRun, b.prepRun],
+        [badCmp, b.stdioCmp],
+        [],
+      );
+      expect(res.hostReports.find((r) => r.host === "http-browser"), tc.label).toMatchObject({
+        status: "failed",
+        reasons: ["second-payment"],
+      });
+      expect(res.complete, tc.label).toBe(false);
+    }
+
+    const badPrep = makeRun(b.catalog, {
+      case: "c-prep",
+      kind: "fixture",
+      by: "case-list",
+      on: { build: BUILD_A, host: "node 22", standIns: [] },
+      seen: [{ ...payYes, job: "j1" }, { ...payYes, job: "j1" }],
+      judged: { result: "passed", why: "claimed passed" },
+    });
+    const prepRes = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, badPrep],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(prepRes.complete).toBe(false);
+
+    const twoJobsRun = makeRun(b.catalog, {
+      seen: [{ ...payYes, job: "j1" }, { ...payYes, job: "j2" }],
+      judged: { result: "passed", why: "matched expected course" },
+    });
+    const twoJobsCmp = makeCmp(b.catalog, twoJobsRun, "http-browser");
+    const webTwoJobs = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      runDigests: [twoJobsRun.digest],
+      comparisonDigests: [twoJobsCmp.digest],
+    }));
+    const twoJobsRes = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [webTwoJobs, b.stdioHost],
+      [twoJobsRun, b.stdioRun, b.prepRun],
+      [twoJobsCmp, b.stdioCmp],
+      [],
+    );
+    expect(twoJobsRes.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "passed",
+      reasons: [],
+    });
+    expect(twoJobsRes.complete).toBe(true);
+  });
+
+  it("fails claimed host with catalog-mismatch when host evidence is missing", () => {
+    const b = baseline({ completeOnly: true });
+    const otherCatalogCandidate = readCandidate(toBytes({ ...b.candidateRaw, catalogDigest: UNKNOWN_DIGEST }));
+    const res = joinHostEvidence(
+      b.catalog,
+      otherCatalogCandidate,
+      [b.stdioHost],
+      [b.stdioRun, b.prepRun],
+      [b.stdioCmp],
+      [],
+    );
+    expect(res.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["catalog-mismatch", "missing-host-evidence"],
+    });
+    expect(res.complete).toBe(false);
   });
 });

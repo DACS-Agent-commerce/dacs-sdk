@@ -1,7 +1,7 @@
 import { deepFreeze } from "../../src/internal/deepFreeze.js";
 import { TP1_APPROVED_CHAIN_IDENTITY } from "../../src/wire/node-endpoint.js";
 import { DUPLICATE_REPORT_ROW_WHY } from "../conformance/acceptance/ledger.js";
-import { coverage, type Catalog, type Run } from "../conformance/acceptance/trace.js";
+import { count, coverage, type Catalog, type Count, type Run } from "../conformance/acceptance/trace.js";
 import {
   DUPLICATE_REPORT_ROW_REASON,
   hostHasInstalledCase,
@@ -59,6 +59,26 @@ const needsCourse = (catalog: Catalog, caseId: string): boolean =>
 
 function deny(refusal: GateRefusal, reason: string): GateDecision {
   return deepFreeze({ allowed: false, refusal, reason, authority: "none" });
+}
+
+const exceeds = (c: Count, limit: number): boolean => (c.known ? c.n : c.atLeast) > limit;
+
+function hasSecondPayment(run: Run): boolean {
+  const jobs = new Set<string>([
+    ...run.seen.map((e) => e.job).filter((j): j is string => j !== undefined),
+    ...run.answers.map((a) => a.job),
+  ]);
+  for (const job of jobs.size > 0 ? jobs : [undefined]) {
+    if (exceeds(count(run, "payment", "buyer", job), 1)) return true;
+    if (exceeds(count(run, "committed payment", "buyer", job), 1)) return true;
+    if (exceeds(count(run, "payment", "seller", job), 0)) return true;
+  }
+  if (jobs.size > 0) {
+    const noJob = (by: "buyer" | "seller", committedOnly: boolean): number =>
+      run.seen.filter((e) => e.event === "payment" && e.by === by && e.job === undefined && (committedOnly ? e.committed === "yes" : e.happened === "yes")).length;
+    if (noJob("buyer", false) > 1 || noJob("buyer", true) > 1 || noJob("seller", false) > 0) return true;
+  }
+  return false;
 }
 
 /** `nowMs` is the caller's own clock; a request never brings its time. */
@@ -127,6 +147,7 @@ export function joinHostEvidence(
     else hostMap.set(h.host, h);
   }
   const listed = new Set([...hostMap.values()].flatMap((h) => h.runDigests));
+  const listedComparisons = new Set([...hostMap.values()].flatMap((h) => h.comparisonDigests));
   const caseState = new Map(catalog.cases.map((c) => [c.id, c.state]));
   const hostReports: HostReport[] = [];
   for (const claimed of candidate.claimedHosts) {
@@ -173,6 +194,8 @@ export function joinHostEvidence(
       if (run.catalog !== catalog.digest) { add("run-catalog-mismatch"); continue; }
       if (run.kind !== "fixture" && !packagesMatch(candidate.packages, run.on.packages ?? [])) { add("run-package-mismatch"); continue; }
       if (run.kind !== "fixture" && needsCourse(catalog, run.case) && !compared.has(digest)) { add("run-not-compared"); continue; }
+      if (hasSecondPayment(run)) add("second-payment");
+      if (caseState.get(run.case) !== "waits for the change of version" && run.judged?.result === "failed") add("case-failed");
       hostRuns.push(run);
       accepted.add(digest);
     }
@@ -213,6 +236,21 @@ export function joinHostEvidence(
   let complete = overallCoverage.complete && hostReports.length > 0 && unclaimedHosts.length === 0;
   if (hostReports.some((r) => r.status !== "passed")) complete = false;
   if (unreadable.length > 0) complete = false;
+  const hasUnlistedNonMatchedCmp = [...cmpMap.values()].some(
+    (c) => c.build === candidate.build && c.catalog === catalog.digest && c.status !== "matched" && !listedComparisons.has(c.digest),
+  );
+  const hasLeftOutFailedRun = overallCoverage.leftOut.some((item) => {
+    const r = runMap.get(item.run);
+    return r !== undefined
+      && r.on.build === candidate.build
+      && r.catalog === catalog.digest
+      && caseState.get(r.case) !== "waits for the change of version"
+      && r.judged?.result === "failed";
+  });
+  const hasFixtureSecondPayment = [...runMap.values()].some(
+    (r) => r.kind === "fixture" && r.on.build === candidate.build && r.catalog === catalog.digest && hasSecondPayment(r),
+  );
+  if (hasUnlistedNonMatchedCmp || hasLeftOutFailedRun || hasFixtureSecondPayment) complete = false;
   return deepFreeze({
     candidateBuild: candidate.build,
     catalogDigest: catalog.digest,
