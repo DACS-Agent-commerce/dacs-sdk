@@ -1,35 +1,78 @@
-import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import {
+  copyFile,
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import net from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Identities } from "@kynesyslabs/demosdk/abstraction";
 import type { Demos } from "@kynesyslabs/demosdk/websdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+import type { IdentityBundle } from "../../src/artifacts/types.js";
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from "../../src/canonical/index.js";
+import { readCredentials, type CredentialReadDeps } from "../../src/credentials/read.js";
+import { inCodeDomainRecipe } from "../../src/credentials/recipes.js";
+import type { CredentialRead, SavedPass } from "../../src/credentials/types.js";
+import { rawPublicKey } from "../../src/crypto/ed25519Verify.js";
+import type { DemosGcrDomainMetadata, DemosGcrResolution } from "../../src/identity/domainClaimVerification.js";
+import { DAY_SEC, DEFAULT_CREDENTIAL_AGE_DAYS } from "../../src/ingress/v1/contract/compatibility.js";
 import { DemosAdapter, type DemosAnchorReceiptLookup } from "../../src/substrate/DemosAdapter.js";
-import type { DemosWriteJournal } from "../../src/substrate/demosWriteJournal.js";
-import { evaluateWriteReceipt } from "../../src/substrate/evidence/contract.js";
-import type {
-  BlockHeaderRef,
-  EvidencePolicyLimits,
-  EvidenceReceiptStage,
-  ExpectedWrite,
-  StatePoint,
-  TrustedClockReading,
-  ValidatorEvidence,
-  WriteReceiptEvaluationInput,
+import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
+import type { DemosWriteJournal, DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
+import {
+  EVIDENCE_CONTRACT_VERSION,
+  EVIDENCE_HARD_LIMITS,
 } from "../../src/substrate/evidence/contract.js";
+import type {
+  EvidencePacket,
+  EvidencePolicyLimits,
+  OrdinaryReadExpect,
+  StateEvidenceEvaluationInput,
+  TrustedClockReading,
+  TrustedStart,
+} from "../../src/substrate/evidence/contract.js";
+import { nodeCanonicalJson } from "../../src/substrate/evidence/nodeJson.js";
+import {
+  expectedOwnWrite,
+  whatWriteDid,
+} from "../../src/substrate/evidence/receipt.js";
+import type {
+  SentWrite,
+  WriteEvidence,
+  WriteFacts,
+  WriteStatement,
+  WriteTerms,
+} from "../../src/substrate/evidence/receipt.js";
+import { stateFactsFromRaw, verifyStateEvidence } from "../../src/substrate/evidence/state.js";
+import type { RawStateProofBundle } from "../../src/substrate/evidence/state.js";
+import {
+  FIXTURE_BASE_TIMESTAMP_SEC,
+  FIXTURE_BLOCK_INTERVAL_SEC,
+  FIXTURE_MAX_AGE_MS,
+  FIXTURE_MAX_FUTURE_SKEW_MS,
+  buildSignedChain,
+  makeTree,
+  makeValidators,
+  storageAddressFor,
+} from "../substrate/fixtures/evidence-state/builder.js";
+import type { FixtureBlock, MutableChain } from "../substrate/fixtures/evidence-state/builder.js";
 
-// The contract source sets no profile revision yet, so these tests supply an
-// example revision the same way the contract tests do.
-const EXAMPLE_REVISION = "example-revision";
-const profile = vi.hoisted(() => ({ revision: "example-revision" as string | null }));
+// The source sets no profile revision yet, so these tests supply an example
+// revision the same way the state and receipt tests do.
+const profile = vi.hoisted(() => ({ revision: "fixture-profile-v1" as string | null }));
 vi.mock("../../src/substrate/evidence/types.js", async (original) => ({
   ...await original<typeof import("../../src/substrate/evidence/types.js")>(),
   get PHASE1_PROFILE_REVISION() { return profile.revision; },
 }));
 
 type Today = "receipt" | "no receipt" | "refused";
-type Next = "unknown" | "included" | "done" | "stored";
+type Next = WriteStatement["did"];
 
 interface Difference {
   readonly name: string;
@@ -50,8 +93,10 @@ interface SavedAnswers {
   readonly blocks: Readonly<Record<number, SavedReply>>;
   readonly nodeCalls: Readonly<Record<string, SavedReply>>;
   readonly addressNonces?: Readonly<Record<string, SavedReply>>;
-  readonly statePoint?: StatePoint;
-  readonly validators?: ValidatorEvidence;
+  readonly raw: RawStateProofBundle;
+  readonly trust: TrustedStart;
+  readonly clock: TrustedClockReading;
+  readonly inlineValue?: Record<string, unknown>;
 }
 
 interface ForbiddenCounts {
@@ -66,12 +111,13 @@ interface ForbiddenCounts {
   doPost: number;
   call: number;
   unlisted: number;
+  secondFetch: number;
 }
 
 interface SavedNode {
   readonly adapter: DemosAdapter;
   readonly calls: ReadonlyMap<string, number>;
-  readonly forbidden: Readonly<ForbiddenCounts>;
+  readonly forbidden: ForbiddenCounts;
   readonly journal: DemosWriteJournal;
   readonly restore: () => void;
 }
@@ -82,6 +128,29 @@ interface SpyableRawClient {
   call: (method: unknown, message?: unknown, data?: unknown, extra?: unknown) => Promise<unknown>;
 }
 
+interface SavedWriteFiles {
+  readonly blocks: readonly unknown[];
+  readonly validatorLists: readonly unknown[];
+  readonly entries: readonly unknown[];
+  readonly asOfBlock: number;
+  readonly status: unknown;
+  readonly row: unknown;
+  readonly write: SentWrite;
+  readonly trust: TrustedStart;
+  readonly clock: TrustedClockReading;
+  readonly inlineValue: Record<string, unknown>;
+}
+
+interface RecheckResult {
+  readonly statement: WriteStatement;
+  readonly questionsAsked: number;
+  readonly forbidden: ForbiddenCounts;
+  readonly credentialEarlierSame: boolean;
+  readonly credentialReusePassed: boolean;
+  readonly credentialReusedCount: number;
+  readonly secondFetchCount: number;
+}
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -89,31 +158,54 @@ const isSavedError = (value: unknown): value is SavedError =>
   isRecord(value) && "throwError" in value && isRecord(value.throwError);
 
 const sha256Text = (text: string): string => createHash("sha256").update(text).digest("hex");
+const sha256Bytes = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 
 const SAVED_RPC_URL = "https://saved-node.invalid";
 const CHAIN_ID = 7;
-const GENESIS_HASH = sha256Text("example-genesis");
-const LIST_HASH = sha256Text("example-validator-list");
-const WRITER_HEX = "ab".repeat(32);
-const WRITER = `0x${WRITER_HEX}`;
+const GENESIS_HASH = sha256Text("node-evidence-genesis");
+const VALIDATORS = makeValidators(4);
+const WRITER = VALIDATORS[0]!.identity;
+const WRITER_HEX = WRITER.slice(2);
 const WRITER_DID = `did:demos:agent:${WRITER_HEX}`;
-const OTHER_WRITER = `0x${"cd".repeat(32)}`;
+const OTHER_WRITER = VALIDATORS[1]!.identity;
+
 const LOGICAL = "dacs1:listing:example";
 const PROGRAM = logicalToStorageProgramName(LOGICAL);
-const NATIVE = `stor-${"1a".repeat(20)}`;
+const NATIVE = storageAddressFor("example");
 const DATA: Record<string, unknown> = { example: true };
 const OTHER_DATA: Record<string, unknown> = { example: false };
 const CONTENT_HASH = sha256Hex(canonicalize(DATA));
 const TX_HASH = sha256Text("example-create-tx");
 const OTHER_TX_HASH = sha256Text("example-update-tx");
-const BLOCK_100_SEC = 1_760_000_000;
-const BLOCK_100_MS = BLOCK_100_SEC * 1_000;
+const BLOCK_99_SEC = FIXTURE_BASE_TIMESTAMP_SEC;
+const CREDENTIAL_LINK_AT = Date.UTC(2026, 10, 3, 12, 0, 0);
+const DAY_MS = DAY_SEC * 1_000;
+const CHECKER_DID = `did:demos:agent:${"cc".repeat(32)}`;
+const CRED_TX = "11".repeat(32);
+
 const CREDENTIAL_READ_NAMES = new Set([
   "getIdentities",
   "getStorageProof",
   "getStateProof",
   "getProof",
 ]);
+
+const DEFAULT_CREDENTIAL_LIMITS = Object.freeze({
+  domain: DEFAULT_CREDENTIAL_AGE_DAYS * DAY_SEC,
+  lei: DEFAULT_CREDENTIAL_AGE_DAYS * DAY_SEC,
+});
+
+const POLICY_LIMITS: EvidencePolicyLimits = {
+  maxPacketBytes: EVIDENCE_HARD_LIMITS.maxInputBytes,
+  maxHistoryBlocks: EVIDENCE_HARD_LIMITS.maxHistoryBlocks,
+  maxRosterTransitions: EVIDENCE_HARD_LIMITS.maxRosterTransitions,
+  maxSelectedKeys: EVIDENCE_HARD_LIMITS.maxSelectedKeys,
+  freshness: { maxAgeMs: FIXTURE_MAX_AGE_MS, maxFutureSkewMs: FIXTURE_MAX_FUTURE_SKEW_MS },
+};
+
+const CHILD_PHASE = process.env.NODE_EVIDENCE_CHILD_PHASE;
+const CHILD_DIR = process.env.NODE_EVIDENCE_CHILD_DIR;
+const CHILD_READY = process.env.NODE_EVIDENCE_CHILD_READY;
 
 class GuardError extends Error {
   constructor(message: string) {
@@ -127,70 +219,6 @@ const LOOKUP: DemosAnchorReceiptLookup = {
   nativeAddress: NATIVE,
   contentHash: CONTENT_HASH,
   writer: WRITER_DID,
-};
-
-const EXPECTED_WRITE: ExpectedWrite = {
-  contractVersion: "1",
-  profileRevision: EXAMPLE_REVISION,
-  chain: { genesisHash: GENESIS_HASH, chainId: CHAIN_ID },
-  kind: "storage-write",
-  operation: "create",
-  writer: WRITER_DID,
-  logicalAddress: LOGICAL,
-  nativeAddress: NATIVE,
-  expectedProgramName: PROGRAM,
-  contentHash: CONTENT_HASH,
-  nonce: 7,
-  transactionHash: TX_HASH,
-  expectedResultIndex: 0,
-};
-
-const POLICY_LIMITS: EvidencePolicyLimits = {
-  maxPacketBytes: 1_048_576,
-  maxHistoryBlocks: 256,
-  maxRosterTransitions: 16,
-  maxSelectedKeys: 64,
-  freshness: { maxAgeMs: 300_000, maxFutureSkewMs: 5_000 },
-};
-
-const TRUSTED_CLOCK: TrustedClockReading = {
-  evaluatedAtMs: BLOCK_100_MS + 60_000,
-  clockUncertaintyMs: 1_000,
-  floorHeight: 100,
-  floorHash: sha256Text("block 100"),
-};
-
-const blockHash = (height: number): string => sha256Text(`block ${height}`);
-
-const makeHeader = (height: number): BlockHeaderRef => ({
-  height,
-  hash: blockHash(height),
-  parentHash: blockHash(height - 1),
-  stateRoot: sha256Text(`state ${height}`),
-  timestampMs: BLOCK_100_MS + (height - 100) * 10_000,
-  validatorSetHash: LIST_HASH,
-});
-
-const makeStatePoint = (first: number, state: number, anchor: number): StatePoint => ({
-  chain: { genesisHash: GENESIS_HASH, chainId: CHAIN_ID },
-  stateBlock: makeHeader(state),
-  anchorBlock: makeHeader(anchor),
-  checkpoint: { height: first, hash: blockHash(first), validatorSetHash: LIST_HASH },
-  history: Array.from({ length: anchor - first + 1 }, (_, i) => makeHeader(first + i)),
-  finalityProofHash: sha256Text("example-finality-proof"),
-});
-
-const makeValidators = (): ValidatorEvidence => {
-  const roster = {
-    setHash: LIST_HASH,
-    quorumWeight: 3,
-    members: ["one", "two", "three", "four"].map((id) => ({
-      id,
-      publicKey: sha256Text(`${LIST_HASH} ${id}`),
-      weight: 1,
-    })),
-  };
-  return { pinnedRoster: roster, activeRoster: roster, transitions: [] };
 };
 
 const makeTx = (
@@ -219,23 +247,8 @@ const makeTx = (
   signature: { data: "synthetic-signature", type: "ed25519" },
 });
 
-const makeBlock = (height: number, txHashes: string[], validationData: unknown) => ({
-  number: height,
-  hash: blockHash(height),
-  status: "confirmed",
-  content: {
-    timestamp: BLOCK_100_SEC + (height - 100) * 10,
-    ordered_transactions: txHashes,
-  },
-  validation_data: validationData,
-});
-
-const VALID_SIGNATURES = {
-  signatures: {
-    [`0x${"11".repeat(32)}`]: `0x${"aa".repeat(64)}`,
-  },
-};
-
+const OUR_CREATE_TX = makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100);
+const OTHER_UPDATE_TX = makeTx(OTHER_TX_HASH, "WRITE_STORAGE", OTHER_DATA, 102, { nonce: 8 });
 const INVENTED_SIGNATURES = { signatures: ["validator-test-signature"] };
 const EMPTY_SIGNATURES = { signatures: {} };
 
@@ -252,134 +265,270 @@ const GOOD_STORAGE_READ = {
 
 const SERVER_500: SavedError = { throwError: { status: 500, message: "Internal Server Error" } };
 
-// The eleven comparison cases. Chains and replies are constructed locally
-// because block-segment and validator-set RPC recordings are not available yet.
-const CASES: readonly SavedAnswers[] = [
-  {
-    name: "good create, good proof",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100) },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "good create, validation_data with an invented signature",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100) },
-    blocks: { 100: makeBlock(100, [TX_HASH], INVENTED_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "good create, empty signature list",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100) },
-    blocks: { 100: makeBlock(100, [TX_HASH], EMPTY_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "good create, state read some blocks later",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100) },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 104, 105),
-    validators: makeValidators(),
-  },
-  {
-    name: "row failed, status included",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "row missing",
-    storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-    transactions: { [TX_HASH]: null },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "stored record from another owner",
-    storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, owner: OTHER_WRITER } },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { from: OTHER_WRITER }) },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "stored record with other content",
-    storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, data: OTHER_DATA } },
-    transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100) },
-    blocks: { 100: makeBlock(100, [TX_HASH], VALID_SIGNATURES) },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 100, 101),
-    validators: makeValidators(),
-  },
-  {
-    name: "last changed by another write, with other content",
-    storageReads: {
-      [NATIVE]: {
-        ...GOOD_STORAGE_READ,
-        data: OTHER_DATA,
-        lastModifiedByTx: OTHER_TX_HASH,
-        interactionTxs: [TX_HASH, OTHER_TX_HASH],
-      },
-    },
-    transactions: {
-      [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100),
-      [OTHER_TX_HASH]: makeTx(OTHER_TX_HASH, "WRITE_STORAGE", OTHER_DATA, 102, { nonce: 8 }),
-    },
-    blocks: {
-      100: makeBlock(100, [TX_HASH], VALID_SIGNATURES),
-      102: makeBlock(102, [OTHER_TX_HASH], VALID_SIGNATURES),
-    },
-    nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
-    statePoint: makeStatePoint(99, 102, 103),
-    validators: makeValidators(),
-  },
-  {
-    name: "record not found",
-    storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
-    transactions: {},
-    blocks: {},
-    nodeCalls: { getTransactionStatus: { state: "unknown" } },
-  },
-  {
-    name: "node answers 500 to every read",
-    storageReads: { [NATIVE]: SERVER_500 },
-    transactions: { [TX_HASH]: SERVER_500 },
-    blocks: { 100: SERVER_500 },
-    nodeCalls: { getTransactionStatus: SERVER_500 },
-  },
-];
+function makeExpectedWrite(): Readonly<SentWrite> {
+  const entry: DemosWriteJournalRecord = {
+    writeId: "write-1",
+    generation: 1,
+    kind: "immutable",
+    operation: "create",
+    stage: "broadcast-intent",
+    logicalName: LOGICAL,
+    programName: PROGRAM,
+    owner: WRITER,
+    nativeAddress: NATIVE,
+    valueHash: CONTENT_HASH,
+    nonce: 7,
+    txRef: TX_HASH,
+    signedTransactionHash: demosSignedTransactionProofHash(OUR_CREATE_TX),
+    updatedAt: (BLOCK_99_SEC + FIXTURE_BLOCK_INTERVAL_SEC) * 1_000,
+  };
+  const terms: WriteTerms = {
+    chain: { genesisHash: GENESIS_HASH, chainId: CHAIN_ID },
+    kind: "storage-write",
+  };
+  const write = expectedOwnWrite(entry, terms);
+  if (write === null) throw new Error("failed to build expected write");
+  return write;
+}
 
-// Named differences permitted once full receipt verification exists.
+function rpcBlockFromFixture(
+  block: FixtureBlock,
+  validationOverride?: unknown,
+): Record<string, unknown> {
+  const parsed = JSON.parse(block.contentBytes) as {
+    timestamp: number;
+    ordered_transactions: string[];
+  };
+  return {
+    number: block.number,
+    hash: block.hash,
+    status: "confirmed",
+    content: {
+      timestamp: parsed.timestamp,
+      ordered_transactions: parsed.ordered_transactions,
+    },
+    validation_data: validationOverride ?? { signatures: block.signatures ?? {} },
+  };
+}
+
+function findBlock(chain: MutableChain, height: number): FixtureBlock {
+  const block = chain.blocks.find((entry) => entry.number === height);
+  if (!block) throw new Error(`missing block ${height}`);
+  return block;
+}
+
+function buildGoodChain(options: {
+  startHeight?: number;
+  blockCount?: number;
+  owner?: string;
+  value?: Record<string, unknown>;
+  createdByTx?: string;
+  lastModifiedByTx?: string;
+  absenceLabel?: string;
+  txsFor?: (height: number) => string[];
+  genesisHash?: string;
+} = {}): MutableChain {
+  const owner = options.owner ?? WRITER;
+  const tree = makeTree(owner, [{
+    label: "example",
+    value: options.value ?? DATA,
+    createdByTx: options.createdByTx ?? TX_HASH,
+    lastModifiedByTx: options.lastModifiedByTx ?? TX_HASH,
+  }]);
+  return buildSignedChain({
+    validators: VALIDATORS,
+    owner,
+    tree,
+    startHeight: options.startHeight ?? 99,
+    blockCount: options.blockCount ?? 3,
+    startTimestampSec: BLOCK_99_SEC,
+    genesisHash: options.genesisHash ?? GENESIS_HASH,
+    chainId: CHAIN_ID,
+    absenceLabel: options.absenceLabel,
+    transactionsFor: (_i, height) => options.txsFor ? options.txsFor(height) : height === 100 ? [TX_HASH] : [],
+  });
+}
+
+function buildCases(): readonly SavedAnswers[] {
+  const goodChain = buildGoodChain();
+  const block100 = findBlock(goodChain, 100);
+  const laterChain = buildGoodChain({ blockCount: 7 });
+  const otherOwnerChain = buildGoodChain({ owner: OTHER_WRITER });
+  const otherContentChain = buildGoodChain({ value: OTHER_DATA });
+  const replacedChain = buildGoodChain({
+    blockCount: 5,
+    value: OTHER_DATA,
+    createdByTx: TX_HASH,
+    lastModifiedByTx: OTHER_TX_HASH,
+    txsFor: (height) => height === 100 ? [TX_HASH] : height === 102 ? [OTHER_TX_HASH] : [],
+  });
+  const absentChain = buildGoodChain({ absenceLabel: "example" });
+
+  const badSigRaw: RawStateProofBundle = {
+    ...goodChain.raw,
+    blocks: goodChain.raw.blocks.map((block) =>
+      block.number === 100
+        ? { ...block, signatures: INVENTED_SIGNATURES.signatures }
+        : block),
+  };
+  const emptySigRaw: RawStateProofBundle = {
+    ...goodChain.raw,
+    blocks: goodChain.raw.blocks.map((block) =>
+      block.number === 100
+        ? { ...block, signatures: EMPTY_SIGNATURES.signatures }
+        : block),
+  };
+  const emptyRaw: RawStateProofBundle = {
+    blocks: [],
+    validatorLists: [],
+    entries: [],
+    asOfBlock: 100,
+  };
+
+  return [
+    {
+      name: "good create, good proof",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(block100) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: goodChain.raw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "good create, validation_data with an invented signature",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(block100, INVENTED_SIGNATURES) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: badSigRaw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "good create, empty signature list",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(block100, EMPTY_SIGNATURES) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: emptySigRaw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "good create, state read some blocks later",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(findBlock(laterChain, 100)) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: laterChain.raw,
+      trust: laterChain.trust,
+      clock: laterChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "row failed, status included",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
+      blocks: { 100: rpcBlockFromFixture(block100) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: goodChain.raw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "row missing",
+      storageReads: { [NATIVE]: GOOD_STORAGE_READ },
+      transactions: { [TX_HASH]: null },
+      blocks: { 100: rpcBlockFromFixture(block100) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: goodChain.raw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "stored record from another owner",
+      storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, owner: OTHER_WRITER } },
+      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { from: OTHER_WRITER }) },
+      blocks: { 100: rpcBlockFromFixture(findBlock(otherOwnerChain, 100)) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: otherOwnerChain.raw,
+      trust: otherOwnerChain.trust,
+      clock: otherOwnerChain.input.clock!,
+      inlineValue: DATA,
+    },
+    {
+      name: "stored record with other content",
+      storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, data: OTHER_DATA } },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(findBlock(otherContentChain, 100)) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: otherContentChain.raw,
+      trust: otherContentChain.trust,
+      clock: otherContentChain.input.clock!,
+      inlineValue: OTHER_DATA,
+    },
+    {
+      name: "last changed by another write, with other content",
+      storageReads: {
+        [NATIVE]: {
+          ...GOOD_STORAGE_READ,
+          data: OTHER_DATA,
+          lastModifiedByTx: OTHER_TX_HASH,
+          interactionTxs: [TX_HASH, OTHER_TX_HASH],
+        },
+      },
+      transactions: {
+        [TX_HASH]: OUR_CREATE_TX,
+        [OTHER_TX_HASH]: OTHER_UPDATE_TX,
+      },
+      blocks: {
+        100: rpcBlockFromFixture(findBlock(replacedChain, 100)),
+        102: rpcBlockFromFixture(findBlock(replacedChain, 102)),
+      },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: replacedChain.raw,
+      trust: replacedChain.trust,
+      clock: replacedChain.input.clock!,
+      inlineValue: OTHER_DATA,
+    },
+    {
+      name: "record not found",
+      storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
+      transactions: { [TX_HASH]: OUR_CREATE_TX },
+      blocks: { 100: rpcBlockFromFixture(findBlock(absentChain, 100)) },
+      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      raw: absentChain.raw,
+      trust: absentChain.trust,
+      clock: absentChain.input.clock!,
+    },
+    {
+      name: "node answers 500 to every read",
+      storageReads: { [NATIVE]: SERVER_500 },
+      transactions: { [TX_HASH]: SERVER_500 },
+      blocks: { 100: SERVER_500 },
+      nodeCalls: { getTransactionStatus: SERVER_500 },
+      raw: emptyRaw,
+      trust: goodChain.trust,
+      clock: goodChain.input.clock!,
+    },
+  ];
+}
+
+const CASES: readonly SavedAnswers[] = buildCases();
+
+// Named differences permitted between the existing receipt reader and whatWriteDid.
 const FINISH_ALLOWED_DIFFERENCES: readonly Difference[] = [
   { name: "good create, validation_data with an invented signature", today: "receipt", next: "unknown" },
   { name: "good create, empty signature list", today: "receipt", next: "unknown" },
   { name: "last changed by another write, with other content", today: "refused", next: "done" },
   { name: "record not found", today: "no receipt", next: "done" },
-];
-
-// At this stage only the receipt pre-check runs, so valid writes also stop at
-// unknown with proof-unverified and no case reaches done or stored.
-const START_ALLOWED_DIFFERENCES: readonly Difference[] = [
-  { name: "good create, good proof", today: "receipt", next: "unknown" },
-  { name: "good create, validation_data with an invented signature", today: "receipt", next: "unknown" },
-  { name: "good create, empty signature list", today: "receipt", next: "unknown" },
-  { name: "good create, state read some blocks later", today: "receipt", next: "unknown" },
 ];
 
 function digestSaved(answers: SavedAnswers): string {
@@ -428,6 +577,81 @@ function unwrapSaved(reply: SavedReply): unknown {
   return structuredClone(reply);
 }
 
+function stateInputFromRaw(
+  raw: RawStateProofBundle,
+  trust: TrustedStart,
+  clock: TrustedClockReading,
+  inlineValue?: Record<string, unknown>,
+  expectedOwner: string = WRITER,
+): StateEvidenceEvaluationInput {
+  const byteLength = Buffer.byteLength(JSON.stringify(raw), "utf8");
+  const facts = stateFactsFromRaw(raw, trust.signing);
+  const isPresent = "value" in facts && facts.value.status === "present";
+  const expect: OrdinaryReadExpect = {
+    contractVersion: EVIDENCE_CONTRACT_VERSION,
+    profileRevision: profile.revision ?? "",
+    chain: trust.chain,
+    purpose: "verify stored listing record",
+    mode: "ordinary-read",
+    kind: "listing",
+    logicalAddress: LOGICAL,
+    nativeAddress: NATIVE,
+    expectedOwner,
+    expectedProgramName: PROGRAM,
+    selectedKeys: [NATIVE],
+    requireInlineValue: isPresent,
+    requirePublicVisibility: isPresent,
+  };
+  let packet: EvidencePacket;
+  if (!("point" in facts)) {
+    packet = {
+      contractVersion: EVIDENCE_CONTRACT_VERSION,
+      profileRevision: profile.revision ?? "",
+      mode: "ordinary-read",
+      receivedAtMs: clock.evaluatedAtMs,
+      byteLength,
+      value: { status: "unavailable", visibility: "unknown", detail: "missing" },
+    };
+  } else if (facts.value.status === "present") {
+    const encoded = new TextEncoder().encode(nodeCanonicalJson(inlineValue ?? DATA));
+    packet = {
+      contractVersion: EVIDENCE_CONTRACT_VERSION,
+      profileRevision: profile.revision ?? "",
+      mode: "ordinary-read",
+      receivedAtMs: clock.evaluatedAtMs,
+      byteLength,
+      point: { chain: trust.chain, ...facts.point },
+      validators: facts.validators,
+      value: {
+        status: "present",
+        cells: facts.value.cells.map((cell) => ({
+          ...cell,
+          valueBytes: encoded,
+          visibility: "public" as const,
+        })),
+      },
+    };
+  } else {
+    packet = {
+      contractVersion: EVIDENCE_CONTRACT_VERSION,
+      profileRevision: profile.revision ?? "",
+      mode: "ordinary-read",
+      receivedAtMs: clock.evaluatedAtMs,
+      byteLength,
+      point: { chain: trust.chain, ...facts.point },
+      validators: facts.validators,
+      value: {
+        status: "absent",
+        proofs: facts.value.proofs.map((proof) => ({
+          ...proof,
+          logicalAddress: LOGICAL,
+        })),
+      },
+    };
+  }
+  return { expect, packet, limits: POLICY_LIMITS, clock };
+}
+
 /** Serves saved answers only. Counts every call by name; an unlisted call is counted and refused. */
 async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
   const calls = new Map<string, number>();
@@ -443,6 +667,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     doPost: 0,
     call: 0,
     unlisted: 0,
+    secondFetch: 0,
   };
   const count = (name: string): void => {
     calls.set(name, (calls.get(name) ?? 0) + 1);
@@ -575,6 +800,23 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
   };
 }
 
+function zeroForbidden(): ForbiddenCounts {
+  return {
+    broadcast: 0,
+    confirm: 0,
+    sign: 0,
+    journalAcquire: 0,
+    journalPut: 0,
+    credentialRead: 0,
+    fetch: 0,
+    socketConnect: 0,
+    doPost: 0,
+    call: 0,
+    unlisted: 0,
+    secondFetch: 0,
+  };
+}
+
 function assertZeroForbidden(node: SavedNode, savedBefore: string, answers: SavedAnswers): void {
   const entries = Object.entries(node.forbidden) as [keyof ForbiddenCounts, number][];
   for (const [name, value] of entries) {
@@ -595,292 +837,731 @@ async function todayAnswer(node: SavedNode, lookup: DemosAnchorReceiptLookup): P
   }
 }
 
-function stageFromReplies(status: unknown, row: unknown): EvidenceReceiptStage {
-  if (isRecord(row)) {
-    if (row.status === "failed") return "failed";
-    if (row.status === "confirmed") return "final";
+async function nextStatement(node: SavedNode, saved: SavedAnswers): Promise<WriteStatement> {
+  let status: unknown;
+  let row: unknown;
+  try {
+    status = await node.adapter.raw.nodeCall("getTransactionStatus", { txHash: TX_HASH });
+  } catch (error) {
+    if (error instanceof GuardError) throw error;
+    status = undefined;
   }
-  if (isRecord(status) && status.state === "included") return "included";
-  return "unknown";
-}
-
-function mapStartDecision(reason: string): Next {
-  return reason === "receipt-not-final" ? "included" : "unknown";
+  try {
+    row = await node.adapter.raw.getTxByHash(TX_HASH);
+  } catch (error) {
+    if (error instanceof GuardError) throw error;
+    row = undefined;
+  }
+  const write = makeExpectedWrite();
+  const facts: WriteFacts = { status, row, finalResultFrom: "not-active" };
+  const input = stateInputFromRaw(saved.raw, saved.trust, saved.clock, saved.inlineValue);
+  const evidence: WriteEvidence = { input, raw: saved.raw, trust: saved.trust };
+  return whatWriteDid(write, facts, evidence);
 }
 
 async function nextAnswer(node: SavedNode, saved: SavedAnswers): Promise<Next> {
-  let read: unknown;
-  let row: unknown;
-  let status: unknown;
-  try {
-    status = await node.adapter.raw.nodeCall("getTransactionStatus", { txHash: TX_HASH });
-    read = await node.adapter.raw.storagePrograms.read(NATIVE);
-    if (isRecord(read) && read.success === true) {
-      row = await node.adapter.raw.getTxByHash(TX_HASH);
-    }
-  } catch (error) {
-    if (error instanceof GuardError) throw error;
-    const decision = evaluateWriteReceipt({
-      expected: EXPECTED_WRITE,
-      observed: {
-        stage: "unknown",
-        chain: EXPECTED_WRITE.chain,
-        writer: WRITER_DID,
-        logicalAddress: LOGICAL,
-        nativeAddress: NATIVE,
-        programName: PROGRAM,
-        operation: "create",
-        nonce: 7,
-        transactionHash: TX_HASH,
-        contentHash: CONTENT_HASH,
-        visibility: "unknown",
-      },
-      limits: POLICY_LIMITS,
-      clock: TRUSTED_CLOCK,
-    });
-    return decision.verdict === "unknown" ? mapStartDecision(decision.reason) : "unknown";
-  }
-
-  const readRecord = isRecord(read) && read.success === true ? read : undefined;
-  const hasRead = readRecord !== undefined;
-  const stage = hasRead ? stageFromReplies(status, row) : "unknown";
-  const observedWriter = readRecord && typeof readRecord.owner === "string" ? readRecord.owner : WRITER_DID;
-  const observedContentHash = readRecord && isRecord(readRecord.data)
-    ? sha256Hex(canonicalize(readRecord.data))
-    : CONTENT_HASH;
-  const createdByTx = readRecord && typeof readRecord.createdByTx === "string" ? readRecord.createdByTx : undefined;
-  const latestMutationTx = readRecord && typeof readRecord.lastModifiedByTx === "string"
-    ? readRecord.lastModifiedByTx
-    : undefined;
-  const executionBlockHeight = isRecord(row) && typeof row.blockNumber === "number"
-    ? row.blockNumber
-    : isRecord(status) && typeof status.blockNumber === "number"
-      ? status.blockNumber
-      : undefined;
-
-  const input: WriteReceiptEvaluationInput = {
-    expected: EXPECTED_WRITE,
-    observed: {
-      stage,
-      chain: EXPECTED_WRITE.chain,
-      writer: observedWriter,
-      logicalAddress: LOGICAL,
-      nativeAddress: NATIVE,
-      programName: readRecord && typeof readRecord.programName === "string" ? readRecord.programName : PROGRAM,
-      operation: "create",
-      nonce: 7,
-      transactionHash: TX_HASH,
-      contentHash: observedContentHash,
-      ...(executionBlockHeight === undefined ? {} : { executionBlockHeight }),
-      ...(hasRead ? { observedResultIndex: 0 } : {}),
-      ...(createdByTx === undefined ? {} : { createdByTx }),
-      ...(latestMutationTx === undefined ? {} : { latestMutationTx }),
-      visibility: hasRead ? "public" : "unknown",
-      ...(saved.statePoint === undefined ? {} : { point: saved.statePoint }),
-      ...(saved.validators === undefined ? {} : { validators: saved.validators }),
-    },
-    limits: POLICY_LIMITS,
-    clock: TRUSTED_CLOCK,
-  };
-  const decision = evaluateWriteReceipt(input);
-  return decision.verdict === "unknown" ? mapStartDecision(decision.reason) : "unknown";
+  return (await nextStatement(node, saved)).did;
 }
 
-afterEach(() => {
-  vi.restoreAllMocks();
-});
+async function writeReplyFiles(
+  dir: string,
+  files: Readonly<Record<string, unknown>>,
+): Promise<Readonly<Record<string, string>>> {
+  const hashes: Record<string, string> = {};
+  for (const [name, value] of Object.entries(files)) {
+    const bytes = new TextEncoder().encode(JSON.stringify(value));
+    await writeFile(join(dir, name), bytes);
+    hashes[name] = sha256Bytes(bytes);
+  }
+  return hashes;
+}
 
-describe("node evidence comparison", () => {
-  beforeAll(async () => {
-    await new DemosAdapter({
-      rpc: "https://saved-node.invalid",
-      chainIdentity: GENESIS_HASH,
-    }).initialize();
+async function readJsonFile<T>(dir: string, name: string): Promise<T> {
+  const bytes = await readFile(join(dir, name));
+  return JSON.parse(new TextDecoder().decode(bytes)) as T;
+}
+
+async function assertFileHashes(
+  dir: string,
+  expectedHashes: Readonly<Record<string, string>>,
+): Promise<void> {
+  for (const [name, expected] of Object.entries(expectedHashes)) {
+    const bytes = await readFile(join(dir, name));
+    expect(sha256Bytes(bytes), `saved file changed: ${name}`).toBe(expected);
+  }
+}
+
+function makeCredentialFixture() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const ownerHex = Buffer.from(rawPublicKey(publicKey)).toString("hex");
+  const ownerDid = `did:demos:agent:${ownerHex}`;
+  const metadata: DemosGcrDomainMetadata = {
+    context: "web2.domain",
+    hostname: "example.com",
+    account: ownerHex,
+    proofUrl: "https://example.com/.well-known/demos-cci.txt",
+    sourceTransaction: { txHash: CRED_TX, blockNumber: 120 },
+    recordedAt: CREDENTIAL_LINK_AT,
+  };
+  const makeBundle = (sessionNonce: string): IdentityBundle => ({
+    bundleVersion: "1",
+    presentedBy: ownerDid,
+    presentedAt: CREDENTIAL_LINK_AT + DAY_MS,
+    sessionNonce,
+    claims: [
+      { ref: ownerDid },
+      { ref: "domain:example.com", metadata: { demosGcrDomain: metadata } },
+    ],
+    presentation: {
+      kind: "siwd",
+      message: "presentation",
+      signature: "sig",
+      address: ownerDid,
+    },
+  });
+  const message = Buffer.from(`dacs-domain:v1:example.com:${ownerHex}`, "utf8");
+  const proofPayload = `demos:dw2p:ed25519:${Buffer.from(nodeSign(null, message, privateKey)).toString("hex")}`;
+  const resolution: DemosGcrResolution = {
+    status: "authenticated",
+    record: metadata,
+    sourceAuthentication: {
+      inclusionProofCoversTransaction: true,
+      blockFinalized: true,
+    },
+    writerAuthorization: {
+      writer: ownerHex,
+      authorizedAccount: ownerHex,
+    },
+    validationProfile: {
+      profile: "demos-web2-domain-v1",
+      proofPayload,
+    },
+  };
+  return { ownerHex, bundle1: makeBundle("nonce-1"), bundle2: makeBundle("nonce-2"), resolution };
+}
+
+function makeForbiddenCredentialDeps(onSecondFetch: () => never): CredentialReadDeps {
+  return {
+    listedLinks: async () => onSecondFetch(),
+    provenLink: async () => onSecondFetch(),
+    savedPass: () => null,
+    domainRecipe: inCodeDomainRecipe(null),
+  };
+}
+
+async function waitForFile(path: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await readFile(path, "utf8");
+      return;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+}
+
+async function loadWriteFiles(dir: string): Promise<SavedWriteFiles> {
+  const [blocks, validatorLists, entries, meta, status, row, write, trust, clock, inlineValue] =
+    await Promise.all([
+      readJsonFile<unknown[]>(dir, "blocks.json"),
+      readJsonFile<unknown[]>(dir, "validator-lists.json"),
+      readJsonFile<unknown[]>(dir, "entries.json"),
+      readJsonFile<{ asOfBlock: number }>(dir, "meta.json"),
+      readJsonFile<unknown>(dir, "status.json"),
+      readJsonFile<unknown>(dir, "row.json"),
+      readJsonFile<SentWrite>(dir, "write.json"),
+      readJsonFile<TrustedStart>(dir, "trust.json"),
+      readJsonFile<TrustedClockReading>(dir, "clock.json"),
+      readJsonFile<Record<string, unknown>>(dir, "inline-value.json"),
+    ]);
+  return {
+    blocks,
+    validatorLists,
+    entries,
+    asOfBlock: meta.asOfBlock,
+    status,
+    row,
+    write,
+    trust,
+    clock,
+    inlineValue,
+  };
+}
+
+if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
+  describe("node evidence restart child", () => {
+    it("runs restart child phase", async () => {
+      if (!CHILD_DIR) throw new Error("missing CHILD_DIR");
+      if (CHILD_PHASE === "save") {
+        if (!CHILD_READY) throw new Error("missing CHILD_READY");
+        const caseOne = CASES[0]!;
+        const write = makeExpectedWrite();
+        const status = caseOne.nodeCalls.getTransactionStatus;
+        const row = caseOne.transactions[TX_HASH];
+        const hashes = await writeReplyFiles(CHILD_DIR, {
+          "blocks.json": caseOne.raw.blocks,
+          "validator-lists.json": caseOne.raw.validatorLists,
+          "entries.json": caseOne.raw.entries,
+          "meta.json": { asOfBlock: caseOne.raw.asOfBlock },
+          "status.json": status,
+          "row.json": row,
+          "write.json": write,
+          "trust.json": caseOne.trust,
+          "clock.json": caseOne.clock,
+          "inline-value.json": caseOne.inlineValue ?? DATA,
+        });
+        const input = stateInputFromRaw(caseOne.raw, caseOne.trust, caseOne.clock, caseOne.inlineValue);
+        const statement = await whatWriteDid(
+          write,
+          { status, row, finalResultFrom: "not-active" },
+          { input, raw: caseOne.raw, trust: caseOne.trust },
+        );
+
+        const cred = makeCredentialFixture();
+        let credFetches = 0;
+        const credAnswer = await readCredentials(
+          {
+            jobId: "job-restart",
+            checkedBy: CHECKER_DID,
+            bundle: cred.bundle1,
+            signedBy: cred.ownerHex,
+            requiredDomainMethod: null,
+            limits: DEFAULT_CREDENTIAL_LIMITS,
+            earlier: null,
+            evaluatedAt: CREDENTIAL_LINK_AT + 10 * DAY_MS,
+            acceptInCode: true,
+          },
+          {
+            listedLinks: async () => {
+              credFetches += 1;
+              return { result: 200, response: { web2: {} } };
+            },
+            provenLink: async () => {
+              credFetches += 1;
+              return cred.resolution;
+            },
+            savedPass: () => null,
+            domainRecipe: inCodeDomainRecipe(null),
+          },
+        );
+        expect(credFetches).toBe(1);
+        expect(credAnswer.keep).toHaveLength(1);
+
+        const extraHashes = await writeReplyFiles(CHILD_DIR, {
+          "statement.json": statement,
+          "cred-read.json": credAnswer.read,
+          "cred-pass.json": credAnswer.keep[0]!,
+          "cred-bundle-1.json": cred.bundle1,
+          "cred-bundle-2.json": cred.bundle2,
+          "cred-owner.json": { ownerHex: cred.ownerHex },
+        });
+        await writeFile(
+          join(CHILD_DIR, "hashes.json"),
+          JSON.stringify({ ...hashes, ...extraHashes }),
+        );
+        await writeFile(CHILD_READY, "ready");
+        // Wait for the parent process to stop this process after saving.
+        await new Promise<void>((resolve) => setTimeout(resolve, 15_000));
+        return;
+      }
+
+      const hashes = await readJsonFile<Record<string, string>>(CHILD_DIR, "hashes.json");
+      await assertFileHashes(CHILD_DIR, hashes);
+      const saved = await loadWriteFiles(CHILD_DIR);
+      const forbidden = zeroForbidden();
+      let questionsAsked = 0;
+
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+        questionsAsked += 1;
+        forbidden.fetch += 1;
+        throw new GuardError("forbidden call: fetch");
+      });
+      const socketSpy = vi.spyOn(net.Socket.prototype, "connect").mockImplementation(() => {
+        questionsAsked += 1;
+        forbidden.socketConnect += 1;
+        throw new GuardError("forbidden call: net.Socket.connect");
+      });
+      try {
+        const raw: RawStateProofBundle = {
+          blocks: saved.blocks,
+          validatorLists: saved.validatorLists,
+          entries: saved.entries,
+          asOfBlock: saved.asOfBlock,
+        };
+        const input = stateInputFromRaw(
+          raw,
+          saved.trust,
+          saved.clock,
+          saved.inlineValue,
+          saved.write.writer,
+        );
+        const statement = await whatWriteDid(
+          saved.write,
+          { status: saved.status, row: saved.row, finalResultFrom: "not-active" },
+          { input, raw, trust: saved.trust },
+        );
+
+        const savedCredRead = await readJsonFile<CredentialRead>(CHILD_DIR, "cred-read.json");
+        const savedPass = await readJsonFile<SavedPass>(CHILD_DIR, "cred-pass.json");
+        const bundle1 = await readJsonFile<IdentityBundle>(CHILD_DIR, "cred-bundle-1.json");
+        const bundle2 = await readJsonFile<IdentityBundle>(CHILD_DIR, "cred-bundle-2.json");
+        const { ownerHex } = await readJsonFile<{ ownerHex: string }>(CHILD_DIR, "cred-owner.json");
+
+        const refuseSecondFetch = (): never => {
+          questionsAsked += 1;
+          forbidden.secondFetch += 1;
+          throw new GuardError("forbidden call: secondFetch");
+        };
+        const earlierAnswer = await readCredentials(
+          {
+            jobId: "job-restart",
+            checkedBy: CHECKER_DID,
+            bundle: bundle1,
+            signedBy: ownerHex,
+            requiredDomainMethod: null,
+            limits: DEFAULT_CREDENTIAL_LIMITS,
+            earlier: savedCredRead,
+            evaluatedAt: CREDENTIAL_LINK_AT + 10 * DAY_MS + 1_000,
+            acceptInCode: true,
+          },
+          makeForbiddenCredentialDeps(refuseSecondFetch),
+        );
+        const reuseAnswer = await readCredentials(
+          {
+            jobId: "job-restart-2",
+            checkedBy: CHECKER_DID,
+            bundle: bundle2,
+            signedBy: ownerHex,
+            requiredDomainMethod: null,
+            limits: DEFAULT_CREDENTIAL_LIMITS,
+            earlier: null,
+            evaluatedAt: CREDENTIAL_LINK_AT + 11 * DAY_MS,
+            acceptInCode: true,
+          },
+          {
+            ...makeForbiddenCredentialDeps(refuseSecondFetch),
+            savedPass: (key) =>
+              key.checkedBy === savedPass.checkedBy &&
+              key.claim === savedPass.claim &&
+              key.method === savedPass.method
+                ? savedPass
+                : null,
+          },
+        );
+        await assertFileHashes(CHILD_DIR, hashes);
+
+        const result: RecheckResult = {
+          statement,
+          questionsAsked,
+          forbidden,
+          credentialEarlierSame:
+            JSON.stringify(earlierAnswer.read.credentials) === JSON.stringify(savedCredRead.credentials),
+          credentialReusePassed: reuseAnswer.read.credentials.some(
+            (entry) => entry.standing === "checked" && entry.decision === "pass",
+          ),
+          credentialReusedCount: reuseAnswer.reused.length,
+          secondFetchCount: forbidden.secondFetch,
+        };
+        await writeFile(join(CHILD_DIR, "recheck-result.json"), JSON.stringify(result));
+      } finally {
+        fetchSpy.mockRestore();
+        socketSpy.mockRestore();
+      }
+    }, 30_000);
+  });
+} else {
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
-  it("both readers agree or differ only as listed", async () => {
-    const sourceTypes = await vi.importActual<typeof import("../../src/substrate/evidence/types.js")>(
-      "../../src/substrate/evidence/types.js",
-    );
-    expect(sourceTypes.PHASE1_PROFILE_REVISION).toBeNull();
+  describe("node evidence comparison", () => {
+    beforeAll(async () => {
+      await new DemosAdapter({
+        rpc: SAVED_RPC_URL,
+        chainIdentity: GENESIS_HASH,
+      }).initialize();
+    });
 
-    const found: Difference[] = [];
-    for (const answers of CASES) {
-      const before = digestSaved(answers);
-      const node = await savedNode(answers);
+    it("both readers agree or differ only as listed", async () => {
+      const sourceTypes = await vi.importActual<typeof import("../../src/substrate/evidence/types.js")>(
+        "../../src/substrate/evidence/types.js",
+      );
+      expect(sourceTypes.PHASE1_PROFILE_REVISION).toBeNull();
+
+      const found: Difference[] = [];
+      for (const answers of CASES) {
+        const before = digestSaved(answers);
+        const node = await savedNode(answers);
+        try {
+          const today = await todayAnswer(node, LOOKUP);
+          const next = await nextAnswer(node, answers);
+          found.push({ name: answers.name, today, next });
+          assertZeroForbidden(node, before, answers);
+        } finally {
+          node.restore();
+        }
+      }
+
+      expect(CASES).toHaveLength(11);
+      expect(found).toHaveLength(11);
+      expect(found.map((entry) => entry.name)).toEqual(CASES.map((entry) => entry.name));
+      const extra = unexpected(found, FINISH_ALLOWED_DIFFERENCES);
+      expect(extra.map(formatDifference)).toEqual([]);
+      const gone = missingListed(found, FINISH_ALLOWED_DIFFERENCES);
+      expect(gone.map(formatDifference)).toEqual([]);
+    });
+
+    it("fails when only the new reader finds a receipt", async () => {
+      const caseSeven = CASES[6]!;
+      const node = await savedNode(caseSeven);
       try {
         const today = await todayAnswer(node, LOOKUP);
-        const next = await nextAnswer(node, answers);
-        found.push({ name: answers.name, today, next });
-        assertZeroForbidden(node, before, answers);
+        expect(today).toBe("refused");
+        const alwaysStored: Next = "stored";
+        const found: Difference[] = [{ name: caseSeven.name, today, next: alwaysStored }];
+        expect(unexpected(found, FINISH_ALLOWED_DIFFERENCES)).toEqual([
+          { name: caseSeven.name, today: "refused", next: "stored" },
+        ]);
       } finally {
         node.restore();
       }
-    }
+    });
 
-    expect(CASES).toHaveLength(11);
-    expect(found).toHaveLength(11);
-    expect(found.map((entry) => entry.name)).toEqual(CASES.map((entry) => entry.name));
-    const extra = unexpected(found, START_ALLOWED_DIFFERENCES);
-    expect(extra.map(formatDifference)).toEqual([]);
-    const gone = missingListed(found, START_ALLOWED_DIFFERENCES);
-    expect(gone.map(formatDifference)).toEqual([]);
-  });
-
-  it("fails when only the new reader finds a receipt", async () => {
-    const caseSeven = CASES[6]!;
-    const node = await savedNode(caseSeven);
-    try {
-      const today = await todayAnswer(node, LOOKUP);
-      expect(today).toBe("refused");
-      const alwaysStored: Next = "stored";
-      const found: Difference[] = [{ name: caseSeven.name, today, next: alwaysStored }];
-      expect(unexpected(found, START_ALLOWED_DIFFERENCES)).toEqual([
-        { name: caseSeven.name, today: "refused", next: "stored" },
-      ]);
-      expect(unexpected(found, FINISH_ALLOWED_DIFFERENCES)).toEqual([
-        { name: caseSeven.name, today: "refused", next: "stored" },
-      ]);
-    } finally {
-      node.restore();
-    }
-  });
-
-  it("fails on a difference that is not listed", async () => {
-    const caseOne = CASES[0]!;
-    const node = await savedNode(caseOne);
-    try {
-      const today = await todayAnswer(node, LOOKUP);
-      expect(today).toBe("receipt");
-      const found: Difference[] = [{ name: caseOne.name, today, next: "unknown" }];
-      expect(unexpected(found, FINISH_ALLOWED_DIFFERENCES)).toEqual([
-        { name: caseOne.name, today: "receipt", next: "unknown" },
-      ]);
-    } finally {
-      node.restore();
-    }
-  });
-
-  it("sends, signs and records nothing while comparing", async () => {
-    const ran: string[] = [];
-    for (const answers of CASES) {
-      const before = digestSaved(answers);
-      const node = await savedNode(answers);
+    it("fails on a difference that is not listed", async () => {
+      const caseOne = CASES[0]!;
+      const node = await savedNode(caseOne);
       try {
-        await todayAnswer(node, LOOKUP);
-        await nextAnswer(node, answers);
-        expect(node.forbidden).toEqual({
-          broadcast: 0,
-          confirm: 0,
-          sign: 0,
-          journalAcquire: 0,
-          journalPut: 0,
-          credentialRead: 0,
-          fetch: 0,
-          socketConnect: 0,
-          doPost: 0,
-          call: 0,
-          unlisted: 0,
+        const today = await todayAnswer(node, LOOKUP);
+        expect(today).toBe("receipt");
+        const found: Difference[] = [
+          { name: caseOne.name, today, next: "unknown" },
+          { name: caseOne.name, today, next: "done" },
+        ];
+        expect(unexpected(found, FINISH_ALLOWED_DIFFERENCES)).toEqual([
+          { name: caseOne.name, today: "receipt", next: "unknown" },
+          { name: caseOne.name, today: "receipt", next: "done" },
+        ]);
+      } finally {
+        node.restore();
+      }
+    });
+
+    it("sends, signs and records nothing while comparing", async () => {
+      const ran: string[] = [];
+      for (const answers of CASES) {
+        const before = digestSaved(answers);
+        const node = await savedNode(answers);
+        try {
+          await todayAnswer(node, LOOKUP);
+          await nextAnswer(node, answers);
+          expect(node.forbidden).toEqual(zeroForbidden());
+          expect(digestSaved(answers)).toBe(before);
+          ran.push(answers.name);
+        } finally {
+          node.restore();
+        }
+      }
+      expect(ran).toHaveLength(11);
+      expect(ran).toEqual(CASES.map((entry) => entry.name));
+    });
+
+    it("counts a forbidden call when a reader makes one", async () => {
+      const caseOne = CASES[0]!;
+      const node = await savedNode(caseOne);
+      try {
+        await expect(node.adapter.raw.tx.broadcast()).rejects.toThrow("forbidden call: tx.broadcast");
+        expect(node.calls.get("tx.broadcast")).toBe(1);
+        expect(node.forbidden.broadcast).toBe(1);
+
+        await expect(node.adapter.raw.tx.confirm()).rejects.toThrow("forbidden call: tx.confirm");
+        expect(node.forbidden.confirm).toBe(1);
+
+        await expect(node.adapter.raw.storagePrograms.sign()).rejects.toThrow("forbidden call: storagePrograms.sign");
+        expect(node.forbidden.sign).toBe(1);
+
+        await expect(node.journal.acquire({ chainIdentity: GENESIS_HASH, wallet: WRITER }))
+          .rejects.toThrow("forbidden call: writeJournal.acquire");
+        expect(node.forbidden.journalAcquire).toBe(1);
+
+        const put = (node.journal as DemosWriteJournal & { put(): Promise<never> }).put;
+        await expect(put()).rejects.toThrow("forbidden call: writeJournal.put");
+        expect(node.forbidden.journalPut).toBe(1);
+
+        await expect(node.adapter.raw.nodeCall("getIdentities", {}))
+          .rejects.toThrow("forbidden call: nodeCall:getIdentities");
+        expect(node.forbidden.credentialRead).toBe(1);
+
+        await expect(node.adapter.raw.nodeCall("getStorageProof", {}))
+          .rejects.toThrow("forbidden call: nodeCall:getStorageProof");
+        expect(node.forbidden.credentialRead).toBe(2);
+
+        const fullRaw = node.adapter.raw as unknown as Demos;
+        const identityReply = await new Identities().getIdentities(
+          fullRaw,
+          "getIdentities",
+          WRITER_HEX,
+        );
+        expect(identityReply).toMatchObject({ result: 500 });
+        expect(node.calls.get("_doPost:gcr_routine:getIdentities")).toBe(1);
+        expect(node.forbidden.doPost).toBe(1);
+        expect(node.forbidden.credentialRead).toBe(3);
+
+        await expect(fullRaw.getStorageProof([NATIVE]))
+          .rejects.toThrow("forbidden call: _doPost:nodeCall:getStorageProof");
+        expect(node.calls.get("_doPost:nodeCall:getStorageProof")).toBe(1);
+        expect(node.forbidden.doPost).toBe(2);
+        expect(node.forbidden.credentialRead).toBe(4);
+
+        await expect(
+          fullRaw.broadcast(
+            { response: { data: { valid: true } } } as Parameters<Demos["broadcast"]>[0],
+          ),
+        ).rejects.toThrow("forbidden call: call:execute:broadcastTx");
+        expect(node.calls.get("call:execute:broadcastTx")).toBe(1);
+        expect(node.forbidden.call).toBe(1);
+
+        await expect(globalThis.fetch("https://saved-node.invalid"))
+          .rejects.toThrow("forbidden call: fetch");
+        expect(node.forbidden.fetch).toBe(1);
+
+        const socket = new net.Socket();
+        try {
+          expect(() => socket.connect(80, "127.0.0.1"))
+            .toThrow("forbidden call: net.Socket.connect");
+        } finally {
+          socket.destroy();
+        }
+        expect(node.forbidden.socketConnect).toBe(1);
+
+        const deps = makeForbiddenCredentialDeps(() => {
+          node.forbidden.secondFetch += 1;
+          throw new GuardError("forbidden call: secondFetch");
         });
-        expect(digestSaved(answers)).toBe(before);
-        ran.push(answers.name);
+        await expect(deps.provenLink({ txHash: CRED_TX, blockNumber: 120 }))
+          .rejects.toThrow("forbidden call: secondFetch");
+        expect(node.forbidden.secondFetch).toBe(1);
+
+        const copy = structuredClone(caseOne);
+        const before = digestSaved(copy);
+        (copy.blocks[100] as { number: number }).number = 101;
+        expect(digestSaved(copy)).not.toBe(before);
       } finally {
         node.restore();
       }
-    }
-    expect(ran).toHaveLength(11);
-    expect(ran).toEqual(CASES.map((entry) => entry.name));
-  });
+    });
 
-  it("counts a forbidden call when a reader makes one", async () => {
-    const caseOne = CASES[0]!;
-    const node = await savedNode(caseOne);
-    try {
-      await expect(node.adapter.raw.tx.broadcast()).rejects.toThrow("forbidden call: tx.broadcast");
-      expect(node.calls.get("tx.broadcast")).toBe(1);
-      expect(node.forbidden.broadcast).toBe(1);
-
-      await expect(node.adapter.raw.tx.confirm()).rejects.toThrow("forbidden call: tx.confirm");
-      expect(node.forbidden.confirm).toBe(1);
-
-      await expect(node.adapter.raw.storagePrograms.sign()).rejects.toThrow("forbidden call: storagePrograms.sign");
-      expect(node.forbidden.sign).toBe(1);
-
-      await expect(node.journal.acquire({ chainIdentity: GENESIS_HASH, wallet: WRITER }))
-        .rejects.toThrow("forbidden call: writeJournal.acquire");
-      expect(node.forbidden.journalAcquire).toBe(1);
-
-      const put = (node.journal as DemosWriteJournal & { put(): Promise<never> }).put;
-      await expect(put()).rejects.toThrow("forbidden call: writeJournal.put");
-      expect(node.forbidden.journalPut).toBe(1);
-
-      await expect(node.adapter.raw.nodeCall("getIdentities", {}))
-        .rejects.toThrow("forbidden call: nodeCall:getIdentities");
-      expect(node.forbidden.credentialRead).toBe(1);
-
-      await expect(node.adapter.raw.nodeCall("getStorageProof", {}))
-        .rejects.toThrow("forbidden call: nodeCall:getStorageProof");
-      expect(node.forbidden.credentialRead).toBe(2);
-
-      const fullRaw = node.adapter.raw as unknown as Demos;
-      const identityReply = await new Identities().getIdentities(
-        fullRaw,
-        "getIdentities",
-        WRITER_HEX,
-      );
-      expect(identityReply).toMatchObject({ result: 500 });
-      expect(node.calls.get("_doPost:gcr_routine:getIdentities")).toBe(1);
-      expect(node.forbidden.doPost).toBe(1);
-      expect(node.forbidden.credentialRead).toBe(3);
-
-      await expect(fullRaw.getStorageProof([NATIVE]))
-        .rejects.toThrow("forbidden call: _doPost:nodeCall:getStorageProof");
-      expect(node.calls.get("_doPost:nodeCall:getStorageProof")).toBe(1);
-      expect(node.forbidden.doPost).toBe(2);
-      expect(node.forbidden.credentialRead).toBe(4);
-
-      await expect(
-        fullRaw.broadcast(
-          { response: { data: { valid: true } } } as Parameters<Demos["broadcast"]>[0],
-        ),
-      ).rejects.toThrow("forbidden call: call:execute:broadcastTx");
-      expect(node.calls.get("call:execute:broadcastTx")).toBe(1);
-      expect(node.forbidden.call).toBe(1);
-
-      await expect(globalThis.fetch("https://saved-node.invalid"))
-        .rejects.toThrow("forbidden call: fetch");
-      expect(node.forbidden.fetch).toBe(1);
-
-      const socket = new net.Socket();
+    it("asks only for the answers that a case lists", async () => {
+      const before = digestSaved(CASES[0]!);
+      const node = await savedNode(CASES[0]!);
       try {
-        expect(() => socket.connect(80, "127.0.0.1"))
-          .toThrow("forbidden call: net.Socket.connect");
+        await expect(node.adapter.raw.getBlockByNumber(999))
+          .rejects.toThrow("unlisted saved call: getBlockByNumber");
+        expect(node.calls.get("getBlockByNumber")).toBe(1);
+        expect(node.forbidden.unlisted).toBe(1);
+        expect(() => assertZeroForbidden(node, before, CASES[0]!))
+          .toThrow("forbidden call count above zero: unlisted=1");
       } finally {
-        socket.destroy();
+        node.restore();
       }
-      expect(node.forbidden.socketConnect).toBe(1);
+    });
 
-      const copy = structuredClone(caseOne);
-      const before = digestSaved(copy);
-      (copy.blocks[100] as { number: number }).number = 101;
-      expect(digestSaved(copy)).not.toBe(before);
-    } finally {
-      node.restore();
-    }
-  });
+    it("checks saved answers again with another trusted block", async () => {
+      const firstDir = await mkdtemp(join(tmpdir(), "dacs-evidence-a-"));
+      const secondDir = await mkdtemp(join(tmpdir(), "dacs-evidence-b-"));
+      try {
+        const longChain = buildGoodChain({ startHeight: 97, blockCount: 5 });
+        const forkChain = buildGoodChain({
+          startHeight: 97,
+          blockCount: 5,
+          value: OTHER_DATA,
+        });
+        const write = makeExpectedWrite();
+        const status = { state: "included", blockNumber: 100 };
+        const fileNames = [
+          "blocks.json",
+          "validator-lists.json",
+          "entries.json",
+          "meta.json",
+          "status.json",
+          "row.json",
+          "write.json",
+          "trust.json",
+          "clock.json",
+          "inline-value.json",
+        ];
+        const hashes = await writeReplyFiles(firstDir, {
+          "blocks.json": longChain.raw.blocks,
+          "validator-lists.json": longChain.raw.validatorLists,
+          "entries.json": longChain.raw.entries,
+          "meta.json": { asOfBlock: longChain.raw.asOfBlock },
+          "status.json": status,
+          "row.json": OUR_CREATE_TX,
+          "write.json": write,
+          "trust.json": longChain.trust,
+          "clock.json": longChain.input.clock!,
+          "inline-value.json": DATA,
+        });
+        for (const name of fileNames) {
+          await copyFile(join(firstDir, name), join(secondDir, name));
+        }
 
-  it("asks only for the answers that a case lists", async () => {
-    const before = digestSaved(CASES[0]!);
-    const node = await savedNode(CASES[0]!);
-    try {
-      await expect(node.adapter.raw.getBlockByNumber(999))
-        .rejects.toThrow("unlisted saved call: getBlockByNumber");
-      expect(node.calls.get("getBlockByNumber")).toBe(1);
-      expect(node.forbidden.unlisted).toBe(1);
-      expect(() => assertZeroForbidden(node, before, CASES[0]!))
-        .toThrow("forbidden call count above zero: unlisted=1");
-    } finally {
-      node.restore();
-    }
+        const saved = await loadWriteFiles(secondDir);
+        const earlierRaw: RawStateProofBundle = {
+          blocks: saved.blocks,
+          validatorLists: saved.validatorLists,
+          entries: saved.entries,
+          asOfBlock: saved.asOfBlock,
+        };
+        const earlierClock: TrustedClockReading = {
+          ...saved.clock,
+          floorHeight: 97,
+          floorHash: findBlock(longChain, 97).hash,
+        };
+        const earlierTrust: TrustedStart = {
+          chain: saved.trust.chain,
+          checkpoint: { height: 97, hash: findBlock(longChain, 97).hash },
+          signing: saved.trust.signing,
+        };
+        const earlierInput = stateInputFromRaw(
+          earlierRaw,
+          earlierTrust,
+          earlierClock,
+          saved.inlineValue,
+          saved.write.writer,
+        );
+        expect(await whatWriteDid(
+          saved.write,
+          { status: saved.status, row: saved.row, finalResultFrom: "not-active" },
+          { input: earlierInput, raw: earlierRaw, trust: earlierTrust },
+        )).toEqual({ did: "stored", block: 100 });
+
+        const block99 = findBlock(longChain, 99);
+        const laterRaw: RawStateProofBundle = {
+          blocks: saved.blocks.slice(2),
+          validatorLists: saved.validatorLists,
+          entries: saved.entries,
+          asOfBlock: saved.asOfBlock,
+        };
+        const laterClock: TrustedClockReading = {
+          ...saved.clock,
+          floorHeight: 99,
+          floorHash: block99.hash,
+        };
+        const laterTrust: TrustedStart = {
+          chain: saved.trust.chain,
+          checkpoint: { height: 99, hash: block99.hash },
+          signing: saved.trust.signing,
+        };
+        const laterInput = stateInputFromRaw(
+          laterRaw,
+          laterTrust,
+          laterClock,
+          saved.inlineValue,
+          saved.write.writer,
+        );
+        expect(await whatWriteDid(
+          saved.write,
+          { status: saved.status, row: saved.row, finalResultFrom: "not-active" },
+          { input: laterInput, raw: laterRaw, trust: laterTrust },
+        )).toEqual({ did: "stored", block: 100 });
+
+        const wrongHash = findBlock(forkChain, 97).hash;
+        expect(wrongHash).not.toBe(findBlock(longChain, 97).hash);
+        const nonAncestorTrust: TrustedStart = {
+          chain: saved.trust.chain,
+          checkpoint: { height: 97, hash: wrongHash },
+          signing: saved.trust.signing,
+        };
+        const nonAncestorStatement = await whatWriteDid(
+          saved.write,
+          { status: saved.status, row: saved.row, finalResultFrom: "not-active" },
+          { input: earlierInput, raw: earlierRaw, trust: nonAncestorTrust },
+        );
+        expect(nonAncestorStatement).toEqual({ did: "unknown", reason: "ancestry-broken" });
+        const nonAncestorState = await verifyStateEvidence(earlierInput, earlierRaw, nonAncestorTrust);
+        expect(nonAncestorState).toMatchObject({ verdict: "invalid", reason: "ancestry-broken" });
+
+        await assertFileHashes(secondDir, hashes);
+      } finally {
+        await rm(firstDir, { recursive: true, force: true });
+        await rm(secondDir, { recursive: true, force: true });
+      }
+    });
+
+    it("asks nothing again after a restart", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "dacs-evidence-restart-"));
+      const ready = join(dir, "child-ready");
+      try {
+        const saver = spawn(
+          process.execPath,
+          [
+            "./node_modules/vitest/vitest.mjs",
+            "run",
+            "test/integration/node-evidence.test.ts",
+            "--pool=forks",
+            "--maxWorkers=1",
+            "--reporter=dot",
+          ],
+          {
+            cwd: process.cwd(),
+            detached: true,
+            stdio: "ignore",
+            env: {
+              ...process.env,
+              NODE_EVIDENCE_CHILD_PHASE: "save",
+              NODE_EVIDENCE_CHILD_DIR: dir,
+              NODE_EVIDENCE_CHILD_READY: ready,
+            },
+          },
+        );
+        if (saver.pid === undefined) throw new Error("save process has no pid");
+        await waitForFile(ready, 20_000);
+        process.kill(-saver.pid, "SIGKILL");
+        await new Promise<void>((resolve) => saver.once("exit", () => resolve()));
+
+        const savedStatement = await readJsonFile<WriteStatement>(dir, "statement.json");
+        expect(savedStatement).toEqual({ did: "stored", block: 100 });
+
+        const recheckExit = await new Promise<number | null>((resolve, reject) => {
+          const checker = spawn(
+            process.execPath,
+            [
+              "./node_modules/vitest/vitest.mjs",
+              "run",
+              "test/integration/node-evidence.test.ts",
+              "--pool=forks",
+              "--maxWorkers=1",
+              "--reporter=dot",
+            ],
+            {
+              cwd: process.cwd(),
+              stdio: "ignore",
+              env: {
+                ...process.env,
+                NODE_EVIDENCE_CHILD_PHASE: "recheck",
+                NODE_EVIDENCE_CHILD_DIR: dir,
+              },
+            },
+          );
+          checker.once("error", reject);
+          checker.once("exit", (code) => resolve(code));
+        });
+        expect(recheckExit).toBe(0);
+
+        const result = await readJsonFile<RecheckResult>(dir, "recheck-result.json");
+        expect(result.statement).toEqual(savedStatement);
+        expect(result.questionsAsked).toBe(0);
+        expect(result.secondFetchCount).toBe(0);
+        expect(result.forbidden).toEqual(zeroForbidden());
+        expect(result.credentialEarlierSame).toBe(true);
+        expect(result.credentialReusePassed).toBe(true);
+        expect(result.credentialReusedCount).toBe(1);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    }, 60_000);
   });
-});
+}
