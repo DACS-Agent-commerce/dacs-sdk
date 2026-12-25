@@ -3,6 +3,7 @@
 import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
+import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
@@ -44,7 +45,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * The anchor's `resumeRetained({ logicalAddress, artifactKind, explicit, currentAuthorization, expectedAgreementHash,
  * expectedDeliveryBinding, awaitInclusion, authorize })`, over `anchor`, the artifact anchor's own parts: `journal`,
  * `keyFor`, `claim`, `owner`, `pins`, `kinds`, `signRpc`, `underPublicationLocks`, `authorizeRetained`, `retainedValidInVetMode`,
- * `signedNothing`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
+ * `signedNothing`, `snapshot`, `retainedHash`, `publicProjection`, `projectionAuthentic`, `createBinding`, `qualify`, `withheldReopen`,
  * `runCreate`, `observe`, `lateWriteWatch`, `now`, `approvedCreateRequests`, `approveRecorded`, `releaseRecordedUnsent`, `resumeGateKey`
  * and `approvalQueue`.
  * Only `explicit === LISTING_RESUME_ACTION` with a Listing, or a verified action whose route and job are the CREATE's, is accepted.
@@ -54,7 +55,8 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  *    verified), its unique authenticated signed CREATE bound to the row's input, a qualified node, a history the client classifies
  *    'never-transmitted' and `currentAuthorization()` answering true. A row that kept no signed bytes (an intent only, as when a process
  *    was killed while the node held the first confirmation request) is refused `not_resumable`: only the anchor's own retained signed
- *    CREATE is sent. It then releases the earlier attempt's unsent sign lines of the recorded request (`releaseRecordedUnsent`).
+ *    CREATE is sent. A CREATE whose approval ended as never executed is refused `not_resumable` too (assertMayRun). It then releases
+ *    the earlier attempt's unsent sign lines of the recorded request (`releaseRecordedUnsent`).
  * 2. With no lock held, it asks for a new approval of that request as an ahead ask of the operation, so the operator may take
  *    minutes while other writes go on. An ask that ends undecided refuses `approval_ask_expired` (it expired) or `operation_closed`
  *    (the seller stopped, or the operation closed, as when `currentAuthorization()` stops answering true while it waits).
@@ -131,6 +133,8 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();
+  // Read again, as the reconciliation may have ended the approval just now.
+  assertMayRun(await approvalsOf(anchor, retained, projection));
   let generation;
   try { generation = await anchor.qualify({ phase: 'recovery' }); } catch (cause) { (QUALIFICATION_READ_FAILURES.has(cause?.details) ? refuseUnread : refuse)('deployment_unqualified', 'the node is not qualified for this resume; nothing was sent', {}, cause); }
   const { status, cause } = await anchor.withheldReopen.eligibility(scope);
@@ -239,15 +243,26 @@ function assertRetainedScope(anchor, explicit, scope, retained, projection, { ex
 // fees); identical lines count once, and none, different ones or an unreadable ledger refuse approval_bytes_mismatch. Resolves
 // { request, approvalHash } of that approval.
 async function assertApprovedCreate(anchor, retained, projection) {
-  const mismatch = (message, cause) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
-  const unread = (message, cause) => refuseUnread('approval_bytes_mismatch', `${message}; nothing was sent`, {}, cause);
-  if (typeof anchor.approvedCreateRequests !== 'function') mismatch('this seller has no record of approved CREATE requests');
-  let approved;
-  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { unread('the recorded approvals cannot be read', cause); }
-  const matches = approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
-  if (matches.length === 0) mismatch('no recorded approval is of exactly this signed CREATE and its fees');
-  if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) mismatch('the recorded approvals of this signed CREATE differ');
+  const matches = await approvalsOf(anchor, retained, projection);
+  if (matches.length === 0) approvalMismatch('no recorded approval is of exactly this signed CREATE and its fees');
+  if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) approvalMismatch('the recorded approvals of this signed CREATE differ');
   return { request: matches[0].request, approvalHash: matches[0].approvalHash };
+}
+
+const approvalMismatch = (message) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`);
+
+// The recorded approvals of exactly this signed CREATE.
+async function approvalsOf(anchor, retained, projection) {
+  if (typeof anchor.approvedCreateRequests !== 'function') approvalMismatch('this seller has no record of approved CREATE requests');
+  let approved;
+  try { approved = await anchor.approvedCreateRequests(); } catch (cause) { refuseUnread('approval_bytes_mismatch', 'the recorded approvals cannot be read; nothing was sent', {}, cause); }
+  return approved.filter(({ request }) => approvedRequestMatches(anchor, request, retained, projection));
+}
+
+// The one ledger line that ends an approval as never executed frees its account number and refuses its signature here, in every process
+// that opens the directory. An approval matches a CREATE by its account number and timestamp too, so it refuses no later signature.
+function assertMayRun(approvals) {
+  if (approvals.some(({ neverRuns }) => neverRuns)) refuse('not_resumable', 'the chain proved that the retained CREATE can never run, and its account number is free; nothing was sent', { reason: 'never-executed' });
 }
 
 function approvedRequestMatches(anchor, request, retained, projection) {
@@ -285,6 +300,41 @@ export async function withheldCreatesOf(anchor, { jobId }) {
     if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
   }
   return found;
+}
+
+// Whether the key may have been asked for a write to `logicalAddress`, kept in the row `retained` (null without one). An approval in the ledger
+// that names the address, or names none that can be read, may be of that write. Without a row, any decision or dispatch record that names the
+// address shows that its row is gone. A ledger that cannot say (it is missing or holds no decision, it names nothing of a row still at its
+// intent, or this anchor has none) was never written only while neither journal holds a row: publish saves its intent before the write is put
+// to a decision, so beside any row the ledger may be lost.
+async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
+  const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: retained?.stage === 'intent' }) ?? null;
+  const { sourceRows, walletRows } = await anchor.snapshot(), operationId = anchor.keyFor(logicalAddress);
+  if (decisions === null) return sourceRows.length + walletRows.length > 0;
+  if (!retained && sourceRows.some(([, record]) => record?.operationId === operationId)) return true;
+  return decisions.some(({ request, approved = true }) => {
+    const named = request?.content?.logicalAddress;
+    return named === logicalAddress ? approved || !retained : approved && typeof named !== 'string';
+  });
+}
+
+/**
+ * The anchor's `unsignedProof({ logicalAddress, artifactKind })`, over resumeRetainedCreate's parts and the journals' `snapshot`: the seller's
+ * own reading of its journals and its approval ledger, for ending an order whose admission names no buyer. Resolves with the proven absence
+ * (`isProvenUnsignedAbsence`) when nothing was signed or saved for the address, and with null for every other address, telling nothing of what
+ * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent, and
+ * that the key was not asked for (`mayHaveBeenAsked`), whatever the row says. It takes the address's lock, reads no node, writes and sends
+ * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
+ */
+export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }) {
+  const key = anchor.keyFor(logicalAddress);
+  return anchor.journal.withWalletLock(key, async () => {
+    const retained = await anchor.journal.get(key);
+    const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
+      && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
+    if (!firstIntentAtMost || !await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;
+    return provenUnsignedAbsence('nothing was signed for this address');
+  });
 }
 
 // The retained row a resume may send, read as the anchor's retained read reads it; a row that is absent, out of scope, kept

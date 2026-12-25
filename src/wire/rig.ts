@@ -145,14 +145,13 @@ function verifyRail(record: unknown, observedAt: number) {
   return stewardPublicKey;
 }
 
-// The node commits execution in the successor of the inclusion block. Older
-// replies can omit the read height, but a reported height must cover that result.
+// The node commits execution in the successor of the inclusion block. The reply
+// must name the height it was read at, and that height must cover the result.
 function committedInclusion(rig: RigProfile, status: unknown, blockNumber: number): boolean {
-  const fields = ["state", "blockNumber", "resultCommittedInBlock"];
+  const fields = ["state", "blockNumber", "resultCommittedInBlock", "checkedThroughBlock"];
   if (!isUint(blockNumber) || blockNumber < 1 || blockNumber < rig.signatureDomainActivationHeight ||
       !Number.isSafeInteger(blockNumber + 1)) return false;
-  if (!hasKeys(status, fields) && !(hasKeys(status, [...fields, "checkedThroughBlock"]) &&
-      isUint(status.checkedThroughBlock) && status.checkedThroughBlock >= blockNumber + 1)) return false;
+  if (!hasKeys(status, fields) || !isUint(status.checkedThroughBlock) || status.checkedThroughBlock < blockNumber + 1) return false;
   return status.state === "included" && status.blockNumber === blockNumber && status.resultCommittedInBlock === blockNumber + 1;
 }
 

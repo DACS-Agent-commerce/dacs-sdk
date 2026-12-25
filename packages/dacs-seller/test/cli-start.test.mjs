@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
@@ -390,14 +391,17 @@ const MANUAL_APPROVAL = 'manual:approved';
 const SIGN_AUTHORIZATION = 'sign';
 const ATTEMPT_FORMAT = 'dacs-node2-seller-policy-attempt/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1';
+const ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const EXITED_CLEANLY = { code: 0, signal: null };
 const SIGNING_STEPS = ['confirmTx', 'broadcastTx'];
 // A child row's bound: its starts, requests and stops take seconds.
 const CHILD_TEST = { timeout: 120_000 };
 
-// What each approval-ledger line records: a policy decision, a manual answer, a sign authorization or an attempt's outcome.
+// What each approval-ledger line records: a policy decision, a manual answer, a sign authorization, the wallet about to be asked
+// for the signature (`asked`) or an attempt's outcome.
 const ledgerSteps = (world) => world.ledger().lines.map((line) => {
   if (line.format === SIGN_FORMAT) return 'sign';
+  if (line.format === ASKED_FORMAT) return 'asked';
   if (line.format === ATTEMPT_FORMAT) return `${line.outcome}:${line.reason}`;
   if (line.approvalMode !== 'policy') return `manual:${line.decision}`;
   return line.decision === 'approved' ? 'confirmed' : `refused:${line.policyReason}`;
@@ -587,8 +591,9 @@ test('through the packaged evidence loader, start hands the wallet session a ver
 // Where a stop finds a context request's first seller Vet write, which the child's hook then holds for good (`haltAt`), and what
 // the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took.
 const WRITE_CUTS = [
-  // Approved and authorized, as the key is asked to sign: the key signs nothing.
-  { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0 },
+  // Approved and authorized, and stopped before the ledger recorded that the wallet is asked: the key signed nothing, so the next
+  // start ends the authorization as never signed.
+  { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0, recovered: ['released:never-signed'] },
   // The first signature is persisted in the transport journal.
   { haltAt: 'signed', steps: [], broadcasts: 0, signatures: 1 },
   // The dispatch intent is persisted: from here the write may have been sent.
@@ -607,6 +612,12 @@ const deadlineExit = async (child) => ({ ...await child.exited, line: child.stde
 const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch (error) { return error.code === 'ESRCH'; } };
 // The commitment CREATEs the node took for `jobId`.
 const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
+
+// The state of `jobId`'s context admission row, read through a separate read-only handle.
+const admissionState = (world, jobId) => {
+  const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return db.prepare('SELECT state FROM kit_context_admissions WHERE jobId = ?').get(jobId)?.state ?? null; } finally { db.close(); }
+};
 
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
 async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [] }) {
@@ -629,13 +640,13 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostRe
 
   const sentBefore = world.https.requests.length, next = runStartChild(world);
   const readiness = await routeAnswer(await next.host({ ready: false }), '/ready');
-  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 503, ready: false, causes: ['kit_admission_cleanup_pending'] },
-    `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.equal(admissionState(world, CHILD_JOBS[0]), 'compensating', `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 200, ready: true, causes: [] }, `${haltAt}: which holds back only its own order`);
   assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
   assert.equal(world.node.broadcasts.length, broadcasts);
   const ledgerAfterStart = ledgerSteps(world);
-  assert.deepEqual(ledgerAfterStart, [...ledgerAtStop, ...recovered], `${haltAt}: and records only what the journals prove, never an unsent release`);
-  assert.deepEqual(ledgerAfterStart.filter((step) => step.startsWith('released:')), [], `${haltAt}: the next start releases no attempt as unsent`);
+  assert.deepEqual(ledgerAfterStart, [...ledgerAtStop, ...recovered], `${haltAt}: and records only what the ledger and the journals prove`);
+  assert.deepEqual(ledgerAfterStart.filter((step) => step.startsWith('released:')), signatures === 0 ? ['released:never-signed'] : [], `${haltAt}: the next start releases no attempt that has a signature`);
   next.signal('SIGTERM');
   assert.deepEqual(await next.exited, EXITED_CLEANLY);
 }

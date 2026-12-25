@@ -139,6 +139,19 @@ test('a CREATE whose authorize allows its approval and then refuses at its signa
   }
 });
 
+test('a CREATE whose approval keeps sign lines and has none open for it answers not-authorized at its signature, with no signature, no confirmTx or broadcastTx, and its approval settled released', async t => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  const world = await loggedWorld(t);
+  // Only the approval that keeps sign lines reconciles them.
+  world.approve.reconcile = async () => ({ released: [], held: [] });
+  const answer = await checkedWrite(world, [true, true], signatures);
+  assertNotAuthorized(answer);
+  assert.equal(answer.error.message, 'the write was withdrawn because the approval ledger has no line that says its key is asked; nothing was signed or sent');
+  assert.equal(authorizeCalls(world).length, 2, 'refused at the signature, after its own check');
+  sentNothing(world, signatures);
+  assert.deepEqual(outcomes(world), ['released']);
+});
+
 test('a request\'s signing check is its own: while a CREATE whose authorize refuses at its signature waits for its approval, a payment-evidence CREATE in the same pass is signed without that check refusing it, and the waiting CREATE is then refused not-authorized at its own signature with nothing signed', async t => {
   const signatures = await spyTransactionSignatures(t.mock);
   let entered = false, release;

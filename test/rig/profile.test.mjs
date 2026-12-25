@@ -854,7 +854,7 @@ test('a retained selection refuses every method after its scope ends or inside a
   setOperatorEnv(t, sharedOperator.b64);
 
   const plain = { jobId: 'job-1' };
-  const status = { state: 'included', blockNumber: 1, resultCommittedInBlock: 2 };
+  const status = { state: 'included', blockNumber: 1, resultCommittedInBlock: 2, checkedThroughBlock: 2 };
   const reply = { result: 200, response: {}, extra: '', require_reply: false };
   const stampedA = await withRigProfile(fileA, () => stampEvidence(plain), quiet);
   const stampedB = await withRigProfile(fileB, () => stampEvidence(plain), quiet);

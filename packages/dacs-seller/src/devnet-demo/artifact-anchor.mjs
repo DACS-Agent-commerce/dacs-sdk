@@ -33,7 +33,7 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } f
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { createAnchorProjectionChecker, indexKeptSignatureDomains, projectionShapeAdmitted, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
-import { retainedApprovalIncluded, resumeRetainedCreate, withheldCreatesOf } from './retained-resume.mjs';
+import { retainedApprovalIncluded, resumeRetainedCreate, unsignedProofOf, withheldCreatesOf } from './retained-resume.mjs';
 import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
@@ -768,8 +768,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;
   }
-  const resumeParts={observeSource,journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,releaseRecordedUnsent:wallet.releaseRecordedUnsent,resumeGateKey:approvalQueueKey,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
+  const resumeParts={observeSource,journal,keyFor,claim,owner,pins:sourceCapability.pins,kinds,signRpc,underPublicationLocks,authorizeRetained,retainedValidInVetMode,signedNothing,snapshot,retainedHash,publicProjection,projectionAuthentic,createBinding,qualify,withheldReopen,runCreate,lane:SELLER_WALLET_LANE,observe,lateWriteWatch,now,approvedCreateRequests,approveRecorded:wallet.approveRecorded,releaseRecordedUnsent:wallet.releaseRecordedUnsent,resumeGateKey:approvalQueueKey,approvalQueue:(work)=>journal.withWalletLock(approvalQueueKey,work)};
   resumeParts.reconcileApprovals=()=>reconcileApprovals?.(request=>retainedApprovalIncluded(resumeParts,request));
   return Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,readNetworkInfo:checker.readNetworkInfo,
-    resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request)});
+    resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request),unsignedProof:(request)=>unsignedProofOf(resumeParts,request)});
 }

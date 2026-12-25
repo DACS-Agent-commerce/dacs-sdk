@@ -3,8 +3,8 @@
 // binds the policy to the session's transport binding and builds the delivery capability from a TP-1 token admitted for the
 // finalized binding. The policy reads each job's purchase from the buyer's own driven state and the payment the test made, and
 // the payload hash of each Deliverable it approved, which is the hash the job's delivery evidence commits to. The operator answers
-// yes to each hold the policy refers to it (the Vet record before an Agreement exists). A restart closes the host and starts it
-// again over the same directories, node, clock and buyer state: a new ledger object and a new wallet session over the same files.
+// each hold the policy refers to it (the Vet record before an Agreement exists) with yes, unless the test answers. A restart closes the host and
+// starts it again over the same directories, node, clock and buyer state: a new ledger object and a new wallet session over the same files.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { buyer } from './protocol-fixture.mjs';
@@ -43,16 +43,18 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, payment) {
  * - `ledgerPath` and `ledger()` (the approval ledger's lines), `node`, `files`, `clock`, `label` (the TP-1 label the port publishes under)
  *   and `delivery` (each start's `{ token, binding }`); `cutNextSettlement()` makes the next start's recovery read each held write back and end
  *   before it appends the settlement;
+ * - `approver()`: another policy approver over the same ledger, with the default limits, as another process would hold it;
  * - `restart()`: closes the host and starts it again over the same files.
+ * `limits` are the host's policy limits and `operator(request)` its operator's answer to each hold.
  */
-export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority() } = {}) {
+export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority(), limits = {}, operator = () => true } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const connection = await nodeConnection();
   t.after(() => connection.owner.close());
   const label = api.tp1AuthorityLabel(connection.admission.binding), claim = await fixtureClaim();
   const files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t) }, node = replayNode(), paid = paidState(), anchored = new Map();
-  const clock = { now: () => T0 }, delivery = [], payments = new Map(), deliverableHashes = new Map(), kept = new Map(), state = { world: null, cut: null };
+  const clock = { at: T0, now: () => clock.at }, delivery = [], payments = new Map(), deliverableHashes = new Map(), kept = new Map(), state = { world: null, cut: null };
   // The buyer's driven state of a job, which a restart keeps: the new host world's driver starts without it.
   const driven = (jobId) => (state.world?.driver.state(jobId)?.agreement ? state.world.driver.state(jobId) : kept.get(jobId));
   const ledgerPath = join(files.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
@@ -60,16 +62,19 @@ export async function policyHostWorld(t, { railAuthority = railSteward().railAut
   publications.demoArtifactPublication = { ...publications.demoArtifactPublication, authority: label,
     artifactKinds: [...publications.demoArtifactPublication.artifactKinds, 'SettlementEvidence'] };
   const approvalOver = (sourceBinding) => {
-    const policy = createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: ledgerPath, now: clock.now, sellerApproval: { mode: 'policy' },
-      policy: { address: `0x${claim.slice(CLAIM_PREFIX.length)}`, seller: claim, sourceBinding, artifactAuthority: label, listingPin: () => state.pin ?? null,
-        paymentPhaseIndex: () => PAYMENT_PHASE_INDEX, deliveryPhaseIndex: () => DELIVERY_PHASE_INDEX, deliveredPayloadHash: (jobId) => deliverableHashes.get(jobId) ?? null,
-        resolvePurchase: async (jobId) => {
-          const purchase = purchaseOf(driven(jobId), jobId, claim, sourceBinding, payments.get(jobId));
-          if (purchase) state.pin = purchase.listingPin;
-          return purchase;
-        } } });
-    t.after(() => policy.stop());
-    const composed = composeSellerApproval({ mode: 'policy', policy, manual: async () => true });
+    state.approver = (limitsOf) => {
+      const policy = createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: ledgerPath, now: clock.now, sellerApproval: { mode: 'policy', ...limitsOf },
+        policy: { address: `0x${claim.slice(CLAIM_PREFIX.length)}`, seller: claim, sourceBinding, artifactAuthority: label, listingPin: () => state.pin ?? null,
+          paymentPhaseIndex: () => PAYMENT_PHASE_INDEX, deliveryPhaseIndex: () => DELIVERY_PHASE_INDEX, deliveredPayloadHash: (jobId) => deliverableHashes.get(jobId) ?? null,
+          resolvePurchase: async (jobId) => {
+            const purchase = purchaseOf(driven(jobId), jobId, claim, sourceBinding, payments.get(jobId));
+            if (purchase) state.pin = purchase.listingPin;
+            return purchase;
+          } } });
+      t.after(() => policy.stop());
+      return policy;
+    };
+    const composed = composeSellerApproval({ mode: 'policy', policy: state.approver(limits), manual: async (request) => operator(request) });
     // The payload hash of each Deliverable the policy approves is the hash its delivery evidence must commit to; the seller's retained
     // Deliverable would give it again after a restart, so the test keeps it across restarts.
     const approve = Object.assign(async (request) => {
@@ -127,6 +132,7 @@ export async function policyHostWorld(t, { railAuthority = railSteward().railAut
     },
     // Arms the cut for the next start; returns the `[logicalAddress, readback]` pairs its recovery made.
     cutNextSettlement: () => { state.cut = []; return state.cut; },
+    approver: () => state.approver({}),
     ledger: async () => linesOf(await readFile(ledgerPath, 'utf8')),
     rows: async () => parsePolicyLedger(await readFile(ledgerPath, 'utf8')).rows,
     restart: async () => { await state.world.close(); state.world = await start('open'); } };

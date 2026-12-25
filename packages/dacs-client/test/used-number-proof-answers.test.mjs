@@ -79,6 +79,21 @@ test('a recorded transaction signed over its hash proves nothing from the activa
   }
 });
 
+test('with its block given, a recorded transaction is proven only in the one form the node names for that block', async () => {
+  const at = (activationHeight, chainId = chainIdSigned.getNetworkInfo.chainId) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } }, chainId });
+  const inactive = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } }, block = 500;
+  const provenAt = async (transaction, pins, networkInfo) => (await provenUsedNumberContent({ transaction, hash: transaction.hash, held: signedOf(transaction, pins), address: transaction.content.from, pins, rows: [], blockNumber: block,
+    readNetworkInfo: async () => networkInfo })) !== null;
+  const forms = async (networkInfo) => [await provenAt(SENT, PUBLIC_PINS, networkInfo), await provenAt(PAYMENT, OWN_PINS, networkInfo)];
+  assert.deepEqual(await forms(inactive), [true, false], 'only the bare hash while the fork is inactive');
+  assert.deepEqual(await forms(at(block + 1)), [true, false], 'only the bare hash below the activation height');
+  assert.deepEqual(await forms(at(block)), [false, true], 'only the chain id form from the activation height on');
+  assert.deepEqual(await forms(at(block, 1)), [false, false], 'another chain id');
+  for (const unreadable of [null, {}, { forks: { osDenomination: { activated: true } } }, at(undefined)]) assert.deepEqual(await forms(unreadable), [false, false], JSON.stringify(unreadable));
+  await assert.rejects(provenUsedNumberContent({ transaction: SENT, hash: SENT.hash, held: signedOf(SENT, PUBLIC_PINS), address: SENT.content.from, pins: PUBLIC_PINS, rows: [], blockNumber: block,
+    readNetworkInfo: async () => { throw new Error('TEST the node is down'); } }), /TEST the node is down/, 'a failed read is the caller\'s');
+});
+
 test('a recorded answer that differs from the signed transaction in one member proves nothing', async () => {
   const changes = {
     type: (content) => ({ type: content.type === 'native' ? 'storageProgram' : 'native' }), from: () => ({ from: `0x${'a'.repeat(64)}` }), to: () => ({ to: `0x${'a'.repeat(64)}` }),

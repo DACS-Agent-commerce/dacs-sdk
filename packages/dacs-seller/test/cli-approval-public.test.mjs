@@ -495,8 +495,11 @@ test('testnet pre-payment approval requires an admitted Listing and exact named 
   mkdirSync(admissionPath(unlogged));
   await assertHeldWithoutAdmission(unlogged, 'an unwritable log');
 
-  // The confirmation-phase Listing read of an executed but unsent Vet CREATE fails: nothing is broadcast, and the installed
-  // wallet releases its reservation.
+  // A node read between the Vet CREATE's sign line and its key fails: the key is not asked, and the installed wallet releases the line.
+  await assertReleasedBeforeKey(await admittedWorld(t));
+
+  // The confirmation-phase Listing read of a signed but unsent Vet CREATE fails: nothing is broadcast, and the line stays held,
+  // because the node was given the signed bytes to confirm.
   await assertConfirmationUnsent(await admittedWorld(t), (world) => answerNth(world, listingRead(world), 1, unavailable,
     { after: () => admissionRecords(world).some(({ phase }) => phase === 'sign-reread') }));
   // The same for a confirmation record the admission log cannot write.
@@ -511,16 +514,29 @@ test('testnet pre-payment approval requires an admitted Listing and exact named 
   assert.equal(failures, 1, 'the confirmation record was refused once');
 });
 
+// Starts `world`, fails the first node read after the job's first sign line and asserts that nothing was signed or sent and that the
+// installed wallet released the line, with none left open.
+async function assertReleasedBeforeKey(world) {
+  const started = await world.start();
+  answerNth(world, () => true, 1, unavailable, { after: () => signLines(world).length > 0 });
+  await assert.rejects(started.buyer.admit(), 'the Vet write was not made');
+  const [line] = signLines(world), row = world.ledger().rows.find(({ signAuthorized, approvalHash }) => signAuthorized && approvalHash === line.approvalHash);
+  assert.equal(requestKind(line), 'CompositeVerificationRecord');
+  assert.deepEqual([row.outcome, Boolean(row.walletAsked)], ['released', false], 'the line whose key was never asked is released');
+  assert.deepEqual([openReservations(world), world.node.broadcasts.length], [[], 0], 'with nothing broadcast and no open reservation');
+  await started.close();
+}
+
 // Starts `world`, runs `afterStart(world)`, which makes the next write's confirmation-phase admission fail, and asserts that the
-// job's first Vet write was admitted before signing, never broadcast, and released by the installed wallet with nothing left open.
+// job's first Vet write was admitted before signing and never broadcast, and that its line, and no other, stays held as asked.
 async function assertConfirmationUnsent(world, afterStart) {
   const started = await world.start();
   afterStart(world);
   await assert.rejects(started.buyer.admit(), 'the Vet write was not approved');
   const [line] = signLines(world);
   assert.deepEqual([requestKind(line), phasesOf(world, line)], ['CompositeVerificationRecord', ADMISSION_PHASES.slice(0, 2)], 'admitted before signing');
-  assert.equal(world.ledger().rows.find((row) => row.signAuthorized && row.approvalHash === line.approvalHash).outcome, 'released', 'the unsent write is released');
-  assert.deepEqual([openReservations(world), world.node.broadcasts.length], [[], 0], 'with nothing broadcast and no open reservation or counted slot');
+  assert.deepEqual(openReservations(world).map((row) => [row.approvalHash, row.walletAsked]), [[line.approvalHash, true]], 'the write the node has signed bytes of stays held');
+  assert.equal(world.node.broadcasts.length, 0, 'with nothing broadcast');
   await started.close();
 }
 

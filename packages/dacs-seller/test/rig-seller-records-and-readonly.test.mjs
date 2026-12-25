@@ -132,8 +132,9 @@ test('saved seller records carry the rig stamp and refuse mismatched networks in
   // Direction 1: Unselected refuses every rig A record without modifying it.
   await assert.rejects(() => assertKitDataFormat(rigDir), { code: 'kit_store_format_unsupported' });
   await assert.rejects(() => readListingPublication(rigDir, 'l-1'), { code: 'listing_records_disagree' });
-  await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), { code: 'eb_history_unavailable' });
-  await assert.rejects(() => createOperationSuspensions({ dataDirectory: rigDir, now: () => 1 }).latest('op-1'), { code: 'eb_history_unavailable' });
+  const otherNetwork = { code: 'eb_history_unavailable', message: /belongs to another network profile/ };
+  await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), otherNetwork);
+  await assert.rejects(() => createOperationSuspensions({ dataDirectory: rigDir, now: () => 1 }).latest('op-1'), otherNetwork);
   assert.equal(readOpenOrders(rigDir).status, 'unreadable');
   assert.throws(() => createPaymentEvidenceWalletJournal({
     path: join(rigDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},
@@ -152,7 +153,8 @@ test('saved seller records carry the rig stamp and refuse mismatched networks in
   await withRigProfile(nodeB.options.out, async () => {
     await assert.rejects(() => assertKitDataFormat(rigDir), { code: 'kit_store_format_unsupported' });
     await assert.rejects(() => readListingPublication(rigDir, 'l-1'), { code: 'listing_records_disagree' });
-    await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), { code: 'eb_history_unavailable' });
+    await assert.rejects(() => createEffectHistory({ dataDirectory: rigDir }).read('lane-1'), otherNetwork);
+    await assert.rejects(() => createOperationSuspensions({ dataDirectory: rigDir, now: () => 1 }).latest('op-1'), otherNetwork);
     assert.equal(readOpenOrders(rigDir).status, 'unreadable');
     assert.throws(() => createPaymentEvidenceWalletJournal({
       path: join(rigDir, 'pe.sqlite'), signCreate: async () => {}, broadcast: async () => {},

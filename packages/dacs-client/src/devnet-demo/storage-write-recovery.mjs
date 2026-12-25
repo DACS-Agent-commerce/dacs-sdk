@@ -1,17 +1,10 @@
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
-import { decodeDemosUnknownTransactionStatus } from '@kynesyslabs/dacs';
+import { rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce } from '@kynesyslabs/dacs/substrate';
 import { broadcastTaken } from '../wallet/payload-helpers.mjs';
 
+export { rpcEnvelope, storageWriteAccountNonce };
 export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
-
-export function rpcEnvelope(answer, result, extra) {
-  return answer!==null && typeof answer==='object' && !Array.isArray(answer)
-    && Object.keys(answer).length===4
-    && ['result','response','require_reply','extra'].every(key=>Object.hasOwn(answer,key))
-    && answer.result===result && answer.require_reply===false
-    && (typeof extra==='function'?extra(answer.extra):answer.extra===extra);
-}
 
 function exactFields(value, keys) {
   return value!==null && typeof value==='object' && !Array.isArray(value)
@@ -47,28 +40,17 @@ export function classifyStorageWriteSubmission(answer, hash) {
   return rpcEnvelope(answer,200,()=>true) && broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
-const searchedThrough=(checkedThroughBlock,referenceBlock)=>blockNumber(checkedThroughBlock)
-  && blockNumber(referenceBlock) && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && checkedThroughBlock>=referenceBlock+2;
-
-// `referenceBlock` is the reference block R of the write's kept confirmation. The
-// node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so a not-found answer that names a searched block proves absence
-// only once it has searched through R+2. An older answer names no block. A failed
-// lookup never proves absence.
+// Resend gate for retrying the same signed bytes: `referenceBlock` is the kept
+// confirmation's reference block R. A not-found answer that names a searched
+// block gates a resend once it has searched through R+2; an answer without a
+// block keeps its legacy reading. This does not prove a write can never run:
+// that proof closes the signed bytes under the signer lock, records the last
+// confirmed closing block `{number, hash}`, and requires 11 + 5 confirmed
+// blocks after it on a known build (`forks.referenceBlockRoom10`, or verified
+// deployment evidence for commit `e6af8f4023fa4e77f482503dae97f1ca00834bf9`).
 export function storageWriteAbsent(status, transaction, referenceBlock) {
-  const unknown=decodeDemosUnknownTransactionStatus(status);
-  if(unknown===null) return false;
-  if(unknown.checkedThroughBlock!==null && !searchedThrough(unknown.checkedThroughBlock,referenceBlock)) return false;
-  const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
-    || (transaction?.response===null && rpcEnvelope(transaction,404,extra=>
-      exactFields(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found'
-      && searchedThrough(extra.checkedThroughBlock,referenceBlock)));
-  return notFound;
-}
-
-export function storageWriteAccountNonce(value) {
-  return Number.isSafeInteger(value) && value>=0 ? value
-    : typeof value==='string' && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+  const through = blockNumber(referenceBlock) && referenceBlock <= Number.MAX_SAFE_INTEGER - 2 ? referenceBlock + 2 : undefined;
+  return storageWriteAbsentThrough(status, transaction, through);
 }
 
 // RPC authentication signs only the timestamp-bound header message. It never

@@ -651,7 +651,7 @@ const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'er
 // `extra.hash` with `extra.disposition` "mempool", and no other hash field naming another hash. The node adds those two members to
 // `extra` of every write it took (withDisposition in its src/libs/network/endpointExecution.ts); `response` may hold the result of the
 // transaction type's own handler. Any other answer, also with result 200, leaves the outcome unknown. The wallet, the transport and the
-// storage submission share this one definition; the seller package's storage-write-recovery.mjs holds the same text.
+// storage submission share this one definition, and the seller package imports it from the node-wallet entry.
 function broadcastTaken(answer, hash) {
   if (!isPlainObject(answer) || answer.result !== 200) return false;
   const { response, extra } = answer;

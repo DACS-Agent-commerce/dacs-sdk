@@ -9,16 +9,23 @@ const { delegatedBuyerWorld, plannedPurchase } = await import('./delegated-buyer
 
 const nodeAnswer = (response) => new Response(JSON.stringify({ result: 200, response }), { status: 200, headers: { 'content-type': 'application/json' } });
 
-/** The three ways a record does not read back: the node does not list it, the node is out of order, or the connection fails. */
+const noProgram = () => new Response(JSON.stringify({ success: false }), { status: 404, headers: { 'content-type': 'application/json' } });
+
+/**
+ * The three ways a record does not read back, each for its look-up by name and for the read at its own address (`atAddress`): the
+ * chain does not have it, the node is out of order, or the connection fails.
+ */
 export const FAILED_READS = Object.freeze({
-  'is not found': () => nodeAnswer([]),
+  'is not found': (_read, atAddress) => (atAddress ? noProgram() : nodeAnswer([])),
   'is not readable': () => new Response('{}', { status: 503 }),
   'cannot be asked for': () => { throw new TypeError('TEST fetch failed'); },
 });
 
-/** A look-up answer that lists only the program at `storageAddress`. */
-const onlyProgram = (storageAddress) => async (read) => {
-  const { response } = await (await read()).json();
+/** The answers of a chain that has only the program at `storageAddress` under this name. */
+const onlyProgram = (storageAddress) => async (read, atAddress) => {
+  const answered = await read();
+  if (atAddress) return atAddress === storageAddress ? answered : noProgram();
+  const { response } = await answered.json();
   return nodeAnswer(response.filter((row) => row.storageAddress === storageAddress));
 };
 
@@ -34,24 +41,28 @@ export function gate() {
 }
 
 /**
- * Takes over the buyer's look-up of a record by its logical address, not the seller's. `answer(address, how)` answers each with
- * `how(read)` until `heal()`; `hold(address)` pauses the next one until `release(how)`, or ends it with the node's answer without `how`.
+ * Takes over the buyer's reads of a record by its logical address, not the seller's: the look-up of its name and the read of the
+ * program at its own address. `answer(address, how)` answers each with `how(read, atAddress)` until `heal()`; `hold(address)` pauses
+ * the next one until `release(how)`, or ends it with the node's answer without `how`.
  */
 function buyerReads(node) {
   const read = node.fetchImpl;
   const answers = new Map();
   node.fetchImpl = async (url, init) => {
     const call = init?.method === 'POST' ? JSON.parse(init.body).params?.[0] : undefined;
-    const how = call?.message === 'searchStoragePrograms' ? answers.get(call.data.query) : undefined;
-    return how ? how(() => read(url, init)) : read(url, init);
+    const atAddress = init?.method === 'POST' ? undefined : /^\/storage-program\/(stor-[0-9a-f]{40})$/.exec(new URL(url).pathname)?.[1];
+    const name = atAddress ? node.retain().programs.find(([address]) => address === atAddress)?.[1].programName
+      : call?.message === 'searchStoragePrograms' ? call.data.query : undefined;
+    const how = answers.get(name);
+    return how ? how(() => read(url, init), atAddress) : read(url, init);
   };
   const answer = (address, how) => answers.set(logicalToStorageProgramName(address), how);
   const hold = (address) => {
     const held = gate();
-    answer(address, async (own) => {
+    answer(address, async (own, atAddress) => {
       answers.delete(logicalToStorageProgramName(address));
       const how = await held.wait();
-      return how ? how(own) : own();
+      return how ? how(own, atAddress) : own();
     });
     return held;
   };

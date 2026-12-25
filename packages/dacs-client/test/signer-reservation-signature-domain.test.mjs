@@ -86,6 +86,37 @@ test('signer-reservation refuses bare signature under active domain, chain signa
   assert.deepEqual(bound.active.signed.signatureDomain, { activated: false, chainId: null });
 });
 
+test('signer-reservation checks a write signed before the switch in its saved form through its closing, a reopened journal and its end, and the next one in the new form', async (t) => {
+  const { path, journal, reservations } = setup(t);
+  const bare = signedFor(), saved = { activated: false, chainId: null };
+  const inactiveDomain = signatureDomainFromNetworkInfo(inactiveInfo()), activeDomain = signatureDomainFromNetworkInfo(activeInfo(1337, 105));
+  const bound = await reservations.bindSigned(await reserveAndApprove(reservations), { ...bare, signatureDomain: inactiveDomain });
+  const closed = await reservations.recordClosingBlock(await reservations.closeSigned(bound), { number: 111, hash: 'c'.repeat(64) });
+  assert.deepEqual(closed.active.signed.signatureDomain, saved);
+
+  // A row that names the new form for the earlier signature is refused and stays held.
+  const renamed = structuredClone(closed);
+  renamed.active.signed.signatureDomain = { activated: true, chainId: 1337 };
+  await journal.put(recordKey(), renamed);
+  await assert.rejects(reservations.current(signer), { code: 'signer_reservation_invalid' });
+  assert.deepEqual(await journal.get(recordKey()), renamed);
+  await journal.put(recordKey(), closed);
+
+  const reopened = open(path);
+  t.after(() => reopened.close());
+  const later = createSignerReservations({ ...options(reopened), openApproval: async () => null, settleApproval: async () => {} });
+  const held = await later.current(signer);
+  assert.deepEqual(held, closed);
+  await assert.rejects(later.reserve(args('TEST-evidence-b')), { code: 'signer_lane_busy' });
+  const ended = await later.retireNeverExecuted(held, { status: 'never-executed', txHash: bare.txHash, projectionText: bare.projectionText, numberUsedBy: null });
+  assert.equal(ended.active, null);
+
+  const approved = await reserveAndApprove(later);
+  await assert.rejects(later.bindSigned(approved, { ...bare, signatureDomain: activeDomain }), { code: 'signer_reservation_invalid' });
+  const next = await later.bindSigned(approved, { ...signedFor({ chainId: 1337 }), signatureDomain: activeDomain });
+  assert.deepEqual([next.active.nonce, next.active.signed.signatureDomain], [1, { activated: true, chainId: 1337 }]);
+});
+
 test('signer-reservation opens v3 rows without signatureDomain as bare hash and refuses malformed kept signatureDomain without releasing', async (t) => {
   const { journal, reservations } = setup(t);
   const approved = await reserveAndApprove(reservations);

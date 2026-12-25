@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ARTIFACT_SEPARATORS, paymentEvidenceAddress, signComponentArtifact } from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, paymentEvidenceAddress, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
 import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer, nativeEvidenceReadOutcome } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { DEMOS_SR2_REPLY_BYTES } from '../src/dacs/demos-sr2-adapter.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { FIXTURE_SIGNED_NONCE } from './helpers/confirmed-native-transfer-fixture.mjs';
+import { nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
 import { buyer, seller, protocolFixture, NOW } from './helpers/protocol-fixture.mjs';
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
@@ -162,6 +163,70 @@ test('matching signed evidence and observed transfer remain present', async () =
   assert.equal(result.disposition, 'present', JSON.stringify(result));
   assert.deepEqual(result.artifact, f.artifact); assert.deepEqual(result.signedProjection, f.signed);
 });
+
+test('a given projection that holds the signed bytes is used as it is, and the own reader is asked for one that lost them or is missing', async () => {
+  const f = await consumerFixture(), asked = [];
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: f.fetchImpl, now: () => NOW,
+    readSignedProjection: async request => { asked.push(request); return f.signed; } });
+  const read = signedProjection => consumer.readEvidence({ ...f.input, signedProjection, answerProjectionOnly: false });
+  // The same members in another key order: a copy kept as canonical JSON, whose text the hash does not cover.
+  const reordered = { ...f.signed, content: Object.fromEntries(Object.entries(f.signed.content).reverse()) };
+  assert.deepEqual(reordered, f.signed);
+  for (const [label, given, reads] of [['the signed bytes', f.signed, 0], ['another key order', reordered, 1], ['none', undefined, 1]]) {
+    asked.length = 0;
+    const result = await read(given);
+    assert.deepEqual([result.disposition, JSON.stringify(result.signedProjection), asked.length], ['present', JSON.stringify(f.signed), reads], label);
+  }
+  assert.deepEqual(asked, [{ jobId: f.input.agreement.jobId, logicalAddress: paymentEvidenceAddress(f.input.agreement.jobId, 'demos-native:DEM', 2), writer: seller.claim }]);
+});
+
+// The chain-bound form is active from block A. Blocks A to A+50 can still hold a record signed over the hash alone.
+const A = 100, FORK_AT_A = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: A } }, chainId: 7 };
+const UNDECIDED = ['indeterminate', 'indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here'];
+const REFUSED = ['indeterminate', 'invalid', 'transaction lacks the exact writer authorization'];
+const outcomeOf = ({ disposition, code, reason }) => (disposition === 'present' ? ['present'] : [disposition, code, reason]);
+
+/** The consumer world whose record is in block `block`: signed with a reference block, which the node returns beside the content, over `message(hash)`. */
+async function recordInBlock(block, message = hash => hash) {
+  const f = await consumerFixture(), content = signedCreateContent(f.signed.content, { referenceBlock: block - 1, addressLast: true }), hash = sha256Hex(JSON.stringify(content));
+  const signed = { hash, content, signature: { type: 'ed25519', data: `0x${seller.signBytes(Buffer.from(message(hash))).toString('hex')}` } };
+  Object.assign(f.native, { createdByTx: hash, interactionTxs: [hash] });
+  Object.assign(f.block, { number: block, content: { ...f.block.content, ordered_transactions: [hash] } });
+  Object.assign(f.state, { tx: nodeTransactionAnswer(signed, { blockNumber: block }), networkInfo: FORK_AT_A });
+  const asked = [];
+  const readWith = (keeps, input) => createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: f.fetchImpl, now: () => NOW,
+    ...(keeps === undefined ? {} : { readSignedProjection: async (request) => { asked.push(request); return keeps(); } }) })
+    .readEvidence({ ...f.input, answerProjectionOnly: false, ...input });
+  return { signed, asked, readWith };
+}
+
+for (const [name, block, foreign] of [['A-1', A - 1, ['present']], ['A', A, UNDECIDED], ['A+49', A + 49, UNDECIDED], ['A+50', A + 50, UNDECIDED], ['A+51', A + 51, REFUSED]]) {
+  test(`the seller's own kept record signed over the hash alone is read in that form in block ${name}, and anyone else's in the form of the block`, async () => {
+    const f = await recordInBlock(block), own = () => structuredClone(f.signed);
+    const first = await f.readWith(own, { signedProjection: undefined });
+    assert.deepEqual([...outcomeOf(first), f.asked.length], ['present', 1], 'the journal gives the bytes');
+    assert.deepEqual(first.signedProjection, f.signed);
+    f.asked.length = 0;
+    const again = await f.readWith(own, { signedProjection: own(), retainedReceipt: first.receipt });
+    assert.deepEqual([...outcomeOf(again), f.asked.length], ['present', block < A ? 0 : 1], 'the saved bytes and receipt; the journal says at most once whether it keeps them');
+
+    const other = { ...own(), signature: { type: 'ed25519', data: `0x${'1'.repeat(128)}` } };
+    for (const [label, keeps, input] of [
+      ['no journal', undefined, {}], ['a journal without a record', () => null, {}], ['a journal with other bytes', () => other, {}],
+      ['bytes that only came with an answer', own, { answerProjectionOnly: true }],
+    ]) assert.deepEqual(outcomeOf(await f.readWith(keeps, { signedProjection: own(), ...input })), foreign, label);
+
+    const unread = await f.readWith(() => { throw Object.assign(new Error('TEST journal'), { code: 'TEST-journal' }); }, { signedProjection: own() });
+    assert.deepEqual(outcomeOf(unread), block < A ? ['present'] : ['indeterminate', 'TEST-journal', 'TEST journal'], 'a journal that cannot be read decides nothing');
+  });
+
+  test(`the seller's own kept record in the chain-bound form is ${block < A ? 'refused' : 'read'} in block ${name}`, async () => {
+    const f = await recordInBlock(block, hash => `demos-tx:v1:7:${hash}`);
+    assert.deepEqual(outcomeOf(await f.readWith(() => structuredClone(f.signed), { signedProjection: undefined })), block < A ? REFUSED : ['present']);
+    const elsewhere = await recordInBlock(block, hash => `demos-tx:v1:8:${hash}`);
+    assert.deepEqual(outcomeOf(await elsewhere.readWith(() => structuredClone(elsewhere.signed), { signedProjection: undefined })), REFUSED, 'the form of another chain');
+  });
+}
 
 const SCOPE_MISMATCH = { decision: 'fail', reasons: ['native-payment-evidence-scope-mismatch'] };
 const malformedPaymentTxRefs = [
