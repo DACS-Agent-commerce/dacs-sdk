@@ -1,18 +1,18 @@
 import { deepFreeze } from "../../internal/deepFreeze.js";
 import { isRecord } from "../../internal/isRecord.js";
 import type { ExpectedDemosChainIdentity } from "../SubstrateAdapter.js";
+import { RELEASE_BLOCKS } from "./releaseBlocks.js";
 import { checkedBlocks } from "./state.js";
 import type { RawStateProofBundle } from "./state.js";
 import { EVIDENCE_HARD_LIMITS } from "./types.js";
 import type { EvidenceReason, SigningRules, TrustedStart } from "./types.js";
 
+export { RELEASE_BLOCKS };
+
 export interface KnownBlock {
   readonly height: number;
   readonly hash: string;
 }
-
-/** The block that this release starts from, one for each chain. Never read from a message, a file or a node. */
-export const RELEASE_BLOCKS: readonly (KnownBlock & { readonly genesisHash: string })[] = deepFreeze([]);
 
 const isKnownBlock = (value: KnownBlock | null): value is KnownBlock =>
   value !== null && Number.isSafeInteger(value.height) && value.height >= 0 && /^[0-9a-f]{64}$/i.test(value.hash);

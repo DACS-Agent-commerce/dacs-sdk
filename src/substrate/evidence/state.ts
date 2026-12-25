@@ -119,6 +119,7 @@ function buildStateFacts(raw: unknown, signing: unknown): { readonly facts: Stat
         nativeAddress: entry.storageAddress,
         stateRoot,
         proofKind: "sparse-merkle-empty-address",
+        // Assumption: absence proofHash encodes [stateRoot, storageAddress, siblings, terminalCore]; not yet confirmed by a node recording.
         proofHash: sha256Hex(nodeCanonicalJson([stateRoot, entry.storageAddress, entry.siblings, terminalCore])),
       });
     }
@@ -202,17 +203,31 @@ export async function verifyStateEvidence(
   raw: Readonly<RawStateProofBundle>,
   trust: Readonly<TrustedStart>,
 ): Promise<Readonly<EvidenceDecision>> {
-  const firstDecision = evaluateStateEvidence(input);
+  const packet = isRecord(input) ? input.packet : undefined;
+  const clock = isRecord(input) ? input.clock : undefined;
+  const limits = isRecord(input) ? input.limits : undefined;
+  const expect = isRecord(input) ? input.expect : undefined;
+  const snapshot = isRecord(input)
+    ? { expect, packet, limits, clock } as StateEvidenceEvaluationInput
+    : input;
+  const firstDecision = evaluateStateEvidence(snapshot);
   if (firstDecision.verdict !== "unknown" || firstDecision.reason !== "proof-unverified") return firstDecision;
-  if (input.expect.kind === "account-identity") {
+  if (expect!.kind === "account-identity") {
     return deepFreeze({ verdict: "unsupported", reason: "unsupported-capability", visibility: "unknown", effects: NONE });
   }
-  if (!sameChain(trust.chain, input.expect.chain)) {
+  if (!sameChain(trust.chain, expect!.chain)) {
     return stopToDecision({ verdict: "invalid", reason: "wrong-chain" });
   }
   if (trust.checkpoint === null) {
     return stopToDecision({ verdict: "unknown", reason: "proof-unverified" });
   }
+  const point = packet!.point!;
+  const value = packet!.value;
+  const valueStatus = value.status;
+  const visibility: EvidenceVisibility = valueStatus === "present" && value.cells.some((cell) => cell.visibility === "entitled")
+    ? "entitled"
+    : "public";
+  const freshness = limits!.freshness;
   try {
     const { facts, history } = buildStateFacts(raw, trust.signing);
     const first = history.blocks[0]!;
@@ -220,24 +235,21 @@ export async function verifyStateEvidence(
     if (first.number !== cp.height || first.hash !== cp.hash.toLowerCase()) {
       return stopToDecision({ verdict: "invalid", reason: "ancestry-broken" });
     }
-    const clock = input.clock;
     if (clock === undefined || clock.floorHeight !== cp.height || clock.floorHash.toLowerCase() !== cp.hash.toLowerCase()) {
       return stopToDecision({ verdict: "unknown", reason: "freshness-unverified" });
     }
     try {
-      if (nodeCanonicalJson(packetCoreOf(input.packet)) !== nodeCanonicalJson(facts)) {
+      if (nodeCanonicalJson(packetCoreOf(packet!)) !== nodeCanonicalJson(facts)) {
         return stopToDecision({ verdict: "invalid", reason: "evidence-contradictory" });
       }
     } catch {
       return stopToDecision({ verdict: "invalid", reason: "evidence-contradictory" });
     }
+    const age = firstDecision.age ?? assessEvidenceAge(point, clock, freshness)!;
     await checkHistorySignatures(history, trust.signing);
-    const age = firstDecision.age ?? assessEvidenceAge(input.packet.point!, clock, input.limits.freshness)!;
-    if (input.packet.value.status === "absent") {
+    if (valueStatus === "absent") {
       return deepFreeze({ verdict: "absent", visibility: "unknown", age, effects: ALLOW });
     }
-    const cells = input.packet.value.status === "present" ? input.packet.value.cells : [];
-    const visibility: EvidenceVisibility = cells.some((cell) => cell.visibility === "entitled") ? "entitled" : "public";
     return deepFreeze({ verdict: "present", visibility, age, effects: ALLOW });
   } catch (error) {
     if (error instanceof EvidenceStop) return stopToDecision({ verdict: error.verdict, reason: error.reason });

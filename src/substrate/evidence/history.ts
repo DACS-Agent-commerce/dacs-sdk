@@ -6,7 +6,7 @@ import { nodeJcs } from "./nodeJson.js";
 import { EVIDENCE_HARD_LIMITS, STATE_COMMIT_OFFSET_BLOCKS } from "./types.js";
 import type { EvidenceReason, SigningRules } from "./types.js";
 
-/** Validator status value for active signers; matches the stored proofs and seller proof verifier. */
+/** Assumption: active validator status value is "2"; matches the stored proofs and seller proof verifier. */
 export const ACTIVE_VALIDATOR_STATUS = "2";
 
 const MAX_CONTENT_BYTES = 65_536;
