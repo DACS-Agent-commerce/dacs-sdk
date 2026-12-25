@@ -52,16 +52,16 @@ const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
-const PROFILE_KEYS = ["id", "revision", "base", "chainIdentity", "pinVersion", "modules"] as const;
+export const PROFILE_KEYS = Object.freeze(["id", "revision", "base", "chainIdentity", "pinVersion", "modules"] as const);
 
-const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
-const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
-const isIdentifier = (value: unknown): value is string => typeof value === "string" && IDENTIFIER.test(value);
+export const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
+export const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
+export const isIdentifier = (value: unknown): value is string => typeof value === "string" && IDENTIFIER.test(value);
 
-const sameModules = (a: ModuleVersions, b: ModuleVersions): boolean =>
+export const sameModules = (a: ModuleVersions, b: ModuleVersions): boolean =>
   MODULE_NAMES.every((name) => a[name] === b[name]);
 
-const sameProfile = (a: Profile, b: Profile): boolean =>
+export const sameProfile = (a: Profile, b: Profile): boolean =>
   a.id === b.id &&
   a.revision === b.revision &&
   a.base === b.base &&
@@ -79,10 +79,20 @@ const copyModules = (modules: ModuleVersions): ModuleVersions =>
     "DACS-5": modules["DACS-5"],
   });
 
+export const copyProfile = (profile: Profile): Profile =>
+  Object.freeze({
+    id: profile.id,
+    revision: profile.revision,
+    base: profile.base,
+    chainIdentity: profile.chainIdentity,
+    pinVersion: profile.pinVersion,
+    modules: copyModules(profile.modules),
+  });
+
 const formatModules = (modules: ModuleVersions): string =>
   MODULE_NAMES.map((name) => `${name} ${modules[name]}`).join(", ");
 
-const isProfileShape = (value: unknown): value is Profile => {
+export const isProfileShape = (value: unknown): value is Profile => {
   if (!isRecord(value)) return false;
   if (Object.keys(value).length !== PROFILE_KEYS.length) return false;
   for (const key of PROFILE_KEYS) {
