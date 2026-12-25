@@ -11,6 +11,7 @@ import { DUPLICATE_REPORT_ROW_WHY, runFromReport } from "../conformance/acceptan
 import { readCatalog, readRun, type Catalog, type Run } from "../conformance/acceptance/trace.js";
 import {
   checkRunnerGate,
+  DUPLICATE_REPORT_ROW_REASON,
   joinHostEvidence,
   MAX_CREDENTIAL_CALLS_PER_JOB,
   readCandidate,
@@ -1730,7 +1731,7 @@ describe("joinHostEvidence", () => {
     const webReport = summary.hostReports.find((r) => r.host === "http-browser");
     expect(webReport).toMatchObject({
       status: "incomplete",
-      reasons: ["incomplete-run", DUPLICATE_REPORT_ROW_WHY],
+      reasons: ["incomplete-run", DUPLICATE_REPORT_ROW_REASON],
     });
     expect(webReport?.coverage?.lines.find((l) => l.case === "c-agreement")).toMatchObject({
       result: "unknown",

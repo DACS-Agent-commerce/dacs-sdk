@@ -3,6 +3,7 @@ import { TP1_APPROVED_CHAIN_IDENTITY } from "../../src/wire/node-endpoint.js";
 import { DUPLICATE_REPORT_ROW_WHY } from "../conformance/acceptance/ledger.js";
 import { coverage, type Catalog, type Run } from "../conformance/acceptance/trace.js";
 import {
+  DUPLICATE_REPORT_ROW_REASON,
   hostHasInstalledCase,
   hostOwnersMatch,
   packagesMatch,
@@ -22,6 +23,7 @@ import {
 
 export {
   CAPABILITIES,
+  DUPLICATE_REPORT_ROW_REASON,
   GATE_REFUSALS,
   HOLDS,
   HOST_OWNERS,
@@ -182,7 +184,7 @@ export function joinHostEvidence(
       if (lines.some((l) => l.result === "failed")) add("case-failed");
       else if (caseState.get(cid) === "ready" && lines.some((l) => l.result !== "passed")) {
         add("incomplete-run");
-        if (lines.some((l) => l.result === "unknown" && l.why === DUPLICATE_REPORT_ROW_WHY)) add(DUPLICATE_REPORT_ROW_WHY);
+        if (lines.some((l) => l.result === "unknown" && l.why === DUPLICATE_REPORT_ROW_WHY)) add(DUPLICATE_REPORT_ROW_REASON);
       }
     }
     for (const digest of ev.comparisonDigests) {

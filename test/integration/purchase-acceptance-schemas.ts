@@ -40,6 +40,9 @@ export const NONCE_PRIVACY_CASES = [
 /** One reading of credentials for a purchase and side, and one more when a process was lost before it saved. */
 export const MAX_CREDENTIAL_CALLS_PER_JOB = 2;
 
+/** Key recorded in host report reasons when a case matched more than one report row without a failure. */
+export const DUPLICATE_REPORT_ROW_REASON = "duplicate-report-row";
+
 /** Checks reserved for the second acceptance stage and not performed by `joinHostEvidence`. */
 export const UNCHECKED_IN_STEP_1 = deepFreeze([
   "observations",
