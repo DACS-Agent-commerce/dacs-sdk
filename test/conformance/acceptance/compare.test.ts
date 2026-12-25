@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { sha256Hex } from "../../../src/canonical/hash.js";
 import { EVENTS, readCatalog, readRun, type Catalog, type Run } from "./trace.js";
 import { LedgerError } from "./ledger.js";
+import { play, spread } from "./model.js";
 import {
   compareRun,
   firstOrderDiff,
@@ -690,14 +691,53 @@ describe("ordered trace comparator", () => {
     const unknownBothOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: payEarlyUnknownBoth, answers }));
     expect(unknownBothOut.all.some((d) => d.kind === "order-between-sides")).toBe(false);
 
-    // Close right run: buyer writes its check before seller writes its check (independent writes stay free,
-    // each side keeping its own event order, payment still after seller's write, delivery after payment).
+    // Close right run: buyer sends its challenge before seller reads credentials or writes its check
+    // (each side keeping its own event order, all six cross-side pairs satisfied).
     const cleanFree = goodSeen("first");
-    const sTail = cleanFree.filter((e) => e.by === "seller" && (e.event === "write" || e.event === "other signature"));
-    const withoutTail = cleanFree.filter((e) => !(e.by === "seller" && (e.event === "write" || e.event === "other signature")));
-    const bWritePos = withoutTail.findIndex((e) => e.event === "write" && e.by === "buyer");
-    withoutTail.splice(bWritePos + 1, 0, ...sTail);
-    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: withoutTail, answers })).result).toBe("passed");
+    const bChalIdx = cleanFree.findIndex((e) => e.by === "buyer" && e.event === "challenge");
+    const [bChal] = cleanFree.splice(bChalIdx, 1);
+    const sCallPos = cleanFree.findIndex((e) => e.by === "seller" && e.event === "credential call");
+    cleanFree.splice(sCallPos, 0, bChal!);
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: cleanFree, answers })).result).toBe("passed");
+
+    // Buyer reads credentials (and pays) before seller answers the buyer's challenge.
+    const sellerSigLate = goodSeen("first");
+    const sSigIdx = sellerSigLate.findIndex((e) => e.by === "seller" && e.event === "other signature");
+    const [sSig] = sellerSigLate.splice(sSigIdx, 1);
+    const payPosLate = sellerSigLate.findIndex((e) => e.by === "buyer" && e.event === "payment");
+    sellerSigLate.splice(payPosLate + 1, 0, sSig!);
+    const lateAnswerOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: sellerSigLate, answers }));
+    expect(lateAnswerOut.result).toBe("failed");
+    expect(lateAnswerOut.all.some((d) => d.kind === "order-between-sides" && d.expected === "seller other signature")).toBe(true);
+
+    // Partial watch on buyer's other signature with identity signature missed reports unknown, not order-between-sides.
+    const partialSigWatch = fullWatch().map((w) => (w.by === "buyer" && w.event === "other signature" ? { ...w, how: "in part" as const } : w));
+    const missingIdSig = goodSeen("first").filter((_, i) => i !== 3);
+    const partialSigOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", watched: partialSigWatch, seen: missingIdSig, answers }));
+    expect(partialSigOut.result).toBe("unknown");
+    expect(partialSigOut.all.some((d) => d.kind === "order-between-sides")).toBe(false);
+
+    // Vet record whose first sighting is unknown or missed in a partial watch stays out of the order.
+    const vetUnknownSeen = goodSeen("first");
+    const vIdx = vetUnknownSeen.findIndex((e) => e.by === "buyer" && e.event === "vet record");
+    const vRec = vetUnknownSeen[vIdx]!;
+    vetUnknownSeen[vIdx] = { event: vRec.event, by: vRec.by, job: vRec.job, happened: "unknown", ref: vRec.ref };
+    vetUnknownSeen.push(vRec);
+    const vetUnknownOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: vetUnknownSeen, answers }));
+    expect(vetUnknownOut.result).toBe("unknown");
+    expect(vetUnknownOut.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+
+    const vetPartialSeen = goodSeen("first").filter((_, i) => i !== vIdx);
+    vetPartialSeen.push(vRec);
+    const vetPartialWatch = fullWatch().map((w) => (w.by === "buyer" && w.event === "vet record" ? { ...w, how: "in part" as const } : w));
+    const vetPartialOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", watched: vetPartialWatch, seen: vetPartialSeen, answers }));
+    expect(vetPartialOut.result).toBe("unknown");
+    expect(vetPartialOut.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+
+    // A later unknown copy does not disturb a vet record whose first sighting was sure.
+    const sureFirstSeen = goodSeen("first");
+    sureFirstSeen.push({ event: vRec.event, by: vRec.by, job: vRec.job, happened: "unknown", ref: vRec.ref });
+    expect(observedStream(makeRun(cat, { case: "first-purchase-one-node", seen: sureFirstSeen, answers }), "first", "buyer")).toContain("vet record");
   });
 
   it("checks the buyer answer status against the expected job end", () => {
@@ -940,4 +980,123 @@ describe("ordered trace comparator", () => {
     const reorderedJson = JSON.parse(Buffer.from(judgeRun(catalog, scenarios, makeRun(catalog, { seen: reordered }), "seller").comparisonBytes).toString("utf8"));
     expect(reorderedJson.firstDiscrepancyOrdinal).toBe(4);
   });
+
+  const buildReadyRightRuns = (): { fullCat: Catalog; runs: Run[] } => {
+    const fullCat = readCatalog(readFileSync(new URL("./catalog.json", import.meta.url)));
+    const statusByEnd: Record<string, string> = {
+      bought: "bought", "delivery due": "payment-evidenced", held: "open", closed: "closed", "not started": "not-started", open: "open",
+    };
+    const causeByWhy: Record<string, string> = {
+      "a check failed": "check-failed", "a check was unclear": "check-unclear", "the version match ended": "version-mismatch",
+      "an answer was refused": "answer-refused", "the time is over": "deadline-expired", "the check was interrupted": "check-interrupted",
+      "undecided records": "undecided-records", "another buyer was first": "another-buyer-first", "a required credential ended": "credential-ended",
+      "the buyer cancelled": "cancelled",
+    };
+    const allWatch = EVENTS.flatMap((event) => [{ event, by: "buyer" as const, how: "whole" as const }, { event, by: "seller" as const, how: "whole" as const }]);
+    const ready = fullCat.cases.filter((c) => c.state === "ready" && real.cases.some((e) => e.case === c.id) && c.needs[0]!.kind !== "live");
+    const runs: Run[] = [];
+    for (const entry of ready) {
+      const expCase = real.cases.find((e) => e.case === entry.id)!;
+      const maxC = Math.max(...expCase.jobs.map((j) => j.courses.length));
+      for (let ci = 0; ci < maxC; ci += 1) {
+        const seen: Run["seen"][number][] = [];
+        const answers: Run["answers"][number][] = [];
+        for (const job of expCase.jobs) {
+          const steps = spread(real.parts, job.courses[ci % job.courses.length]!);
+          const from = job.before ? play(spread(real.parts, job.before)).state : undefined;
+          const played = play(steps, from);
+          const writeLeft = new Map<string, number>();
+          const payLeft = new Map<string, number>();
+          for (const s of played.seen) {
+            if (s.event === "committed write") writeLeft.set(s.by, (writeLeft.get(s.by) ?? 0) + 1);
+            if (s.event === "committed payment") payLeft.set(s.by, (payLeft.get(s.by) ?? 0) + 1);
+          }
+          for (const s of played.seen) {
+            if (s.event.startsWith("committed ")) continue;
+            const item: Record<string, unknown> = { event: s.event, by: s.by, job: job.job, happened: "yes" };
+            if (s.event === "vet record") item.ref = sha256Hex(`${job.job}:${s.by}:${s.ref ?? "first"}`);
+            if (s.event === "write" || s.event === "payment") {
+              const map = s.event === "write" ? writeLeft : payLeft;
+              const left = map.get(s.by) ?? 0;
+              if (left > 0) { item.committed = "yes"; item.comparedWith = CMP_HASH; map.set(s.by, left - 1); }
+              else item.committed = "no";
+            }
+            seen.push(item as Run["seen"][number]);
+          }
+          if (steps.some((st) => st === "1 starts again" || st === "2 starts again")) seen.push({ event: "restart", by: "buyer", job: job.job, happened: "yes" });
+          if (steps.some((st) => st === "the seller starts again")) seen.push({ event: "restart", by: "seller", job: job.job, happened: "yes" });
+          const cause = job.why ? causeByWhy[job.why] : undefined;
+          answers.push({ job: job.job, by: "buyer", status: statusByEnd[job.end]!, ...(cause ? { cause } : {}) });
+          if (entry.id === "one-payment-claimed-for-two-purchases") {
+            answers.push(job.end === "bought"
+              ? { job: job.job, by: "seller", status: "delivered" }
+              : { job: job.job, by: "seller", status: "rejected", cause: "payment_belongs_to_another_order" });
+          }
+        }
+        const need = entry.needs[0]!;
+        runs.push(makeRun(fullCat, {
+          case: entry.id, kind: need.kind, by: need.by, watched: allWatch, seen, answers,
+          on: { build: BUILD, host: "node 22, linux", ...(need.kind !== "fixture" ? { packages: PKG } : {}), standIns: ["node"] },
+        }));
+      }
+    }
+    return { fullCat, runs };
+  };
+
+  let cachedReady: { fullCat: Catalog; runs: Run[] } | null = null;
+  const getReadyRightRuns = (): { fullCat: Catalog; runs: Run[] } => {
+    cachedReady ??= buildReadyRightRuns();
+    return cachedReady;
+  };
+
+  for (const [label, side, half] of [
+    ["first half of buyer events", "buyer", 0],
+    ["second half of buyer events", "buyer", 1],
+    ["seller events", "seller", -1],
+  ] as const) {
+    it(`never fails ready runs for one missed event in a partial watch (${label})`, () => {
+      const { fullCat, runs } = getReadyRightRuns();
+      const slice = half === -1 ? runs : half === 0 ? runs.slice(0, 101) : runs.slice(101);
+      let checked = 0;
+      for (const run of slice) {
+        for (let i = 0; i < run.seen.length; i += 1) {
+          const ev = run.seen[i]!;
+          if (ev.by !== side) continue;
+          const watched = run.watched.map((w) => (w.event === ev.event && w.by === ev.by ? { ...w, how: "in part" as const } : w));
+          const out = compareRun(fullCat, real, { ...run, watched, seen: run.seen.filter((_, idx) => idx !== i) });
+          expect(out.result, `missed ${run.case} ${ev.by} ${ev.event}`).not.toBe("failed");
+          checked += 1;
+        }
+      }
+      expect(checked).toBeGreaterThan(1000);
+    });
+  }
+
+  for (const [label, side, mode, half] of [
+    ["first half, buyer in part", "buyer", "in part", 0],
+    ["second half, buyer in part", "buyer", "in part", 1],
+    ["first half, buyer absent", "buyer", "absent", 0],
+    ["second half, buyer absent", "buyer", "absent", 1],
+    ["seller in part", "seller", "in part", -1],
+    ["seller absent", "seller", "absent", -1],
+  ] as const) {
+    it(`never fails ready runs for a late observer (${label})`, () => {
+      const { fullCat, runs } = getReadyRightRuns();
+      const slice = half === -1 ? runs : half === 0 ? runs.slice(0, 101) : runs.slice(101);
+      let checked = 0;
+      for (const run of slice) {
+        const indices = run.seen.flatMap((e, i) => (e.by === side ? [i] : []));
+        const watched = mode === "in part"
+          ? run.watched.map((w) => (w.by === side ? { ...w, how: "in part" as const } : w))
+          : run.watched.filter((w) => w.by !== side);
+        for (let k = 1; k <= indices.length; k += 1) {
+          const drop = new Set(indices.slice(0, k));
+          const out = compareRun(fullCat, real, { ...run, watched, seen: run.seen.filter((_, idx) => !drop.has(idx)) });
+          expect(out.result, `late ${run.case} ${side} ${mode} k=${k}`).not.toBe("failed");
+          checked += 1;
+        }
+      }
+      expect(checked).toBeGreaterThan(1000);
+    });
+  }
 });

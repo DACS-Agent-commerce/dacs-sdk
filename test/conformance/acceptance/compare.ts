@@ -96,14 +96,36 @@ const formatCount = (c: Count): string => (c.known ? `${c.n}` : c.atMost === und
 /** Counted and never ordered: how many questions one reading asks depends on what the other side presents. */
 const NOT_ORDERED: ReadonlySet<string> = new Set(["credential question"]);
 
+function vetWatchedWhole(run: Run, side: Side): boolean {
+  const watches = run.watched.filter((w) => w.event === "vet record" && w.by === side);
+  return watches.length > 0 && watches.every((w) => w.how === "whole");
+}
+
+function uncertainFirstVetRefs(run: Run, job: string, side: Side): Set<string> {
+  const seen = new Set<string>();
+  const uncertain = new Set<string>();
+  for (const e of run.seen) {
+    if (e.event !== "vet record" || e.by !== side || e.ref === undefined) continue;
+    if (e.job === undefined || (e.job === job && e.happened === "unknown")) {
+      if (!seen.has(e.ref)) uncertain.add(e.ref);
+    } else if (e.job === job && e.happened === "yes" && !uncertain.has(e.ref)) {
+      seen.add(e.ref);
+    }
+  }
+  return uncertain;
+}
+
 /** The ordered events observed for one job and one party. A run doesn't say when an effect was committed, so commits are only counted. */
 export function observedStream(run: Run, job: string, side: Side): Counted[] {
   const out: Counted[] = [];
+  const vetWhole = vetWatchedWhole(run, side);
+  const uncertainRefs = uncertainFirstVetRefs(run, job, side);
   const seenVetRefs = new Set<string>();
   for (const e of run.seen) {
     if (e.job !== job || e.by !== side || e.happened !== "yes" || e.event === "restart" || NOT_ORDERED.has(e.event)) continue;
     if (e.event === "vet record") {
-      if (e.ref !== undefined && seenVetRefs.has(e.ref)) continue;
+      if (!vetWhole) continue;
+      if (e.ref !== undefined && (uncertainRefs.has(e.ref) || seenVetRefs.has(e.ref))) continue;
       if (e.ref !== undefined) seenVetRefs.add(e.ref);
       out.push("vet record");
     } else {
@@ -221,6 +243,13 @@ export function compareRun(
       };
       for (const side of ["buyer", "seller"] as const) {
         const { unbounded, mayMiss } = sideData[side];
+        if (!vetWatchedWhole(run, side)) mayMiss.add("vet record");
+        if (uncertainFirstVetRefs(run, job.job, side).size > 0) {
+          mayMiss.add("vet record");
+          if (count(run, "vet record", side, job.job).known) {
+            push({ kind: "unreadable-copy", job: job.job, by: side, why: "vet record: first sighting is not known" });
+          }
+        }
         for (const copy of options.unreadableCopies ?? []) if (copy.job === job.job && copy.by === side) mayMiss.add(copy.what);
         for (const what of COUNTS) {
           const [min, max] = job.counts[side]?.[what] ?? [0, 0];

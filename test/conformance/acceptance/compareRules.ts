@@ -53,23 +53,37 @@ export function orderFits(
 
 interface CrossSidePair {
   readonly guard: string;
-  readonly before: { readonly by: Side; readonly event: Counted };
-  readonly after: { readonly by: Side; readonly event: Counted };
+  readonly before: { readonly by: Side; readonly event: Run["watched"][number]["event"] };
+  readonly after: { readonly by: Side; readonly event: Run["watched"][number]["event"] };
 }
 
-/** Cross-side ordering pairs taken from model.ts guards. */
+function watchedWhole(run: Run, by: Side, event: Run["watched"][number]["event"]): boolean {
+  const watches = run.watched.filter((w) => w.event === event && w.by === by);
+  return watches.length > 0 && watches.every((w) => w.how === "whole");
+}
+
+/**
+ * Cross-side ordering pairs taken from model.ts guards and steps:
+ * - pairs 1-2: `bothProven` (`model.ts:70-71`)
+ * - pair 3: `the seller delivers` (`model.ts:216-219`)
+ * - pair 4: `the seller answers to 1` / `2` (`model.ts:351-354`)
+ * - pair 5: `the seller reads the credentials` (`model.ts:222-226`)
+ * - pair 6: `1 reads the credentials` / `2 reads the credentials` (`model.ts:337-342`)
+ */
 export const CROSS_SIDE_PAIRS: readonly CrossSidePair[] = [
   { guard: "both checks are proven", before: { by: "seller", event: "vet record" }, after: { by: "buyer", event: "payment" } },
   { guard: "both checks are proven", before: { by: "seller", event: "write" }, after: { by: "buyer", event: "payment" } },
-  { guard: "the proof is of this payment", before: { by: "buyer", event: "payment" }, after: { by: "seller", event: "delivery" } },
+  { guard: "the seller delivers", before: { by: "buyer", event: "payment" }, after: { by: "seller", event: "delivery" } },
   { guard: "the seller answers", before: { by: "buyer", event: "challenge" }, after: { by: "seller", event: "other signature" } },
   { guard: "the seller reads the credentials", before: { by: "buyer", event: "other signature" }, after: { by: "seller", event: "credential call" } },
+  { guard: "reads the credentials", before: { by: "seller", event: "other signature" }, after: { by: "buyer", event: "credential call" } },
 ];
 
-/** Checks cross-side ordering only when both events were surely seen and no earlier matching event is uncertain. */
+/** Checks cross-side ordering only when the earlier kind is watched whole, both events were surely seen, and no earlier matching event is uncertain. */
 export function checkOrderBetweenSides(run: Run, job: string): RuleFinding[] {
   const out: RuleFinding[] = [];
   for (const pair of CROSS_SIDE_PAIRS) {
+    if (!watchedWhole(run, pair.before.by, pair.before.event)) continue;
     const afterIdx = run.seen.findIndex(
       (e) => e.job === job && e.by === pair.after.by && e.event === pair.after.event && e.happened === "yes",
     );
@@ -124,8 +138,7 @@ function courseHasRestart(steps: readonly string[], side: Side): boolean {
 }
 
 function restartWatchedWhole(run: Run, side: Side): boolean {
-  const watches = run.watched.filter((w) => w.event === "restart" && w.by === side);
-  return watches.length > 0 && watches.every((w) => w.how === "whole");
+  return watchedWhole(run, side, "restart");
 }
 
 /** Requires a restart when every course of a job includes one; fails only when wholly watched and surely absent. */
