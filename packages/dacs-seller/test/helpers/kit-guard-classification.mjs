@@ -171,6 +171,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-proposal-time.mjs': { effect: {  }, pure: ['proposalTimeProblem'] },
   'src/dacs/seller-purchase-capacity.mjs': { effect: {  }, pure: ['createPurchaseCapacity', 'ownsPurchaseCapacity', 'unspent'] },
   'src/dacs/seller-request-places.mjs': { effect: {}, pure: ['createJobLook', 'createRequestPlaces'] },
+  'src/dacs/seller-start-share.mjs': { effect: {}, pure: ['createStartShare'] },
   'src/dacs/seller-reservation-accounting.mjs': { effect: { createReservationAccounting: ['reserveAccounted'], createReservationCoordinator: ['reserveCoordinated'] }, pure: ['createLiveAttemptGate', 'requestNonceKey'] },
   // The saved opening request and the payment records are only read and judged; the profile gate and the readers are passed in.
   'src/dacs/seller-saved-request.mjs': { effect: {}, pure: ['checkPreCommitmentGate', 'extractOpeningRequest', 'formatProfileJobHeldAnswer', 'heldJobRefusal', 'isHex64', 'readSavedRequestFromDb',
@@ -396,6 +397,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity': { role: [], effect: { terminalSession: ['terminalSession'] },
     pure: ['allocateWithin', 'allocationWithin', 'allotment', 'capacityReport', 'classify', 'fitsNewPurchase', 'flushTerminalObservations', 'recordExhaustion', 'releaseAllWithin',
       'releaseTerminalAllocations', 'retainedAllocated', 'returnRouteSlotWithin'] },
+  'src/dacs/seller-start-share.mjs#createStartShare': { role: [], effect: {}, pure: ['nextFreeInMs', 'run'] },
   'src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom': { role: [], effect: {}, pure: JOURNAL_ROOM },
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
   'src/dacs/accounting-reconciliation.mjs#createAccountingReconciler': { role: [], effect: {}, pure: ['reconcileStartup'] },

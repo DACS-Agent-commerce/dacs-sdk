@@ -78,6 +78,7 @@ import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mj
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
+import { createStartShare } from '../../src/dacs/seller-start-share.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
@@ -337,6 +338,11 @@ export function capabilityBuilders(t) {
     ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
     ['src/dacs/seller-request-places.mjs#createJobLook', () => createJobLook({ capabilityJob: () => null, readSession: () => null, now: () => 0 })],
     ['src/dacs/seller-request-places.mjs#createRequestPlaces', () => createRequestPlaces({ now: () => 0, maxConcurrent: 16, maxRequestsPerWindow: 120, windowMs: 60_000 })],
+    ['src/dacs/seller-start-share.mjs#createStartShare', () => {
+      const db = onClose(new Database(':memory:'));
+      db.exec('CREATE TABLE kit_challenges (nonce TEXT PRIMARY KEY, jobId TEXT NOT NULL, buyer TEXT NOT NULL, issuedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL)');
+      return createStartShare({ db, now: () => 0, holdsPrice: never('holdsPrice'), maxStartsPerHour: 4 });
+    }],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],
