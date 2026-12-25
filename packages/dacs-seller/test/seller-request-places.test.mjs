@@ -469,3 +469,46 @@ test('refused requests on begun jobs do not evict another job\'s allowance', () 
   }
   assert.equal(places.take(raw('open')), null);
 });
+
+test('an active job entry is never evicted when more than MAX_ENTRIES idle jobs arrive', () => {
+  const jobs = new Map([['active', { jobId: 'J-active', stage: 'open' }]]);
+  const places = createRequestPlaces({
+    now: () => 0,
+    maxConcurrent: 16,
+    maxRequestsPerWindow: 2_000,
+    windowMs: MINUTE,
+    jobOf: (body) => jobs.get(body.toString('utf8')) ?? null,
+  });
+
+  const held = [];
+  for (let i = 0; i < 3; i++) {
+    const p = places.take(raw('active'));
+    assert.ok(p !== null);
+    held.push(p);
+  }
+  assert.equal(places.take(raw('active')), null);
+
+  for (let i = 0; i < 1_050; i++) {
+    const label = `idle-${i}`;
+    jobs.set(label, { jobId: `J-${label}`, stage: 'open' });
+    const p = places.take(raw(label));
+    assert.ok(p !== null, label);
+    p.end();
+  }
+
+  assert.equal(places.take(raw('active')), null);
+  for (const p of held) p.end();
+  const reopened = places.take(raw('active'));
+  assert.ok(reopened !== null);
+  reopened.end();
+});
+
+test('an unfinished body times out after timeoutMs and pauses the request', { timeout: 2_000 }, async () => {
+  const places = createRequestPlaces({ now: () => 0, maxConcurrent: 16, maxRequestsPerWindow: 120, windowMs: MINUTE });
+  const req = fakeReq();
+  await assert.rejects(
+    places.read(req, { timeoutMs: 25, maxBytes: MAX_BODY }),
+    { code: 'body_timeout', status: 408 },
+  );
+  assert.equal(req.paused, true);
+});
