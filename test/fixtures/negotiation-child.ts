@@ -42,7 +42,9 @@ const store: DurableRfqLifecycleStore<NegotiationSignature> = {
   },
   async compareAndSwap(...values) {
     const result = await saved.compareAndSwap(...values);
-    if (result.status === "written") step("save");
+    const { agreementProposal, agreement } = values[3];
+    const waits = agreementProposal !== undefined && agreement === undefined;
+    if (result.status === "written") step(waits ? "save proposal" : "save");
     return result;
   },
 };
@@ -116,11 +118,12 @@ for (const move of work.moves) {
 }
 const status = await client.getStatus(jobId);
 if (status.status !== "ok") throw new Error(status.status);
-const { session, transcript, numberGiven, draft, agreement } = status.record;
+const { session, transcript, numberGiven, draft, agreementProposal, agreement } = status.record;
 const answer: ChildAnswer = {
   steps, status: session.status, turnCount: session.turnCount, numberGiven, drafts: draft === undefined ? 0 : 1,
   ...(session.agreed === undefined ? {} : { agreed: session.agreed.amount }),
   numbers: transcript.map(({ sequence }) => sequence),
   signatures: agreement?.finalized?.signatures.length ?? 0,
+  ...(agreementProposal === undefined ? {} : { arrivedAt: agreementProposal.arrivedAt }),
 };
 process.stdout.write(JSON.stringify(answer));

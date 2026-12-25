@@ -233,10 +233,15 @@ price. For the buyer's Agreement proposal the client goes in this order:
 1. It works out the expected Agreement from the seller's own accepted checkpoint
    and rejects other terms.
 2. It checks the buyer's signature.
-3. It asks `mayCosign`. Without this function, or with any answer but `true`,
-   nothing is signed, saved or sent and the result is `indeterminate`. Hand the
-   same proposal to `receive()` again once a person has decided.
-4. It signs, checks both signatures, saves its contribution and sends it.
+3. It saves the proposal as `agreementProposal`, with `arrivedAt`, the time of its
+   first arrival by the seller's clock. A repeat, a restart or a clock that is set
+   back doesn't change it.
+4. It asks `mayCosign`. Without this function, or with any answer but `true`,
+   nothing is signed or sent. The result is `indeterminate` with the code
+   `negotiation.seller_deciding`. Asking again changes nothing. Hand
+   `record.agreementProposal.packet` to `receive()` once a person has decided; a
+   definite no is `sendAbort()`.
+5. It signs, checks both signatures, saves its contribution and sends it.
 
 A negotiation has one Agreement: another proposal gets
 `negotiation.talk_accepted`. Each side reads the talk and its time again after
@@ -245,7 +250,26 @@ nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
 
 `generatedAt` comes from the buyer's clock. It may be 10 minutes away from the
 clock of the side that checks it, either way, and 10 minutes before the accept
-was saved there. The validity of the Listing is exact.
+was saved there. The seller's side compares it with `arrivedAt`, so a person may
+take longer to decide. The seller's yes comes too late when the Listing has run
+out, when the time for the delivery that counts from `generatedAt` is over, or
+when the time limit of the talk since the accept is over. The proposal then gets
+`negotiation.turn_late` with the reason, before and after the seller's decision
+and once more after the signature.
+
+The buyer's wait for the seller's signature always ends:
+
+| What happens | The buyer's record |
+| --- | --- |
+| The seller signs in time | `agreement.finalized` |
+| The seller is still deciding | the proposal stays `indeterminate`, and `resumeOutbox()` asks again |
+| The seller refuses, or says yes too late | `failure` of class `transport` with the reason, if the transport returns the seller's `rejected` as `rejected` |
+| No answer, or a refusal that doesn't arrive | `failure` of class `timeout`, once the time limit since the accept and the 30 seconds of the last read are over |
+
+With a `failure`, the talk stays `accepted` and the buyer's signature stays in the
+record, because the seller may hold it. Nothing is sent any more, and a later
+signature of the seller gets `negotiation.turn_late`. Nothing was paid, and the
+buyer can open a negotiation for a new job at any time.
 
 Both roles end with the same finalized Agreement; the buyer-side orchestrator
 then passes it and the exact accepted checkpoint to `commitRfqAgreement()`.

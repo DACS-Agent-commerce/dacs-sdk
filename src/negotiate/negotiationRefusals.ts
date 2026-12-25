@@ -16,6 +16,7 @@ const SENTENCES = {
   "negotiation.price_mismatch": "The other side accepted a different price than the one offered. It was ignored.",
   "negotiation.not_saved": "The negotiation couldn't be saved, so the message wasn't accepted.",
   "negotiation.agreement_not_approved": "The Agreement isn't the one you approved, so it wasn't signed.",
+  "negotiation.seller_deciding": "The seller hasn't decided yet.",
 } as const;
 
 export type NegotiationTurnCode = keyof typeof SENTENCES;

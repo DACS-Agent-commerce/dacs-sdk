@@ -5,9 +5,10 @@ import {
   type InMemoryRfqLifecycleNetwork,
   type NegotiationSignature,
 } from "../../src/negotiate/index.js";
+import { agreementPacketOf, approvalOf } from "./negotiationApproval.js";
 import {
   JOB_ID, NOW,
-  buyer, message, openTalk, proposal, seller,
+  agreementSigner, buyer, message, openTalk, proposal, seller,
   type MessageFields, type Party,
 } from "./negotiationTalk.js";
 
@@ -75,6 +76,21 @@ export const answer = async (result: Promise<{ status: string; code?: string; re
   const { status: outcome, code, reason } = await result;
   return code?.replace("negotiation.", "") ?? (reason === undefined ? outcome : `${outcome}: ${reason}`);
 };
+
+/** Both sides have saved the agreed price of 9, and the seller signs the Agreement unless `options` says otherwise. */
+export async function agreedTalk(options: Parameters<typeof talk>[0] = {}) {
+  const opened = await talk({ ...options, seller: { mayCosign: () => true, ...options.seller } });
+  await opened.agreed();
+  return opened;
+}
+
+/** The buyer's proposal as its own client would send it. */
+export const proposalOf = async (side: Side, generatedAt = NOW, amount?: string) =>
+  agreementPacketOf(await side.record(), "buyer", agreementSigner(buyer), generatedAt, amount);
+
+/** The buyer signs and sends its proposal. */
+export const start = async (side: Side, generatedAt = NOW) =>
+  answer(side.client.startAgreement(JOB_ID, approvalOf(await side.record(), generatedAt)));
 
 /** The packet of a message that the client of the other side would not send. */
 export function packetOf(channelId: string, author: Party, type: string, sequence: number, fields: MessageFields) {

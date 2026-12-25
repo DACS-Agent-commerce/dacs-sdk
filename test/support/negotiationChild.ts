@@ -67,6 +67,8 @@ export interface ChildAnswer {
   drafts: number;
   /** Signatures on the finished Agreement. */
   signatures: number;
+  /** When the buyer's proposal first arrived, on the seller's side. */
+  arrivedAt?: number;
   numbers: number[];
 }
 

@@ -11,33 +11,23 @@ import {
 } from "../../src/negotiate/index.js";
 import { GENERATED_AT_SKEW_MS } from "../../src/negotiate/rfqAgreement.js";
 import { agreementOf, agreementPacketOf, approvalOf } from "../support/negotiationApproval.js";
-import { answer, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
-import { JOB_ID, NOW, agreementSigner, buyer, openInput, proposal, seller } from "../support/negotiationTalk.js";
+import { agreedTalk, answer, packetOf, proposalOf, start, status, talk, type Side } from "../support/negotiationConnection.js";
+import {
+  JOB_ID, NOTHING_HAPPENED, NOW,
+  agreementSigner, buyer, openInput, proposal, seller,
+} from "../support/negotiationTalk.js";
 
 type ClientOptions = DurableRfqLifecycleClientOptions<NegotiationSignature>;
 type Approval = Parameters<Side["client"]["startAgreement"]>[1];
 
 const HOUR = 3_600_000;
 const TOO_LATE = NOW + 901_000 + 30_000;
-const WAITS = "indeterminate: the Agreement waits for the seller's own approval";
+const WAITS = "seller_deciding";
 const NOT_CONFIRMED = "the buyer's signature on the Agreement was not confirmed";
 const WRONG_TIME = "rejected: RFQ agreement generation time is invalid";
 const FAR_FROM_CLOCK = "rejected: RFQ agreement generation time is too far from this side's clock";
 
 const yes = () => true;
-
-async function agreedTalk(options: Parameters<typeof talk>[0] = {}) {
-  const opened = await talk({ ...options, seller: { mayCosign: yes, ...options.seller } });
-  await opened.agreed();
-  return opened;
-}
-
-/** The buyer's proposal as its own client would send it. */
-const proposalOf = async (side: Side, generatedAt = NOW, amount?: string) =>
-  agreementPacketOf(await side.record(), "buyer", agreementSigner(buyer), generatedAt, amount);
-
-const start = async (side: Side, generatedAt = NOW) =>
-  answer(side.client.startAgreement(JOB_ID, approvalOf(await side.record(), generatedAt)));
 
 describe("the buyer's signature on the Agreement", () => {
   test("is given only for the Agreement that was approved", async () => {
@@ -175,10 +165,20 @@ describe("the seller's signature on the Agreement", () => {
     const { seller: theirs, network } = await agreedTalk({ seller: { mayCosign } });
     const before = await theirs.record();
     const packet = await proposalOf(theirs);
-    expect(await answer(theirs.client.receive(packet))).toBe(WAITS);
+    // Only the proposal and its arrival are saved, and asking again changes nothing.
+    const kept = { ...before, revision: before.revision + 1, agreementProposal: { packet, arrivedAt: NOW } };
+    for (let asked = 0; asked < 2; asked += 1) {
+      expect(await theirs.client.receive(packet)).toEqual({
+        status: "indeterminate",
+        code: "negotiation.seller_deciding",
+        sentence: `The seller hasn't decided yet. ${NOTHING_HAPPENED}`,
+        reason: "the Agreement waits for the seller's own approval",
+        record: kept,
+      });
+    }
     expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
     expect(network.pending(buyer.claim)).toBe(0);
-    expect(await theirs.record()).toEqual(before);
+    expect(await theirs.record()).toEqual(kept);
 
     // The same proposal is taken once the seller has decided.
     const decided = createDurableRfqLifecycleClient({ ...theirs.options, mayCosign: yes });
@@ -256,9 +256,16 @@ describe("the end of an accepted talk", () => {
       const saved = await side.record();
       expect(await answer(side.client.receive(await abortOf(side)))).toBe("talk_accepted");
       expect(await answer(side.client.sendAbort(JOB_ID))).toBe("talk_accepted");
-      opened.clock(TOO_LATE);
+      opened.clock(NOW + 901_000);
       expect(await status(side)).toBe("accepted");
       expect(await side.record()).toEqual(saved);
+      // Later only the buyer's wait for the seller's signature ends, not the talk.
+      opened.clock(TOO_LATE);
+      expect(await status(side)).toBe("accepted");
+      const { session, agreement, failure } = await side.record();
+      expect({ session, agreement }).toEqual({ session: saved.session, agreement: saved.agreement });
+      expect(failure?.class).toBe(role === "buyer" ? "timeout" : undefined);
+      expect(await answer(side.client.receive(await abortOf(side)))).toBe("talk_accepted");
     });
 
     test("comes with a stop or the end of the time before its signature", async () => {

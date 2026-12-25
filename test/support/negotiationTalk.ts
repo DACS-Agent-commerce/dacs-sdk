@@ -148,14 +148,15 @@ export function message(
 type ClientOptions = DurableRfqLifecycleClientOptions<NegotiationSignature>;
 
 /** A buyer and a seller, each with its own store, on one in-memory network, with the same talk open on both sides. */
-export async function openTalk({ parameters = {}, nowMs = () => NOW, ...changes }: {
+export async function openTalk({ parameters = {}, offered = listing(parameters), nowMs = () => NOW, ...changes }: {
   parameters?: Record<string, unknown>;
+  offered?: Listing;
   nowMs?: () => number;
   buyer?: Partial<ClientOptions>;
   seller?: Partial<ClientOptions>;
 } = {}) {
   const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
-  const input = openInput(listing(parameters));
+  const input = openInput(offered);
   async function side(role: DurableRfqLifecycleRole, self: Party) {
     const signMessage = vi.fn<ClientOptions["signChannelMessage"]>(channelSigner(self));
     const signAgreement = vi.fn(self.sign);

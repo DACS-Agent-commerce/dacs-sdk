@@ -165,7 +165,13 @@ export interface DurableRfqLifecycleRecord<TSignature = unknown> {
   draft?: UnsignedNegotiationMessage;
   inboxPacketIds: string[];
   outbox: DurableRfqOutboxEntry<TSignature>[];
+  /**
+   * The seller's side only: the buyer's proposal with a right signature, and when it
+   * first arrived by the seller's clock. It is saved before the seller is asked.
+   */
+  agreementProposal?: { packet: RfqLifecycleAgreementProposalPacket; arrivedAt: number };
   agreement?: DurableRfqAgreementState;
+  /** With a saved Agreement that lacks the seller's signature, this ends the buyer's wait for it. */
   failure?: DurableRfqLifecycleFailure;
   createdAt: number;
   updatedAt: number;
@@ -409,16 +415,42 @@ function unconfirmed(
 
 /**
  * The last moment at which the next step is on time. The time starts when the
- * last message was saved, and again when a message of ours is first sent.
+ * last message was saved, and again when a message of ours is first sent. The
+ * seller's signature on the Agreement has the time that starts with the accept.
  */
 function deadlineOf(record: Readonly<DurableRfqLifecycleRecord>): number {
-  const { session, outbox } = record;
+  const { session, outbox, agreement } = record;
   const { answer, stop } = unconfirmed(record);
   const sent = stop ?? answer;
   const since = Math.max(session.awaitingSince, sent === undefined ? 0 : outbox[sent.index]!.queuedAt);
-  const sellerIsNext = session.status === "open" &&
-    (sent !== undefined || session.expectedSender === session.seller.primaryClaim);
+  const sellerIsNext = agreement !== undefined || (session.status === "open" &&
+    (sent !== undefined || session.expectedSender === session.seller.primaryClaim));
   return since + session.timeoutMs + (record.role === "buyer" && sellerIsNext ? LAST_READ_MS : 0);
+}
+
+/**
+ * The class that DACS-3 §8.4.2 step 3 names for the end of a talk, from this
+ * side's view. It is null while the talk goes on, and when this side ended it
+ * or owed the next step. It is for this side's own record and blames nobody.
+ */
+export function endingClass(record: Readonly<DurableRfqLifecycleRecord>): "counterparty" | null {
+  const { role, session, agreementProposal, failure, transcript } = record;
+  const { status } = session;
+  if (status === "max-turns") return "counterparty";
+  const members = negotiationMembers(session);
+  const saved = transcript.at(-1);
+  const read = saved &&
+    readNegotiationMessage(Buffer.from(saved.message, "base64url"), record.channelId, members);
+  const last = read?.decision === "pass" ? read.message : undefined;
+  // Before the first message the buyer owes the offer, as if the seller had spoken last.
+  const sender = last?.sender === members[0].claim ? "buyer" : "seller";
+  let by: DurableRfqLifecycleRole | undefined;
+  if (status === "rejected" || status === "aborted") by = sender;
+  if (status === "timed-out") by = otherRole(sender);
+  // After an accept the buyer signs the Agreement first, whoever accepted, and then the seller.
+  if (status === "timed-out" && last?.type === "accept") by = agreementProposal === undefined ? "buyer" : "seller";
+  if (status === "accepted" && failure !== undefined) by = "seller";
+  return by === otherRole(role) ? "counterparty" : null;
 }
 
 /** What changes when the other side has our message: now it counts and uses its turn. */
@@ -701,6 +733,7 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     "createdAt",
     "updatedAt",
     ...(record.draft === undefined ? [] : ["draft"]),
+    ...(record.agreementProposal === undefined ? [] : ["agreementProposal"]),
     ...(record.agreement === undefined ? [] : ["agreement"]),
     ...(record.failure === undefined ? [] : ["failure"]),
   ];
@@ -873,6 +906,27 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
   ) {
     return "terminal transport failure does not match the rejected outbox entry";
   }
+  if (record.agreementProposal !== undefined) {
+    try {
+      const { packet: received, arrivedAt } = record.agreementProposal;
+      const packet = capturePacket(received);
+      if (
+        !exactKeys(record.agreementProposal, ["packet", "arrivedAt"]) ||
+        record.role !== "seller" ||
+        packet.kind !== "agreement-proposal" ||
+        canonicalize([packet.jobId, packet.channelId, packet.sender, packet.recipient]) !==
+          canonicalize([record.jobId, record.channelId, roleClaim(record, "buyer"), roleClaim(record, "seller")]) ||
+        !Number.isSafeInteger(arrivedAt) ||
+        arrivedAt < record.createdAt ||
+        arrivedAt > record.updatedAt ||
+        Math.abs(packet.plan.draft.generatedAt - arrivedAt) > GENERATED_AT_SKEW_MS
+      ) {
+        return "agreement proposal is inconsistent";
+      }
+    } catch {
+      return "agreement proposal is malformed";
+    }
+  }
   if (record.agreement !== undefined) {
     try {
       if (
@@ -915,6 +969,14 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
         record.agreement.contributions[0]!.planHash !== record.agreement.plan.planHash
       ) {
         return "agreement plan or buyer contribution is inconsistent";
+      }
+      const { plan = null, buyerContribution = null } = record.agreementProposal?.packet ?? {};
+      if (
+        record.role === "seller" &&
+        canonicalize([plan, buyerContribution]) !==
+          canonicalize([record.agreement.plan, record.agreement.contributions[0]])
+      ) {
+        return "agreement does not match the saved proposal";
       }
       if (
         record.agreement.contributions.length === 2 &&
@@ -1049,6 +1111,13 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
     canonicalize(next.failure) !== canonicalize(prior.failure)
   ) {
     return "terminal lifecycle failure was removed or replaced";
+  }
+  if (
+    prior.agreementProposal === undefined
+      ? next.agreementProposal !== undefined && next.agreement !== undefined
+      : canonicalize(next.agreementProposal ?? null) !== canonicalize(prior.agreementProposal)
+  ) {
+    return "agreement proposal was not saved before its answer, or was replaced";
   }
   if (prior.agreement !== undefined) {
     if (
@@ -1724,7 +1793,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
 
   /**
    * The saved talk and the time of this step, which is never earlier than the
-   * last saved time. A talk whose time is over is ended and saved first.
+   * last saved time. A talk whose time is over is ended and saved first. The
+   * buyer's wait for the seller's signature on the Agreement ends the same way:
+   * the talk stays accepted with the buyer's signature, and `failure` ends it.
    */
   async function current(jobId: string): Promise<
     | (Extract<DurableRfqRecordLoad<TSignature>, { status: "ok" }> & { now: number })
@@ -1743,19 +1814,19 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           reason: cause instanceof DacsError ? cause.message : "RFQ clock failed",
         };
       }
-      const session = record.agreement === undefined
-        ? closeIfOverdue(record.session, now, deadlineOf(record))
-        : record.session;
-      if (session === record.session) return { ...loaded, now };
+      const closed = record.agreement?.finalized !== undefined || record.failure !== undefined
+        ? record.session
+        : closeIfOverdue(record.session, now, deadlineOf(record));
+      if (closed === record.session) return { ...loaded, now };
       const written = await compareAndSwap(
         jobId,
         record.revision,
         nextRecord(record, now, {
-          session,
+          session: record.agreement === undefined ? closed : record.session,
           failure: {
             failureVersion: "1",
             class: "timeout",
-            reason: session.terminalReason!,
+            reason: closed.terminalReason!,
             recordedAt: now,
           },
         }),
@@ -2087,7 +2158,10 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     );
   }
 
-  /** The Agreement of an accepted talk, worked out from this side's own record. */
+  /**
+   * The Agreement of an accepted talk, worked out from this side's own record.
+   * `now` is when this side first saw `generatedAt`.
+   */
   function agreementPlan(
     record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
     generatedAt: number,
@@ -2104,44 +2178,74 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     return createFixedPriceAgreementSigningPlan(draft);
   }
 
+  const refusedAfterEnd = (record: Readonly<DurableRfqLifecycleRecord<TSignature>>) =>
+    refused(
+      record.session.status === "timed-out" ? "negotiation.turn_late" : "negotiation.talk_ended",
+      "rejected",
+      { record },
+    );
+
+  /** Why the seller's yes to `plan` comes too late although the talk still runs, or null. */
+  function lateYes(
+    record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+    plan: Readonly<FixedPriceAgreementSigningPlan>,
+    now: number,
+  ): DurableRfqLifecycleResult<TSignature> | null {
+    const { notAfter = Infinity } = record.authority.verifiedListing.listing.validity;
+    if (now <= notAfter && now <= plan.draft.terms.deadline) return null;
+    const reason = now > notAfter
+      ? "the Listing has run out"
+      : "the time for the delivery in the Agreement is over";
+    return refused("negotiation.turn_late", "rejected", { reason, record });
+  }
+
   /**
    * Why the talk is no longer as it was in `record`, or null. A decision or a
    * signature may take minutes; what was asked for before a change doesn't count.
+   * `cosigned` is the Agreement that the seller answers.
    */
   async function changedSince(
     record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+    cosigned?: Readonly<FixedPriceAgreementSigningPlan>,
   ): Promise<DurableRfqLifecycleResult<TSignature> | null> {
     const loaded = await current(record.jobId);
     if (loaded.status !== "ok") return loadFailure(loaded);
-    if (loaded.record.revision === record.revision) return null;
-    const { status } = loaded.record.session;
-    if (status === "accepted") {
-      return { status: "conflict", reason: "RFQ lifecycle state changed concurrently" };
+    if (loaded.record.revision === record.revision) {
+      return cosigned === undefined ? null : lateYes(record, cosigned, loaded.now);
     }
-    return refused(
-      status === "timed-out" ? "negotiation.turn_late" : "negotiation.talk_ended",
-      "rejected",
-      { record: loaded.record },
-    );
+    return loaded.record.session.status === "accepted"
+      ? { status: "conflict", reason: "RFQ lifecycle state changed concurrently" }
+      : refusedAfterEnd(loaded.record);
   }
 
+  /**
+   * The seller's answer to the buyer's proposal. The proposal and its first
+   * arrival are saved before the seller is asked, so a person may take longer
+   * than the window of `generatedAt`. The same proposal can come again.
+   */
   async function receiveAgreementProposal(
-    record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+    loaded: Readonly<DurableRfqLifecycleRecord<TSignature>>,
     packet: RfqLifecycleAgreementProposalPacket,
     receivedAt: number,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
+    let record = loaded;
+    if (role === "seller" && !["open", "accepted"].includes(record.session.status)) {
+      return refusedAfterEnd(record);
+    }
     if (role !== "seller" || record.session.status !== "accepted") {
       return { status: "rejected", reason: "agreement proposal is not expected", record };
     }
-    if (record.agreement !== undefined) {
+    const saved = record.agreementProposal;
+    if (saved !== undefined && saved.packet.packetId !== packet.packetId) {
       return refused("negotiation.talk_accepted", "rejected", { record });
     }
     if (unconfirmed(record).stop !== undefined) {
       return refused("negotiation.turn_not_yours", "rejected", { record });
     }
+    const arrivedAt = saved?.arrivedAt ?? receivedAt;
     let expectedPlan: Readonly<FixedPriceAgreementSigningPlan>;
     try {
-      expectedPlan = agreementPlan(record, packet.plan.draft.generatedAt, receivedAt);
+      expectedPlan = agreementPlan(record, packet.plan.draft.generatedAt, arrivedAt);
       if (canonicalize(expectedPlan) !== canonicalize(packet.plan)) {
         throw new DacsError("buyer substituted the RFQ agreement signing plan");
       }
@@ -2152,6 +2256,8 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         record,
       };
     }
+    const late = lateYes(record, expectedPlan, receivedAt);
+    if (late !== null) return late;
     const { party, signature } = packet.buyerContribution;
     let buyerSignature: unknown;
     try {
@@ -2174,6 +2280,14 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         record,
       };
     }
+    if (saved === undefined) {
+      const kept = await write(
+        record,
+        nextRecord(record, receivedAt, { agreementProposal: { packet, arrivedAt } }),
+      );
+      if (kept.status !== "ready") return kept;
+      record = kept.record;
+    }
     let allowed: unknown;
     try {
       allowed = await mayCosign?.(record.session.agreed!);
@@ -2181,14 +2295,12 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       allowed = false;
     }
     if (allowed !== true) {
-      // Nothing is saved, so the same proposal can come again after a person has decided.
-      return {
-        status: "indeterminate",
+      return refused("negotiation.seller_deciding", "indeterminate", {
         reason: "the Agreement waits for the seller's own approval",
         record,
-      };
+      });
     }
-    const changed = await changedSince(record);
+    const changed = await changedSince(record, expectedPlan);
     if (changed !== null) return changed;
     let sellerContribution: Readonly<FixedPriceAgreementSignatureContribution>;
     let finalized: AgreementArtifact;
@@ -2210,7 +2322,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         record,
       };
     }
-    const changedMeanwhile = await changedSince(record);
+    const changedMeanwhile = await changedSince(record, expectedPlan);
     if (changedMeanwhile !== null) return changedMeanwhile;
     const response = makePacket(record, {
       kind: "agreement-contribution",
@@ -2255,6 +2367,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     ) {
       return { status: "rejected", reason: "seller contribution is not expected", record };
     }
+    if (record.failure !== undefined) return refused("negotiation.turn_late", "rejected", { record });
     let finalized: AgreementArtifact;
     try {
       finalized = await finalizeFixedPriceAgreementContributions(
