@@ -294,16 +294,19 @@ export function quorumOf(rules: SigningRules): number {
   return Math.floor((rules.shardSize * 2) / 3) + 1;
 }
 
-/** Active normalized validator identities allowed to sign the block after `block`. */
-export function signersAfter(history: History, block: CheckedBlock): ReadonlySet<string> {
-  const rows = history.lists.get(block.validatorSetHash);
+/**
+ * Active normalized validator identities allowed to sign block `h` after `prev` (block `h - 1`):
+ * rows with active status and `validAt <= Math.max(prev.number - 1, 0)`.
+ */
+export function signersAfter(history: History, prev: CheckedBlock): ReadonlySet<string> {
+  const rows = history.lists.get(prev.validatorSetHash);
   if (rows === undefined) {
     throw new EvidenceStop("unknown", "validator-list-changed");
   }
-  const nextHeight = block.number + 1;
+  const maxValidAt = Math.max(prev.number - 1, 0);
   const active = new Set<string>();
   for (const row of rows) {
-    if (row.status === ACTIVE_VALIDATOR_STATUS && row.validAt !== null && row.validAt <= nextHeight) {
+    if (row.status === ACTIVE_VALIDATOR_STATUS && row.validAt !== null && row.validAt <= maxValidAt) {
       const identity = decodeIdentity(row.identity);
       if (identity !== null) active.add(identity);
     }
