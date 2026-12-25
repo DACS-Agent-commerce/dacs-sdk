@@ -7,7 +7,7 @@
 //  - a wallet signs the raw UTF-8 bytes of a message and answers the 64-byte
 //    signature as canonical base64url, or as hex behind any number of "0x"
 //    prefixes, or as base64url behind them.
-import { ed25519Verify, publicKeyFromRaw, isCanonicalBase64Url, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
+import { ed25519Verify, publicKeyFromRaw, isCanonicalBase64Url, parseCanonicalClaimReference, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const BASE64URL_SIGNATURE = /^[A-Za-z0-9_-]{86}$/;
@@ -34,6 +34,16 @@ export function normalizeDemosAddress(value) {
 
 export function claimForAddress(address) {
   return `did:demos:agent:${normalizeDemosAddress(address).slice(2)}`;
+}
+
+// Whether a claim has the CF-3 identity of `reference`, which is parsed once
+// for all the claims the answered function is asked about.
+export function claimIdentityMatcher(reference) {
+  const wanted = parseCanonicalClaimReference(reference)?.identity;
+  return (claim) => {
+    const identity = wanted && parseCanonicalClaimReference(claim)?.identity;
+    return identity !== undefined && identity.scheme === wanted.scheme && identity.identifier === wanted.identifier;
+  };
 }
 
 // Resolve canonical advisory parameters without including them in identity.

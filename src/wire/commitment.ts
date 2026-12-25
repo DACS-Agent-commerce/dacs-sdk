@@ -24,7 +24,7 @@ import { isPayeeBoundAgreementDocument, isChainTxRef, isListing, isReadableAncho
 import { contentHash } from "../canonical/hash.js";
 import { DacsError } from "../errors.js";
 import { canonicalDemosAgentPublicKey } from "../identity/demos.js";
-import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { claimIdentityKey, sameCanonicalClaimIdentity } from "../identity/claimReference.js";
 import { validateFixedPriceAgreementBinding, type AnchoredFinalityCommitment } from "../negotiate/commitment.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { assertTp1Binding, type Tp1Binding } from "./profile.js";
@@ -136,8 +136,9 @@ const TP1_PHASE_SEQUENCE = ["negotiate-fixed-price", TP1_COMMIT_PHASE, TP1_PAY_P
 function assertListingSignature(listing: Listing): void {
   const signature = listing.signature as unknown as JsonRecord;
   const key = canonicalDemosAgentPublicKey(signature.signer);
-  if (signature.algorithm !== "ed25519" || key === null ||
-      !listing.seller.identity.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, signature.signer)) || typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
+  const signer = claimIdentityKey(signature.signer);
+  if (signature.algorithm !== "ed25519" || key === null || signer === null ||
+      !listing.seller.identity.claims.some((claim) => claimIdentityKey(claim.ref) === signer) || typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");
   const signed = Buffer.from(`${ARTIFACT_SEPARATORS.Listing}${contentHash(listing as unknown as JsonRecord)}`, "utf8");
   if (!verifyEd25519(signed, Buffer.from(signature.value, "base64url"), Buffer.from(key).toString("hex"))) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");

@@ -35,7 +35,7 @@ import {
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { identityBundleHash } from "../identity/bundle.js";
-import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import { isDacsPublicAddressV1 } from "./publicAddress.js";
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -1391,9 +1391,9 @@ export async function validateListingArtifact(
     }
   }
 
+  const signer = claimIdentityKey(listing.signature.signer);
   const signerIsCarried = listing.seller.identity.claims.some(
-    (claim) =>
-      sameCanonicalClaimIdentity(claim.ref, listing.signature.signer),
+    (claim) => claimIdentityKey(claim.ref) === signer && signer !== null,
   );
   let signerControlled: unknown = false;
   if (signerIsCarried) {

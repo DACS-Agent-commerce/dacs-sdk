@@ -75,7 +75,7 @@
 import { ARTIFACT_SEPARATORS, admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, signedBytes, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
 import { PHASE1_MODULE_VERSIONS } from '@kynesyslabs/dacs/ingress/v1';
 import { verifyComponent } from './listing.mjs';
-import { isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
+import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 
 // PROFILE.json: the exact corrective profile this package implements (the
 // Standard's JID-1 candidate tuple at standardRevision, spec/PROFILE.md).
@@ -128,8 +128,9 @@ export function sellerBundleProblem(bundle, listingIdentity, vetMode) {
 // DACS-1 BP-4 for a per-claim presentation: whether the presenter signed the
 // bundle's hash. Never throws on a bundle that has no such presentation.
 export function identityPresentationValid(bundle, bundleHash) {
+  const isPresenter = claimIdentityMatcher(bundle?.presentedBy);
   const proof = bundle?.presentation?.kind === 'per-claim' && Array.isArray(bundle.presentation.signatures)
-    && bundle.presentation.signatures.find((entry) => sameCanonicalClaimIdentity(entry?.ref, bundle.presentedBy));
+    && bundle.presentation.signatures.find((entry) => isPresenter(entry?.ref));
   return Boolean(proof && typeof proof.signature === 'string' && proof.signature.length === 86 && isCanonicalBase64Url(proof.signature) && verifyComponent({
     signedBytes: Buffer.from(`dacs-bundle-presentation:v1:${bundleHash}`, 'utf8'),
     signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
