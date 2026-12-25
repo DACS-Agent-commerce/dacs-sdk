@@ -1,0 +1,403 @@
+import { sha256Hex } from "../../canonical/hash.js";
+import { isStrictEd25519Input } from "../../crypto/ed25519Strict.js";
+import { hexBytes } from "../../internal/hexBytes.js";
+import { isRecord } from "../../internal/isRecord.js";
+import { nodeJcs } from "./nodeJson.js";
+import { EVIDENCE_HARD_LIMITS, STATE_COMMIT_OFFSET_BLOCKS } from "./types.js";
+import type { EvidenceReason, SigningRules } from "./types.js";
+
+/** Validator status value for active signers; matches the stored proofs and seller proof verifier. */
+export const ACTIVE_VALIDATOR_STATUS = "2";
+
+const MAX_CONTENT_BYTES = 65_536;
+const MAX_SIGNATURES = 256;
+const MAX_VALIDATOR_LISTS = EVIDENCE_HARD_LIMITS.maxRosterTransitions + 1;
+const HEX64 = /^[0-9a-f]{64}$/;
+const IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
+const SIGNATURE = /^(?:0x)?([0-9a-f]{128})$/;
+const DECIMAL = /^[0-9]+$/;
+const VALIDATOR_MEMBERS = ["identity", "stake", "status", "validAt"] as const;
+const ENCODER = new TextEncoder();
+
+export interface RawBlock {
+  readonly number: number;
+  readonly hash: string;
+  readonly contentBytes: string;
+  readonly signatures?: unknown;
+  readonly round?: unknown;
+  readonly signedMessage?: unknown;
+}
+
+export interface ValidatorRow {
+  readonly identity: string;
+  readonly stake: string;
+  readonly status: string | null;
+  readonly validAt: number | null;
+}
+
+export interface CheckedBlock {
+  readonly number: number;
+  readonly hash: string;
+  /** Read from `contentBytes`; `null` only for block 0 or when absent on the starting block. */
+  readonly previousHash: string | null;
+  /** The hashes of its transactions in their order, or `null` when its content has no such list. */
+  readonly transactions: readonly string[] | null;
+  readonly storageRoot: string;
+  readonly timestamp: number;
+  readonly validatorSetHash: string;
+  readonly peerlist: readonly string[];
+  readonly signatures: readonly (readonly [string, string])[] | null;
+  readonly rawSignatures: Readonly<Record<string, string>>;
+  readonly round: number | null;
+  readonly signedMessage: string | null;
+}
+
+export interface History {
+  readonly blocks: readonly CheckedBlock[];
+  readonly lists: ReadonlyMap<string, readonly ValidatorRow[]>;
+}
+
+/** Thrown and caught inside the evidence folder to stop at the first refusal row. */
+export class EvidenceStop extends Error {
+  readonly verdict: "unknown" | "invalid" | "unsupported";
+  readonly reason: EvidenceReason;
+
+  constructor(verdict: "unknown" | "invalid" | "unsupported", reason: EvidenceReason) {
+    super(reason);
+    this.name = "EvidenceStop";
+    this.verdict = verdict;
+    this.reason = reason;
+  }
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object"
+  && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+const isHeight = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
+const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
+
+function decodeIdentity(text: unknown): string | null {
+  const match = typeof text === "string" ? IDENTITY.exec(text) : null;
+  return match ? match[1]! : null;
+}
+
+function decodeSignature(text: unknown): string | null {
+  const match = typeof text === "string" ? SIGNATURE.exec(text) : null;
+  return match ? match[1]! : null;
+}
+
+function hasExactMembers(value: unknown, members: readonly string[]): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  return keys.length === members.length && members.every((member) => Object.hasOwn(value, member));
+}
+
+function readTransactions(value: unknown): readonly string[] | null {
+  if (!Array.isArray(value)) return null;
+  if (!value.every((entry) => isHex64(entry))) return null;
+  return Object.freeze([...value]);
+}
+
+function readPeerlist(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return Object.freeze([]);
+  return Object.freeze(value.filter((entry): entry is string => typeof entry === "string" && entry.length > 0));
+}
+
+function readBlockSignatures(raw: Record<string, unknown>, isTrustedFirst: boolean): {
+  signatures: readonly (readonly [string, string])[] | null;
+  rawSignatures: Readonly<Record<string, string>>;
+  round: number | null;
+  signedMessage: string | null;
+} {
+  if (isTrustedFirst) {
+    return { signatures: null, rawSignatures: Object.freeze({}), round: null, signedMessage: null };
+  }
+  if (!Object.hasOwn(raw, "signatures") || raw.signatures === undefined || raw.signatures === null) {
+    throw new EvidenceStop("unknown", "proof-unverified");
+  }
+  if (!isPlainObject(raw.signatures)) {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  const normalized: Array<readonly [string, string]> = [];
+  const rawSignatures: Record<string, string> = {};
+  let count = 0;
+  for (const key in raw.signatures) {
+    if (!Object.hasOwn(raw.signatures, key)) continue;
+    count += 1;
+    if (count > MAX_SIGNATURES) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const sig = raw.signatures[key];
+    const id = decodeIdentity(key);
+    const decodedSig = decodeSignature(sig);
+    if (id === null || decodedSig === null) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    normalized.push(Object.freeze([id, decodedSig] as const));
+    rawSignatures[key] = sig as string;
+  }
+  if (count === 0) {
+    throw new EvidenceStop("unknown", "proof-unverified");
+  }
+  if (raw.signedMessage === null || raw.signedMessage === undefined) {
+    throw new EvidenceStop("unknown", "proof-unverified");
+  }
+  if (typeof raw.signedMessage !== "string") {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  const round = raw.round === null || raw.round === undefined
+    ? null
+    : typeof raw.round === "number" && Number.isSafeInteger(raw.round) ? raw.round : Number.NaN;
+  return {
+    signatures: Object.freeze(normalized),
+    rawSignatures: Object.freeze(rawSignatures),
+    round,
+    signedMessage: raw.signedMessage,
+  };
+}
+
+/** Rejects a raw validator list when two rows share the same normalized identity key. */
+function assertNoDuplicateValidatorKeys(identities: readonly string[]): void {
+  const seen = new Set<string>();
+  for (const identity of identities) {
+    if (seen.has(identity)) throw new EvidenceStop("invalid", "input-malformed");
+    seen.add(identity);
+  }
+}
+
+function readValidatorLists(validatorLists: readonly unknown[]): ReadonlyMap<string, readonly ValidatorRow[]> {
+  if (validatorLists.length > MAX_VALIDATOR_LISTS) {
+    throw new EvidenceStop("invalid", "input-too-large");
+  }
+  const lists = new Map<string, readonly ValidatorRow[]>();
+  for (const rawList of validatorLists) {
+    if (!Array.isArray(rawList) || rawList.length > EVIDENCE_HARD_LIMITS.maxRosterEntries) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const rows: ValidatorRow[] = [];
+    const identities: string[] = [];
+    for (const rawRow of rawList) {
+      if (!hasExactMembers(rawRow, VALIDATOR_MEMBERS)) {
+        throw new EvidenceStop("invalid", "input-malformed");
+      }
+      const identity = decodeIdentity(rawRow.identity);
+      if (identity === null || typeof rawRow.stake !== "string" || !DECIMAL.test(rawRow.stake)) {
+        throw new EvidenceStop("invalid", "input-malformed");
+      }
+      if (rawRow.status !== null && typeof rawRow.status !== "string") {
+        throw new EvidenceStop("invalid", "input-malformed");
+      }
+      if (rawRow.validAt !== null && !isHeight(rawRow.validAt)) {
+        throw new EvidenceStop("invalid", "input-malformed");
+      }
+      identities.push(identity);
+      rows.push(Object.freeze({
+        identity: rawRow.identity as string,
+        stake: rawRow.stake,
+        status: rawRow.status,
+        validAt: rawRow.validAt,
+      }));
+    }
+    assertNoDuplicateValidatorKeys(identities);
+    let setHash: string;
+    try {
+      setHash = sha256Hex(nodeJcs(rows));
+    } catch {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    lists.set(setHash, Object.freeze(rows));
+  }
+  return lists;
+}
+
+/** Reads and binds raw blocks and validator lists from `contentBytes` without checking signatures yet. */
+export function readHistory(blocks: readonly unknown[], validatorLists: readonly unknown[]): History {
+  if (!Array.isArray(blocks) || !Array.isArray(validatorLists)) {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  if (blocks.length > EVIDENCE_HARD_LIMITS.maxHistoryBlocks) {
+    throw new EvidenceStop("invalid", "history-too-long");
+  }
+  if (blocks.length < STATE_COMMIT_OFFSET_BLOCKS + 1) {
+    throw new EvidenceStop("unknown", "evidence-unavailable");
+  }
+
+  let totalBytes = 0;
+  const checked: CheckedBlock[] = [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const raw = blocks[i];
+    if (!isPlainObject(raw) || !isHeight(raw.number) || !isHex64(raw.hash) || typeof raw.contentBytes !== "string") {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (raw.contentBytes.length > MAX_CONTENT_BYTES) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    const bytes = ENCODER.encode(raw.contentBytes);
+    if (bytes.byteLength > MAX_CONTENT_BYTES) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > EVIDENCE_HARD_LIMITS.maxInputBytes) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    if (sha256Hex(bytes) !== raw.hash) {
+      throw new EvidenceStop("invalid", "evidence-contradictory");
+    }
+    let content: unknown;
+    try {
+      content = JSON.parse(raw.contentBytes);
+    } catch {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (!isPlainObject(content)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const tables = content.native_tables_hashes;
+    const storageRoot = isPlainObject(tables) ? tables.native_storage_programs : undefined;
+    const timestamp = content.timestamp;
+    if (!isHeight(content.number) || !isHeight(timestamp) || !Number.isSafeInteger(timestamp * 1000)
+        || !isHex64(storageRoot) || !isHex64(content.validator_set_hash)) {
+      throw new EvidenceStop("unknown", "proof-unverified");
+    }
+    if (content.number !== raw.number) {
+      throw new EvidenceStop("invalid", "ancestry-broken");
+    }
+    const sigData = readBlockSignatures(raw, i === 0);
+    const previousHash = isHex64(content.previousHash) ? content.previousHash : null;
+    if (i > 0) {
+      const prev = checked[i - 1]!;
+      if (raw.number !== prev.number + 1 || previousHash !== prev.hash) {
+        throw new EvidenceStop("invalid", "ancestry-broken");
+      }
+    }
+    checked.push(Object.freeze({
+      number: raw.number,
+      hash: raw.hash,
+      previousHash,
+      transactions: readTransactions(content.ordered_transactions),
+      storageRoot,
+      timestamp,
+      validatorSetHash: content.validator_set_hash,
+      peerlist: readPeerlist(content.peerlist),
+      signatures: sigData.signatures,
+      rawSignatures: sigData.rawSignatures,
+      round: sigData.round,
+      signedMessage: sigData.signedMessage,
+    }));
+  }
+
+  return { blocks: Object.freeze(checked), lists: readValidatorLists(validatorLists) };
+}
+
+/** Quorum threshold `floor(2 * shardSize / 3) + 1`. */
+export function quorumOf(rules: SigningRules): number {
+  return Math.floor((rules.shardSize * 2) / 3) + 1;
+}
+
+/** Active normalized validator identities allowed to sign the block after `block`. */
+export function signersAfter(history: History, block: CheckedBlock): ReadonlySet<string> {
+  const rows = history.lists.get(block.validatorSetHash);
+  if (rows === undefined) {
+    throw new EvidenceStop("unknown", "validator-list-changed");
+  }
+  const nextHeight = block.number + 1;
+  const active = new Set<string>();
+  for (const row of rows) {
+    if (row.status === ACTIVE_VALIDATOR_STATUS && row.validAt !== null && row.validAt <= nextHeight) {
+      const identity = decodeIdentity(row.identity);
+      if (identity !== null) active.add(identity);
+    }
+  }
+  return active;
+}
+
+function signerPool(peerlist: readonly string[], active: ReadonlySet<string>, quorum: number): string[] {
+  const listed = peerlist.length > 0
+    ? [...new Set(peerlist.map((entry) => entry.replace(/^0x/, "").toLowerCase()).filter((id) => active.has(id)))]
+    : [...active];
+  return listed.length < quorum && active.size > listed.length ? [...active] : listed;
+}
+
+async function verifySignature(
+  subtle: SubtleCrypto,
+  cache: Map<string, CryptoKey>,
+  keyHex: string,
+  message: Uint8Array,
+  sigHex: string,
+): Promise<boolean> {
+  const pubBytes = hexBytes(keyHex);
+  const sigBytes = hexBytes(sigHex);
+  if (!isStrictEd25519Input(pubBytes, sigBytes)) return false;
+  try {
+    let key = cache.get(keyHex);
+    if (key === undefined) {
+      key = await subtle.importKey(
+        "raw",
+        pubBytes as BufferSource,
+        { name: "Ed25519" },
+        false,
+        ["verify"],
+      );
+      cache.set(keyHex, key);
+    }
+    return await subtle.verify({ name: "Ed25519" }, key, sigBytes as BufferSource, message as BufferSource);
+  } catch (error) {
+    if (error instanceof Error && error.name === "DataError") return false;
+    throw new EvidenceStop("unsupported", "unsupported-capability");
+  }
+}
+
+/** Verifies every block after the trusted first block against the validator list named by the block before it. */
+export async function checkHistorySignatures(history: History, rules: SigningRules): Promise<void> {
+  if (!isRecord(rules) || !Number.isSafeInteger(rules.shardSize) || rules.shardSize < 1 || typeof rules.commitLock !== "boolean") {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  const quorum = quorumOf(rules);
+  const keyCache = new Map<string, CryptoKey>();
+  for (let i = 1; i < history.blocks.length; i += 1) {
+    const prev = history.blocks[i - 1]!;
+    const block = history.blocks[i]!;
+    const active = signersAfter(history, prev);
+    const pool = signerPool(prev.peerlist, active, quorum);
+    if (pool.length > rules.shardSize) {
+      throw new EvidenceStop("unknown", "proof-unverified");
+    }
+    if (block.signatures === null || block.signatures.length === 0 || block.signedMessage === null) {
+      throw new EvidenceStop("unknown", "proof-unverified");
+    }
+    if (rules.commitLock && block.round === null) {
+      throw new EvidenceStop("unknown", "proof-unverified");
+    }
+    if (rules.commitLock && !(Number.isSafeInteger(block.round) && (block.round as number) > 0)) {
+      throw new EvidenceStop("invalid", "evidence-contradictory");
+    }
+    const expectedMessage = rules.commitLock
+      ? `demos-precommit:${block.number}:${block.round}:${block.hash}`
+      : block.hash;
+    if (block.signedMessage !== expectedMessage) {
+      throw new EvidenceStop("invalid", "evidence-contradictory");
+    }
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      throw new EvidenceStop("unsupported", "unsupported-capability");
+    }
+    const messageBytes = ENCODER.encode(expectedMessage);
+    const eligible = new Set(pool);
+    const seen = new Set<string>();
+    let valid = 0;
+    let failed = false;
+    for (const [keyHex, sigHex] of block.signatures) {
+      if (!eligible.has(keyHex) || seen.has(keyHex)) continue;
+      seen.add(keyHex);
+      if (await verifySignature(subtle, keyCache, keyHex, messageBytes, sigHex)) {
+        valid += 1;
+        if (valid >= quorum) break;
+      } else {
+        failed = true;
+      }
+    }
+    if (valid < quorum) {
+      throw new EvidenceStop(failed ? "invalid" : "unknown", failed ? "evidence-contradictory" : "proof-unverified");
+    }
+  }
+}
