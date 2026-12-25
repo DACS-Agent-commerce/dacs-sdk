@@ -1554,6 +1554,46 @@ describe("joinHostEvidence", () => {
     });
   });
 
+  it("fails host join when candidate targets another catalog and passes on the matching catalog", () => {
+    const b = baseline({ completeOnly: true });
+    const otherCatalogCandidate = readCandidate(toBytes({ ...b.candidateRaw, catalogDigest: UNKNOWN_DIGEST }));
+    const mismatch = joinHostEvidence(
+      b.catalog,
+      otherCatalogCandidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(mismatch.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["catalog-mismatch"],
+    });
+    expect(mismatch.hostReports.find((r) => r.host === "stdio")).toMatchObject({
+      status: "failed",
+      reasons: ["catalog-mismatch"],
+    });
+    expect(mismatch.complete).toBe(false);
+
+    const matching = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(matching.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "passed",
+      reasons: [],
+    });
+    expect(matching.hostReports.find((r) => r.host === "stdio")).toMatchObject({
+      status: "passed",
+      reasons: [],
+    });
+    expect(matching.complete).toBe(true);
+  });
+
   it("asks for no comparison of a case about the Agreement record on the chain", () => {
     const bAgr = baseline({ includeAgreement: true, agreementGroup: "agreement-record" });
     const agrCase = bAgr.catalog.cases.find((c) => c.id === "c-agreement")!;

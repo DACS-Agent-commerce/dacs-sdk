@@ -94,11 +94,11 @@ export function checkRunnerGate(
 }
 
 const HARD_FAILURES = new Set([
-  "duplicate-host", "host-has-no-installed-cases", "host-owner-mismatch", "build-mismatch", "package-mismatch",
-  "stale-renderer", "host-substitution", "owner-mismatch", "unknown-case", "unowned-case", "run-build-mismatch",
-  "run-catalog-mismatch", "case-failed", "comparison-digest-mismatch", "comparison-host-substitution",
-  "second-payment", "unreadable-counted-as-zero", "forbidden-effect", "comparison-not-matched",
-  "run-package-mismatch", "comparison-run-mismatch",
+  "catalog-mismatch", "duplicate-host", "host-has-no-installed-cases", "host-owner-mismatch", "build-mismatch",
+  "package-mismatch", "stale-renderer", "host-substitution", "owner-mismatch", "unknown-case", "unowned-case",
+  "run-build-mismatch", "run-catalog-mismatch", "case-failed", "comparison-digest-mismatch",
+  "comparison-host-substitution", "second-payment", "unreadable-counted-as-zero", "forbidden-effect",
+  "comparison-not-matched", "run-package-mismatch", "comparison-run-mismatch",
 ]);
 
 /** Joins the evidence of all hosts. `unreadable` names every file of any host that could not be read; an empty list says that all could. */
@@ -128,12 +128,22 @@ export function joinHostEvidence(
     const hasInstalled = hostHasInstalledCase(catalog, claimed);
     const ev = hostMap.get(claimed);
     if (!ev) {
-      const reasons = hasInstalled ? ["missing-host-evidence"] : ["host-has-no-installed-cases", "missing-host-evidence"];
-      hostReports.push({ host: claimed, status: hasInstalled ? "incomplete" : "failed", activeHolds: [], reasons, coverage: null });
+      const reasons: string[] = [];
+      if (candidate.catalogDigest !== catalog.digest) reasons.push("catalog-mismatch");
+      if (!hasInstalled) reasons.push("host-has-no-installed-cases");
+      reasons.push("missing-host-evidence");
+      hostReports.push({
+        host: claimed,
+        status: reasons.some((r) => HARD_FAILURES.has(r)) ? "failed" : "incomplete",
+        activeHolds: [],
+        reasons,
+        coverage: null,
+      });
       continue;
     }
     const reasons: string[] = [];
     const add = (r: string) => { if (!reasons.includes(r)) reasons.push(r); };
+    if (candidate.catalogDigest !== catalog.digest) add("catalog-mismatch");
     if (!hasInstalled) add("host-has-no-installed-cases");
     if (duplicateHosts.has(claimed)) add("duplicate-host");
     if (!hostOwnersMatch(catalog, claimed, ev.owners, ev.capabilities.includes("live-buy"))) add("host-owner-mismatch");
