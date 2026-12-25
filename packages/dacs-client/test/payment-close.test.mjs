@@ -22,8 +22,8 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
-const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used, and nothing proves that the failed payment '
-  + 'itself used it. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
+const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used. Either nothing proves that only the failed '
+  + 'payment used it, or another write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
 const PROOF = 'closed-before-signing';
 const iso = (ms) => new Date(ms).toISOString();
