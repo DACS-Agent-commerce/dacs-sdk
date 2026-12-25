@@ -763,6 +763,18 @@ const indeterminate = (
   options: Omit<Extract<SellerFulfilmentInternalResult, { decision: "indeterminate" }>, "decision" | "code" | "reasons">,
 ): SellerFulfilmentInternalResult => ({ decision: "indeterminate", code, reasons, ...options });
 
+/** Why a paid order stays open when its entitlement is over before the buyer has it. */
+const ACCESS_TERM_PASSED = "the access term passed while waiting";
+const ACCESS_TERM_PASSED_CODE = "access-term-passed-while-waiting";
+
+/** The code of an undecided delivery check. Some callers keep only the code, so it names the case. */
+const undecidedCode = (reason: string, otherwise: string): string =>
+  reason === ACCESS_TERM_PASSED
+    ? ACCESS_TERM_PASSED_CODE
+    : reason.includes("confidentiality downgrade")
+      ? "delivery-confidentiality-downgrade"
+      : otherwise;
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const isNonEmpty = (value: unknown): value is string =>
@@ -1869,8 +1881,7 @@ async function validateEntitlement(
       payload.grantor !== agreement.seller.primaryClaim ||
       !isSafeUint(startsAt) || !isSafeUint(endsAt) ||
       endsAt - startsAt !== spec.durationSec * 1_000 || startsAt < minimumStartsAt ||
-      startsAt > observedAt ||
-      endsAt <= observedAt || payload.renewable !== spec.renewable ||
+      startsAt > observedAt || payload.renewable !== spec.renewable ||
       payload.renewalSeq !== 0 || !isComponentSignature(payload.signature) ||
       payload.signature.signer !== agreement.seller.primaryClaim ||
       !isRecord(payload.scope) ||
@@ -1928,6 +1939,8 @@ async function validateEntitlement(
       reason: verification.reason,
     };
   }
+  // Only an order with a permit gets here, so its payment is proven: a term that is over is no failure.
+  if (endsAt <= observedAt) return { status: "indeterminate", reason: ACCESS_TERM_PASSED };
   return { status: "ok", hash };
 }
 
@@ -3551,6 +3564,25 @@ async function runFulfilmentCoreInner(
   const retainedValidationFloor = retainedHandoff?.validationFloorAt ??
     minimumDeliveryTime;
 
+  /** The answer for an entitlement that is over by now, asked right before a step that can't be undone. */
+  const accessTermStop = (safeToRetryDelivery: boolean): SellerFulfilmentInternalResult | undefined => {
+    if (preparedArtifact?.kind !== "deliver-entitlement") return undefined;
+    const { endsAt } = preparedArtifact.cleartextPayload as { endsAt: number };
+    const facts = { fulfilmentId: id, safeToRetryDelivery };
+    let now: number;
+    try {
+      now = deps.nowMs();
+    } catch (error) {
+      return indeterminate("clock-failed", [String(error)], facts);
+    }
+    if (!isSafeUint(now)) {
+      return indeterminate("clock-invalid", ["clock must return non-negative unix milliseconds"], facts);
+    }
+    return endsAt <= now
+      ? indeterminate(ACCESS_TERM_PASSED_CODE, [ACCESS_TERM_PASSED], facts)
+      : undefined;
+  };
+
   // Reconcile a consumed permit before re-running success-path candidate
   // verifiers. An exact durable failure must not be demoted by a later schema,
   // proof, or key-service outage. Complete/absent paths still revalidate every
@@ -3783,9 +3815,7 @@ async function runFulfilmentCoreInner(
           }
         } else if (validation.status === "indeterminate") {
           return indeterminate(
-            validation.reason.includes("confidentiality downgrade")
-              ? "delivery-confidentiality-downgrade"
-              : "delivery-preparation-indeterminate",
+            undecidedCode(validation.reason, "delivery-preparation-indeterminate"),
             [validation.reason],
             { fulfilmentId: id, safeToRetryDelivery: true },
           );
@@ -3908,6 +3938,9 @@ async function runFulfilmentCoreInner(
         "permit consumption requires an exact durable handoff",
       ], { fulfilmentId: id, safeToRetryDelivery: true });
     }
+    // A verifier or signer may have taken long. An unused permit still takes a fresh entitlement.
+    const ended = accessTermStop(true);
+    if (ended) return ended;
     let consumed: Awaited<ReturnType<SellerFulfilmentReceiptStore["consumePermit"]>>;
     try {
       consumed = await deps.receiptStore.consumePermit(
@@ -4114,6 +4147,9 @@ async function runFulfilmentCoreInner(
     if (reconciliation.status === "failed") {
       // Preparation/record publication failed conclusively; no deliverable was submitted.
     } else {
+    // The reconciler proved that nothing was sent yet, so this touches no delivery that is on its way.
+    const ended = accessTermStop(false);
+    if (ended) return ended;
     let submission: SellerDeliverySubmission;
     const submissionInput = {
       fulfilmentId: id,
@@ -4405,9 +4441,7 @@ async function runFulfilmentCoreInner(
         };
       } else if (validated.status === "indeterminate") {
         return indeterminate(
-          validated.reason.includes("confidentiality downgrade")
-            ? "delivery-confidentiality-downgrade"
-            : "delivery-verification-indeterminate",
+          undecidedCode(validated.reason, "delivery-verification-indeterminate"),
           [validated.reason],
           {
             fulfilmentId: id,

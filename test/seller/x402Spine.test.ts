@@ -16,6 +16,7 @@ import type {
 } from "../../src/agent/runDurableFulfilmentCore.js";
 import { resumeDeliveryFinalisation } from "../../src/agent/runDurableFulfilmentCore.js";
 import type {
+  SellerDeliverableSpec,
   SellerDeliveredArtifact,
   SellerFulfilmentAgreement,
   SellerFulfilmentListing,
@@ -217,6 +218,16 @@ function settlementStore(): TestSettlementStore {
   };
 }
 
+/** A host that sells an entitlement of one second. A test moves its clock and says what it hands in. */
+interface EntitlementHost {
+  now: number;
+  startsAt: number;
+  /** Run when the verifier answers, when the permit was used, and when the delivery arrives. */
+  verified?: () => void;
+  permitUsed?: () => void;
+  arrived?: () => void;
+}
+
 interface Harness {
   spine: X402SellerSpine<{ delivered: boolean }>;
   preContext: X402PaywallPreSettlementContext;
@@ -229,15 +240,25 @@ interface Harness {
   resolvedScope: X402SellerCommittedSessionScope;
   installAuthorization(authorization: SellerPaymentAuthorization): void;
   retainSettlement(sessionAuthorization: unknown): void;
-  runThroughPaywallCore(): Promise<unknown>;
+  /** Sends one request to the paywall, with the order's payment unless another one, or null for none, is given. */
+  runThroughPaywallCore(payment?: X402PaywallPaymentPayload | null): Promise<unknown>;
   setObservation(observation: X402TransferObservation): void;
   resumeFinalisation(authorization: X402SellerPaymentPermitAuthorization): Promise<unknown>;
   counts: { delivery: number; evidence: number; final: number; render: number };
+  /** How often the payment server was asked for its answer to a request, and to settle a payment. */
+  asked: { request: number; settlement: number };
 }
 
 function makeHarness(
-  options: { deliveryReady?: boolean; sellerVerifiesOwnRecord?: true; vetMode?: SellerFulfilmentVetMode } = {},
+  options: {
+    deliveryReady?: boolean;
+    sellerVerifiesOwnRecord?: true;
+    vetMode?: SellerFulfilmentVetMode;
+    entitlement?: EntitlementHost;
+  } = {},
 ): Harness {
+  const { entitlement } = options;
+  const now = () => entitlement?.now ?? NOW;
   const buyerBundle = identity(BUYER, `cci-xm:evm:base:${PAYER}`);
   const sellerBundle = identity(SELLER);
   const railRef: PaymentRailRef = {
@@ -261,7 +282,9 @@ function makeHarness(
     parameters: { finalityBlocks: 3 },
     availability: "live",
   };
-  const deliverable = { kind: "storage-program", accessModel: "public" } as const;
+  const deliverable: SellerDeliverableSpec = entitlement
+    ? { kind: "entitlement", durationSec: 1, renewable: false }
+    : { kind: "storage-program", accessModel: "public" };
   const listing: Listing = {
     dacsVersion: "1",
     listingVersion: 4,
@@ -283,7 +306,7 @@ function makeHarness(
       { kind: "negotiate-fixed-price" },
       { kind: "commit-payee-bound-agreement" },
       { kind: "pay-x402", parameters: { rail: railRef.railId } },
-      { kind: "deliver-storage-program" },
+      { kind: entitlement ? "deliver-entitlement" : "deliver-storage-program" },
     ],
     pricing: { kind: "fixed", price: { amount: "2.5", currency: "USDC" } },
     acceptedRails: [railRef],
@@ -430,7 +453,15 @@ function makeHarness(
       railResolution: { disposition: "verified", reason: "verified" },
     },
   };
-  const receiptStore = createInMemorySellerReceiptStore();
+  const permits = createInMemorySellerReceiptStore();
+  const receiptStore: typeof permits = {
+    ...permits,
+    consumePermit: async (...input) => {
+      const used = await permits.consumePermit(...input);
+      entitlement?.permitUsed?.();
+      return used;
+    },
+  };
   const paymentIntakeDeps: Omit<SellerPaymentIntakeDeps, "receiptStore"> = {
     resolveCommittedAgreement: async () => committed,
     resolveListingAtCommit: async () => listingResolution,
@@ -492,18 +523,41 @@ function makeHarness(
       signer: SELLER,
     },
   };
-  const artifact: SellerDeliveredArtifact = {
-    kind: "deliver-storage-program",
-    cleartextPayload: { answer: 42 },
-    anchoredValue: { answer: 42 },
-    access: { model: "public" },
+  const handedIn = (): SellerDeliveredArtifact => {
+    if (!entitlement) {
+      return {
+        kind: "deliver-storage-program",
+        cleartextPayload: { answer: 42 },
+        anchoredValue: { answer: 42 },
+        access: { model: "public" },
+      };
+    }
+    const record = {
+      entitlementVersion: "1",
+      jobId: JOB_ID,
+      grantee: BUYER,
+      grantor: SELLER,
+      startsAt: entitlement.startsAt,
+      endsAt: entitlement.startsAt + 1_000,
+      scope: { service: "analysis" },
+      renewable: false,
+      renewalSeq: 0,
+      signature: { algorithm: "ed25519", signer: SELLER, value: "c2ln" },
+    };
+    return { kind: "deliver-entitlement", cleartextPayload: record, anchoredValue: structuredClone(record) };
   };
-  const logicalAddress = `dacs4:deliverable:${JOB_ID}`;
-  const deliveredHash = sha256Hex(canonicalize(artifact.anchoredValue));
+  const logicalAddress = entitlement
+    ? `dacs4:entitlement:${JOB_ID}:0`
+    : `dacs4:deliverable:${JOB_ID}`;
+  const deliveredHash = () => entitlement
+    ? contentHash(handedIn().anchoredValue as Record<string, unknown>)
+    : sha256Hex(canonicalize(handedIn().anchoredValue));
   let activeAuthorization: SellerPaymentAuthorization | undefined;
   let submitted = false;
+  let arrivedAt = NOW;
   let anchoredEvidence: SignedSellerDeliveryEvidence | undefined;
   const counts = { delivery: 0, evidence: 0, final: 0, render: 0 };
+  const asked = { request: 0, settlement: 0 };
 
   function sessionRecord(): SellerFulfilmentSessionRecord {
     const paymentTxRefs = activeAuthorization?.evidenceInput.paymentTxRefs ?? [{
@@ -685,29 +739,34 @@ function makeHarness(
     resolveAuditSource: async () => auditSource(),
     prepareDelivery: async () => ({
       status: "prepared" as const,
-      delivery: { artifact: structuredClone(artifact) },
+      delivery: { artifact: handedIn() },
     }),
     submitDelivery: async (
       _input: Parameters<DurableSellerFulfilmentDeps["submitDelivery"]>[0],
     ) => {
       counts.delivery += 1;
       submitted = true;
+      entitlement?.arrived?.();
+      arrivedAt = now();
       return { status: "accepted" as const, reconciliationId: `delivery:${JOB_ID}` };
     },
     reconcileDelivery: async () => submitted
-      ? { status: "complete" as const, reconciliationId: `delivery:${JOB_ID}`, observedAt: NOW }
+      ? { status: "complete" as const, reconciliationId: `delivery:${JOB_ID}`, observedAt: arrivedAt }
       : { status: "absent" as const, reason: "authoritative absence" },
     resolveDelivery: async () => ({
       status: "verified" as const,
       value: {
-        artifact: structuredClone(artifact),
-        anchorReceipt: anchorReceipt(logicalAddress, deliveredHash),
+        artifact: handedIn(),
+        anchorReceipt: anchorReceipt(logicalAddress, deliveredHash()),
       },
     }),
     verifyAnchorReceipt: async () => ({ disposition: "valid" as const }),
     verifyDeliverySchema: async () => ({ disposition: "valid" as const }),
     verifyEncryptedDelivery: async () => ({ disposition: "valid" as const }),
-    verifyEntitlementSignature: async () => ({ disposition: "valid" as const }),
+    verifyEntitlementSignature: async () => {
+      entitlement?.verified?.();
+      return { disposition: "valid" as const };
+    },
     evidenceSigner: {
       algorithm: "ed25519" as const,
       signer: SELLER,
@@ -767,7 +826,7 @@ function makeHarness(
     resolveEvidence: async () => anchoredEvidence
       ? { status: "verified" as const, value: structuredClone(anchoredEvidence) }
       : { status: "indeterminate" as const, reason: "evidence unavailable" },
-    nowMs: () => NOW,
+    nowMs: now,
   } satisfies Omit<DurableSellerFulfilmentDeps, "receiptStore">;
 
   let durableDelivery: Awaited<ReturnType<DurableSellerFulfilmentDeps["submitDelivery"]>>;
@@ -777,7 +836,7 @@ function makeHarness(
     store: createInMemoryFencedSessionStore(),
     workerId: "seller-spine-worker",
     leaseTtlMs: 60_000,
-    leaseNowMs: () => NOW,
+    leaseNowMs: now,
     reconcilePayloadAttestation: async () => ({
       status: "absent",
       reason: "payload publication is not used",
@@ -940,8 +999,8 @@ function makeHarness(
         settlement: structuredClone(settlement),
       });
     },
-    runThroughPaywallCore() {
-      const encodedPayload = Buffer.from(JSON.stringify(paymentPayload)).toString("base64");
+    runThroughPaywallCore(payment = paymentPayload) {
+      const encodedPayload = payment ? Buffer.from(JSON.stringify(payment)).toString("base64") : undefined;
       const request: X402PaywallHttpAdapter = Object.freeze({
         getHeader: (name: string) => name.toUpperCase() === "PAYMENT-SIGNATURE"
           ? encodedPayload
@@ -959,13 +1018,21 @@ function makeHarness(
       }, {
         server: {
           initialize: async () => undefined,
-          processHTTPRequest: async () => ({
-            type: "payment-verified" as const,
-            cancellationDispatcher: { cancel: async () => undefined },
-            paymentPayload: structuredClone(paymentPayload),
-            paymentRequirements: structuredClone(requirements),
-          }),
-          processSettlement: async () => structuredClone(settlement),
+          processHTTPRequest: async () => {
+            asked.request += 1;
+            return payment
+              ? {
+                  type: "payment-verified" as const,
+                  cancellationDispatcher: { cancel: async () => undefined },
+                  paymentPayload: structuredClone(payment),
+                  paymentRequirements: structuredClone(requirements),
+                }
+              : { type: "payment-error" as const, response: { status: 402, headers: {}, body: { error: "payment required" } } };
+          },
+          processSettlement: async () => {
+            asked.settlement += 1;
+            return structuredClone(settlement);
+          },
         },
         expected: structuredClone(expected),
         ...spine,
@@ -987,6 +1054,7 @@ function makeHarness(
       { ...durability, workerId: "seller-spine-finaliser" },
     ),
     counts,
+    asked,
   };
 }
 
@@ -1054,6 +1122,45 @@ describe("createX402SellerSpine", () => {
     expect(harness.counts.evidence).toBe(1);
     expect(harness.counts.final).toBe(1);
     expect(harness.counts.render).toBe(1);
+  });
+
+  it.each([
+    ["with its permit unused", "verified", 0],
+    ["with its permit used and nothing sent", "permitUsed", 0],
+    ["with a delivery that arrived at the end", "arrived", 1],
+  ] as const)("asks for no second payment while the access term of a paid order is over, %s", async (_state, moment, delivery) => {
+    const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
+    const harness = makeHarness({ entitlement: host });
+    // Before the payment, a request without one is asked to pay.
+    await expect(harness.runThroughPaywallCore(null)).resolves.toMatchObject({
+      disposition: "payment-required", response: { status: 402 },
+    });
+    host[moment] = () => { host.now = 6_900; };
+
+    const other = structuredClone(paymentPayload);
+    other.payload.authorization = { ...other.payload.authorization as object, validBefore: "9" };
+    const reason = "access-term-passed-while-waiting";
+    for (let request = 0; request < 3; request += 1) {
+      await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+        disposition: "fulfilment-indeterminate", settled: true, reason, response: { status: 503, body: { error: reason } },
+      });
+      for (const payment of [null, other]) {
+        await expect(harness.runThroughPaywallCore(payment)).resolves.toMatchObject({
+          disposition: "indeterminate", settled: "unknown", response: { status: 409 },
+        });
+      }
+    }
+    expect(harness.asked).toEqual({ request: 2, settlement: 1 });
+    expect(harness.counts).toEqual({ delivery, evidence: 0, final: 0, render: 0 });
+
+    if (moment !== "verified") return;
+    delete host.verified;
+    host.startsAt = host.now;
+    await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
+      disposition: "settled", settled: true, response: { status: 200, body: { delivered: true } },
+    });
+    expect(harness.asked).toEqual({ request: 2, settlement: 1 });
+    expect(harness.counts).toEqual({ delivery: 1, evidence: 1, final: 1, render: 1 });
   });
 
   it("recovers the exact post-settlement permit from the seller WAL without HTTP replay", async () => {
