@@ -25,6 +25,7 @@ import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-opera
 import { runtimeSupported } from '../seller-key.mjs';
 import { SellerConfigError, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
 import { postDirectoryHint } from './directory-hint.mjs';
+import { keptCreatesIn } from './held-write-report.mjs';
 import { readStoredIdentity } from './init.mjs';
 import { retainedCreateAction } from './listing-create-history.mjs';
 import { createListingHistoryScanner, scanListingHistory } from './listing-history-scan.mjs';
@@ -344,7 +345,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
     ({ claim } = await readStoredIdentity(config.keyPath, identity));
-    reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
+    reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });

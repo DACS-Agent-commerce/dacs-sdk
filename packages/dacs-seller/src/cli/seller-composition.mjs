@@ -33,6 +33,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
 import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { capabilityUnavailable, createSellerApprovers } from './seller-approvers.mjs';
 import { loadServiceProducer, resolveProducerReportSize } from './service-producer.mjs';
@@ -493,7 +494,7 @@ async function confirmPublishedStage(dataDirectory, config, connection) {
   const { listing } = published;
   if (!signedListingValid(listing, listing.seller?.identity?.presentedBy)) throw listingRefusal('seller_listing_signature_invalid');
   assertConfigMatchesListing(config, listing, undefined, { deferModuleSize: true });
-  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
+  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
   try {
     await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing, expectedReference: published.reference,
       signedProjection: published.signedProjection });

@@ -80,6 +80,26 @@ export function indexKeptSignatureDomains(sourceRows, walletRows) {
 }
 
 /**
+ * The seller's own `isKept(inWindow)` for the SR-2 readback: `readRows()` resolves the seller's own journal rows, `projection` and
+ * `logicalAddress` name the CREATE, whose signature over the hash alone the caller has verified. Resolves true only in a block of the
+ * activation window, when the address's one intent names this writer, this artifact and no other CREATE, every row that holds signed
+ * bytes of the hash holds exactly these, and no row names another form. Rows that cannot be read or compared prove nothing: false.
+ */
+export const keptCreates = (readRows) => (projection, logicalAddress) => async (inWindow) => {
+  if (!inWindow) return false;
+  try {
+    const rows = (await readRows()).filter(([, row]) => row !== null && typeof row === 'object'), { hash, content } = projection, write = content.data?.[1];
+    const [intent, ...others] = rows.filter(([key, row]) => key.startsWith('demo/artifact/') && row.input?.logicalAddress === logicalAddress).map(([, row]) => row);
+    if (!intent || others.length > 0 || (intent.hash ?? hash) !== hash || intent.supersedes?.hash === hash) return false;
+    const form = indexKeptSignatureDomains(rows, [['intent', { ...intent, hash }]]).get(hash);
+    const signed = rows.filter(([, row]) => row.hash === hash && row.signedTransaction).map(([, row]) => canonicalize(row.signedTransaction));
+    return (form === undefined || form === BARE_HASH_DOMAIN) && signed.length > 0 && signed.every((bytes) => bytes === canonicalize(projection))
+      && intent.input.writer === `did:demos:agent:${String(content.from).slice(2)}` && write?.metadata?.logicalAddress === logicalAddress
+      && canonicalize(write.data) === canonicalize(intent.input.artifact);
+  } catch { return false; }
+};
+
+/**
  * Creates the seller artifact anchor's projection checker and node signature-domain reader.
  * When `readsNode` is true (production devnet demo transport or explicit `readNetworkInfo`),
  * every publication and receipt check reads `getNetworkInfo` through the monotonic `domainLatch`.
@@ -149,9 +169,10 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
     return verifyTransactionSignature({ address: owner, hash: projection.hash, signature: projection.signature.data, domain: effective, blockNumber });
   }
 
-  // The own signed CREATE is judged like any other: a signature that does not verify in a block of the activation window is undecided.
+  // In a block of the activation window a signature over the hash alone counts for a CREATE the seller's own journal keeps (`isKept`, see
+  // keptCreates); any other signature that does not verify there is undecided.
   // `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer.
-  async function verifyReceiptProjection({ projection, receipt }, { onIndeterminate } = {}) {
+  async function verifyReceiptProjection({ projection, receipt, isKept }, { onIndeterminate } = {}) {
     if (!readsNode) return projectionAuthentic(projection, receipt, { domain: BARE_HASH_DOMAIN }) ? 'valid' : 'invalid';
     const undecided = (error) => { onIndeterminate?.(error); return 'indeterminate'; };
     let domain;
@@ -159,7 +180,9 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
     const blockNumber = receiptBlockNumber(receipt);
     if (domain.chainId !== null && blockNumber === undefined) return undecided(indeterminate('the receipt names no block, so the form of its signature cannot be decided from here'));
     if (projectionAuthentic(projection, receipt, { domain, blockNumber })) return 'valid';
-    return inSignatureDomainPoolGrace(domain, blockNumber) ? undecided(indeterminate('the signature in a block of the activation window cannot be decided from here')) : 'invalid';
+    if (!inSignatureDomainPoolGrace(domain, blockNumber)) return 'invalid';
+    if (projectionAuthentic(projection, receipt, { domain: BARE_HASH_DOMAIN }) && await isKept?.(true)) return 'valid';
+    return undecided(indeterminate('the signature in a block of the activation window cannot be decided from here'));
   }
 
   return Object.freeze({

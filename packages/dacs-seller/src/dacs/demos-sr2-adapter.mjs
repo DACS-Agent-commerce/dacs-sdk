@@ -161,7 +161,8 @@ export function demosSr2TxRef(receipt) {
  * active. An answer that cannot be read is `indeterminate` and authenticates nothing.
  * A read or receipt check given `isKept` with its `signedProjection` (resolves whether the
  * writer's own wallet journal keeps exactly those bytes) reads kept bytes signed over the
- * bare hash in that form, whatever block lists them.
+ * bare hash in that form, whatever block lists them. `isKept` is told whether that block is
+ * in the activation window, so a caller can keep its answer to those blocks.
  *
  * With a `sourceCapability` the adapter is live. It then takes its chain identity from `binding`, the `bindTp1Profile` binding the
  * host holds, and needs `observeIdentity({ signal, timeoutMs })`, the host's connection decision on the chain identity: it resolves
@@ -444,7 +445,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const signedIn = (form, blockNumber) => verifyTransactionSignature({ address: owner, hash: txHash, signature: tx.signature.data, domain: form, blockNumber });
     let signedMessage = transactionSignatureMessage(domain, txHash, tx.blockNumber);
     if (!signedIn(domain, tx.blockNumber)) {
-      if (projected && signedIn(BARE_HASH_DOMAIN) && await isKept?.()) signedMessage = transactionSignatureMessage(BARE_HASH_DOMAIN, txHash);
+      if (projected && signedIn(BARE_HASH_DOMAIN) && await isKept?.(inSignatureDomainPoolGrace(domain, tx.blockNumber))) signedMessage = transactionSignatureMessage(BARE_HASH_DOMAIN, txHash);
       else {
         // Of any other CREATE, a signature over the hash alone in a block of the activation window says nothing for or against it.
         if (inSignatureDomainPoolGrace(domain, tx.blockNumber) && verifyDemosSignature({ address: owner, message: txHash, signature: tx.signature.data })) reject('indeterminate', 'a signature over the hash alone in a block of the activation window cannot be decided from here');

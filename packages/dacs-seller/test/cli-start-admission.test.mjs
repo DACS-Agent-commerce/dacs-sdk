@@ -26,6 +26,8 @@ const { createPassiveListingReader } = await import('../src/devnet-demo/passive-
 const { authenticatedListingReadback } = await import('../src/devnet-demo/listing.mjs');
 const { listingRevocationProblem } = await import('../src/dacs/session-admission.mjs');
 const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
+const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { SELLER_STATE_LOCK_FILE } = await import('../src/devnet-demo/seller-state-lock.mjs');
 
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
@@ -347,6 +349,31 @@ test('a matching live Listing admits a testnet buyer when the port\'s own revoca
   world.https.answer = ({ message }) => (message === 'getParticipantEnrollmentProof' ? nodeAnswer({ result: 500, response: 'TEST no enrollment proof' }) : undefined);
   assert.equal((await (await child.buyer()).challenge(CHILD_JOBS[1])).status, 503);
   await stopChild(child);
+});
+
+test('a signature fork that activates while the seller runs: a Listing CREATE signed over the hash alone still admits a buyer by the seller\'s journals, and refuses the buyer without them (through the bin)', CHILD_TEST, async (t) => {
+  const outcomeWith = async (journals) => {
+    const world = await startChildWorld(t), projection = world.stage5.signedProjection, { hash } = projection;
+    world.node.blockOf = () => 120;
+    world.node.nonce = projection.content.nonce;
+    const input = { logicalAddress: world.stage5.logicalAddress, artifact: world.listing, artifactKind: 'Listing', writer: world.listing.seller.identity.presentedBy };
+    const rows = [['TEST/source', { stage: 'observed', hash, signedTransaction: projection }], ['demo/artifact/TEST-listing', { stage: 'verified', hash, input }]];
+    for (const [index, row] of journals ? rows.entries() : []) {
+      const journal = openDurableWalletJournal({ path: join(world.dataDirectory, SELLER_ISSUANCE_JOURNALS[index]), mode: 'create' });
+      try { await journal.put(...row); } finally { await journal.close(); }
+    }
+    const child = runStartChild(world);
+    await child.host();
+    // The node's own answer, which also names its build, with the fork active from block 100.
+    const own = await (await world.node.fetch(world.https.endpoint, { method: 'POST', body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getNetworkInfo' }] }) })).json();
+    const response = { ...own.response, forks: { ...own.response.forks, signatureDomain: { activated: true, activationHeight: 100 } }, chainId: 1337 };
+    world.https.answer = ({ message }) => (message === 'getNetworkInfo' ? nodeAnswer({ ...own, response }) : undefined);
+    const { status, admissions } = await contextOutcome(world, child, CHILD_JOBS[0]);
+    await stopChild(child);
+    return { status, buyers: admissions.length };
+  };
+  assert.deepEqual(await outcomeWith(true), { status: 'admitted', buyers: 1 });
+  assert.deepEqual(await outcomeWith(false), { status: 503, buyers: 0 });
 });
 
 test('a buyer admission reads the Listing exactly once; the default policy adds one read of its own before its write and manual approval adds none (through the bin)', CHILD_TEST, async (t) => {

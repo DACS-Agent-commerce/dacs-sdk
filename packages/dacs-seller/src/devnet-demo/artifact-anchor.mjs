@@ -31,7 +31,7 @@ import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canoni
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
-import { createAnchorProjectionChecker, indexKeptSignatureDomains, projectionShapeAdmitted, sdkSignedCandidate } from './artifact-projection-check.mjs';
+import { createAnchorProjectionChecker, indexKeptSignatureDomains, keptCreates, projectionShapeAdmitted, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, unsignedProofOf, withheldCreatesOf } from './retained-resume.mjs';
 import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
@@ -246,6 +246,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const refusalProof=(kind,address,retainedHash,observedHash=null)=>reportNativeRefusal({kind,address,retainedHash,observedHash});
   const scopeConflict=(address,retained,input)=>{refusalProof('immutable-scope-conflict',address,retained.inputHash,exactHash(input));fail('conflict','immutable demo artifact intent differs');};
   const snapshot=async()=>{const state=publicationSnapshot(await sourceCapability.journal.entries(),await journal.entries());checker.rememberKeptDomains(state.keptDomains);return state;};
+  // The reader's `isKept` for a signed CREATE, answered from this seller's own two journals.
+  const keptBy=keptCreates(async()=>{const {sourceRows,walletRows}=await snapshot();return [...sourceRows,...walletRows];});
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
@@ -405,13 +407,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     // A replacement is never replaced again: publish asks for one new signature once.
     if(released(included)) return retained.supersedes?{status:'rejected',reason:`${CREATE_RELEASED}; a replacement is not replaced again`,noResend:true}:deadRefusedCreate(CREATE_RELEASED);
     if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included):''}`,noResend:true};
-    const record=await reader.read(input.logicalAddress,{expectedWriter:claim,expectedArtifactKind:input.artifactKind,...(input.deliveryBinding?{expectedDeliveryBinding:input.deliveryBinding}:{}),signedProjection:projection});
+    const own={signedProjection:projection,isKept:keptBy(projection,input.logicalAddress)};
+    const record=await reader.read(input.logicalAddress,{expectedWriter:claim,expectedArtifactKind:input.artifactKind,...(input.deliveryBinding?{expectedDeliveryBinding:input.deliveryBinding}:{}),...own});
     if(record.status!=='present' || canonicalize(record.artifact)!==canonicalize(input.artifact) || record.receipt.contentHash!==input.receiptContentHash) {
       if(cacheable) immutable.delete(cacheKey);
       if(record.status==='present') refusalProof('authenticated-contradiction',input.logicalAddress,input.receiptContentHash,contentHash(record.artifact));
       fail('invalid','native demo artifact readback differs from the retained intent');
     }
-    const verdict=await reader.verifyReceipt({receipt:record.receipt,logicalAddress:input.logicalAddress,artifact:input.artifact,expectedWriter:claim,artifactKind:input.artifactKind,receiptContentHash:input.receiptContentHash,signedProjection:projection});
+    const verdict=await reader.verifyReceipt({receipt:record.receipt,logicalAddress:input.logicalAddress,artifact:input.artifact,expectedWriter:claim,artifactKind:input.artifactKind,receiptContentHash:input.receiptContentHash,...own});
     if(verdict!=='valid') {
       if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
       return {status:verdict==='indeterminate'?'indeterminate':'rejected',reason:`native demo receipt is ${verdict}`,noResend:true};
@@ -753,7 +756,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const projection=signedProjection ?? ownProjection;
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
     if(!projection) { authorizeJob(artifactKind,requestJob); return 'indeterminate'; }
-    const projVerdict=await checker.verifyReceiptProjection({projection,receipt},{onIndeterminate});
+    const isKept=keptBy(projection,logicalAddress);
+    const projVerdict=await checker.verifyReceiptProjection({projection,receipt,isKept},{onIndeterminate});
     if(projVerdict!=='valid') return projVerdict;
     // Authorize the signed transaction's own job before the cache, the binder or the receipt reader; a request naming another job or kind
     // than that transaction is invalid without any read.
@@ -763,7 +767,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const input={logicalAddress,artifact:clone(artifact),artifactKind,writer,receiptContentHash:contentHash(artifact),...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
     const cacheable=cachedKinds.has(artifactKind),cacheKey=cacheScope(input,projection,receipt);
     if(cacheable&&!fresh&&immutable.get(cacheKey)){await sourceCapability.observeBinding();return 'valid';}
-    const request={receipt,logicalAddress,artifact,expectedWriter:writer,artifactKind,...(deliveryBinding?{deliveryBinding}:{}),receiptContentHash:contentHash(artifact),signedProjection:projection};
+    const request={receipt,logicalAddress,artifact,expectedWriter:writer,artifactKind,...(deliveryBinding?{deliveryBinding}:{}),receiptContentHash:contentHash(artifact),signedProjection:projection,isKept};
     const verdict=await (passively?passiveVerdict(request,{onIndeterminate}).catch(leftOpen):reader.verifyReceipt(request,{onIndeterminate}));
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
     return verdict;

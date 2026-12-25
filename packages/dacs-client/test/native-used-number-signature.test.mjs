@@ -156,10 +156,11 @@ for (const write of Object.keys(WRITES)) {
     'its block is the last of the activation window': [activeFrom(BLOCK - 50), PREFIXED],
     'its block is the first after the activation window': [activeFrom(BLOCK - 51), PREFIXED],
   };
-  test(`${write} is finished by another transaction signed in the form of its own block, whatever form the write has`, async (t) => {
-    for (const [place, [network, proven]] of Object.entries(PROVEN_FORM)) for (const held of network === INACTIVE ? [BARE] : [BARE, PREFIXED]) {
-      const { c, tx, node } = await retained(t, write, { held, other: proven, network });
-      await assertReleased(c, tx, node.hash, `${place}, held '${held}'`);
+  test(`${write} is finished by another transaction signed in the form of its own block, and stays held when the write names an inactive domain`, async (t) => {
+    for (const [place, [network, proven]] of Object.entries(PROVEN_FORM)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held, other: proven, network }), { c, tx, node } = world;
+      if (network === INACTIVE && held === PREFIXED) await assertHeld(world, node.hash, `${place}, held '${held}'`);
+      else await assertReleased(c, tx, node.hash, `${place}, held '${held}'`);
     }
   });
 

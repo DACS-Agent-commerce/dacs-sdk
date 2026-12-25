@@ -37,6 +37,8 @@ const { buyer: fixtureBuyer } = await import('./helpers/protocol-fixture.mjs');
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-stores.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { SELLER_ISSUANCE_JOURNALS } = await import('../src/devnet-demo/operator-approval.mjs');
 const { TESTNET_ADMISSION_LOG_FILE, TESTNET_ADMISSION_LOG_MAX_BYTES, createTestnetListingAdmissionLog, readTestnetListingAdmission } =
   await import('../src/devnet-demo/testnet-listing-admission.mjs');
 
@@ -337,6 +339,27 @@ test('seller.json null approval starts in policy mode and records exact bytes an
     assert.equal(line.approvalHash, sha256(line.requestBytes), 'the SHA-256 of its exact bytes');
     assert.equal(sentAt(world, line).length, 1, 'and the write it names is sent once');
   }
+});
+
+test('after the signature fork activates, the policy admits a seller write by the seller\'s journals on its Listing CREATE signed over the hash alone', { timeout: PAID_TIMEOUT_MS }, async (t) => {
+  const world = await admittedWorld(t), projection = world.stage5.signedProjection, { hash } = projection;
+  world.node.blockOf = () => 120;
+  world.node.nonce = projection.content.nonce;
+  const input = { logicalAddress: world.stage5.logicalAddress, artifact: world.listing, artifactKind: 'Listing', writer: world.listing.seller.identity.presentedBy };
+  const rows = [['TEST/source', { stage: 'observed', hash, signedTransaction: projection }], ['demo/artifact/TEST-listing', { stage: 'verified', hash, input }]];
+  for (const [index, row] of rows.entries()) {
+    const journal = openDurableWalletJournal({ path: join(world.dataDirectory, SELLER_ISSUANCE_JOURNALS[index]), mode: 'create' });
+    try { await journal.put(...row); } finally { await journal.close(); }
+  }
+  const started = await world.start(), prior = world.node.intercept;
+  const own = await (await world.node.fetch(ENDPOINT, { method: 'POST', body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getNetworkInfo' }] }) })).json();
+  const response = { ...own.response, forks: { ...own.response.forks, signatureDomain: { activated: true, activationHeight: 100 } }, chainId: 1337 };
+  world.node.intercept = async (row) => (row.body?.params?.[0]?.message === 'getNetworkInfo' ? new Response(JSON.stringify({ ...own, response }), { headers: { 'content-type': 'application/json' } }) : prior(row));
+  const job = started.buyer.agree().catch(() => null);
+  const [record] = await eventually(() => admissionRecords(world).length > 0 && admissionRecords(world), 'the admission of the Vet write');
+  assert.deepEqual([record.phase, record.observedBlockHeight, record.listingHash], ['sign-refusal', 120, sha256(canonicalize(world.listing))]);
+  await job;
+  assert.deepEqual(world.manual.asked, [], 'no write waits for a person');
 });
 
 test('testnet Listing admission refuses every chain identity except the pinned testnet identity', { timeout: PAID_TIMEOUT_MS }, async (t) => {

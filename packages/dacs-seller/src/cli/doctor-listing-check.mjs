@@ -8,6 +8,7 @@ import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
 import { differingListingTerms, listingTermsFromConfig, listingTermsFromListing } from './config.mjs';
 import { checkResult, failedCheck } from './doctor-result.mjs';
+import { keptCreatesIn } from './held-write-report.mjs';
 import { readListingPublication } from './listing-publication-record.mjs';
 import { resolveServiceReportSize } from './service-producer.mjs';
 
@@ -41,10 +42,10 @@ async function storedStages(dataDirectory, listingId) {
 }
 
 // A passive reader on seller.json's node root, admitted by the selected node endpoint rule with seller.json's own chain pin.
-function passiveReader(config, fetchImpl) {
+function passiveReader(dataDirectory, config, fetchImpl) {
   const endpoint = selectedNodeEndpoint(`${new URL(config.rpcUrl).origin}/`, { chainIdentity: config.rpcChainIdentity ?? null });
   if (!endpoint) throw new Error('node-endpoint-refused');
-  return createPassiveListingReader({ endpoint, fetchImpl });
+  return createPassiveListingReader({ endpoint, fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
 }
 
 // Compares the published Listing against seller.json, checking operator terms first and then the resolved report size.
@@ -87,7 +88,7 @@ export async function checkPublishedListing({ dataDirectory, config, sellerClaim
   if (published === undefined) return withoutListing(failedCheck(LISTING, 'listing_publication_incomplete'));
   if (!sameCanonicalClaimIdentity(published.listing.seller?.identity?.presentedBy, sellerClaim)) return withoutListing(failedCheck(LISTING, 'listing_terms_differ', 'seller'));
   let reader;
-  try { reader = passiveReader(config, fetchImpl); } catch { return withoutListing(unconfirmed('node-endpoint-refused')); }
+  try { reader = passiveReader(dataDirectory, config, fetchImpl); } catch { return withoutListing(unconfirmed('node-endpoint-refused')); }
   try {
     await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing, expectedReference: published.reference,
       signedProjection: published.signedProjection });
