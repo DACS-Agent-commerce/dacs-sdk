@@ -180,7 +180,7 @@ test('reads a paid verified delivery past the 14-minute token window without mod
   });
 });
 
-test('accepts delivery-ready without an evidenceHold as final per shipped deliveryIsFinal', () => {
+test('accepts delivery-ready without an evidenceHold as verified', () => {
   withDir((dir) => {
     const db = createPurchaseDb(dir, [{
       id: 'pur_ready_1',
@@ -417,26 +417,64 @@ test('treats awaiting-countersignature and completed as verified only without an
     assert.equal(parsed.delivery.holdStatus, null);
   });
 
-  withDir((dir) => {
-    const db = createPurchaseDb(dir, [{
-      status: 'settled_verified',
-      state: deliveredState({
-        stage: 'delivered',
-        delivery: {
-          status: 'delivered',
-          fulfilmentId: 'ful-h',
-          deliverableRef: { anchor: { kind: 'storage-program', locator: 'dacs4:deliverable:job-h' } },
-          evidenceHold: { status: 'pending' },
-        },
-      }),
-    }]);
-    db.close();
-    const res = runInProcess(['--state-dir', dir]);
-    assert.equal(res.exitCode, EXIT_OK);
-    const parsed = JSON.parse(res.stdout.trim());
-    assert.equal(parsed.delivery.evidenceVerified, true);
-    assert.equal(parsed.delivery.holdStatus, 'pending');
-  });
+  for (const holdStatus of ['pending', 'rejected']) {
+    withDir((dir) => {
+      const db = createPurchaseDb(dir, [{
+        status: 'settled_verified',
+        state: deliveredState({
+          stage: 'delivered',
+          delivery: {
+            status: 'delivered',
+            fulfilmentId: `ful-h-${holdStatus}`,
+            deliverableRef: { anchor: { kind: 'storage-program', locator: `dacs4:deliverable:job-h-${holdStatus}` } },
+            evidenceHold: { status: holdStatus },
+          },
+        }),
+      }]);
+      db.close();
+      const res = runInProcess(['--state-dir', dir]);
+      assert.equal(res.exitCode, EXIT_REFUSAL, `delivered with ${holdStatus} hold`);
+      const parsed = JSON.parse(res.stdout.trim());
+      assert.equal(parsed.delivery.evidenceVerified, false, `delivered with ${holdStatus} hold`);
+      assert.equal(parsed.delivery.holdStatus, holdStatus, `delivered with ${holdStatus} hold`);
+    });
+  }
+
+  for (const [label, badHold] of [['string', 'pending'], ['boolean false', false], ['empty string', ''], ['array', []]]) {
+    withDir((dir) => {
+      const db = createPurchaseDb(dir, [{
+        status: 'settled_verified',
+        state: deliveredState({
+          stage: 'delivered',
+          delivery: {
+            status: 'delivered',
+            fulfilmentId: 'ful-bad-hold',
+            deliverableRef: { anchor: { kind: 'storage-program', locator: 'dacs4:deliverable:job-bad-hold' } },
+            evidenceHold: badHold,
+          },
+        }),
+      }]);
+      db.close();
+      const res = runInProcess(['--state-dir', dir]);
+      assert.equal(res.exitCode, EXIT_REFUSAL, `delivered with ${label} hold`);
+      assert.equal(res.stdout, '', `delivered with ${label} hold`);
+      assert.deepEqual(JSON.parse(res.stderr.trim()), { ok: false, code: 'state_invalid' }, `delivered with ${label} hold`);
+    });
+  }
+});
+
+test('marks settled_verified as unpaid when stage is outside PAID_STAGES', () => {
+  for (const stage of ['prepared', 'payment-observed', 'native-payment-evidence-held', 'unknown-stage']) {
+    withDir((dir) => {
+      const db = createPurchaseDb(dir, [{ status: 'settled_verified', state: deliveredState({ stage }) }]);
+      db.close();
+      const res = runInProcess(['--state-dir', dir]);
+      assert.equal(res.exitCode, EXIT_REFUSAL, stage);
+      const parsed = JSON.parse(res.stdout.trim());
+      assert.equal(parsed.paid, false, stage);
+      assert.equal(parsed.delivery.evidenceVerified, false, stage);
+    });
+  }
 });
 
 test('refuses missing database, missing table, older schema, corrupt file, and symlink with distinct codes', () => {

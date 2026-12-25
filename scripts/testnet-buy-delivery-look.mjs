@@ -2,12 +2,13 @@
 // Read-only operator look at a retained purchase's saved payment and delivery
 // state in <state-dir>/purchases.sqlite. Opens SQLite read-only, never reads
 // handoff-secret, keystores, or policy files, and makes no network calls.
+// For a database in WAL mode, SQLite may create or rewrite -wal and -shm files
+// beside it when the directory is writable.
 import { lstatSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { admitRawJson } from '@kynesyslabs/dacs/canonical';
-import { deliveryIsFinal } from '../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 
 export const DELIVERY_LOOK_SCHEMA = 'dacs-delivery-look/v1';
 export const EXIT_OK = 0;
@@ -39,7 +40,12 @@ const PAID_STAGES = new Set([
   'bundle-rejected',
 ]);
 
-const VERIFIED_DELIVERY_STAGES = new Set(['awaiting-countersignature', 'completed']);
+const VERIFIED_DELIVERY_STAGES = new Set([
+  'delivered',
+  'awaiting-countersignature',
+  'completed',
+  'delivery-ready',
+]);
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const refuse = (code, exitCode = EXIT_REFUSAL) => Object.assign(new Error(code), { code, exitCode });
@@ -161,10 +167,10 @@ function summarizeRow(row) {
   const holdStatus = evidenceHold === null ? null : optionalString(evidenceHold, 'status');
 
   const paid = row.status === 'settled_verified' && stage !== null && PAID_STAGES.has(stage);
-  const evidenceVerified = deliveryPresent && (
-    deliveryIsFinal(protocol)
-    || (stage !== null && VERIFIED_DELIVERY_STAGES.has(stage) && evidenceHold === null)
-  );
+  const evidenceVerified = deliveryPresent
+    && stage !== null
+    && VERIFIED_DELIVERY_STAGES.has(stage)
+    && evidenceHold === null;
 
   return {
     schema: DELIVERY_LOOK_SCHEMA,
@@ -187,9 +193,9 @@ function summarizeRow(row) {
 /**
  * Inspect the sole retained purchase in `--state-dir` read-only.
  * Writes one JSON line to `stdout` when a purchase row is readable (exit 0 only
- * when paid, delivery present, and `deliveryIsFinal` returns true or the stage
- * is `awaiting-countersignature` / `completed` without an `evidenceHold`), or one
- * closed `{ ok: false, code }` JSON line to `stderr` on usage (2) or refusal (1).
+ * when paid, delivery present, stage in `delivered`, `awaiting-countersignature`,
+ * `completed`, or `delivery-ready`, and saved delivery has no `evidenceHold`),
+ * or one closed `{ ok: false, code }` JSON line to `stderr` on usage (2) or refusal (1).
  */
 export function runDeliveryLook({ argv, stdout = process.stdout, stderr = process.stderr }) {
   try {
