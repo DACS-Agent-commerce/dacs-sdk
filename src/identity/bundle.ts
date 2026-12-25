@@ -1,7 +1,6 @@
-import { types as nodeTypes } from "node:util";
-
 import type { IdentityBundle } from "../artifacts/types.js";
 import { canonicalize, sha256Hex } from "../canonical/index.js";
+import { isProxy } from "../canonical/snapshot.js";
 import { signedBytes } from "../crypto/signedBytes.js";
 import { DacsError } from "../errors.js";
 
@@ -37,9 +36,8 @@ export function siwdBundleResource(bundleHash: string): string {
       code: "identity.siwd_bundle_hash_invalid",
     });
   }
-  return `dacs:${Buffer.from(
-    signedBytes(BUNDLE_PRESENTATION_SEPARATOR, bundleHash),
-  ).toString("hex")}`;
+  const bytes = signedBytes(BUNDLE_PRESENTATION_SEPARATOR, bundleHash);
+  return `dacs:${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
 /**
@@ -57,7 +55,7 @@ export function siwdResourcesBindBundleHash(
 ): boolean {
   try {
     if (
-      nodeTypes.isProxy(resources) ||
+      isProxy(resources) ||
       !Array.isArray(resources) ||
       Object.getPrototypeOf(resources) !== Array.prototype
     ) {

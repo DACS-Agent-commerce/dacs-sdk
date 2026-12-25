@@ -67,8 +67,5 @@ export function isCompositeSeparator(
 
 /** `signed_bytes := separator (UTF-8) || artifact_hash (ASCII hex)`, per §B.7. */
 export function signedBytes(separator: string, artifactHash: string): Uint8Array {
-  return Buffer.concat([
-    Buffer.from(separator, "utf8"),
-    Buffer.from(artifactHash, "ascii"),
-  ]);
+  return new TextEncoder().encode(separator + artifactHash);
 }
