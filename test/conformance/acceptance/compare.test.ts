@@ -9,6 +9,7 @@ import {
   OTHER_KNOWN_STATUSES,
   PAID_STATUSES,
   UNPAID_ENDED_STATUSES,
+  checkJobEnd,
   orderFits,
 } from "./compareRules.js";
 import {
@@ -1277,5 +1278,95 @@ describe("ordered trace comparator", () => {
     }), { unreadableCopies: [{ job: "first", by: "buyer", what: "prompt", why: "log entry corrupt" }] });
     expect(out.result).toBe("unknown");
     expect(out.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+  });
+
+  const checkFinishedStatuses = (sliceIndex: number, sliceCount: number): void => {
+    const allStatuses = [...PAID_STATUSES, ...UNPAID_ENDED_STATUSES, ...OTHER_KNOWN_STATUSES, "settled"];
+    const { fullCat, runs } = getReadyRightRuns();
+    const pairs: { run: Run; job: (typeof real.cases)[number]["jobs"][number] }[] = [];
+    for (const run of runs) {
+      const expCase = real.cases.find((c) => c.case === run.case)!;
+      for (const job of expCase.jobs) {
+        if (job.end === "bought" || job.end === "delivery due") pairs.push({ run, job });
+      }
+    }
+    expect(pairs.length).toBe(155);
+    const size = Math.ceil(pairs.length / sliceCount);
+    const chunk = pairs.slice(sliceIndex * size, (sliceIndex + 1) * size);
+    for (const { run, job } of chunk) {
+      for (const status of allStatuses) {
+        const answers = run.answers.map((a) => (a.job === job.job && a.by === "buyer" ? { ...a, status } : a));
+        const out = compareRun(fullCat, real, { ...run, answers });
+        if (PAID_STATUSES.has(status) || status === "open" || status === "held") {
+          expect(out.result, `${run.case} ${job.job} ${status}`).toBe("passed");
+        } else if (UNPAID_ENDED_STATUSES.has(status)) {
+          expect(out.result, `${run.case} ${job.job} ${status}`).toBe("failed");
+          expect(out.all.some((d) => d.kind === "end-mismatch" && d.job === job.job), `${run.case} ${job.job} ${status}`).toBe(true);
+        } else {
+          expect([out.result, out.first?.kind], `${run.case} ${job.job} ${status}`).toEqual(["unknown", "end-unknown"]);
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < 4; i += 1) {
+    it(`checks every status word against ready finished purchases (part ${i + 1} of 4)`, () => {
+      checkFinishedStatuses(i, 4);
+    });
+  }
+
+  it("checks every status word against every finished purchase in scenarios.json", () => {
+    const allStatuses = [...PAID_STATUSES, ...UNPAID_ENDED_STATUSES, ...OTHER_KNOWN_STATUSES, "settled"];
+    const baseRun = makeRun(catalog);
+    let scenarioJobs = 0;
+    for (const expCase of real.cases) {
+      for (const job of expCase.jobs) {
+        if (job.end !== "bought" && job.end !== "delivery due") continue;
+        scenarioJobs += 1;
+        for (const status of allStatuses) {
+          const findings = checkJobEnd({ ...baseRun, answers: [{ job: job.job, by: "buyer", status }] }, job);
+          if (PAID_STATUSES.has(status) || status === "open" || status === "held") {
+            expect(findings, `${expCase.case} ${job.job} ${status}`).toEqual([]);
+          } else if (UNPAID_ENDED_STATUSES.has(status)) {
+            expect(findings.map((f) => f.kind), `${expCase.case} ${job.job} ${status}`).toEqual(["end-mismatch"]);
+          } else {
+            expect(findings.map((f) => f.kind), `${expCase.case} ${job.job} ${status}`).toEqual(["end-unknown"]);
+          }
+        }
+      }
+    }
+    expect(scenarioJobs).toBe(89);
+  });
+
+  it("holds an unpaid purchase answered payment_uncertain as end-unknown", () => {
+    const baseJob = expected.cases.find((c) => c.case === "buy-refused")!.jobs[0]!;
+    for (const end of ["closed", "not started", "open"] as const) {
+      const endExp = readExpected(Buffer.from(JSON.stringify({
+        format: "dacs-acceptance-expected/v1",
+        parts: expected.parts,
+        cases: [{ case: "buy-refused", jobs: [{ ...baseJob, end }] }],
+      }), "utf8"));
+      const out = compareRun(catalog, endExp, makeRun(catalog, {
+        case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "payment_uncertain", cause: "version-mismatch" }],
+      }));
+      expect([out.result, out.first?.kind], end).toEqual(["unknown", "end-unknown"]);
+    }
+  });
+
+  it("holds an unpaid purchase given a payment reason as cause-unknown", () => {
+    const baseJob = expected.cases.find((c) => c.case === "buy-refused")!.jobs[0]!;
+    for (const end of ["closed", "not started", "open"] as const) {
+      const endExp = readExpected(Buffer.from(JSON.stringify({
+        format: "dacs-acceptance-expected/v1",
+        parts: expected.parts,
+        cases: [{ case: "buy-refused", jobs: [{ ...baseJob, end }] }],
+      }), "utf8"));
+      for (const cause of ["x402-transfer-failed", "demos-transfer-failed", "payment-amount-mismatch", "payment_belongs_to_another_order", "demos-transfer-party-or-identity-mismatch"]) {
+        const out = compareRun(catalog, endExp, makeRun(catalog, {
+          case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause }],
+        }));
+        expect([out.result, out.first?.kind], `${end} ${cause}`).toEqual(["unknown", "cause-unknown"]);
+      }
+    }
   });
 });

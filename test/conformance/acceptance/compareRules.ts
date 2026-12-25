@@ -133,6 +133,10 @@ export function checkJobEnd(run: Run, job: Job): RuleFinding[] {
       out.push({ kind: "end-mismatch", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer contradicts paid or finished job end" });
     } else if (UNPAID_ENDS.has(job.end) && PAID_STATUSES.has(a.status)) {
       out.push({ kind: "end-mismatch", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer contradicts unpaid job end" });
+    } else if ((job.end === "bought" || job.end === "delivery due") && !PAID_STATUSES.has(a.status) && a.status !== "open" && a.status !== "held") {
+      out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer status does not confirm a finished purchase" });
+    } else if (UNPAID_ENDS.has(job.end) && a.status === "payment_uncertain") {
+      out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer leaves payment outcome uncertain on an unpaid job" });
     } else if (!PAID_STATUSES.has(a.status) && !UNPAID_ENDED_STATUSES.has(a.status) && !OTHER_KNOWN_STATUSES.has(a.status)) {
       out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer status is not in the known list" });
     }
@@ -211,23 +215,16 @@ export function checkRecordReuse(run: Run): RuleFinding[] {
 
 const CHECK_FAILED: ReadonlySet<string> = new Set(["check-failed", "seller-check-failed"]);
 const CHECK_UNCLEAR: ReadonlySet<string> = new Set(["check-unclear", "seller-check-unclear"]);
-export const KNOWN_CAUSES: ReadonlySet<string> = new Set([
-  ...CHECK_FAILED,
-  ...CHECK_UNCLEAR,
-  "version-mismatch",
-  "answer-refused",
-  "deadline-expired",
-  "check-interrupted",
-  "undecided-records",
-  "another-buyer-first",
-  "credential-ended",
+const SELLER_PAYMENT_CAUSES: ReadonlySet<string> = new Set([
   "payment_belongs_to_another_order",
+  "demos-transfer-party-or-identity-mismatch",
+]);
+const PAYMENT_INTAKE_CAUSES: ReadonlySet<string> = new Set([
   "agreement-listing-conformance-failed",
   "commitment-agreement-mismatch",
   "demos-finality-invalid",
   "demos-transfer-failed",
   "demos-transfer-invalid",
-  "demos-transfer-party-or-identity-mismatch",
   "listing-at-commit-admission-mismatch",
   "party-bundle-agreement-mismatch",
   "payee-destination-binding-mismatch",
@@ -258,6 +255,19 @@ export const KNOWN_CAUSES: ReadonlySet<string> = new Set([
   "x402-transfer-failed",
   "x402-transfer-party-or-identity-mismatch",
 ]);
+export const KNOWN_CAUSES: ReadonlySet<string> = new Set([
+  ...CHECK_FAILED,
+  ...CHECK_UNCLEAR,
+  "version-mismatch",
+  "answer-refused",
+  "deadline-expired",
+  "check-interrupted",
+  "undecided-records",
+  "another-buyer-first",
+  "credential-ended",
+  ...SELLER_PAYMENT_CAUSES,
+  ...PAYMENT_INTAKE_CAUSES,
+]);
 
 /** Enforces a closed cause vocabulary and checks failed-vs-unclear separation and presence when job.why is set. */
 export function checkCauses(run: Run, job: Job): RuleFinding[] {
@@ -271,6 +281,17 @@ export function checkCauses(run: Run, job: Job): RuleFinding[] {
         by: a.by === "other" ? undefined : a.by,
         actual: a.cause,
         why: "answer cause is not in the known list",
+      });
+    } else if (
+      UNPAID_ENDS.has(job.end)
+      && (PAYMENT_INTAKE_CAUSES.has(a.cause) || (a.by === "buyer" && SELLER_PAYMENT_CAUSES.has(a.cause)))
+    ) {
+      out.push({
+        kind: "cause-unknown",
+        job: job.job,
+        by: a.by === "other" ? undefined : a.by,
+        actual: a.cause,
+        why: "payment reason does not confirm an unpaid job",
       });
     }
   }
