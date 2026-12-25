@@ -298,6 +298,25 @@ describe("profile gate", () => {
       expect(paid.ok && paid.value.scope).toBe("finish-paid");
       expect(paid.ok && paid.value.profile).toStrictEqual(saved);
     }
+    // Two kept revisions with equal module versions give the same refusal regardless of kept order.
+    const eqA = makeProfile({ revision: "R1A", modules: OLD_MODULES });
+    const eqB = makeProfile({ revision: "R1B", modules: OLD_MODULES });
+    for (const kept of [[eqA, eqB], [eqB, eqA]] as const) {
+      const eqGate = createProfileGate({ ...NEW_POLICY, kept: [...kept] });
+      expect(eqGate.checkPeer(envelope(eqA), eqB)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-CONTRADICTORY" } });
+      expect(eqGate.checkPeer(envelope(eqB), eqA)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-CONTRADICTORY" } });
+      expect(eqGate.checkPeer(envelope(NEW_PROFILE), eqA)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
+      expect(eqGate.checkPeer(envelope(eqA), NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-OLDER" } });
+    }
+    // Exact comparison for module version numbers above 2^53.
+    const hugeBase = "9007199254740992";
+    const hugeNext = "9007199254740993";
+    const hugeProfile = makeProfile({ revision: "RH", modules: { ...OLD_MODULES, CORE: `${hugeBase}.${hugeBase}` } });
+    const hugeGate = createProfileGate({ ...OLD_POLICY, active: { id: hugeProfile.id, revision: hugeProfile.revision, base: hugeProfile.base, modules: hugeProfile.modules }, declared: [hugeProfile] });
+    expect(hugeGate.checkPeer(envelope({ ...hugeProfile, modules: { ...hugeProfile.modules, CORE: `${hugeNext}.${hugeBase}` } }), hugeProfile)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
+    expect(hugeGate.checkPeer(envelope({ ...hugeProfile, modules: { ...hugeProfile.modules, CORE: `${hugeBase}.${hugeNext}` } }), hugeProfile)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
+    expect(hugeGate.checkPeer(envelope({ ...hugeProfile, modules: { ...hugeProfile.modules, CORE: `${hugeBase}.9007199254740991` } }), hugeProfile)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-OLDER" } });
+    expect(hugeGate.checkPeer(envelope({ ...hugeProfile, modules: { ...hugeProfile.modules, CORE: `${"9".repeat(30)}.0` } }), hugeProfile)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-NEWER" } });
   });
 
   it("4. accepts the versions in one written form only", () => {
@@ -340,6 +359,9 @@ describe("profile gate", () => {
       expect(!res.ok && res.error.code).toBe("PROFILE-PEER-REVISION-OLD");
       expect(!res.ok && res.error.reason).toBe("The other side uses profile TP-1. Needed here: profile R2.");
     }
+    const localTp1 = newGate.verify(baseInput("buyer", { ...NEW_PROFILE, revision: "TP-1", modules: undefined } as unknown as Profile));
+    expect(!localTp1.ok && localTp1.error.code).toBe("PROFILE-LOCAL-OLDER");
+    expect(!localTp1.ok && localTp1.error.reason).toBe("This program uses profile TP-1. Needed here: profile R2.");
     // Control: matching profile succeeds and enables once.
     const ok = newGate.verify(baseInput("buyer", NEW_PROFILE));
     expect(ok.ok).toBe(true);
@@ -428,6 +450,9 @@ describe("profile gate", () => {
     const nonCanon = enc(`{ "payload": ${canonicalize({ jobId: JOB_ID, buyer: BUYER, seller: SELLER, profile: NEW_PROFILE })} }`);
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: { bytes: nonCanon, hash: sha256Hex(nonCanon), policyDigest: DIGEST } }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { jobId: OTHER_JOB_ID }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, {}, "not-a-digest") }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-POLICY-CHANGED" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, {}, "C".repeat(64)) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-POLICY-CHANGED" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, {}, null as unknown as string) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-POLICY-CHANGED" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { buyer: OTHER_PARTY }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { seller: OTHER_PARTY }) }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(NEW_PROFILE, { buyer: OTHER_PARTY }), payment: PAID, peer: undefined, admission: undefined }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
@@ -628,6 +653,40 @@ describe("profile gate", () => {
     expect(admGetterHits).toBe(0);
     expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { peer: envelope(NEW_PROFILE) }))).toMatchObject({ ok: true, value: { scope: "admit" } });
     expect(() => newGate.verify({ ...baseInput("buyer", NEW_PROFILE), role: "other" as JobRole })).toThrow(TypeError);
+
+    // peer: null means no peer given on new, paid, and not-known jobs.
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { peer: null as unknown as Captured }))).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-MISSING" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(OLD_PROFILE), payment: PAID, peer: null as unknown as Captured, admission: undefined }))).toMatchObject({ ok: true, value: { scope: "finish-paid" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { jobSaved: true, saved: savedFrom(OLD_PROFILE), payment: UNKNOWN_RECORDS[0]!, peer: null as unknown as Captured, admission: undefined }))).toMatchObject({ ok: true, value: { scope: "read-back" } });
+
+    // checkPeer snapshots expected.modules once and rejects getters or proxies without reading them.
+    let expModHits = 0;
+    const expModulesGetter = { ...NEW_MODULES, get CORE() { expModHits += 1; return "0.4"; } };
+    expect(() => newGate.checkPeer(envelope(NEW_PROFILE), { ...NEW_PROFILE, modules: expModulesGetter })).toThrow(TypeError);
+    expect(expModHits).toBe(0);
+    let expProxyHits = 0;
+    const expModulesProxy = new Proxy(NEW_MODULES, { get(t, k, r) { expProxyHits += 1; return Reflect.get(t, k, r); } });
+    expect(() => newGate.checkPeer(envelope(NEW_PROFILE), { ...NEW_PROFILE, modules: expModulesProxy })).toThrow(TypeError);
+    expect(expProxyHits).toBe(0);
+
+    // Revoked proxies produce refusals rather than throwing.
+    const makeRevoked = () => {
+      const pair = Proxy.revocable({}, {});
+      pair.revoke();
+      return pair.proxy;
+    };
+    const rev = makeRevoked();
+    expect(newGate.checkPeer(rev as Captured, NEW_PROFILE)).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
+    expect(newGate.verify(rev as ProfileGateInput)).toMatchObject({ ok: false, error: { code: "PROFILE-LOCAL-UNKNOWN" } });
+    expect(newGate.verify({ ...baseInput("buyer", NEW_PROFILE), local: rev as ProfileGateInput["local"] })).toMatchObject({ ok: false, error: { code: "PROFILE-LOCAL-UNKNOWN" } });
+    expect(newGate.verify({ ...baseInput("buyer", NEW_PROFILE), local: { profile: rev as Profile, policyDigest: DIGEST } })).toMatchObject({ ok: false, error: { code: "PROFILE-LOCAL-UNKNOWN" } });
+    expect(newGate.verify({ ...baseInput("buyer", NEW_PROFILE), local: { profile: { ...NEW_PROFILE, modules: rev as unknown as ModuleVersions }, policyDigest: DIGEST } })).toMatchObject({ ok: false, error: { code: "PROFILE-LOCAL-UNKNOWN" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { payment: rev as PaymentRecords }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-HELD" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { saved: rev as SavedRequest, jobSaved: true }))).toMatchObject({ ok: false, error: { code: "PROFILE-JOB-CONTRADICTORY" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { peer: rev as Captured }))).toMatchObject({ ok: false, error: { code: "PROFILE-PEER-UNKNOWN" } });
+    expect(newGate.verify(baseInput("buyer", NEW_PROFILE, { admission: rev as AdmissionRecord }))).toMatchObject({ ok: false, error: { code: "ADMISSION-MISSING" } });
+    expect(() => newGate.enable(rev as Session)).toThrow("session was not issued by this gate");
+    expect(() => newGate.allow(rev as Session, "read-back")).toThrow("session was not issued by this gate");
   });
 
   it("reaches every PROFILE-* refusal word in the contract table", () => {

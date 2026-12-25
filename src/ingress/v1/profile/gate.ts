@@ -3,7 +3,6 @@
 import { isProxy, snapshotCanonicalJsonRead } from "../../../canonical/snapshot.js";
 import { sameCanonicalClaimIdentity } from "../../../identity/claimReference.js";
 import { deepFreeze } from "../../../internal/deepFreeze.js";
-import { isRecord } from "../../../internal/isRecord.js";
 import { capture, type Captured } from "../bytes/capture.js";
 import { checkClaim, checkJobId } from "../bytes/values.js";
 import { refusal } from "../contract/refusals.js";
@@ -66,8 +65,9 @@ type Snap = { ok: "missing" } | { ok: "bad" } | { ok: "value"; data: Record<stri
 // Reads own enumerable data descriptors once without invoking getters, inheritance, or proxies.
 function readOwn(value: unknown, allowed?: readonly string[]): Snap {
   if (value === undefined || value === null) return { ok: "missing" };
-  if (!isRecord(value) || isProxy(value)) return { ok: "bad" };
+  if (typeof value !== "object" || isProxy(value)) return { ok: "bad" };
   try {
+    if (Array.isArray(value)) return { ok: "bad" };
     const proto = Object.getPrototypeOf(value);
     if (proto !== Object.prototype && proto !== null) return { ok: "bad" };
     const data = Object.create(null) as Record<string, unknown>;
@@ -96,12 +96,14 @@ function readCaptured(raw: unknown): Result<Captured> {
     ? captured : refusal("PROFILE-PEER-UNKNOWN");
 }
 
+const cmpInt = (x: string, y: string): number => (x.length !== y.length ? x.length - y.length : x < y ? -1 : x > y ? 1 : 0);
+
 function compareModules(a: ModuleVersions, b: ModuleVersions): "equal" | "older" | "newer" | "mixed" {
   let older = false, newer = false;
   for (const name of MODULE_NAMES) {
-    const [am, an] = a[name].split(".").map(Number) as [number, number];
-    const [bm, bn] = b[name].split(".").map(Number) as [number, number];
-    const cmp = am !== bm ? am - bm : an - bn;
+    const [am, an] = a[name].split(".") as [string, string];
+    const [bm, bn] = b[name].split(".") as [string, string];
+    const cmp = cmpInt(am, bm) || cmpInt(an, bn);
     if (cmp < 0) older = true;
     else if (cmp > 0) newer = true;
   }
@@ -119,7 +121,11 @@ function classifyProfile(raw: unknown, needed: Profile, policy: ProfilePolicy, s
   const safe: Record<string, unknown> = { revision: p.revision };
   if (modsSnap.ok === "value") safe.modules = modsSnap.data;
   const reason = () => versionReason(safe, needed, policy);
-  if (p.revision !== needed.revision && policy.earlierRevisions.includes(p.revision)) return refusal(cOldRev, reason());
+  if (p.revision !== needed.revision && policy.earlierRevisions.includes(p.revision)) {
+    return refusal(cOldRev, side === "local"
+      ? `This program uses profile ${p.revision}. Needed here: profile ${needed.revision}.`
+      : reason());
+  }
   if (p.revision !== needed.revision) {
     const revs = revisionsOf(policy);
     if (!revs.includes(p.revision)) return refusal(cUnk, reason());
@@ -127,7 +133,9 @@ function classifyProfile(raw: unknown, needed: Profile, policy: ProfilePolicy, s
     const cmp = compareModules(entry.modules, needed.modules);
     if (cmp === "mixed") return refusal(cMix, reason());
     if (cmp === "older" || cmp === "newer") return refusal(cmp === "older" ? cOld : cNew, reason());
-    return refusal(revs.indexOf(p.revision) < revs.indexOf(needed.revision) ? cNew : cOld, reason());
+    if (p.revision === policy.active.revision) return refusal(cNew, reason());
+    if (needed.revision === policy.active.revision) return refusal(cOld, reason());
+    return refusal(cMix, reason());
   }
   if (modsSnap.ok !== "value") return refusal(modsSnap.ok === "missing" ? cMiss : cUnk, reason());
   const m = modsSnap.data;
@@ -190,7 +198,7 @@ function readSaved(raw: unknown, jobId: string, buyer: string, seller: string, a
   }
   if (!isProfileShape(prof) || policy.refusedChainIdentities.includes(prof.chainIdentity)) return refusal("PROFILE-JOB-CONTRADICTORY");
   if (!sameProfile(prof, active)) return refusal("PROFILE-JOB-POLICY-CHANGED");
-  if (!isHex64(s.data.policyDigest)) return refusal("PROFILE-JOB-CONTRADICTORY");
+  if (!isHex64(s.data.policyDigest)) return refusal("PROFILE-JOB-POLICY-CHANGED");
   return deepFreeze({ ok: true, value: { profile: copyProfile(prof), policyDigest: s.data.policyDigest } });
 }
 
@@ -221,15 +229,18 @@ export function createProfileGate(suppliedPolicy: ProfilePolicy): ProfileGate {
     return Object.freeze({ ok: true, value: session });
   };
   const requireSession = (session: Session): { used: boolean } => {
-    const state = isRecord(session) ? sessions.get(session) : undefined;
+    const state = typeof session === "object" && session !== null ? sessions.get(session) : undefined;
     if (state === undefined) throw new TypeError("session was not issued by this gate");
     return state;
   };
   return Object.freeze({
     checkPeer(envelope: Captured, expected: Profile): Result<Profile> {
       const exp = readOwn(expected, PROFILE_KEYS);
-      if (exp.ok !== "value" || !isProfileShape(exp.data)) throw new TypeError("expected must be a valid profile");
-      return checkPeerCaptured(envelope, copyProfile(exp.data), policy);
+      const mods = exp.ok === "value" && has(exp.data, "modules") ? readOwn(exp.data.modules, MODULE_NAMES) : { ok: "bad" as const };
+      if (exp.ok !== "value" || mods.ok !== "value") throw new TypeError("expected must be a valid profile");
+      const profile = { ...exp.data, modules: mods.data };
+      if (!isProfileShape(profile)) throw new TypeError("expected must be a valid profile");
+      return checkPeerCaptured(envelope, copyProfile(profile), policy);
     },
     verify(input: ProfileGateInput): Result<Session> {
       const inp = readOwn(input, INPUT_KEYS);
@@ -254,7 +265,7 @@ export function createProfileGate(suppliedPolicy: ProfilePolicy): ProfileGate {
         if (rawSaved === null || rawSaved === undefined) return held(HELD_MISSING);
         const savedRes = readSaved(rawSaved, jobId, buyer, seller, active, policy, true);
         if (!savedRes.ok) return savedRes;
-        if (has(d, "peer") && d.peer !== undefined) {
+        if (has(d, "peer") && d.peer !== undefined && d.peer !== null) {
           const peerRes = checkPeerCaptured(d.peer, savedRes.value.profile, policy);
           if (!peerRes.ok) return peerRes;
         }
