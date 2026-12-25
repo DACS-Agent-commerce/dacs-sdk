@@ -566,3 +566,143 @@ test('additional boundaries: amount format, currency, counter ordering, malforme
     { action: 'ask', why: ASK_CODES.input },
   );
 });
+
+test('checkAnswer refuses accept outside the range and accepts the range bounds', () => {
+  const above = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '12', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings: { ...DEFAULT_SETTINGS },
+    source: 'person',
+  });
+  assert.deepEqual(above, { ok: false, code: RULE_CODES.outsideRange });
+
+  const below = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '6', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings: { answerMode: 'rules', lowestPrice: '5', aimPrice: '9' },
+    source: 'person',
+  });
+  assert.deepEqual(below, { ok: false, code: RULE_CODES.outsideRange });
+
+  const upperBound = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '11', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings: { ...DEFAULT_SETTINGS },
+    source: 'person',
+  });
+  assert.deepEqual(upperBound, { ok: true });
+
+  const lowerBound = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '7', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings: { answerMode: 'rules', lowestPrice: '5', aimPrice: '9' },
+    source: 'person',
+  });
+  assert.deepEqual(lowerBound, { ok: true });
+});
+
+test('missing or unknown answerMode asks with ask_mode while rules answers', () => {
+  const missing = answerOffer(makeInput({
+    settings: { lowestPrice: '8.5', aimPrice: '9' },
+  }));
+  assert.deepEqual(missing, { action: 'ask', why: ASK_CODES.mode });
+
+  const unknown = answerOffer(makeInput({
+    settings: { ...DEFAULT_SETTINGS, answerMode: 'auto' },
+  }));
+  assert.deepEqual(unknown, { action: 'ask', why: ASK_CODES.mode });
+
+  const control = answerOffer(makeInput());
+  assert.deepEqual(control, { action: 'counter', amount: '9' });
+});
+
+test('checkAnswer defaults source to a non-person source requiring lowestPrice', () => {
+  const settings = { answerMode: 'rules', aimPrice: '9' };
+  const omitted = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '7', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings,
+  });
+  assert.deepEqual(omitted, { ok: false, code: RULE_CODES.noLowest });
+
+  const person = checkAnswer({
+    answer: { action: 'accept' },
+    offer: { amount: '7', currency: 'DEM' },
+    range: { ...DEFAULT_RANGE },
+    turnsLeft: 3,
+    settings,
+    source: 'person',
+  });
+  assert.deepEqual(person, { ok: true });
+});
+
+test('large DEM amounts keep exact precision beyond floating-point integers', () => {
+  const largeRange = { lower: '100000000000000000', upper: '999999999999999999' };
+  const largeSettings = {
+    answerMode: 'rules',
+    lowestPrice: '100000000000000001',
+    aimPrice: '100000000000000002',
+  };
+
+  const belowLowest = answerOffer({
+    offer: { amount: '100000000000000000.999999999', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 1,
+    settings: largeSettings,
+  });
+  assert.deepEqual(belowLowest, { action: 'decline', reason: 'price-not-accepted' });
+
+  const atLowest = answerOffer({
+    offer: { amount: '100000000000000001', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 1,
+    settings: largeSettings,
+  });
+  assert.deepEqual(atLowest, { action: 'accept' });
+
+  const belowAim = answerOffer({
+    offer: { amount: '100000000000000001.999999999', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 3,
+    settings: largeSettings,
+  });
+  assert.deepEqual(belowAim, { action: 'counter', amount: '100000000000000002' });
+
+  const atAim = answerOffer({
+    offer: { amount: '100000000000000002', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 3,
+    settings: largeSettings,
+  });
+  assert.deepEqual(atAim, { action: 'accept' });
+
+  const sameCounter = checkAnswer({
+    answer: { action: 'counter', amount: '999999999999999998.999999999' },
+    offer: { amount: '999999999999999998.999999999', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 2,
+    settings: largeSettings,
+    source: 'person',
+  });
+  assert.deepEqual(sameCounter, { ok: false, code: RULE_CODES.notAboveOffer });
+
+  const higherCounter = checkAnswer({
+    answer: { action: 'counter', amount: '999999999999999999' },
+    offer: { amount: '999999999999999998.999999999', currency: 'DEM' },
+    range: largeRange,
+    turnsLeft: 2,
+    settings: largeSettings,
+    source: 'person',
+  });
+  assert.deepEqual(higherCounter, { ok: true });
+});

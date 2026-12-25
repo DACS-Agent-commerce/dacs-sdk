@@ -30,7 +30,9 @@ export const RULE_CODES = Object.freeze({
 });
 
 export const SELLER_SENTENCES = Object.freeze({
+  // [9] stands for the accepted offer amount in DEM; [item] stands for the Listing title.
   accept: 'Offer [9] DEM for [item]. Accepted by your rules. The buyer still has to sign the Agreement.',
+  // [8] stands for the buyer's offered amount in DEM; [9] stands for the counter amount.
   counter: 'Offer [8] DEM for [item]. Answered [9] by your rules.',
   decline: 'Offer [8] DEM for [item]. Declined by your rules.',
   ask_mode: 'Offer [8] DEM for [item] is waiting for your answer.',
@@ -198,6 +200,7 @@ export function answerOffer(input) {
   const settings = readSettings(input.settings);
   const rawSuggestion = input.suggestion;
   let suggestion;
+  // A malformed suggestion (not a plain answer object or with extra fields) asks the person.
   if (rawSuggestion !== undefined) {
     suggestion = readAnswer(rawSuggestion);
     if (!suggestion) return { action: 'ask', why: ASK_CODES.input };
