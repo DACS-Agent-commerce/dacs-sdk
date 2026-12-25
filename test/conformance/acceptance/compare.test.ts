@@ -1108,11 +1108,27 @@ describe("ordered trace comparator", () => {
     });
   }
 
+  const readDirectRejects = (src: string): string[] =>
+    [...new Set([...src.matchAll(/reject\(\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*\)/g)].map((m) => (m[1] ?? m[2])!))];
+
+  const readPaymentReasonsFromSources = (): string[] => {
+    const intakeSrc = readFileSync(new URL("../../../src/seller/paymentIntake.ts", import.meta.url), "utf8");
+    const directRejects = readDirectRejects(intakeSrc);
+    expect(directRejects.length).toBe(30);
+    const listingReasons = [...new Set([...intakeSrc.matchAll(/return "(phase-[^"]+)"/g)].map((m) => m[1]!))];
+    const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
+
+    const sellerSrc = readFileSync(new URL("../../../packages/dacs-seller/src/dacs/seller-agent.mjs", import.meta.url), "utf8");
+    const refusedBlock = sellerSrc.match(/const refusedPayment = [\s\S]*?\n {2}\};/)?.[0];
+    expect(refusedBlock).toBeDefined();
+    const handedOn = [...new Set([...refusedBlock!.matchAll(/reason: '([^']+)'/g)].map((m) => m[1]!))];
+    expect(handedOn).toContain("payment_belongs_to_another_order");
+    return [...new Set([...directRejects, ...listingReasons, ...conflictReasons, ...handedOn])];
+  };
+
   it("contains every buyer status and seller payment intake reason read from source files", () => {
     const readBuyerStatuses = (block: string): string[] =>
       [...block.matchAll(/^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_]+))\s*:/gm)].map((m) => (m[1] ?? m[2] ?? m[3])!);
-    const readDirectRejects = (src: string): string[] =>
-      [...new Set([...src.matchAll(/reject\(\s*(?:"([^"]+)"|'([^']+)')\s*,?\s*\)/g)].map((m) => (m[1] ?? m[2])!))];
 
     expect(readBuyerStatuses('  "quoted_status": \'a\',\n  \'single_2\': \'b\',\n  plain_3: \'c\','))
       .toEqual(["quoted_status", "single_2", "plain_3"]);
@@ -1131,19 +1147,7 @@ describe("ordered trace comparator", () => {
       expect(UNPAID_ENDED_STATUSES.has(s), s).toBe(true);
     }
 
-    const intakeSrc = readFileSync(new URL("../../../src/seller/paymentIntake.ts", import.meta.url), "utf8");
-    const directRejects = readDirectRejects(intakeSrc);
-    expect(directRejects.length).toBe(30);
-    const listingReasons = [...new Set([...intakeSrc.matchAll(/return "(phase-[^"]+)"/g)].map((m) => m[1]!))];
-    const conflictReasons = [...new Set([...intakeSrc.matchAll(/"(settlement-[^"]+)"/g)].map((m) => m[1]!))];
-
-    const sellerSrc = readFileSync(new URL("../../../packages/dacs-seller/src/dacs/seller-agent.mjs", import.meta.url), "utf8");
-    const refusedBlock = sellerSrc.match(/const refusedPayment = [\s\S]*?\n {2}\};/)?.[0];
-    expect(refusedBlock).toBeDefined();
-    const handedOn = [...new Set([...refusedBlock!.matchAll(/reason: '([^']+)'/g)].map((m) => m[1]!))];
-    expect(handedOn).toContain("payment_belongs_to_another_order");
-
-    const allCauses = [...directRejects, ...listingReasons, ...conflictReasons, ...handedOn];
+    const allCauses = readPaymentReasonsFromSources();
     expect(allCauses.filter((c) => !KNOWN_CAUSES.has(c))).toEqual([]);
 
     // Exercise classified buyer statuses and seller-handed-on intake reasons through compareRun.
@@ -1348,35 +1352,69 @@ describe("ordered trace comparator", () => {
     expect(scenarioJobs).toBe(89);
   });
 
-  it("holds an unpaid purchase answered payment_uncertain as end-unknown", () => {
+  it("holds an unpaid purchase answered with any payment status word as end-unknown", () => {
     const baseJob = expected.cases.find((c) => c.case === "buy-refused")!.jobs[0]!;
+    const paymentStatuses = [
+      "payment_uncertain",
+      "payment_failed",
+      "payment_mismatch",
+      "payment_handoff",
+      "broadcast_reported",
+    ];
     for (const end of ["closed", "not started", "open"] as const) {
       const endExp = readExpected(Buffer.from(JSON.stringify({
         format: "dacs-acceptance-expected/v1",
         parts: expected.parts,
         cases: [{ case: "buy-refused", jobs: [{ ...baseJob, end }] }],
       }), "utf8"));
-      const out = compareRun(catalog, endExp, makeRun(catalog, {
-        case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "payment_uncertain", cause: "version-mismatch" }],
-      }));
-      expect([out.result, out.first?.kind], end).toEqual(["unknown", "end-unknown"]);
+      for (const status of paymentStatuses) {
+        const out = compareRun(catalog, endExp, makeRun(catalog, {
+          case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status, cause: "version-mismatch" }],
+        }));
+        expect([out.result, out.first?.kind], `${end} ${status}`).toEqual(["unknown", "end-unknown"]);
+      }
     }
   });
 
-  it("holds an unpaid purchase given a payment reason as cause-unknown", () => {
+  it("holds an unpaid purchase given any payment reason as cause-unknown", () => {
     const baseJob = expected.cases.find((c) => c.case === "buy-refused")!.jobs[0]!;
+    const paymentReasons = readPaymentReasonsFromSources();
+    expect(paymentReasons.length).toBe(36);
     for (const end of ["closed", "not started", "open"] as const) {
       const endExp = readExpected(Buffer.from(JSON.stringify({
         format: "dacs-acceptance-expected/v1",
         parts: expected.parts,
         cases: [{ case: "buy-refused", jobs: [{ ...baseJob, end }] }],
       }), "utf8"));
-      for (const cause of ["x402-transfer-failed", "demos-transfer-failed", "payment-amount-mismatch", "payment_belongs_to_another_order", "demos-transfer-party-or-identity-mismatch"]) {
+      for (const cause of paymentReasons) {
         const out = compareRun(catalog, endExp, makeRun(catalog, {
           case: "buy-refused", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause }],
         }));
         expect([out.result, out.first?.kind], `${end} ${cause}`).toEqual(["unknown", "cause-unknown"]);
       }
+    }
+  });
+
+  it("fails when a replacement buyer challenge occurs after the seller answer", () => {
+    const { fullCat, runs } = getReadyRightRuns();
+    const targetCases = new Set(["late-answer-while-replacement-open", "late-answer-after-replacement-accepted"]);
+    const targetRuns = runs.filter((r) => targetCases.has(r.case));
+    expect(targetRuns.length).toBe(4);
+    for (const run of targetRuns) {
+      expect(compareRun(fullCat, real, run).result, `right ${run.case}`).toBe("passed");
+      const seen = [...run.seen];
+      const chals = seen.flatMap((e, i) => (e.job === "about the seller" && e.by === "buyer" && e.event === "challenge" ? [i] : []));
+      expect(chals.length, run.case).toBe(2);
+      const [secondChal] = seen.splice(chals[1]!, 1);
+      const sSigIdx = seen.findIndex((e) => e.job === "about the seller" && e.by === "seller" && e.event === "other signature");
+      expect(sSigIdx, run.case).toBeGreaterThan(-1);
+      seen.splice(sSigIdx + 1, 0, secondChal!);
+      const out = compareRun(fullCat, real, { ...run, seen });
+      expect(out.result, `swapped ${run.case}`).toBe("failed");
+      expect(
+        out.all.some((d) => d.kind === "order-between-sides" && d.job === "about the seller" && d.expected === "buyer challenge" && d.actual === "seller other signature"),
+        `finding ${run.case}`,
+      ).toBe(true);
     }
   });
 

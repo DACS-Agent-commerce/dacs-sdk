@@ -87,9 +87,14 @@ export function checkOrderBetweenSides(run: Run, job: string): RuleFinding[] {
     const afterIdx = run.seen.findIndex(
       (e) => e.job === job && e.by === pair.after.by && e.event === pair.after.event && e.happened === "yes",
     );
-    const beforeIdx = run.seen.findIndex(
-      (e) => e.job === job && e.by === pair.before.by && e.event === pair.before.event && e.happened === "yes",
-    );
+    const matchBefore = (e: Run["seen"][number]): boolean =>
+      e.job === job && e.by === pair.before.by && e.event === pair.before.event && e.happened === "yes";
+    let beforeIdx = run.seen.findIndex(matchBefore);
+    if (pair.before.event === "challenge" && beforeIdx !== -1) {
+      for (let i = run.seen.length - 1; i > beforeIdx; i -= 1) {
+        if (matchBefore(run.seen[i]!)) { beforeIdx = i; break; }
+      }
+    }
     if (afterIdx === -1 || beforeIdx === -1 || afterIdx >= beforeIdx) continue;
     const uncertainBefore = run.seen.slice(0, afterIdx).some(
       (e) => (e.job === undefined || (e.job === job && e.happened === "unknown"))
@@ -123,6 +128,9 @@ export const OTHER_KNOWN_STATUSES: ReadonlySet<string> = new Set([
   "agreement_pending", "awaiting_approval", "approved", "payment_handoff",
   "broadcast_reported", "payment_uncertain", "payment_failed", "payment_mismatch",
 ]);
+const UNPAID_PAYMENT_STATUSES: ReadonlySet<string> = new Set([
+  "payment_uncertain", "payment_failed", "payment_mismatch", "payment_handoff", "broadcast_reported",
+]);
 
 /** Checks buyer answer statuses against Job.end, failing only on plain contradictions and holding unknown words. */
 export function checkJobEnd(run: Run, job: Job): RuleFinding[] {
@@ -135,8 +143,8 @@ export function checkJobEnd(run: Run, job: Job): RuleFinding[] {
       out.push({ kind: "end-mismatch", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer contradicts unpaid job end" });
     } else if ((job.end === "bought" || job.end === "delivery due") && !PAID_STATUSES.has(a.status) && a.status !== "open" && a.status !== "held") {
       out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer status does not confirm a finished purchase" });
-    } else if (UNPAID_ENDS.has(job.end) && a.status === "payment_uncertain") {
-      out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer leaves payment outcome uncertain on an unpaid job" });
+    } else if (UNPAID_ENDS.has(job.end) && UNPAID_PAYMENT_STATUSES.has(a.status)) {
+      out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer leaves payment outcome unresolved on an unpaid job" });
     } else if (!PAID_STATUSES.has(a.status) && !UNPAID_ENDED_STATUSES.has(a.status) && !OTHER_KNOWN_STATUSES.has(a.status)) {
       out.push({ kind: "end-unknown", job: job.job, by: "buyer", expected: job.end, actual: a.status, why: "buyer answer status is not in the known list" });
     }
