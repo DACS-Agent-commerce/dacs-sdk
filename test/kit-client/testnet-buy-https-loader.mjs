@@ -26,14 +26,16 @@ export function createSellerHttpsConnector() {
       const fetchImpl = globalThis.__dacsTestnetBuyFetchImpl;
       if (typeof fetchImpl !== 'function') throw new SellerHttpsConnectorError('admit', 'other', 'no test fetch is installed');
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), options.deadlineMs ?? DEFAULT_DEADLINE_MS);
+      // On a world with a set clock the deadline counts that clock, so that a slow machine ends no request.
+      const { setTimer, clearTimer } = globalThis.__dacsTestnetBuyClock ?? { setTimer: setTimeout, clearTimer: clearTimeout };
+      const timer = setTimer(() => controller.abort(new DOMException('the seller read exceeded its deadline', 'AbortError')), options.deadlineMs ?? DEFAULT_DEADLINE_MS);
       try {
         const answer = await fetchImpl(new URL(options.path, options.origin).href, { method: options.method ?? 'GET',
           headers: options.headers, body: options.body, signal: controller.signal, redirect: 'error' });
         const bytes = new Uint8Array(await answer.arrayBuffer());
         const body = options.maxResponseBytes === undefined ? bytes : bytes.subarray(0, options.maxResponseBytes);
         return { status: answer.status, headers: Object.fromEntries(answer.headers), body };
-      } finally { clearTimeout(timer); }
+      } finally { clearTimer(timer); }
     },
   });
 }

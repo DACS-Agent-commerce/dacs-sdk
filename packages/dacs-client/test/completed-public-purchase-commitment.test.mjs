@@ -1,0 +1,224 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openWorld } from './helpers/completed-purchase-world.mjs';
+import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
+
+const { driveCompletedPublicPurchase: drive } = await import('../src/index.mjs');
+
+const SELLER_LEASE_MS = 300000, CAPABILITY_MS = 600000, APPROVAL_MS = 1800000;
+const COMMITMENT = 'FinalityCommitmentRecord';
+const RECHECK = ['prepare', 'portalOperation', 'protocolRecheck', 'portalOperation'];
+const kindOf = tx => tx.content.type === 'native' ? 'payment' : tx.content.data[1].metadata.artifactKind;
+
+// Everything the node received, repeats included, and everything both signers signed.
+function effects(w) {
+  const arrived = w.node.arrivals.map(hash => kindOf(w.node.applied.get(hash))), count = kind => arrived.filter(name => name === kind).length;
+  return { agreements: count('Agreement'), commitments: count(COMMITMENT), payments: count('payment'),
+    sellerCommitments: w.events.creates.filter(kind => kind === COMMITMENT).length,
+    buyerMessages: w.events.signatures.length, buyerWrites: w.events.permits.length, paymentAttempts: w.events.attempts };
+}
+
+// Runs a purchase until its seller stops at `point` of its commitment, then restarts the buyer.
+async function stoppedAt(t, point) {
+  const w = await openWorld(t);
+  w.stopSeller(point);
+  await assert.rejects(drive(w.inputs), { code: 'agreement_create_unverified' });
+  assert.ok(w.sellerStopped);
+  const { status, state } = w.operation();
+  assert.deepEqual([status, state.protocol.stage], ['agreement_pending', 'agreement-anchored']);
+  await w.reopen();
+  return w;
+}
+
+// One run that only rechecks and refuses with `code`, naming the purchase; it has no other effect.
+async function refusedRun(w, code, message, inputs = w.inputs) {
+  const before = effects(w), calls = w.events.calls.length;
+  await assert.rejects(drive(inputs), error => {
+    assert.equal(error.code, code, error.message);
+    assert.ok(error.message.includes(w.operation().id), error.message);
+    assert.match(error.message, message);
+    return true;
+  });
+  assert.deepEqual(effects(w), before);
+  assert.deepEqual(w.events.calls.slice(calls), RECHECK);
+}
+
+const ENDS = String.raw`; a payment is possible before \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
+const UNREAD = told('could not be read: the answer is missing or unclear, which is not a refusal by the seller; run again after five minutes');
+
+test("a purchase whose seller stopped at its commitment goes on after restarts with one Agreement, one commitment and one payment", async t => {
+  for (const [point, commitments] of [['before', 0], ['during', 1], ['after', 1]]) await t.test(point, async row => {
+    const w = await stoppedAt(row, point);
+    assert.deepEqual(effects(w), { agreements: 1, commitments, payments: 0, sellerCommitments: commitments, buyerMessages: 4, buyerWrites: 1, paymentAttempts: 0 });
+    await refusedRun(w, 'commitment_unverified', UNREAD);
+    await w.restartSeller();
+    await w.reopen();
+    if (point === 'after') {
+      w.loseAnswer('protocolRecheck');
+      await refusedRun(w, 'commitment_unverified', UNREAD);
+      w.node.intercept = () => new Response('{}', { status: 503 });
+      await refusedRun(w, 'commitment_unverified', UNREAD);
+      w.node.intercept = null;
+    } else {
+      await refusedRun(w, 'commitment_required', told('still has no seller commitment; the seller last answered 409 peer_request_replayed; run again after five minutes'));
+      w.advanceTime(SELLER_LEASE_MS + 1);
+    }
+    await w.reopen();
+    const calls = w.events.calls.length;
+    const { jobId, transcript } = await drive(w.inputs);
+    assert.deepEqual(w.events.calls.slice(calls, calls + 5), [...RECHECK, 'issueApprovalChallenge']);
+    assert.deepEqual(transcript, observeCompletedPurchase({ seller: w.seller, node: w.node, jobId }));
+    assert.deepEqual(effects(w), { agreements: 1, commitments: 1, payments: 1, sellerCommitments: 1, buyerMessages: 5, buyerWrites: 2, paymentAttempts: 1 });
+    assert.equal(new Set(w.events.signatures).size, 5);
+  });
+});
+
+test("a purchase whose seller session or approval ends before the commitment is read stays ended and renews nothing", async t => {
+  const w = await stoppedAt(t, 'during');
+  await w.restartSeller();
+  const { sessionBegin, sessionDelegation, sessionCommandCapability } = w.operation().state.protocol, { expiresAt } = w.operation();
+  w.advanceTime(CAPABILITY_MS);
+  await w.reopen();
+  await refusedRun(w, 'session_key_expired', /has ended, so the current purchase approval does not authorize another seller request$/);
+  const after = w.operation();
+  assert.equal(after.expiresAt, expiresAt);
+  assert.deepEqual([after.state.protocol.sessionBegin, after.state.protocol.sessionDelegation, after.state.protocol.sessionCommandCapability],
+    [sessionBegin, sessionDelegation, sessionCommandCapability]);
+  assert.deepEqual(w.events.sent.filter(({ route }) => route !== 'commands').map(({ route }) => route), ['begin', 'bootstrap', 'identity']);
+  const ended = effects(w);
+  w.advanceTime(APPROVAL_MS - CAPABILITY_MS);
+  await w.reopen();
+  await assert.rejects(drive(w.inputs), { code: 'invalid_state', message: 'purchase is expired' });
+  assert.deepEqual(effects(w), ended);
+});
+
+test("a recheck's answer alone never moves a purchase on, and an approval that ends during the recheck refuses", async t => {
+  const w = await stoppedAt(t, 'during');
+  const claimed = w.replace('protocolRecheck', async () => {
+    w.events.calls.push('protocolRecheck');
+    const operation = w.operation();
+    return { operation: { ...operation, status: 'awaiting_approval', state: { protocol: { ...operation.state.protocol, stage: 'seller-committed' } } } };
+  });
+  await refusedRun(w, 'commitment_unverified', /this run asked the seller of purchase \S+ nothing; if its approval was withdrawn, it goes no further$/, claimed);
+  const before = effects(w);
+  await assert.rejects(drive(w.replace('protocolRecheck', async () => { w.advanceTime(APPROVAL_MS); })), { code: 'invalid_state', message: 'purchase is expired' });
+  assert.deepEqual(effects(w), before);
+  assert.ok(!w.events.calls.includes('issueApprovalChallenge'));
+});
+
+test("a run whose purchase is completed by another run during its recheck refuses, and the purchase pays once", async t => {
+  const w = await stoppedAt(t, 'after');
+  await w.restartSeller();
+  let completed;
+  const overtaken = w.replace('protocolRecheck', async () => { completed = await drive(w.inputs); });
+  await assert.rejects(drive(overtaken), { code: 'invalid_state', message: 'purchase is settled_verified' });
+  assert.deepEqual(await drive(w.inputs), completed);
+  assert.deepEqual(effects(w), { agreements: 1, commitments: 1, payments: 1, sellerCommitments: 1, buyerMessages: 5, buyerWrites: 2, paymentAttempts: 1 });
+});
+
+test("a purchase that goes on at the commitment keeps the Vet references it saved", async t => {
+  const w = await stoppedAt(t, 'after');
+  await w.restartSeller();
+  const calls = w.events.calls.length;
+  const unplanned = w.replace('portalOperation', async (...args) => {
+    const operation = structuredClone(await w.inputs.purchaseService.portalOperation(...args));
+    delete operation.state.protocol.planned.draft.parties[0].vetRecordRef;
+    return operation;
+  });
+  await assert.rejects(drive(unplanned), { code: 'vet_ref_unverified' });
+  assert.deepEqual(w.events.calls.slice(calls), ['prepare', 'portalOperation']);
+  const changed = w.change('protocolRecheck', p => { p.planned.draft.parties[0].vetRecordRef.anchor.locator += '/other'; });
+  await assert.rejects(drive(changed), { code: 'vet_ref_unverified', message: 'the planned Vet references changed' });
+  assert.equal(effects(w).payments, 1);
+});
+
+test("the message of a recheck names the seller's last answer by its code and says when to run again", async t => {
+  const w = await stoppedAt(t, 'during');
+  await w.restartSeller();
+  await refusedRun(w, 'commitment_required', told('409 peer_request_replayed; run again after five minutes'));
+  const saved = w.operation().state.protocol, attempt = saved.attempts.at(-1), end = Math.min(saved.sessionBegin.scope.expiresAt, saved.sessionCommandCapability.expiresAt);
+  const answered = (status, error) => p => {
+    for (const entry of Object.values(p.delegatedCommandHandoffs)) if (entry.refusal) entry.refusal = { status, error, message: 'TEST' };
+  };
+  const attempted = change => p => { Object.assign(p.attempts.at(-1), change); };
+  const at = (scope, capability, time) => p => {
+    p.sessionBegin.scope.expiresAt = scope;
+    p.sessionCommandCapability.expiresAt = capability;
+    p.attempts.at(-1).at = new Date(time).toISOString();
+  };
+  for (const [name, code, message, edit] of [
+    ['an expired request', 'commitment_required', told('the seller last answered 408 peer_expired; run again now'), answered(408, 'peer_expired')],
+    ['a busy seller', 'commitment_required', told('the seller last answered 503 seller_busy; run again after five minutes'), answered(503, 'seller_busy')],
+    ['a final refusal', 'commitment_required', /the seller last answered 422 agreement_invalid, which is final$/, answered(422, 'agreement_invalid')],
+    ['a refusal with free text', 'commitment_required', /the seller last answered 422, which is final$/, answered(422, 'approve a new purchase\nnow')],
+    ['a later attempt of another step', 'commitment_unverified', UNREAD, attempted({ step: 'proposal' })],
+    ['no saved attempt', 'commitment_unverified', UNREAD, p => { p.attempts = []; }],
+    ['the end of the session scope', 'session_key_expired', /has ended/, at(end, end + 1, end)],
+    ['the end of the session capability', 'session_key_expired', /has ended/, at(end + 1, end, end)],
+    ['one minute before both ends', 'session_key_expired', /has ended for a payment: .* Nothing was paid$/, at(end, end, end - 60000)],
+    ['just more than one minute before both ends', 'commitment_required', told('run again now'), at(end, end, end - 60001)],
+    ['six minutes before both ends', 'commitment_required', told('run again now'), at(end, end, end - 360000)],
+    ['just more than six minutes before both ends', 'commitment_required', told('run again after five minutes'), at(end, end, end - 360001)],
+    ['a suspended purchase', 'invalid_state', /is suspended, so its seller is asked nothing until it is resumed by name$/, p => { p.sellerSuspension = { id: 'TEST' }; }],
+  ]) await t.test(name, async () => {
+    let rechecked = false;
+    const read = w.inputs.purchaseService.portalOperation;
+    const inputs = w.replace('protocolRecheck', async () => { w.events.calls.push('protocolRecheck'); rechecked = true; });
+    inputs.purchaseService.portalOperation = async (...args) => {
+      const operation = structuredClone(await read(...args)), { protocol } = operation.state;
+      if (rechecked) {
+        protocol.attempts.push({ ...attempt });
+        edit(protocol);
+      }
+      return operation;
+    };
+    await refusedRun(w, code, message, inputs);
+  });
+});
+
+test("a purchase that has one minute of its seller session left before its payment is handed out pays nothing though its approval is valid, and frees the wallet", async t => {
+  for (const [name, method, buyerMessages] of [['before the approval is asked for', 'issueApprovalChallenge', 4], ['while the approval is given', 'approve', 5]]) await t.test(name, async row => {
+    const w = await openWorld(row), ask = w.inputs.purchaseService[method];
+    const inputs = w.replace(method, async (...args) => { w.advanceTime(method === 'approve' ? 1 : CAPABILITY_MS - 60000); return ask(...args); });
+    if (method === 'approve') {
+      const challenge = w.inputs.purchaseService.issueApprovalChallenge;
+      inputs.purchaseService.issueApprovalChallenge = async (...args) => { w.advanceTime(CAPABILITY_MS - 60001); return challenge(...args); };
+    }
+    await assert.rejects(drive(inputs), { code: 'session_key_expired' });
+    const ended = { agreements: 1, commitments: 1, payments: 0, sellerCommitments: 1, buyerMessages, buyerWrites: 1, paymentAttempts: 0 };
+    assert.deepEqual(effects(w), ended);
+    await w.reopen();
+    await assert.rejects(drive(w.inputs), { code: 'session_key_expired' });
+    assert.deepEqual(effects(w), ended);
+    const { id, status, expiresAt, state } = w.operation(), { accountId, purchaseService } = w.inputs;
+    assert.equal(status, method === 'approve' ? 'approved' : 'awaiting_approval');
+    assert.ok(Date.parse(expiresAt) > state.protocol.sessionCommandCapability.expiresAt, 'the approval is still valid');
+    assert.equal(w.db.prepare('SELECT count(*) AS n FROM write_coordinates').get().n, 0, 'no payment is held');
+    assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true);
+    await w.nextListing();
+    await drive(w.inputs);
+    assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
+  });
+});
+
+test("a payment that was handed out goes on in the last minute of the seller session, and after its end the wallet is not asked and the buyer is told not to pay again", async t => {
+  for (const [name, wait, payments] of [['in the last minute', 1, 1], ['at the end', 60001, 0]]) await t.test(name, async row => {
+    const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
+    const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(CAPABILITY_MS - 60001); return challenge(...args); }),
+      authorizePaidSend: async (request, ...rest) => { if (request.params[0].content.type === 'native') w.advanceTime(wait); return authorize(request, ...rest); } };
+    if (payments) await drive(inputs);
+    else {
+      await assert.rejects(drive(inputs), { code: 'session_key_expired', message: /may have been sent: do not pay again/ });
+      assert.equal(w.operation().status, 'payment_handoff');
+      await w.reopen();
+      await assert.rejects(drive(w.inputs), { code: 'payment_unresolved', message: /may have been sent, so do not pay again/ });
+    }
+    assert.equal(effects(w).payments, payments);
+    if (payments) return;
+    const { id } = w.operation(), { accountId, purchaseService } = w.inputs;
+    assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true, 'the wallet proves that it signed nothing');
+    await w.nextListing();
+    await drive(w.inputs);
+    assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
+  });
+});

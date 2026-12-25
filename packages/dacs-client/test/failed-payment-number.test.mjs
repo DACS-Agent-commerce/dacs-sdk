@@ -123,7 +123,11 @@ test('the source reads its payment back as failed when the node answers failed, 
     assert.equal((await readback()).disposition, 'pending', JSON.stringify(answer));
   }
   native.statusAnswer = { state: 'failed', blockNumber: PAID_BLOCK };
-  for (const change of [{ status: 'confirmed' }, { status: undefined }, { blockNumber: PAID_BLOCK + 1 }, { hash: OTHER }, { content: { ...body.content, amount: body.content.amount + 1 } }]) {
+  for (const change of [{ status: 'confirmed' }, { status: undefined }]) {
+    native.transaction = { ...body, ...change };
+    assert.equal((await readback()).disposition, 'pending', JSON.stringify(change));
+  }
+  for (const change of [{ blockNumber: PAID_BLOCK + 1 }, { hash: OTHER }, { content: { ...body.content, amount: body.content.amount + 1 } }]) {
     native.transaction = { ...body, ...change };
     await assert.rejects(readback(), { code: 'readback_unverified' }, JSON.stringify(change));
   }

@@ -266,9 +266,49 @@ test('with less than five minutes of the permission left nothing is planned or s
   await p.call('agreementSubmit', { agreementSignature });
   assert.deepEqual([stored().signatures.agreement, w.commandSends().length > sends], [agreementSignature, true]);
 });
+// Gives a seeded purchase the saved times of a seller session: its permission, its capability, and the approval it began under.
+const seedSession = (w, p, { permission = NOW + 1_800_000, session = NOW + 1_800_000 }) => {
+  const approvalSnapshot = { purchaseId: p.operationId, buyer: w.wallet.address, bindingDigest: '1'.repeat(64), originalDeadline: NOW + 1_800_000, currentDeadline: NOW + 1_800_000, expiresAt: NOW + 1_800_000, signedRev: null, approved: null };
+  w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json(?), '$.protocol.sessionCommandCapability', json(?), '$.protocol.sessionBegin', json(?)) WHERE id = ?`)
+    .run(...[{ payload: { expiresAt: permission } }, { expiresAt: session }, { scope: { expiresAt: session }, approvalSnapshot }].map((value) => JSON.stringify(value)), p.operationId);
+};
+test('no payment is approved or handed to the wallet from one minute before the seller session ends though its approval is still valid, and the purchase ends unpaid', async (t) => {
+  const TIME_RAN_OUT = 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.';
+  for (const left of [60_000, 1, 0]) for (const when of ['before the approval is asked for', 'after it was signed', 'while the handoff reads the chain', 'while the handoff reads the account number']) {
+    const why = `${left} ms left ${when}`;
+    const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-session-end'), request = { operationId: p.operationId, token: p.token }, end = NOW + 600_000;
+    seedSession(w, p, { session: end });
+    const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+    if (when === 'before the approval is asked for') {
+      w.clock = end - left;
+      await assert.rejects(ask(), { code: 'session_key_expired', message: TIME_RAN_OUT }, why);
+      assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
+    } else {
+      w.clock = end - 60_001;
+      const { challengeId, message } = await ask(), signature = w.wallet.signHex(message), value = w.chainNonce;
+      if (when === 'after it was signed') w.clock = end - left;
+      else if (when === 'while the handoff reads the account number') Object.defineProperty(w, 'chainNonce', { configurable: true, get() { w.clock = end - left; Object.defineProperty(w, 'chainNonce', { configurable: true, writable: true, value }); return value; } });
+      else standIns.commitments.get = (jobId) => { w.clock = end - left; delete standIns.commitments.get; return standIns.commitments.get(jobId); };
+      for (const refused of [await w.service.approve({ ...request, challengeId, signature }), await w.service.prepareHandoff(request)]) {
+        assert.deepEqual([refused.refused, refused.refusal, refused.payload, w.operation(p).status], ['session_key_expired', TIME_RAN_OUT, null, 'approved'], why);
+      }
+    }
+    assert.deepEqual([w.coordinates.get(p.operationId), w.sends()], [null, 0], why);
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true, why);
+    await w.handOff('TEST-after-session-end');
+  }
+});
+test('with more than a minute of the seller session left a payment is approved and handed to the wallet', async (t) => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-session-open'), request = { operationId: p.operationId, token: p.token }, end = NOW + 600_000;
+  seedSession(w, p, { session: end });
+  w.clock = end - 60_001;
+  const { challengeId, message } = await w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+  const { refused, payload } = await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) });
+  assert.deepEqual([refused, payload.content.nonce], [undefined, NUMBER]);
+});
 test('with less than five minutes of the permission left no payment is approved or handed to the wallet, and with five minutes it is', async (t) => {
   const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-expiring'), request = { operationId: p.operationId, token: p.token };
-  const leave = (ms) => w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')), state = json_set(state, '$.protocol.sessionDelegation', json_object('payload', json_object('expiresAt', ?))) WHERE id = ?`).run(NOW + ms, p.operationId);
+  const leave = (ms) => seedSession(w, p, { permission: NOW + ms });
   const ask = () => w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
   leave(MARGIN_MS - 1);
   await assert.rejects(ask(), expiring);

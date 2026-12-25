@@ -4,12 +4,13 @@
 // package entries. `composeTestnetBuyer` builds the active purchase; `createInRunPassiveReadback` reuses that live
 // composition's passive-only service; `openBuyerReadback` opens the retained purchase through a new passive-only service. The helpers read and write only the run's state directory and the enrollment file;
 // the composition makes the network reads its SDK constructors make.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { canonicalize, parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
+import { canonicalize, parseDemosAgentClaimReference, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
 import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
   createDirectoryClient, createListingVerifier, createLocalPurchaseAccount, createNativeDemDeliveryCapability, createNativePaymentEvidenceConsumer,
@@ -319,6 +320,58 @@ const isPlainObject = (value) => value !== null && typeof value === 'object' && 
 const isCanonicalIso = (value) => typeof value === 'string' && !Number.isNaN(Date.parse(value)) && new Date(Date.parse(value)).toISOString() === value;
 const freezeAnswer = (value) => { if (value !== null && typeof value === 'object') Object.values(value).forEach(freezeAnswer); return Object.freeze(value); };
 
+function parseSavedIso(value) {
+  const ms = Date.parse(value);
+  return typeof value === 'string' && Number.isSafeInteger(ms) && new Date(ms).toISOString() === value ? ms : null;
+}
+
+// Checks synchronously before a payment signature that the purchase's saved payment time and seller session are still open.
+function createPaymentWindowCheck({ db, now }) {
+  const select = db.prepare(`SELECT o.terms, o.state, o.expires_at FROM write_coordinates w
+    JOIN operations o ON o.id = w.operation_id
+    WHERE w.kind = 'dem-transfer' AND w.payload_hash = ? AND o.kind = 'purchase' LIMIT 2`);
+  const unreadable = (message, cause) => refusal('approval_unreadable', message, cause === undefined ? undefined : { cause });
+  return function assertPaymentWindowOpen(payload) {
+    let rows, terms, state;
+    try { rows = select.all(sha256Hex(canonicalize(payload))); } catch (cause) { throw unreadable('the purchase for this payment could not be read; nothing was signed', cause); }
+    if (rows.length !== 1) throw unreadable('the purchase for this payment could not be read; nothing was signed');
+    try { terms = JSON.parse(rows[0].terms); state = JSON.parse(rows[0].state); } catch (cause) { throw unreadable('the saved purchase state is malformed; nothing was signed', cause); }
+    if (!isPlainObject(terms) || !isPlainObject(state)) throw unreadable('the saved purchase state is malformed; nothing was signed');
+    const currentDeadline = parseSavedIso(rows[0].expires_at), originalDeadline = parseSavedIso(terms.approvalExpiresAt);
+    if (currentDeadline === null || originalDeadline === null) throw unreadable('the saved payment time is missing or malformed; nothing was signed');
+    const protocol = isPlainObject(state.protocol) ? state.protocol : null;
+    if (state.protocol !== undefined && protocol === null) throw unreadable('the saved protocol state is malformed; nothing was signed');
+    const paymentLimits = [currentDeadline, originalDeadline];
+    const snapshot = protocol?.sessionBegin?.approvalSnapshot;
+    if (snapshot !== undefined) {
+      if (!isPlainObject(snapshot) || ![snapshot.originalDeadline, snapshot.currentDeadline, snapshot.expiresAt].every(isEpoch)) {
+        throw unreadable('the saved approval snapshot time is malformed; nothing was signed');
+      }
+      paymentLimits.push(snapshot.originalDeadline, snapshot.currentDeadline);
+    }
+    if (protocol?.agreement !== undefined) {
+      const termsDeadline = protocol.agreement?.terms?.deadline, artifactDeadline = protocol.agreement?.artifact?.terms?.deadline;
+      if (!isPlainObject(protocol.agreement) || !isEpoch(termsDeadline) || !isEpoch(artifactDeadline)) {
+        throw unreadable('the saved Agreement deadline is missing or malformed; nothing was signed');
+      }
+      paymentLimits.push(termsDeadline, artifactDeadline);
+    }
+    const delegated = Boolean(terms.protocol?.sellerTransport?.delegation)
+      || protocol?.sessionBegin !== undefined || protocol?.sessionDelegation !== undefined || protocol?.sessionCommandCapability !== undefined;
+    let sessionLimit = null;
+    if (delegated) {
+      const limits = [protocol?.sessionBegin?.scope?.expiresAt, protocol?.sessionDelegation?.payload?.expiresAt, protocol?.sessionCommandCapability?.expiresAt];
+      if (snapshot !== undefined) limits.push(snapshot.expiresAt);
+      if (!limits.every(isEpoch)) throw unreadable('the saved seller session time is missing or malformed; nothing was signed');
+      sessionLimit = Math.min(...limits);
+    }
+    const time = typeof now === 'function' ? now() : NaN;
+    if (!isEpoch(time)) throw unreadable('the clock time is unavailable; nothing was signed');
+    if (time >= Math.min(...paymentLimits)) throw refusal('payment_window_elapsed', 'the purchase payment time is over; nothing was signed');
+    if (sessionLimit !== null && time >= sessionLimit) throw refusal('session_key_expired', 'the seller session is over; nothing was signed');
+  };
+}
+
 /**
  * deliverySourceOptions(options) copies the four approved Node2 source settings out of a frozen plain object:
  * `fallback`, `blockZeroErrorEnvelope`, `blockOneLayout` and `reviewedBlockTwoHash`. Returns a new frozen object with
@@ -448,7 +501,15 @@ export async function composeTestnetBuyer(options) {
         throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
       }
     } });
-    const paidFactory = createPaidApprovedWalletFactory({ approval, session: composition, owner, binding, ceilingOs: feeCeilingOs, now });
+    const paymentScope = new AsyncLocalStorage();
+    const assertPaymentWindowOpen = createPaymentWindowCheck({ db, now });
+    const paymentSession = Object.freeze({ ...composition, effectPass(passOptions) {
+      const payload = paymentScope.getStore();
+      if (!payload || !Array.isArray(passOptions?.synchronousChecks)) return composition.effectPass(passOptions);
+      const check = ({ phase }) => { if (phase === 'sign') assertPaymentWindowOpen(payload); };
+      return composition.effectPass({ ...passOptions, synchronousChecks: [...passOptions.synchronousChecks, check] });
+    } });
+    const paidFactory = createPaidApprovedWalletFactory({ approval, session: paymentSession, owner, binding, ceilingOs: feeCeilingOs, now });
     const receiptFeeCeilings = Object.freeze({ payFeeCeilingOs: feeCeilingOs, anchorFeeCeilingOs: feeCeilingOs });
     const purposes = { APPROVE_PURCHASE: purchasePolicy.purpose };
     const config = { demAmountEncoding: 'os-string', publicOrigin: purchasePolicy.origin };
@@ -459,8 +520,15 @@ export async function composeTestnetBuyer(options) {
         nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
     const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
+    const innerWallet = paidFactory();
+    const wallet = Object.freeze({ ...innerWallet, request(call, callOptions) {
+      if (call?.method === 'sendTransaction' && call?.params?.[0]?.content?.type === 'native') {
+        return paymentScope.run(call.params[0], () => innerWallet.request(call, callOptions));
+      }
+      return innerWallet.request(call, callOptions);
+    } });
     return Object.freeze({
-      service, protocol, verifier, wallet: paidFactory(), binding, accountId, walletAddress,
+      service, protocol, verifier, wallet, binding, accountId, walletAddress,
       registerVerifiedSeller: binder.registerVerifiedSeller,
       soleRetainedPurchase: () => soleRetainedPurchase({ db, ops }),
       readTransactionFees: () => {

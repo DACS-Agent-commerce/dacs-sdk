@@ -27,7 +27,7 @@ import { provenUsedNumberContent } from './used-number-proof.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
-import { decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
@@ -97,12 +97,17 @@ const PASSIVE_TRANSFER_TIMEOUT_MS = 10_000;
 // `maxBytes` (readRpc) can only lower it. The binder accepts a read up to a minute old.
 const SOURCE_READ_MAX_BYTES = 4 * 1024 * 1024;
 const IDENTITY_MAX_AGE_MS = 60000;
-const verifiedInclusion = (status) => (activeRig()
-  ? committedRigInclusion(status, status?.blockNumber)
-  : status?.state === 'included' && Number.isSafeInteger(status.blockNumber));
-// The node's own answer for a transaction that a block took and that failed there. Under a network profile the block's result must be committed.
-const failedInBlock = (status) => status?.state === 'failed' && validInclusionHeight(status.blockNumber) && (!activeRig()
-  || (status.resultCommittedInBlock === status.blockNumber + 1 && Number.isSafeInteger(status.checkedThroughBlock) && status.checkedThroughBlock > status.blockNumber));
+// A status counts as included once its block's result is recorded (or when the node does not report that field).
+const verifiedInclusion = (status) => {
+  const inclusion = decodeDemosCommittedInclusion(status);
+  return inclusion?.state === 'committed' && (!activeRig() || committedRigInclusion(status, inclusion.blockNumber));
+};
+// A `failed` status without extra fields, or with committed inclusion fields for its block.
+const verifiedFailure = (status) => status !== null && typeof status === 'object' && !Array.isArray(status)
+  && status.state === 'failed'
+  && (Object.keys(status).length === 1 || verifiedInclusion({ ...status, state: 'included' }));
+// The node's own answer for a transaction that a block took and that failed there. That block is judged as one that includes it.
+const failedInBlock = (status) => status?.state === 'failed' && verifiedInclusion({ ...status, state: 'included' });
 function checkedRead(body, answer) {
   if (!activeRig() || body?.method !== 'nodeCall') return answer;
   const message = body.params?.[0]?.message;
@@ -1293,7 +1298,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(['included','failed'].includes(status?.state)) {
       const tx=await node('getTxByHash',{hash});
       if(tx?.status==='confirmed') fail('readback_unverified','the node shows a released storage write as confirmed');
-      over=tx?.status==='failed' && (!activeRig() || status.state==='failed' || verifiedInclusion(status)) && (await failedStorageWrite(hash,r,binding,status,tx)).disposition==='failed';
+      over=tx?.status==='failed' && (verifiedFailure(status) || verifiedInclusion(status)) && (await failedStorageWrite(hash,r,binding,status,tx)).disposition==='failed';
     }
     if(!over) return {disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,true)};
     if(latest?.hash===hash && latest.stage!=='failed') await retain(lane(address),r);
@@ -1331,6 +1336,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return failedInBlock(again) && again.blockNumber===status.blockNumber && tx?.hash===r.hash && tx.status==='failed' && tx.blockNumber===status.blockNumber
       && await nativeExecutionMatches(tx,r.signedTransaction,r.hash);
   }
+  // Whether the node's confirmed block lists `hash`; an unread block does not.
+  const listedInBlock=async(hash,blockNumber)=>includedInBlock(await node('getBlockByNumber',{blockNumber}).catch(()=>null),hash,blockNumber);
   // Ends the native payment `r`, which failed in the block of `status`, or keeps it held. `fence` is the number saved at the handoff and `numberUsed`
   // the highest one a check read before, if any was above it. It ends while the number is unchanged, or when it is exactly this payment's own and
   // the failure is proven to have used it. A number read as used here is in the answer, or on the error, as `usedNonce`.
@@ -1339,7 +1346,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     try {
       const highest=Math.max(nonce,numberUsed ?? nonce),free=!(await otherSignedWrite(address,r));
       const usedByFailure=free && nonce>fence && highest===r.nonce && await failureUsedNumber(r,status);
-      if(!free || !(usedByFailure || highest===fence))return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,...used};
+      if(!free || !(usedByFailure || highest===fence)){
+        if(!(await listedInBlock(hash,status.blockNumber)))return {disposition:'pending',hash,nonce:r.nonce,noResend:true,...used};
+        return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false,...used};
+      }
       const block=await node('getBlockByNumber',{blockNumber:status.blockNumber});
       if(!includedInBlock(block,hash,status.blockNumber))fail('readback_unverified','the failed native transfer is absent from its confirmed block');
       // Retain the failed intent forever (no resend). Release only this current lane after the bound reads prove that no other write used the nonce.
@@ -1413,14 +1423,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const status=await readStatus(hash);
         if(released) return releasedStorageWrite(address,hash,r,binding,status,latest);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
-        if (storageWrite && status?.state==='failed') {
+        if (storageWrite && verifiedFailure(status)) {
           const tx=await node('getTxByHash',{hash});
           if(tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
         }
-        const failedPayment=agreement && r.signedTransaction.content.type==='native' && failedInBlock(status);
-        if (!verifiedInclusion(status) && !failedPayment) {
+        // A native payment that the node calls failed in a named block is judged by its body and that block, as one it calls included is.
+        const failedTransfer=agreement && r.signedTransaction.content.type==='native' && failedInBlock(status);
+        if (!verifiedInclusion(status) && !failedTransfer) {
           // A broadcast withheld at its last check was never sent: it is finished, and an interrupted lane write is repaired.
-          if (!withheldBroadcast(r)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,Boolean(kept)) };
+          // One that the node shows in a block was sent all the same, so it waits for the result.
+          if (!withheldBroadcast(r) || ['included','failed'].includes(status?.state)) return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,Boolean(kept)) };
           if (latest?.hash === hash && latest.stage !== 'failed') await retain(lane(address),r);
           return { disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true };
         }
@@ -1429,15 +1441,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const reused=cached && writeProof && canonicalize(writeProof)===canonicalize({disposition:'included',receipt:cached.receipt,noResend:true}) && sameContext(cached.context,await context()) && cached.signed===JSON.stringify(r.signedTransaction) && cached.receipt.blockNumber===status.blockNumber;
         const tx=reused?null:await node('getTxByHash',{hash});
         if(storageWrite && tx?.status==='failed') return failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
+        if(failedTransfer && tx?.status!=='failed') return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
           if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
           if(failedNonceFence!==undefined){
             if(!Number.isSafeInteger(failedNonceFence) || failedNonceFence<0 || r.nonce!==failedNonceFence+1)fail('invalid_params','the failed transfer must match the saved nonce fence');
             return releaseFailedPayment({ address,r,status,binding,latest,fence:failedNonceFence,numberUsed });
+          } else if(!(await listedInBlock(hash,status.blockNumber))) {
+            return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
           }
           return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:r.stage==='failed'};
         }
-        if(failedPayment)fail('readback_unverified','the node calls the retained native transfer failed, and its body does not');
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
         const observed={ ...r,stage:'observed',receipt,networkBinding:binding };

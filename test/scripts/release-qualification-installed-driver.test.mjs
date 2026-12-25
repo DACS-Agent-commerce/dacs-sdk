@@ -166,8 +166,8 @@ caseTest("an installed buyer verifies delivery against the signed seller and app
     assert.ok(JSON.stringify(record).includes("public-chain-read"));
   }
   for (const missing of ["agreement", "payment"]) {
-    const edits = missing === "agreement" ? [["paidView(session.walletFactory(options))", "session.walletFactory(options)"]]
-      : [["paidView(session.wallet)", "session.wallet"]];
+    const edits = missing === "agreement" ? [["paidView(session.walletFactory(options), false)", "session.walletFactory(options)"]]
+      : [["paidView(session.wallet, true)", "session.wallet"]];
     const copy = await setup(t, { edits });
     assert.equal((await copy.run()).exitCode, 1);
     assert.equal(copy.checkpoint().payments, 0);
@@ -891,4 +891,64 @@ caseTest("a host stop during the payment report preserves the suspension and nev
   assert.equal(next.lines[0].operationId, id);
   assert.deepEqual((await w.operation()).state.protocol.sellerSuspension, state.protocol.sellerSuspension);
   assert.equal(w.checkpoint().payments, 1);
+});
+
+caseTest("after a restart before payment, a payment check refuses expired or malformed saved times before signing and signs when in time", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  for (const [label, mode, expectedCode] of [
+    ["in-time control after restart", "control", null],
+    ["saved payment time elapsed after restart", "expired", "payment_window_elapsed"],
+    ["saved seller session ended after restart", "session-expired", "session_key_expired"],
+    ["malformed saved time after restart", "malformed", "approval_unreadable"],
+  ]) {
+    await t.test(label, async t => {
+      let phase = "first";
+      let w;
+      w = await setup(t, { answer: request => {
+        if (phase === "first" && request.method === "sign" && String(request.message ?? "").includes("purpose: approve-purchase")) {
+          return false;
+        }
+        if (phase === "second" && paid(request) && request.content?.action === "native DEM transfer" && mode !== "control") {
+          const db = new DatabaseSync(join(w.store, "purchases.sqlite"));
+          try {
+            const row = db.prepare("SELECT id, terms, state, expires_at FROM operations WHERE kind = 'purchase'").get();
+            const terms = JSON.parse(row.terms), state = JSON.parse(row.state);
+            let expiresAt = row.expires_at;
+            if (mode === "expired") {
+              expiresAt = new Date(Date.now() - 1000).toISOString();
+              terms.approvalExpiresAt = expiresAt;
+            } else if (mode === "session-expired") {
+              state.protocol.sessionCommandCapability.expiresAt = Date.now() - 1000;
+            } else if (mode === "malformed") {
+              expiresAt = "not-a-date";
+            }
+            db.prepare("UPDATE operations SET terms = ?, state = ?, expires_at = ? WHERE id = ?")
+              .run(JSON.stringify(terms), JSON.stringify(state), expiresAt, row.id);
+          } finally { db.close(); }
+        }
+        return true;
+      } });
+      const first = await w.run();
+      assert.equal(first.exitCode, 1);
+      assert.equal(w.checkpoint().agreements, 1);
+      assert.equal(w.checkpoint().payments, 0);
+      assert.equal((await w.operation()).status, "awaiting_approval");
+      phase = "second";
+      const second = await w.run({}, first);
+      if (expectedCode === null) {
+        await completed(second);
+        assert.equal(w.checkpoint().payments, 1);
+      } else {
+        refusal(second, "payment_unresolved");
+        assert.equal(w.checkpoint().payments, 0);
+        assert.equal(w.checkpoint().appliedPayments, 0);
+        const op = await w.operation();
+        assert.equal(op.status, "payment_handoff");
+        const events = await w.query("SELECT type, data FROM operation_events WHERE operation_id = '" + op.id + "' ORDER BY seq");
+        const notIssued = events.find(row => row.type === "handoff_not_issued");
+        assert.ok(notIssued, JSON.stringify(events));
+        assert.equal(JSON.parse(notIssued.data).code, expectedCode);
+      }
+    });
+  }
 });
