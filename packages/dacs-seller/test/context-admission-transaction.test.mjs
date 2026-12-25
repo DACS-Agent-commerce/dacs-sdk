@@ -1768,9 +1768,12 @@ test('R06 per-job retirement leaves another settled holder active', async t => {
 
 // Exercise the claiming boundaries against the same fresh-store contract.
 const PROPOSALS = '/dacs/v1/agreements/proposals';
+// Two buyers with an open challenge for one job: the ledger issues the first, and the second is inserted beside it.
 const claimPair = w => {
-  const issued = [BUYER, OTHER].map(buyer => w.store.challenges.issue({ jobId: job(0x11), buyer }, hash('challenge-scope')));
-  return [w.prepare(0x11, BUYER, { issued: issued[0] }), w.prepare(0x11, OTHER, { issued: issued[1] })];
+  const first = w.store.challenges.issue({ jobId: job(0x11), buyer: BUYER }, hash('challenge-scope')), second = { sessionNonce: hash('second challenge') };
+  w.db.prepare(`INSERT INTO kit_challenges (nonce, jobId, buyer, challengeScopeHash, issuedAt, expiresAt, state)
+    SELECT ?, jobId, ?, challengeScopeHash, issuedAt, expiresAt, state FROM kit_challenges WHERE nonce = ?`).run(second.sessionNonce, OTHER, first.sessionNonce);
+  return [w.prepare(0x11, BUYER, { issued: first }), w.prepare(0x11, OTHER, { issued: second })];
 };
 const claimAt = (w, boundary, input, buyer = input.buyer) => {
   if (boundary === 'admission') return w.admission.begin(input);

@@ -434,23 +434,23 @@ test('the private key handle signs and seals only for a live row under the curre
 
   // Inside the challenge ledger's own issue transaction, on the same connection, the outer reads see its uncommitted writes.
   const challenges = () => internals.db.prepare('SELECT COUNT(*) AS count FROM kit_challenges').get().count;
-  const issue = (scopeHash, assertStillLive) => world.store.challenges.issue({ jobId: jobA, buyer: buyer.claim }, scopeHash, { assertStillLive });
+  const issue = (jobId, scopeHash, assertStillLive) => world.store.challenges.issue({ jobId, buyer: buyer.claim }, scopeHash, { assertStillLive });
   const [hashA, hashB] = [sha256Hex('TEST scope A'), sha256Hex('TEST scope B')];
   let seenInside = null;
-  const issued = issue(hashA, () => { seenInside = { inTransaction: internals.db.inTransaction, session: internals.readSession(jobA) }; internals.assertLease(hostLease); });
+  const issued = issue(jobA, hashA, () => { seenInside = { inTransaction: internals.db.inTransaction, session: internals.readSession(jobA) }; internals.assertLease(hostLease); });
   assert.deepEqual(Object.keys(issued).sort(), ['expiresAt', 'sessionNonce']);
   assert.deepEqual(seenInside, { inTransaction: true, session: sessions.state(jobA) });
   assert.equal(challenges(), 1);
-  assert.throws(() => issue(hashB, () => {
+  assert.throws(() => issue(jobB, hashB, () => {
     internals.db.prepare('UPDATE seller_delegated_keys SET revision = revision + 1 WHERE jobId = ?').run(jobA);
     assert.equal(internals.readSession(jobA).revision, 2);
     throw new Error('TEST hook refuses');
   }), /TEST hook refuses/);
   assert.equal(internals.readSession(jobA).revision, 1);
-  assert.throws(() => issue(hashB, () => internals.assertLease(Object.freeze({ assertCurrent() {} }))), stoppedRefusal);
+  assert.throws(() => issue(jobB, hashB, () => internals.assertLease(Object.freeze({ assertCurrent() {} }))), stoppedRefusal);
   assert.equal(internals.db.inTransaction, false);
   assert.equal(challenges(), 1);
-  issue(hashB, () => internals.assertLease(hostLease));
+  issue(jobB, hashB, () => internals.assertLease(hostLease));
   assert.equal(challenges(), 2);
 
   // The signer: exactly the request's signing bytes, under the row's own claim.

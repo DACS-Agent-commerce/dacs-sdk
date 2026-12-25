@@ -125,12 +125,8 @@ const CONTINUED_STATES = Object.freeze(['attempted', 'accepted']);
 const onContextPath = (input) => input.path === 'context';
 const isContinuation = (row, input) => input.path === 'proposal' && CONTINUED_STATES.includes(row.state);
 
-// K1 attempt step 7 on an `issued` row: the code the first attempt fails with, or null when it may validate.
-function firstAttemptRefusal(row, input, time) {
-  if (!onContextPath(input) || !isRowParty(row, input)) return 'context_challenge_mismatch';
-  if (time >= row.expiresAt) return 'context_challenge_expired';
-  return input.presentationHash === null ? 'context_challenge_attempt_invalid' : null;
-}
+// Whether a later challenge replaced `row`: one issued at or after its end. `jobRows` are the job's rows in the order they were issued.
+const isReplaced = (jobRows, row) => jobRows.slice(jobRows.findIndex(({ nonce }) => nonce === row.nonce) + 1).some(({ issuedAt }) => issuedAt >= row.expiresAt);
 
 function continuation(row) {
   return acceptedIsComplete(row.accepted, row) ? Object.freeze({ kind: 'continuation', accepted: row.accepted }) : refused('session_admission_unavailable', 503);
@@ -144,8 +140,10 @@ const REPLAY_ANSWERS = Object.freeze({
 });
 
 // A row past `issued` answers only its own party presenting the stored presentation hash, on the context path or its one continuation;
-// anyone else, any other path, or a state with no answer, finds it consumed.
+// anyone else, any other path, or a state with no answer, finds it consumed. The presentation a row was refused for as a mismatch gets
+// that refusal again, whoever sends it and on either path.
 function replayAnswer(row, input) {
+  if (row.failure?.code === 'context_challenge_mismatch' && input.presentationHash === row.presentationHash) return refused('context_challenge_mismatch');
   const matched = isRowParty(row, input) && (onContextPath(input) || isContinuation(row, input))
     && input.presentationHash === row.presentationHash && Object.hasOwn(REPLAY_ANSWERS, row.state);
   return matched ? REPLAY_ANSWERS[row.state](row) : refused('context_challenge_consumed');
@@ -160,19 +158,26 @@ function replayAnswer(row, input) {
  * `admissionCounts({ jobId })` returns `{ contextRecords, starts, buyerStarts(buyer) }`
  * over durable rows (`jobId` is the job being issued for, so a count may leave out a record that job already holds). `ready()` and `stopped()` are synchronous booleans; anything else fails closed.
  * `stopped()` is read again inside the issue and attempt transactions, before any write.
+ * A job's challenges follow each other: one is replaced by the next, which is issued at or after its end. The newest decides for the job.
  * Entries: `issue(request, challengeScopeHash, authorization)` returns
  * `{ sessionNonce, expiresAt }` or throws SellerTransportError (a guard refusal keeps its own class);
  * `authorization.assertStillLive()` is the route's final synchronous request and delegation expiry check;
- * it, the guard and the stop check also run before a reused live nonce is returned.
+ * it, the guard and the stop check also run before a reused live nonce is returned. While a challenge is open, its buyer gets it again for
+ * the same scope and any other request is refused `context_challenge_mismatch`. Once it has expired only its own buyer may replace it, with
+ * a scope the job has not used; a used one is refused `context_challenge_expired`. An answered newest challenge closes the job.
  * `attempt(input)` returns `{ kind: 'validate', owner }`, `{ kind: 'continuation', accepted }` or
  * `{ kind: 'refused', code, status, cause? }`. The row's party is its job, scope (absent counts as null) and
  * canonical buyer, with the presentation hash it stored. A row's path is `context`, plus one continuation: the row
  * read on `proposal`, only while `attempted` or once `accepted`, so the proposal continues the context step's acceptance.
  * An `accepted`, `attempted` or `failed` row answers its continuation, `context_attempt_pending` or
  * `context_challenge_failed` with the stored cause only to its party on one of its paths;
- * anyone else, or any other path or state, gets `context_challenge_consumed` and nothing is written. A first attempt by anyone but the
- * party fails the row as `context_challenge_mismatch`, except a first attempt on `proposal`, which is refused
- * unchanged. Throws if the row changed under the lock. `accept` and `recordFailed` return whether the row was
+ * anyone else, or any other path or state, gets `context_challenge_consumed` and nothing is written. A nonce of another job
+ * is `context_challenge_mismatch` in every state, with nothing written. The first attempt uses the row up, also when it is refused: by anyone
+ * but the party or on `proposal` as `context_challenge_mismatch`, which the same presentation then gets again; after the job ended as
+ * `context_job_closed`; by a seller that is not ready, stopped or without a usable clock with that code; late, or on a replaced row whatever
+ * the clock says, as `context_challenge_expired`. A refusal or a failed validation also closes the challenges the row replaced as
+ * `context_job_closed`, and an ended job every unfinished one; on a replaced row it closes that row alone.
+ * Throws if the row changed under the lock. `accept` and `recordFailed` return whether the row was
  * `attempted` by that owner and changed; their `Within` forms need an open transaction and open none.
  * `accept` stores only the canonical bytes of the presentation the row was attempted with (its stored hash, its nonce
  * and its canonical buyer) and refuses any other record as `context_challenge_attempt_invalid`; a stored record
@@ -238,7 +243,7 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
   // Only an exact terminal state answers true. The store's observation adapter owns the session read.
   // Errors from the adapter and its cleanup barrier propagate.
   const isTerminal = (jobId) => TERMINAL_CONTEXT_STATES.has(sessionState({ jobId }));
-  // Reclamation keeps rows when the session source is unavailable; observer failures still propagate.
+  // Reclamation keeps rows, and an attempt may validate, when the session source is unavailable; observer failures still propagate.
   function isKnownTerminal(jobId) {
     try { return isTerminal(jobId); }
     catch (error) {
@@ -255,6 +260,8 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     const row = isHash(nonce) ? one('SELECT * FROM kit_challenges WHERE nonce = ?', nonce) : undefined;
     return row ? deepFreeze(decodedRow(row)) : null;
   }
+
+  const rowsOfJob = (jobId) => all('SELECT * FROM kit_challenges WHERE jobId = ? ORDER BY rowid', jobId);
 
   function archived(nonce) {
     return isHash(nonce) ? parseColumn(one('SELECT value FROM kit_accepted_challenges WHERE nonce = ?', nonce)?.value ?? null) : null;
@@ -326,14 +333,26 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     requireSynchronous(authorization.assertStillLive(), 'assertStillLive');
   }
 
+  // Only the buyer of the job's newest challenge replaces it, once it has expired and with a scope the job has not used.
+  function assertReplaceable(jobRows, buyer, challengeScopeHash, time) {
+    const newest = jobRows.at(-1);
+    if (newest === undefined) return;
+    if (!sameCanonicalClaimIdentity(newest.buyer, buyer)) fail('context_challenge_mismatch');
+    if (jobRows.some((row) => row.challengeScopeHash === challengeScopeHash)) fail('context_challenge_expired');
+    if (newest.expiresAt > time) fail('context_challenge_mismatch');
+  }
+
   // K1 steps 7-17, inside the transaction: every refusal is decided before the first write.
   function issueInTransaction({ jobId, buyer }, challengeScopeHash, authorization, time) {
     if (isTerminal(jobId)) fail('context_session_terminal');
-    const jobRows = all('SELECT * FROM kit_challenges WHERE jobId = ?', jobId);
-    if (jobRows.some((row) => row.state !== 'issued')) fail('context_job_closed');
-    const live = jobRows.find((row) => row.expiresAt > time && row.challengeScopeHash === challengeScopeHash && sameCanonicalClaimIdentity(row.buyer, buyer));
+    const jobRows = rowsOfJob(jobId);
+    // The newest row decides: a failed row that was replaced leaves the job open. A row in validation or accepted always closes it.
+    if (jobRows.at(-1)?.state === 'failed' || jobRows.some((row) => CONTINUED_STATES.includes(row.state))) fail('context_job_closed');
+    const live = jobRows.find((row) => row.state === 'issued' && row.expiresAt > time && row.challengeScopeHash === challengeScopeHash
+      && sameCanonicalClaimIdentity(row.buyer, buyer) && !isReplaced(jobRows, row));
     let reclaimed = [];
     if (!live) {
+      assertReplaceable(jobRows, buyer, challengeScopeHash, time);
       enforceIssuanceLimits(buyer, jobRows.length, time);
       reclaimed = planReclamation(time);
       enforceAdmissionLimits(buyer, jobId);
@@ -373,20 +392,39 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     if (run(sql, ...args) !== 1) throw new Error('the challenge row changed under the ledger lock');
   }
 
-  // K1 attempt steps 1-7; the order of these answers is the contract.
-  function attemptInTransaction(input, time) {
-    const row = retained(input.nonce);
-    if (row === null) return refused('context_challenge_mismatch');
-    if (row.state !== 'issued') return replayAnswer(row, input);
+  // Closes unfinished rows of a job that takes no further answer; a closed validation loses its owner, so it can record nothing.
+  function closeWithin(rows, at) {
+    const failure = JSON.stringify({ code: 'context_job_closed', status: 409, at });
+    for (const { nonce, state } of rows) changeOne("UPDATE kit_challenges SET state = 'failed', owner = NULL, failure = ? WHERE nonce = ? AND state = ?", failure, nonce, state);
+  }
+  const unansweredReplaced = (jobRows) => jobRows.filter((row) => row.state === 'issued' && isReplaced(jobRows, row));
+
+  // K1 attempt step 7 on an `issued` row: the refusal the first attempt uses it up with, or null when it may validate. The order is
+  // the contract: a stranger learns nothing about the job. Readiness and the stop are read again here, inside the transaction.
+  function firstAttemptRefusal(row, input, time, replaced) {
+    if (!onContextPath(input) || !isRowParty(row, input)) return refused('context_challenge_mismatch');
+    if (isKnownTerminal(row.jobId)) return refused('context_job_closed');
     if (ready() !== true) return refused('seller_not_ready', 503);
-    // The stop is read again here, inside the transaction, so a stop that appeared after the route's check writes nothing.
     if (stopped() !== false) return refused('seller_stopped', 503);
-    if (input.path === 'proposal') return refused('context_challenge_mismatch');
-    const code = firstAttemptRefusal(row, input, time);
-    if (code !== null) {
+    if (!isUint(time)) return refused('peer_clock_invalid', 503);
+    if (replaced || time >= row.expiresAt) return refused('context_challenge_expired');
+    return input.presentationHash === null ? refused('context_challenge_attempt_invalid') : null;
+  }
+
+  // K1 attempt steps 1-7; the order of these answers is the contract.
+  function attemptInTransaction(input) {
+    const row = retained(input.nonce);
+    if (row === null || row.jobId !== input.jobId) return refused('context_challenge_mismatch');
+    if (row.state !== 'issued') return replayAnswer(row, input);
+    const time = now(), jobRows = rowsOfJob(row.jobId), replaced = isReplaced(jobRows, row);
+    const refusal = firstAttemptRefusal(row, input, time, replaced);
+    if (refusal !== null) {
+      const { code, status } = refusal, at = isUint(time) ? time : null;
       changeOne("UPDATE kit_challenges SET state = 'failed', presentationHash = ?, attemptedAt = ?, failure = ? WHERE nonce = ? AND state = 'issued'",
-        input.presentationHash, time, JSON.stringify({ code, status: 409, at: time }), row.nonce);
-      return refused(code);
+        input.presentationHash, at, JSON.stringify({ code, status, at }), row.nonce);
+      if (code === 'context_job_closed') closeWithin(jobRows.filter(({ nonce, state }) => nonce !== row.nonce && ['issued', 'attempted'].includes(state)), at);
+      else if (!replaced) closeWithin(unansweredReplaced(jobRows), at);
+      return refusal;
     }
     const owner = Object.freeze({ generation, attemptId: randomUUID() });
     changeOne("UPDATE kit_challenges SET state = 'attempted', presentationHash = ?, owner = ?, attemptedAt = ? WHERE nonce = ? AND state = 'issued'",
@@ -397,8 +435,7 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
   function attempt(input) {
     if (!isRecord(input) || (input.path !== 'context' && input.path !== 'proposal')) throw new TypeError('attempt needs an input naming its path, context or proposal');
     const normalised = normaliseAttempt(input);
-    readClock();
-    return transaction(() => attemptInTransaction(normalised, readClock()));
+    return transaction(() => attemptInTransaction(normalised));
   }
 
   // The row this exact attempt owns, or null: only this generation's owner can ever advance a validation.
@@ -433,8 +470,11 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     if (typeof code !== 'string' || code === '' || !Number.isInteger(status) || status < 400 || status > 599) fail('context_challenge_attempt_invalid');
     const row = ownedAttempt(owner, nonce);
     if (row === null) return false;
-    return run("UPDATE kit_challenges SET state = 'failed', failure = ? WHERE nonce = ? AND state = 'attempted' AND owner = ?",
-      JSON.stringify({ code, status, at: readClock() }), nonce, row.owner) === 1;
+    const at = readClock();
+    if (run("UPDATE kit_challenges SET state = 'failed', failure = ? WHERE nonce = ? AND state = 'attempted' AND owner = ?",
+      JSON.stringify({ code, status, at }), nonce, row.owner) !== 1) return false;
+    closeWithin(unansweredReplaced(rowsOfJob(row.jobId)), at);
+    return true;
   }
 
   function closeLostValidations() {
