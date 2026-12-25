@@ -714,6 +714,9 @@ describe("node evidence comparison", () => {
       }
     }
 
+    expect(CASES).toHaveLength(11);
+    expect(found).toHaveLength(11);
+    expect(found.map((entry) => entry.name)).toEqual(CASES.map((entry) => entry.name));
     const extra = unexpected(found, START_ALLOWED_DIFFERENCES);
     expect(extra.map(formatDifference)).toEqual([]);
     const gone = missingListed(found, START_ALLOWED_DIFFERENCES);
@@ -755,6 +758,7 @@ describe("node evidence comparison", () => {
   });
 
   it("sends, signs and records nothing while comparing", async () => {
+    const ran: string[] = [];
     for (const answers of CASES) {
       const before = digestSaved(answers);
       const node = await savedNode(answers);
@@ -775,10 +779,13 @@ describe("node evidence comparison", () => {
           unlisted: 0,
         });
         expect(digestSaved(answers)).toBe(before);
+        ran.push(answers.name);
       } finally {
         node.restore();
       }
     }
+    expect(ran).toHaveLength(11);
+    expect(ran).toEqual(CASES.map((entry) => entry.name));
   });
 
   it("counts a forbidden call when a reader makes one", async () => {
