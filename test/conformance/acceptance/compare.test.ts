@@ -864,4 +864,75 @@ describe("ordered trace comparator", () => {
       expect(out.result).toBe("passed");
     }
   });
+
+  it("guards partial-watch second payment, seller order, mixed check causes, seller stand-in, before state, unknown upper bound, and comparison fields", () => {
+    // 1. Second payment in a partly watched run still fails as second-payment.
+    const partialPayWatch = fullWatch().map((w) => (w.event === "payment" && w.by === "buyer" ? { ...w, how: "in part" as const } : w));
+    const paid = { event: "payment" as const, by: "buyer" as const, job: "j1", happened: "yes" as const, committed: "no" as const };
+    const partialTwice = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-undecided", watched: partialPayWatch, seen: [...shortSeen(), paid, paid],
+      answers: [{ job: "j1", by: "buyer", status: "open" }],
+    }));
+    expect([partialTwice.result, partialTwice.first?.kind]).toEqual(["failed", "second-payment"]);
+
+    // 2. Seller event order mismatch is caught.
+    const sellerSwapped = goodSeen();
+    const sCallIdx = sellerSwapped.findIndex((e) => e.event === "credential call" && e.by === "seller");
+    const sVetIdx = sellerSwapped.findIndex((e) => e.event === "vet record" && e.by === "seller");
+    const tmpSeller = sellerSwapped[sCallIdx]!;
+    sellerSwapped[sCallIdx] = sellerSwapped[sVetIdx]!;
+    sellerSwapped[sVetIdx] = tmpSeller;
+    const sellerOrderOut = compareRun(catalog, expected, makeRun(catalog, { seen: sellerSwapped }));
+    expect([sellerOrderOut.result, sellerOrderOut.first?.kind, sellerOrderOut.first?.by]).toEqual(["failed", "order-mismatch", "seller"]);
+
+    // 3. check-failed and seller-check-unclear are both enforced as opposite ends.
+    const unclearAsFailed = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-unclear", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause: "check-failed" }],
+    }));
+    expect([unclearAsFailed.result, unclearAsFailed.first?.kind]).toEqual(["failed", "failed-and-unclear-mixed-up"]);
+    const failedAsSellerUnclear = compareRun(catalog, expected, makeRun(catalog, {
+      case: "buy-failed", seen: shortSeen(), answers: [{ job: "j1", by: "buyer", status: "closed", cause: "seller-check-unclear" }],
+    }));
+    expect([failedAsSellerUnclear.result, failedAsSellerUnclear.first?.kind]).toEqual(["failed", "failed-and-unclear-mixed-up"]);
+
+    // 4. Seller named as a stand-in in an installed run fails as stand-in-under-test.
+    const sellerStandIn = compareRun(catalog, expected, makeRun(catalog, {
+      on: { build: BUILD, host: "node 22, linux", packages: PKG, standIns: ["node", "seller"] },
+    }));
+    expect([sellerStandIn.result, sellerStandIn.first?.kind]).toEqual(["failed", "stand-in-under-test"]);
+
+    // 5. Job `before` state is applied before replaying courses.
+    const beforeCat = purchaseCatalog(["purchase-approved-step-by-step"]);
+    const beforeCase = real.cases.find((c) => c.case === "purchase-approved-step-by-step")!;
+    const beforeExp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [beforeCase] }), "utf8"));
+    const beforeOut = compareRun(beforeCat, beforeExp, makeRun(beforeCat, {
+      case: "purchase-approved-step-by-step", seen: goodSeen("first"), answers: [{ job: "first", by: "buyer", status: "bought" }],
+    }));
+    expect(beforeOut.result).toBe("passed");
+
+    // 6. An unknown count's upper limit (`atMost < min`) fails as count-mismatch.
+    const writeIndices = goodSeen().flatMap((e, i) => (e.event === "write" && e.by === "buyer" ? [i] : []));
+    const tooFewWrites = goodSeen()
+      .filter((_, i) => i !== writeIndices[1])
+      .map((e, i) => (i === writeIndices[0] ? { event: e.event, by: e.by, job: e.job, happened: "unknown" as const, committed: "unknown" as const } : e));
+    const upperOut = compareRun(catalog, expected, makeRun(catalog, { seen: tooFewWrites }));
+    expect([upperOut.result, upperOut.all.some((d) => d.kind === "count-mismatch" && d.by === "buyer")]).toEqual(["failed", true]);
+
+    // 7. Comparison output records build, case, forbiddenEffects, and firstDiscrepancyOrdinal.
+    const matched = JSON.parse(Buffer.from(judgeRun(catalog, scenarios, makeRun(catalog), "seller").comparisonBytes).toString("utf8"));
+    expect([matched.build, matched.case]).toEqual([BUILD, "buy-ok"]);
+    const forbiddenRun = makeRun(catalog, {
+      case: "buy-refused",
+      seen: [...shortSeen(), { event: "write", by: "buyer", job: "j1", happened: "yes", committed: "no" }],
+      answers: [{ job: "j1", by: "buyer", status: "closed", cause: "version-mismatch" }],
+    });
+    const forbiddenJson = JSON.parse(Buffer.from(judgeRun(catalog, scenarios, forbiddenRun, "seller").comparisonBytes).toString("utf8"));
+    expect(forbiddenJson.forbiddenEffects.length).toBeGreaterThan(0);
+    const reordered = goodSeen();
+    const callEvt = reordered[10]!;
+    reordered[10] = reordered[13]!;
+    reordered[13] = callEvt;
+    const reorderedJson = JSON.parse(Buffer.from(judgeRun(catalog, scenarios, makeRun(catalog, { seen: reordered }), "seller").comparisonBytes).toString("utf8"));
+    expect(reorderedJson.firstDiscrepancyOrdinal).toBe(4);
+  });
 });
