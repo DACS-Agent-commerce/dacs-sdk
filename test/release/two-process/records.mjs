@@ -20,7 +20,7 @@ export const FULL_CASES = Object.freeze({ "two-process.test.mjs": Object.freeze(
   "listing-read": "the release tools' Listing reader finds the creating transaction in the seller's history, a node that names it in the storage read is refused, and the installed driver refuses every changed origin before it opens its store",
   "completed-purchase": "a purchase between an installed seller process and the installed buyer driver reaches a verified delivery with every effect once, over the recorded node's first blocks and reply shapes; its fields match the in-process purchase, the seller signed both check records, and each hold was answered once",
   "start-refusals": "the seller refuses a switched-off guard, a missing or copied evidence seam, an untrusted node, another rail, price or origin and an unpublished Listing before it listens, and the operator answers only its own job's holds",
-  "first-write-refusals": "a declined hold and a node without a signature domain each stop the seller's first write before it is sent",
+  "first-write-refusals": "a declined hold, and a signature domain that the node stops naming while the hold is approved, each stop the seller's first write before it is sent",
   "failed-launch": "a failed launch leaves no process, listener, descriptor, channel or directory behind",
   "harness-inputs": "an argument or environment value outside the closed list stops the run before anything starts",
   "run-records": "every record says fixture, only a run with every case is full, and a missing, skipped, failed or contradicting file, case, result or cleanup fails the run",

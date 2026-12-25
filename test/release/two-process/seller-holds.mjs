@@ -28,7 +28,10 @@ export function decideHold(ask, { jobs, ledger, answered }) {
   return known && hold.policyReason === HOLD_REASONS[ask.artifactKind] && hold.approvalHash === ask.approvalHash ? "approve" : "decline";
 }
 
-/** Answers the seller's asks until `close()`, which resolves when no answer is being written. An unreadable ask stays unanswered. */
+/**
+ * Answers the seller's asks until `close()`, which resolves when no answer is being written. An unreadable ask stays unanswered.
+ * `decide` may return a promise; its answer is written once it settles, and the seller waits until then.
+ */
 export function answerSellerHolds({ dataDirectory, jobs, decide = decideHold }) {
   const { pending, decisions } = approvalPaths(dataDirectory), answered = new Set(), seen = new Set(), asked = [], errors = [];
   let open = true;
@@ -38,7 +41,7 @@ export function answerSellerHolds({ dataDirectory, jobs, decide = decideHold }) 
     const ask = parseAskSummary(readFileSync(path));
     if (!ask || ask.approvalId !== approvalId) return;
     seen.add(approvalId);
-    const ledger = sellerLedger(dataDirectory), { attemptId, approvalHash, jobId, artifactKind } = ask, decision = decide(ask, { jobs, ledger, answered });
+    const ledger = sellerLedger(dataDirectory), { attemptId, approvalHash, jobId, artifactKind } = ask, decision = await decide(ask, { jobs, ledger, answered });
     const reason = ledger.find(row => row.attemptId === attemptId)?.policyReason ?? null;
     if (decision === "approve") answered.add(attemptId);
     await publishFileExclusive(join(decisions, name), JSON.stringify(decisionRecord({ approvalId, approvalHash, decision, decidedAt: Date.now() })) + "\n");

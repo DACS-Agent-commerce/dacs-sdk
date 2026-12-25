@@ -192,9 +192,14 @@ caseTest("first-write-refusals", async () => {
   await withHarness({ decideHold: () => "decline" }, async h => {
     assert.deepEqual(await firstWriteRefused(h), { signatures: 1, answers: ["decline"], outcome: "manual-declined", writerCause: "denied" });
   });
-  // The seller signs its first write only after it has read the domain that a signature belongs to.
-  await withHarness({}, async h => {
-    await h.node.setSignatureDomain(false);
+  // The seller reads the domain that a signature belongs to once more after its operator's yes. The node stops naming it before that yes.
+  let node;
+  const decideHold = async () => {
+    await node.setSignatureDomain(false);
+    return "approve";
+  };
+  await withHarness({ decideHold }, async h => {
+    node = h.node;
     const { answers, outcome, writerCause } = await firstWriteRefused(h);
     assert.deepEqual({ answers, outcome, writerCause }, { answers: ["approve"], outcome: "wallet-released", writerCause: "indeterminate" });
   });
