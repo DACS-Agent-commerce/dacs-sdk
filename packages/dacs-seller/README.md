@@ -1185,8 +1185,8 @@ must send the public `Host`, or it is answered 421.
   `503 seller_source_unavailable` with its cause (`absent`, `changed`,
   `timeout`, `too_large` or `unavailable`) and the stored outcome stays. The same
   check runs before a final answer is first stored. A completed payment answers
-  only its own claim: another transaction or payer is refused
-  (`payment_already_recorded`).
+  only its own claim: another transaction is refused 409 `payment_already_recorded`;
+  another payer is refused earlier by the transport check as 409 `peer_payment_mismatch`.
   The Deliverable is submitted again only on an absence that is
   authoritative (the agent never asked for it, or the delivery reader proved
   nothing was signed); a readback that misses or fails holds the delivery. A
@@ -2558,7 +2558,8 @@ key and stores the signed answer before sending it. A retry with the same body r
 is refused 409 `seller_session_request_conflict`. A command for a job with no Agreement is refused 404 `peer_unknown_job`
 before anything is signed. A stored 200 is sent again only after the current agent checks it, and nothing is signed again. A
 payment answer is first checked as the payments route checks a cached one: a host not assembled for authenticated payment
-refuses it, and payment work the seller retains for another transaction or payer refuses 409 `payment_already_recorded`. A
+refuses it, and payment work the seller retains for another transaction refuses 409 `payment_already_recorded`.
+Another payer is refused earlier by the transport check as 409 `peer_payment_mismatch`. A
 proposal, commitment or payment answer is then read again from the seller's retained sources; a change there refuses 503
 `seller_source_unavailable`. Every replayed 200 then waits for the agent's credit check, and a failure or a wait over 10
 seconds refuses 503 `operation_uncertain`. A proposal answer that carries the Agreement co-signature is written only inside the
@@ -2574,7 +2575,9 @@ half of what its request has left: with the payment's own answer, or with the si
 command waiting. Another command for the same transaction and payer waits for the running payment within the same limit, and only then is
 its request opened and checked: it gets the stored result once the payment is done, else the in-progress answer. At most 4 commands of a
 host wait like that, one more is answered at once, and a host that stops or closes ends the wait. If the running payment ends without a
-result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command finds out why. Another transaction or payer is refused 409 `payment_already_recorded`. A command whose payment's sources cannot be read
+result, for any reason, the waiting command starts nothing and gets the in-progress answer; the next command
+finds out why. Another transaction is refused 409 `payment_already_recorded`; another payer is refused earlier
+by the transport check as 409 `peer_payment_mismatch`. A command whose payment's sources cannot be read
 again just then gets the in-progress answer too, not a refusal, and the host writes the cause's code to stderr. No answer is signed for a payment request that
 has expired, also when it expires while the answer waits for its signature: it is refused 408 `peer_expired`, unsigned, and a new
 command reads the result (`src/dacs/seller-payment-dispatch.mjs`).
