@@ -11,7 +11,8 @@
 // `revocation` object is present exactly when the row is revoked,
 // `transactionReadiness` is `{disposition: "unassessed", reason}` and
 // `catalogObservedAt` is an integer. A row that does not match is refused,
-// never repaired, and no legacy field is read in its place.
+// never repaired, and no legacy field is read in its place. A row or a page that
+// names a source of trust is refused too: only the buyer's own settings name one.
 import { encodeAddressSegment } from '@kynesyslabs/dacs/canonical';
 import * as listing from '@kynesyslabs/dacs/listing/read-only';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
@@ -31,6 +32,12 @@ const MAX_PAGE_LIMIT = 50;
 // still present after the last one, the scan did not reach the end of the list.
 const MAX_SCAN_PAGES = 5;
 const MAX_MEMBER_NAME = 64;
+// What a refusal says in place of such a name, so that it never repeats the Directory's text.
+const AUTHORITY_MEMBER = 'authority-member';
+// A price is an amount of at most this many characters. A longer one is left out, because a shortened price is a different
+// price, and the list says so in its place.
+const MAX_PRICE_LENGTH = 78;
+const PRICE_LEFT_OUT = `not shown: the price is longer than ${MAX_PRICE_LENGTH} characters`;
 const REVOCATION_MEMBERS = ['sellerPrimaryClaim', 'listingId', 'listingVersion', 'listingContentHash', 'logicalAddress', 'markerAnchor', 'markerContentHash'];
 const MARKER_ANCHOR_MEMBERS = ['kind', 'locator'];
 
@@ -55,7 +62,32 @@ function str(value, max = 2000) {
   return typeof value === 'string' ? value.slice(0, max) : undefined;
 }
 
+function shownPrice(value) {
+  return typeof value === 'string' && value.length > MAX_PRICE_LENGTH ? PRICE_LEFT_OUT : str(value);
+}
+
 const matches = (pattern, value) => typeof value === 'string' && pattern.test(value);
+
+// The names of settings for a source of trust, compared without case, `-` and `_`.
+const plainName = (name) => name.replace(/[-_]/g, '').toLowerCase();
+const AUTHORITY_NAMES = new Set([
+  'trustedNode', 'trustedBlock', 'trustRoot', 'trustRoots', 'trustSource',
+].map(plainName));
+
+// Whether a member of `value`, at any depth, has such a name. Only member names count, never text.
+// The client and the seller package each hold this list and function; test/fixtures/directory-authority-names.json tests both.
+function namesAuthority(value) {
+  const open = [value];
+  while (open.length > 0) {
+    const next = open.pop();
+    if (next === null || typeof next !== 'object') continue;
+    for (const [name, member] of Object.entries(next)) {
+      if (AUTHORITY_NAMES.has(plainName(name))) return true;
+      open.push(member);
+    }
+  }
+  return false;
+}
 
 /**
  * Epoch milliseconds from a Directory observation time. This is the reader's
@@ -99,6 +131,7 @@ const readinessIsUnassessed = (readiness) => isRecord(readiness)
 
 // The member of `raw` that breaks the row contract, or null.
 function rowProblem(raw) {
+  if (namesAuthority(raw)) return AUTHORITY_MEMBER;
   if (!matches(LISTING_ID, raw.listingId)) return 'listingId';
   if (!Number.isSafeInteger(raw.version) || raw.version < 1) return 'version';
   if (!matches(HEX64, raw.contentHash)) return 'contentHash';
@@ -120,7 +153,8 @@ function rowProblem(raw) {
 
 /**
  * Whitelist projection: only these fields ever reach the model, with lengths
- * capped, so a hostile directory cannot inject arbitrary payloads. Returns
+ * capped, so a hostile directory cannot inject arbitrary payloads. A price
+ * over its limit is replaced by a note that it is not shown. Returns
  * exactly one of `{summary}` or `{problem}`, where `problem` names the member
  * of the row that breaks the contract.
  */
@@ -142,7 +176,7 @@ function projectSummary(raw) {
     rails: Array.isArray(offering.rails) ? offering.rails.filter((t) => typeof t === 'string').slice(0, 8) : [],
     pricingHint: {
       kind: str(pricing.kind, 32),
-      priceHint: str(pricing.priceHint, 64),
+      priceHint: shownPrice(pricing.priceHint),
       currency: str(pricing.currency, 16),
       unit: str(pricing.unit, 32),
     },
@@ -208,6 +242,7 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
     if (cursor) params.set('cursor', String(cursor).slice(0, 32));
     const body = await get(`/api/dacs/listings?${params}`);
     if (!body || !Array.isArray(body.listings)) throw new OutboundError('invalid', 'directory listings response is malformed');
+    if (namesAuthority({ ...body, listings: null })) throw Object.assign(new OutboundError('invalid', 'directory listings response is malformed'), { member: AUTHORITY_MEMBER });
     if (body.listings.length > sent) throw contractError('directory_page_oversized', `directory page holds ${body.listings.length} rows, more than the ${sent} requested`);
     return { rows: body.listings, cursor: pageCursor(body), total: Number.isSafeInteger(body.total) ? body.total : undefined };
   }
