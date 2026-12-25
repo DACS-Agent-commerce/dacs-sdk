@@ -51,6 +51,8 @@ command line prints the usage and exits with 2 before any file is read. No workf
 - `runs/<run-id>/` holds the records of one qualification run. A run id has 1 to 64 characters from
   `A-Z a-z 0-9 . _ -` and is not `.` or `..`. Copy the records you select into `results/` before you
   produce the manifest.
+- `approvals/<run-id>/` holds a `decision-<n>.json` for each logged approval request,
+  including accepted and refused decisions.
 - `test-runs/` holds suites, reports, runner stderr and signed observations, each named by the SHA-256 of
   its bytes.
 - `graphs/plugin-<name>/` holds the `package.json` and `package-lock.json` of a plugin's candidate install.
@@ -258,7 +260,8 @@ node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> -
 ## Leftover staging files
 
 A command that dies can leave `.staging-<id>-<n>` files in `index/`, `manifests/`, `graphs/plugin-<name>/`,
-`test-runs/`, `runs/<run-id>/`, or in the evidence directory itself, where the node record command stages
+`test-runs/`, `runs/<run-id>/`, `approvals/<run-id>/`, or in the evidence directory itself,
+where the node record command stages
 `node-record.json`. The scripts never read,
 link or remove a staging file that another run created, because it may belong to a producer that is still
 running. Remove leftover `.staging-*` files by hand, and only when no producer or qualification command is
