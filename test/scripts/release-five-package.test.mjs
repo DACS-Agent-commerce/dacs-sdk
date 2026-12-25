@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { RELEASE_PACKAGE_LABELS, packages as policyPackages, prepare } from "../../scripts/release-checks.mjs";
 import { discoverTests } from "../../packages/dacs-client/scripts/test.mjs";
+import { FILE_DEADLINES_MS } from "../release/two-process/case-files.mjs";
 import { CLIENT, CORE, FIVE, GENERATOR, HOST, PLANNED, SELLER, publish, publisherFixture } from "./fixtures/publisher-harness.mjs";
 import {
   DIRECTORIES, RELEASE_SET_TEST_TIMEOUT_MS, fixtureManifest, releaseFixture, releaseSet, releaseSetAgainstRegistry, repoRoot, tempDirectory,
@@ -435,6 +436,9 @@ function selectingCommands() {
   }
   commands.set("npm test --workspace @kynesyslabs/dacs-client",
     discoverTests(join(repoRoot, "packages/dacs-client")).map((file) => `packages/dacs-client/${file}`));
+  // The fixture runner takes no file arguments; it runs the files of case-files.mjs.
+  assert.equal(scripts["release:qualification:test"], "node test/release/two-process/run.mjs");
+  commands.set("npm run release:qualification:test", Object.keys(FILE_DEADLINES_MS).map((name) => `test/release/${name}`));
   return commands;
 }
 
