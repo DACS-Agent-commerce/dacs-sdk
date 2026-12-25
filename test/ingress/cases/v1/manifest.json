@@ -1,0 +1,157 @@
+{
+  "format": "dacs-ingress-cases-manifest/v1",
+  "version": "v1",
+  "supersedes": null,
+  "standardRevision": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+  "contracts": {
+    "src/ingress/v1/contract/types.ts": "e0da48614c3116d6b8eadf94098be0a659cc2235e9a74e22ee3e20f42706562b",
+    "src/ingress/v1/contract/refusals.ts": "0762d2a86e7c3cce5e9a4f4c5acb75d26b48103222f7132e5eeb09bc32f68083",
+    "test/ingress/contract/refusals.test.ts": "f06e19e0bc6827124f5d430001261b8da14d3914a2e007cc098994ec6dc03ce8"
+  },
+  "files": {
+    "cases.json": {
+      "sha256": "ab6188542e14ae93e2087a1c4113b5140f9ed08b6a14d256d661aaa861ea6653",
+      "bytes": 3438958
+    },
+    "stand-in.mjs": {
+      "sha256": "f0c0357c1ca038247070c0faad33d84f18d80058328058a78a1fa475abf6f797",
+      "bytes": 9021
+    }
+  },
+  "count": 354,
+  "rules": {
+    "address.logical": {
+      "count": 6,
+      "sha256": "42f5ff4ac21ea4ea9f6dabbf931f43779e5ec44bf1e1462b05f6b5480b127701"
+    },
+    "admission.record": {
+      "count": 9,
+      "sha256": "7055d3ab728c02c186799086b04f7249335ec0cae41e366e0c55fc1002b015c5"
+    },
+    "amount.read": {
+      "count": 10,
+      "sha256": "3fcc8ef3ccaccf08ad3e6b4716ca5a86ee798f5b0d86f026c899740fd91aca6a"
+    },
+    "amount.units": {
+      "count": 3,
+      "sha256": "8b4787c5dccf81fdd209e3dc3d1b7c89d30bcf33fb0a0de4a422f7d668e0f11c"
+    },
+    "amount.write": {
+      "count": 3,
+      "sha256": "7e392259375179d002d6628e00f8b872555347aaf83c0ef84f986e0c17bd1925"
+    },
+    "bytes.hash": {
+      "count": 3,
+      "sha256": "cfdffa8c03c33cc94cdcb5f2b30f2ddebda81ce5f24ec49ac0d76e868ce4f0c6"
+    },
+    "bytes.listing-size": {
+      "count": 3,
+      "sha256": "1260600b68b5305a98bb8e814b75f7cbba4a8dcd8f878bf3a719cb3b3f71b9e0"
+    },
+    "bytes.raw": {
+      "count": 84,
+      "sha256": "230f2d046849cff84d937376a6602a01ee6747226bf308914ac6d429865a86ee"
+    },
+    "challenge.nonce": {
+      "count": 3,
+      "sha256": "8bfc8e20f8fe418efb272cd719a1d286fe74b3dd58453ad73cc3dc7057d9cb93"
+    },
+    "challenge.replace": {
+      "count": 17,
+      "sha256": "96476d6982799c72df67d867451ff6d97bd8456cc7ddad076247aa96bc7ce269"
+    },
+    "claim.canonical": {
+      "count": 21,
+      "sha256": "828d905e581637dc201d60a337a48b748649ace40702044236780318fe39b6c8"
+    },
+    "claim.demos-agent": {
+      "count": 3,
+      "sha256": "528bd5c0bf34fdd34cea89dadd803397810dd71d34237941b1abf7b91f9f0928"
+    },
+    "claim.unknown": {
+      "count": 1,
+      "sha256": "46ddde5cb4bbcfeaf1c2d2882c7e5581e8d4c0672d30346ec70ccf7a97991651"
+    },
+    "contract.policy": {
+      "count": 10,
+      "sha256": "46caac7a4ff8017930d9d20b9be66a3f75e209ba481083f6b70a23ae125571a6"
+    },
+    "contract.refusal": {
+      "count": 4,
+      "sha256": "94450d759fb19b19e0d4b19329583420a15962244299832e42ce8eb0fe299e56"
+    },
+    "credential.requirement": {
+      "count": 11,
+      "sha256": "156f57da0cabef5488659bf8be83af6ec7f72d8c765b8c84184f17f27ddfce17"
+    },
+    "credential.result": {
+      "count": 23,
+      "sha256": "cb26fd935ce7125459c077c26b7171094b3cc38d09cbbc2434d1f9f9b604b0ba"
+    },
+    "directory.row": {
+      "count": 2,
+      "sha256": "188a89c3bde918bfdd8371920645261bfaf63d1b6815983e42bcb15d5c56cd27"
+    },
+    "job.id": {
+      "count": 14,
+      "sha256": "0d7fc3fdb588c3ca9f77e41d15c5a7d19208748bcda0bc81c1ec760ebd87a8b3"
+    },
+    "profile.act": {
+      "count": 2,
+      "sha256": "819ed3f3017f64b5a73cbac75cb8c59a8b39fc22bf7487003e811c1ffc0171bb"
+    },
+    "profile.job": {
+      "count": 11,
+      "sha256": "aad3ed3cfab3bf04e9f04f93871650e17c54ab3ab796a5a5151cb80e986a9e69"
+    },
+    "profile.local": {
+      "count": 6,
+      "sha256": "c4a1094b59ef4053fb3e2c8aa439d6338effb932ccde1771cc8b446bbdcd060d"
+    },
+    "profile.parties": {
+      "count": 1,
+      "sha256": "a1e2c9c9a8cc4a4fd7dd0f8a1f58dffa51f848d04f1c2923db893736170ad295"
+    },
+    "profile.peer": {
+      "count": 8,
+      "sha256": "adc085ade367b78d8a68fe7c5686437658cceed303fee7f3427e055445bad200"
+    },
+    "prompt.approval": {
+      "count": 11,
+      "sha256": "2a08c97cdc3732019e353691d997ab08ad41ef326935cfe9756652028ed2ccac"
+    },
+    "sign.cross-domain": {
+      "count": 1,
+      "sha256": "10a3a3b7e54410f57bcbe493f9c611a84bb2f42a21f2051d4a2be266ad7ca675"
+    },
+    "sign.hash-tag": {
+      "count": 3,
+      "sha256": "55d274295d223412ae90ed8e969a89d039c862ba9693d7c01098577975c4e0b5"
+    },
+    "sign.pair": {
+      "count": 32,
+      "sha256": "d4adee45d5fa281bf1471008b58ed8cf7ec12ce8c3911ddeb85fe07fc0ddfa71"
+    },
+    "sign.record-invalid": {
+      "count": 3,
+      "sha256": "6f5851ac37e8877ab2b986676033563a31b22f1a4f6f3f66420546dc1bafc3be"
+    },
+    "sign.two-part": {
+      "count": 2,
+      "sha256": "c4e14d942812270383b7f4b4e29ffd7503ddf2c4eb957757f2e3f051bdaa4374"
+    },
+    "sign.unknown-pair": {
+      "count": 10,
+      "sha256": "a5c52ecd219670e2a3471c0da7cf1e8442802cc42dcec71cc6e44165a97841e4"
+    },
+    "sign.value": {
+      "count": 11,
+      "sha256": "61df3d3fcdce6a24c3c3518a0c9be7ab4842ecae0edc1434cc05dfc19a112302"
+    },
+    "vet.presentation": {
+      "count": 23,
+      "sha256": "fee9a14c9a93cf68f1e90f8b76a9f4fe808846d558427864e60d41267e6f492a"
+    }
+  },
+  "examplesSha256": "0866cbc8f2804f49ad576f5a13d250d6dd1359e61d2ccca631391895e3f6ef28"
+}
