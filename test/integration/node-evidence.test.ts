@@ -1421,7 +1421,8 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
           did: "unknown",
           reason: "evidence-contradictory",
         });
-        const { signedTransactionHash: _omitted, ...unsignedWrite } = makeExpectedWrite();
+        const unsignedWrite = { ...makeExpectedWrite() } as { signedTransactionHash?: string } & SentWrite;
+        delete unsignedWrite.signedTransactionHash;
         expect(await nextStatement(node, foreignRowAnswers, unsignedWrite)).toEqual({
           did: "unknown",
           reason: "evidence-contradictory",
