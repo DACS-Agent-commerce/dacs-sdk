@@ -88,12 +88,11 @@ function makeMonotonicStore(initial: KnownBlock) {
   };
 }
 
-function buildCatchUpSegments(walkLength: number, totalWalks: number) {
+function buildCatchUpSegments(walkLength: number, totalWalks: number, startHeight = FIXTURE_BASE_HEIGHT) {
   const validators = makeValidators(4);
   const rows = validators.map(validatorRowOf);
   const listHash = sha256Hex(fixtureJcs(rows));
   const signing = { shardSize: 4, commitLock: true };
-  const startHeight = FIXTURE_BASE_HEIGHT;
   const genesisContent = JSON.stringify({
     number: startHeight,
     previousHash: sha256Hex("prev-99"),
@@ -500,7 +499,28 @@ describe("evidence state verification", () => {
     const built = row.build();
     expect(built.kind).toBe("catch-up");
     if (built.kind !== "catch-up") return;
-    const { start, segments, lastHeight } = buildCatchUpSegments(built.walkLength, built.totalWalks);
+
+    // A full 256-block walk sequence crossing height 720 stops before 720 until the wider pool is verified.
+    const wide = buildCatchUpSegments(built.walkLength, built.totalWalks);
+    const wideSaves: KnownBlock[] = [];
+    const wideRun = await catchUp({
+      start: wide.start,
+      maxWalks: built.maxWalks,
+      read: async (from) => {
+        const seg = wide.segments.get(from);
+        if (!seg) throw new Error(`Missing segment from ${from}`);
+        return seg;
+      },
+      save: async (block) => { wideSaves.push(block); },
+    });
+    expect(wideSaves).toHaveLength(2);
+    expect(wideSaves[wideSaves.length - 1]!.height).toBe(610);
+    expect(wideRun.reachedTip).toBe(false);
+    expect(wideRun.stopped).toEqual({ verdict: "unknown", reason: "validator-pool-unverified" });
+
+    // Exercise the 40-walk cap and background completion using shorter segments that stay below height 720.
+    const { start, segments, lastHeight } = buildCatchUpSegments(15, built.totalWalks, 1);
+    expect(lastHeight).toBeLessThan(720);
     const saves: KnownBlock[] = [];
     const limitedRun = await catchUp({
       start,
