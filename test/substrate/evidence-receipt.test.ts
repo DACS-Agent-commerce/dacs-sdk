@@ -530,6 +530,62 @@ describe("write receipt evaluation (finish)", () => {
     });
   });
 
+  it("matches every supported account spelling in a peer row and refuses foreign or unreadable names", async () => {
+    const chain = peerChain();
+    const hex = OWNER.slice(2);
+    const otherHex = OTHER_ACCOUNT.slice(2);
+    const ownSpellings = [OWNER, hex, `did:demos:agent:${hex}`];
+    const foreignSpellings = [OTHER_ACCOUNT, otherHex, `did:demos:agent:${otherHex}`];
+    const rowWithFrom = (from: string) => {
+      const next = clone(ROW_B);
+      (next.content as Record<string, unknown>).from = from;
+      return next;
+    };
+
+    for (const writer of ownSpellings) {
+      const peer = handBuiltPeerWrite(chain, HASH_B, sameBlock.writes.B.nonce, { writer });
+      for (const from of ownSpellings) {
+        const f = facts({ row: rowWithFrom(from) });
+        expect(await whatWriteDid(peer, f, unavailableEvidence(chain))).toEqual({
+          did: "done",
+          block: 74933,
+          reason: "receipt-not-final",
+        });
+        expect(await whatWriteDid(peer, f, evidenceOf(chain))).toEqual({
+          did: "stored",
+          block: 74933,
+        });
+      }
+      for (const from of foreignSpellings) {
+        expect(
+          await whatWriteDid(peer, facts({ row: rowWithFrom(from) }), evidenceOf(chain)),
+        ).toEqual({ did: "unknown", reason: "evidence-contradictory" });
+      }
+    }
+
+    for (const writer of foreignSpellings) {
+      const peer = handBuiltPeerWrite(chain, HASH_B, sameBlock.writes.B.nonce, { writer });
+      for (const from of ownSpellings) {
+        expect(
+          await whatWriteDid(peer, facts({ row: rowWithFrom(from) }), evidenceOf(chain)),
+        ).toEqual({ did: "unknown", reason: "evidence-contradictory" });
+      }
+    }
+
+    for (const unreadable of [
+      "",
+      ` ${OWNER}`,
+      `did:demos:agent:${hex.toUpperCase()}`,
+      `did:demos:agent:${hex}?key=1`,
+      "not-an-account",
+    ]) {
+      const peer = handBuiltPeerWrite(chain, HASH_B, sameBlock.writes.B.nonce, { writer: unreadable });
+      expect(
+        await whatWriteDid(peer, facts({ row: rowWithFrom(unreadable) }), unavailableEvidence(chain)),
+      ).toEqual({ did: "unknown", reason: "evidence-contradictory" });
+    }
+  });
+
   it("leaves the result open while the final-result rule is active, not stated, or malformed", async () => {
     const chain = makeVetChain();
     const write = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);

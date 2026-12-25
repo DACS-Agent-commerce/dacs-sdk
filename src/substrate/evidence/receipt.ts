@@ -3,7 +3,6 @@ import { sha256Hex } from "../../canonical/hash.js";
 import { canonicalize } from "../../canonical/jcs.js";
 import { deepFreeze } from "../../internal/deepFreeze.js";
 import { isRecord } from "../../internal/isRecord.js";
-import { normalizeAnchorOwner } from "../anchorResolution.js";
 import { demosNonNegativeInteger, demosRowAnswer, demosStatusAnswer } from "../demosNodeAnswers.js";
 import { demosSignedTransactionProofHash } from "../demosWriteEvidence.js";
 import type { DemosWriteJournalRecord } from "../demosWriteJournal.js";
@@ -89,8 +88,12 @@ function rowBelongsTo(write: Readonly<SentWrite>, row: Record<string, unknown>):
   }
   const content = row.content;
   if (!isRecord(content) || typeof content.from !== "string") return false;
+  const from = ownerHex(content.from);
+  const writer = ownerHex(write.writer);
   return (
-    normalizeAnchorOwner(content.from) === normalizeAnchorOwner(write.writer) &&
+    from !== null &&
+    writer !== null &&
+    from === writer &&
     demosNonNegativeInteger(content.nonce) === write.nonce
   );
 }
