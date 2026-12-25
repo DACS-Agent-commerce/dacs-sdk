@@ -533,4 +533,90 @@ test('a count that is missing is an error, not a zero', async (t) => {
     ),
     /not valid JSON/,
   );
+
+  // Clean buyer database for cases 6-9 so earlier bad rows do not shadow checks.
+  const freshDbPath = join(dir, 'fresh.sqlite');
+  const freshDb = createBuyerDb(freshDbPath, 'job-src');
+  t.after(() => freshDb.close());
+
+  // Case 6: `record` or `identity` 200 reply on the replies path without a known bundle.
+  for (const kind of ['record', 'identity']) {
+    const wrongBundleRelay = {
+      passed: [{
+        path: '/dacs/v1/sessions/replies',
+        request: Buffer.from('{}'),
+        kind,
+        reply: { status: 200, header: null, body: Buffer.from(JSON.stringify({ kind, sellerBundle: { presentedBy: SELLER_CLAIM } })) },
+      }],
+    };
+    assert.throws(
+      () => readTally(
+        { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay: wrongBundleRelay, node, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+        { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'accepted' },
+      ),
+      /missing a known bundle/,
+    );
+  }
+
+  // Case 7: 200 reply on the replies path without a known kind.
+  for (const badKind of [null, 'unexpected']) {
+    const unknownKindRelay = {
+      passed: [{
+        path: '/dacs/v1/sessions/replies',
+        request: Buffer.from('{}'),
+        kind: badKind,
+        reply: { status: 200, header: null, body: Buffer.from(JSON.stringify({ kind: badKind })) },
+      }],
+    };
+    assert.throws(
+      () => readTally(
+        { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay: unknownKindRelay, node, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+        { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'accepted' },
+      ),
+      /unknown reply kind/,
+    );
+  }
+
+  // Case 8: unknown refusal sources outside the exact prefix list throw.
+  for (const badSource of ['conn 127.0.0.1', 'job', 'job ', 'connection', 'connection ']) {
+    freshDb.prepare('DELETE FROM identity_refusals').run();
+    freshDb.prepare('INSERT INTO identity_refusals (source) VALUES (?)').run(badSource);
+    assert.throws(
+      () => readTally(
+        { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay, node, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+        { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'accepted' },
+      ),
+      /unknown refusal source/,
+    );
+  }
+  freshDb.prepare('DELETE FROM identity_refusals').run();
+  freshDb.prepare('INSERT INTO identity_refusals (source) VALUES (?)').run('job job-other');
+  sellerDb.prepare('INSERT INTO kit_refused_messages (source) VALUES (?)').run('conn 127.0.0.1');
+  assert.throws(
+    () => readTally(
+      { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay, node, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+      { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'accepted' },
+    ),
+    /unknown refusal source/,
+  );
+
+  // Case 9: `failed:` rows and `since` offsets.
+  sellerDb.prepare('DELETE FROM kit_refused_messages').run();
+  freshDb.prepare('INSERT INTO identity_challenges (job, state, refusal) VALUES (?, ?, ?)').run('job-src', 'failed', 'late');
+  sellerDb.prepare('INSERT INTO kit_challenges (nonce, jobId, issuedAt, state, failure) VALUES (?, ?, ?, ?, ?)').run(sha256Hex('f-1'), 'job-src', 1, 'failed', JSON.stringify({ code: 'context_challenge_expired' }));
+  const failedTally = readTally(
+    { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay, node, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+    { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'late' },
+  );
+  assert.deepEqual({ buyer: failedTally.buyerChallenges, seller: failedTally.sellerChallenges }, { buyer: ['failed:late'], seller: ['failed:context_challenge_expired'] });
+
+  const priorRefusalBuyer = freshDb.prepare('INSERT INTO identity_refusals (source) VALUES (?)').run('connection 127.0.0.1').lastInsertRowid;
+  const priorRefusalSeller = sellerDb.prepare('INSERT INTO kit_refused_messages (source) VALUES (?)').run('job job-src').lastInsertRowid;
+  const sinceRelay = { passed: [{ path: '/dacs/v1/sessions/replies', request: Buffer.from('{}'), kind: 'challenge', reply: { status: 200, header: null, body: Buffer.from('{"kind":"challenge"}') } }] };
+  const sinceNode = { snapshot: () => ({ creates: [], payments: [{ id: 'p-1' }] }) };
+  const sinceTally = readTally(
+    { paths: { dbPath: freshDbPath }, install: { dataDirectory }, relay: sinceRelay, node: sinceNode, buyerIdentity: { claim: BUYER_CLAIM }, sellerClaim: SELLER_CLAIM },
+    { jobId: 'job-src', walletLog: validLog, buyerOutcome: 'late', since: { passedFrom: 1, paymentsFrom: 1, buyerRefusalPlace: Number(priorRefusalBuyer), sellerRefusalPlace: Number(priorRefusalSeller) } },
+  );
+  assert.deepEqual({ questions: sinceTally.questions, payments: sinceTally.payments, refusedAtBuyer: sinceTally.refusedAtBuyer, refusedAtSeller: sinceTally.refusedAtSeller }, { questions: { challenge: 0, record: 0, identity: 0 }, payments: 0, refusedAtBuyer: { connection: 0, job: 0 }, refusedAtSeller: { connection: 0, job: 0 } });
 });

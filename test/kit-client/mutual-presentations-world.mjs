@@ -14,6 +14,7 @@ const HEX_64 = /^[0-9a-f]{64}$/;
 const REPLY_KINDS = new Set(['challenge', 'record', 'identity', 'none']);
 const QUESTION_KINDS = new Set(['challenge', 'record', 'identity']);
 const CHALLENGE_STATES = new Set(['issued', 'attempted', 'accepted']);
+const REFUSAL_SOURCE_PREFIXES = Object.freeze(['job ', 'connection ']);
 
 const WALLET_PREFIX_KINDS = Object.freeze([
   ['dacs-session-begin:v1:', 'begin'],
@@ -346,17 +347,24 @@ export function readRelayCounts(passed, passedFrom = 0) {
       if (!isPlainRecord(entry.reply) || !isBytes(entry.reply.body)) {
         throw new Error('relay.passed reply body is unreadable');
       }
+      const isRepliesOk = entry.path === REPLIES_PATH && entry.reply.status === 200;
+      if (isRepliesOk && (typeof entry.kind !== 'string' || !REPLY_KINDS.has(entry.kind))) {
+        throw new Error(`unknown reply kind on ${REPLIES_PATH}`);
+      }
       if (typeof entry.kind === 'string' && QUESTION_KINDS.has(entry.kind)) {
         questions[entry.kind].add(sha256Hex(entry.reply.body));
       }
-      if ((entry.kind === 'record' || entry.kind === 'identity') && entry.reply.status === 200) {
+      if (isRepliesOk && (entry.kind === 'record' || entry.kind === 'identity')) {
         const parsed = readJsonRecord(entry.reply.body, `${entry.kind} reply body`);
         const bundle = isPlainRecord(parsed.sellerIdentityBundle)
           ? parsed.sellerIdentityBundle
           : isPlainRecord(parsed.bundle)
             ? parsed.bundle
             : null;
-        if (bundle !== null) presentations.seller.add(sha256Hex(canonicalize(bundle)));
+        if (bundle === null) {
+          throw new Error(`${entry.kind} reply on ${REPLIES_PATH} is missing a known bundle`);
+        }
+        presentations.seller.add(sha256Hex(canonicalize(bundle)));
       }
     }
   }
@@ -402,8 +410,14 @@ function readRefusals(db, table, jobId, sincePlace) {
     if (!isNonEmptyString(row.source) || !Number.isSafeInteger(row.place)) {
       throw new Error(`unreadable refusal row in ${table}`);
     }
+    const prefix = REFUSAL_SOURCE_PREFIXES.find(
+      (start) => row.source.startsWith(start) && row.source.length > start.length,
+    );
+    if (prefix === undefined) {
+      throw new Error(`unknown refusal source in ${table}`);
+    }
     if (row.source === jobSource) job += 1;
-    else if (row.source.startsWith('connection ')) connection += 1;
+    else if (prefix === 'connection ') connection += 1;
   }
   return { connection, job };
 }
