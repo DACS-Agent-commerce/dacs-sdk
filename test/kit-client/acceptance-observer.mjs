@@ -1,0 +1,385 @@
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
+import { createServer as createHttpServer } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
+import { join, sep } from 'node:path';
+import { deepFreeze } from '../../packages/dacs-client/src/util/deep-freeze.mjs';
+
+export const RUN_FORMAT = 'dacs-acceptance-run/v1';
+export const OBSERVATION_FORMAT = 'dacs-acceptance-observation/v1';
+export const MAX_RUN_BYTES = 1_048_576;
+export const MIN_NONCE_LENGTH = 16;
+export const PARTIAL_NONCE_LENGTH = 16;
+
+export const OBSERVER_REFUSALS = Object.freeze([
+  'observer-live-forbidden',
+  'observer-missing-packages',
+  'observer-authority-forbidden',
+  'observer-oversized-run',
+  'observer-secret-in-run',
+  'observer-invalid-nonce',
+  'observer-package-not-installed',
+  'observer-not-installed',
+  'observer-run-mismatch',
+]);
+
+/** Each leak case of the list, the check that decides it, and the member of the artifacts that it reads. */
+export const NONCE_CONTROLS = Object.freeze({
+  'nonce-in-logs-and-errors': ['logs-and-errors', 'logsAndErrors'],
+  'nonce-in-request-addresses': ['request-addresses', 'requests'],
+  'nonce-public-while-challenge-open': ['public-while-open', 'publicRecords'],
+  'nonce-in-evidence-for-others': ['evidence-for-others', 'evidenceAndStatus'],
+});
+
+// Members of an event and an answer in the run format's order, so equal runs serialize identically.
+const EVENT_KEYS = ['event', 'by', 'job', 'happened', 'ref', 'committed', 'comparedWith', 'fee'];
+const ANSWER_KEYS = ['job', 'by', 'status', 'kind', 'cause', 'nextStep'];
+
+/** Local private operation-store locations that keep a session nonce on disk and never leave the caller. */
+export const KNOWN_LOCAL_NONCE_STORES = Object.freeze([
+  'src/agent/vetCore.ts:4683-4706',
+  'src/agent/partyVetPlan.ts:182',
+]);
+
+/** Raised when an observation violates a boundary; never echoes rejected input or nonces. */
+export class ObserverError extends Error {
+  constructor(reason, message) {
+    super(message);
+    this.name = 'ObserverError';
+    this.reason = reason;
+  }
+}
+
+const HASH64 = /^[0-9a-f]{64}$/;
+const HEX = /^[0-9a-fA-F]+$/;
+const STORAGE_ADDR = /\bstor-[a-z0-9]{16,64}\b/i;
+
+const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+// `entry` with the members of `keys` first and in that order; unknown members stay so the run reader refuses them.
+const inOrder = (entry, keys) => Object.fromEntries([...keys, ...Object.keys(entry)].filter((key) => entry[key] !== undefined).map((key) => [key, entry[key]]));
+
+/** The names and SHA-256 digests of the `archives` (`{ name, archive }`) from which `appDir` was installed, compared with its lockfile. */
+export function readInstalledPackages(appDir, archives) {
+  const lock = JSON.parse(readFileSync(join(appDir, 'package-lock.json'), 'utf8'));
+  return archives.map(({ name, archive }) => {
+    const bytes = readFileSync(archive);
+    const entry = lock.packages?.[`node_modules/${name}`];
+    const integrity = `sha512-${createHash('sha512').update(bytes).digest('base64')}`;
+    if (entry?.link === true || entry?.integrity !== integrity) throw new ObserverError('observer-package-not-installed', 'a package was not installed from its archive');
+    return { name, sha256: sha256(bytes) };
+  });
+}
+
+function hasValidPackages(packages) {
+  return Array.isArray(packages) && packages.length > 0 && packages.every((pkg) =>
+    pkg !== null && typeof pkg === 'object' && typeof pkg.name === 'string' && pkg.name.length > 0
+    && typeof pkg.sha256 === 'string' && HASH64.test(pkg.sha256));
+}
+
+/** Returns every whole encoding of a recognisable session nonce that must not leak. */
+export function nonceVariants(nonce) {
+  if (typeof nonce !== 'string' || nonce.length < MIN_NONCE_LENGTH) throw new ObserverError('observer-invalid-nonce', 'recognisable nonce must be at least 16 characters');
+  const set = new Set([nonce, nonce.toLowerCase(), encodeURIComponent(nonce), encodeURIComponent(nonce.toLowerCase())]);
+  const utf8 = Buffer.from(nonce, 'utf8');
+  set.add(utf8.toString('base64'));
+  set.add(utf8.toString('base64url'));
+  if (nonce.length % 2 === 0 && HEX.test(nonce)) {
+    const raw = Buffer.from(nonce, 'hex');
+    set.add(raw.toString('base64'));
+    set.add(raw.toString('base64url'));
+  }
+  return [...set].filter((v) => v.length > 0);
+}
+
+/** Every piece of 16 characters of the nonce and of its encodings, used to detect partial leaks while a challenge is open. */
+export function nonceParts(nonce) {
+  const parts = new Set();
+  for (const variant of nonceVariants(nonce)) {
+    const lower = variant.toLowerCase();
+    for (let i = 0; i + PARTIAL_NONCE_LENGTH <= lower.length; i += 1) parts.add(lower.slice(i, i + PARTIAL_NONCE_LENGTH));
+  }
+  return [...parts];
+}
+
+/** Checks one text surface for a nonce leak without echoing the nonce in the returned record. */
+export function findNonceLeak(text, nonce, { partial = false } = {}) {
+  if (typeof text !== 'string' || text.length === 0) return { leaked: false, matchKind: null };
+  const lower = text.toLowerCase();
+  for (const variant of nonceVariants(nonce)) {
+    if (text.includes(variant) || lower.includes(variant.toLowerCase())) return { leaked: true, matchKind: 'full' };
+  }
+  if (partial) {
+    for (const part of nonceParts(nonce)) {
+      if (lower.includes(part)) return { leaked: true, matchKind: 'partial' };
+    }
+  }
+  return { leaked: false, matchKind: null };
+}
+
+/**
+ * Scans the surfaces that were handed in at all four privacy boundaries; unreadable ones fail closed. `ok` speaks only for
+ * these surfaces: whether anything was handed in at all is decided by `buildObservation`.
+ */
+export function checkNoncePrivacy(artifacts, nonces) {
+  if (nonces.length === 0) throw new ObserverError('observer-invalid-nonce', 'a scan needs the nonce it looks for');
+  for (const nonce of nonces) nonceVariants(nonce);
+  const failures = [];
+  const scanText = (check, surface, text, partial) => {
+    if (typeof text !== 'string') { failures.push({ check, surface, matchKind: 'unreadable' }); return; }
+    for (const nonce of nonces) {
+      const hit = findNonceLeak(text, nonce, { partial });
+      if (hit.leaked) { failures.push({ check, surface, matchKind: hit.matchKind }); return; }
+    }
+  };
+  const scanItems = (check, items, partial) => {
+    for (const item of items ?? []) {
+      if (item.unreadable === true) { failures.push({ check, surface: item.surface, matchKind: 'unreadable' }); continue; }
+      scanText(check, item.surface, item.text, partial);
+    }
+  };
+  scanItems('logs-and-errors', artifacts.logsAndErrors, false);
+  for (const req of artifacts.requests ?? []) {
+    if (req.unreadable === true) { failures.push({ check: 'request-addresses', surface: req.surface ?? 'request', matchKind: 'unreadable' }); continue; }
+    scanText('request-addresses', `${req.surface ?? 'request'}:url`, req.url, false);
+    scanText('request-addresses', `${req.surface ?? 'request'}:query`, req.query ?? '', false);
+    scanText('request-addresses', `${req.surface ?? 'request'}:redirect`, req.redirectLocation ?? '', false);
+    scanText('request-addresses', `${req.surface ?? 'request'}:referer`, req.referer ?? '', false);
+  }
+  for (const pub of artifacts.publicRecords ?? []) {
+    if (pub.unreadable === true) { failures.push({ check: 'public-while-open', surface: pub.surface, matchKind: 'unreadable' }); continue; }
+    if (pub.challengeOpen !== false) scanText('public-while-open', pub.surface, pub.text, true);
+  }
+  for (const item of artifacts.evidenceAndStatus ?? []) {
+    if (item.unreadable === true) { failures.push({ check: 'evidence-for-others', surface: item.surface, matchKind: 'unreadable' }); continue; }
+    if (item.kind === 'evidence' || (item.recipient !== 'buyer' && item.recipient !== 'seller')) scanText('evidence-for-others', item.surface, item.text, false);
+  }
+  return deepFreeze({ ok: failures.length === 0, failures });
+}
+
+/** Classifies a physical outbound node HTTP request below retry, redirect and batching layers. */
+export function classifyNodeRequest({ method, url, body = '', credentialAddresses = [] }) {
+  let parsedUrl;
+  try { parsedUrl = new URL(url, 'http://127.0.0.1'); } catch { return 'other'; }
+  const upper = String(method ?? 'GET').toUpperCase();
+  const path = parsedUrl.pathname;
+  const asksForCredential = (text) => credentialAddresses.length > 0
+    ? credentialAddresses.some((addr) => text.includes(addr))
+    : STORAGE_ADDR.test(text);
+  let parsedBody = null;
+  try { parsedBody = body ? JSON.parse(body) : null; } catch { parsedBody = null; }
+  const rpcCall = parsedBody?.params?.[0]?.message ?? parsedBody?.params?.[0]?.extra ?? parsedBody?.method ?? null;
+  if (upper === 'POST' && rpcCall === 'getStorageProof' && asksForCredential(body)) return 'credential-proof';
+  if (upper === 'GET' && path.startsWith('/storage-program/') && asksForCredential(path)) return 'credential-record';
+  if (asksForCredential(`${path}${parsedUrl.search}${body}`)) return 'credential-other';
+  if (rpcCall === 'broadcastTx' || rpcCall === 'confirmTx') return 'write-or-payment';
+  return 'other';
+}
+
+/**
+ * Forward-only loopback proxy that records every physical request and response without altering bytes. `onRequest` gets each
+ * request before it is forwarded, so a request without an answer is known too; the caller then gets a 502.
+ */
+export async function startObservationProxy({ forward, key, cert, credentialAddresses = [], onRequest }) {
+  const requests = [];
+  const handler = async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const bodyBuf = Buffer.concat(chunks);
+    const bodyText = bodyBuf.toString('utf8');
+    const fullUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const entry = {
+      method: req.method ?? 'GET',
+      url: fullUrl.pathname,
+      query: fullUrl.search,
+      referer: typeof req.headers.referer === 'string' ? req.headers.referer : '',
+      redirectLocation: '',
+      classification: classifyNodeRequest({ method: req.method, url: req.url ?? '/', body: bodyText, credentialAddresses }),
+      bodyBytes: bodyBuf.byteLength,
+    };
+    requests.push(entry);
+    if (onRequest) onRequest(entry);
+    let reply;
+    try {
+      reply = await forward({ method: req.method ?? 'GET', url: req.url ?? '/', headers: req.headers, body: bodyBuf });
+    } catch { reply = { status: 502, body: '' }; }
+    const location = reply.headers?.location ?? reply.headers?.Location ?? '';
+    entry.redirectLocation = typeof location === 'string' ? location : '';
+    res.writeHead(reply.status, reply.headers ?? {}).end(reply.body);
+  };
+  const server = key && cert ? createHttpsServer({ key, cert }, handler) : createHttpServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const proto = key && cert ? 'https' : 'http';
+  const endpoint = `${proto}://127.0.0.1:${server.address().port}/`;
+  const close = () => new Promise((resolve) => { server.closeAllConnections?.(); server.close(() => resolve()); });
+  return { endpoint, requests, close };
+}
+
+/**
+ * Creates a passive acceptance observer that records runs without judgment, keys or execution power. `nonces` are the ones of
+ * this run; a case without a challenge says so with an empty list. An installed run also names `appDir`, where its packages are.
+ */
+export function createAcceptanceObserver({ catalog, caseId, kind, by, on, appDir, nonces, judged } = {}) {
+  if (judged !== undefined) throw new ObserverError('observer-authority-forbidden', 'observer must not set judged');
+  if (kind === 'live') throw new ObserverError('observer-live-forbidden', 'live runs belong to the live runner');
+  if (kind === 'installed' && !hasValidPackages(on?.packages)) throw new ObserverError('observer-missing-packages', 'installed runs require packed package digests');
+  if (!Array.isArray(nonces)) throw new ObserverError('observer-invalid-nonce', 'the nonces of this run must be named');
+  for (const nonce of nonces) nonceVariants(nonce);
+  const packageRoots = kind === 'installed' ? on.packages.map((pkg) => join(realpathSync(appDir), 'node_modules', pkg.name) + sep) : [];
+  const fromPackages = (loaded) => loaded.length > 0 && loaded.every((file) => packageRoots.some((root) => realpathSync(file).startsWith(root)));
+  const processes = new Map();
+  const gaps = new Set();
+  const seen = [];
+  const answers = [];
+  const readings = new Map();
+  const watchKey = (byParty, event) => `${byParty}:${event}`;
+  const readingOf = (job, byParty) => {
+    const key = `${byParty}:${job}`;
+    if (!readings.has(key)) readings.set(key, { calls: 0, questions: 0, saved: false, afterSavedCalls: 0, afterSavedQuestions: 0 });
+    return readings.get(key);
+  };
+
+  /** `loaded` are the files of the tested packages that this process says it has loaded, each as a full path. */
+  function startProcess(byParty, { watchedEvents = [], restart = false, job, loaded = [] } = {}) {
+    if (kind === 'installed' && byParty !== 'other' && !fromPackages(loaded)) throw new ObserverError('observer-not-installed', 'a buyer or seller process does not run the installed packages');
+    const id = `${byParty}-${processes.size + 1}`;
+    const watchedSet = new Set(watchedEvents);
+    processes.set(id, { by: byParty, watched: watchedSet, clean: false });
+    if (restart) {
+      seen.push({ event: 'restart', by: byParty, ...(job ? { job } : {}), happened: 'yes' });
+    }
+    return id;
+  }
+
+  /** `clean` says that the watch lasted until the process was gone, also when the test killed it. */
+  function endProcess(processId, { clean = true } = {}) {
+    const proc = processes.get(processId);
+    if (proc) proc.clean = clean;
+  }
+
+  function markWatchGap(byParty, event) {
+    gaps.add(watchKey(byParty, event));
+  }
+
+  function recordEvent(entry) {
+    seen.push(inOrder(entry, EVENT_KEYS));
+    if (!entry.job || (entry.event !== 'credential call' && entry.event !== 'credential question')) return;
+    const reading = readingOf(entry.job, entry.by);
+    const isCall = entry.event === 'credential call';
+    reading[isCall ? 'calls' : 'questions'] += 1;
+    if (reading.saved) reading[isCall ? 'afterSavedCalls' : 'afterSavedQuestions'] += 1;
+  }
+
+  /** The test says this as soon as the reading of one side is in its store. From then on that side reads nothing again. */
+  function markReadingSaved(job, byParty) {
+    readingOf(job, byParty).saved = true;
+  }
+
+  /** Notes a request that asks about a credential. Without `job` it could belong to any job. */
+  function recordRequest(request, job, byParty = 'buyer') {
+    if (request.classification.startsWith('credential-')) recordEvent({ event: 'credential question', by: byParty, job, happened: 'yes' });
+  }
+
+  function recordAnswer(entry) {
+    answers.push(inOrder(entry, ANSWER_KEYS));
+  }
+
+  function computeWatched() {
+    const byParty = new Map();
+    for (const proc of processes.values()) {
+      if (!byParty.has(proc.by)) byParty.set(proc.by, []);
+      byParty.get(proc.by).push(proc);
+    }
+    const watched = [];
+    for (const [party, list] of byParty.entries()) {
+      const allEvents = new Set();
+      for (const proc of list) for (const ev of proc.watched) allEvents.add(ev);
+      for (const event of allEvents) {
+        let how = 'whole';
+        if (!list.every((proc) => proc.watched.has(event))) how = 'in part';
+        if (!list.every((proc) => proc.clean)) how = 'in part';
+        if (gaps.has(watchKey(party, event))) how = 'in part';
+        watched.push({ event, by: party, how });
+      }
+    }
+    return watched;
+  }
+
+  function readingSummary(job, byParty) {
+    const reading = readings.get(`${byParty}:${job}`) ?? { calls: 0, questions: 0, saved: false, afterSavedCalls: 0, afterSavedQuestions: 0 };
+    return deepFreeze({ ...reading, readAgain: reading.afterSavedCalls > 0 || reading.afterSavedQuestions > 0 });
+  }
+
+  function buildRun() {
+    const run = {
+      format: RUN_FORMAT,
+      catalog,
+      case: caseId,
+      kind,
+      by,
+      on: {
+        build: on.build,
+        host: on.host,
+        ...(on.packages ? { packages: on.packages.map((p) => ({ name: p.name, sha256: p.sha256 })) } : {}),
+        ...(on.chain ? { chain: inOrder(on.chain, ['identity', 'block', 'blockHash']) } : {}),
+        standIns: [...(on.standIns ?? [])],
+      },
+      watched: computeWatched(),
+      seen: seen.map((e) => ({ ...e })),
+      answers: answers.map((a) => ({ ...a })),
+    };
+    const serialized = JSON.stringify(run);
+    if (Buffer.byteLength(serialized, 'utf8') > MAX_RUN_BYTES) throw new ObserverError('observer-oversized-run', 'emitted run exceeds byte limit');
+    for (const nonce of nonces) {
+      if (findNonceLeak(serialized, nonce, { partial: true }).leaked) throw new ObserverError('observer-secret-in-run', 'emitted run contains a session nonce');
+    }
+    return deepFreeze(run);
+  }
+
+  return deepFreeze({ startProcess, endProcess, markWatchGap, recordEvent, recordRequest, recordAnswer, markReadingSaved, readingSummary, buildRun });
+}
+
+// The artifacts with the nonce put once into the surface of `check`.
+function withLeak(artifacts, check, member, nonce) {
+  const leak = {
+    'logs-and-errors': { surface: 'control', text: nonce }, 'request-addresses': { surface: 'control', url: `/${nonce}` },
+    'public-while-open': { surface: 'control', text: nonce, challengeOpen: true }, 'evidence-for-others': { surface: 'control', kind: 'evidence', text: nonce },
+  }[check];
+  return { ...artifacts, [member]: [...(artifacts[member] ?? []), leak] };
+}
+
+// Whether at least one item in a surface was actually subject to `check` (not skipped as closed or party-private).
+const SURFACE_SCANNED = Object.freeze({
+  'logs-and-errors': (items) => items.length > 0,
+  'request-addresses': (items) => items.length > 0,
+  'public-while-open': (items) => items.some((pub) => pub.challengeOpen !== false),
+  'evidence-for-others': (items) => items.some((item) => item.kind === 'evidence' || (item.recipient !== 'buyer' && item.recipient !== 'seller')),
+});
+
+/**
+ * The observation of one host in one mode, computed from the observer's own `runs` and the `artifacts` of the same purchases.
+ * A leak case is clean only when at least one scannable item of its surface was handed in; its control puts the nonce there once and expects that surface to be named.
+ */
+export function buildObservation({ catalog, build, host, mode, packages = [], runs, artifacts, nonces }) {
+  const kind = { 'recorded-adapter': 'fixture', 'installed-consumer': 'installed' }[mode];
+  const samePackages = (run) => kind === 'fixture' || (hasValidPackages(packages) && JSON.stringify(run.on.packages) === JSON.stringify(packages));
+  if (runs.length === 0 || !runs.every((run) => run.kind === kind && run.catalog === catalog && run.on.build === build && samePackages(run))) throw new ObserverError('observer-run-mismatch', 'the runs do not belong to this observation');
+  const clean = checkNoncePrivacy(artifacts, nonces);
+  const noncePrivacyControls = Object.entries(NONCE_CONTROLS).map(([control, [check, member]]) => {
+    const lookedAt = SURFACE_SCANNED[check](artifacts[member] ?? []);
+    const leaked = checkNoncePrivacy(withLeak(artifacts, check, member, nonces[0]), nonces);
+    return {
+      control,
+      cleanPassed: lookedAt && !clean.failures.some((failure) => failure.check === check),
+      leakControlFailedAsExpected: leaked.failures.some((failure) => failure.check === check && failure.surface.startsWith('control')),
+    };
+  });
+  const calls = runs.flatMap((run) => run.answers.map((answer) => answer.job).concat(run.seen.map((event) => event.job)).flatMap((job) => ['buyer', 'seller'].map((side) =>
+    run.seen.filter((event) => event.event === 'credential call' && event.by === side && (event.job === job || event.job === undefined)).length)));
+  const observation = {
+    format: OBSERVATION_FORMAT, catalog, build, host, mode, packages,
+    runDigests: [...new Set(runs.map((run) => sha256(JSON.stringify(run))))],
+    noncePrivacyControls, maxCredentialCallsPerJob: Math.max(0, ...calls),
+  };
+  if (Buffer.byteLength(JSON.stringify(observation), 'utf8') > MAX_RUN_BYTES) throw new ObserverError('observer-oversized-run', 'the observation exceeds the byte limit');
+  return deepFreeze(observation);
+}
