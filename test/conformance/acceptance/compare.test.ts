@@ -9,6 +9,7 @@ import {
   OTHER_KNOWN_STATUSES,
   PAID_STATUSES,
   UNPAID_ENDED_STATUSES,
+  orderFits,
 } from "./compareRules.js";
 import {
   compareRun,
@@ -1158,5 +1159,123 @@ describe("ordered trace comparator", () => {
         answers: [{ job: "j1", by: "buyer", status: "settled_verified", cause }],
       })).result, cause).toBe("passed");
     }
+  });
+
+  it("enforces cross-side pairs 1, 2, 4, and 5 individually and skips uncertain earlier events", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+    const answers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+    const moveAfter = (seen: Run["seen"][number][], match: (e: Run["seen"][number], i: number) => boolean, target: (e: Run["seen"][number]) => boolean) => {
+      const next = [...seen];
+      const from = next.findIndex(match);
+      const [item] = next.splice(from, 1);
+      const to = next.findIndex(target);
+      next.splice(to + 1, 0, item!);
+      return next;
+    };
+
+    const p1 = moveAfter(goodSeen("first"), (e) => e.by === "seller" && e.event === "vet record", (e) => e.by === "buyer" && e.event === "payment");
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: p1, answers })).all
+      .some((d) => d.kind === "order-between-sides" && d.expected === "seller vet record" && d.actual === "buyer payment")).toBe(true);
+
+    const p2 = moveAfter(goodSeen("first"), (e) => e.by === "seller" && e.event === "write", (e) => e.by === "buyer" && e.event === "payment");
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: p2, answers })).all
+      .some((d) => d.kind === "order-between-sides" && d.expected === "seller write" && d.actual === "buyer payment")).toBe(true);
+
+    const p4 = moveAfter(goodSeen("first"), (e) => e.by === "buyer" && e.event === "challenge", (e) => e.by === "seller" && e.event === "other signature");
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: p4, answers })).all
+      .some((d) => d.kind === "order-between-sides" && d.expected === "buyer challenge" && d.actual === "seller other signature")).toBe(true);
+
+    const idSigIdx = goodSeen("first").findIndex((e) => e.by === "buyer" && e.event === "other signature");
+    const p5 = moveAfter(goodSeen("first"), (_, i) => i === idSigIdx, (e) => e.by === "seller" && e.event === "credential call");
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: p5, answers })).all
+      .some((d) => d.kind === "order-between-sides" && d.expected === "buyer other signature" && d.actual === "seller credential call")).toBe(true);
+
+    const unsureChallenge = [...p4];
+    unsureChallenge.unshift({ event: "challenge", by: "buyer", job: "first", happened: "unknown" });
+    expect(compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: unsureChallenge, answers })).all
+      .some((d) => d.kind === "order-between-sides" && d.expected === "buyer challenge")).toBe(false);
+  });
+
+  it("checks job end contradictions for held, open, and not started", () => {
+    const baseJob = JSON.parse(scenarios.toString("utf8")).cases.find((c: { case: string }) => c.case === "buy-ok").jobs[0];
+    const makeEndExp = (end: "held" | "open" | "not started") => readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1", parts: real.parts,
+      cases: [{ case: "buy-ok", jobs: [{ ...baseJob, end }] }],
+    }), "utf8"));
+
+    const heldAsClosed = compareRun(catalog, makeEndExp("held"), makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "closed" }],
+    }));
+    expect([heldAsClosed.result, heldAsClosed.first?.kind]).toEqual(["failed", "end-mismatch"]);
+
+    const openAsBought = compareRun(catalog, makeEndExp("open"), makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "bought" }],
+    }));
+    expect([openAsBought.result, openAsBought.first?.kind]).toEqual(["failed", "end-mismatch"]);
+
+    const notStartedAsBought = compareRun(catalog, makeEndExp("not started"), makeRun(catalog, {
+      answers: [{ job: "j1", by: "buyer", status: "bought" }],
+    }));
+    expect([notStartedAsBought.result, notStartedAsBought.first?.kind]).toEqual(["failed", "end-mismatch"]);
+  });
+
+  it("checks missing seller restarts and lowers unsure restarts to unknown", () => {
+    const watchAll = EVENTS.flatMap((event) => [
+      { event, by: "buyer" as const, how: "whole" as const },
+      { event, by: "seller" as const, how: "whole" as const },
+    ]);
+    const sellerCat = purchaseCatalog(["crash-after-nonce-used-up"]);
+    const crashCase = real.cases.find((c) => c.case === "crash-after-nonce-used-up")!;
+    const crashExp = readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [crashCase],
+    }), "utf8"));
+    const crashAnswers = [
+      { job: "about the seller", by: "buyer" as const, status: "closed", cause: "check-interrupted" },
+      { job: "about the buyer", by: "buyer" as const, status: "closed", cause: "check-interrupted" },
+    ];
+    const missingSellerRestart = compareRun(sellerCat, crashExp, makeRun(sellerCat, {
+      case: "crash-after-nonce-used-up",
+      watched: watchAll,
+      seen: [{ event: "restart", by: "buyer", job: "about the seller", happened: "yes" }],
+      answers: crashAnswers,
+    }));
+    expect(missingSellerRestart.all.some((d) => d.kind === "missing-restart" && d.job === "about the buyer" && d.by === "seller")).toBe(true);
+    expect(missingSellerRestart.result).toBe("failed");
+
+    const buyerCat = purchaseCatalog(["restart-before-read"]);
+    const restartCase = real.cases.find((c) => c.case === "restart-before-read")!;
+    const restartExp = readExpected(Buffer.from(JSON.stringify({
+      format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [restartCase],
+    }), "utf8"));
+    const unsureRestart = compareRun(buyerCat, restartExp, makeRun(buyerCat, {
+      case: "restart-before-read",
+      watched: watchAll,
+      seen: [...goodSeen("first"), { event: "restart", by: "buyer", job: "first", happened: "unknown" }],
+      answers: [{ job: "first", by: "buyer", status: "bought" }],
+    }));
+    expect([unsureRestart.result, unsureRestart.first?.kind]).toEqual(["unknown", "missing-restart"]);
+  });
+
+  it("skips only unknown event kinds and accepts repeated unbounded events in orderFits", () => {
+    expect(orderFits(["prompt", "challenge", "payment"], ["prompt", "payment"], new Set(), new Set(["prompt"]))).toBe(false);
+    expect(orderFits(["prompt", "challenge", "payment"], ["prompt", "payment"], new Set(), new Set(["challenge"]))).toBe(true);
+    expect(orderFits(["prompt", "challenge"], ["prompt", "prompt", "challenge"], new Set(["prompt"]), new Set(["vet record"]))).toBe(true);
+    expect(orderFits(["prompt", "challenge"], ["prompt", "prompt", "challenge"], new Set(), new Set(["vet record"]))).toBe(false);
+  });
+
+  it("treats event kinds named in unreadableCopies as skippable without order-mismatch", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+    const movedPrompt = goodSeen("first");
+    const [prompt] = movedPrompt.splice(13, 1);
+    movedPrompt.splice(16, 0, prompt!);
+    const out = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", seen: movedPrompt, answers: [{ job: "first", by: "buyer", status: "bought" }],
+    }), { unreadableCopies: [{ job: "first", by: "buyer", what: "prompt", why: "log entry corrupt" }] });
+    expect(out.result).toBe("unknown");
+    expect(out.all.some((d) => d.kind === "order-mismatch")).toBe(false);
   });
 });

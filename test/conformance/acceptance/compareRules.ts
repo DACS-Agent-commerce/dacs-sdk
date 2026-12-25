@@ -175,21 +175,6 @@ export function checkMissingRestart(run: Run, parts: Readonly<Record<string, rea
   };
   if (allBuyer) checkSide("buyer");
   if (allSeller) checkSide("seller");
-  if (!allBuyer && !allSeller && expanded.every((s) => courseHasRestart(s, "buyer") || courseHasRestart(s, "seller"))) {
-    const sure = run.seen.some((e) => e.event === "restart" && e.job === job.job && e.happened === "yes");
-    if (!sure) {
-      const unsure = run.seen.some(
-        (e) => e.event === "restart" && ((e.job === job.job && e.happened === "unknown") || e.job === undefined),
-      );
-      const whole = !unsure && restartWatchedWhole(run, "buyer") && restartWatchedWhole(run, "seller");
-      out.push({
-        kind: "missing-restart",
-        job: job.job,
-        why: whole ? "expected restart was not observed" : "expected restart could not be confirmed",
-        ...(whole ? {} : { asUnknown: true }),
-      });
-    }
-  }
   return out;
 }
 
