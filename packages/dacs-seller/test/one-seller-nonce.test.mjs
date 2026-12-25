@@ -74,8 +74,8 @@ async function fixture(t, options = {}) {
     jobId: body.scope.jobId, listingPin: pin, agreementHash: sellerContextScopeHash(body.scope), method: 'POST', path,
     bodyHash: sha256Hex(JSON.stringify(body)), nonce: Buffer.from(`TEST-${time}-${generation}`).toString('base64url'), issuedAt: time, expiresAt: time + 60000 });
   const issue = async (jobId = JOB) => { const body = challengeBody(jobId); return store.challenges.issue(request(body, DACS_SELLER_HTTP_PATHS.contextChallenge), sellerContextScopeHash(body.scope)); };
-  const input = async (jobId = JOB, amend = () => {}) => {
-    const { sessionNonce } = await issue(jobId);
+  const input = async (jobId = JOB, amend = () => {}, issued = null) => {
+    const { sessionNonce } = issued ?? await issue(jobId);
     const bundle = { bundleVersion: '1', presentedBy: buyer.claim, presentedAt: time, sessionNonce, claims: [{ ref: buyer.claim }] };
     amend(bundle);
     bundle.presentation = { kind: 'per-claim', signatures: [{ ref: buyer.claim, signature: buyer.signBytes(Buffer.from('dacs-bundle-presentation:v1:' + identityBundleHash(bundle))).toString('base64url') }] };
@@ -265,7 +265,7 @@ test(card('T01'), async t => {
 });
 
 test(card('T02'), async t => {
-  const c = await composed(t), second = c.issueChallenge();
+  const c = await composed(t), second = c.issueChallenge(JOB2);
   const input = await c.f.input(), other = c.present(second.sessionNonce);
   await acceptAtContext(c, input);
   await c.reopen();
@@ -353,7 +353,7 @@ test(card('T09'), async t => {
   assert.equal(c.f.store.challenges.jobBinding(JOB), null);
   assert.equal(c.agent.stageOf(JOB), null);
   // The same challenge on the context route, whose scope it was not issued for, fails as a mismatch.
-  const input = await c.f.input(JOB, bundle => { bundle.sessionNonce = issued.sessionNonce; });
+  const input = await c.f.input(JOB, undefined, issued);
   assert.equal((await errorOf(c.f.attempt(input))).code, 'context_challenge_mismatch');
   const row = c.f.store.challenges.retained(issued.sessionNonce);
   assert.equal(row.state, 'failed'); assert.equal(row.failure.code, 'context_challenge_mismatch'); assert.equal(c.admitReads(), 0);

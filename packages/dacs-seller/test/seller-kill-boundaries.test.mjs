@@ -454,7 +454,7 @@ function ledgerWorld(t, stopped) {
   return { open, inputOf, recordOf, rows, bindings };
 }
 
-test('KILL refuses challenge issuance and attempts before any ledger write', async (t) => {
+test('KILL refuses challenge issuance before any ledger write, and an attempt it refuses uses up its own challenge alone', async (t) => {
   const stop = killDirectory(t);
   const l = ledgerWorld(t, stop.isStopped), ledger = l.open();
   stop.createKill();
@@ -469,7 +469,9 @@ test('KILL refuses challenge issuance and attempts before any ledger write', asy
   assert.deepEqual(ledger.attempt(l.inputOf(jobFor('attempt'), open)), { kind: 'refused', code: 'seller_stopped', status: 503 });
   const replay = ledger.attempt(l.inputOf(jobFor('replay'), replayed));
   assert.notEqual(replay.code, 'seller_stopped', 'an attempted row still answers its stored state');
-  assert.deepEqual(l.rows(), before, 'a stopped attempt writes nothing');
+  const refusedRow = { state: 'failed', failure: JSON.stringify({ code: 'seller_stopped', status: 503, at: NOW }), presentationHash: l.inputOf(jobFor('attempt'), open).presentationHash };
+  const plain = (rows) => rows.map((row) => ({ ...row }));
+  assert.deepEqual(plain(l.rows()), plain(before).map((row) => (row.jobId === jobFor('attempt') ? { ...row, ...refusedRow } : row)), 'a stopped attempt uses its challenge up and changes no other row');
 
   // Through the composed host: KILL created after the challenge route's early stop check is refused by the ledger's own check.
   const w = await killHost(t), host = await w.start();
@@ -500,7 +502,7 @@ test('KILL refuses challenge issuance and attempts before any ledger write', asy
   assert.deepEqual(w.challenges(ledgerCut), [], 'the store\'s stop check refused the issuance');
 });
 
-test('KILL created after the early stop check and before the ledger transaction: issuance and the first attempt commit nothing and answer seller_stopped', (t) => {
+test('KILL created after the early stop check and before the ledger transaction: issuance commits nothing, the first attempt uses its challenge up, and both answer seller_stopped', (t) => {
   const stop = killDirectory(t);
   // The ledger's stop check, which creates KILL just before it reads when armed: the step between the route's check and the ledger's.
   let armed = false;
@@ -512,13 +514,13 @@ test('KILL created after the early stop check and before the ledger transaction:
   assert.deepEqual(l.rows(), []);
   stop.removeKill();
   const { sessionNonce } = ledger.issue({ jobId: jobFor('cut-attempt'), buyer: LEDGER_BUYER }, SCOPE, LIVE);
-  const issued = l.rows();
   assert.equal(stop.isStopped(), false, 'the route\'s early check is open');
   armed = true;
-  assert.deepEqual(ledger.attempt(l.inputOf(jobFor('cut-attempt'), sessionNonce)), { kind: 'refused', code: 'seller_stopped', status: 503 });
-  assert.deepEqual(l.rows(), issued, 'the row is still issued, with no presentation recorded');
+  const input = l.inputOf(jobFor('cut-attempt'), sessionNonce);
+  assert.deepEqual(ledger.attempt(input), { kind: 'refused', code: 'seller_stopped', status: 503 });
+  assert.deepEqual(l.rows().map(({ state, presentationHash }) => ({ state, presentationHash })), [{ state: 'failed', presentationHash: input.presentationHash }], 'the row is used up, with the presentation recorded');
   stop.removeKill();
-  assert.equal(ledger.attempt(l.inputOf(jobFor('cut-attempt'), sessionNonce)).kind, 'validate', 'the unused challenge can still be attempted');
+  assert.deepEqual(ledger.attempt(input), { kind: 'refused', code: 'context_challenge_failed', status: 409, cause: 'seller_stopped' }, 'the used challenge is not attempted again');
 });
 
 // The stop check that answers open the first time it is read and creates KILL right after: the route's own early check, then the ledger's.
