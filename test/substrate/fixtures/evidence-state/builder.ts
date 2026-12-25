@@ -112,6 +112,7 @@ export interface FixtureRawBundle {
   readonly validatorLists: FixtureValidatorRow[][];
   readonly entries: FixtureStorageEntry[];
   readonly asOfBlock: number;
+  readonly refreshBlocks?: FixtureBlock[];
 }
 
 export interface FixtureStateCaseInput {
@@ -381,6 +382,7 @@ export interface BuildChainOptions {
   readonly validators?: FixtureValidator[];
   readonly shardSize?: number;
   readonly commitLock?: boolean;
+  readonly widePoolFrom?: number | null;
   readonly startHeight?: number;
   readonly blockCount?: number;
   readonly startTimestampSec?: number;
@@ -417,7 +419,9 @@ export function buildSignedChain(options: BuildChainOptions = {}): MutableChain 
   const tree = options.tree ?? defaultFourRecordTree(owner);
   const genesisHash = options.genesisHash ?? sha256Hex("fixture-genesis-chain");
   const chainId = options.chainId ?? 7;
-  const signing: SigningRules = { shardSize, commitLock };
+  const signing: SigningRules = options.widePoolFrom === undefined
+    ? { shardSize, commitLock }
+    : { shardSize, commitLock, widePoolFrom: options.widePoolFrom };
   const nullHash = sha256Hex("null");
 
   const listMap = new Map<string, FixtureValidatorRow[]>();

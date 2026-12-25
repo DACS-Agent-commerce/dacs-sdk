@@ -395,6 +395,8 @@ export type NonDefinitiveEvidenceDecision = Extract<
 export interface SigningRules {
   readonly shardSize: number;
   readonly commitLock: boolean;
+  /** Height from which every 720th block uses the wider validator pool, or `null` when never active. */
+  readonly widePoolFrom?: number | null;
 }
 
 /** What a check starts from. It comes from the local side, never from a packet or a node's reply. */
@@ -403,4 +405,6 @@ export interface TrustedStart {
   /** The block to start at: the one written into this release, or the last one this installation has checked itself. `null`: none is held. */
   readonly checkpoint: Readonly<{ height: number; hash: string }> | null;
   readonly signing: Readonly<SigningRules>;
+  /** Up to three trusted height and hash pairs for the last multiples of 720 at or below `checkpoint`. */
+  readonly refreshBlocks?: readonly Readonly<{ height: number; hash: string }>[];
 }

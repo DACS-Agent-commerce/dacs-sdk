@@ -28,6 +28,8 @@ export interface RawStateProofBundle {
   readonly validatorLists: readonly unknown[];
   readonly entries: readonly unknown[];
   readonly asOfBlock: number;
+  /** Optional content of up to three trusted refresh blocks used only for their peer lists. */
+  readonly refreshBlocks?: readonly unknown[];
 }
 
 export interface StateFacts {
@@ -68,9 +70,20 @@ function buildRoster(rows: readonly ValidatorRow[], setHash: string, quorum: num
   return { setHash, quorumWeight: quorum, members };
 }
 
-function buildStateFacts(raw: unknown, signing: unknown): { readonly facts: StateFacts; readonly history: History } {
+function buildStateFacts(
+  raw: unknown,
+  signing: unknown,
+  trustedRefreshBlocks?: unknown,
+  checkpoint?: Readonly<{ height: number; hash: string }> | null,
+): { readonly facts: StateFacts; readonly history: History } {
   if (!isRecord(raw) || !isValidSigning(signing)) throw new EvidenceStop("invalid", "input-malformed");
-  const history = readHistory(raw.blocks as readonly unknown[], raw.validatorLists as readonly unknown[]);
+  const history = readHistory(
+    raw.blocks as readonly unknown[],
+    raw.validatorLists as readonly unknown[],
+    raw.refreshBlocks,
+    trustedRefreshBlocks,
+    checkpoint,
+  );
   const { blocks, lists } = history;
   const first = blocks[0]!;
   const anchorIndex = blocks.length - 1;
@@ -229,7 +242,7 @@ export async function verifyStateEvidence(
     : "public";
   const freshness = limits!.freshness;
   try {
-    const { facts, history } = buildStateFacts(raw, trust.signing);
+    const { facts, history } = buildStateFacts(raw, trust.signing, trust.refreshBlocks, trust.checkpoint);
     const first = history.blocks[0]!;
     const cp = trust.checkpoint;
     if (first.number !== cp.height || first.hash !== cp.hash.toLowerCase()) {
@@ -259,13 +272,13 @@ export async function verifyStateEvidence(
 
 /** Verifies one walk of blocks from `trust.checkpoint` and returns the checked blocks or the first refusal. */
 export async function checkedBlocks(
-  raw: Readonly<Pick<RawStateProofBundle, "blocks" | "validatorLists">>,
+  raw: Readonly<Pick<RawStateProofBundle, "blocks" | "validatorLists" | "refreshBlocks">>,
   trust: Readonly<TrustedStart>,
 ): Promise<readonly CheckedBlock[] | StopResult> {
   if (trust.checkpoint === null) return { verdict: "unknown", reason: "proof-unverified" };
   if (!isRecord(raw)) return { verdict: "invalid", reason: "input-malformed" };
   try {
-    const history = readHistory(raw.blocks, raw.validatorLists);
+    const history = readHistory(raw.blocks, raw.validatorLists, raw.refreshBlocks, trust.refreshBlocks, trust.checkpoint);
     const first = history.blocks[0]!;
     const cp = trust.checkpoint;
     if (first.number !== cp.height || first.hash !== cp.hash.toLowerCase()) {

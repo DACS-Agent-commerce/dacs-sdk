@@ -13,9 +13,13 @@ const MAX_CONTENT_BYTES = 65_536;
 const MAX_SIGNATURES = 256;
 const MAX_VALIDATOR_STATUS_LENGTH = 64;
 const MAX_VALIDATOR_STAKE_LENGTH = 128;
-const WIDE_POOL_INTERVAL_BLOCKS = 720;
+/** Interval between blocks whose committed peer lists contribute to the wider signing pool. */
+export const WIDE_POOL_INTERVAL_BLOCKS = 720;
+/** Number of earlier refresh blocks united with the parent's peer list. */
+export const WIDE_POOL_DEPTH = 3;
 const MAX_VALIDATOR_LISTS = EVIDENCE_HARD_LIMITS.maxRosterTransitions + 1;
 const HEX64 = /^[0-9a-f]{64}$/;
+const HEX64_CI = /^[0-9a-f]{64}$/i;
 const IDENTITY = /^(?:0x)?([0-9a-f]{64})$/;
 const SIGNATURE = /^(?:0x)?([0-9a-f]{128})$/;
 const DECIMAL = /^[0-9]+$/;
@@ -58,6 +62,29 @@ export interface CheckedBlock {
 export interface History {
   readonly blocks: readonly CheckedBlock[];
   readonly lists: ReadonlyMap<string, readonly ValidatorRow[]>;
+  readonly refreshPeerlists?: ReadonlyMap<number, readonly string[]>;
+}
+
+/** Whether block `height` is a multiple of 720 subject to the wider validator pool rule. */
+export function isWidePoolHeight(height: number): boolean {
+  return Number.isSafeInteger(height) && height > 0 && height % WIDE_POOL_INTERVAL_BLOCKS === 0;
+}
+
+/**
+ * Earlier refresh block heights united with the parent's peer list at `height`, newest first.
+ * When the window reaches before block 1, it ends with 0.
+ */
+export function widePoolRefreshHeights(height: number): number[] {
+  const heights: number[] = [];
+  for (let j = 1; j <= WIDE_POOL_DEPTH; j += 1) {
+    const sample = height - j * WIDE_POOL_INTERVAL_BLOCKS;
+    if (sample < 1) {
+      heights.push(0);
+      break;
+    }
+    heights.push(sample);
+  }
+  return heights;
 }
 
 /** Thrown and caught inside the evidence folder to stop at the first refusal row. */
@@ -215,8 +242,117 @@ function readValidatorLists(validatorLists: readonly unknown[]): ReadonlyMap<str
   return lists;
 }
 
+function readTrustedRefreshBlocks(
+  trustedRefresh: unknown,
+  checkpoint?: Readonly<{ height: number; hash: string }> | null,
+): ReadonlyMap<number, string> {
+  if (trustedRefresh === undefined) return new Map();
+  if (!Array.isArray(trustedRefresh)) {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  if (trustedRefresh.length > WIDE_POOL_DEPTH) {
+    throw new EvidenceStop("invalid", "input-too-large");
+  }
+  const trusted = new Map<number, string>();
+  for (let i = 0; i < trustedRefresh.length; i += 1) {
+    if (!Object.hasOwn(trustedRefresh, i)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const entry: unknown = trustedRefresh[i];
+    if (!isPlainObject(entry) || !isHeight(entry.height) || typeof entry.hash !== "string" || !HEX64_CI.test(entry.hash)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (!isWidePoolHeight(entry.height) || trusted.has(entry.height)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const hash = entry.hash.toLowerCase();
+    if (checkpoint !== undefined && checkpoint !== null) {
+      if (entry.height > checkpoint.height) {
+        throw new EvidenceStop("invalid", "input-malformed");
+      }
+      if (entry.height === checkpoint.height && hash !== checkpoint.hash.toLowerCase()) {
+        throw new EvidenceStop("invalid", "ancestry-broken");
+      }
+    }
+    trusted.set(entry.height, hash);
+  }
+  return trusted;
+}
+
+function readExtraRefreshBlocks(
+  rawRefresh: unknown,
+  trustedByHeight: ReadonlyMap<number, string>,
+  totalBytesStart: number,
+): ReadonlyMap<number, readonly string[]> {
+  if (rawRefresh === undefined) return new Map();
+  if (!Array.isArray(rawRefresh)) {
+    throw new EvidenceStop("invalid", "input-malformed");
+  }
+  if (rawRefresh.length > WIDE_POOL_DEPTH) {
+    throw new EvidenceStop("invalid", "input-too-large");
+  }
+  let totalBytes = totalBytesStart;
+  const seen = new Set<number>();
+  const peerlists = new Map<number, readonly string[]>();
+  for (let i = 0; i < rawRefresh.length; i += 1) {
+    if (!Object.hasOwn(rawRefresh, i)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    const raw: unknown = rawRefresh[i];
+    if (!isPlainObject(raw) || !isHeight(raw.number) || !isHex64(raw.hash) || typeof raw.contentBytes !== "string") {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (raw.contentBytes.length > MAX_CONTENT_BYTES) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    const bytes = ENCODER.encode(raw.contentBytes);
+    if (bytes.byteLength > MAX_CONTENT_BYTES) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    totalBytes += bytes.byteLength;
+    if (totalBytes > EVIDENCE_HARD_LIMITS.maxInputBytes) {
+      throw new EvidenceStop("invalid", "input-too-large");
+    }
+    if (seen.has(raw.number)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    seen.add(raw.number);
+    if (sha256Hex(bytes) !== raw.hash) {
+      throw new EvidenceStop("invalid", "evidence-contradictory");
+    }
+    let content: unknown;
+    try {
+      content = JSON.parse(raw.contentBytes);
+    } catch {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (!isPlainObject(content)) {
+      throw new EvidenceStop("invalid", "input-malformed");
+    }
+    if (!isHeight(content.number)) {
+      throw new EvidenceStop("unknown", "proof-unverified");
+    }
+    if (content.number !== raw.number) {
+      throw new EvidenceStop("invalid", "ancestry-broken");
+    }
+    const trustedHash = trustedByHeight.get(raw.number);
+    if (trustedHash === undefined) continue;
+    if (raw.hash !== trustedHash) {
+      throw new EvidenceStop("invalid", "evidence-contradictory");
+    }
+    peerlists.set(raw.number, readPeerlist(content.peerlist));
+  }
+  return peerlists;
+}
+
 /** Reads and binds raw blocks and validator lists from `contentBytes` without checking signatures yet. */
-export function readHistory(blocks: readonly unknown[], validatorLists: readonly unknown[]): History {
+export function readHistory(
+  blocks: readonly unknown[],
+  validatorLists: readonly unknown[],
+  refreshBlocks?: unknown,
+  trustedRefreshBlocks?: unknown,
+  checkpoint?: Readonly<{ height: number; hash: string }> | null,
+): History {
   if (!Array.isArray(blocks) || !Array.isArray(validatorLists)) {
     throw new EvidenceStop("invalid", "input-malformed");
   }
@@ -291,7 +427,9 @@ export function readHistory(blocks: readonly unknown[], validatorLists: readonly
     }));
   }
 
-  return { blocks: Object.freeze(checked), lists: readValidatorLists(validatorLists) };
+  const trustedRefresh = readTrustedRefreshBlocks(trustedRefreshBlocks, checkpoint);
+  const refreshPeerlists = readExtraRefreshBlocks(refreshBlocks, trustedRefresh, totalBytes);
+  return { blocks: Object.freeze(checked), lists: readValidatorLists(validatorLists), refreshPeerlists };
 }
 
 /** Quorum threshold `floor(2 * shardSize / 3) + 1`. */
@@ -321,9 +459,46 @@ export function signersAfter(history: History, prev: CheckedBlock): ReadonlySet<
 
 function signerPool(peerlist: readonly string[], active: ReadonlySet<string>, quorum: number): string[] {
   const listed = peerlist.length > 0
-    ? [...new Set(peerlist.map((entry) => entry.replace(/^0x/, "").toLowerCase()).filter((id) => active.has(id)))]
+    ? [...new Set(peerlist.map((entry) => entry.toLowerCase().replace(/^0x/, "")).filter((id) => active.has(id)))]
     : [...active];
   return listed.length < quorum && active.size > listed.length ? [...active] : listed;
+}
+
+function effectivePeerlist(
+  refreshPeerlists: ReadonlyMap<number, readonly string[]>,
+  blockNumber: number,
+  parentPeerlist: readonly string[],
+  widePoolFrom: unknown,
+): readonly string[] {
+  if (!isWidePoolHeight(blockNumber) || widePoolFrom === null) {
+    return parentPeerlist;
+  }
+  if (!isHeight(widePoolFrom)) {
+    throw new EvidenceStop("unknown", "validator-pool-unverified");
+  }
+  if (blockNumber < widePoolFrom) {
+    return parentPeerlist;
+  }
+  const needed = widePoolRefreshHeights(blockNumber);
+  const sampleLists: (readonly string[])[] = [];
+  for (const sampleHeight of needed) {
+    if (sampleHeight < 1) {
+      throw new EvidenceStop("unknown", "validator-pool-unverified");
+    }
+    const samplePeerlist = refreshPeerlists.get(sampleHeight);
+    if (samplePeerlist === undefined) {
+      throw new EvidenceStop("unknown", "validator-pool-unverified");
+    }
+    sampleLists.push(samplePeerlist);
+  }
+  if (parentPeerlist.length === 0) {
+    return parentPeerlist;
+  }
+  const combined: string[] = [...parentPeerlist];
+  for (const list of sampleLists) {
+    for (const entry of list) combined.push(entry);
+  }
+  return combined;
 }
 
 async function verifySignature(
@@ -362,14 +537,13 @@ export async function checkHistorySignatures(history: History, rules: SigningRul
   }
   const quorum = quorumOf(rules);
   const keyCache = new Map<string, CryptoKey>();
+  const refreshPeerlists = new Map<number, readonly string[]>(history.refreshPeerlists);
   for (let i = 1; i < history.blocks.length; i += 1) {
     const prev = history.blocks[i - 1]!;
     const block = history.blocks[i]!;
-    if (block.number % WIDE_POOL_INTERVAL_BLOCKS === 0) {
-      throw new EvidenceStop("unknown", "validator-pool-unverified");
-    }
     const active = signersAfter(history, prev);
-    const pool = signerPool(prev.peerlist, active, quorum);
+    const peerlist = effectivePeerlist(refreshPeerlists, block.number, prev.peerlist, rules.widePoolFrom);
+    const pool = signerPool(peerlist, active, quorum);
     if (pool.length > rules.shardSize) {
       throw new EvidenceStop("unknown", "proof-unverified");
     }
@@ -409,6 +583,9 @@ export async function checkHistorySignatures(history: History, rules: SigningRul
     }
     if (valid < quorum) {
       throw new EvidenceStop(failed ? "invalid" : "unknown", failed ? "evidence-contradictory" : "proof-unverified");
+    }
+    if (isWidePoolHeight(block.number)) {
+      refreshPeerlists.set(block.number, block.peerlist);
     }
   }
 }
