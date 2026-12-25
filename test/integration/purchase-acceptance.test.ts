@@ -1632,6 +1632,157 @@ describe("joinHostEvidence", () => {
     expect(incomplete.unchecked).toEqual(expected);
   });
 
+  it("is not complete when a prepared fixture case is missing even if all claimed hosts pass", () => {
+    const b = baseline({ completeOnly: true });
+    const summary = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(summary.hostReports.every((r) => r.status === "passed")).toBe(true);
+    expect(summary.unclaimedHosts).toEqual([]);
+    expect(summary.unreadable).toEqual([]);
+    expect(summary.overallCoverage.complete).toBe(false);
+    expect(summary.complete).toBe(false);
+  });
+
+  it("rejects a second package whose digest differs from the candidate", () => {
+    const b = baseline({ completeOnly: true });
+    const twoPkgs = [
+      { name: "@kynesyslabs/dacs", sha256: PKG_SHA_A },
+      { name: "@kynesyslabs/dacs-node", sha256: PKG_SHA_A },
+    ];
+    const mismatchedPkgs = [
+      { name: "@kynesyslabs/dacs", sha256: PKG_SHA_A },
+      { name: "@kynesyslabs/dacs-node", sha256: PKG_SHA_B },
+    ];
+    const cand = readCandidate(toBytes({ ...b.candidateRaw, packages: twoPkgs }));
+    const webBadPkg = readHostEvidence(toBytes({ ...b.webHostRaw, packages: mismatchedPkgs }));
+    const stdioOkPkg = readHostEvidence(toBytes({ ...b.stdioHostRaw, packages: twoPkgs }));
+    const webGoodRun = makeRun(b.catalog, {
+      on: { build: BUILD_A, host: "http-browser", packages: twoPkgs, standIns: [] },
+    });
+    const webGoodCmp = makeCmp(b.catalog, webGoodRun, "http-browser");
+    const webWithGoodRun = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      packages: mismatchedPkgs,
+      runDigests: [webGoodRun.digest],
+      comparisonDigests: [webGoodCmp.digest],
+    }));
+
+    expect(checkRunnerGate(b.catalog, cand, webBadPkg, b.request, 1000)).toMatchObject({
+      allowed: false,
+      refusal: "package-mismatch",
+    });
+
+    const hostMismatch = joinHostEvidence(
+      b.catalog,
+      cand,
+      [webWithGoodRun, stdioOkPkg],
+      [webGoodRun, b.stdioRun, b.prepRun],
+      [webGoodCmp, b.stdioCmp],
+      [],
+    );
+    expect(hostMismatch.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["package-mismatch"],
+    });
+    expect(hostMismatch.complete).toBe(false);
+
+    const webBadRun = makeRun(b.catalog, {
+      on: { build: BUILD_A, host: "http-browser", packages: mismatchedPkgs, standIns: [] },
+    });
+    const webBadCmp = makeCmp(b.catalog, webBadRun, "http-browser");
+    const webHostOk = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      packages: twoPkgs,
+      runDigests: [webBadRun.digest],
+      comparisonDigests: [webBadCmp.digest],
+    }));
+    const runMismatch = joinHostEvidence(
+      b.catalog,
+      cand,
+      [webHostOk, stdioOkPkg],
+      [webBadRun, b.stdioRun, b.prepRun],
+      [webBadCmp, b.stdioCmp],
+      [],
+    );
+    expect(runMismatch.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["run-package-mismatch", "incomplete-run"],
+    });
+    expect(runMismatch.complete).toBe(false);
+  });
+
+  it("rejects a run also listed by an unclaimed host", () => {
+    const b = baseline({ completeOnly: true });
+    const unclaimedSeller = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      host: "seller",
+      owners: ["sdk-observer", "installed-identity"],
+      capabilities: ["seller-admission"],
+      selectedCases: [],
+      runDigests: [b.webRun.digest],
+      comparisonDigests: [],
+    }));
+    const summary = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost, unclaimedSeller],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(summary.unclaimedHosts).toEqual(["seller"]);
+    expect(summary.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["host-substitution", "incomplete-run"],
+    });
+    expect(summary.complete).toBe(false);
+  });
+
+  it("treats host-owner-mismatch and host-has-no-installed-cases as hard failures on their own", () => {
+    const b = baseline({ completeOnly: true });
+    const extraOwner = readHostEvidence(toBytes({
+      ...b.webHostRaw,
+      owners: ["web-approval", "command-line-join"],
+    }));
+    const ownerRes = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [extraOwner, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(ownerRes.hostReports.find((r) => r.host === "http-browser")).toMatchObject({
+      status: "failed",
+      reasons: ["host-owner-mismatch", "case-not-selected", "unlisted-comparison"],
+    });
+    expect(ownerRes.complete).toBe(false);
+
+    const candWithNode = readCandidate(toBytes({
+      ...b.candidateRaw,
+      claimedHosts: ["http-browser", "stdio", "node"],
+    }));
+    const nodeRes = joinHostEvidence(
+      b.catalog,
+      candWithNode,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(nodeRes.hostReports.find((r) => r.host === "node")).toMatchObject({
+      status: "failed",
+      reasons: ["host-has-no-installed-cases", "missing-host-evidence"],
+    });
+    expect(nodeRes.complete).toBe(false);
+  });
+
   it("asks for no comparison of a case about the Agreement record on the chain", () => {
     const bAgr = baseline({ includeAgreement: true, agreementGroup: "agreement-record" });
     const agrCase = bAgr.catalog.cases.find((c) => c.id === "c-agreement")!;
