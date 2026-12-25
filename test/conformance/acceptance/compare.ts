@@ -6,6 +6,7 @@ import { array, literal, object, oneOf, optional, parse, refine, string } from "
 import { encodeRun, LedgerError, MAX_RUN_BYTES } from "./ledger.js";
 import { COUNTS, count, shows, type Catalog, type Count, type Counted, type Run } from "./trace.js";
 import { play, spread, type Expected, type Job, type Side } from "./model.js";
+import { orderFits } from "./compareRules.js";
 
 /** Exact refusal and discrepancy words produced by the ordered trace comparator. */
 export const DISCREPANCY_KINDS = [
@@ -196,14 +197,22 @@ export function compareRun(
     for (const job of expected.jobs) {
       const fromState = job.before ? play(spread(expectedFile.parts, job.before)).state : undefined;
       if (!run.answers.some((a) => a.job === job.job && a.by === "buyer")) push({ kind: "answer-missing", job: job.job, by: "buyer", why: "no answer of the buyer's program was recorded" });
-      const needsActivity = (["buyer", "seller"] as const).some((s) => COUNTS.some((k) => (job.counts[s]?.[k]?.[0] ?? 0) > 0));
+      const needsActivity = (["buyer", "seller"] as const).some((s) => COUNTS.some((k) => {
+        const min = job.counts[s]?.[k]?.[0] ?? 0;
+        if (min <= 0) return false;
+        const c = count(run, k, s, job.job);
+        return c.known && c.n === 0;
+      }));
       if (needsActivity && !observedJobs.has(job.job)) push({ kind: "missing-job", job: job.job, why: "expected job was not observed" });
       for (const side of ["buyer", "seller"] as const) {
         const unbounded = new Set<Counted>();
+        const mayMiss = new Set<Counted>();
+        for (const copy of options.unreadableCopies ?? []) if (copy.job === job.job && copy.by === side) mayMiss.add(copy.what);
         for (const what of COUNTS) {
           const [min, max] = job.counts[side]?.[what] ?? [0, 0];
           if (max === null) unbounded.add(what);
           const actual = count(run, what, side, job.job);
+          if (!actual.known) mayMiss.add(what);
           let flagged = false;
           if ((what === "vet record" || what === "challenge") && max !== null && exceeds(actual, max) && isSwappedDirection(run, job, what, side)) { push({ kind: "direction-mismatch", job: job.job, by: side, expected: formatRange(min, max), actual: formatCount(actual), why: `${what} attributed to wrong side` }); flagged = true; }
           if (!flagged && max === 0 && exceeds(actual, 0)) { push({ kind: "forbidden-effect", job: job.job, by: side, expected: "0", actual: formatCount(actual), why: `forbidden ${what} by ${side}` }); flagged = true; }
@@ -216,6 +225,7 @@ export function compareRun(
         let bestDiff: { readonly ordinal: number; readonly expected: string; readonly actual: string } | null = null;
         let matchedOrder = expectedStreams.length === 0;
         for (const expStream of expectedStreams) {
+          if (mayMiss.size > 0 && orderFits(expStream, actualStream, unbounded, mayMiss)) { matchedOrder = true; break; }
           const diff = firstOrderDiff(expStream, actualStream, unbounded);
           if (diff === null) { matchedOrder = true; break; }
           if (bestDiff === null || diff.ordinal > bestDiff.ordinal) bestDiff = diff;

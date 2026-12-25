@@ -599,4 +599,45 @@ describe("ordered trace comparator", () => {
     const twiceFail = compareRun(cat, exp, makeRun(cat, { case: "same-payment-claimed-twice-for-one-purchase", seen: twiceDelivered, answers: [{ job: "first", by: "buyer", status: "bought" }] }));
     expect([twiceFail.result, twiceFail.first?.kind]).toEqual(["failed", "count-mismatch"]);
   });
+
+  it("reports unknown rather than failed when an event outcome is unknown, a watch is partial, or nothing is watched", () => {
+    const cat = purchaseCatalog(["first-purchase-one-node"]);
+    const firstCase = real.cases.find((c) => c.case === "first-purchase-one-node")!;
+    const exp = readExpected(Buffer.from(JSON.stringify({ format: "dacs-acceptance-expected/v1", parts: real.parts, cases: [firstCase] }), "utf8"));
+    const baseAnswers = [{ job: "first", by: "buyer" as const, status: "bought" }];
+
+    const unknownPaySeen = goodSeen("first").map((e) =>
+      e.event === "payment" && e.by === "buyer" ? { event: e.event, by: e.by, job: e.job, happened: "unknown" as const, committed: "unknown" as const } : e,
+    );
+    const unknownPayOut = compareRun(cat, exp, makeRun(cat, { case: "first-purchase-one-node", seen: unknownPaySeen, answers: baseAnswers }));
+    expect(unknownPayOut.result).toBe("unknown");
+    expect(unknownPayOut.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+
+    const partialPromptsWatch = fullWatch().map((w) => (w.event === "prompt" && w.by === "buyer" ? { ...w, how: "in part" as const } : w));
+    const missingOnePrompt = goodSeen("first").filter((_, i) => i !== 13);
+    const partialOut = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", watched: partialPromptsWatch, seen: missingOnePrompt, answers: baseAnswers,
+    }));
+    expect(partialOut.result).toBe("unknown");
+    expect(partialOut.all.some((d) => d.kind === "order-mismatch")).toBe(false);
+
+    const unwatchedOut = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", watched: [], seen: [], answers: [],
+    }));
+    expect(unwatchedOut.result).toBe("unknown");
+    expect(unwatchedOut.all.some((d) => d.kind === "missing-job")).toBe(false);
+
+    // Order mismatch still fails when surely-seen events cannot fit any course even with unknown events omitted.
+    const reordered = [...missingOnePrompt];
+    const callIdx = reordered.findIndex((e) => e.event === "credential call" && e.by === "buyer");
+    const vetIdx = reordered.findIndex((e) => e.event === "vet record" && e.by === "buyer");
+    const tmp = reordered[callIdx]!;
+    reordered[callIdx] = reordered[vetIdx]!;
+    reordered[vetIdx] = tmp;
+    const reorderedOut = compareRun(cat, exp, makeRun(cat, {
+      case: "first-purchase-one-node", watched: partialPromptsWatch, seen: reordered, answers: baseAnswers,
+    }));
+    expect(reorderedOut.result).toBe("failed");
+    expect(reorderedOut.first?.kind).toBe("order-mismatch");
+  });
 });
