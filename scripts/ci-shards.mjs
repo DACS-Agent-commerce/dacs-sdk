@@ -449,6 +449,7 @@ export const WEIGHTS = {
     "test/buyer-enrollment.test.mjs": 1,
     "test/buyer-host-approval.test.mjs": 13,
     "test/buyer-host-inputs.test.mjs": 1,
+    "test/buyer-journal-tie.test.mjs": 1,
     "test/buyer-protocol-inputs.test.mjs": 3,
     "test/cancelled-payment-refused.test.mjs": 3.5,
     "test/chain-nonce-slot.test.mjs": 1,

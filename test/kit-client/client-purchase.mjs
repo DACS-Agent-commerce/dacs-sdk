@@ -591,13 +591,14 @@ const guardedConnector = (fetchSeller) => ({ async send({ prepareTransmit, befor
  * through `sellerAccess = { sellerEndpointProof, sellerRoute }`: the proof is made once at open, and seller requests go to the route.
  * Seller commands use the purchase's saved session capability and wallet delegation, including when its files are reopened.
  * With `guardedSeller: true` each seller request passes the client's own checks right before its first byte, as over the real connector.
- * `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
+ * `hostSession` (host-session.mjs) builds the binding, its authority and the purchase source the way a host does; the Node wallet then
+ * only signs and sends. `protocolFor` (the public `createProtocolPurchases` by default) builds the protocol service from its options. Resolves `{ service,
  * protocol, ops, coordinates, wallet, journal, node, approver, events, close() }`. Malformed inputs throw a TypeError before anything
  * opens; a later failure closes what was opened, last to first, and rethrows its own error.
  */
 export async function openCompletedBuyerWorld(options) {
   const { dbPath, journalPath, buyerEventsPath, fixture, now, node = null, buyerRpcEndpoint, transportAuthority = BUYER_TRANSPORT_AUTHORITY, journalIdentity, sellerRequestTimeoutMs, onClose, sellerAccess,
-    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases, guardedSeller = false } = options;
+    chainFor = (composition) => composition.transport.chainReader(), protocolFor = createProtocolPurchases, guardedSeller = false, hostSession } = options;
   const label = checkWorldInputs({ ...options, node, protocolFor });
   const opened = [], sellerRequests = [];
   const register = (name, close) => opened.push({ name, close: async () => { try { await close(); } finally { onClose?.push(name); } } });
@@ -616,21 +617,24 @@ export async function openCompletedBuyerWorld(options) {
     const ops = createPurchaseOperations({ db, store, handoffSecret: HANDOFF_SECRET, handoffTtlMs: HANDOFF_TTL_MS, now });
     const coordinates = createCoordinateStore({ db, now });
     const jobRow = db.prepare('SELECT account_id AS accountId, id FROM operations WHERE job_id = ?');
-    const composition = await composeNodeWalletSession({ owner, journal, key: Uint8Array.from(fixture.buyerFixtureIdentity.mnemonic), approve: approver.approve, clock: { now },
-      stopped: () => false, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, identityRecord: TP1_APPROVED_IDENTITY_RECORD, listings: { isRegistered: (claim) => claim === fixture.sellerClaim },
+    const sources = { listings: { isRegistered: (claim) => claim === fixture.sellerClaim },
       purchases: { findByJobId: (jobId) => { const row = jobRow.get(jobId); return row ? ops.get(row.accountId, row.id) : null; } },
-      participantImplementations: { entriesFor: (claim) => (claim === fixture.sellerClaim ? [enrolled(claim)] : []) } });
+      participantImplementations: { entriesFor: (claim) => (claim === fixture.sellerClaim ? [enrolled(claim)] : []) } };
+    const composition = await composeNodeWalletSession({ owner, journal, key: Uint8Array.from(fixture.buyerFixtureIdentity.mnemonic), approve: approver.approve, clock: { now },
+      stopped: () => false, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, identityRecord: TP1_APPROVED_IDENTITY_RECORD, ...sources });
     register('wallet', () => composition.close());
     address = composition.wallet.getPublicAccount().address;
     const signer = await deriveBuyerSigner(fixture.buyerFixtureIdentity.mnemonic), walletClaim = claimForAddress(address);
     if (signer.claim !== walletClaim || fixture.buyerClaim !== walletClaim) throw new TypeError('the buyer signer is not the composition wallet');
     assertSourcePins(composition.transport, journal);
-    const authority = await resolveSellerAuthority({ sellerAuthority: label, binding: composition.binding, currentLocal: owner.currentLocal });
-    const { binding } = composition, admission = { binding, currentLocal: owner.currentLocal };
+    const host = hostSession ? await hostSession({ owner, journal, buyer: walletClaim, sources, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS }) : null;
+    if (host) register('host session', host.close);
+    const { binding } = host ?? composition, admission = { binding, currentLocal: owner.currentLocal }, source = host?.source ?? composition.transport;
+    const authority = host?.authority ?? await resolveSellerAuthority({ sellerAuthority: label, binding, currentLocal: owner.currentLocal });
     const wireContext = Object.freeze({ admission, now });
     const chain = chainFor(composition);
     if (typeof chain?.getTransactionFees !== 'function') throw new TypeError('chainFor must return a chain reader');
-    const receipts = buyerCommitmentReceipts({ sourceCapability: composition.transport, now, sellerClaim: fixture.sellerClaim, chainIdentity: binding.profile.chainIdentity });
+    const receipts = buyerCommitmentReceipts({ sourceCapability: source, now, sellerClaim: fixture.sellerClaim, chainIdentity: binding.profile.chainIdentity });
     const endpointProof = sellerAccess ? sellerAccess.sellerEndpointProof : node?.sellerEndpointProof;
     const proof = typeof endpointProof === 'function' ? await endpointProof({ binding, local: owner.currentLocal(), listingPin: fixture.listingPin,
       publicEndpoint: fixture.sellerPublicEndpoint, now: now(), readCommitmentReceipt: receipts.reader }) : null;
@@ -652,9 +656,9 @@ export async function openCompletedBuyerWorld(options) {
     evidenceSource = built.settlement;
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: owner.local.endpoint, sourceCapability: built.settlement, fetchImpl: owner.fetchImpl, now });
     const noSellerJournal = refuse('the buyer world has no seller delivery journal');
-    const walletAgreement = { sourceCapability: composition.transport, network: composition.transport.pins.network, rpcUrl: owner.local.endpoint, journal,
+    const walletAgreement = { sourceCapability: source, network: composition.transport.pins.network, rpcUrl: owner.local.endpoint, journal,
       bridgeFor: () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: owner.local.endpoint, network: composition.transport.pins.network, journal,
-        sourceCapability: composition.transport, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
+        sourceCapability: source, requestWallet: (walletOptions) => composition.walletFactory(walletOptions) }) }) };
     const fetchSeller = recordingSeller({ reach: reachSellerHost({ node, sellerAccess, fixture }), node, address: () => address, requests: sellerRequests });
     // Discovery reads at the fixture Listing's endpoint reach the seller host's own signed discovery route. The stand-in is taken
     // down with the world, but it is not one of the world's opened objects, so `onClose` does not name it. A world with no seller
@@ -663,7 +667,7 @@ export async function openCompletedBuyerWorld(options) {
     const feeCeilingOs = PAID_WRITE_FEE_CEILING_OS, verifier = completedWorldVerifier(fixture);
     const protocol = withSeller(guardedSeller ? guardedConnector(fetchSeller) : fetchSeller, () => protocolFor({ db, ops, coordinates, store, admission, chain, feeCeilingOs, now, buyerAccess: { assertWallet() {} },
       receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, buyerMandateCapOs: MANDATE_CAP_OS, listingVerifier: verifier, service: { kind: 'fixed-text' },
-      dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: composition.transport, sellerTransport: built.transport, nativePaymentEvidence,
+      dacsProtocol: { walletAgreement, nativeSellerCommitment: built.commitment, nativeAgreementPayment: source, sellerTransport: built.transport, nativePaymentEvidence,
         demDeliveryContext: createDemDeliveryContextRouteCaller({ authority: ROUTE_CONTEXT_AUTHORITY, binding }),
         nativeDemDelivery: createNativeDemDeliveryCapability({ authority: ROUTE_CONTEXT_AUTHORITY, binding, submit: noSellerJournal, reconcile: noSellerJournal, read: noSellerJournal, verifyReceipt: noSellerJournal }),
         ...(sellerRequestTimeoutMs === undefined ? {} : { sellerRequestTimeoutMs }) } }));
@@ -704,7 +708,14 @@ function paymentFacts(world, accountId, operationId) {
 }
 
 /** The wallet-text signature the buyer gives for `text` (`0x` and hex), by the world's own buyer key. Throws `TypeError('the world is closed')` after close. */
-export const signAsBuyer = (world, text) => signedText(privateOf(world).signer, text);
+export function signAsBuyer(world, text) {
+  const own = privateOf(world);
+  own.textSignatures = textSignaturesOf(world) + 1;
+  return signedText(own.signer, text);
+}
+
+/** How many texts the buyer signed in `world` with `signAsBuyer`. Throws `TypeError('the world is closed')` after close. */
+export const textSignaturesOf = (world) => privateOf(world).textSignatures ?? 0;
 
 /** Prepares one purchase of the fixture Listing in the Agreement mode. Resolves `{ operationId, token, accountId, jobId, address }`. */
 export async function prepareCompletedPurchase(world, idempotencyKey = PURCHASE_KEY) {
@@ -733,15 +744,18 @@ export async function beginCompletedPurchase(world, { onPrepared, idempotencyKey
   return { operationId, token, accountId, jobId, agreementHash: planned.operation.state.protocol.planned.plan.agreementHash, planned };
 }
 
-/** Signs and submits the planned Agreement of `purchase` (what `beginCompletedPurchase` resolved); the approver grants exactly its CREATE. */
-export async function submitCompletedAgreement(world, purchase) {
+/**
+ * Signs and submits the planned Agreement of `purchase` (what `beginCompletedPurchase` resolved); the approver grants exactly its CREATE.
+ * While the seller's commitment is still open the saved submission is resumed up to `rechecks` times.
+ */
+export async function submitCompletedAgreement(world, purchase, { rechecks = RECHECK_LIMIT } = {}) {
   const own = privateOf(world);
   own.expect(agreementCreate({ jobId: purchase.jobId, contentHash: purchase.agreementHash, wallet: own.address }));
   const request = { operationId: purchase.operationId, token: purchase.token };
   let result = await world.service.agreementSubmit({ ...request, agreementSignature: signAsBuyer(world, purchase.planned.request.agreementMessage) });
   // An anchored Agreement can still be waiting for the seller's commitment.
   // Resume the saved submission without another signature before asking to pay.
-  for (let attempt = 0; attempt < RECHECK_LIMIT && result.operation.status === 'agreement_pending'; attempt++) {
+  for (let attempt = 0; attempt < rechecks && result.operation.status === 'agreement_pending'; attempt++) {
     const protocol = result.operation.state.protocol;
     if (protocol.stage !== 'agreement-anchored' || protocol.sellerSuspension || protocol.attempts.at(-1)?.outcome !== 'indeterminate') break;
     result = await world.service.agreementSubmit(request);
@@ -751,11 +765,11 @@ export async function submitCompletedAgreement(world, purchase) {
 
 // The approval challenge, the handoff `approve` returns, the one-time wallet guard and its `guard-issue` frame, and the approver's
 // expectation of exactly the handoff's payment. Resolves `{ handoff, preIssueStatus, preIssueStage }`; throws when the handoff is refused.
-async function issueCompletedPayment(world, purchase) {
+async function issueCompletedPayment(world, purchase, approved) {
   const own = privateOf(world);
   const { service, ops, coordinates } = world, request = { operationId: purchase.operationId, token: purchase.token };
-  const challenge = await service.issueApprovalChallenge({ ...request, address: own.address });
-  const handoff = await service.approve({ ...request, challengeId: challenge.challengeId, signature: signAsBuyer(world, challenge.message) });
+  const challenge = approved ? null : await service.issueApprovalChallenge({ ...request, address: own.address });
+  const handoff = approved ? await service.prepareHandoff(request) : await service.approve({ ...request, challengeId: challenge.challengeId, signature: signAsBuyer(world, challenge.message) });
   if (!handoff.payload) throw new Error(`the handoff was refused: ${handoff.refused ?? handoff.operation.status}`);
   const saved = ops.get(own.accountId, purchase.operationId);
   await service.nativePaymentLane({ ...request, key: own.lane });
@@ -775,11 +789,11 @@ async function sendIssuedPayment(world, purchase, handoff, hooks) {
 /**
  * Approves `purchase` and pays it once: the approval challenge, the handoff `approve` returns, the one-time wallet guard (then one
  * `guard-issue` frame) and one `sendNativePayment` of the handoff's payload, which the approver grants exactly, with its
- * `approval-attempt`, `approval-grant` and `send` frames. `hooks` go to `sendNativePayment`. Resolves `{ handoff, sent,
+ * `approval-attempt`, `approval-grant` and `send` frames. `hooks` go to `sendNativePayment`. With `approved` its approval is signed already. Resolves `{ handoff, sent,
  * preIssueStatus, preIssueStage }`; throws when the handoff is refused or the wallet does not send.
  */
-export async function payCompletedPurchase(world, purchase, { hooks } = {}) {
-  const issued = await issueCompletedPayment(world, purchase);
+export async function payCompletedPurchase(world, purchase, { hooks, approved = false } = {}) {
+  const issued = await issueCompletedPayment(world, purchase, approved);
   return { ...issued, sent: await sendIssuedPayment(world, purchase, issued.handoff, hooks) };
 }
 
