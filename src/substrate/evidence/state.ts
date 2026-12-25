@@ -55,8 +55,10 @@ const stopToDecision = (stop: StopResult): Readonly<EvidenceDecision> => {
       effects: NONE,
     });
   }
-  const effects = stop.verdict === "invalid" ? RETAIN : REOBSERVE;
-  return deepFreeze({ verdict: stop.verdict, reason: stop.reason, visibility: "unknown", effects });
+  if (stop.verdict === "invalid") {
+    return deepFreeze({ verdict: "invalid", reason: stop.reason, visibility: "unknown", effects: RETAIN });
+  }
+  return deepFreeze({ verdict: "unknown", reason: stop.reason, visibility: "unknown", effects: REOBSERVE });
 };
 
 function buildRoster(rows: readonly ValidatorRow[], setHash: string, quorum: number): ValidatorSet {
@@ -157,16 +159,25 @@ function buildStateFacts(raw: unknown, signing: unknown): { readonly facts: Stat
   return { facts, history };
 }
 
-function packetCoreOf(packet: EvidencePacket): StateFacts {
-  const { chain: _chain, ...point } = packet.point!;
+function omitKeys<T extends object>(record: T, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (!keys.includes(key)) out[key] = value;
+  }
+  return out;
+}
+
+function packetCoreOf(packet: EvidencePacket): Record<string, unknown> {
+  const point = omitKeys(packet.point!, ["chain"]);
   const value = packet.value.status === "present"
     ? {
         status: "present" as const,
-        cells: packet.value.cells.map(({ valueBytes: _bytes, visibility: _vis, ...rest }) => rest),
+        cells: packet.value.cells.map((cell) => omitKeys(cell, ["valueBytes", "visibility"])),
       }
     : {
         status: "absent" as const,
-        proofs: (packet.value as Extract<EvidencePacket["value"], { status: "absent" }>).proofs.map(({ logicalAddress: _addr, ...rest }) => rest),
+        proofs: (packet.value as Extract<EvidencePacket["value"], { status: "absent" }>).proofs.map((proof) =>
+          omitKeys(proof, ["logicalAddress"])),
       };
   return { point, validators: packet.validators!, value };
 }

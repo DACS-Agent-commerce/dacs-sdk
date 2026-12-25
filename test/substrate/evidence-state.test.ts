@@ -99,7 +99,9 @@ function makeMonotonicStore(initial: KnownBlock) {
       saved = { height: candidate.height, hash: candidate.hash };
       return "saved";
     },
-    ingestExternal(_source: "seller-document" | "directory-answer" | "node-reply", _candidate: KnownBlock): "ignored" {
+    ingestExternal(source: "seller-document" | "directory-answer" | "node-reply", candidate: KnownBlock): "ignored" {
+      void source;
+      void candidate;
       return "ignored";
     },
   };
@@ -245,7 +247,7 @@ describe("evidence state verification", () => {
     const vmInput = inVm(stateInput);
     if (vmInput.packet.value.status === "present" && stateInput.packet.value.status === "present") {
       context.__valueBytes = [...stateInput.packet.value.cells[0]!.valueBytes!];
-      vmInput.packet.value.cells[0]!.valueBytes = runInContext("new Uint8Array(__valueBytes)", context) as Uint8Array;
+      (vmInput.packet.value.cells[0] as { valueBytes?: Uint8Array }).valueBytes = runInContext("new Uint8Array(__valueBytes)", context) as Uint8Array;
     }
     const stateResult = await lib.verifyStateEvidence(vmInput, inVm(chain.raw), inVm(chain.trust));
     // In the unmocked bundle, PHASE1_PROFILE_REVISION is null so the entry refuses unsupported-profile.
@@ -273,9 +275,9 @@ describe("evidence state verification", () => {
     };
     const accountPacket = structuredClone(chain.input.packet);
     if (accountPacket.value.status === "present") {
-      const cell = accountPacket.value.cells[0]!;
-      accountPacket.value.cells[0] = {
-        ...cell,
+      const cells = accountPacket.value.cells as unknown as Array<Record<string, unknown>>;
+      cells[0] = {
+        ...accountPacket.value.cells[0]!,
         key: chain.owner,
         nativeAddress: chain.owner,
         programName: "",
