@@ -15,6 +15,8 @@ import {
   TP1_BASE_REVISION,
   TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
 } from "../../../src/wire/profile.js";
+// @ts-expect-error plain ESM seller module without declaration file
+import { SELLER_PROFILE } from "../../../packages/dacs-seller/src/dacs/session-admission.mjs";
 
 // @ts-expect-error plain ESM test helper without declaration file
 import * as rawStandIn from "../cases/v1/stand-in.mjs";
@@ -338,21 +340,13 @@ describe("root CLI profile checks", () => {
     const profileJson = JSON.parse(
       readFileSync(new URL("../../../packages/dacs-seller/PROFILE.json", import.meta.url), "utf8"),
     ) as { standardRevision: string; documentVersions: Record<string, string> };
-    const sessionSource = readFileSync(
-      new URL("../../../packages/dacs-seller/src/dacs/session-admission.mjs", import.meta.url),
-      "utf8",
-    );
-    const revMatch = /standardRevision:\s*'([0-9a-f]{40})'/.exec(sessionSource);
-    const versionsImportMatch = /import\s*\{[^}]*\bPHASE1_MODULE_VERSIONS\b[^}]*\}\s*from\s*'@kynesyslabs\/dacs\/ingress\/v1'/.exec(sessionSource);
-    const versionsRefMatch = /documentVersions:\s*PHASE1_MODULE_VERSIONS\b/.exec(sessionSource);
 
     expect(profileJson.standardRevision).toBe(DACS_STANDARD_PIN);
     expect(TP1_BASE_REVISION).toBe(DACS_STANDARD_PIN);
-    expect(revMatch?.[1]).toBe(DACS_STANDARD_PIN);
+    expect(SELLER_PROFILE.standardRevision).toBe(DACS_STANDARD_PIN);
     expect(profileJson.documentVersions).toEqual(TESTNET_PROFILE_TP1.tuple);
     expect(profileJson.documentVersions).toEqual(PHASE1_MODULE_VERSIONS);
-    expect(versionsImportMatch).not.toBeNull();
-    expect(versionsRefMatch).not.toBeNull();
+    expect(SELLER_PROFILE.documentVersions).toEqual(profileJson.documentVersions);
     expect(TP1_APPROVED_IDENTITY_RECORD.chainIdentity).toMatch(/^[0-9a-f]{64}$/);
   });
 
