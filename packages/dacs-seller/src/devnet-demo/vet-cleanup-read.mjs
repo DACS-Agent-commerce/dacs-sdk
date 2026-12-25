@@ -15,13 +15,18 @@ const kept = new WeakMap();
  */
 export const keepVetCleanupReads = (anchor, reads) => { kept.set(anchor, reads); };
 
-/** The reads kept for `anchor`, as its function answers them now. */
-export const keptVetCleanupReads = (anchor) => kept.get(anchor)();
+/** The reads kept for `anchor`, as its function answers them now. Throws `vet_cleanup_reads_missing` for an object that keeps none. */
+export function keptVetCleanupReads(anchor) {
+  if (!kept.has(anchor)) throw new OperationError('vet_cleanup_reads_missing', 'the bound artifact anchor keeps no reads for the cleanup of a closed order; nothing was read, signed or sent, and the order stays held');
+  return kept.get(anchor)();
+}
 
 /**
  * The cleanup's reader over `anchor`, or null for an object that keeps no reads. `rowOf(jobId)` answers the job's admission row as it is
- * now. Every member throws `context_admission_closed` unless the row of the address's own job is in cleanup, belongs to the anchor's
- * writer and names that address as one of its two; the row is read again at each check, the one under the address's lock included.
+ * now. A check of the row throws `context_admission_closed` unless the row of the address's own job is in cleanup, belongs to the
+ * anchor's writer and names that address as one of its two, and it reads the row again each time. `unsignedProof` checks before the
+ * address's lock and under it. `readRetained` checks before the lock, and under it only when a record is kept for the address.
+ * `verifyReceipt` checks before it asks for the receipt. Another writer than the anchor's is answered `rejected` or `invalid` unchecked.
  * `unsignedProof({ logicalAddress })` is the anchor's own proof from its journals and its approval ledger that nothing was signed for the
  * address, `readRetained({ logicalAddress, writer })` always the fresh, passive read with its proof of no intent, and `verifyReceipt({
  * logicalAddress, artifact, receipt, writer })` the fresh check of a receipt; any other member or option given is not used.

@@ -2,10 +2,11 @@
 // a row in cleanup and for this seller's records, reads without signing or sending, and leaves every other read's refusal as it is.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 import { JOB, NEXT_JOB, contextCleanupWorld, failNonceAfter, failNonceOnceApproved, nextBuyer, refuseBroadcast } from './helpers/context-cleanup-world.mjs';
 
-const { vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
+const { keepVetCleanupReads, keptVetCleanupReads, vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
 const { isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 
 const VET = 'CompositeVerificationRecord', KEPT = ['compensating', null, 'live'];
@@ -107,10 +108,29 @@ test('a landed record and its receipt are answered only while the row is in clea
   w.editRow(row);
 });
 
+test('a bound anchor that keeps no reads is refused by name, and its row stays held until the reads are there', async (t) => {
+  const w = await contextCleanupWorld(t), reads = keptVetCleanupReads(w.anchor), mend = failNonceAfter(w, 1);
+  // The session's handle asks the anchor it is bound to at each read; here that is a copy, which keeps none.
+  keepVetCleanupReads(w.anchor, () => keptVetCleanupReads({ ...w.anchor }));
+  const answer = await w.request();
+  assert.equal(answer.status, 503, answer.text);
+  mend();
+  const { vetAddresses, seller } = w.row(), logicalAddress = vetAddresses.seller, reader = vetCleanupReader(w.anchor, w.row), before = w.effects();
+  for (const read of [() => reader.unsignedProof({ logicalAddress }), () => reader.readRetained({ logicalAddress }), () => reader.verifyReceipt({ logicalAddress, artifact: {}, receipt: {}, writer: seller })]) {
+    await assert.rejects(read, { code: 'vet_cleanup_reads_missing' });
+  }
+  await w.sweep();
+  assert.deepEqual([w.ended(), w.effects()], [KEPT, before]);
+  keepVetCleanupReads(w.anchor, () => reads);
+  await w.sweep();
+  assert.deepEqual([w.ended(), w.effects()], [['settled', 'none', 'released'], before], 'with its reads the same row ends');
+});
+
 test('no anchor member and no package export carries the reader', async (t) => {
   const w = await contextCleanupWorld(t);
   assert.equal(vetCleanupReader({ ...w.anchor }, w.row), null, 'a copy of the anchor keeps no reads');
   const entry = await import('../src/index.mjs');
   for (const name of ['vetCleanupReader', 'keepVetCleanupReads', 'keptVetCleanupReads', 'admissionVetRowReader']) assert.equal(Object.hasOwn(entry, name), false, name);
-  await assert.rejects(import('@kynesyslabs/dacs-seller/src/devnet-demo/vet-cleanup-read.mjs'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
+  const { exports } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  assert.deepEqual(Object.keys(exports), ['.', './package.json', './PROFILE.json'], 'the package lets no other path in');
 });

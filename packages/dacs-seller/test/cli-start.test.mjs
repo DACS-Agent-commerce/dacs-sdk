@@ -589,7 +589,8 @@ test('through the packaged evidence loader, start hands the wallet session a ver
 });
 
 // Where a stop finds a context request's first seller Vet write, which the child's hook then holds for good (`haltAt`), and what
-// the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took.
+// the node has seen by then: the confirm and broadcast steps that reached it and the broadcasts it took. `admission` is the job's row
+// after the next start, as admissionRow answers it: by default its admission stays open.
 const WRITE_CUTS = [
   // Approved and authorized, and stopped before the ledger recorded that the wallet is asked: the key signed nothing, so the next
   // start ends the authorization as never signed.
@@ -599,8 +600,10 @@ const WRITE_CUTS = [
   // The dispatch intent is persisted: from here the write may have been sent.
   { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0, signatures: 1 },
   // The node took the broadcast and its reply was lost; the client recorded the send as unknown. The next start finds the write
-  // included on chain and records it as spent, without sending it again.
-  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, signatures: 1, lostReply: true, recovered: ['spent:undefined'] },
+  // included on chain and records it as spent, without sending it again. The write's receipt is final and verifies, and the buyer's Vet
+  // was never asked for, so what became of both is known and the row ends as settled with no context outcome.
+  { haltAt: 'dispatch-unknown', steps: ['confirmTx', 'broadcastTx'], broadcasts: 1, signatures: 1, lostReply: true, recovered: ['spent:undefined'],
+    admission: ['settled', 'none', ['proven-unsigned', 'executed']] },
 ];
 // A stop that does not settle by START_DRAIN_DEADLINE_MS: start's exit and its last printed line.
 const DEADLINE_EXIT = { code: 1, signal: null, line: '{"code":"drain_deadline_exceeded"}' };
@@ -613,14 +616,19 @@ const processGone = (pid) => { try { process.kill(pid, 0); return false; } catch
 // The commitment CREATEs the node took for `jobId`.
 const commitmentWrites = (world, jobId) => world.node.broadcasts.filter((tx) => tx.content?.data?.[1]?.metadata?.logicalAddress === finalityCommitmentAddress(jobId)).length;
 
-// The state of `jobId`'s context admission row, read through a separate read-only handle.
-const admissionState = (world, jobId) => {
+// `jobId`'s context admission row, read through a separate read-only handle: its state, its context outcome and the kinds of evidence of
+// the buyer's and the seller's Vet address that ended it, or null while nothing did.
+const OPEN_ADMISSION = ['compensating', null, null];
+const admissionRow = (world, jobId) => {
   const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
-  try { return db.prepare('SELECT state FROM kit_context_admissions WHERE jobId = ?').get(jobId)?.state ?? null; } finally { db.close(); }
+  try {
+    const { state, contextOutcome, compensation } = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record);
+    return [state, contextOutcome, compensation?.evidence?.map(({ kind }) => kind) ?? null];
+  } finally { db.close(); }
 };
 
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
-async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [] }) {
+async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [], admission = OPEN_ADMISSION }) {
   const world = await startChildWorld(t);
   if (lostReply) world.https.hold(({ message }) => message === 'broadcastTx', { answered: true });
   const child = runStartChild(world, { haltAt });
@@ -640,7 +648,7 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostRe
 
   const sentBefore = world.https.requests.length, next = runStartChild(world);
   const readiness = await routeAnswer(await next.host({ ready: false }), '/ready');
-  assert.equal(admissionState(world, CHILD_JOBS[0]), 'compensating', `${haltAt}: the next start took the lock and, from the journals, keeps the job's admission open instead of releasing it`);
+  assert.deepEqual(admissionRow(world, CHILD_JOBS[0]), admission, `${haltAt}: the next start took the lock and, from the journals, ends the job's admission only when both Vet addresses are proven, else keeps it open`);
   assert.deepEqual({ status: readiness.status, ...JSON.parse(readiness.body) }, { status: 200, ready: true, causes: [] }, `${haltAt}: which holds back only its own order`);
   assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
   assert.equal(world.node.broadcasts.length, broadcasts);

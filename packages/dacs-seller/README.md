@@ -916,7 +916,8 @@ these causes holds:
   a cause a sweep recorded. A step that is still running under its job lease does not count. This
   holds for every buyer until the cleanup clears, including the moment between an ordinary completed context and the
   release of its hold. A compensating row does not count unless its policy call is pending: it holds back only its own
-  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order.
+  order, and its units and its slot stay taken until it is proven that nothing was signed or saved for that order, or
+  that each record signed for it landed with a final receipt or can never land.
   `doctor` reports such a row under this name.
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
@@ -2303,9 +2304,10 @@ proof is complete the approval stays open:
 While such an approval holds the number, a new purchase is refused at its first request with
 `503 operation_uncertain`: no chain write is signed for it, and it gets no Agreement and no payment request. The
 host then closes that order: its cleanup reads the seller's own journals and `seller-approvals.jsonl`, and ends once
-they show that nothing was signed or saved for it. A row whose journals or approval file cannot be read, that has such
-a record, or for which the file names an approval, stays and keeps its units and its slot, but holds back no other
-order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
+they show that nothing was signed or saved for it. It also ends once a record signed for it landed with a final receipt
+that verifies, or was refused and can never land. A row whose journals or approval file cannot be read, whose signed
+record may still land, or for which the file names an approval without either of those ends, stays and keeps its units
+and its slot, but holds back no other order (see [Readiness](#readiness)). So does a row when the approval file is missing or empty and the journals hold
 any write: keep the file with the rest of the data directory. A row an earlier run left is read the same way at the
 next start. The buyer who asks for the closed order again gets a signed, final `409` (`context_job_closed`, or
 `context_admission_closed` for the same presentation) and starts a new order; the closed one never starts again. In a
