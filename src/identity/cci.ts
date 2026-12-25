@@ -788,7 +788,7 @@ function parseTlsn(payload: Record<string, unknown>): CciTlsnClaim[] {
  * `identity.cci_response_not_wire_json` from the bounds check, and with
  * `identity.cci_claim_conflict` when two claims with the same reference
  * disagree. Input the bounds check accepts can still be refused by the generic
- * wire snapshot, whose errors carry no code.
+ * wire snapshot with `canonical.wire_json_unstable`.
  */
 export function parseCciRecord(primaryClaim: string, raw: unknown): CciRecord {
   assertDemosCciResponseBounds(raw);
