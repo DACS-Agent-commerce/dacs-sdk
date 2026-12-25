@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import {
   CHECKS, FIRST, STEPS, end, play, search, spread, tally, type CheckName, type Expected, type Job, type Side, type State,
 } from "./model.js";
-import { readCatalog, type Counted } from "./trace.js";
+import { COUNTS, readCatalog, type Counted } from "./trace.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CATALOG = readCatalog(new Uint8Array(readFileSync(join(HERE, "catalog.json"))));
@@ -37,6 +37,7 @@ const SECOND = [
   "2 stops", "2 starts again", "the seller answers to 2",
   "2 finds: pass", "2 finds: fail", "2 finds: refused", "2 finds: unclear",
 ];
+const AT_LEAST = new Set<Counted>(["prompt", "other signature", "write", "committed write"]);
 const every = cases.flatMap((entry) => entry.jobs.flatMap((job) => job.courses.map((course) => ({ entry, job, course }))));
 const run = (job: Job, course: readonly string[], without?: CheckName) => play(spread(parts, course), at(...(job.before ?? [])), without);
 const jobsOf = (id: string): readonly Job[] => {
@@ -64,18 +65,23 @@ describe("acceptance model", () => {
   });
 
   it("counts in every course what the file says", () => {
-    for (const { entry, job, course } of every) {
-      const { seen } = run(job, course);
-      for (const by of ["buyer", "seller"] as const satisfies readonly Side[]) {
-        const events = new Set<Counted>([
-          ...seen.map((one) => one.event),
-          ...(Object.keys(job.counts[by] ?? {}) as Counted[]),
-        ]);
-        for (const event of events) {
-          const n = tally(seen, event, by);
-          const [from, to] = job.counts[by]?.[event] ?? [0, 0];
-          expect(n >= from && (to === null || n <= to), `${entry.case} / ${job.job}: ${event} by ${by} is ${n}`).toBe(true);
+    for (const entry of cases) {
+      for (const job of entry.jobs) {
+        const runs = job.courses.map((course) => run(job, course));
+        const expected: { [S in Side]?: { [C in Counted]?: readonly [number, number | null] } } = {};
+        for (const by of ["buyer", "seller"] as const satisfies readonly Side[]) {
+          const out: { [C in Counted]?: readonly [number, number | null] } = {};
+          for (const event of COUNTS) {
+            if (event === "credential question") {
+              if (runs.some((r) => tally(r.seen, "credential call", by) > 0)) out[event] = [0, null];
+              continue;
+            }
+            const seen = runs.map((r) => tally(r.seen, event, by));
+            if (seen.some((n) => n > 0)) out[event] = [Math.min(...seen), AT_LEAST.has(event) ? null : Math.max(...seen)];
+          }
+          if (Object.keys(out).length > 0) expected[by] = out;
         }
+        expect(job.counts, `${entry.case} / ${job.job}`).toEqual(expected);
       }
     }
   });
@@ -119,7 +125,7 @@ describe("acceptance model", () => {
         .toEqual(["closed", "a check was unclear", 1, 1]);
       play(["no: ask the wallet to sign the Agreement", "no: show Pay"], state);
     }
-    play(["the operator stops the job", "no: the seller signs its check"],
+    play(["close", "the operator stops the job", "no: the seller signs its check"],
       at("= prepared", "= start", "= buyer known", "the seller reads the credentials", "the seller saves the reading", "the seller finds: unclear"));
   });
 
@@ -157,6 +163,12 @@ describe("acceptance model", () => {
     const r = run(notServed!, notServed!.courses[0]!);
     expect([end(r.state), r.state.why, tally(r.seen, "challenge", "seller"), tally(r.seen, "vet record", "seller")])
       .toEqual(["closed", "an answer was refused", 0, 0]);
+    play(["the buyer leaves the seller's own list", "no: the seller asks for proof of control"],
+      at("= prepared", "= start"));
+    play(["the buyer leaves the seller's own list", "no: the seller answers to 1"],
+      at("= prepared", "= start", "the buyer asks for proof of control"));
+    play(["the buyer leaves the seller's own list", "no: the seller signs its check"],
+      at("= prepared", "= start", "= buyer known", "the seller reads the credentials", "the seller saves the reading", "the seller finds: pass"));
   });
 
   it("goes on with a credential that failed or couldn't be read, unless the purchase requires it", () => {
@@ -174,6 +186,10 @@ describe("acceptance model", () => {
       const { state } = run(job, job.courses[0]!);
       expect([end(state), state.why], job.job).toEqual(["closed", why]);
     }
+    play(["the buyer cancels", "no: a credential comes out as fail"],
+      at("the purchase requires a credential", "= prepared", "= start", "= seller known", "1 reads the credentials"));
+    play(["the buyer cancels", "no: a credential comes out as error"],
+      at("the purchase requires a credential", "= prepared", "= start", "= buyer known", "the seller reads the credentials"));
   });
 
   it("delivers one payment at most once across a restart and never delivers a second purchase claiming it", () => {
@@ -207,7 +223,7 @@ describe("acceptance model", () => {
 
   it("reads credentials again after a stop only while nothing is saved", () => {
     const reread = play([
-      "1 reads the credentials", "1 stops", "1 starts again",
+      "1 reads the credentials", "1 stops", "1 starts again", "no: close",
       "no: 1 saves the reading", "1 reads the credentials", "1 saves the reading",
       "no: 1 reads the credentials", "no: 2 reads the credentials", "no: 2 saves the reading",
     ], at("= prepared", "= start", "= seller known"));
@@ -218,6 +234,21 @@ describe("acceptance model", () => {
       "1 finds: pass",
     ], at("= prepared", "= start", "= seller known"));
     expect([saved.state.reading, saved.state.calls, saved.state.buyer]).toEqual(["saved", 1, "pass"]);
+    play(["1 saves the reading", "no: 2 saves the reading"],
+      { ...at("= prepared", "= start", "= seller known", "1 reads the credentials"), two: "read" });
+    const sellerReread = play([
+      "the seller reads the credentials", "the seller stops", "the seller starts again", "no: close",
+      "no: the seller saves the reading", "the seller reads the credentials", "the seller saves the reading",
+      "no: the seller reads the credentials",
+    ], at("= prepared", "= start", "= buyer known"));
+    expect([sellerReread.state.sellerReading, sellerReread.state.sellerCalls, tally(sellerReread.seen, "credential call", "seller")]).toEqual(["saved", 2, 2]);
+    const sellerSaved = play([
+      "the seller reads the credentials", "the seller saves the reading", "the seller stops", "the seller starts again",
+      "no: the seller reads the credentials", "the seller finds: pass",
+    ], at("= prepared", "= start", "= buyer known"));
+    expect([sellerSaved.state.sellerReading, sellerSaved.state.sellerCalls, sellerSaved.state.seller]).toEqual(["saved", 1, "pass"]);
+    play(["no: the seller saves the reading"],
+      { ...at("= prepared", "= start", "= buyer known", "the seller reads the credentials", "the seller saves the reading"), other: "read" });
   });
 
   it("keeps at most one payment and one saved reading after a stop at any step of a good purchase", () => {
@@ -309,6 +340,11 @@ describe("acceptance model", () => {
     expect([found.broken, found.course]).toEqual([null, []]);
   }, 60_000);
 
+  it("finds no forbidden course when both processes hold a reading", () => {
+    const found = search(undefined, { ...at("= prepared", "= start", "= seller known", "1 reads the credentials"), two: "read" }, BARS);
+    expect([found.broken, found.course]).toEqual([null, []]);
+  }, 60_000);
+
   const PAY = ["= to Pay"];
   const APPROVED = [...PAY, "= approve Pay"];
   const HANDED = [...APPROVED, "1 hands the payment out"];
@@ -319,6 +355,7 @@ describe("acceptance model", () => {
 
   const BY_SEARCH: readonly (readonly [CheckName, State, string, (readonly string[])?])[] = [
     ["a saved reading stays", at("= prepared", "= start", "= seller known", "1 reads the credentials", "1 saves the reading"), "a reading that replaces a saved one", [...BARS, ...SECOND]],
+    ["a saved reading stays", { ...at("= prepared", "= start", "= seller known", "1 reads the credentials"), two: "read" }, "a reading that replaces a saved one", [...BARS, "1 reads the credentials", "2 reads the credentials", "the seller reads the credentials"]],
     ["the match is of this job", FIRST, "a version match of another job", [...BARS, ...SECOND]],
     ["the seller is on the own list", FIRST, NO_LIST, [...BARS, ...SECOND]],
     ["still on the own list", at(...PAY), NO_LIST, BARS],

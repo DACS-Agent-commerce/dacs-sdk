@@ -26,7 +26,7 @@ export type State = Readonly<{
   listed: "yes" | "no" | "not known"; sellerLists: "yes" | "no" | "not known"; credentialEnded: boolean;
   late: boolean; payOver: boolean; stopped: boolean;
   wrong: "" | "profile" | "party" | "page" | "limit" | "transfer"; factUnknown: boolean;
-  chain: "none" | "sent" | "paid" | "failed"; calls: number; payments: number;
+  chain: "none" | "sent" | "paid" | "failed"; calls: number; sellerCalls: number; payments: number;
 }>;
 
 export const FIRST: State = Object.freeze({
@@ -37,7 +37,7 @@ export const FIRST: State = Object.freeze({
   one: "nothing", two: "nothing", other: "nothing", page: "none", wallet: "none",
   listed: "yes", sellerLists: "yes", credentialEnded: false,
   late: false, payOver: false, stopped: false, wrong: "", factUnknown: false,
-  chain: "none", calls: 0, payments: 0,
+  chain: "none", calls: 0, sellerCalls: 0, payments: 0,
 });
 
 /** Every check has a name, so that a test can take one out and see what goes wrong without it. */
@@ -95,7 +95,7 @@ export function reason(s: State): string | null {
   if (both.includes("refused") || s.sellerLists === "no") return "an answer was refused";
   const checking = {
     buyer: s.one === "read" || s.one === "check" || s.two === "read" || s.two === "check" || s.reading === "saved" || s.calls > 0,
-    seller: s.other === "read" || s.other === "check" || s.sellerReading === "saved",
+    seller: s.other === "read" || s.other === "check" || s.sellerReading === "saved" || s.sellerCalls > 0,
   };
   if ((s.buyer === "used" && !checking.buyer) || (s.seller === "used" && !checking.seller)) return "the check was interrupted";
   return s.late ? "the time is over" : null;
@@ -220,10 +220,10 @@ const steps: Record<string, Step> = {
   "the seller takes the request": (s, t) =>
     s.match !== "none" && s.sellerLists === "yes" && s.other !== "down" && next(s, t) ? {} : null,
   "the seller reads the credentials": (s, t) => {
-    const mayStart = s.other === "check" || (s.other === "nothing" && s.seller === "used");
+    const mayStart = s.other === "check" || (s.other === "nothing" && s.seller === "used" && s.sellerCalls > 0);
     if (!mayStart || !open(s, t) || s.sellerLists !== "yes") return null;
     if (!t.ok("a saved reading stays", s.sellerReading === "none")) return null;
-    return t.see("credential call", "seller", { other: "read" });
+    return t.see("credential call", "seller", { other: "read", sellerCalls: Math.min(s.sellerCalls + 1, 2) });
   },
   "the seller asks a node for a credential": (s, t) =>
     s.other === "read" && open(s, t) ? t.see("credential question", "seller", {}) : null,
@@ -242,12 +242,13 @@ for (const outcome of ["fail", "error", "indeterminate"] as const) {
   steps[`a credential comes out as ${outcome}`] = (s) => {
     if (s.one !== "read" && s.two !== "read" && s.other !== "read") return null;
     if (!s.requires) return {};
+    if (s.job !== "open") return null;
     const result: Check = outcome === "fail" ? "fail" : "unclear";
     if (s.one === "read" || s.two === "read") {
       const me = s.one === "read" ? "one" : "two";
-      return { ...hand(me, "nothing"), reading: "saved", ...(s.job === "open" ? { buyer: result } : {}) };
+      return { ...hand(me, "nothing"), reading: "saved", buyer: result };
     }
-    return { other: "nothing", sellerReading: "saved", ...(s.job === "open" ? { seller: result } : {}) };
+    return { other: "nothing", sellerReading: "saved", seller: result };
   };
 }
 
@@ -406,10 +407,18 @@ export function forbidden(a: State, b: State, t: Pick<Tools, "ok">): string | nu
     }
   }
   if (b.payment !== "none" && !mayRead(b, t)) return "a paid buyer who cannot read";
-  if (a.reading === "saved" && (b.calls > a.calls || (b.one === "read" && a.one !== "read") || (b.two === "read" && a.two !== "read"))) {
+  if (
+    a.reading === "saved"
+    && (b.calls > a.calls
+      || (b.one === "read" && a.one !== "read") || (b.two === "read" && a.two !== "read")
+      || (a.one === "read" && b.one === "check") || (a.two === "read" && b.two === "check"))
+  ) {
     return "a reading that replaces a saved one";
   }
-  if (a.sellerReading === "saved" && b.other === "read" && a.other !== "read") {
+  if (
+    a.sellerReading === "saved"
+    && (b.sellerCalls > a.sellerCalls || (b.other === "read" && a.other !== "read") || (a.other === "read" && b.other === "check"))
+  ) {
     return "a reading that replaces a saved one";
   }
   if (a.match === "none" && b.match === "matched") return "a version match of another job";
@@ -489,6 +498,7 @@ export function search(without?: CheckName, from: State = FIRST, leaveOut: reado
   const key = (s: State) => {
     const k = s.one <= s.two ? { ...s, why: "" } : { ...s, why: "", one: s.two, two: s.one };
     if (k.reading === "saved" || k.buyer !== "used") k.calls = k.calls > 0 ? 1 : 0;
+    if (k.sellerReading === "saved" || k.seller !== "used") k.sellerCalls = k.sellerCalls > 0 ? 1 : 0;
     return Object.values(k).join("|");
   };
   const list = Object.entries(STEPS).filter(([name]) => !leaveOut.includes(name));
