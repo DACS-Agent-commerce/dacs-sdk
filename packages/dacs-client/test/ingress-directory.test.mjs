@@ -43,8 +43,8 @@ const coordinates = { listingId: listing.listingId, version: listing.listingVers
 const expectedSupport = purchaseSupport(listing);
 
 const goodRow = (overrides = {}) => {
-  const base = summaryFor(listing, LOCATOR, { observedAt: CHECKED_AT - HOUR_MS });
-  const { inspection: _inspection, ...row } = base;
+  const row = summaryFor(listing, LOCATOR, { observedAt: CHECKED_AT - HOUR_MS });
+  delete row.inspection;
   return { ...row, ...overrides };
 };
 
