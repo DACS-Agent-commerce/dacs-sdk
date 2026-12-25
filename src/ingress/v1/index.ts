@@ -20,3 +20,32 @@ export {
   type SigningInput,
   type SigningPair,
 } from "./signing/signing-bytes.js";
+export {
+  MODULE_NAMES,
+  PHASE1_MODULE_VERSIONS,
+  PHASE1_PROFILE_REVISION,
+  type ModuleVersions,
+  type Profile,
+} from "./profile/policy.js";
+export {
+  profileGate,
+  type JobAct,
+  type JobRole,
+  type PaymentRecords,
+  type ProfileGate,
+  type ProfileGateInput,
+  type SavedRequest,
+  type Session,
+} from "./profile/gate.js";
+export { approvedPolicy, onePolicy, type LocalPolicy, type Policy } from "./contract/compatibility.js";
+export {
+  admissionRefusal,
+  admitParticipant,
+  expectParticipant,
+  stillAdmitted,
+  type AdmissionRecord,
+  type ExpectedParticipant,
+  type OwnList,
+  type OwnListEntry,
+  type VersionPin,
+} from "./profile/ownList.js";

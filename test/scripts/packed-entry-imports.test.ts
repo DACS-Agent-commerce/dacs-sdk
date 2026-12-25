@@ -32,14 +32,24 @@ const INGRESS_SPECIFIER = "@kynesyslabs/dacs/ingress/v1";
 const INGRESS_ENTRY = "dist/ingress/v1/index.js";
 const EXPECTED_INGRESS_EXPORTS = [
   "MAX_INPUT_BYTES",
+  "MODULE_NAMES",
+  "PHASE1_MODULE_VERSIONS",
+  "PHASE1_PROFILE_REVISION",
   "SIGNING_PAIRS",
+  "admissionRefusal",
+  "admitParticipant",
+  "approvedPolicy",
   "capture",
   "checkAddress",
   "checkAmount",
   "checkClaim",
   "checkJobId",
+  "expectParticipant",
+  "onePolicy",
+  "profileGate",
   "refusal",
   "signingBytes",
+  "stillAdmitted",
 ];
 const FORBIDDEN_INGRESS_EXPORTS = [
   "AUTHORITY_MEMBER_NAMES",
@@ -175,7 +185,11 @@ function collectClosureIssues(distRoot: string, entryPath: string): string[] {
   const seen = new Set<string>();
   const issues: string[] = [];
   const queue = [entryPath];
-  const specifierRe = /(?:^|[\s;])(?:import|export)\s+[\s\S]*?\bfrom\s*["']([^"']+)["']|\bimport\s*\(\s*["']([^"']+)["']\s*\)/g;
+  const specifierPatterns = [
+    /(?:^|[\s;])import\s*["']([^"']+)["']/g,
+    /(?:^|[\s;])(?:import|export)\s+[^;"']*?\bfrom\s*["']([^"']+)["']/g,
+    /\bimport\s*\(\s*["']([^"']+)["']\s*\)/g,
+  ];
   while (queue.length > 0) {
     const file = queue.pop();
     if (!file || seen.has(file)) continue;
@@ -184,20 +198,22 @@ function collectClosureIssues(distRoot: string, entryPath: string): string[] {
     const label = relative(distRoot, file);
     if (/\bBuffer\b/.test(code)) issues.push(`Buffer reference in ${label}`);
     if (/\brequire\s*\(/.test(code)) issues.push(`require call in ${label}`);
-    specifierRe.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = specifierRe.exec(code)) !== null) {
-      const specifier = match[1] ?? match[2] ?? "";
-      if (specifier.startsWith("node:")) {
-        issues.push(`node built-in import ${specifier} in ${label}`);
-      } else if (!specifier.startsWith(".")) {
-        issues.push(`external import ${specifier} in ${label}`);
-      } else {
-        const next = resolve(dirname(file), specifier);
-        if (!next.startsWith(`${distRoot}/`) || !existsSync(next)) {
-          issues.push(`import outside dist ${specifier} in ${label}`);
+    for (const pattern of specifierPatterns) {
+      pattern.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(code)) !== null) {
+        const specifier = match[1] ?? "";
+        if (specifier.startsWith("node:")) {
+          issues.push(`node built-in import ${specifier} in ${label}`);
+        } else if (!specifier.startsWith(".")) {
+          issues.push(`external import ${specifier} in ${label}`);
         } else {
-          queue.push(next);
+          const next = resolve(dirname(file), specifier);
+          if (!next.startsWith(`${distRoot}/`) || !existsSync(next)) {
+            issues.push(`import outside dist ${specifier} in ${label}`);
+          } else {
+            queue.push(next);
+          }
         }
       }
     }
@@ -268,10 +284,16 @@ describe("packed package public entry points", () => {
       const mod = await import(${JSON.stringify(INGRESS_SPECIFIER)});
       const captured = mod.capture(new TextEncoder().encode('{"a":1}'));
       const signed = captured.ok ? mod.signingBytes(captured.value, "dacs-listing:v1:", "Listing") : null;
+      const gateResult = mod.profileGate.verify({ role: "buyer" });
+      const ownListResult = mod.expectParticipant(undefined, undefined, undefined);
       console.log(JSON.stringify({
         keys: Object.keys(mod).sort(),
         capturedOk: captured.ok,
         signedOk: signed !== null && typeof signed === "object" && "ok" in signed,
+        gateOk: gateResult.ok,
+        gateCode: gateResult.ok ? null : gateResult.error.code,
+        ownListOk: ownListResult.ok,
+        ownListCode: ownListResult.ok ? null : ownListResult.error.code,
         limit: mod.MAX_INPUT_BYTES,
       }));
     `;
@@ -279,6 +301,10 @@ describe("packed package public entry points", () => {
       keys: string[];
       capturedOk: boolean;
       signedOk: boolean;
+      gateOk: boolean;
+      gateCode: string | null;
+      ownListOk: boolean;
+      ownListCode: string | null;
       limit: number;
     };
     expect(out.keys).toEqual(EXPECTED_INGRESS_EXPORTS);
@@ -287,6 +313,10 @@ describe("packed package public entry points", () => {
     }
     expect(out.capturedOk).toBe(true);
     expect(out.signedOk).toBe(true);
+    expect(out.gateOk).toBe(false);
+    expect(out.gateCode).toBe("PROFILE-LOCAL-MISSING");
+    expect(out.ownListOk).toBe(false);
+    expect(out.ownListCode).toBe("ADMISSION-LIST-UNREADABLE");
     expect(out.limit).toBe(1_048_576);
   }, 60_000);
 
