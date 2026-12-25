@@ -6,6 +6,7 @@ import {
   hostHasInstalledCase,
   hostOwnersMatch,
   packagesMatch,
+  UNCHECKED_IN_STEP_1,
   type Candidate,
   type ComparisonVerdict,
   type GateDecision,
@@ -33,6 +34,7 @@ export {
   readHostEvidence,
   readObservationBundle,
   readRunnerRequest,
+  UNCHECKED_IN_STEP_1,
   type Candidate,
   type ComparisonVerdict,
   type GateDecision,
@@ -44,6 +46,7 @@ export {
   type JoinSummary,
   type ObservationBundle,
   type RunnerRequest,
+  type UncheckedStep1Check,
   type UnreadableFile,
 } from "./purchase-acceptance-schemas.js";
 
@@ -217,6 +220,7 @@ export function joinHostEvidence(
     overallCoverage,
     unreadable: [...unreadable],
     openCases,
+    unchecked: UNCHECKED_IN_STEP_1,
     complete,
     authority: "none",
   });

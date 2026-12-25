@@ -40,6 +40,16 @@ export const NONCE_PRIVACY_CASES = [
 /** One reading of credentials for a purchase and side, and one more when a process was lost before it saved. */
 export const MAX_CREDENTIAL_CALLS_PER_JOB = 2;
 
+/** Checks reserved for the second acceptance stage and not performed by `joinHostEvidence`. */
+export const UNCHECKED_IN_STEP_1 = deepFreeze([
+  "observations",
+  "nonce-checks",
+  "course-replay",
+  "switch-proof",
+  "signed-open-cases",
+] as const);
+export type UncheckedStep1Check = (typeof UNCHECKED_IN_STEP_1)[number];
+
 const text = string({ nonEmpty: true });
 const commit = string({ pattern: /^[0-9a-f]{40}$/ });
 const id = string({ pattern: /^[a-z0-9]+(-[a-z0-9]+)*$/ });
@@ -165,6 +175,7 @@ export type JoinSummary = {
   readonly overallCoverage: Coverage;
   readonly unreadable: readonly UnreadableFile[];
   readonly openCases: readonly string[];
+  readonly unchecked: readonly UncheckedStep1Check[];
   readonly complete: boolean;
   readonly authority: "none";
 };

@@ -18,6 +18,7 @@ import {
   readHostEvidence,
   readObservationBundle,
   readRunnerRequest,
+  UNCHECKED_IN_STEP_1,
   type Candidate,
   type ComparisonVerdict,
   type HostEvidence,
@@ -1592,6 +1593,42 @@ describe("joinHostEvidence", () => {
       reasons: [],
     });
     expect(matching.complete).toBe(true);
+  });
+
+  it("lists the fixed checks not performed by the host join on complete and incomplete results", () => {
+    const b = baseline({ completeOnly: true });
+    const expected = [
+      "observations",
+      "nonce-checks",
+      "course-replay",
+      "switch-proof",
+      "signed-open-cases",
+    ];
+    expect(UNCHECKED_IN_STEP_1).toEqual(expected);
+    expect(Object.isFrozen(UNCHECKED_IN_STEP_1)).toBe(true);
+
+    const complete = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.webHost, b.stdioHost],
+      [b.webRun, b.stdioRun, b.prepRun],
+      [b.webCmp, b.stdioCmp],
+      [],
+    );
+    expect(complete.complete).toBe(true);
+    expect(complete.unchecked).toEqual(expected);
+    expect(Object.isFrozen(complete.unchecked)).toBe(true);
+
+    const incomplete = joinHostEvidence(
+      b.catalog,
+      b.candidate,
+      [b.stdioHost],
+      [b.stdioRun, b.prepRun],
+      [b.stdioCmp],
+      [],
+    );
+    expect(incomplete.complete).toBe(false);
+    expect(incomplete.unchecked).toEqual(expected);
   });
 
   it("asks for no comparison of a case about the Agreement record on the chain", () => {
