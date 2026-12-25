@@ -14,10 +14,14 @@ import { caseTest, retainEvidence } from "./two-process/records.mjs";
 const REQUESTS = ["sign", "sign", "sign", "sign", "sendTransaction", "sign", "sendTransaction"], BEFORE_PAYMENT = 5;
 const HOLDS = ["CompositeVerificationRecord", "CompositeVerificationRecord", "FinalityCommitmentRecord"];
 
-/** Compares the executed effects, the buyer's requests to its operator and the seller's three holds over every launch so far. */
+/**
+ * Compares the executed effects, the buyer's requests to its operator and the seller's three holds over every launch so far. The node
+ * counts every send, also one it refuses for a used nonce, so each executed write was sent exactly once.
+ */
 async function assertPurchase(h, counts, requests = REQUESTS.length) {
-  const history = await h.history(), asked = h.asked(), holds = h.sellerAsked();
+  const history = await h.history(), { transmissions } = await h.node.state(), asked = h.asked(), holds = h.sellerAsked();
   assertEffectCounts(history, h.parties, counts);
+  assert.equal(transmissions, history.length, "a write was sent more than once");
   assert.deepEqual(asked.map(({ method }) => method), REQUESTS.slice(0, requests));
   assert.equal(new Set(asked.map(({ message, content }) => JSON.stringify(message ?? content))).size, requests);
   assert.deepEqual(holds.map(({ artifactKind, decision }) => [artifactKind, decision]), HOLDS.map(kind => [kind, "approve"]));

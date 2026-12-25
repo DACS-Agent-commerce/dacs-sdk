@@ -149,8 +149,9 @@ function assertAsked(h, history, jobId) {
 // The enrollment reader and both wallet sessions observe the chain's first blocks before they act. Block zero is the node's error answer.
 caseTest("completed-purchase", () => withHarness({}, async h => {
   const kit = await h.startKit(), client = h.startClient({ input: { ...h.input, listing: (await h.readListing()).record } });
-  const result = await client.finished, history = await h.history(), { reads, shapes } = await h.node.state();
+  const result = await client.finished, history = await h.history(), { reads, shapes, transmissions } = await h.node.state();
   assert.equal(result.exitCode, 0, h.describe(result));
+  assert.equal(transmissions, history.length, "a write was sent more than once");
   assert.ok(reads.getParticipantEnrollmentProof > 0, "no enrollment read");
   assert.deepEqual(Object.keys(assertEffectCounts(history, h.parties, everyEffectOnce)), EFFECT_KEYS);
   assert.deepEqual(shapes.storage, [recorded.storage]);
