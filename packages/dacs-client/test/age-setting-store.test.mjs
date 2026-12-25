@@ -72,21 +72,26 @@ test('a damaged or disallowed saved row is handed on unjudged and never becomes 
     'INSERT OR REPLACE INTO credential_ages (account_id, setting, changed_at) VALUES (?, ?, ?)',
   );
 
-  insert.run('acct-1', '{"all":', NOW);
-  assert.equal(store.read(), '{"all":');
-  const truncatedJudged = readAgeSetting(store.read());
-  assert.equal(truncatedJudged.ok, false);
-  assert.equal(truncatedJudged.error.code, 'REQUIREMENT-AGE-NOT-OFFERED');
+  const damagedRows = [
+    '{"all":',
+    '{}',
+    '{"domain":null,"lei":null}',
+    '{"all":7,"all":90}',
+    '{"all":31}',
+    '{"all":31,"domain":null,"lei":null}',
+    '{"domain":null,"all":7,"lei":null}',
+  ];
+  for (let i = 0; i < damagedRows.length; i += 1) {
+    const raw = damagedRows[i];
+    insert.run('acct-1', raw, NOW + i);
+    assert.equal(store.read(), raw);
+    const judged = readAgeSetting(store.read());
+    assert.equal(judged.ok, false);
+    assert.equal(judged.error.code, 'REQUIREMENT-AGE-NOT-OFFERED');
+  }
 
-  insert.run('acct-1', '{"all":31}', NOW + 1);
-  assert.deepEqual(store.read(), { all: 31 });
-  const disallowedJudged = readAgeSetting(store.read());
-  assert.equal(disallowedJudged.ok, false);
-  assert.equal(disallowedJudged.error.code, 'REQUIREMENT-AGE-NOT-OFFERED');
-  assert.equal(
-    disallowedJudged.error.reason,
-    "31 days can't be chosen. Choose 1, 7, 30, 90, 180 or 365 days.",
-  );
+  insert.run('acct-1', '{"all":7,"domain":null,"lei":null}', NOW + 100);
+  assert.deepEqual(store.read(), { all: 7, domain: null, lei: null });
 });
 
 test('enforces table size constraint and rejects invalid constructor or timestamp arguments', (t) => {

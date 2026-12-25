@@ -26,7 +26,20 @@ export function createAgeSettingStore({ db, accountId }) {
     const raw = row.setting;
     if (typeof raw !== 'string') return raw;
     try {
-      return JSON.parse(raw);
+      const parsed = JSON.parse(raw);
+      if (
+        parsed === null ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        !Object.prototype.hasOwnProperty.call(parsed, 'all')
+      ) {
+        return raw;
+      }
+      const judged = readAgeSetting(parsed);
+      if (!judged.ok || JSON.stringify(judged.value) !== raw) {
+        return raw;
+      }
+      return judged.value;
     } catch {
       // Hand back damaged text unchanged so readAgeSetting refuses it instead of defaulting.
       return raw;
