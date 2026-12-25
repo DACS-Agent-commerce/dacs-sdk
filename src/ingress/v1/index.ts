@@ -14,6 +14,7 @@ export {
   checkClaim,
   checkJobId,
 } from "./bytes/values.js";
+export { peerCode, peerRefusalText } from "./bytes/peerText.js";
 export {
   SIGNING_PAIRS,
   signingBytes,

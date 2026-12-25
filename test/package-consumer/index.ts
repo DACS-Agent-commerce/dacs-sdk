@@ -71,6 +71,8 @@ import {
   checkJobId,
   expectParticipant,
   onePolicy,
+  peerCode,
+  peerRefusalText,
   profileGate,
   refusal,
   signingBytes,
@@ -240,6 +242,8 @@ const ingressJobId: Result<string> = checkJobId("job-1");
 const ingressClaim: Result<string> = checkClaim("did:demos:agent:test");
 const ingressAddress: Result<string> = checkAddress("addr", () => "addr");
 const ingressAmount: Result<string> = checkAmount("1", 0);
+const ingressPeerCode: string = peerCode("job_closed");
+const ingressPeerRefusal: string = peerRefusalText(ingressPeerCode);
 const ingressRefusal = refusal("BYTE-INPUT-REQUIRED");
 const ingressSigning: Result<SigningInput> | undefined = ingressCaptured.ok
   ? signingBytes(ingressCaptured.value, "dacs-listing:v1:", "Listing")
@@ -250,6 +254,8 @@ void ingressJobId;
 void ingressClaim;
 void ingressAddress;
 void ingressAmount;
+void ingressPeerCode;
+void ingressPeerRefusal;
 void ingressRefusal;
 void ingressSigning;
 

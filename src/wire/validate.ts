@@ -3,15 +3,15 @@
 // Ported from the plugin implementation's patterns and helpers, Listing pin
 // check, signature byte decoding and wallet signature decoder. The ingress
 // change is D7: every signed or hashed wire input is admitted from its received
-// bytes with admitRawJson before anything parses it.
+// bytes with capture before anything parses it.
 import { types } from "node:util";
 
 import type { ListingPin } from "../artifacts/types.js";
 import { canonicalize } from "../canonical/jcs.js";
-import { admitRawJson, RawJsonAdmissionError } from "../canonical/rawJson.js";
 import { snapshotCanonicalJsonConfig, snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { publicKeyFromRaw, ed25519Verify } from "../crypto/ed25519.js";
 import { DacsError, type FaultCategory } from "../errors.js";
+import { capture } from "../ingress/v1/bytes/capture.js";
 
 /**
  * Who a refusal blames follows its status: 500 is this host's own
@@ -253,18 +253,14 @@ export function isAdmittedValue(value: unknown): boolean {
 
 /**
  * CF-5 admission of one received wire input (D7), before canonicalization,
- * hashing, schema checks or signature verification. admitRawJson refuses
+ * hashing, schema checks or signature verification. capture refuses
  * malformed UTF-8, BOMs, duplicate member names, out-of-profile numbers and
  * deep nesting. CF-1 NFC-normalizes values (never member names) later,
  * when canonicalizing the admitted value for hashing or verification.
  * Whitespace and member order need not be canonical.
  */
 export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string, status = 400): unknown {
-  try {
-    const value = admitRawJson(bytes, { maxBytes });
-    return sealAdmitted(value);
-  } catch (error) {
-    if (error instanceof RawJsonAdmissionError) return fail(code, status, error.code, error);
-    throw error;
-  }
+  const taken = capture(bytes, { maxBytes });
+  if (!taken.ok) return fail(code, status, taken.error.code, taken.error);
+  return sealAdmitted(taken.value.value);
 }

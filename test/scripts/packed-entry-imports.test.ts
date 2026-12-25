@@ -46,6 +46,8 @@ const EXPECTED_INGRESS_EXPORTS = [
   "checkJobId",
   "expectParticipant",
   "onePolicy",
+  "peerCode",
+  "peerRefusalText",
   "profileGate",
   "refusal",
   "signingBytes",
@@ -294,6 +296,9 @@ describe("packed package public entry points", () => {
         gateCode: gateResult.ok ? null : gateResult.error.code,
         ownListOk: ownListResult.ok,
         ownListCode: ownListResult.ok ? null : ownListResult.error.code,
+        peerCodeOk: mod.peerCode("job_closed") === "job_closed" && mod.peerCode("A") === "seller_refusal_invalid",
+        peerRefusalOk: mod.peerRefusalText("job_closed") === "the seller refused this request: job_closed"
+          && mod.peerRefusalText("bad\\ncode") === "the seller refused this request: seller_refusal_invalid",
         limit: mod.MAX_INPUT_BYTES,
       }));
     `;
@@ -305,6 +310,8 @@ describe("packed package public entry points", () => {
       gateCode: string | null;
       ownListOk: boolean;
       ownListCode: string | null;
+      peerCodeOk: boolean;
+      peerRefusalOk: boolean;
       limit: number;
     };
     expect(out.keys).toEqual(EXPECTED_INGRESS_EXPORTS);
@@ -317,6 +324,8 @@ describe("packed package public entry points", () => {
     expect(out.gateCode).toBe("PROFILE-LOCAL-MISSING");
     expect(out.ownListOk).toBe(false);
     expect(out.ownListCode).toBe("ADMISSION-LIST-UNREADABLE");
+    expect(out.peerCodeOk).toBe(true);
+    expect(out.peerRefusalOk).toBe(true);
     expect(out.limit).toBe(1_048_576);
   }, 60_000);
 
