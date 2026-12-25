@@ -114,7 +114,7 @@ async function chainListing(world) {
 }
 
 function transport(world) {
-  const { verification, started, node, config, directory, relay } = world;
+  const { verification, started, node, config, directory, relay } = world, { directoryOrigin } = world.options;
   const forward = fetchAsHost({ authority: new URL(config.publicOrigin).host });
   const summary = { ...summaryFor(verification.listing, verification.anchor.locator, { observedAt: T0 }),
     transactionReadiness: { disposition: 'unassessed', reason: 'not assessed' }, catalogObservedAt: T0 };
@@ -126,7 +126,7 @@ function transport(world) {
       assert.ok((call.method === 'POST' && path === '/') || (call.method === 'GET' && path.startsWith('/storage-program/stor-')));
       return node.fetch(url, init);
     }
-    if (origin === DIRECTORY) {
+    if (origin === directoryOrigin) {
       assert.equal(call.method, 'GET');
       if (directory.status === 'absent') {
         return path === '/api/dacs/listings' ? Response.json({ listings: [] }) : Response.json({}, { status: 404 });
@@ -146,15 +146,18 @@ function transport(world) {
   };
 }
 
-function approvingTerminal(prompts) {
+// Approves each prompt it is shown, after `world.beforeApprove(prompt)` when a test sets one.
+function approvingTerminal(world) {
   const terminal = createScriptedTerminal();
   const write = terminal.output.write;
   terminal.output.write = (chunk) => {
     const match = /^(.*)\n(?:Highest fee: \d+ OS\. [^\n]*\n)?SHA-256 ([0-9a-f]{64})\nType APPROVE/m.exec(chunk);
     if (match) {
-      prompts.push(JSON.parse(match[1]));
+      const prompt = JSON.parse(match[1]), approve = () => terminal.send('APPROVE ' + match[2]);
+      world.prompts.push(prompt);
       assert.equal(sha256Hex(match[1]), match[2]);
-      queueMicrotask(() => terminal.send('APPROVE ' + match[2]));
+      if (world.beforeApprove) void world.beforeApprove(prompt).then(approve);
+      else queueMicrotask(approve);
     }
     return write(chunk);
   };
@@ -205,8 +208,9 @@ async function openBuyer(t, world) {
 /**
  * Starts a delegated seller and one shared chain. Returns the buyer inputs and observers or rejects on setup failure.
  * `receiptFeeCeilings` replaces what the seller reserves for fees; the buyer refuses to pay a fee above that reservation.
+ * With `network` (own-network-world.mjs) both parties run on that private network, and the caller has set the clock to T0.
  */
-export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings }) {
+export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings, network = null }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
@@ -214,8 +218,8 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
   const { address: buyerAddress, privateKey } = await deriveWalletIdentity(phrase);
   privateKey.fill(0);
   const nativeSignatures = [], signedTransactions = [];
-  const world = await purchaseWorld(t, {
-    config: (config) => ({ ...config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
+  const world = await purchaseWorld(t, { network,
+    config: (config) => ({ ...config, ...network?.config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
       ...(receiptFeeCeilings && { receiptFeeCeilings }) }),
     onSigned(tx) {
       signedTransactions.push(structuredClone(tx));
@@ -223,13 +227,17 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
     },
   });
   assert.notEqual(buyerAddress, world.signer.address);
-  const pki = createLoopbackTestCa(join(root, 'ca'));
-  const caFile = join(root, 'ca.pem');
-  await writeFile(caFile, pki.ca, { mode: 0o600 });
-  const relay = await createSellerFixtureNode(world, pki.issue(Date.now() + 3_600_000, { san: 'IP:127.0.0.1' }));
-  t.after(() => relay.close());
+  // A private node is asked directly at its own address; only the public one needs a trusted certificate.
+  let relay = network, caFile = null;
+  if (!network) {
+    const pki = createLoopbackTestCa(join(root, 'ca'));
+    caFile = join(root, 'ca.pem');
+    await writeFile(caFile, pki.ca, { mode: 0o600 });
+    relay = await createSellerFixtureNode(world, pki.issue(Date.now() + 3_600_000, { san: 'IP:127.0.0.1' }));
+    t.after(() => relay.close());
+  }
   const now = () => T0 + world.wall.offsetMs;
-  t.mock.method(Date, 'now', now);
+  if (!network) t.mock.method(Date, 'now', now);
   const verification = await chainListing(world);
   const directory = { status: 'active', set(status) { this.status = status; } };
   Object.assign(seams, { verification, directory, refused, freshAnswer: null });
@@ -244,22 +252,22 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
   answerBuyerReads(world);
   const started = await startDelegated(world);
   world.prompts = [];
-  const terminal = approvingTerminal(world.prompts);
+  const terminal = approvingTerminal(world);
   const clock = scriptedClock(world), latch = createRunLatch();
   const sellerEnrollmentFile = join(root, 'enrollment.json');
-  await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [entryFor(world.signer.claim)] }), { mode: 0o600 });
+  await writeFile(sellerEnrollmentFile, JSON.stringify({ entries: [(network?.entryFor ?? entryFor)(world.signer.claim)] }), { mode: 0o600 });
   const { listingId, version, seller } = verification;
   Object.assign(world, { started, caFile, root, terminal, clock, relay, directory, verification, nativeSignatures, signedTransactions,
     prepared: [], active: [], passive: [], status: [], calls: [], sellerCalls: [] });
   world.manual.answer = (shown) => shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
-  const fetchImpl = transport(world);
-  Object.assign(globalThis, { __dacsTestnetBuyFetchImpl: fetchImpl, __dacsTestnetBuyClock: clock });
-  t.after(() => { delete globalThis.__dacsTestnetBuyFetchImpl; delete globalThis.__dacsTestnetBuyClock; });
-  t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected global fetch'); });
   world.options = { stateDir: join(root, 'buyer'), rpcUrl: relay.endpoint, transportAuthority: 'vector-authority',
     keystorePath: keystoreDir(t).file(keystoreOf(phrase)), passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '18000000000', latch,
-    approval: createTerminalApproval({ ...terminal, latch }), clock, now, fetchImpl, directoryOrigin: DIRECTORY,
-    purchasePolicy: validatePurchasePolicy({ ...POLICY }), sellerEnrollmentFile, selection: { listingId, version, seller } };
+    approval: createTerminalApproval({ ...terminal, latch }), clock, now, directoryOrigin: network?.config.directoryOrigin ?? DIRECTORY,
+    purchasePolicy: validatePurchasePolicy({ ...POLICY, ...(network && { origin: network.policyOrigin }) }), sellerEnrollmentFile, selection: { listingId, version, seller } };
+  world.options.fetchImpl = transport(world);
+  Object.assign(globalThis, { __dacsTestnetBuyFetchImpl: world.options.fetchImpl, __dacsTestnetBuyClock: clock });
+  t.after(() => { delete globalThis.__dacsTestnetBuyFetchImpl; delete globalThis.__dacsTestnetBuyClock; });
+  t.mock.method(globalThis, 'fetch', () => { throw new Error('unexpected global fetch'); });
   world.open = () => openBuyer(t, world);
   world.selection = (buyer) => ({ ...world.options.selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
     publicEndpoint: world.config.publicOrigin, idempotencyKey: 'TEST-paid-purchase', protocol: OFFLINE_AGREEMENT_MODE });

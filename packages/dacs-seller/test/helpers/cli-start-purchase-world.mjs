@@ -68,7 +68,7 @@ const BUYER_CONNECTION = Object.freeze({ endpoint: 'https://buyer-node.test.inva
 
 // A new private data directory `init` made with the fixture mnemonic, and its seller.json (written), complete for start and
 // changed by `change(config)`.
-async function newDataDirectory(t, change) {
+export async function newDataDirectory(t, change) {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-start-purchase-')));
   chmodSync(parent, 0o700);
   t.after(() => rmSync(parent, { recursive: true, force: true }));
@@ -298,18 +298,21 @@ function answerAsks(world) {
  * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
  * or, as a seller that published over the same node connection, that session's exact transport binding.
  * `stewardTag` names the rail steward, so that hosts started in two processes pin the same rail; by default each world has its own.
+ * With `network` (test/kit-client/own-network-world.mjs) the seller runs on that private network without this world's stand-ins: it
+ * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
-  const { dataDirectory, config } = reopened === null ? await newDataDirectory(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
+  const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
   const chainFile = join(dirname(dataDirectory), CHAIN_FILE);
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
-  const listing = purchaseListing(config, signer);
-  const listingProgram = publishListing(node, listing, signer, listingBinding);
-  const stage5 = reopened === null ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
+  network?.install(node);
+  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch }) : purchaseListing(config, signer);
+  const listingProgram = network ? null : publishListing(node, listing, signer, listingBinding);
+  const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
   const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
@@ -322,17 +325,17 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   let steward = null;
   world.start = async ({ beforeBuild = null, afterFactory = () => {}, delegatedSessions } = {}) => {
     steward ??= railSteward(stewardTag);
-    standInFor(t, dataDirectory, { beforeBuild });
+    if (!network) standInFor(t, dataDirectory, { beforeBuild });
     // As runStart does, a null approval setting is resolved to the seller policy defaults before the factory.
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify(config)));
     const build = createSellerCapabilityFactory({ ...parsed, sellerApproval: sellerApprovalFromConfig(parsed) }, { identity: fixtureIdentity, now: () => T0 + world.wall.offsetMs,
-      railAuthority: steward.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }),
+      ...(network?.evidence ?? { railAuthority: steward.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } }) }),
       enrollmentSourceFactory: createSellerEnrollmentSource, fetchImpl: node.fetch });
     let result = null, requestAdmissionCompensation = null;
     const host = await startSellerHost({ dataDirectory, buildCapabilities: async (lease) => {
       result = await build(lease);
       await afterFactory(result);
-      return listeningOnFreePort(result);
+      return listeningOnFreePort(network ? network.capabilities(result, stage5, node) : result);
     }, beforeListen: async (entries) => { ({ requestAdmissionCompensation } = entries); },
     ...(delegatedSessions === undefined ? {} : { delegatedSessions }) });
     const stopAnswering = world.manual.watch === false ? () => {} : answerAsks(world);
@@ -343,7 +346,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
     const { args: [walletOptions] } = walletSessionCalls().find((call) => call.result === result.walletSession);
     const started = { host, walletSession: result.walletSession, buyerAccess: result.buyerAccess, approve: walletOptions.approve, binding: inputs.session.transport.transportBinding, close,
       abortJob: (jobId) => requestAdmissionCompensation(jobId, { trigger: 'operator-abort' }) };
-    started.buyer = await buyerDriver(world, started);
+    if (!network) started.buyer = await buyerDriver(world, started);
     return started;
   };
   return world;
