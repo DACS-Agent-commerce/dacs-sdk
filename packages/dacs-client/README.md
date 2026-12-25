@@ -908,8 +908,8 @@ While the Agreement is on the chain and the seller's commitment is missing, a re
 commitment_required, or commitment_unverified for an unread or unclear answer, says when to run again and until
 when a payment is possible. A final refusal, a suspended purchase and a run that asked the seller nothing say so
 instead. Once the seller session has ended, or has at most a minute left, it raises session_key_expired: it
-renews nothing, asks for no approval and hands out no payment. A purchase that was not handed out can then be
-cancelled. This driver keeps one purchase per account, wallet and Listing version, so it does not start another.
+renews nothing, asks for no approval and hands out no payment. With less than five minutes of the wallet's
+delegation left it hands out no payment either. A purchase that was not handed out can then be cancelled. This driver keeps one purchase per account, wallet and Listing version, so it does not start another.
 An unknown payment raises payment_unresolved. The driver checks the verified payment against a fresh
 chain observation and requires verified delivery. A mismatch raises payment_unverified and a missing
 Deliverable raises deliverable_unverified. A later call can check again without another payment.

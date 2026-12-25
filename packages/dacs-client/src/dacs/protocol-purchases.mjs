@@ -201,7 +201,8 @@ const sellerSr2CommitmentLimits = (operation) => ({
 });
 // What a refusal says about the payment. Once it was handed out, nothing in the purchase's own rows proves that it was not sent.
 const HANDED_OUT = 'this payment was already handed out and may have been sent: do not pay again';
-const paymentSoFar = (operation) => (operation?.status === 'payment_handoff' ? HANDED_OUT : 'nothing was signed or sent');
+const HANDED_OUT_STATUSES = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'payment_mismatch', 'settled_verified'];
+const paymentSoFar = (operation) => (HANDED_OUT_STATUSES.includes(operation?.status) ? HANDED_OUT : 'nothing was signed or sent');
 
 export function assertAgreementPaymentHeld(operation) {
   if (usesNativeAgreementPayment(operation)) return;

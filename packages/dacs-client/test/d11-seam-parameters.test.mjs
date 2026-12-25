@@ -104,6 +104,11 @@ for (const buyerAccess of [false, {}, { assertWallet: 'TEST' }]) {
 test('missing buyer capability refuses a native purchase before touching host state', () => {
   const buyer = createProtocolPurchases({ db: untouched, ops: untouched, coordinates: untouched, store });
   assert.throws(() => buyer.assertBuyerAccess('TEST-wallet', { terms: { protocol: { sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER } } }), { code: 'buyer_access_closed' });
+  const terms = { protocol: { sellerCommitment: DEVNET_NATIVE_COMMITMENT_MARKER } };
+  for (const [ending, statuses] of [
+    [/; nothing was signed or sent$/, ['agreement_pending', 'awaiting_approval', 'approved']],
+    [/; this payment was already handed out and may have been sent: do not pay again$/, ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'payment_mismatch', 'settled_verified']],
+  ]) for (const status of statuses) assert.throws(() => buyer.assertBuyerAccess('TEST-wallet', { status, terms }), { code: 'buyer_access_closed', message: ending }, status);
 });
 
 test('resolved buyer capability keeps its receiver and original refusal', () => {
