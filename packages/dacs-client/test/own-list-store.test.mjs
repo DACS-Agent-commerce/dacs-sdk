@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DACS_STANDARD_PIN } from '@kynesyslabs/dacs';
 import { canonicalize } from '@kynesyslabs/dacs/canonical';
+import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
 import { OWN_LIST_TABLE, createOwnListStore } from '../src/host/own-list-store.mjs';
 
 const ACCOUNT_A = 'acct-a';
@@ -41,6 +42,16 @@ test('fresh buyer store starts empty and exposes only frozen read, add, and remo
 });
 
 test('add writes canonical parameter-free identity with the module pin and replaces earlier entries', (t) => {
+  const expectedPin = {
+    base: DACS_STANDARD_PIN,
+    revision: PHASE1_PROFILE_REVISION,
+    modules: PHASE1_MODULE_VERSIONS,
+  };
+  const olderPin = {
+    base: '0'.repeat(40),
+    revision: 'OLDER-REVISION',
+    modules: Object.fromEntries(Object.keys(PHASE1_MODULE_VERSIONS).map((name) => [name, '0.0'])),
+  };
   const db = openMemoryDb(t);
   const store = createOwnListStore({ db, accountId: ACCOUNT_A });
   store.add(PARTY_1_PARAM, NOW);
@@ -48,17 +59,26 @@ test('add writes canonical parameter-free identity with the module pin and repla
   assert.equal(first.length, 1);
   assert.equal(first[0].party, PARTY_1);
   assert.equal(first[0].addedAt, NOW);
-  assert.equal(first[0].pin.base, DACS_STANDARD_PIN);
+  assert.deepEqual(first[0].pin, expectedPin);
   assert.equal(Object.isFrozen(first), true);
   assert.equal(Object.isFrozen(first[0]), true);
   assert.equal(Object.isFrozen(first[0].pin), true);
   assert.equal(Object.isFrozen(first[0].pin.modules), true);
+
+  db.prepare('UPDATE own_list SET pin = ?, added_at = ? WHERE account_id = ? AND party = ?').run(
+    canonicalize(olderPin),
+    NOW - 1000,
+    ACCOUNT_A,
+    PARTY_1,
+  );
+  assert.deepEqual(store.read(ACCOUNT_A)[0].pin, olderPin);
 
   store.add(PARTY_1, NOW + 5000);
   const second = store.read(ACCOUNT_A);
   assert.equal(second.length, 1);
   assert.equal(second[0].party, PARTY_1);
   assert.equal(second[0].addedAt, NOW + 5000);
+  assert.deepEqual(second[0].pin, expectedPin);
 });
 
 test('one account list is isolated from another and remove clears parameter variants only for that account', (t) => {
@@ -134,8 +154,8 @@ test('missing table, dropped table, throwing db, and locked file return undefine
 test('damaged rows, non-canonical JSON, and wrong column types return undefined', (t) => {
   const validPin = {
     base: DACS_STANDARD_PIN,
-    revision: 'PLACEHOLDER-PHASE1-REVISION',
-    modules: { CORE: '0.3', 'DACS-1': '0.7', 'DACS-2': '0.6', 'DACS-3': '0.5', 'DACS-4': '0.8', 'DACS-5': '0.5' },
+    revision: PHASE1_PROFILE_REVISION,
+    modules: PHASE1_MODULE_VERSIONS,
   };
   const validPinJson = canonicalize(validPin);
   const missingModulePin = { ...validPin, modules: { CORE: '0.3' } };
