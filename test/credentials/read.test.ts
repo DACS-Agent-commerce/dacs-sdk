@@ -1194,6 +1194,244 @@ describe("readCredentials", () => {
     expect(res.diagnostic.code).toBe("source-record-mismatch");
   });
 
+  test("rejects non-canonical domain spelling as claim-malformed before checking saved pass", async () => {
+    const owner = makeKeypair();
+    const meta = domainMetadata("example.com", owner.hex);
+    const saved: SavedPass = {
+      checkedBy: CHECKER_DID,
+      claim: "domain:example.com",
+      method: "demos-gcr-domain",
+      recipeVersion: 1,
+      recipeSource: "in-code",
+      account: owner.hex,
+      data: meta as unknown as Record<string, unknown>,
+      verifiedAt: LINK_AT,
+      validUntil: LINK_AT + 365 * DAY_MS,
+      fetchedAt: LINK_AT + DAY_MS,
+      readFor: "job-prev",
+      result: { address: "dacs2:job-prev:domain:example.com:v1", contentHash: "a".repeat(64) },
+    };
+
+    for (const [demanded, claims] of [
+      [false, [{ ref: owner.did }, { ref: "domain:Example.com", metadata: { demosGcrDomain: meta } }]],
+      [true, [{ ref: owner.did }, { ref: "domain:Example.com", metadata: { demosGcrDomain: meta } }]],
+      [false, [{ ref: owner.did }, { ref: "Domain:example.com", metadata: { demosGcrDomain: meta } }]],
+      [false, [{ ref: owner.did }, { ref: "domain:example.com", metadata: { demosGcrDomain: meta } }, { ref: "domain:Example.com" }]],
+    ] as const) {
+      let savedLookups = 0;
+      let linkCalls = 0;
+      const answer = await readCredentials(
+        {
+          jobId: "job-noncanonical",
+          checkedBy: CHECKER_DID,
+          bundle: makeBundle(owner.did, [...claims]),
+          signedBy: owner.hex,
+          requiredDomainMethod: demanded ? "demos-gcr-domain" : null,
+          limits: DEFAULT_LIMITS,
+          earlier: null,
+          evaluatedAt: LINK_AT + 2 * DAY_MS,
+          acceptInCode: true,
+        },
+        defaultDeps({
+          domainRecipe: liveRecipe(owner.hex),
+          savedPass: () => {
+            savedLookups += 1;
+            return saved;
+          },
+          provenLink: async () => {
+            linkCalls += 1;
+            return authenticatedResolution(owner, meta);
+          },
+        }),
+      );
+      const cred = answer.read.credentials[0] as CheckedCredential;
+      expect(cred.standing).toBe("checked");
+      expect(cred.decision).toBe("fail");
+      expect(cred.reason).toBe("claim-malformed");
+      expect(cred.controlled).toBe(false);
+      expect(savedLookups).toBe(0);
+      expect(linkCalls).toBe(0);
+      expect(answer.reused).toEqual([]);
+      expect(answer.keep).toEqual([]);
+      expect(answer.drop).toEqual([]);
+    }
+  });
+
+  test("selectedClaim evaluates only that claim's own spellings", async () => {
+    const owner = makeKeypair();
+    const goodMeta = domainMetadata("good.org", owner.hex, {
+      sourceTransaction: { txHash: TX_2, blockNumber: 55 },
+    });
+    let calls = 0;
+    const answer = await readCredentials(
+      {
+        jobId: "job-neighbour",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "domain:Bad.org" },
+          { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        acceptInCode: true,
+      },
+      defaultDeps({
+        provenLink: async () => {
+          calls += 1;
+          return authenticatedResolution(owner, goodMeta);
+        },
+      }),
+    );
+    expect(calls).toBe(1);
+    const goodCred = answer.read.credentials[1] as CheckedCredential;
+    expect(goodCred.claim).toBe("domain:good.org");
+    expect(goodCred.decision).toBe("pass");
+    expect(goodCred.reason).toBe("authenticated");
+    expect(goodCred.controlled).toBe(true);
+
+    // Non-canonical, malformed, or forbidden-legacy neighbours do not taint selectedClaim.
+    for (const [profile, neighbour] of [
+      ["historical-domain-alias", "domain:Bad.org"],
+      ["historical-domain-alias", "domain:bad..org"],
+      ["canonical-domain-v0.6", "web2:domain:other.org"],
+    ] as const) {
+      const res = await verifyDemosGcrDomainClaims(
+        {
+          claims: [
+            { ref: neighbour },
+            { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
+          ],
+        },
+        {
+          selectedClaim: "domain:good.org",
+          requiredMethod: "demos-gcr-domain",
+          recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+          evaluatedAt: LINK_AT + 2 * DAY_MS,
+          authenticateArtifact: () => ({
+            status: "authenticated",
+            profile,
+            signingPublicKey: owner.hex,
+            contentHash: "a".repeat(64),
+          }),
+          resolveGcr: async () => authenticatedResolution(owner, goodMeta),
+        },
+      );
+      expect(res.verdict).toBe("pass");
+      expect(res.diagnostic.code).toBe("authenticated");
+      expect(res.semanticClaims).toEqual(["domain:good.org"]);
+    }
+
+    // A non-canonical spelling of the selected claim itself is still rejected.
+    const ownBadSpelling = await verifyDemosGcrDomainClaims(
+      {
+        claims: [
+          { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
+          { ref: "domain:Good.org" },
+        ],
+      },
+      {
+        selectedClaim: "domain:good.org",
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated",
+          profile: "historical-domain-alias",
+          signingPublicKey: owner.hex,
+          contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => authenticatedResolution(owner, goodMeta),
+      },
+    );
+    expect(ownBadSpelling.verdict).toBe("fail");
+    expect(ownBadSpelling.diagnostic.code).toBe("current-domain-noncanonical");
+
+    // A valid presentedBy domain claim different from selectedClaim still succeeds.
+    const otherPresented = await verifyDemosGcrDomainClaims(
+      {
+        presentedBy: "domain:other.org",
+        claims: [
+          { ref: "domain:other.org" },
+          { ref: "domain:good.org", metadata: { demosGcrDomain: goodMeta } },
+        ],
+      },
+      {
+        selectedClaim: "domain:good.org",
+        requiredMethod: "demos-gcr-domain",
+        recipeDefaultMaxAgeSec: 365 * DAY_SEC,
+        evaluatedAt: LINK_AT + 2 * DAY_MS,
+        authenticateArtifact: () => ({
+          status: "authenticated",
+          profile: "historical-domain-alias",
+          signingPublicKey: owner.hex,
+          contentHash: "a".repeat(64),
+        }),
+        resolveGcr: async () => authenticatedResolution(owner, goodMeta),
+      },
+    );
+    expect(otherPresented.verdict).toBe("pass");
+    expect(otherPresented.diagnostic.code).toBe("authenticated");
+  });
+
+  test("returns indeterminate and keeps nothing when recordedAt is after evaluatedAt", async () => {
+    const owner = makeKeypair();
+    const atEdgeMeta = domainMetadata("example.com", owner.hex, { recordedAt: LINK_AT });
+    const futureMeta = domainMetadata("example.com", owner.hex, { recordedAt: LINK_AT + 1 });
+
+    const atEdge = await readCredentials(
+      {
+        jobId: "job-time-edge",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: atEdgeMeta } },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT,
+        acceptInCode: true,
+      },
+      defaultDeps({ provenLink: async () => authenticatedResolution(owner, atEdgeMeta) }),
+    );
+    const edgeCred = atEdge.read.credentials[0] as CheckedCredential;
+    expect(edgeCred.decision).toBe("pass");
+    expect(edgeCred.reason).toBe("authenticated");
+    expect(edgeCred.controlled).toBe(true);
+    expect(atEdge.keep).toHaveLength(1);
+
+    const future = await readCredentials(
+      {
+        jobId: "job-time-future",
+        checkedBy: CHECKER_DID,
+        bundle: makeBundle(owner.did, [
+          { ref: owner.did },
+          { ref: "domain:example.com", metadata: { demosGcrDomain: futureMeta } },
+        ]),
+        signedBy: owner.hex,
+        requiredDomainMethod: null,
+        limits: DEFAULT_LIMITS,
+        earlier: null,
+        evaluatedAt: LINK_AT,
+        acceptInCode: true,
+      },
+      defaultDeps({ provenLink: async () => authenticatedResolution(owner, futureMeta) }),
+    );
+    const futureCred = future.read.credentials[0] as CheckedCredential;
+    expect(futureCred.decision).toBe("indeterminate");
+    expect(futureCred.reason).toBe("check-failed");
+    expect(futureCred.controlled).toBe(false);
+    expect(futureCred.verifiedAt).toBeNull();
+    expect(futureCred.validUntil).toBeNull();
+    expect(futureCred.countsUntil).toBeNull();
+    expect(future.keep).toEqual([]);
+  });
+
   test("throws TypeError on malformed caller inputs", async () => {
     const owner = makeKeypair();
     const bundle = makeBundle(owner.did, [{ ref: owner.did }]);

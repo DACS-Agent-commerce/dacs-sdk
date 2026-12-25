@@ -90,6 +90,7 @@ type DomainEntry = {
   hasMetadata: boolean;
   metadata: Record<string, unknown> | undefined;
   metadataConflict: boolean;
+  noncanonicalSpelling: boolean;
 };
 
 type SocialEntry = {
@@ -176,6 +177,16 @@ function isDomainRef(ref: string): boolean {
   return /^(?:domain|web2:domain):/i.test(ref);
 }
 
+function isNonCanonicalDomainSpelling(ref: string): boolean {
+  if (ref.startsWith("domain:")) {
+    return !isCanonicalDomainHostname(ref.slice("domain:".length));
+  }
+  if (ref.startsWith("web2:domain:")) {
+    return canonicalizeNativeDomainHostname(ref.slice("web2:domain:".length)) === null;
+  }
+  return true;
+}
+
 function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
   entries: SortedEntry[];
   hasDomain: boolean;
@@ -200,6 +211,7 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
         isRecord(claim.metadata) && isRecord(claim.metadata.demosGcrDomain)
           ? claim.metadata.demosGcrDomain
           : undefined;
+      const noncanonicalSpelling = isNonCanonicalDomainSpelling(ref);
       if (canonical === null) {
         entries.push({
           kind: "domain",
@@ -208,6 +220,7 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
           hasMetadata: rawMeta !== undefined,
           metadata: rawMeta,
           metadataConflict: false,
+          noncanonicalSpelling: true,
         });
         continue;
       }
@@ -220,15 +233,21 @@ function sortBundleClaims(bundle: Readonly<IdentityBundle>): {
           hasMetadata: rawMeta !== undefined,
           metadata: rawMeta,
           metadataConflict: false,
+          noncanonicalSpelling,
         };
         domainsByCanonical.set(canonical, entry);
         entries.push(entry);
-      } else if (rawMeta !== undefined) {
-        if (!existing.hasMetadata) {
-          existing.hasMetadata = true;
-          existing.metadata = rawMeta;
-        } else if (!isDeepStrictEqual(existing.metadata, rawMeta)) {
-          existing.metadataConflict = true;
+      } else {
+        if (noncanonicalSpelling) {
+          existing.noncanonicalSpelling = true;
+        }
+        if (rawMeta !== undefined) {
+          if (!existing.hasMetadata) {
+            existing.hasMetadata = true;
+            existing.metadata = rawMeta;
+          } else if (!isDeepStrictEqual(existing.metadata, rawMeta)) {
+            existing.metadataConflict = true;
+          }
         }
       }
     } else if (SOCIAL_REF.test(ref)) {
@@ -552,6 +571,11 @@ export async function readCredentials(
       continue;
     }
 
+    if (entry.noncanonicalSpelling) {
+      credentials.push(buildChecked(entry.canonical, "fail", "claim-malformed", input.limits.domain, input.evaluatedAt, input.jobId, rules));
+      continue;
+    }
+
     const earlierCredential = activeEarlier?.byClaim.get(entry.canonical);
     if (earlierCredential?.standing === "checked" && !activeEarlier!.expiredReused.has(entry.canonical)) {
       credentials.push(earlierCredential);
@@ -644,10 +668,16 @@ export async function readCredentials(
     if (verification.verdict === "pass" && verification.data?.demosGcrDomain) {
       const record = verification.data.demosGcrDomain;
       const verifiedAt = record.recordedAt;
+      if (verifiedAt > input.evaluatedAt) {
+        credentials.push(
+          buildChecked(entry.canonical, "indeterminate", "check-failed", input.limits.domain, input.evaluatedAt, input.jobId, rules),
+        );
+        continue;
+      }
       const maxAgeMs = recipe.defaultMaxAgeSec * 1_000;
       const validUntil = verifiedAt + maxAgeMs;
       const countsUntil = Number.isSafeInteger(maxAgeMs) && Number.isSafeInteger(validUntil) ? computeCountsUntil(verifiedAt, validUntil, input.limits.domain) : null;
-      if (Number.isSafeInteger(maxAgeMs) && Number.isSafeInteger(validUntil) && verifiedAt <= input.evaluatedAt && validUntil >= verifiedAt) {
+      if (Number.isSafeInteger(maxAgeMs) && Number.isSafeInteger(validUntil) && validUntil >= verifiedAt) {
         keep.push({
           checkedBy: input.checkedBy,
           claim: entry.canonical,

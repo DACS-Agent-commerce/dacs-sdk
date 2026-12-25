@@ -361,6 +361,22 @@ export async function readAuthenticatedDomainClaims(
   artifactSource: DomainClaimArtifactLike,
   deps: AuthenticatedDomainArtifactDeps,
 ): Promise<AuthenticatedDomainClaimRead> {
+  return readAuthenticatedDomainClaimsForSelection(artifactSource, deps, undefined);
+}
+
+function isCanonicalDomainClaim(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.startsWith("domain:") &&
+    isCanonicalDomainHostname(value.slice("domain:".length))
+  );
+}
+
+async function readAuthenticatedDomainClaimsForSelection(
+  artifactSource: DomainClaimArtifactLike,
+  deps: AuthenticatedDomainArtifactDeps,
+  selectedClaim: string | undefined,
+): Promise<AuthenticatedDomainClaimRead> {
   const artifact = cloneArtifact(artifactSource);
   if (artifact === null) {
     return result(
@@ -451,8 +467,14 @@ export async function readAuthenticatedDomainClaims(
       originalPresentation,
     );
   }
+  const hasSelection = selectedClaim !== undefined;
+  const refsForDerivation = hasSelection
+    ? isCanonicalDomainClaim(selectedClaim)
+      ? originalRefs.filter((ref) => semanticDomainClaimOf(ref) === selectedClaim)
+      : []
+    : originalRefs;
   const derived = deriveSemanticDomainClaims(
-    originalRefs,
+    refsForDerivation,
     authentication.profile,
   );
   if (!derived.ok) {
@@ -491,7 +513,9 @@ export async function readAuthenticatedDomainClaims(
     presentationPolicyViolation = presented.policyViolation;
     if (
       semanticPresentedBy === undefined ||
-      !derived.semanticClaims.includes(semanticPresentedBy)
+      (hasSelection
+        ? !originalRefs.some((ref) => semanticDomainClaimOf(ref) === semanticPresentedBy)
+        : !derived.semanticClaims.includes(semanticPresentedBy))
     ) {
       return result(
         "fail",
@@ -697,16 +721,18 @@ export async function verifyDemosGcrDomainClaims(
       ),
     );
   }
-  const base = await readAuthenticatedDomainClaims(artifact, deps);
+  const hasSelection = deps.selectedClaim !== undefined;
+  const base = await readAuthenticatedDomainClaimsForSelection(
+    artifact,
+    deps,
+    deps.evaluationScope === "semantic-claim-set" ? undefined : deps.selectedClaim,
+  );
   if (base.verdict !== "pass") return withData(base);
   if (deps.evaluationScope === "semantic-claim-set") return withData(base);
-  const hasSelection = deps.selectedClaim !== undefined;
   let selectedClaim: string;
   if (hasSelection) {
     if (
-      typeof deps.selectedClaim !== "string" ||
-      !deps.selectedClaim.startsWith("domain:") ||
-      !isCanonicalDomainHostname(deps.selectedClaim.slice("domain:".length)) ||
+      !isCanonicalDomainClaim(deps.selectedClaim) ||
       !base.semanticClaims.includes(deps.selectedClaim)
     ) {
       return sourceResult(
