@@ -158,6 +158,35 @@ test('damaged rows, non-canonical JSON, and wrong column types return undefined'
   }
 });
 
+test('rows containing a NUL byte are unreadable and not matched by remove', (t) => {
+  const validPinJson = canonicalize({
+    base: DACS_STANDARD_PIN,
+    revision: PHASE1_PROFILE_REVISION,
+    modules: PHASE1_MODULE_VERSIONS,
+  });
+  const nulRows = [
+    { party: `${PARTY_1}\0x`, pin: validPinJson, addedAt: NOW, removed: false },
+    { party: PARTY_1, pin: `${validPinJson}\0x`, addedAt: NOW, removed: true },
+    { party: `${PARTY_1_PARAM}\0x`, pin: validPinJson, addedAt: NOW, removed: false },
+  ];
+
+  for (const { party, pin, addedAt, removed } of nulRows) {
+    const db = openMemoryDb(t);
+    const store = createOwnListStore({ db });
+    db.prepare('INSERT INTO own_list (party, pin, added_at) VALUES (?, ?, ?)').run(party, pin, addedAt);
+    assert.equal(store.read(), undefined, JSON.stringify([party, pin, addedAt]));
+    store.remove(PARTY_1);
+    const { count } = db.prepare('SELECT COUNT(*) AS count FROM own_list').get();
+    if (removed) {
+      assert.equal(count, 0);
+      assert.deepEqual(store.read(), []);
+    } else {
+      assert.equal(count, 1);
+      assert.equal(store.read(), undefined, JSON.stringify([party, pin, addedAt]));
+    }
+  }
+});
+
 test('read still succeeds when the caller set defaultSafeIntegers(true)', (t) => {
   const db = openMemoryDb(t);
   db.defaultSafeIntegers(true);

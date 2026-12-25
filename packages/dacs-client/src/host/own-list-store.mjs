@@ -24,6 +24,17 @@ const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
 const ALLOWED_OPTIONS = Object.freeze(['accountId', 'db']);
+const UTF8 = new TextDecoder('utf-8', { fatal: true });
+
+function readTextColumn(type, bytes) {
+  if (type !== 'text' || !(bytes instanceof Uint8Array)) return undefined;
+  if (bytes.includes(0)) return undefined;
+  try {
+    return UTF8.decode(bytes);
+  } catch {
+    return undefined;
+  }
+}
 
 function isPlainObject(value) {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -109,19 +120,26 @@ export function createOwnListStore(options) {
     try {
       const statement = prepareStatement(
         db,
-        'SELECT account_id, party, pin, added_at FROM own_list WHERE account_id = ? ORDER BY party',
+        `SELECT typeof(account_id) AS account_id_type, CAST(account_id AS BLOB) AS account_id_bytes,
+                typeof(party) AS party_type, CAST(party AS BLOB) AS party_bytes,
+                typeof(pin) AS pin_type, CAST(pin AS BLOB) AS pin_bytes,
+                added_at
+         FROM own_list WHERE account_id = ? ORDER BY party`,
       );
       const rows = statement.all(accountId);
       if (!Array.isArray(rows)) return undefined;
       const entries = [];
       for (const row of rows) {
         if (!isPlainObject(row)) return undefined;
-        if (row.account_id !== accountId) return undefined;
-        if (typeof row.party !== 'string' || parseCanonicalClaimReference(row.party) === null) return undefined;
+        const rowAccountId = readTextColumn(row.account_id_type, row.account_id_bytes);
+        const rowParty = readTextColumn(row.party_type, row.party_bytes);
+        const rowPin = readTextColumn(row.pin_type, row.pin_bytes);
+        if (rowAccountId !== accountId) return undefined;
+        if (rowParty === undefined || parseCanonicalClaimReference(rowParty) === null) return undefined;
         if (!isTimestamp(row.added_at)) return undefined;
-        const pin = parseVersionPinJson(row.pin);
+        const pin = parseVersionPinJson(rowPin);
         if (pin === undefined) return undefined;
-        entries.push(Object.freeze({ party: row.party, pin, addedAt: row.added_at }));
+        entries.push(Object.freeze({ party: rowParty, pin, addedAt: row.added_at }));
       }
       return Object.freeze(entries);
     } catch {
@@ -147,12 +165,15 @@ export function createOwnListStore(options) {
     if (arguments.length !== 1) throw new TypeError('own_list_remove_arguments_invalid');
     const canonical = canonicalParty(party);
     if (canonical === null) throw new TypeError('own_list_party_invalid');
-    const select = prepareStatement(db, 'SELECT party FROM own_list WHERE account_id = ?');
+    const select = prepareStatement(
+      db,
+      'SELECT typeof(party) AS party_type, CAST(party AS BLOB) AS party_bytes FROM own_list WHERE account_id = ?',
+    );
     const del = prepareStatement(db, 'DELETE FROM own_list WHERE account_id = ? AND party = ?');
     for (const row of select.all(accountId)) {
-      if (isPlainObject(row) && typeof row.party === 'string' &&
-          (row.party === canonical || sameCanonicalClaimIdentity(row.party, canonical))) {
-        del.run(accountId, row.party);
+      const stored = isPlainObject(row) ? readTextColumn(row.party_type, row.party_bytes) : undefined;
+      if (stored !== undefined && (stored === canonical || sameCanonicalClaimIdentity(stored, canonical))) {
+        del.run(accountId, stored);
       }
     }
   }
