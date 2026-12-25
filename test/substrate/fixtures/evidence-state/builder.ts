@@ -78,7 +78,7 @@ export interface FixtureStorageRecord {
   readonly sizeBytes: number;
   readonly aclHash: string;
   readonly metadataHash: string;
-  readonly createdByTx: string;
+  readonly createdByTx?: string;
   readonly lastModifiedByTx: string;
   readonly isDeleted?: boolean;
 }
@@ -309,12 +309,14 @@ export function makeTree(owner: string, specs: ReadonlyArray<{
   readonly encoding?: string;
   readonly isDeleted?: boolean;
   readonly omitIsDeleted?: boolean;
+  readonly omitCreatedByTx?: boolean;
+  readonly logicalAddress?: string;
   readonly createdByTx?: string;
   readonly lastModifiedByTx?: string;
 }>): FixtureTree {
   const nullHash = sha256Hex("null");
   const items: FixtureTreeItem[] = specs.map((spec) => {
-    const logicalAddress = `dacs1:listing:${spec.label}`;
+    const logicalAddress = spec.logicalAddress ?? `dacs1:listing:${spec.label}`;
     const storageAddress = storageAddressFor(spec.label);
     const valueBytes = new TextEncoder().encode(fixtureCanonicalJson(spec.value));
     const dataHash = sha256Hex(valueBytes);
@@ -328,7 +330,7 @@ export function makeTree(owner: string, specs: ReadonlyArray<{
       sizeBytes: valueBytes.byteLength,
       aclHash: nullHash,
       metadataHash,
-      createdByTx: spec.createdByTx ?? FIXTURE_TX_A,
+      ...(spec.omitCreatedByTx === true ? {} : { createdByTx: spec.createdByTx ?? FIXTURE_TX_A }),
       lastModifiedByTx: spec.lastModifiedByTx ?? FIXTURE_TX_A,
       ...(spec.omitIsDeleted === true ? {} : { isDeleted: spec.isDeleted ?? false }),
     };
@@ -611,7 +613,7 @@ export function buildSignedChain(options: BuildChainOptions = {}): MutableChain 
             owner: item.record.owner,
             programName: item.record.programName,
             nativeAddress: item.record.storageAddress,
-            createdByTx: item.record.createdByTx,
+            ...(item.record.createdByTx === undefined ? {} : { createdByTx: item.record.createdByTx }),
             latestMutationTx: item.record.lastModifiedByTx,
             visibility: "public" as const,
           } satisfies StateCell,

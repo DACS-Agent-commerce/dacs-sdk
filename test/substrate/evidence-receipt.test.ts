@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { logicalToStorageProgramName } from "../../src/canonical/addressing.js";
 import { sha256Hex } from "../../src/canonical/hash.js";
+import { canonicalize } from "../../src/canonical/jcs.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
 import type { DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
 import type {
@@ -25,9 +26,10 @@ import type {
 } from "../../src/substrate/evidence/receipt.js";
 import { nodeCanonicalJson } from "../../src/substrate/evidence/nodeJson.js";
 import { RELEASE_BLOCKS, startFor } from "../../src/substrate/evidence/start.js";
-import { stateFactsFromRaw } from "../../src/substrate/evidence/state.js";
+import { stateFactsFromRaw, verifyStateEvidence } from "../../src/substrate/evidence/state.js";
 import {
   FIXTURE_PROFILE_REVISION,
+  FIXTURE_TX_B,
   buildSignedChain,
   makeTree,
   makeValidators,
@@ -202,15 +204,25 @@ function cellFromChain(chain: MutableChain, overrides: Partial<StateCell> = {}):
   return { ...chain.input.packet.value.cells[0]!, ...overrides };
 }
 
-function withCell(chain: MutableChain, cell: StateCell): StateEvidenceEvaluationInput {
+function withCells(chain: MutableChain, cells: StateCell[]): StateEvidenceEvaluationInput {
   return {
     ...chain.input,
     packet: {
       ...chain.input.packet,
-      value: { status: "present", cells: [cell] },
+      value: { status: "present", cells },
     },
   };
 }
+
+const withCell = (chain: MutableChain, cell: StateCell): StateEvidenceEvaluationInput => withCells(chain, [cell]);
+
+/** The recorded block's transactions at its height, and at `height` no list at all. */
+const unreadableAt = (height: number) => (at: number): string[] =>
+  at === height ? undefined as unknown as string[] : at === BLOCK_74933_HEIGHT ? BLOCK_74933_TXS : [];
+
+/** Lists the recorded transactions at their height and `hash` at `height`. */
+const listedAt = (height: number, hash: string) => (at: number): string[] =>
+  [...(at === BLOCK_74933_HEIGHT ? BLOCK_74933_TXS : []), ...(at === height ? [hash] : [])];
 
 function terms(chain: MutableChain, kind: SupportedEvidenceKind = "vet-receipt"): WriteTerms {
   return {
@@ -321,10 +333,14 @@ function peerChain(options: {
   isDeleted?: boolean;
   encoding?: string;
   signersFor?: BuildChainOptions["signersFor"];
+  txsAt?: (height: number) => string[];
+  omitCreatedByTx?: boolean;
+  requireInlineValue?: boolean;
 } = {}): MutableChain {
   const tree = makeTree(options.owner ?? OWNER, [
     {
       label: "peer-1",
+      omitCreatedByTx: options.omitCreatedByTx,
       value: options.value ?? RECORD_B,
       ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
       ...(options.encoding === undefined ? {} : { encoding: options.encoding }),
@@ -345,8 +361,14 @@ function peerChain(options: {
     blockCount: options.blockCount ?? 5,
     startHeight: options.startHeight ?? 74930,
     signersFor: options.signersFor,
+    txsAt: options.txsAt,
+    requireInlineValue: options.requireInlineValue,
   });
 }
+
+/** A chain whose stored record was made and last changed by another transaction. */
+const otherChainOf = (options: Parameters<typeof peerChain>[0] = {}): MutableChain =>
+  peerChain({ value: RECORD_OTHER, createdByTx: OTHER_TX, lastModifiedByTx: OTHER_TX, ...options });
 
 describe("write receipt evaluation (finish)", () => {
   it("reports a confirmed write in a checked block as done", async () => {
@@ -595,10 +617,78 @@ describe("write receipt evaluation (finish)", () => {
     const cellBoth = cellFromChain(chain, { createdByTx: HASH_A, latestMutationTx: HASH_A });
     const cellCreatedOnly = cellFromChain(chain, { createdByTx: HASH_A, latestMutationTx: OTHER_TX });
     const cellLatestOnly = cellFromChain(chain, { createdByTx: OTHER_TX, latestMutationTx: HASH_A });
-    for (const cell of [cellBoth, cellCreatedOnly, cellLatestOnly]) {
+    const cellOther = cellFromChain(chain, { createdByTx: OTHER_TX, latestMutationTx: OTHER_TX });
+    for (const cells of [[cellBoth], [cellCreatedOnly], [cellLatestOnly], [cellBoth, cellBoth], [cellOther, cellLatestOnly]]) {
       expect(
-        await whatWriteDid(write, facts({ status: STATUS_A, row: ROW_A }), evidenceOf(chain, withCell(chain, cell))),
+        await whatWriteDid(write, facts({ status: STATUS_A, row: ROW_A }), evidenceOf(chain, withCells(chain, cells))),
       ).toEqual({ did: "unknown", reason: "evidence-contradictory" });
+    }
+    expect(
+      await whatWriteDid(write, facts({ status: STATUS_A, row: ROW_A }), evidenceOf(chain, withCells(chain, [cellOther, cellOther]))),
+    ).toEqual({ did: "included", ran: "failed", block: 74933, reason: "execution-failed" });
+  });
+
+  it("reads past a block without a readable list and never counts it as listing the write", async () => {
+    const chain = makeVetChain({ txsAt: unreadableAt(74932) });
+    const write = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    expect(await whatWriteDid(write, facts(), unavailableEvidence(chain))).toEqual({
+      did: "done",
+      block: 74933,
+      reason: "receipt-not-final",
+    });
+    expect(
+      await whatWriteDid(write, facts(), unavailableEvidence(makeVetChain({ txsAt: unreadableAt(74933) }))),
+    ).toEqual({ did: "unknown", reason: "evidence-unavailable" });
+  });
+
+  it("answers a damaged packet and never throws", async () => {
+    const chain = peerChain();
+    const write = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    const failed = ownWrite(chain, ROW_A, HASH_A, sameBlock.writes.A.nonce);
+    const other = otherChainOf();
+    type Change = (value: Record<string, unknown>) => unknown;
+    const damage = (from: MutableChain, part: "input" | "raw", change: Change): WriteEvidence =>
+      ({ ...evidenceOf(from), [part]: change({ ...from[part] }) }) as WriteEvidence;
+    const packet = (change: object): Change => (input) =>
+      ({ ...input, packet: { ...(input.packet as object), ...change } });
+    const cells = (list: unknown): Change => packet({ value: { status: "present", cells: list } });
+    const unreadable: Change[] = [
+      () => null,
+      (input) => ({ ...input, packet: null }),
+      packet({ value: null }),
+      packet({ value: [] }),
+      packet({ value: { status: "gone", cells: [] } }),
+      packet({ value: { status: "present" } }),
+      cells(null),
+      cells([null]),
+      cells([cellFromChain(chain), null]),
+    ];
+    expect(await provenOtherRecord(write, evidenceOf(other))).toBe(true);
+    for (const change of unreadable) {
+      const evidence = damage(chain, "input", change);
+      for (const [expected, answers] of [[write, facts()], [failed, facts({ status: STATUS_A, row: ROW_A })]] as const) {
+        expect(await whatWriteDid(expected, answers, evidence)).toEqual({ did: "unknown", reason: "input-malformed" });
+      }
+      expect(await provenOtherRecord(write, damage(other, "input", change))).toBe(false);
+    }
+    const others: Array<["input" | "raw", Change]> = [
+      ["input", (input) => ({ ...input, expect: null })],
+      ["input", (input) => ({ ...input, limits: null })],
+      ["input", (input) => ({ ...input, clock: null })],
+      ["input", packet({ point: null })],
+      ["input", packet({ validators: null })],
+      ["input", cells([{}])],
+      ["raw", () => null],
+      ["raw", (raw) => ({ ...raw, blocks: null })],
+      ["raw", (raw) => ({ ...raw, blocks: [null, null] })],
+      ["raw", (raw) => ({ ...raw, validatorLists: [null] })],
+      ["raw", (raw) => ({ ...raw, entries: null })],
+      ["raw", (raw) => ({ ...raw, entries: [null] })],
+      ["raw", (raw) => ({ ...raw, asOfBlock: null })],
+    ];
+    for (const [part, change] of others) {
+      expect((await whatWriteDid(write, facts(), damage(chain, part, change))).did).toMatch(/^(unknown|done)$/);
+      expect(await provenOtherRecord(write, damage(other, part, change))).toBe(false);
     }
   });
 
@@ -679,7 +769,7 @@ describe("write receipt evaluation (finish)", () => {
   it("builds the other party's write from its signed record", () => {
     const chain = peerChain({ metadata: META_OBJ });
     const item = chain.tree.items[0]!;
-    const node2Row = node2Records.getTxByHash[NODE2_CONFIRMED_HASH]!.response;
+    const node2Row: Record<string, unknown> = { ...node2Records.getTxByHash[NODE2_CONFIRMED_HASH]!.response, hash: HASH_B };
     const cell = cellFromChain(chain);
     const nfdRecord: Record<string, unknown> = { text: "e\u0301" };
     const built = expectedPeerWrite(
@@ -713,6 +803,27 @@ describe("write receipt evaluation (finish)", () => {
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: nfdRecord }, cell, badNonceRow, terms(chain))).toBeNull();
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: nfdRecord }, cell, null, terms(chain))).toBeNull();
     expect(expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: { bad: BigInt(1) } }, cell, node2Row, terms(chain))).toBeNull();
+  });
+
+  it("takes the other party's account and program name from the caller, not from the stored record", () => {
+    const chain = peerChain();
+    const { logicalAddress } = chain.tree.items[0]!;
+    const served = cellFromChain(chain, { owner: OTHER_ACCOUNT, programName: "other-program" });
+    const built = expectedPeerWrite({ writer: OWNER, logicalAddress, record: RECORD_B }, served, ROW_B, terms(chain));
+    expect(built).toMatchObject({ writer: OWNER, expectedProgramName: logicalToStorageProgramName(logicalAddress) });
+  });
+
+  it("builds no write of the other party from a row of another transaction or without a stored record", () => {
+    const chain = peerChain();
+    const peer = { writer: OWNER, logicalAddress: chain.tree.items[0]!.logicalAddress, record: RECORD_B };
+    const cell = cellFromChain(chain);
+    expect(expectedPeerWrite(peer, cell, ROW_B, terms(chain))).not.toBeNull();
+    for (const hash of [OTHER_TX, HASH_B.toUpperCase(), undefined]) {
+      expect(expectedPeerWrite(peer, cell, { ...ROW_B, hash }, terms(chain))).toBeNull();
+    }
+    for (const damaged of [null, undefined, "cell", [cell]]) {
+      expect(expectedPeerWrite(peer, damaged as unknown as StateCell, ROW_B, terms(chain))).toBeNull();
+    }
   });
 
   it("does not count a stored record from before the block of the write", async () => {
@@ -775,16 +886,16 @@ describe("write receipt evaluation (finish)", () => {
 
   it("confirms another record only when that record is proven", async () => {
     const expectedChain = peerChain({ value: RECORD_B });
-    const otherContentChain = peerChain({ value: RECORD_OTHER });
-    const otherOwnerChain = peerChain({ value: RECORD_B, owner: OTHER_ACCOUNT });
+    const otherContentChain = otherChainOf();
+    const otherOwnerChain = otherChainOf({ value: RECORD_B, owner: OTHER_ACCOUNT });
     const damagedOther = damageSibling(otherContentChain);
     const otherAddrChain = makeVetChain({
       tree: makeTree(OWNER, [
-        { label: "different-slot", value: RECORD_OTHER, createdByTx: HASH_B, lastModifiedByTx: HASH_B },
+        { label: "different-slot", value: RECORD_OTHER, createdByTx: OTHER_TX, lastModifiedByTx: OTHER_TX },
         { label: "other-leaf", value: { slot: 2 }, createdByTx: OTHER_TX, lastModifiedByTx: OTHER_TX },
       ]),
     });
-    const wrongChain = peerChain({ value: RECORD_OTHER });
+    const wrongChain = otherChainOf();
     const write = ownWrite(expectedChain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
 
     expect(await provenOtherRecord(write, evidenceOf(otherContentChain))).toBe(true);
@@ -792,6 +903,8 @@ describe("write receipt evaluation (finish)", () => {
     expect(await provenOtherRecord(write, evidenceOf(damagedOther))).toBe(false);
     expect(await provenOtherRecord(write, evidenceOf(otherContentChain, { ...otherContentChain.input, clock: undefined }))).toBe(false);
     expect(await provenOtherRecord(write, evidenceOf(expectedChain))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ value: RECORD_B })))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ isDeleted: true })))).toBe(false);
     expect(await provenOtherRecord(write, evidenceOf(otherAddrChain))).toBe(false);
     expect(
       await provenOtherRecord(write, {
@@ -815,6 +928,158 @@ describe("write receipt evaluation (finish)", () => {
         },
       })),
     ).toBe(false);
+  });
+
+  it("never calls a record that names the write another record", async () => {
+    const nonce = sameBlock.writes.B.nonce;
+    const stored = { did: "stored", block: 74933 };
+    const own = peerChain();
+    const didWriter = ownWrite(own, ROW_B, HASH_B, nonce, { owner: `did:demos:agent:${OWNER.slice(2)}` });
+    expect(await whatWriteDid(didWriter, facts(), evidenceOf(own))).toEqual(stored);
+    expect(await provenOtherRecord(didWriter, evidenceOf(own))).toBe(false);
+
+    const uncomposed = { text: "e\u0301" };
+    const uncomposedChain = peerChain({ value: uncomposed });
+    const composedHash = { valueHash: sha256Hex(canonicalize(uncomposed)) };
+    const uncomposedWrite = ownWrite(uncomposedChain, ROW_B, HASH_B, nonce, composedHash);
+    expect(uncomposedWrite.contentHash).not.toBe(uncomposedChain.tree.items[0]!.record.dataHash);
+    expect(await provenOtherRecord(uncomposedWrite, evidenceOf(uncomposedChain))).toBe(false);
+
+    const write = ownWrite(own, ROW_B, HASH_B, nonce);
+    const changedLater = peerChain({ value: RECORD_OTHER, lastModifiedByTx: OTHER_TX });
+    expect(await whatWriteDid(write, facts(), evidenceOf(changedLater))).toEqual({
+      did: "done",
+      block: 74933,
+      reason: "receipt-not-final",
+    });
+    expect(await provenOtherRecord(write, evidenceOf(changedLater))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(peerChain({ value: RECORD_OTHER, createdByTx: OTHER_TX })))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(peerChain({ value: RECORD_B, owner: OTHER_ACCOUNT })))).toBe(false);
+
+    const item = own.tree.items[0]!;
+    const served = cellFromChain(changedLater, { latestMutationTx: HASH_B });
+    const peer = expectedPeerWrite({ writer: OWNER, logicalAddress: item.logicalAddress, record: RECORD_B }, served, ROW_B, terms(own))!;
+    expect(await provenOtherRecord(peer, evidenceOf(changedLater))).toBe(false);
+  });
+
+  it("never calls the record before an update another record", async () => {
+    const nonce = sameBlock.writes.B.nonce;
+    const before = otherChainOf({ blockCount: 4 }); // state 74932, the update is listed in 74933
+    const pendingUpdate = otherChainOf({ txsAt: () => [] });
+    const after = otherChainOf();
+    for (const chain of [before, pendingUpdate, after]) {
+      const update = ownWrite(peerChain(), ROW_B, HASH_B, nonce, { operation: "update" });
+      expect(await provenOtherRecord(update, evidenceOf(chain))).toBe(false);
+    }
+  });
+
+  it("gives no other record while a create may still run or may have run", async () => {
+    const write = ownWrite(peerChain(), ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    const answer = (options: Parameters<typeof otherChainOf>[0]): Promise<boolean> =>
+      provenOtherRecord(write, evidenceOf(otherChainOf(options)));
+
+    // The record's creator and last change stand before the block of the write, inside the walk or below it.
+    expect(await answer({ blockCount: 9 })).toBe(true);
+    expect(await answer({ blockCount: 9, txsAt: listedAt(74932, OTHER_TX) })).toBe(true);
+
+    // No checked block at or below the proven state lists the write.
+    expect(await answer({ txsAt: () => [] })).toBe(false);
+    expect(await answer({ blockCount: 4 })).toBe(false);
+    expect(await answer({ startHeight: 74934, blockCount: 4 })).toBe(false);
+
+    // The record was made again, or changed, in the block of the write or later.
+    for (const height of [74933, 74935, 74938]) {
+      const made = { blockCount: 9, txsAt: listedAt(height, OTHER_TX) };
+      expect(await answer(made)).toBe(false);
+      expect(await answer({ ...made, createdByTx: FIXTURE_TX_B })).toBe(false);
+      expect(await answer({ ...made, lastModifiedByTx: FIXTURE_TX_B })).toBe(false);
+    }
+
+    // A block whose list can't be read may hold any of them.
+    for (const height of [74931, 74933, 74935]) {
+      expect(await answer({ blockCount: 9, txsAt: unreadableAt(height) })).toBe(false);
+    }
+
+    // A record that doesn't say which write made it.
+    expect(await answer({ omitCreatedByTx: true })).toBe(false);
+  });
+
+  it("reads each spelling of the writer's account or answers no", async () => {
+    const hex = OWNER.slice(2);
+    const chain = peerChain();
+    const same = otherChainOf({ value: RECORD_B });
+    const other = otherChainOf();
+    const write = ownWrite(chain, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    for (const writer of [OWNER, hex, `0x${hex.toUpperCase()}`, `did:demos:agent:${hex}`]) {
+      expect(await provenOtherRecord({ ...write, writer }, evidenceOf(same))).toBe(false);
+      expect(await provenOtherRecord({ ...write, writer }, evidenceOf(other))).toBe(true);
+    }
+    for (const writer of [
+      "", ` ${OWNER}`, OWNER.slice(0, -1), `0x${OWNER}`, `DID:demos:agent:${hex}`, `did:demos:agent:${OWNER}`,
+      `did:demos:agent:${hex.toUpperCase()}`, `did:demos:agent:${hex}?key=1`, `did%3Ademos%3Aagent%3A${hex}`,
+    ]) {
+      expect(await provenOtherRecord({ ...write, writer }, evidenceOf(same))).toBe(false);
+      expect(await provenOtherRecord({ ...write, writer }, evidenceOf(other))).toBe(false);
+    }
+  });
+
+  it("answers no for a hash in another spelling", async () => {
+    const own = peerChain();
+    const write = ownWrite(own, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    const capitals = { ...write, transactionHash: HASH_B.toUpperCase() };
+    expect(await provenOtherRecord(capitals, evidenceOf(own))).toBe(false);
+    expect(await provenOtherRecord(capitals, evidenceOf(otherChainOf()))).toBe(false);
+    const named = HASH_B.toUpperCase();
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ createdByTx: named, lastModifiedByTx: named })))).toBe(false);
+    const contentHash = write.contentHash.toUpperCase();
+    expect(await provenOtherRecord({ ...write, contentHash }, evidenceOf(otherChainOf({ value: RECORD_B })))).toBe(false);
+  });
+
+  it("calls content other only when its stored text shows it", async () => {
+    const uncomposed = { text: "e\u0301" };
+    const write = ownWrite(peerChain({ value: uncomposed }), ROW_B, HASH_B, sameBlock.writes.B.nonce, {
+      valueHash: sha256Hex(canonicalize(uncomposed)),
+    });
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ value: uncomposed })))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf()))).toBe(true);
+    const exact = handBuiltPeerWrite(peerChain({ value: uncomposed }), HASH_B, sameBlock.writes.B.nonce);
+    expect(await provenOtherRecord(exact, evidenceOf(otherChainOf({ value: uncomposed })))).toBe(false);
+    const chain = otherChainOf({ requireInlineValue: false });
+    const withoutText = withCell(chain, cellFromChain(chain, { valueBytes: undefined }));
+    expect(await verifyStateEvidence(withoutText, chain.raw, chain.trust)).toMatchObject({ verdict: "present" });
+    expect(await provenOtherRecord(write, evidenceOf(chain, withoutText))).toBe(false);
+  });
+
+  it("looks only at the one record at the expected address and name", async () => {
+    const own = peerChain();
+    const write = ownWrite(own, ROW_B, HASH_B, sameBlock.writes.B.nonce);
+    const chain = otherChainOf();
+    expect(await provenOtherRecord(write, evidenceOf(chain))).toBe(true);
+    expect(await provenOtherRecord({ ...write, nativeAddress: OTHER_NATIVE }, evidenceOf(chain))).toBe(false);
+    expect(await provenOtherRecord({ ...write, expectedProgramName: "other-program" }, evidenceOf(chain))).toBe(false);
+
+    // Two proven records under one name: another record first, then the expected one.
+    const { logicalAddress } = own.tree.items[0]!;
+    const tree = makeTree(OWNER, [
+      { label: "peer-1", value: RECORD_OTHER, createdByTx: OTHER_TX, lastModifiedByTx: OTHER_TX },
+      { label: "peer-2", logicalAddress, value: RECORD_B, createdByTx: OTHER_TX, lastModifiedByTx: OTHER_TX },
+    ]);
+    const first = makeVetChain({ tree });
+    const second = makeVetChain({ tree, itemIndex: 1 });
+    const selectedKeys = tree.items.map((item) => item.storageAddress);
+    const input = {
+      ...withCells(first, [cellFromChain(first), cellFromChain(second)]),
+      expect: { ...first.input.expect, nativeAddress: undefined, selectedKeys },
+    } as StateEvidenceEvaluationInput;
+    const raw = { ...first.raw, entries: tree.items.map((item) => tree.entries[item.storageAddress]!) };
+    expect(await verifyStateEvidence(input, raw, first.trust)).toMatchObject({ verdict: "present" });
+    expect(await provenOtherRecord(write, { input, raw, trust: first.trust })).toBe(false);
+  });
+
+  it("takes another owner at the served address of the other party's write as no answer", async () => {
+    const write = handBuiltPeerWrite(peerChain(), HASH_B, sameBlock.writes.B.nonce);
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf({ owner: OTHER_ACCOUNT })))).toBe(false);
+    expect(await provenOtherRecord(write, evidenceOf(otherChainOf()))).toBe(true);
   });
 
   it("gives the same statement from saved answers after a restart", async () => {
@@ -900,7 +1165,7 @@ describe("write receipt evaluation (finish)", () => {
   it("does not trust a peer write's transaction before the record is proven", async () => {
     const chain = peerChain({ metadata: META_OBJ });
     const item = chain.tree.items[0]!;
-    const goodRow = clone(ROW_B);
+    const goodRow: Record<string, unknown> = { ...clone(ROW_B), hash: OTHER_TX };
     (goodRow.content as Record<string, unknown>).nonce = "28";
     const forged = expectedPeerWrite(
       { writer: OWNER, logicalAddress: item.logicalAddress, record: RECORD_B },

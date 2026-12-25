@@ -128,7 +128,7 @@ const otherChain = (
   (expected.chainId != null && seen.chainId !== expected.chainId);
 
 /** The 64 lower-case digits of an account in any form that a node or a claim uses, else `null`. */
-function ownerHex(owner: string): string | null {
+export function ownerHex(owner: string): string | null {
   const plain = /^(?:0x)?([0-9a-f]{64})$/i.exec(owner);
   if (plain) return plain[1]!.toLowerCase();
   const key = canonicalDemosAgentPublicKey(owner);
