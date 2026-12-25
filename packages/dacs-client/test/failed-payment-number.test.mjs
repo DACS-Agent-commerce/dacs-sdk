@@ -18,8 +18,8 @@ const fork = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonce
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
 
 // A payment that the wallet sent and the node reports as failed. Its number is the one after the number saved at the handoff.
-async function failedPayment(t, key = 'TEST-failed') {
-  const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.handOff(key, { createNonce: 1 });
+async function failedPayment(t, key = 'TEST-failed', options = {}) {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, ...options }), p = await w.handOff(key, { createNonce: 1 });
   await w.sendRecorded(p, { hash: HASH });
   w.node.set(p, { hash: HASH, mode: 'failed' });
   assert.equal((await w.reportPortal(p, HASH)).verification.outcome, 'execution_failed');
@@ -236,4 +236,15 @@ test('the source ends a failed payment only for the number right after the saved
   for (const fence of [number, number - 2, -1, null]) await assert.rejects(ask(fence), { code: 'invalid_params' }, String(fence));
   const { resolved, usedByFailure, usedNonce } = await ask(number - 1);
   assert.deepEqual([resolved, usedByFailure, usedNonce], [true, true, number]);
+});
+
+test('a failed payment stays held when another process saves a higher number while this check ends the purchase', async (t) => {
+  const closes = { signedLane: () => 'signed', closePayment: () => { throw new Error('TEST a failed payment is not closed here'); } };
+  for (const [host, options] of [['a host that closes payments', closes], ['a host that does not', {}]]) {
+    for (const [further, end] of [[1, held], [0, ends]]) {
+      const { w, p, number } = await failedPayment(t, 'TEST-failed', options), why = `${host}, ${further} further`;
+      afterTheNumber(w, () => w.ops.record(p.operationId, 'cancel_deferred', { usedNonce: number + further }));
+      await end(w, p, why);
+    }
+  }
 });

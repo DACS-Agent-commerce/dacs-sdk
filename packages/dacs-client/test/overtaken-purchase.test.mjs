@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
+import { canonicalize } from '@kynesyslabs/dacs';
 import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
@@ -320,4 +321,47 @@ test('with less than five minutes of the permission left no payment is approved 
   assert.deepEqual([refusal.refused, refusal.payload, w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], ['seller_delegation_expiring', null, 'approved', null, 0]);
   leave(MARGIN_MS);
   assert.equal((await w.service.prepareHandoff(request)).payload.content.nonce, NUMBER);
+});
+test('a payment that was handed out is read while the permission lasts, and after its end the purchase stays held, recoverable and ready for its payment', async (t) => {
+  const handedOut = async (key) => {
+    const w = await retainedLaneWorld(t, standIns), p = await w.handOff(key, { createNonce: 1 }), request = { operationId: p.operationId, token: p.token, key: p.key };
+    seedSession(w, p, { permission: NOW + 600_000 });
+    return { w, p, end: NOW + 600_000, read: () => w.service.nativePaymentLane(request), saved: () => canonicalize([w.operation(p).status, w.operation(p).state, w.coordinates.get(p.operationId)]) };
+  };
+  for (const left of [240_000, 1]) {
+    const { w, p, end, read } = await handedOut('TEST-permission-open');
+    w.clock = end - left;
+    assert.equal((await read()).record.hash, p.txHash, `${left} ms left`);
+  }
+  const MAY_BE_SENT = { code: 'session_key_expired', message: "The seller session has ended, or the wallet's permission for it. This payment was already handed out and may have been sent: do not pay again. Cancelling the purchase ends it only when the wallet's records prove that nothing was sent." };
+  for (const [when, late] of [['before the read', false], ['during the chain reads', true]]) {
+    const { w, p, end, read, saved } = await handedOut('TEST-permission-ended'), before = saved();
+    if (late) standIns.commitments.get = (jobId) => { w.clock = end; delete standIns.commitments.get; return standIns.commitments.get(jobId); };
+    else w.clock = end;
+    await assert.rejects(read(), MAY_BE_SENT, when);
+    await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), code('unresolved_payment'), when);
+    assert.deepEqual([w.operation(p).status, saved(), w.sends()], ['payment_handoff', before, 0], when);
+    // The wallet had signed and sent it after all: the purchase is not cancelled, and its payment counts once it is read.
+    await w.sendRecorded(p, { hash: OWN });
+    w.node.set(p, { hash: OWN, mode: 'pending' });
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, false, when);
+    w.node.set(p, { hash: OWN, mode: 'executed' });
+    await w.reportPortal(p, OWN).catch(() => { /* the seller of this world answers no payment command */ });
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.history(p).filter(({ type }) => type === 'settled_verified').length], ['settled_verified', OWN, 1], when);
+  }
+});
+test('no refusal of the recheck says that a payment which was handed out was not sent', async (t) => {
+  for (const [refusal, change] of [
+    ['commitment_required', (w, p) => w.db.prepare("UPDATE operations SET state = json_remove(state, '$.protocol.commitment') WHERE id = ?").run(p.operationId)],
+    ['agreement_terms_mismatch', (w, p) => w.db.prepare("UPDATE operations SET state = json_set(state, '$.protocol.agreement.terms.price.amountOs', '7') WHERE id = ?").run(p.operationId)],
+    ['commitment_unverified', () => { standIns.commitments.get = () => { delete standIns.commitments.get; return undefined; }; }],
+  ]) for (const handedOut of [true, false]) {
+    const w = await retainedLaneWorld(t, standIns), p = await w[handedOut ? 'handOff' : 'seedCommitted']('TEST-refused', { createNonce: 1 }), request = { operationId: p.operationId, token: p.token };
+    change(w, p);
+    await assert.rejects(handedOut ? w.service.nativePaymentLane({ ...request, key: p.key }) : w.service.issueApprovalChallenge({ ...request, address: w.wallet.address }), (error) => {
+      assert.equal(error.code, refusal);
+      assert.match(error.message, handedOut ? /; this payment was already handed out and may have been sent: do not pay again$/ : /; nothing was signed or sent$/);
+      return true;
+    }, `${refusal}, ${handedOut ? 'handed out' : 'not handed out'}`);
+  }
 });

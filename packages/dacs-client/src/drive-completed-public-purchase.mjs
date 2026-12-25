@@ -191,11 +191,11 @@ async function submit(session) {
 const ERROR_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const lastAttempt = ({ state: { protocol: { attempts = [] } } }) => canonicalize([attempts.length, attempts.at(-1) ?? null]);
 
-// Tells why the recheck of `before` left the purchase, now `operation`, without the seller's commitment. Only an answer the purchase
-// saved as the seller's signed one is told as the seller's, by its status and code; any other is unread or unclear, never a refusal.
 // How long the seller may hold a request it did not finish.
 const SELLER_HOLD_MS = 5 * 60 * 1000;
 
+// Tells why the recheck of `before` left the purchase, now `operation`, without the seller's commitment. Only an answer the purchase
+// saved as the seller's signed one is told as the seller's, by its status and code; any other is unread or unclear, never a refusal.
 function commitmentMissing(before, operation) {
   const { id, state: { protocol } } = operation, purchase = 'purchase ' + id, last = protocol.attempts?.at(-1);
   if (protocol.sellerSuspension) refuse('invalid_state', purchase + ' is suspended, so its seller is asked nothing until it is resumed by name', last);

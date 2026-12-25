@@ -2043,11 +2043,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     ops.record(id, 'cancel_deferred', { reason: 'the payer nonce is used and nothing is decided about it yet', usedNonce: nonce });
   }
 
-  // Whether any check, decided or not, ever read the payer nonce as used. Whether a failed payment uses its own depends on the node, so
-  // without proof that it did, something else may have taken it.
   // The highest payer nonce any check read, or the one saved at the handoff.
   const highestRead = ({ nonceFence }, events) => Math.max(nonceFence, ...events.flatMap(({ data }) => [data?.nonce, data?.usedNonce]).filter(Number.isSafeInteger));
+  // Whether any check, decided or not, ever read the payer nonce as used. Whether a failed payment uses its own depends on the node, so
+  // without proof that it did, something else may have taken it.
   const everReadUsed = ({ nonceFence }, events) => events.some(({ data }) => data?.nonce > nonceFence || data?.usedNonce > nonceFence);
+  // Whether something other than the failed payment may have used a number. With proof that the failure used its own, only a higher one counts.
+  const usedByAnother = (coords, events, usedByFailure) => (usedByFailure ? !(highestRead(coords, events) <= coords.expectedNonce) : everReadUsed(coords, events));
 
   // Whether that number is on record, so that an older answer of the node ends nothing.
   const usedOnRecord = ({ nonceFence }, events) => events.some(({ data }) => data?.usedNonce > nonceFence);
@@ -2082,9 +2084,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // rows again and, only while they still hold that failed observation, saves that check and the status, or nothing.
   function endFailed({ accountId, id }, txHash, reason, usedByFailure) {
     return transaction(db, () => {
-      const operation = ownedPurchase(accountId, id), { reportedTxHash, observation, verifiedAt, nonceFence } = coordinates.get(id);
+      const operation = ownedPurchase(accountId, id), saved = coordinates.get(id), { reportedTxHash, observation, verifiedAt, nonceFence } = saved;
       if (operation.status !== 'payment_uncertain' || verifiedAt || reportedTxHash !== txHash || observation?.txHash !== txHash || observation.txStatus !== 'failed' || namedElsewhere.get({ hash: txHash, id })) return stillHeld(operation);
-      if (!usedByFailure && everReadUsed({ nonceFence }, ops.history(id))) return stillHeld(operation, NUMBER_WAS_USED);
+      if (usedByAnother(saved, ops.history(id), usedByFailure)) return stillHeld(operation, NUMBER_WAS_USED);
       ops.record(id, 'payment_failure_checked', { txHash, nonceFence });
       return { operation: ops.transition(id, operation.status, 'cancelled', { data: { reason, txHash, nonceFence } }), cancelled: true };
     });
@@ -2140,7 +2142,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               const reason = usedByFailure ? 'native payment execution failed and used its own nonce; read again after that, it is still failed in the same block'
                 : 'native payment execution failed; bound chain nonce still equals the saved fence';
               if (closesPayments(protocol)) return endFailed(checked.operation, coords.reportedTxHash, reason, usedByFailure);
-              const next = transaction(db, () => (!usedByFailure && everReadUsed(coords, ops.history(operation.id)) ? ops.get(operation.accountId, operation.id)
+              const next = transaction(db, () => (usedByAnother(coords, ops.history(operation.id), usedByFailure) ? ops.get(operation.accountId, operation.id)
                 : move(checked.operation, 'cancelled', { reason, txHash: coords.reportedTxHash, nonceFence: coords.nonceFence })));
               return { operation: next, cancelled: next.status === 'cancelled', ...(next.status === 'payment_uncertain' ? { message: NUMBER_WAS_USED } : {}) };
             }

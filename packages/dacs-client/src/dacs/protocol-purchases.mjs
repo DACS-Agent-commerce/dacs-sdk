@@ -192,6 +192,10 @@ const sellerSr2CommitmentLimits = (operation) => ({
   agreementAnchor:'buyer native Agreement CREATE',commitmentAnchor:'seller native FinalityCommitmentRecord CREATE; one-node inclusion, not consensus finality',
   commitment: operation.state?.protocol?.commitment ? `seller-commitment-read-back-independently; ${operation.terms.protocol.sellerCommitment===DEVNET_NATIVE_COMMITMENT_MARKER?'native source':'retained source-pinned'} record; not strict finality` : 'requested-after-native-agreement-anchor; not read back yet',
 });
+// What a refusal says about the payment. Once it was handed out, nothing in the purchase's own rows proves that it was not sent.
+const HANDED_OUT = 'this payment was already handed out and may have been sent: do not pay again';
+const paymentSoFar = (operation) => (operation?.status === 'payment_handoff' ? HANDED_OUT : 'nothing was signed or sent');
+
 export function assertAgreementPaymentHeld(operation) {
   if (usesNativeAgreementPayment(operation)) return;
   if (isOfflineWalletAgreement(operation)) throw new OperationError('agreement_payment_held', 'this offline wallet Agreement profile stops before verified commitment; payment, claims and completion remain held');
@@ -943,7 +947,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const commitOnSignature = commitOnSignatureConfig(dacsProtocol?.commitOnSignature);
   const assertBuyerAccess = (wallet, operation = null) => {
     if(!buyerAccess && (dacsProtocol?.nativeSellerCommitment || operation?.terms?.protocol?.sellerCommitment === DEVNET_NATIVE_COMMITMENT_MARKER))
-      throw new OperationError('buyer_access_closed','operator buyerAccess capability is missing; nothing was signed or sent',{buyerAccessMissing:true});
+      throw new OperationError('buyer_access_closed',`operator buyerAccess capability is missing; ${paymentSoFar(operation)}`,{buyerAccessMissing:true});
     const checked = buyerAccess?.assertWallet(wallet);
     if (checked !== undefined) {
       if (checked && typeof checked.then === 'function') Promise.resolve(checked).catch(() => {});
@@ -1677,12 +1681,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     throw new OperationError('seller_delegation_expiring', `${why} Prepare a new purchase.`);
   }
   // The seller takes a payment's report only as a new command of its session, so a payment reported after the session's end is paid and not delivered.
-  // The margin holds back an approval and a handoff. A payment that was handed out is held back only by the end of the session itself.
+  // The margins hold back an approval and a handoff. A payment that was handed out is held back only by the end of the session itself, or of
+  // the wallet's delegation for it when that comes first.
   function requireOpenSellerSession(operation) {
     const p = operation.state?.protocol, handedOut = operation.status === 'payment_handoff';
-    if (!operation.terms.protocol?.sellerTransport?.delegation || (p?.sessionCommandCapability && !sessionEnded(p, handedOut ? 0 : PAYMENT_REPORT_MARGIN_MS))) return;
+    if (!operation.terms.protocol?.sellerTransport?.delegation) return;
+    if (p?.sessionCommandCapability && !sessionEnded(p, handedOut ? 0 : PAYMENT_REPORT_MARGIN_MS) && (!handedOut || p.sessionDelegation?.payload?.expiresAt > now())) return;
     throw new OperationError('session_key_expired', handedOut
-      ? 'The seller session has ended. This payment was already handed out and may have been sent: do not pay again. Cancelling the purchase ends it only when the wallet\'s records prove that nothing was sent.'
+      ? `The seller session has ended, or the wallet's permission for it. T${HANDED_OUT.slice(1)}. Cancelling the purchase ends it only when the wallet's records prove that nothing was sent.`
       : 'The time with this seller has run out: its session has ended, or ends too soon for the seller to take the report of a payment. Nothing was paid. Prepare a new purchase.');
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
@@ -2717,9 +2723,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     assertAgreementPaymentHeld(operation);
     if (!available) throw unavailable();
     const p = operation.state?.protocol;
-    if (!p?.commitment || (!ACCEPTED.has(p.stage) && !(usesNativeAgreementPayment(operation) && ['seller-committed', 'payment-observed'].includes(p.stage)))) throw new OperationError('commitment_required', 'the seller\'s finalized commitment has not been read back; nothing was signed or sent');
-    // Every caller precedes payment; the seller must still accept new payment evidence.
-    requireDelegationMargin(operation, 'payment');
+    if (!p?.commitment || (!ACCEPTED.has(p.stage) && !(usesNativeAgreementPayment(operation) && ['seller-committed', 'payment-observed'].includes(p.stage)))) throw new OperationError('commitment_required', `the seller's finalized commitment has not been read back; ${paymentSoFar(operation)}`);
+    // The seller must still accept new payment evidence. A payment that was handed out is only read, so no margin holds it back.
+    if (operation.status !== 'payment_handoff') requireDelegationMargin(operation, 'payment');
     requireOpenSellerSession(operation);
     if (usesNativeAgreementPayment(operation)) {
       if (!nativePayment) throw unavailable();
@@ -2734,12 +2740,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const readback = await readCurrentCommitment(operation, { fresh: !reuseVerified, answer: replay?.answer });
     if (!matchesCommitmentSummary(readback, p.commitment)) {
       const why = [readback.reason, replay?.reason].filter(Boolean).join('; ');
-      throw new OperationError('commitment_unverified', `the seller's finalized commitment did not verify on re-read (${readback.status}${why ? `: ${why}` : ''}); nothing was signed or sent`);
+      throw new OperationError('commitment_unverified', `the seller's finalized commitment did not verify on re-read (${readback.status}${why ? `: ${why}` : ''}); ${paymentSoFar(operation)}`);
     }
     if (replay && readback.chainSignedCreate) keepChainPointers(operation, { [address]: readback.chainSignedCreate });
     const terms = p.agreement.terms;
     if (terms.payee !== operation.terms.seller.payee || terms.price.amountOs !== operation.terms.price.amountOs) {
-      throw new OperationError('agreement_terms_mismatch', 'the committed Agreement does not bind the prepared payee and amount; nothing was signed or sent');
+      throw new OperationError('agreement_terms_mismatch', `the committed Agreement does not bind the prepared payee and amount; ${paymentSoFar(operation)}`);
     }
     requireOpenSellerSession(operation); // the session can end during the reads above
     return readback;
