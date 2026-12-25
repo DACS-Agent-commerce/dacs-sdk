@@ -35,10 +35,22 @@ export const NONCE_CONTROLS = Object.freeze({
 const EVENT_KEYS = ['event', 'by', 'job', 'happened', 'ref', 'committed', 'comparedWith', 'fee'];
 const ANSWER_KEYS = ['job', 'by', 'status', 'kind', 'cause', 'nextStep'];
 
-/** Local private operation-store locations that keep a session nonce on disk and never leave the caller. */
+/** Local private store locations that keep a session nonce on disk and never leave the caller. */
 export const KNOWN_LOCAL_NONCE_STORES = Object.freeze([
   'src/agent/vetCore.ts:4683-4706',
-  'src/agent/partyVetPlan.ts:182',
+  'src/agent/vetCore.ts:4727-4794',
+  'src/agent/vetCore.ts:4088-4102',
+  'packages/dacs-client/src/dacs/protocol-purchases.mjs:1783',
+  'packages/dacs-client/src/dacs/protocol-purchases.mjs:1969',
+  'packages/dacs-client/src/dacs/protocol-purchases.mjs:1994',
+  'packages/dacs-client/src/dacs/protocol-purchases.mjs:2007',
+  'packages/dacs-seller/src/dacs/seller-challenge-ledger.mjs:200-209',
+  'packages/dacs-seller/src/dacs/seller-delegated-keys.mjs:340-357',
+  'packages/dacs-seller/src/dacs/seller-admission-transaction.mjs:318',
+  'packages/dacs-seller/src/dacs/seller-agent.mjs:978',
+  'packages/dacs-seller/src/dacs/seller-durable-state.mjs:390',
+  'packages/dacs-seller/src/devnet-demo/agreement-context.mjs:573-592',
+  'packages/dacs-node/src/sessionBootstrapTransportRuntime.ts:348-364',
 ]);
 
 /** Raised when an observation violates a boundary; never echoes rejected input or nonces. */
@@ -76,18 +88,54 @@ function hasValidPackages(packages) {
     && typeof pkg.sha256 === 'string' && HASH64.test(pkg.sha256));
 }
 
+const isJobId = (job) => typeof job === 'string' && job.length > 0;
+const percentEncodeAll = (buf) => [...buf].map((b) => `%${b.toString(16).padStart(2, '0')}`).join('');
+const hasByteList = (text, bytes) => bytes.length > 0 && text.includes(',')
+  && new RegExp(`(?<!\\d)${[...bytes].join('\\s*,\\s*')}(?!\\d)`).test(text);
+
+// Invariant base64/base64url substrings for bytes placed at each of the three offsets mod 3 inside a longer buffer.
+function base64Slices(buf, encoding) {
+  const out = [];
+  for (let pad = 0; pad < 3; pad += 1) {
+    const combined = pad === 0 ? buf : Buffer.concat([Buffer.alloc(pad), buf]);
+    const enc = combined.toString(encoding).replace(/=+$/, '');
+    const start = [0, 2, 3][pad];
+    const rem = combined.length % 3;
+    const end = rem === 0 ? (combined.length / 3) * 4 : Math.floor(combined.length / 3) * 4 + rem;
+    const slice = enc.slice(start, end);
+    if (slice.length > 0) out.push(slice);
+  }
+  return out;
+}
+
+function addBufferVariants(set, buf) {
+  for (const encoding of ['base64', 'base64url']) {
+    const whole = buf.toString(encoding);
+    set.add(whole);
+    if (encoding === 'base64' && /[+/=]/.test(whole)) set.add(encodeURIComponent(whole));
+    for (const slice of base64Slices(buf, encoding)) {
+      set.add(slice);
+      if (encoding === 'base64' && /[+/=]/.test(slice)) set.add(encodeURIComponent(slice));
+    }
+  }
+}
+
 /** Returns every whole encoding of a recognisable session nonce that must not leak. */
 export function nonceVariants(nonce) {
   if (typeof nonce !== 'string' || nonce.length < MIN_NONCE_LENGTH) throw new ObserverError('observer-invalid-nonce', 'recognisable nonce must be at least 16 characters');
-  const set = new Set([nonce, nonce.toLowerCase(), encodeURIComponent(nonce), encodeURIComponent(nonce.toLowerCase())]);
+  const lower = nonce.toLowerCase();
+  const set = new Set([nonce, lower, encodeURIComponent(nonce), encodeURIComponent(lower)]);
   const utf8 = Buffer.from(nonce, 'utf8');
-  set.add(utf8.toString('base64'));
-  set.add(utf8.toString('base64url'));
-  if (nonce.length % 2 === 0 && HEX.test(nonce)) {
-    const raw = Buffer.from(nonce, 'hex');
-    set.add(raw.toString('base64'));
-    set.add(raw.toString('base64url'));
+  addBufferVariants(set, utf8);
+  set.add(utf8.toString('hex'));
+  set.add(percentEncodeAll(utf8));
+  if (lower !== nonce) {
+    const utf8Lower = Buffer.from(lower, 'utf8');
+    addBufferVariants(set, utf8Lower);
+    set.add(utf8Lower.toString('hex'));
+    set.add(percentEncodeAll(utf8Lower));
   }
+  if (nonce.length % 2 === 0 && HEX.test(nonce)) addBufferVariants(set, Buffer.from(nonce, 'hex'));
   return [...set].filter((v) => v.length > 0);
 }
 
@@ -101,16 +149,31 @@ export function nonceParts(nonce) {
   return [...parts];
 }
 
-/** Checks one text surface for a nonce leak without echoing the nonce in the returned record. */
+/**
+ * Checks one text surface for a nonce leak without echoing the nonce in the returned record.
+ * A nonce cut into separate pieces shorter than `PARTIAL_NONCE_LENGTH` (16 characters) is not found.
+ */
 export function findNonceLeak(text, nonce, { partial = false } = {}) {
   if (typeof text !== 'string' || text.length === 0) return { leaked: false, matchKind: null };
   const lower = text.toLowerCase();
+  const noWsLower = /\s/.test(lower) ? lower.replace(/\s+/g, '') : lower;
   for (const variant of nonceVariants(nonce)) {
-    if (text.includes(variant) || lower.includes(variant.toLowerCase())) return { leaked: true, matchKind: 'full' };
+    const vLower = variant.toLowerCase();
+    if (text.includes(variant) || lower.includes(vLower) || noWsLower.includes(vLower)) return { leaked: true, matchKind: 'full' };
   }
+  if (hasByteList(text, Buffer.from(nonce, 'utf8'))) return { leaked: true, matchKind: 'full' };
+  if (nonce.length % 2 === 0 && HEX.test(nonce) && hasByteList(text, Buffer.from(nonce, 'hex'))) return { leaked: true, matchKind: 'full' };
+  const collapsedNonce = nonce.toLowerCase().replace(/[-\s]+/g, '');
+  const collapsedText = lower.replace(/[-\s]+/g, '');
+  if (collapsedNonce.length >= MIN_NONCE_LENGTH && collapsedText.includes(collapsedNonce)) return { leaked: true, matchKind: 'full' };
   if (partial) {
     for (const part of nonceParts(nonce)) {
-      if (lower.includes(part)) return { leaked: true, matchKind: 'partial' };
+      if (lower.includes(part) || noWsLower.includes(part)) return { leaked: true, matchKind: 'partial' };
+    }
+    if (collapsedNonce.length >= PARTIAL_NONCE_LENGTH) {
+      for (let i = 0; i + PARTIAL_NONCE_LENGTH <= collapsedNonce.length; i += 1) {
+        if (collapsedText.includes(collapsedNonce.slice(i, i + PARTIAL_NONCE_LENGTH))) return { leaked: true, matchKind: 'partial' };
+      }
     }
   }
   return { leaked: false, matchKind: null };
@@ -124,33 +187,53 @@ export function checkNoncePrivacy(artifacts, nonces) {
   if (nonces.length === 0) throw new ObserverError('observer-invalid-nonce', 'a scan needs the nonce it looks for');
   for (const nonce of nonces) nonceVariants(nonce);
   const failures = [];
-  const scanText = (check, surface, text, partial) => {
-    if (typeof text !== 'string') { failures.push({ check, surface, matchKind: 'unreadable' }); return; }
+  const safeSurface = (surface) => {
+    if (typeof surface !== 'string') return 'unnamed';
+    for (const nonce of nonces) {
+      if (findNonceLeak(surface, nonce, { partial: true }).leaked) return 'redacted-surface';
+    }
+    return surface;
+  };
+  const checkSurface = (check, surface, partial) => {
+    const out = safeSurface(surface);
+    if (typeof surface === 'string' && out !== surface) {
+      for (const nonce of nonces) {
+        const hit = findNonceLeak(surface, nonce, { partial });
+        if (hit.leaked) { failures.push({ check, surface: out, matchKind: hit.matchKind }); return { out, leaked: true }; }
+      }
+    }
+    return { out, leaked: false };
+  };
+  const scanText = (check, surface, text, partial, { checkName = true } = {}) => {
+    const checked = checkName ? checkSurface(check, surface, partial) : { out: safeSurface(surface), leaked: false };
+    if (checked.leaked) return;
+    if (typeof text !== 'string') { failures.push({ check, surface: checked.out, matchKind: 'unreadable' }); return; }
     for (const nonce of nonces) {
       const hit = findNonceLeak(text, nonce, { partial });
-      if (hit.leaked) { failures.push({ check, surface, matchKind: hit.matchKind }); return; }
+      if (hit.leaked) { failures.push({ check, surface: checked.out, matchKind: hit.matchKind }); return; }
     }
   };
   const scanItems = (check, items, partial) => {
     for (const item of items ?? []) {
-      if (item.unreadable === true) { failures.push({ check, surface: item.surface, matchKind: 'unreadable' }); continue; }
+      if (item.unreadable === true) { failures.push({ check, surface: safeSurface(item.surface), matchKind: 'unreadable' }); continue; }
       scanText(check, item.surface, item.text, partial);
     }
   };
   scanItems('logs-and-errors', artifacts.logsAndErrors, false);
   for (const req of artifacts.requests ?? []) {
-    if (req.unreadable === true) { failures.push({ check: 'request-addresses', surface: req.surface ?? 'request', matchKind: 'unreadable' }); continue; }
-    scanText('request-addresses', `${req.surface ?? 'request'}:url`, req.url, false);
-    scanText('request-addresses', `${req.surface ?? 'request'}:query`, req.query ?? '', false);
-    scanText('request-addresses', `${req.surface ?? 'request'}:redirect`, req.redirectLocation ?? '', false);
-    scanText('request-addresses', `${req.surface ?? 'request'}:referer`, req.referer ?? '', false);
+    if (req.unreadable === true) { failures.push({ check: 'request-addresses', surface: safeSurface(req.surface ?? 'request'), matchKind: 'unreadable' }); continue; }
+    const name = checkSurface('request-addresses', req.surface ?? 'request', false).out;
+    scanText('request-addresses', `${name}:url`, req.url, false, { checkName: false });
+    scanText('request-addresses', `${name}:query`, req.query ?? '', false, { checkName: false });
+    scanText('request-addresses', `${name}:redirect`, req.redirectLocation ?? '', false, { checkName: false });
+    scanText('request-addresses', `${name}:referer`, req.referer ?? '', false, { checkName: false });
   }
   for (const pub of artifacts.publicRecords ?? []) {
-    if (pub.unreadable === true) { failures.push({ check: 'public-while-open', surface: pub.surface, matchKind: 'unreadable' }); continue; }
+    if (pub.unreadable === true) { failures.push({ check: 'public-while-open', surface: safeSurface(pub.surface), matchKind: 'unreadable' }); continue; }
     if (pub.challengeOpen !== false) scanText('public-while-open', pub.surface, pub.text, true);
   }
   for (const item of artifacts.evidenceAndStatus ?? []) {
-    if (item.unreadable === true) { failures.push({ check: 'evidence-for-others', surface: item.surface, matchKind: 'unreadable' }); continue; }
+    if (item.unreadable === true) { failures.push({ check: 'evidence-for-others', surface: safeSurface(item.surface), matchKind: 'unreadable' }); continue; }
     if (item.kind === 'evidence' || (item.recipient !== 'buyer' && item.recipient !== 'seller')) scanText('evidence-for-others', item.surface, item.text, false);
   }
   return deepFreeze({ ok: failures.length === 0, failures });
@@ -177,7 +260,9 @@ export function classifyNodeRequest({ method, url, body = '', credentialAddresse
 
 /**
  * Forward-only loopback proxy that records every physical request and response without altering bytes. `onRequest` gets each
- * request before it is forwarded, so a request without an answer is known too; the caller then gets a 502.
+ * request before it is forwarded, so a request without an answer is known too. When the node gives no answer, the proxy closes
+ * the connection without replying instead of answering for the node. A program sees that closed connection as "unknown whether
+ * it was sent" (not as a refused connection), so cases with a node that is switched off must not use the proxy.
  */
 export async function startObservationProxy({ forward, key, cert, credentialAddresses = [], onRequest }) {
   const requests = [];
@@ -186,22 +271,26 @@ export async function startObservationProxy({ forward, key, cert, credentialAddr
     for await (const chunk of req) chunks.push(chunk);
     const bodyBuf = Buffer.concat(chunks);
     const bodyText = bodyBuf.toString('utf8');
-    const fullUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const rawUrl = req.url ?? '/';
+    const queryIndex = rawUrl.indexOf('?');
     const entry = {
       method: req.method ?? 'GET',
-      url: fullUrl.pathname,
-      query: fullUrl.search,
+      url: queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex),
+      query: queryIndex === -1 ? '' : rawUrl.slice(queryIndex),
       referer: typeof req.headers.referer === 'string' ? req.headers.referer : '',
       redirectLocation: '',
-      classification: classifyNodeRequest({ method: req.method, url: req.url ?? '/', body: bodyText, credentialAddresses }),
+      classification: classifyNodeRequest({ method: req.method, url: rawUrl, body: bodyText, credentialAddresses }),
       bodyBytes: bodyBuf.byteLength,
     };
     requests.push(entry);
     if (onRequest) onRequest(entry);
     let reply;
     try {
-      reply = await forward({ method: req.method ?? 'GET', url: req.url ?? '/', headers: req.headers, body: bodyBuf });
-    } catch { reply = { status: 502, body: '' }; }
+      reply = await forward({ method: req.method ?? 'GET', url: rawUrl, headers: req.headers, body: bodyBuf });
+    } catch {
+      (res.socket ?? req.socket)?.destroy();
+      return;
+    }
     const location = reply.headers?.location ?? reply.headers?.Location ?? '';
     entry.redirectLocation = typeof location === 'string' ? location : '';
     res.writeHead(reply.status, reply.headers ?? {}).end(reply.body);
@@ -243,7 +332,7 @@ export function createAcceptanceObserver({ catalog, caseId, kind, by, on, appDir
     if (kind === 'installed' && byParty !== 'other' && !fromPackages(loaded)) throw new ObserverError('observer-not-installed', 'a buyer or seller process does not run the installed packages');
     const id = `${byParty}-${processes.size + 1}`;
     const watchedSet = new Set(watchedEvents);
-    processes.set(id, { by: byParty, watched: watchedSet, clean: false });
+    processes.set(id, { by: byParty, watched: watchedSet, clean: false, unclean: false });
     if (restart) {
       seen.push({ event: 'restart', by: byParty, ...(job ? { job } : {}), happened: 'yes' });
     }
@@ -253,7 +342,9 @@ export function createAcceptanceObserver({ catalog, caseId, kind, by, on, appDir
   /** `clean` says that the watch lasted until the process was gone, also when the test killed it. */
   function endProcess(processId, { clean = true } = {}) {
     const proc = processes.get(processId);
-    if (proc) proc.clean = clean;
+    if (!proc) return;
+    if (clean !== true) proc.unclean = true;
+    proc.clean = !proc.unclean;
   }
 
   function markWatchGap(byParty, event) {
@@ -262,7 +353,7 @@ export function createAcceptanceObserver({ catalog, caseId, kind, by, on, appDir
 
   function recordEvent(entry) {
     seen.push(inOrder(entry, EVENT_KEYS));
-    if (!entry.job || (entry.event !== 'credential call' && entry.event !== 'credential question')) return;
+    if (!isJobId(entry.job) || entry.happened !== 'yes' || (entry.event !== 'credential call' && entry.event !== 'credential question')) return;
     const reading = readingOf(entry.job, entry.by);
     const isCall = entry.event === 'credential call';
     reading[isCall ? 'calls' : 'questions'] += 1;
@@ -306,10 +397,26 @@ export function createAcceptanceObserver({ catalog, caseId, kind, by, on, appDir
 
   function readingSummary(job, byParty) {
     const reading = readings.get(`${byParty}:${job}`) ?? { calls: 0, questions: 0, saved: false, afterSavedCalls: 0, afterSavedQuestions: 0 };
-    return deepFreeze({ ...reading, readAgain: reading.afterSavedCalls > 0 || reading.afterSavedQuestions > 0 });
+    const watched = computeWatched();
+    const bothWhole = ['credential call', 'credential question'].every((event) =>
+      watched.some((entry) => entry.event === event && entry.by === byParty && entry.how === 'whole'));
+    const allKnown = seen
+      .filter((entry) => (entry.event === 'credential call' || entry.event === 'credential question') && (entry.by === byParty || entry.by === undefined))
+      .every((entry) => isJobId(entry.job) && entry.happened === 'yes');
+    const sawAfterSaved = reading.afterSavedCalls > 0 || reading.afterSavedQuestions > 0;
+    if (!bothWhole || !allKnown) {
+      return deepFreeze({
+        calls: 'unknown', questions: 'unknown', saved: reading.saved,
+        afterSavedCalls: 'unknown', afterSavedQuestions: 'unknown', readAgain: sawAfterSaved ? true : 'unknown',
+      });
+    }
+    return deepFreeze({ ...reading, readAgain: sawAfterSaved });
   }
 
   function buildRun() {
+    if (nonces.length === 0 && seen.some((entry) => entry.event === 'challenge')) {
+      throw new ObserverError('observer-invalid-nonce', 'a run with a challenge event must name its nonces');
+    }
     const run = {
       format: RUN_FORMAT,
       catalog,
@@ -373,12 +480,20 @@ export function buildObservation({ catalog, build, host, mode, packages = [], ru
       leakControlFailedAsExpected: leaked.failures.some((failure) => failure.check === check && failure.surface.startsWith('control')),
     };
   });
-  const calls = runs.flatMap((run) => run.answers.map((answer) => answer.job).concat(run.seen.map((event) => event.job)).flatMap((job) => ['buyer', 'seller'].map((side) =>
-    run.seen.filter((event) => event.event === 'credential call' && event.by === side && (event.job === job || event.job === undefined)).length)));
+  const callsKnown = runs.every((run) =>
+    ['buyer', 'seller'].every((side) => run.watched.some((entry) => entry.event === 'credential call' && entry.by === side && entry.how === 'whole'))
+    && run.seen.every((event) => event.event !== 'credential call' || (isJobId(event.job) && event.happened === 'yes')));
+  const maxCredentialCallsPerJob = callsKnown
+    ? Math.max(0, ...runs.flatMap((run) => {
+      const jobs = new Set(run.answers.map((answer) => answer.job).concat(run.seen.map((event) => event.job)).filter(isJobId));
+      return [...jobs].flatMap((job) => ['buyer', 'seller'].map((side) =>
+        run.seen.filter((event) => event.event === 'credential call' && event.by === side && event.job === job).length));
+    }))
+    : 'unknown';
   const observation = {
     format: OBSERVATION_FORMAT, catalog, build, host, mode, packages,
     runDigests: [...new Set(runs.map((run) => sha256(JSON.stringify(run))))],
-    noncePrivacyControls, maxCredentialCallsPerJob: Math.max(0, ...calls),
+    noncePrivacyControls, maxCredentialCallsPerJob,
   };
   if (Buffer.byteLength(JSON.stringify(observation), 'utf8') > MAX_RUN_BYTES) throw new ObserverError('observer-oversized-run', 'the observation exceeds the byte limit');
   return deepFreeze(observation);

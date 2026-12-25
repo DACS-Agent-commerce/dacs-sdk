@@ -3,6 +3,7 @@ import crypto, { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -11,6 +12,7 @@ import {
   checkNoncePrivacy,
   classifyNodeRequest,
   createAcceptanceObserver,
+  findNonceLeak,
   KNOWN_LOCAL_NONCE_STORES,
   MAX_RUN_BYTES,
   ObserverError,
@@ -117,6 +119,17 @@ test('refuses a buyer or seller process that does not run the installed packages
 });
 
 test('uses no outbound network, signing key, wallet, or file write of its own', async (t) => {
+  const source = readFileSync(new URL('./acceptance-observer.mjs', import.meta.url), 'utf8');
+  const imports = [...source.matchAll(/^\s*import\s+(.+?)\s+from\s+['"]([^'"]+)['"];?/gm)].map((m) => [m[2], m[1].replace(/\s+/g, ' ').trim()]);
+  assert.deepEqual(imports, [
+    ['node:crypto', '{ createHash }'],
+    ['node:fs', '{ readFileSync, realpathSync }'],
+    ['node:http', '{ createServer as createHttpServer }'],
+    ['node:https', '{ createServer as createHttpsServer }'],
+    ['node:path', '{ join, sep }'],
+    ['../../packages/dacs-client/src/util/deep-freeze.mjs', '{ deepFreeze }'],
+  ]);
+  assert.equal(/\bimport\s*\(|\brequire\s*\(|\bfetch\s*\(/.test(source), false);
   const { dir, app, name, archive, folder } = installedFolder(t);
   const before = snapshotTree(dir);
   const origFetch = globalThis.fetch;
@@ -189,7 +202,7 @@ test('uses no outbound network, signing key, wallet, or file write of its own', 
   }
 });
 
-test('counts a question whose answer never comes', async (t) => {
+test('counts a question whose answer never comes and closes without replying', async (t) => {
   const obs = createAcceptanceObserver(baseOpts());
   const proxy = await startObservationProxy({
     credentialAddresses: [CREDENTIAL_ADDR],
@@ -197,8 +210,17 @@ test('counts a question whose answer never comes', async (t) => {
     onRequest: (request) => obs.recordRequest(request, 'j1'),
   });
   t.after(() => proxy.close());
-  const reply = await fetch(`${proxy.endpoint}storage-program/${CREDENTIAL_ADDR}`);
-  assert.equal(reply.status, 502);
+  let gotResponse = false;
+  await assert.rejects(new Promise((resolve, reject) => {
+    const req = http.request(`${proxy.endpoint}storage-program/${CREDENTIAL_ADDR}`, (res) => {
+      gotResponse = true;
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', reject);
+    req.end();
+  }));
+  assert.equal(gotResponse, false);
   assert.deepEqual(obs.buildRun().seen, [{ event: 'credential question', by: 'buyer', job: 'j1', happened: 'yes' }]);
 });
 
@@ -253,36 +275,48 @@ test('counts the readings of each side and flags a reading after a saved one', (
   const watch = { watchedEvents: ['credential call', 'credential question'] };
 
   const once = createAcceptanceObserver(baseOpts());
-  once.startProcess('buyer', watch);
+  const onceP1 = once.startProcess('buyer', watch);
   once.recordEvent(call());
   for (let i = 0; i < 5; i += 1) once.recordEvent(question);
   once.markReadingSaved('j1', 'buyer');
-  once.startProcess('buyer', { ...watch, restart: true, job: 'j1' });
+  once.endProcess(onceP1);
+  once.endProcess(once.startProcess('buyer', { ...watch, restart: true, job: 'j1' }));
   assert.deepEqual(once.readingSummary('j1', 'buyer'), { calls: 1, questions: 5, saved: true, afterSavedCalls: 0, afterSavedQuestions: 0, readAgain: false });
 
   const lost = createAcceptanceObserver(baseOpts());
+  const lostP1 = lost.startProcess('buyer', watch);
   lost.recordEvent(call());
-  lost.startProcess('buyer', { ...watch, restart: true, job: 'j1' });
+  lost.endProcess(lostP1);
+  const lostP2 = lost.startProcess('buyer', { ...watch, restart: true, job: 'j1' });
   lost.recordEvent(call());
   lost.markReadingSaved('j1', 'buyer');
+  lost.endProcess(lostP2);
   assert.equal(lost.readingSummary('j1', 'buyer').readAgain, false);
 
   const secondCall = createAcceptanceObserver(baseOpts());
+  const secondP1 = secondCall.startProcess('buyer', watch);
   secondCall.recordEvent(call());
   secondCall.markReadingSaved('j1', 'buyer');
   secondCall.recordEvent(call());
+  secondCall.endProcess(secondP1);
   assert.equal(secondCall.readingSummary('j1', 'buyer').readAgain, true);
 
   const lateQuestion = createAcceptanceObserver(baseOpts());
+  const lateP1 = lateQuestion.startProcess('buyer', watch);
   lateQuestion.recordEvent(call());
   lateQuestion.markReadingSaved('j1', 'buyer');
   lateQuestion.recordEvent(question);
+  lateQuestion.endProcess(lateP1);
   assert.equal(lateQuestion.readingSummary('j1', 'buyer').readAgain, true);
 
   const twoSides = createAcceptanceObserver(baseOpts());
+  const buyerP = twoSides.startProcess('buyer', watch);
+  const sellerP = twoSides.startProcess('seller', watch);
   twoSides.recordEvent(call());
   twoSides.markReadingSaved('j1', 'buyer');
   twoSides.recordEvent(call('seller'));
+  twoSides.endProcess(buyerP);
+  twoSides.endProcess(sellerP);
   assert.equal(twoSides.readingSummary('j1', 'seller').readAgain, false);
   assert.equal(twoSides.readingSummary('j1', 'seller').calls, 1);
 });
@@ -306,6 +340,12 @@ test('downgrades watched coverage to in part when a second or restarted process 
   unclean.endProcess(unclean.startProcess('buyer', { watchedEvents: ['payment'] }), { clean: false });
   assert.deepEqual(unclean.buildRun().watched, [{ event: 'payment', by: 'buyer', how: 'in part' }]);
 
+  const uncleanThenClean = createAcceptanceObserver(baseOpts());
+  const p = uncleanThenClean.startProcess('buyer', { watchedEvents: ['payment'] });
+  uncleanThenClean.endProcess(p, { clean: false });
+  uncleanThenClean.endProcess(p);
+  assert.deepEqual(uncleanThenClean.buildRun().watched, [{ event: 'payment', by: 'buyer', how: 'in part' }]);
+
   const gapped = createAcceptanceObserver(baseOpts());
   gapped.endProcess(gapped.startProcess('buyer', { watchedEvents: ['write'] }));
   gapped.markWatchGap('buyer', 'write');
@@ -327,7 +367,6 @@ test('refuses a nonce shorter than 16 characters so leak scans cannot run on tri
 
 test('detects nonce leaks in logs, errors, console output and diagnostic files across full, refused and expired purchases', () => {
   const nonces = [NONCE_FULL, NONCE_REFUSED, NONCE_EXPIRED];
-  assert.equal(KNOWN_LOCAL_NONCE_STORES.length, 2);
   const clean = checkNoncePrivacy({
     logsAndErrors: [
       { surface: 'full:log', text: 'purchase completed' },
@@ -418,7 +457,11 @@ test('detects nonce leaks in saved evidence bundles and third-party status repli
 
 const observed = (calls, overrides = {}) => {
   const obs = createAcceptanceObserver(baseOpts(overrides));
+  const buyer = obs.startProcess('buyer', { watchedEvents: ['credential call'], loaded: overrides.loaded });
+  const seller = obs.startProcess('seller', { watchedEvents: ['credential call'], loaded: overrides.loaded });
   for (let i = 0; i < calls; i += 1) obs.recordEvent({ event: 'credential call', by: 'buyer', job: 'j1', happened: 'yes' });
+  obs.endProcess(buyer);
+  obs.endProcess(seller);
   return obs.buildRun();
 };
 const surfaces = () => ({
@@ -454,8 +497,8 @@ test('gives an observation that names its runs and calls a surface clean only wh
 });
 
 test('refuses an observation without runs or with runs of another kind, build or package file', (t) => {
-  const { app } = installedFolder(t);
-  const installed = observed(2, { kind: 'installed', appDir: app, on: { build: BUILD, host: 'node 22', packages: PKGS, standIns: [] } });
+  const { app, folder } = installedFolder(t);
+  const installed = observed(2, { kind: 'installed', appDir: app, on: { build: BUILD, host: 'node 22', packages: PKGS, standIns: [] }, loaded: [join(folder, 'index.mjs')] });
   const mode = 'installed-consumer';
   assert.equal(observationOf({ mode, packages: PKGS, runs: [installed] }).runDigests.length, 1);
   for (const wrong of [
@@ -491,4 +534,181 @@ test('observes seller delivery and payment_belongs_to_another_order across a res
   assert.equal(good.answers.filter((a) => a.by === 'seller' && a.cause === 'payment_belongs_to_another_order').length, 3);
   assert.deepEqual(Object.keys(good.answers[0]), ['job', 'by', 'status']);
   assert.deepEqual(watchRun(false).watched, [{ event: 'delivery', by: 'seller', how: 'in part' }]);
+});
+
+test('reports unknown counts unless watches are whole and every call has a job and says yes', () => {
+  const unknownSummary = (saved = false, readAgain = 'unknown') => ({
+    calls: 'unknown', questions: 'unknown', saved, afterSavedCalls: 'unknown', afterSavedQuestions: 'unknown', readAgain,
+  });
+  const watch = { watchedEvents: ['credential call', 'credential question'] };
+
+  const unwatched = createAcceptanceObserver(baseOpts());
+  assert.deepEqual(unwatched.readingSummary('j1', 'buyer'), unknownSummary());
+  assert.equal(observationOf({ runs: [unwatched.buildRun()] }).maxCredentialCallsPerJob, 'unknown');
+
+  const partialObs = createAcceptanceObserver(baseOpts());
+  const pBuyer = partialObs.startProcess('buyer', { watchedEvents: ['credential call'] });
+  partialObs.recordEvent({ event: 'credential call', by: 'buyer', job: 'j1', happened: 'yes' });
+  partialObs.endProcess(pBuyer);
+  assert.deepEqual(partialObs.readingSummary('j1', 'buyer'), unknownSummary());
+  assert.equal(observationOf({ runs: [partialObs.buildRun()] }).maxCredentialCallsPerJob, 'unknown');
+
+  const seenAfterUnwatched = createAcceptanceObserver(baseOpts());
+  seenAfterUnwatched.startProcess('buyer', watch);
+  seenAfterUnwatched.markReadingSaved('j1', 'buyer');
+  seenAfterUnwatched.recordEvent({ event: 'credential call', by: 'buyer', job: 'j1', happened: 'yes' });
+  assert.deepEqual(seenAfterUnwatched.readingSummary('j1', 'buyer'), unknownSummary(true, true));
+
+  for (const bad of [{ event: 'credential call', by: 'buyer', happened: 'yes' }, { event: 'credential call', by: 'buyer', job: 'j1', happened: 'unknown' }]) {
+    const obs = createAcceptanceObserver(baseOpts());
+    const b = obs.startProcess('buyer', watch);
+    const s = obs.startProcess('seller', watch);
+    obs.markReadingSaved('j1', 'buyer');
+    obs.recordEvent(bad);
+    obs.endProcess(b);
+    obs.endProcess(s);
+    assert.deepEqual(obs.readingSummary('j1', 'buyer'), unknownSummary(true));
+    assert.equal(observationOf({ runs: [obs.buildRun()] }).maxCredentialCallsPerJob, 'unknown');
+  }
+
+  const sellerCalls = createAcceptanceObserver(baseOpts());
+  const sb = sellerCalls.startProcess('buyer', watch);
+  const ss = sellerCalls.startProcess('seller', watch);
+  sellerCalls.recordEvent({ event: 'credential call', by: 'buyer', job: 'j1', happened: 'yes' });
+  for (let i = 0; i < 3; i += 1) sellerCalls.recordEvent({ event: 'credential call', by: 'seller', job: 'j1', happened: 'yes' });
+  sellerCalls.endProcess(sb);
+  sellerCalls.endProcess(ss);
+  assert.equal(observationOf({ runs: [sellerCalls.buildRun()] }).maxCredentialCallsPerJob, 3);
+});
+
+test('records raw forwarded request addresses cut at the first question mark and answers double slash', async (t) => {
+  const proxy = await startObservationProxy({
+    forward: async () => ({ status: 200, headers: { 'x-reply': 'kept' }, body: 'ok' }),
+  });
+  t.after(() => proxy.close());
+  const { port } = new URL(proxy.endpoint);
+  const sendRaw = (path) => new Promise((resolve, reject) => {
+    const socket = net.connect(Number(port), '127.0.0.1', () => {
+      socket.write(`GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n`);
+    });
+    let data = '';
+    socket.on('data', (chunk) => { data += chunk.toString('utf8'); });
+    socket.on('end', () => resolve(data));
+    socket.on('error', reject);
+  });
+  const cases = [
+    [`//${NONCE_FULL}/x`, `//${NONCE_FULL}/x`, ''],
+    [`/a/${NONCE_FULL}/../b`, `/a/${NONCE_FULL}/../b`, ''],
+    [`http://${NONCE_FULL}.example/x`, `http://${NONCE_FULL}.example/x`, ''],
+    ['/p?a=1?b=2', '/p', '?a=1?b=2'],
+    ['//', '//', ''],
+  ];
+  for (const [target] of cases) {
+    const response = await sendRaw(target);
+    assert.match(response, /^HTTP\/1\.1 200 /);
+  }
+  assert.deepEqual(proxy.requests.map((r) => [r.url, r.query]), cases.map(([, u, q]) => [u, q]));
+  const scan = checkNoncePrivacy({ requests: proxy.requests.slice(0, 3).map((r, i) => ({ surface: `r${i}`, ...r })) }, [NONCE_FULL]);
+  assert.equal(scan.ok, false);
+  assert.deepEqual(scan.failures.map((f) => f.surface), ['r0:url', 'r1:url', 'r2:url']);
+});
+
+test('forwards each request once and preserves custom request and response headers', async (t) => {
+  const seen = [];
+  const proxy = await startObservationProxy({
+    forward: async ({ headers }) => {
+      seen.push(headers['x-req-test']);
+      return { status: 200, headers: { 'x-res-test': 'res-value' }, body: 'ok' };
+    },
+  });
+  t.after(() => proxy.close());
+  const reply = await fetch(`${proxy.endpoint}ping`, { headers: { 'x-req-test': 'req-value' } });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers.get('x-res-test'), 'res-value');
+  assert.deepEqual(seen, ['req-value']);
+});
+
+test('scans surface names for nonces and never echoes a nonce in failure objects', () => {
+  const scan = checkNoncePrivacy({
+    logsAndErrors: [
+      { surface: `dir/${NONCE_FULL}.log`, text: 'clean' },
+      { surface: `fail/${NONCE_FULL}.log`, text: `also ${NONCE_FULL}` },
+      { surface: `bad/${NONCE_FULL}.log`, text: 'x', unreadable: true },
+    ],
+    requests: [{ surface: `req-${NONCE_FULL}`, url: '/' }],
+    publicRecords: [{ surface: `pub-${NONCE_FULL}`, text: '{}', challengeOpen: true }],
+    evidenceAndStatus: [{ surface: `ev-${NONCE_FULL}`, kind: 'evidence', text: '{}' }],
+  }, [NONCE_FULL]);
+  assert.equal(scan.ok, false);
+  assert.equal(scan.failures.length, 6);
+  assert.equal(JSON.stringify(scan).includes(NONCE_FULL), false);
+  assert.ok(scan.failures.every((f) => f.surface === 'redacted-surface'));
+});
+
+test('detects encoded, grouped, byte-list, hex-of-text, percent-encoded, and uppercase nonce spellings', () => {
+  const raw = Buffer.from(NONCE_FULL, 'hex');
+  const utf8 = Buffer.from(NONCE_FULL, 'utf8');
+  for (const pad of [0, 1, 2]) {
+    const prefix = Buffer.alloc(pad, 0x41);
+    for (const encoding of ['base64', 'base64url']) {
+      assert.equal(findNonceLeak(Buffer.concat([prefix, utf8, prefix]).toString(encoding), NONCE_FULL).leaked, true);
+      assert.equal(findNonceLeak(Buffer.concat([prefix, raw, prefix]).toString(encoding), NONCE_FULL).leaked, true);
+    }
+  }
+  const b64WithSlash = Buffer.from(NONCE_REFUSED, 'hex').toString('base64');
+  assert.ok(b64WithSlash.includes('/'));
+  assert.equal(findNonceLeak(`?n=${encodeURIComponent(b64WithSlash)}`, NONCE_REFUSED).leaked, true);
+  assert.equal(findNonceLeak(JSON.stringify({ type: 'Buffer', data: [...raw] }), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak([...utf8].join(', '), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak(utf8.toString('hex'), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak([...utf8].map((b) => `%${b.toString(16).padStart(2, '0')}`).join(''), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak(NONCE_FULL.match(/.{1,8}/g).join('-'), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak(NONCE_FULL.toUpperCase(), NONCE_FULL).leaked, true);
+  assert.equal(findNonceLeak(NONCE_FULL.slice(0, 15), NONCE_FULL, { partial: true }).leaked, false);
+});
+
+test('refuses a run with a challenge event and an empty nonce list', () => {
+  const obs = createAcceptanceObserver(baseOpts({ nonces: [] }));
+  obs.recordEvent({ event: 'challenge', by: 'seller', job: 'j1', happened: 'yes' });
+  assert.throws(
+    () => obs.buildRun(),
+    (err) => err instanceof ObserverError && err.reason === 'observer-invalid-nonce',
+  );
+  const noChallenge = createAcceptanceObserver(baseOpts({ nonces: [] }));
+  assert.equal(noChallenge.buildRun().seen.length, 0);
+});
+
+test('refuses a process when any loaded file is outside the installed package even alongside a good file', (t) => {
+  const { dir, app, folder } = installedFolder(t);
+  const obs = createAcceptanceObserver(baseOpts({ kind: 'installed', appDir: app, on: { build: BUILD, host: 'node 22', packages: PKGS, standIns: ['node'] } }));
+  assert.throws(
+    () => obs.startProcess('buyer', { loaded: [join(folder, 'index.mjs'), join(dir, 'source/index.mjs')] }),
+    (err) => err instanceof ObserverError && err.reason === 'observer-not-installed',
+  );
+});
+
+test('verifies every known local nonce store file exists and keeps its named symbol or column', () => {
+  const expected = {
+    'src/agent/vetCore.ts:4683-4706': 'nonceBinding',
+    'src/agent/vetCore.ts:4727-4794': 'qualificationIdentity',
+    'src/agent/vetCore.ts:4088-4102': 'transitionPartyCheckpoint',
+    'packages/dacs-client/src/dacs/protocol-purchases.mjs:1783': 'agreementDelegationOnce',
+    'packages/dacs-client/src/dacs/protocol-purchases.mjs:1969': 'delegatedBootstrap',
+    'packages/dacs-client/src/dacs/protocol-purchases.mjs:1994': 'acceptContextChallenge',
+    'packages/dacs-client/src/dacs/protocol-purchases.mjs:2007': 'presentIdentity',
+    'packages/dacs-seller/src/dacs/seller-challenge-ledger.mjs:200-209': 'kit_challenges',
+    'packages/dacs-seller/src/dacs/seller-delegated-keys.mjs:340-357': 'seller_delegated_challenge_use',
+    'packages/dacs-seller/src/dacs/seller-admission-transaction.mjs:318': 'kit_context_admissions',
+    'packages/dacs-seller/src/dacs/seller-agent.mjs:978': 'buyerBundle',
+    'packages/dacs-seller/src/dacs/seller-durable-state.mjs:390': 'legacyAcceptedChallenges',
+    'packages/dacs-seller/src/devnet-demo/agreement-context.mjs:573-592': 'sellerSession',
+    'packages/dacs-node/src/sessionBootstrapTransportRuntime.ts:348-364': 'reserveChallenge',
+  };
+  assert.deepEqual([...KNOWN_LOCAL_NONCE_STORES], Object.keys(expected));
+  const repoRoot = new URL('../..', import.meta.url);
+  for (const [entry, symbol] of Object.entries(expected)) {
+    const file = entry.slice(0, entry.lastIndexOf(':'));
+    const text = readFileSync(new URL(file, repoRoot), 'utf8');
+    assert.ok(text.includes(symbol), `${entry} missing ${symbol}`);
+  }
 });
