@@ -237,6 +237,10 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
       return;
     }
     case "recorded": {
+      expect(built.blocks.length).toBeGreaterThanOrEqual(STATE_COMMIT_OFFSET_BLOCKS + 1);
+      expect(built.blocks[0]).toEqual(built.block);
+      const nextParsed = JSON.parse(built.blocks[1]!.contentBytes) as { previousHash: string };
+      expect(nextParsed.previousHash).toBe(built.block.hash);
       const parsed = JSON.parse(built.block.contentBytes) as Record<string, unknown>;
       expect("number" in parsed).toBe(false);
       expect("validator_set_hash" in parsed).toBe(false);
@@ -341,10 +345,20 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
         const parsed = JSON.parse(blocks[3]!.contentBytes) as Record<string, unknown>;
         expect("ordered_transactions" in parsed).toBe(false);
         expect(sha256(blocks[3]!.contentBytes)).toBe(blocks[3]!.hash);
+        for (let i = 4; i < blocks.length; i += 1) {
+          const next = JSON.parse(blocks[i]!.contentBytes) as { previousHash: string };
+          expect(next.previousHash).toBe(blocks[i - 1]!.hash);
+          expect(sha256(blocks[i]!.contentBytes)).toBe(blocks[i]!.hash);
+        }
       } else if (row.name === "content-bytes-non-hash-tx") {
         const parsed = JSON.parse(blocks[3]!.contentBytes) as { ordered_transactions: string[] };
         expect(parsed.ordered_transactions).toEqual(["not-a-hash"]);
         expect(sha256(blocks[3]!.contentBytes)).toBe(blocks[3]!.hash);
+        for (let i = 4; i < blocks.length; i += 1) {
+          const next = JSON.parse(blocks[i]!.contentBytes) as { previousHash: string };
+          expect(next.previousHash).toBe(blocks[i - 1]!.hash);
+          expect(sha256(blocks[i]!.contentBytes)).toBe(blocks[i]!.hash);
+        }
       } else if (row.name === "content-bytes-ignores-outer-fields") {
         const outer = blocks[3] as unknown as Record<string, unknown>;
         expect(outer.timestamp).toBe(999);
@@ -421,6 +435,7 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
         expect(input.packet.validators!.pinnedRoster.quorumWeight).toBe(1);
         expect(input.packet.validators!.activeRoster.quorumWeight).toBe(1);
       } else if (row.name === "packet-from-other-reply") {
+        expect(input.packet.point!.checkpoint).toEqual(built.baseline.input.packet.point!.checkpoint);
         expect(input.packet.point!.anchorBlock.hash).not.toBe(raw.blocks[raw.blocks.length - 1]!.hash);
       } else if (row.name === "value-different-bytes" || row.name === "value-composed-normalization") {
         if (input.packet.value.status === "present") {

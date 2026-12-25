@@ -72,6 +72,8 @@ export type BuiltCase =
       readonly kind: "recorded";
       readonly path: string;
       readonly block: FixtureBlock;
+      readonly blocks: readonly FixtureBlock[];
+      readonly validatorLists: readonly (readonly FixtureValidatorRow[])[];
     }
   | {
       readonly kind: "walk";
@@ -120,6 +122,19 @@ export type BuiltCase =
     };
 
 const BOTH_EFFECTS: readonly PermissibleEffect[] = Object.freeze(["retain-evidence", "allow-consumer-check"] as const);
+
+function relinkAndResignAfter(
+  blocks: FixtureBlock[],
+  fromIndex: number,
+  signers: readonly MutableChain["validators"][number][],
+  signing: MutableChain["signing"],
+): void {
+  for (let i = fromIndex + 1; i < blocks.length; i += 1) {
+    const nextParsed = JSON.parse(blocks[i]!.contentBytes) as Record<string, unknown>;
+    nextParsed.previousHash = blocks[i - 1]!.hash;
+    blocks[i] = resignBlock(blocks[i]!, nextParsed, signers, signing);
+  }
+}
 
 function loadRecordedBlock(relativePath: string): FixtureBlock {
   const fullPath = resolve(import.meta.dirname, "../../../..", relativePath);
@@ -618,29 +633,45 @@ const walkCases: EvidenceStateCase[] = [
     name: "recorded-block-1",
     group: 12,
     kind: "recorded",
-    what: "Recorded public test network block 1 lacks content.number, storage root, and validator_set_hash",
+    what: "Recorded public test network block 1 (paired with recorded block 2) lacks content.number, storage root, and validator_set_hash",
     change: null,
     expected: { verdict: "unknown", reason: "proof-unverified" },
     source: "tests row 12; refusal row 10; unsupported-cases note 1",
-    build: () => ({
-      kind: "recorded",
-      path: "conformance/tp1-node-observations/block1-2026-10-20.json",
-      block: loadRecordedBlock("conformance/tp1-node-observations/block1-2026-10-20.json"),
-    }),
+    build: () => {
+      const block1 = loadRecordedBlock("conformance/tp1-node-observations/block1-2026-10-20.json");
+      const block2 = loadRecordedBlock("conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json");
+      return {
+        kind: "recorded",
+        path: "conformance/tp1-node-observations/block1-2026-10-20.json",
+        block: block1,
+        blocks: [block1, block2],
+        validatorLists: [],
+      };
+    },
   },
   {
     name: "recorded-block-2",
     group: 12,
     kind: "recorded",
-    what: "Recorded public test network block 2 lacks content.number, storage root, and validator_set_hash",
+    what: "Recorded public test network block 2 (paired with a synthetic block 3) lacks content.number, storage root, and validator_set_hash",
     change: null,
     expected: { verdict: "unknown", reason: "proof-unverified" },
     source: "tests row 12; refusal row 10; unsupported-cases note 1",
-    build: () => ({
-      kind: "recorded",
-      path: "conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json",
-      block: loadRecordedBlock("conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json"),
-    }),
+    build: () => {
+      const block2 = loadRecordedBlock("conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json");
+      const chain = buildSignedChain({ blockCount: 2, startHeight: block2.number, startTimestampSec: 1_792_496_207 });
+      const nextParsed = JSON.parse(chain.blocks[1]!.contentBytes) as Record<string, unknown>;
+      nextParsed.number = block2.number + 1;
+      nextParsed.previousHash = block2.hash;
+      const syntheticNext = resignBlock(chain.blocks[1]!, nextParsed, chain.validators, chain.signing);
+      return {
+        kind: "recorded",
+        path: "conformance/tp1-node-observations-2026-11-08/block2-2026-11-08.json",
+        block: block2,
+        blocks: [block2, syntheticNext],
+        validatorLists: structuredClone(chain.validatorLists),
+      };
+    },
   },
   // Test 13
   {
@@ -986,13 +1017,20 @@ const stateCases: EvidenceStateCase[] = [
     name: "packet-from-other-reply",
     group: 17,
     kind: "state",
-    what: "Packet comes from a different valid chain reply than raw",
-    change: "replace packet.point and packet.validators from a second chain",
+    what: "Packet comes from a different valid chain reply sharing the trusted block",
+    change: "replace packet.point and packet.validators from a second chain that shares the trusted block",
     expected: { verdict: "invalid", reason: "evidence-contradictory" },
     source: "tests row 17; refusal row 23; CORE 5.1 SR2-4",
     build: () => {
       const baseline = buildSignedChain();
-      const other = buildSignedChain({ startTimestampSec: 1_767_225_620 });
+      const other = buildSignedChain({
+        validators: baseline.validators,
+        owner: baseline.owner,
+        tree: baseline.tree,
+        genesisHash: baseline.genesisHash,
+        chainId: baseline.chainId,
+        transactionsFor: (index) => (index === 1 ? [FIXTURE_TX_B] : []),
+      });
       const copy = cloneStateCase(baseline);
       const packet = copy.input.packet as Record<string, unknown>;
       packet.point = structuredClone(other.input.packet.point);
@@ -1547,7 +1585,7 @@ const stateCases: EvidenceStateCase[] = [
     kind: "state",
     what: "Second walk of six blocks starts at the last checked block of the first walk",
     change: null,
-    expected: { verdict: "accepted" },
+    expected: { verdict: "present", effects: BOTH_EFFECTS },
     source: "tests row 28; rules: More than one walk; DACS-4 FV-6",
     build: () => {
       const validators = makeValidators(4);
@@ -1629,7 +1667,7 @@ const stateCases: EvidenceStateCase[] = [
     group: 29,
     kind: "walk",
     what: "Block contentBytes omits ordered_transactions (checked block reports transactions: null)",
-    change: "delete ordered_transactions from blocks[3].contentBytes and resign",
+    change: "delete ordered_transactions from blocks[3].contentBytes, resign, and relink later blocks",
     expected: { verdict: "accepted" },
     source: "tests row 29; exact types (CheckedBlock.transactions)",
     build: () => {
@@ -1638,6 +1676,7 @@ const stateCases: EvidenceStateCase[] = [
       const parsed = JSON.parse(blocks[3]!.contentBytes) as Record<string, unknown>;
       delete parsed.ordered_transactions;
       blocks[3] = resignBlock(blocks[3]!, parsed, baseline.validators, baseline.signing);
+      relinkAndResignAfter(blocks, 3, baseline.validators, baseline.signing);
       return {
         kind: "walk",
         baseline,
@@ -1652,7 +1691,7 @@ const stateCases: EvidenceStateCase[] = [
     group: 29,
     kind: "walk",
     what: "Block ordered_transactions contains a word that is not 64 hex digits (transactions: null)",
-    change: "set ordered_transactions to ['not-a-hash'] on blocks[3] and resign",
+    change: "set ordered_transactions to ['not-a-hash'] on blocks[3], resign, and relink later blocks",
     expected: { verdict: "accepted" },
     source: "tests row 29; exact types (CheckedBlock.transactions)",
     build: () => {
@@ -1661,6 +1700,7 @@ const stateCases: EvidenceStateCase[] = [
       const parsed = JSON.parse(blocks[3]!.contentBytes) as Record<string, unknown>;
       parsed.ordered_transactions = ["not-a-hash"];
       blocks[3] = resignBlock(blocks[3]!, parsed, baseline.validators, baseline.signing);
+      relinkAndResignAfter(blocks, 3, baseline.validators, baseline.signing);
       return {
         kind: "walk",
         baseline,
