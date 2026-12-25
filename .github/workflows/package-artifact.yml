@@ -130,7 +130,7 @@ jobs:
       - name: Run the two-process fixture purchases
         timeout-minutes: 21
         run: npm run release:qualification:test
-      # A run that registered only the install and its imports also ends with 0. Its record then says another scope.
+      # The command already fails on a red run. This also holds the record itself to every case.
       - name: Require a run with every case
         run: grep -F '"scope":"full"' /tmp/release-fixture-evidence-*/runs/*/two-process-run.json
       # The folder holds records, case results, the offline node's write history and the processes' logs. The run's keys, passphrase and

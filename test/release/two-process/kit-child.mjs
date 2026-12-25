@@ -1,6 +1,7 @@
-// The seller process of a fixture purchase. It is copied into the installed consumer and starts the installed seller host with the same
-// composition as `dacs-seller start`. The deployment evidence is the one difference: it comes from the fixture node through the
-// test-only seam, because no reviewed build runs here.
+// The seller process of a fixture purchase. It is copied into the installed consumer and starts the installed seller host. It is not the
+// command `dacs-seller start`: the deployment evidence comes from the fixture node through the test-only seam, because no reviewed build
+// runs here, the rail authority is made for the run, and the command's config file, session key file, abort queue and drain period are
+// not used.
 import { readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";

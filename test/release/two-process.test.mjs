@@ -19,7 +19,7 @@ import { readHarnessInputs } from "./two-process/harness-inputs.mjs";
 import { assertOriginHandoff } from "./two-process/origin-handoff.mjs";
 import { readPublished, validateRecord } from "./two-process/published-records.mjs";
 import { assertVetReferences, transcriptForm, transcriptOf } from "./two-process/purchase-transcript.mjs";
-import { caseTest, casesOf, digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, IMPORT_CASES, installedDirectory, marked, NODE20, retainEvidence, unpackedBindings } from "./two-process/records.mjs";
+import { alive, caseTest, casesOf, digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, installedDirectory, marked, NODE20, retainEvidence, unpackedBindings } from "./two-process/records.mjs";
 import { readResults, settleRun } from "./two-process/run.mjs";
 import { assertConnectorReports, assertHoldDecisions, assertStartRefusals, firstWriteRefused } from "./two-process/startup-checks.mjs";
 import { EFFECT_KEYS, assertEffectCounts, assertWriteFees, everyEffectOnce, hashesOf } from "./two-process/effect-history.mjs";
@@ -45,7 +45,6 @@ function completedHistory() {
   return contents.map((content, index) => ({ height: index + 4, transaction: { hash: String(index).repeat(64), content } }));
 }
 
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 const portOpen = port => new Promise(done => connect(port, "127.0.0.1").once("error", () => done(false)).once("connect", function () { this.destroy(); done(true); }));
 /** Runs `work` in a directory of its own and removes that directory on every outcome. */
 async function inDirectory(work) {
@@ -238,10 +237,11 @@ caseTest("failed-launch", async () => {
 caseTest("harness-inputs", () => inDirectory(async directory => {
   const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, RELEASE_NODE20_BINARY: process.execPath }, runner = join(import.meta.dirname, "two-process/run.mjs");
   const refused = "harness_input_refused";
-  for (const [argv, changes, code] of [[["--authority", "production"], {}, refused], [["--release-set", "x"], {}, refused], [[], { AUTHORITY: "production" }, refused],
+  for (const [argv, changes, code, nodeVersion = NODE22_VERSION] of [[["--authority", "production"], {}, refused], [["--release-set", "x"], {}, refused], [[], { AUTHORITY: "production" }, refused],
+    [[], { DACS_AUTHORITY: "x" }, refused], [[], { authority_file: "x" }, refused], [[], { XAUTHORITY: "x" }, "node20_version_mismatch"], [[], {}, "node22_version_mismatch", "22.23.3"], [[], {}, "node22_version_mismatch", "24.15.0"],
     [[], { RELEASE_FIXTURE_RUN_ID: "x" }, refused], [[], { RELEASE_FIXTURE_CLOCK: "0" }, refused], [[], { DACS_RELEASE_NODE_RPC_URL: "https://x" }, refused], [[], { TWO_PROCESS_TIMEOUT: "1" }, refused],
     [[], { RELEASE_NODE20_BINARY: undefined }, "node20_binary_missing"], [[], { RELEASE_NODE20_BINARY: directory }, "node20_binary_missing"], [[], {}, "node20_version_mismatch"]]) {
-    await assert.rejects(readHarnessInputs({ argv, env: JSON.parse(JSON.stringify({ ...env, ...changes })) }), { code }, JSON.stringify([argv, changes]));
+    await assert.rejects(readHarnessInputs({ argv, env: JSON.parse(JSON.stringify({ ...env, ...changes })), nodeVersion }), { code }, JSON.stringify([argv, changes, nodeVersion]));
   }
   // The command itself refuses before it writes or starts anything.
   const { exitCode, stdout, stderr } = await runReleaseCommand(process.execPath, [runner, "--authority", "production"], { cwd: root, env, seconds: 30 });
@@ -258,7 +258,6 @@ caseTest("run-records", () => inDirectory(async directory => {
   const [full, install] = fixtureRecords({ ...at, registered: names, evidence, authority: "production" }).map(validateRecord);
   assert.deepEqual([full.authority, full.status, full.scope, full.skipped, install.authority, install.nodeVersions], ["fixture", "passed", "full", 0, "fixture", [NODE20, "v" + NODE22_VERSION]]);
   assert.deepEqual(names.map(name => fixtureRecords({ ...at, registered: names.filter(other => other !== name), evidence })[0].scope), names.map(() => "imports-only"));
-  assert.ok(IMPORT_CASES.every(name => names.includes(name)));
   const failed = fixtureRecords({ ...at, registered: names, evidence, cause: "x".repeat(600) }).map(validateRecord);
   assert.deepEqual(failed.map(record => [record.status, record.cause.length]), [["failed", 512], ["failed", 512]]);
   for (const nodeVersions of [[NODE20], ["v" + NODE22_VERSION, NODE20], [NODE20.slice(1), "v" + NODE22_VERSION]]) assert.throws(() => validateRecord({ ...install, nodeVersions }), { code: "manifest_malformed" });

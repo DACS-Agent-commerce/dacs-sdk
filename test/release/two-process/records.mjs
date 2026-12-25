@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { test } from "node:test";
-import { NODE20_VERSION, NODE22_VERSION } from "../../../scripts/qualification-node20-imports.mjs";
+import { NODE20_VERSION } from "../../../scripts/qualification-node20-imports.mjs";
 import { packages, plannedVersion } from "../../../scripts/release-checks.mjs";
 
 export const CASE_DEADLINE_MS = 120_000, NODE20 = "v" + NODE20_VERSION, FRESH_PACK = "fresh-pack.json";
@@ -37,9 +37,10 @@ export const FULL_CASES = Object.freeze({ "two-process.test.mjs": Object.freeze(
   "connection-change-fenced": "a change of the connection waits for the fence of a signed payment, which is sent once, and the restarted buyer completes the purchase",
 }) });
 /** The cases a Node version other than the release's own registers. */
-export const IMPORT_CASES = Object.freeze(["fresh-install"]);
 
 export const refuse = (code, detail) => { throw Object.assign(new Error(code + (detail === undefined ? "" : ": " + detail)), { code, detail }); };
+/** Whether the process `pid` still exists. */
+export const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 export const digestOf = bytes => createHash("sha256").update(bytes).digest("hex");
 
 const MARK = JSON.stringify({ authority: AUTHORITY });
@@ -98,7 +99,6 @@ export function createCaseRegistry(cases) {
     const title = Object.hasOwn(cases[file] ?? {}, name) ? cases[file][name] : refuse("case_unknown", name);
     if (registered.has(name)) refuse("case_repeated", name);
     registered.add(name);
-    if (binding && process.versions.node !== NODE22_VERSION && cases === FULL_CASES && !IMPORT_CASES.includes(name)) return undefined;
     return test(title, { timeout: timeout + CASE_STOP_MS }, async () => {
       const deadline = new AbortController(), timer = setTimeout(() => deadline.abort(Error("case_deadline:" + name)), timeout);
       const state = current = { name, file, evidence: [], signal: AbortSignal.any([stopping.signal, deadline.signal]), outcome: "failed", teardown: "completed" };

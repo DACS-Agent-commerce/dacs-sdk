@@ -14,10 +14,9 @@ import { createEvidencePublisher, nodeEvidenceFs, publishRunRecord } from "../..
 import { FILE_DEADLINES_MS, PROBE_CASES } from "./case-files.mjs";
 import { createManualClock, createRunDeadline, HARNESS_RUN_TIMEOUT_MS, realClock } from "./deadline.mjs";
 import { readHarnessInputs } from "./harness-inputs.mjs";
-import { digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, isMarked, marked, RUN_VARIABLES, scopeOf, unpackedBindings } from "./records.mjs";
+import { alive, digestOf, fixtureRecords, FRESH_PACK, FULL_CASES, isMarked, marked, RUN_VARIABLES, scopeOf, unpackedBindings } from "./records.mjs";
 
 const EXIT_WAIT_MS = 10_000, POLL_MS = 50, RESULT_LIMIT = 65_536, root = resolve(import.meta.dirname, "../../..");
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 
 /** Runs one file to the end of its stream and returns its cases and summaries. */
 async function runFile(path, { env, signal, timeout }) {

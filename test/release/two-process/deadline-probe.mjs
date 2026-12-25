@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 import { installedConsumers, ownPreloads } from "./child-launchers.mjs";
 import { HARNESS_RUN_TIMEOUT_MS } from "./deadline.mjs";
 import { readPublished, RUN_KINDS, unmarkedFiles } from "./published-records.mjs";
+import { alive } from "./records.mjs";
 import { runDeadlineProbe } from "./run.mjs";
 
 const entry = fileURLToPath(import.meta.url), STALL_WAIT_MS = 45_000, WATCHDOG_MS = 30_000, QUIET_MS = 500, POLL_MS = 100;
 const COMMANDS = Object.freeze({ "before-deadline": HARNESS_RUN_TIMEOUT_MS - 1, "reach-deadline": HARNESS_RUN_TIMEOUT_MS });
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 const refused = port => new Promise(done => connect(port, "127.0.0.1").once("error", () => done(true)).once("connect", function () { this.destroy(); done(false); }));
 
 /** The runner stops at the deadline and not a millisecond earlier. With `stop: false` the probe's clock never calls the runner's alarm. */

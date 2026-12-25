@@ -93,6 +93,8 @@ export async function firstWriteRefused(h, options) {
   assert.deepEqual({ transmissions, history: await h.history() }, { transmissions: 0, history: [] });
   const ended = await kit.stop();
   assert.deepEqual(h.signed(), [["kit", 0], ["client", 0]], "a transaction was signed");
-  return { signatures: kit.signer().signatures, answers: h.sellerAsked().map(ask => ask.decision), outcome: sellerLedger(h.dataDirectory).at(-1).reason,
+  const row = sellerLedger(h.dataDirectory).at(-1);
+  assert.ok(row, "the seller kept no hold: " + h.describe(result));
+  return { signatures: kit.signer().signatures, answers: h.sellerAsked().map(ask => ask.decision), outcome: row.reason,
     writerCause: /"writerCause":"([a-z]+)"/.exec(ended.stdout + ended.stderr)?.[1] };
 }

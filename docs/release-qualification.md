@@ -276,7 +276,7 @@ The run buys a report, refuses changed inputs, and stops and restarts each proce
 after 20 minutes at the latest. The last line names the evidence folder and the outcome. That folder stays for reading, and
 the operator removes it. Everything else the run started or wrote is gone when it ends. The folder holds one result per case
 and the records `two-process-run` and `empty-directory-install`. Every file in it says `fixture`, the records included, so none
-counts as qualification. On another Node version only the install and its imports run, and the record says `imports-only`.
+counts as qualification. On any other Node version the command refuses at the start with `node22_version_mismatch` and runs nothing.
 
 When the job fails, it uploads the evidence folder and keeps it for 30 days. Beside the results and records, the folder holds:
 
@@ -289,6 +289,8 @@ uploaded and is removed when the run ends.
 
 What the fixture run does not show:
 
+- The command `dacs-seller start` itself does not run. The harness starts the installed seller host in its own process, so the
+  command's config file, session key file, packaged rail authority, abort queue and drain period are not covered.
 - The seller runs without two of its rules, because the test node has no reviewed build: new orders do not end when the
   deployment evidence gets old, and neither the node's build nor its reported version is compared with a reviewed one.
 - The buyer's HTTPS connector to the seller is replaced by one that leads to the other process on loopback. The connector's own
@@ -301,7 +303,8 @@ What the fixture run does not show:
 ## The buyer driver's inputs and restarts
 
 - Open the passphrase file in the shell and leave it open, for example with `3< <file>`. The client config names that
-  descriptor, a number from 3 to 1023, in `buyerPassphraseFd`. The driver reads it as its own descriptor 3 and closes that copy.
+  descriptor in `buyerPassphraseFd` as a string, for example `"3"`. A number is refused, and so is a descriptor outside 3 to 1023.
+  The driver reads it as its own descriptor 3 and closes that copy.
 - The client config has exactly ten members: `buyerKeystorePath`, `buyerAddress`, `buyerPassphraseFd`, `durableStoreDir`,
   `chainRpcOrigin`, `directoryOrigin`, `publicOrigin`, `listingId`, `trustedNode` and `buyerMandateCapOs`. `publicOrigin` is the buyer's own
   origin and appears in its approval page. It may differ from the seller's origin, which comes from the signed Listing.

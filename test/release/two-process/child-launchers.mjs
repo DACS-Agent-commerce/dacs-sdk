@@ -18,13 +18,12 @@ import { openScriptedApprovalChannel } from "../../../packages/dacs-client/test/
 import { connector } from "./fixture-loader.mjs";
 import { startFixtureNode } from "./fixture-node.mjs";
 import { createWallet, prepareBuyer, prepareSeller, SELLER_ORIGIN } from "./parties.mjs";
-import { caseSignal, controlDirectory, installedDirectory, registerProcess, retainEvidence } from "./records.mjs";
+import { alive, caseSignal, controlDirectory, installedDirectory, registerProcess, retainEvidence } from "./records.mjs";
 import { answerSellerHolds } from "./seller-holds.mjs";
 
 export const BARRIER_WAIT_MS = 30_000, KIT_START_WAIT_MS = 60_000, KILL_EXIT_WAIT_MS = 10_000, CHILD_SECONDS = 100;
 const root = resolve(import.meta.dirname, "../../.."), driver = "qualification-client-driver.mjs", CONTROL_LIMIT = 4096, LOG_LIMIT = 65_536;
 const helper = name => new URL("../../../packages/dacs-seller/test/helpers/" + name, import.meta.url).href;
-const alive = pid => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code !== "ESRCH") throw error; return false; } };
 let consumer, consumers, harnesses = 0;
 
 /**
