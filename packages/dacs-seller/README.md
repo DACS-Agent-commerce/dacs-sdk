@@ -1616,10 +1616,12 @@ must send the public `Host`, or it is answered 421.
     challenge ledger the host's transport store keeps (the same ledger the
     context route consumes it from) before it answers `{ sessionNonce, expiresAt }`.
     The buyer's bundle carries it
-    as `sessionNonce` (CORE SN-1..SN-3). An open challenge for the same job and buyer is
-    returned again; the ledger's hourly limits apply (five per buyer, twelve
-    overall), and a job whose challenge was consumed takes no new one
-    (`context_job_closed`).
+    as `sessionNonce` (CORE SN-1..SN-3). An open challenge for the same job, buyer and terms is
+    returned again; any other request for the job is refused while it is open
+    (`context_challenge_mismatch`), and after it expired only the same buyer
+    with new terms gets a new one. The ledger's hourly limits apply (five per
+    buyer, twelve overall), and a job whose newest challenge was consumed takes
+    no new one (`context_job_closed`).
   - **Generation.** Only the seller generates the nonce, using its own CSPRNG.
     The buyer copies the
     returned value into its bundle and signs afterward (CORE SN-1..SN-3).

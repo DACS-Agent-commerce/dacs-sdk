@@ -106,8 +106,8 @@ answered as readback, under an expired delegation or otherwise
   signed like any answer (`signWireResponse`) and checked with
   `verifyWireResponse`. A refusal is `{"error":"<code>","message":"…"}`.
 - Lifetime: a seller host gives every challenge one lifetime, 600,000 ms
-  (10 minutes). A challenge used at or after its `expiresAt` is refused with
-  `context_challenge_expired` (409).
+  (10 minutes). A challenge used at or after its `expiresAt`, or after a newer
+  challenge replaced it, is refused with `context_challenge_expired` (409).
 - Issuing and consuming nonces is the seller host's ledger. The wire signs and
   authenticates the envelope; it does not compare the scope with the Listing.
 - Hosts admit challenge and context requests through
