@@ -781,6 +781,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const anchor=Object.freeze({reconcileApprovals:()=>resumeParts.approvalQueue(resumeParts.reconcileApprovals),source:'dacs-devnet-demo-native-artifacts/v1',authority:sourceCapability.demoArtifactPublication.authority,writer:claim,vetMode,publish,read,readRetained,retainedSignedCreate,hasIntent,verifyReceipt,readNetworkInfo:checker.readNetworkInfo,
     resumeRetained:(request)=>resumeRetainedCreate(resumeParts,request),withheldCreates:(request)=>withheldCreatesOf(resumeParts,request),unsignedProof:(request)=>unsignedProofOf(resumeParts,request)});
   // Never a member of the anchor. These take no options, so neither can be asked to resend.
-  keepVetCleanupReads(anchor,()=>({writer:claim,readRetained:(authorize,input)=>readRetainedUnder(authorize,input),verifyReceipt:(authorize,input)=>verifyReceiptUnder(authorize,input)}));
+  keepVetCleanupReads(anchor,()=>({writer:claim,unsignedProof:(authorize,input)=>unsignedProofOf(resumeParts,input,authorize),readRetained:(authorize,input)=>readRetainedUnder(authorize,input),verifyReceipt:(authorize,input)=>verifyReceiptUnder(authorize,input)}));
   return anchor;
 }

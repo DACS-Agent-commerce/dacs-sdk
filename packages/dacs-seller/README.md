@@ -560,7 +560,8 @@ that job, this seller and this exact Listing pin that is admitted, running, or s
 Any other row answers `null`, as does no row: an intent, a compensating or aborted row, a row settled without
 success, or one whose buyer is not a well-formed claim. The buyer access then refuses that job
 `buyer_access_closed`. A compensating row still keeps its hold and its slot; only the host's own cleanup reads that
-row's two Vet addresses then, through a passive reader no caller is given. A host with an operator's own or wrapped
+row's two Vet addresses then, through a passive reader no caller is given. It takes an address as never signed for
+only when the seller's journals and its approval ledger both show it. A host with an operator's own or wrapped
 artifact anchor has no such reader: its cleanup reads them like any other caller. `admissionBuyerLookupReady()` turns
 true once the host binds the reader, whatever a row answers. The host binds it as soon as its transport store is
 open, before the agent restores the sessions an earlier run kept and before it serves any request, so a restart

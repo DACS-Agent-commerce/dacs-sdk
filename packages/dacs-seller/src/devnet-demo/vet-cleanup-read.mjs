@@ -9,8 +9,9 @@ const VET_KIND = 'CompositeVerificationRecord';
 const kept = new WeakMap();
 
 /**
- * Keeps `reads` for exactly the object `anchor`: a function that answers `{ writer, readRetained(authorize, input), verifyReceipt(authorize,
- * input) }`, the anchor's own passive reads with `authorize(artifactKind, jobId)` asked wherever they ask the job's retained buyer.
+ * Keeps `reads` for exactly the object `anchor`: a function that answers `{ writer, unsignedProof(authorize, input), readRetained(authorize,
+ * input), verifyReceipt(authorize, input) }`, the anchor's own passive reads. `authorize(artifactKind, jobId)` is asked wherever the last two
+ * ask the job's retained buyer, and by `unsignedProof`, which asks no buyer, before the address's lock and under it.
  */
 export const keepVetCleanupReads = (anchor, reads) => { kept.set(anchor, reads); };
 
@@ -19,9 +20,10 @@ export const keptVetCleanupReads = (anchor) => kept.get(anchor)();
 
 /**
  * The cleanup's reader over `anchor`, or null for an object that keeps no reads. `rowOf(jobId)` answers the job's admission row as it is
- * now. Both members throw `context_admission_closed` unless the row of the address's own job is in cleanup, belongs to the anchor's
+ * now. Every member throws `context_admission_closed` unless the row of the address's own job is in cleanup, belongs to the anchor's
  * writer and names that address as one of its two; the row is read again at each check, the one under the address's lock included.
- * `readRetained({ logicalAddress, writer })` is always the fresh, passive read with its proof of no intent, and `verifyReceipt({
+ * `unsignedProof({ logicalAddress })` is the anchor's own proof from its journals and its approval ledger that nothing was signed for the
+ * address, `readRetained({ logicalAddress, writer })` always the fresh, passive read with its proof of no intent, and `verifyReceipt({
  * logicalAddress, artifact, receipt, writer })` the fresh check of a receipt; any other member or option given is not used.
  */
 export function vetCleanupReader(anchor, rowOf) {
@@ -34,6 +36,10 @@ export function vetCleanupReader(anchor, rowOf) {
     }
   };
   return Object.freeze({
+    async unsignedProof({ logicalAddress }) {
+      const reads = keptVetCleanupReads(anchor);
+      return reads.unsignedProof(authorizeFor(logicalAddress, reads.writer), { logicalAddress, artifactKind: VET_KIND });
+    },
     async readRetained({ logicalAddress, writer }) {
       const reads = keptVetCleanupReads(anchor);
       return reads.readRetained(authorizeFor(logicalAddress, reads.writer), { logicalAddress, writer, artifactKind: VET_KIND, fresh: true, proofOfNoIntent: true });

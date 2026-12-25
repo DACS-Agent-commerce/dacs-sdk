@@ -3,9 +3,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { JOB, NEXT_JOB, contextCleanupWorld, failNonceAfter, nextBuyer, refuseBroadcast } from './helpers/context-cleanup-world.mjs';
+import { JOB, NEXT_JOB, contextCleanupWorld, failNonceAfter, failNonceOnceApproved, nextBuyer, refuseBroadcast } from './helpers/context-cleanup-world.mjs';
 
 const { vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
+const { isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
 
 const VET = 'CompositeVerificationRecord', KEPT = ['compensating', null, 'live'];
 const OTHER_STATES = ['intent', 'admitted', 'running', 'settled', 'aborted'];
@@ -49,6 +50,40 @@ test('the reader answers only for the two addresses of a row in cleanup and this
   // The anchor's own reads still ask for the job's retained buyer.
   await assert.rejects(w.anchor.readRetained({ logicalAddress: sellerVet, artifactKind: VET, fresh: true, proofOfNoIntent: true }), BUYER_REFUSAL);
   assert.equal(await w.anchor.retainedSignedCreate({ logicalAddress: sellerVet, artifactKind: VET }), null);
+});
+
+test('the reader\'s unsigned proof asks the row before the address\'s lock and under it, and an approved open intent is proven by the readback alone, which ends nothing', async (t) => {
+  const w = await contextCleanupWorld(t), mend = failNonceOnceApproved(w);
+  const answer = await w.request();
+  assert.equal(answer.status, 503, answer.text);
+  mend();
+  const row = w.row(), { buyer: buyerVet, seller: sellerVet } = row.vetAddresses, reader = vetCleanupReader(w.anchor, w.row), before = [w.journalRecords(), w.effects()];
+
+  // The buyer's record was never asked for; the seller's was approved, and its intent is still open.
+  assert.equal(isProvenUnsignedAbsence(await reader.unsignedProof({ logicalAddress: buyerVet })), true);
+  assert.equal(await reader.unsignedProof({ logicalAddress: sellerVet }), null);
+  assert.equal(isProvenUnsignedAbsence(await reader.readRetained({ logicalAddress: sellerVet })), true);
+  await w.sweep();
+  assert.deepEqual(w.ended(), KEPT);
+
+  // A row that leaves cleanup while the proof waits for the lock is refused under it.
+  const locksHeld = [], leaving = vetCleanupReader(w.anchor, (jobId) => ({ ...w.row(jobId), state: locksHeld.push(w.journalLocks()) === 1 ? 'compensating' : 'aborted' }));
+  await assert.rejects(leaving.unsignedProof({ logicalAddress: buyerVet }), ROW_REFUSAL);
+  assert.deepEqual(locksHeld, [0, 1]);
+
+  for (const logicalAddress of [compositeVerificationAddress(JOB, nextBuyer.claim), finalityCommitmentAddress(JOB), compositeVerificationAddress(NEXT_JOB, nextBuyer.claim)]) {
+    await assert.rejects(reader.unsignedProof({ logicalAddress }), ROW_REFUSAL, logicalAddress);
+  }
+  for (const members of [...OTHER_STATES.map((state) => ({ state })), { seller: nextBuyer.claim }]) {
+    w.editRow({ ...row, ...members });
+    for (const logicalAddress of [buyerVet, sellerVet]) await assert.rejects(reader.unsignedProof({ logicalAddress }), ROW_REFUSAL, JSON.stringify(members));
+  }
+
+  // The anchor's own proof asks no row.
+  assert.equal(isProvenUnsignedAbsence(await w.anchor.unsignedProof({ logicalAddress: buyerVet, artifactKind: VET })), true);
+  assert.equal(await w.anchor.unsignedProof({ logicalAddress: sellerVet, artifactKind: VET }), null);
+  w.editRow(row);
+  assert.deepEqual([w.journalRecords(), w.effects()], before, 'nothing is stored, signed or sent');
 });
 
 test('a landed record and its receipt are answered only while the row is in cleanup', async (t) => {

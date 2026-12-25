@@ -2,10 +2,11 @@
 // row, the wallet-session port, the artifact anchor and the approval ledger are the real ones over the scripted node, and each job's buyer is
 // read from its admission row as the CLI's composition reads it.
 import assert from 'node:assert/strict';
+import { copyFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import Database from 'better-sqlite3';
-import { ARTIFACT_JOURNAL, ENDPOINT, T0, jsonResponse, privateDataDirectory } from './seller-node-wallet-world.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, privateDataDirectory } from './seller-node-wallet-world.mjs';
 import { testWallet } from './protocol-fixture.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
@@ -14,11 +15,12 @@ const { hostBuyer } = await import('./host-context-client.mjs');
 const { fetchAsHost } = await import('./listener-host.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 const { SELLER_APPROVAL_LEDGER_FILE } = await import('../../src/cli/config.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 
 export const JOB = '01J8N4YV7YVYQ4DB7M8TWWWWWW', NEXT_JOB = '01J8N4YV7YVYQ4DB7M8TXXXXXX';
 /** Another buyer than the one whose request fails. */
 export const nextBuyer = testWallet(41);
-const SWEEP_INTERVAL_MS = 60_000, APPROVAL_MAX_TOTAL_OS = '100000000000';
+const SWEEP_INTERVAL_MS = 60_000, APPROVAL_MAX_TOTAL_OS = '100000000000', JOURNALS = [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL];
 // The last statement of a sweep pass: its slot retirement read.
 const SWEEP_END_SQL = /SELECT job FROM \(SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled'/;
 
@@ -51,12 +53,18 @@ function manualApproval(t, dataDirectory) {
  * Starts the host and resolves the world:
  * - `request()`: the test buyer's challenge and context request for `JOB`; `nextPurchase()`: `nextBuyer`'s for `NEXT_JOB`, answering the
  *   first refusal or the context answer; `ready()`: `/ready`'s status and causes;
- * - `sweep()`: one periodic sweep, to its end; `restart()`: closes the host and starts another over the same directories and node;
+ * - `sweep()`: one periodic sweep, to its end; `restart(whileStopped)`: closes the host, awaits `whileStopped()` when given, and starts another
+ *   over the same directories and node;
  * - `row(jobId)`: the stored admission row, or null; `ended()`: `JOB`'s row state, context outcome and allocation state;
  *   `editRow(members)`: replaces members of `JOB`'s stored row;
  * - `anchor`: the running host's artifact anchor handle; `node` and `addReply` as the session host world has them;
  * - `journalRecords()`: every kept record of the artifact journal, by key and digest; `breakJournal()`: makes each read of that journal
- *   fail its record count check until `mendJournal()`.
+ *   fail its record count check until `mendJournal()`; `journalLocks()`: how many of that journal's locks are held;
+ * - `copyJournals()`: copies both wallet journals as they are now; `restoreJournals()`, for `whileStopped`, puts those copies back;
+ *   `replaceVet()`, for `whileStopped`, stores the unsigned intent of a write that replaces the seller's signed Vet CREATE, as publish keeps it;
+ * - `approved()`: the addresses of the writes the approval ledger approved; `breakLedger()` makes that ledger unreadable and `removeLedger()`
+ *   removes it, each until `mendLedger()`;
+ * - `effects()`: how many transactions were signed, confirmed and broadcast so far.
  */
 export async function contextCleanupWorld(t) {
   const sweep = sweepDriver(t), files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t), journalMode: 'create' };
@@ -75,31 +83,61 @@ export async function contextCleanupWorld(t) {
   };
   const get = fetchAsHost({ authority: new URL(world.listing.seller.publicEndpoint).host });
   const setRecordCount = (value) => inJournal((db) => db.prepare("UPDATE meta SET value = ? WHERE key = 'records'").run(value));
-  let recordCount = null;
+  let recordCount = null, ledgerText = null;
+  const copies = privateDataDirectory(t), ledgerPath = join(files.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
+  const readLedger = () => (existsSync(ledgerPath) ? readFileSync(ledgerPath, 'utf8') : null);
   return { node: world.node, addReply: world.addReply, row, sweep, get anchor() { return port.artifactAnchor; },
     request: () => purchase(world.driver.http, JOB),
     nextPurchase: async () => purchase(await hostBuyer({ url: host.url, listingPin }, world.listing, { buyer: nextBuyer, seller: world.signer, clock: () => T0 }), NEXT_JOB),
     async ready() { const answer = await get(`${host.url}/ready`), { causes } = await answer.json(); return [answer.status, causes]; },
-    async restart() { await host.close(); host = await world.startAnother(); },
+    async restart(whileStopped = () => {}) { await host.close(); await whileStopped(); host = await world.startAnother(); },
     ended() { const { state, contextOutcome } = row(); return [state, contextOutcome, inStore((db) => db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(JOB).state)]; },
     editRow(members) { const next = { ...row(), ...members }; inStore((db) => db.prepare('UPDATE kit_context_admissions SET state = ?, record = ? WHERE jobId = ?').run(next.state, JSON.stringify(next), JOB)); },
     journalRecords: () => inJournal((db) => db.prepare('SELECT key, digest FROM records ORDER BY seq').all()),
     breakJournal() { recordCount = inJournal((db) => db.prepare("SELECT value FROM meta WHERE key = 'records'").get().value); setRecordCount('99999'); },
-    mendJournal: () => setRecordCount(recordCount) };
+    mendJournal: () => setRecordCount(recordCount),
+    journalLocks: () => inJournal((db) => db.prepare('SELECT count(*) AS held FROM locks').get().held),
+    copyJournals() { for (const name of JOURNALS) inFile(DatabaseSync, [name], (db) => db.prepare('VACUUM INTO ?').run(join(copies, name))); },
+    restoreJournals() {
+      for (const name of JOURNALS) {
+        for (const suffix of ['', '-wal', '-shm']) rmSync(join(files.dataDirectory, `${name}${suffix}`), { force: true });
+        copyFileSync(join(copies, name), join(files.dataDirectory, name));
+      }
+    },
+    async replaceVet() {
+      const journal = openDurableWalletJournal({ path: join(files.dataDirectory, ARTIFACT_JOURNAL), mode: 'open' });
+      try {
+        const [key, signed] = (await journal.entries()).find(([, record]) => record?.input?.logicalAddress === row().vetAddresses.seller);
+        const { inputHash, input, transaction, signatureDomain } = signed, { hash } = world.node.broadcasts.at(-1);
+        await journal.put(key, { stage: 'unsigned', inputHash, input, transaction, signatureDomain, supersedes: { hash, transaction }, error: 'nonce-lane-changed' });
+      } finally { journal.close(); }
+    },
+    approved: () => (readLedger() ?? '').split('\n').filter(Boolean).map((line) => JSON.parse(line)).filter(({ decision }) => decision === 'approved')
+      .map(({ requestBytes }) => JSON.parse(requestBytes).content.logicalAddress),
+    breakLedger() { ledgerText = readLedger(); writeFileSync(ledgerPath, `${ledgerText ?? ''}TEST not a ledger line\n`, { mode: 0o600 }); },
+    removeLedger() { ledgerText = readLedger(); rmSync(ledgerPath); },
+    mendLedger() { if (ledgerText === null) rmSync(ledgerPath); else writeFileSync(ledgerPath, ledgerText, { mode: 0o600 }); },
+    effects: () => ({ signed: world.trace.events().filter((event) => event === 'sign').length, confirmed: world.node.confirms.length, broadcast: world.node.broadcasts.length }) };
+}
+
+// Makes the node's nonce read fail from the first one at which `begins()` answers true; `onFailure` runs at the first failure. Returns the removal.
+function failNonceOnce(w, begins, onFailure = () => {}) {
+  let failures = 0;
+  return w.addReply((row) => {
+    if (row.body?.params?.[0]?.message !== 'getAddressNonce' || (failures === 0 && !begins())) return undefined;
+    if (failures++ === 0) onFailure();
+    return jsonResponse({ result: 500, response: null, require_reply: false, extra: 'TEST the node cannot answer' });
+  });
 }
 
 /**
  * Makes the node's nonce read fail once `landed` CREATEs were broadcast, so the next CREATE is refused before anything is signed;
  * `onFailure` runs at the first failure. Returns the removal.
  */
-export function failNonceAfter(w, landed, onFailure = () => {}) {
-  let failures = 0;
-  return w.addReply((row) => {
-    if (row.body?.params?.[0]?.message !== 'getAddressNonce' || w.node.broadcasts.length < landed) return undefined;
-    if (failures++ === 0) onFailure();
-    return jsonResponse({ result: 500, response: null, require_reply: false, extra: 'TEST the node cannot answer' });
-  });
-}
+export const failNonceAfter = (w, landed, onFailure) => failNonceOnce(w, () => w.node.broadcasts.length >= landed, onFailure);
+
+/** Makes the node's nonce read fail once the approval ledger approved a write, so that write stays an open intent with its approval kept. */
+export const failNonceOnceApproved = (w) => failNonceOnce(w, () => w.approved().length > 0);
 
 /** Makes the node refuse the first signed CREATE it is sent, so its outcome stays unknown while its nonce is free; `include()` includes it. */
 export function refuseBroadcast(w) {
