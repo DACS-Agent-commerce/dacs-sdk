@@ -1,3 +1,5 @@
+import { logicalToStorageProgramName } from "../../canonical/addressing.js";
+import { sha256Hex } from "../../canonical/hash.js";
 import { deepFreeze } from "../../internal/deepFreeze.js";
 import { isRecord } from "../../internal/isRecord.js";
 import { normalizeAnchorOwner } from "../anchorResolution.js";
@@ -15,16 +17,17 @@ import {
   evaluateWriteReceipt,
 } from "./contract.js";
 import type {
-  EvidencePolicyLimits,
   EvidenceReason,
   ExpectedWrite,
   ObservedWriteReceipt,
   StateCell,
-  StatePoint,
+  StateEvidenceEvaluationInput,
   SupportedEvidenceKind,
-  TrustedClockReading,
-  ValidatorEvidence,
+  TrustedStart,
 } from "./contract.js";
+import { nodeCanonicalJson } from "./nodeJson.js";
+import { checkedBlocks, verifyStateEvidence } from "./state.js";
+import type { RawStateProofBundle } from "./state.js";
 
 /** Maximum age of a write proof (30 minutes, less than one 256-block walk). */
 export const MAX_WRITE_PROOF_AGE_MS = 1_800_000;
@@ -40,15 +43,14 @@ export interface WriteTerms {
 export interface WriteFacts {
   readonly status: unknown;
   readonly row: unknown;
-  /** The checked block that lists the write, with all its transactions in order. */
-  readonly execution: Readonly<{ height: number; transactions: readonly string[] }> | null;
-  readonly cell?: Readonly<StateCell>;
-  readonly point?: Readonly<StatePoint>;
-  readonly validators?: Readonly<ValidatorEvidence>;
   /** Height from which the node's final-result rule is active, from local policy. `null`: not stated. */
   readonly finalResultFrom: number | "not-active" | null;
-  readonly limits: Readonly<EvidencePolicyLimits>;
-  readonly clock?: Readonly<TrustedClockReading>;
+}
+
+export interface WriteEvidence {
+  readonly input: Readonly<StateEvidenceEvaluationInput>;
+  readonly raw: Readonly<RawStateProofBundle>;
+  readonly trust: Readonly<TrustedStart>;
 }
 
 export type WriteStatement = Readonly<
@@ -59,6 +61,13 @@ export type WriteStatement = Readonly<
 >;
 
 const say = (statement: WriteStatement): WriteStatement => deepFreeze(statement);
+
+const sameChain = (
+  expected: Readonly<ExpectedDemosChainIdentity>,
+  seen: Readonly<ExpectedDemosChainIdentity>,
+): boolean =>
+  expected.genesisHash.toLowerCase() === seen.genesisHash.toLowerCase() &&
+  (expected.chainId == null || seen.chainId === expected.chainId);
 
 function rowBelongsTo(write: Readonly<SentWrite>, row: Record<string, unknown>): boolean {
   if (write.signedTransactionHash !== undefined) {
@@ -78,15 +87,16 @@ function rowBelongsTo(write: Readonly<SentWrite>, row: Record<string, unknown>):
 
 function observedReceipt(
   write: Readonly<SentWrite>,
-  facts: Readonly<WriteFacts>,
+  evidence: Readonly<WriteEvidence>,
   stage: "included" | "failed" | "final",
   index: number,
   executionBlockHeight: number,
   cell?: Readonly<StateCell>,
 ): ObservedWriteReceipt {
+  const { point, validators } = evidence.input.packet;
   const shared = {
     stage,
-    chain: write.chain,
+    chain: evidence.trust.chain,
     logicalAddress: write.logicalAddress,
     operation: write.operation,
     nonce: write.nonce,
@@ -94,8 +104,8 @@ function observedReceipt(
     ...(write.signedTransactionHash === undefined ? {} : { signedTransactionHash: write.signedTransactionHash }),
     executionBlockHeight,
     observedResultIndex: index,
-    ...(facts.point === undefined ? {} : { point: facts.point }),
-    ...(facts.validators === undefined ? {} : { validators: facts.validators }),
+    ...(point === undefined ? {} : { point }),
+    ...(validators === undefined ? {} : { validators }),
   };
   if (cell !== undefined) {
     return {
@@ -145,20 +155,91 @@ export function expectedOwnWrite(
   });
 }
 
-/** Compares an expected write with node answers and optional state records. Strongest result before proof verification is `done`. */
-export function whatWriteDid(
+/** Builds the other party's expected create write from its signed record, stored record, and row; `null` when incomplete. */
+export function expectedPeerWrite(
+  peer: Readonly<{ writer: string; logicalAddress: string; record: Record<string, unknown> }>,
+  cell: Readonly<StateCell>,
+  row: unknown,
+  terms: Readonly<WriteTerms>,
+): Readonly<SentWrite> | null {
+  if (!cell.createdByTx || cell.createdByTx !== cell.latestMutationTx) return null;
+  const parsedRow = demosRowAnswer(row);
+  if (parsedRow.status !== "confirmed" && parsedRow.status !== "failed") return null;
+  const content = parsedRow.row.content;
+  const nonce = isRecord(content) ? demosNonNegativeInteger(content.nonce) : undefined;
+  if (nonce === undefined) return null;
+  let contentHash: string;
+  try {
+    contentHash = sha256Hex(nodeCanonicalJson(peer.record));
+  } catch {
+    return null;
+  }
+  return deepFreeze({
+    contractVersion: EVIDENCE_CONTRACT_VERSION,
+    profileRevision: PHASE1_PROFILE_REVISION ?? "",
+    chain: { ...terms.chain },
+    kind: terms.kind,
+    operation: "create",
+    writer: peer.writer,
+    logicalAddress: peer.logicalAddress,
+    nativeAddress: cell.nativeAddress,
+    expectedProgramName: logicalToStorageProgramName(peer.logicalAddress),
+    contentHash,
+    ...(cell.metadataHash === undefined ? {} : { metadataHash: cell.metadataHash }),
+    nonce,
+    transactionHash: cell.createdByTx,
+  });
+}
+
+/** True only when a record at the expected address is proven present and its owner or content differs from `write`. */
+export async function provenOtherRecord(
+  write: Readonly<SentWrite>,
+  evidence: Readonly<WriteEvidence>,
+): Promise<boolean> {
+  const { input, raw, trust } = evidence;
+  if (!sameChain(write.chain, trust.chain)) return false;
+  if (input.packet.value.status !== "present" || input.packet.value.cells.length !== 1) return false;
+  const cell = input.packet.value.cells[0]!;
+  if (
+    input.expect.logicalAddress !== write.logicalAddress ||
+    cell.nativeAddress !== write.nativeAddress ||
+    cell.programName !== write.expectedProgramName
+  ) {
+    return false;
+  }
+  const decision = await verifyStateEvidence(input, raw, trust);
+  if (decision.verdict !== "present") return false;
+  return (
+    normalizeAnchorOwner(cell.owner) !== normalizeAnchorOwner(write.writer) ||
+    cell.valueHash !== write.contentHash
+  );
+}
+
+/** Compares an expected write with node answers and checked block/state proof evidence. */
+export async function whatWriteDid(
   write: Readonly<SentWrite>,
   facts: Readonly<WriteFacts>,
-): WriteStatement {
+  evidence: Readonly<WriteEvidence>,
+): Promise<WriteStatement> {
   const status = demosStatusAnswer(facts.status);
   const row = demosRowAnswer(facts.row);
-  const execution = facts.execution;
-  if (execution === null) return say({ did: "unknown", reason: "evidence-unavailable" });
-  const firstIndex = execution.transactions.indexOf(write.transactionHash);
-  if (firstIndex === -1) return say({ did: "unknown", reason: "evidence-unavailable" });
-  if (execution.transactions.indexOf(write.transactionHash, firstIndex + 1) !== -1) {
-    return say({ did: "unknown", reason: "evidence-contradictory" });
+  const blocks = await checkedBlocks(evidence.raw, evidence.trust);
+  if ("reason" in blocks) return say({ did: "unknown", reason: blocks.reason });
+
+  const matches: { height: number; index: number }[] = [];
+  for (const block of blocks) {
+    if (block.transactions === null) continue;
+    const firstIndex = block.transactions.indexOf(write.transactionHash);
+    if (firstIndex === -1) continue;
+    if (block.transactions.indexOf(write.transactionHash, firstIndex + 1) !== -1) {
+      return say({ did: "unknown", reason: "evidence-contradictory" });
+    }
+    matches.push({ height: block.number, index: firstIndex });
   }
+  if (matches.length === 0) return say({ did: "unknown", reason: "evidence-unavailable" });
+  if (matches.length > 1) return say({ did: "unknown", reason: "evidence-contradictory" });
+  const execution = matches[0]!;
+
   if (
     (status.state === "included" || (status.state === "failed" && status.blockNumber !== undefined)) &&
     status.blockNumber !== execution.height
@@ -177,22 +258,26 @@ export function whatWriteDid(
   if (status.state === "failed" && row.status === "confirmed") {
     return say({ did: "unknown", reason: "evidence-contradictory" });
   }
-  const cell = facts.cell;
-  const named =
+
+  const { packet, limits, clock } = evidence.input;
+  const cell =
+    packet.value.status === "present" && packet.value.cells.length === 1
+      ? packet.value.cells[0]
+      : undefined;
+  const touched =
     cell !== undefined &&
-    cell.latestMutationTx === write.transactionHash &&
-    (write.operation !== "create" || cell.createdByTx === write.transactionHash);
-  if (row.status === "failed" && named) {
+    (cell.latestMutationTx === write.transactionHash || cell.createdByTx === write.transactionHash);
+  if (row.status === "failed" && touched) {
     return say({ did: "unknown", reason: "evidence-contradictory" });
   }
 
-  const expected: ExpectedWrite = { ...write, expectedResultIndex: firstIndex };
+  const expected: ExpectedWrite = { ...write, expectedResultIndex: execution.index };
   const initialStage = row.status === "failed" ? "failed" : "included";
   const initial = evaluateWriteReceipt({
     expected,
-    observed: observedReceipt(write, facts, initialStage, firstIndex, execution.height),
-    limits: facts.limits,
-    ...(facts.clock === undefined ? {} : { clock: facts.clock }),
+    observed: observedReceipt(write, evidence, initialStage, execution.index, execution.height),
+    limits,
+    ...(clock === undefined ? {} : { clock }),
   });
   if (
     initial.verdict !== "unknown" ||
@@ -200,6 +285,7 @@ export function whatWriteDid(
   ) {
     return say({ did: "unknown", reason: initial.reason });
   }
+  // `ran: "failed"` is the node's word alone and permits no new write.
   if (row.status === "failed") {
     return say({ did: "included", ran: "failed", block: execution.height, reason: "execution-failed" });
   }
@@ -215,21 +301,41 @@ export function whatWriteDid(
   if (finalResultActive) {
     return say({ did: "included", ran: "not-known", block: execution.height, reason: "receipt-not-final" });
   }
+  const named =
+    cell !== undefined &&
+    cell.latestMutationTx === write.transactionHash &&
+    (write.operation !== "create" || cell.createdByTx === write.transactionHash);
   if (
     cell === undefined ||
     !named ||
-    (facts.point !== undefined && facts.point.stateBlock.height < execution.height)
+    (packet.point !== undefined && packet.point.stateBlock.height < execution.height)
   ) {
     return say({ did: "done", block: execution.height, reason: "receipt-not-final" });
   }
   const finalCheck = evaluateWriteReceipt({
     expected,
-    observed: observedReceipt(write, facts, "final", firstIndex, execution.height, cell),
-    limits: facts.limits,
-    ...(facts.clock === undefined ? {} : { clock: facts.clock }),
+    observed: observedReceipt(write, evidence, "final", execution.index, execution.height, cell),
+    limits,
+    ...(clock === undefined ? {} : { clock }),
   });
   if (finalCheck.verdict === "unknown") {
-    return say({ did: "done", block: execution.height, reason: finalCheck.reason });
+    if (finalCheck.reason !== "proof-unverified") {
+      return say({ did: "done", block: execution.height, reason: finalCheck.reason });
+    }
+    if (evidence.input.expect.logicalAddress !== write.logicalAddress) {
+      return say({ did: "unknown", reason: "address-invalid" });
+    }
+    const verified = await verifyStateEvidence(evidence.input, evidence.raw, evidence.trust);
+    if (verified.verdict === "present") {
+      return say({ did: "stored", block: execution.height });
+    }
+    if (verified.verdict === "unknown") {
+      return say({ did: "done", block: execution.height, reason: verified.reason });
+    }
+    return say({
+      did: "unknown",
+      reason: verified.verdict === "absent" ? "evidence-contradictory" : verified.reason,
+    });
   }
   return say({ did: "unknown", reason: finalCheck.reason });
 }
