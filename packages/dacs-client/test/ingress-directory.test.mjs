@@ -1,17 +1,41 @@
 // Client Directory reader and Listing verifier checks for trust-source member
-// refusal, price-hint length bounds, chain-anchored reporting, and preserved
+// refusal, shared raw-byte and row examples, price-hint length bounds,
+// chain-anchored reporting, detail handling, result format rules, and preserved
 // contract order, messages and byte limits. Only fetch and chain reads are scripted.
-import test from 'node:test';
+import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { contentHash, encodeAddressSegment } from '@kynesyslabs/dacs';
+import { RawJsonAdmissionError, canonicalize, contentHash, encodeAddressSegment, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { example as sharedExample, examples as sharedExamples, manifest as sharedManifest, rules as sharedRules } from '../../../test/ingress/cases/v1/stand-in.mjs';
+import {
+  ALL_PRODUCERS,
+  NO_CANONICAL_OUTPUT_CASES,
+  PHASE1_OFF_CASES,
+  PINNED_CONTRACT_SHA256,
+  PINNED_DIRECTORY_COMMIT,
+  PINNED_MANIFEST_SHA256,
+  PRODUCER_SPEC,
+  RESULT_FILE_VERSION,
+  UNSUPPORTED_CAUSE,
+  buildCoverageMap,
+  checkResultRows,
+  compareConsumerResults,
+  exampleHash,
+  resultRun,
+  writeResultFile,
+} from '../../../test/ingress/result-rows.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 
-const { createDirectoryClient } = await import('../src/dacs/directory.mjs');
+const PRODUCER = 'directory-client';
+const run = resultRun(PRODUCER);
+const source = (path) => import(new URL(`src/${path}`, run?.packageRoot ?? new URL('../', import.meta.url)).href);
+
+const { createDirectoryClient } = await source('dacs/directory.mjs');
 const { createListingVerifier } = await import('../src/dacs/verification.mjs');
 const { createReadOnlyListingVerifier, ReadOnlyListingError } = await import('../src/listing/read-only-verifier.mjs');
 const { purchaseSupport } = await import('../src/dacs/listing.mjs');
@@ -121,6 +145,109 @@ function refusedError(promise) {
   return promise.then(() => assert.fail('expected a refusal'), (error) => error);
 }
 
+const ONE_MIB = 1_048_576;
+const HEX64 = /^[0-9a-f]{64}$/;
+const HEX_EVEN = /^(?:[0-9a-f]{2})+$/;
+const OFF_SET = new Set(PHASE1_OFF_CASES);
+const rawBytesOf = (item) => (
+  item.input.rawUtf8Text !== undefined
+    ? Buffer.from(item.input.rawUtf8Text, 'utf8')
+    : Buffer.from(item.input.rawHex, 'hex')
+);
+const isJsonObjectBytes = (bytes) => {
+  let i = 0;
+  while (i < bytes.length && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) i += 1;
+  return i < bytes.length && bytes[i] === 0x7b;
+};
+const resultRow = (item, outcome, { cause = null, canonicalSha256 = null } = {}) => ({
+  consumer: PRODUCER,
+  caseId: item.id,
+  exampleSha256: exampleHash(item),
+  outcome,
+  cause,
+  canonicalSha256,
+  calls: [],
+});
+const byteRows = [];
+const rowExampleRows = [];
+let passedByteExamples = false;
+let passedRowExamples = false;
+
+after(() => {
+  if (!passedByteExamples || !passedRowExamples) return;
+  const rows = [...byteRows, ...rowExampleRows];
+  checkResultRows(PRODUCER, rows);
+  if (run !== null) {
+    writeResultFile({
+      formatVersion: RESULT_FILE_VERSION,
+      producer: PRODUCER,
+      group: 'directory',
+      source: 'installed-package',
+      manifestSha256: sharedManifest().examplesSha256,
+      contractSha256: run.contractSha256,
+      artifacts: run.artifacts,
+      rows,
+    });
+  }
+});
+
+test('every shared byte example gets its agreed answer from a listings page and a Listing detail', async () => {
+  const candidates = sharedExamples('bytes.raw').filter(
+    (item) => item.input.nonBytesKind === undefined && item.input.options === undefined,
+  );
+  let nextBytes = Buffer.alloc(0);
+  const directory = createDirectoryClient({
+    origin: DIRECTORY,
+    maxBytes: ONE_MIB,
+    detailMaxBytes: ONE_MIB,
+    fetchImpl: async () => new Response(nextBytes, { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+
+  for (const item of candidates) {
+    const bytes = rawBytesOf(item);
+    nextBytes = bytes;
+    if (item.expected === 'refused') {
+      const detailErr = await refusedError(directory.getListingDetail(coordinates));
+      const pageErr = await refusedError(directory.search({ limit: 20 }));
+      assert.equal(detailErr.kind, 'invalid', `detail/${item.id}`);
+      assert.equal(pageErr.kind, 'invalid', `page/${item.id}`);
+      if (item.id === 'bytes.raw/one-byte-over-1mib') {
+        assert.equal(detailErr.code, 'response_byte_limit', `detail/${item.id}`);
+        assert.equal(pageErr.code, 'response_byte_limit', `page/${item.id}`);
+      } else {
+        assert.ok(detailErr.cause instanceof RawJsonAdmissionError, `detail/${item.id}: expected RawJsonAdmissionError`);
+        assert.ok(pageErr.cause instanceof RawJsonAdmissionError, `page/${item.id}: expected RawJsonAdmissionError`);
+      }
+      byteRows.push(resultRow(item, 'refused', { cause: 'invalid' }));
+    } else {
+      const pageErr = await refusedError(directory.search({ limit: 20 }));
+      assert.equal(pageErr.kind, 'invalid', `page/${item.id}`);
+      assert.equal(pageErr.message, 'directory listings response is malformed', `page/${item.id}`);
+      if (isJsonObjectBytes(bytes)) {
+        const value = await directory.getListingDetail(coordinates);
+        const digest = sha256Hex(canonicalize(value));
+        assert.equal(digest, item.want.canonicalSha256, `detail/${item.id}`);
+        byteRows.push(resultRow(item, 'accepted', { canonicalSha256: digest }));
+      } else {
+        const detailErr = await refusedError(directory.getListingDetail(coordinates));
+        assert.equal(detailErr.kind, 'invalid', `detail/${item.id}`);
+        assert.equal(detailErr.message, 'directory listing detail is malformed', `detail/${item.id}`);
+      }
+    }
+  }
+
+  nextBytes = Buffer.alloc(ONE_MIB + 1, 0x20);
+  const detailSpaceErr = await refusedError(directory.getListingDetail(coordinates));
+  const pageSpaceErr = await refusedError(directory.search({ limit: 20 }));
+  assert.equal(detailSpaceErr.kind, 'invalid');
+  assert.equal(detailSpaceErr.code, 'response_byte_limit');
+  assert.equal(pageSpaceErr.kind, 'invalid');
+  assert.equal(pageSpaceErr.code, 'response_byte_limit');
+
+  checkResultRows(PRODUCER, byteRows);
+  passedByteExamples = true;
+});
+
 const firstFiveChecks = (result) => result.checks.slice(0, 5);
 const failedCheckNames = (result) => result.checks.filter((c) => !c.ok).map((c) => c.name);
 
@@ -173,6 +300,48 @@ test('a row that names a source of trust is refused and the name is not repeated
     assert.equal(roErr.reason, 'listing_directory_unavailable', item.title);
     assertErrorHidesName(roErr, item.found, `readOnly/${item.title}`);
   }
+
+  const activeExample = sharedExample('directory.row/active-valid');
+  const rejectedExample = sharedExample('directory.row/authority-member-rejected');
+  const activeCoords = {
+    listingId: activeExample.input.row.listingId,
+    version: activeExample.input.row.version,
+    seller: activeExample.input.row.seller.primaryClaim,
+  };
+  const rejectedCoords = {
+    listingId: rejectedExample.input.row.listingId,
+    version: rejectedExample.input.row.version,
+    seller: rejectedExample.input.row.seller.primaryClaim,
+  };
+
+  assert.equal(activeExample.expected, 'accepted');
+  const activeSummary = await createWorld({ pageBody: { listings: [activeExample.input.row] } }).directory.findSummary(activeCoords);
+  assert.ok(activeSummary !== null);
+  assert.equal(activeSummary.listingId, activeCoords.listingId);
+  rowExampleRows.push(resultRow(activeExample, 'accepted'));
+
+  assert.equal(rejectedExample.expected, 'refused');
+  const rejectedErr = await refusedError(
+    createWorld({ pageBody: { listings: [rejectedExample.input.row] } }).directory.findSummary(rejectedCoords),
+  );
+  assert.equal(rejectedErr.kind, 'invalid');
+  assert.equal(rejectedErr.code, 'directory_row_malformed');
+  assert.equal(rejectedErr.member, 'authority-member');
+  assertErrorHidesName(rejectedErr, 'trustedNode', 'findSummary/directory.row/authority-member-rejected');
+  for (const variant of rejectedExample.input.variants ?? []) {
+    const [variantName] = Object.keys(variant);
+    const variantErr = await refusedError(
+      createWorld({ pageBody: { listings: [{ ...activeExample.input.row, ...variant }] } }).directory.findSummary(activeCoords),
+    );
+    assert.equal(variantErr.kind, 'invalid', variantName);
+    assert.equal(variantErr.code, 'directory_row_malformed', variantName);
+    assert.equal(variantErr.member, 'authority-member', variantName);
+    assertErrorHidesName(variantErr, variantName, `findSummary/variant/${variantName}`);
+  }
+  rowExampleRows.push(resultRow(rejectedExample, 'refused', { cause: 'invalid' }));
+
+  checkResultRows(PRODUCER, rowExampleRows);
+  passedRowExamples = true;
 });
 
 test('a page that names a source of trust beside its rows is refused whole', async () => {
@@ -482,4 +651,174 @@ test('existing page check order, exact words and default byte limits stay unchan
   const detailLimitErr = await refusedError(dirPage(overDetail).getListingDetail(coordinates));
   assert.equal(detailLimitErr.kind, 'invalid');
   assert.equal(detailLimitErr.code, 'response_byte_limit');
+});
+
+test('a Listing detail has no check of trust-source member names', async () => {
+  const detailWithTopName = { ...listing, trustRoot: 'TEST' };
+  const topWorld = createWorld({ detail: detailWithTopName });
+  const topRead = await topWorld.directory.getListingDetail(coordinates);
+  assert.equal(topRead.trustRoot, 'TEST');
+
+  const verified = await topWorld.verifier.verify(coordinates);
+  assert.equal(verified.transactable, false);
+  const failed = failedCheckNames(verified);
+  assert.equal(failed.includes('directory-detail-hash-matches-summary'), true);
+  assert.equal(failed.includes('chain-readback-equals-directory-detail'), true);
+  assert.deepEqual({ price: verified.price, payee: verified.payee, validity: verified.validity }, { price: null, payee: null, validity: null });
+
+  const detailWithNestedName = { ...listing, extra: { trusted_node: 'TEST' } };
+  const nestedRead = await createWorld({ detail: detailWithNestedName }).directory.getListingDetail(coordinates);
+  assert.deepEqual(nestedRead.extra, { trusted_node: 'TEST' });
+});
+
+function expectedDigestOf(item) {
+  const want = item.want;
+  if (!want || typeof want !== 'object' || Array.isArray(want)) return null;
+  if (typeof want.canonicalSha256 === 'string' && HEX64.test(want.canonicalSha256)) return want.canonicalSha256;
+  if (typeof want.canonicalUtf8Hex === 'string' && HEX_EVEN.test(want.canonicalUtf8Hex)) {
+    return createHash('sha256').update(Buffer.from(want.canonicalUtf8Hex, 'hex')).digest('hex');
+  }
+  if (typeof want.signedBytesHex === 'string' && HEX_EVEN.test(want.signedBytesHex)) {
+    return createHash('sha256').update(Buffer.from(want.signedBytesHex, 'hex')).digest('hex');
+  }
+  if (typeof want.recordHash === 'string' && HEX64.test(want.recordHash)) return want.recordHash;
+  return null;
+}
+
+function buildValidProducerRow(producer, item) {
+  const digest = exampleHash(item);
+  if (OFF_SET.has(item.id)) {
+    return { consumer: producer, caseId: item.id, exampleSha256: digest, outcome: 'unsupported', cause: UNSUPPORTED_CAUSE, canonicalSha256: null, calls: [] };
+  }
+  if (item.expected === 'refused') {
+    return { consumer: producer, caseId: item.id, exampleSha256: digest, outcome: 'refused', cause: item.cause ?? 'invalid', canonicalSha256: null, calls: [] };
+  }
+  return {
+    consumer: producer,
+    caseId: item.id,
+    exampleSha256: digest,
+    outcome: 'accepted',
+    cause: null,
+    canonicalSha256: Object.hasOwn(NO_CANONICAL_OUTPUT_CASES, item.id) ? null : expectedDigestOf(item),
+    calls: [],
+  };
+}
+
+function buildSettledResultSet() {
+  const allExamples = Object.keys(sharedRules()).flatMap((rule) => sharedExamples(rule));
+  const byId = new Map(allExamples.map((item) => [item.id, item]));
+  const coverage = buildCoverageMap(allExamples);
+  const byProducer = new Map(ALL_PRODUCERS.map((p) => [p, []]));
+  for (const [id, producers] of Object.entries(coverage)) {
+    for (const p of producers) byProducer.get(p).push(id);
+  }
+  return ALL_PRODUCERS.map((producer) => {
+    const spec = PRODUCER_SPEC[producer];
+    const ids = [...byProducer.get(producer)].sort();
+    const artifacts = spec.source === 'external-repo'
+      ? { directoryCommit: PINNED_DIRECTORY_COMMIT }
+      : { [`package:${producer}`]: createHash('sha256').update(producer, 'utf8').digest('hex') };
+    return {
+      formatVersion: RESULT_FILE_VERSION,
+      producer,
+      group: spec.group,
+      source: spec.source,
+      manifestSha256: PINNED_MANIFEST_SHA256,
+      contractSha256: spec.source === 'external-repo' ? null : PINNED_CONTRACT_SHA256,
+      artifacts,
+      rows: ids.map((id) => buildValidProducerRow(producer, byId.get(id))),
+    };
+  });
+}
+
+const cloneSet = (files) => structuredClone(files);
+const getProducerFile = (files, producer) => files.find((file) => file.producer === producer);
+const hasCode = (report, code, producer) => report.problems.some((p) => p.code === code && (producer === undefined || p.producer === producer));
+
+test('a result in the older form is refused', () => {
+  const settled = buildSettledResultSet();
+  checkResultRows('directory-client', getProducerFile(settled, 'directory-client').rows);
+  checkResultRows('directory', getProducerFile(settled, 'directory').rows);
+
+  const validReport = compareConsumerResults(settled);
+  assert.equal(validReport.ok, true);
+  assert.deepEqual(validReport.problems, []);
+
+  // 1. Older file: directoryCommit at top level, no artifacts, rows with ok.
+  const olderFileSet = cloneSet(settled);
+  const olderDir = getProducerFile(olderFileSet, 'directory');
+  olderDir.directoryCommit = PINNED_DIRECTORY_COMMIT;
+  delete olderDir.artifacts;
+  olderDir.rows = olderDir.rows.map((r) => ({ caseId: r.caseId, exampleSha256: r.exampleSha256, ok: r.outcome === 'accepted' }));
+  const olderFileReport = compareConsumerResults(olderFileSet);
+  assert.equal(olderFileReport.ok, false);
+  assert.equal(hasCode(olderFileReport, 'CROSS-FILE-INVALID', 'directory'), true);
+
+  // 2. Settled file with directoryCommit at the top level as well.
+  const extraTopCommitSet = cloneSet(settled);
+  getProducerFile(extraTopCommitSet, 'directory').directoryCommit = PINNED_DIRECTORY_COMMIT;
+  const extraTopCommitReport = compareConsumerResults(extraTopCommitSet);
+  assert.equal(extraTopCommitReport.ok, false);
+  assert.equal(hasCode(extraTopCommitReport, 'CROSS-FILE-INVALID', 'directory'), true);
+
+  // 3. Settled directory file without artifacts.directoryCommit.
+  const missingArtifactCommitSet = cloneSet(settled);
+  delete getProducerFile(missingArtifactCommitSet, 'directory').artifacts.directoryCommit;
+  const missingArtifactCommitReport = compareConsumerResults(missingArtifactCommitSet);
+  assert.equal(missingArtifactCommitReport.ok, false);
+  assert.equal(hasCode(missingArtifactCommitReport, 'CROSS-FILE-INVALID', 'directory'), true);
+
+  // 4. An older row replacing a settled row.
+  const olderRowSet = cloneSet(settled);
+  const olderRowDir = getProducerFile(olderRowSet, 'directory');
+  const firstOlder = olderRowDir.rows[0];
+  olderRowDir.rows[0] = { caseId: firstOlder.caseId, exampleSha256: firstOlder.exampleSha256, ok: false };
+  const olderRowReport = compareConsumerResults(olderRowSet);
+  assert.equal(olderRowReport.ok, false);
+  assert.equal(hasCode(olderRowReport, 'CROSS-ROW-INVALID', 'directory'), true);
+  assert.throws(() => checkResultRows('directory', olderRowDir.rows), /CROSS-ROW-INVALID/);
+
+  // 5. A settled row with ok added as well.
+  const rowWithOkSet = cloneSet(settled);
+  const rowWithOkDir = getProducerFile(rowWithOkSet, 'directory');
+  rowWithOkDir.rows[0] = { ...rowWithOkDir.rows[0], ok: false };
+  const rowWithOkReport = compareConsumerResults(rowWithOkSet);
+  assert.equal(rowWithOkReport.ok, false);
+  assert.equal(hasCode(rowWithOkReport, 'CROSS-ROW-INVALID', 'directory'), true);
+  assert.throws(() => checkResultRows('directory', rowWithOkDir.rows), /CROSS-ROW-INVALID/);
+
+  // 6. A settled row named peer-names-trust-source.
+  const shortNameSet = cloneSet(settled);
+  const shortNameDir = getProducerFile(shortNameSet, 'directory');
+  shortNameDir.rows.push({
+    consumer: 'directory',
+    caseId: 'peer-names-trust-source',
+    exampleSha256: '0'.repeat(64),
+    outcome: 'refused',
+    cause: 'invalid',
+    canonicalSha256: null,
+    calls: [],
+  });
+  const shortNameReport = compareConsumerResults(shortNameSet);
+  assert.equal(shortNameReport.ok, false);
+  assert.equal(hasCode(shortNameReport, 'CROSS-ROW-UNKNOWN-CASE', 'directory'), true);
+
+  // 7. A settled row with unsupported for a refused example.
+  const refusedAsUnsupportedSet = cloneSet(settled);
+  const refusedAsUnsupportedDir = getProducerFile(refusedAsUnsupportedSet, 'directory');
+  const refusedIdx = refusedAsUnsupportedDir.rows.findIndex((r) => r.outcome === 'refused');
+  assert.ok(refusedIdx >= 0);
+  const targetCaseId = refusedAsUnsupportedDir.rows[refusedIdx].caseId;
+  refusedAsUnsupportedDir.rows[refusedIdx] = {
+    ...refusedAsUnsupportedDir.rows[refusedIdx],
+    outcome: 'unsupported',
+    cause: UNSUPPORTED_CAUSE,
+    canonicalSha256: null,
+  };
+  const refusedAsUnsupportedReport = compareConsumerResults(refusedAsUnsupportedSet);
+  assert.equal(refusedAsUnsupportedReport.ok, false);
+  assert.equal(
+    refusedAsUnsupportedReport.problems.some((p) => p.code === 'CROSS-ORACLE-MISMATCH' && p.producer === 'directory' && p.caseId === targetCaseId),
+    true,
+  );
 });
