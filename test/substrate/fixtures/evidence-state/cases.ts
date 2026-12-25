@@ -1998,9 +1998,8 @@ const stateCases: EvidenceStateCase[] = [
     kind: "walk",
     what: "Raw validator list contains two rows with the same identity key",
     change: "append duplicate of validator 0 row to validator list and update validator_set_hash",
-    expected: null,
-    openNote: "Open: neither refusal row 15 nor the signature rules specify whether duplicate identity rows in a raw validator list are rejected as input-malformed or deduplicated.",
-    source: "review note: duplicate member publicKey; refusal row 15 leaves duplicate identity unspecified",
+    expected: { verdict: "invalid", reason: "input-malformed" },
+    source: "decision: duplicate identity rows in a raw validator list are refused as input-malformed",
     build: () => {
       const validators = makeValidators(4);
       const baseline = buildSignedChain({ validators, blockCount: 6 });

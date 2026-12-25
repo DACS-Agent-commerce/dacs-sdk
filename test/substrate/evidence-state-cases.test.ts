@@ -353,8 +353,7 @@ function assertSingleMutation(row: EvidenceStateCase, built: BuiltCase): void {
         const dupId = built.extraChecks!.duplicateIdentity as string;
         const occurrences = lists[0]!.filter((r) => r.identity === dupId).length;
         expect(occurrences).toBe(2);
-        expect(row.expected).toBeNull();
-        expect(row.openNote).toBeTruthy();
+        expect(row.expected).toEqual({ verdict: "invalid", reason: "input-malformed" });
         assertValidChainWithNodeCrypto({ ...built.baseline, blocks, validatorLists: lists });
       } else {
         throw new Error(`Unhandled walk mutation: ${row.name}`);
@@ -538,7 +537,7 @@ describe("evidence state case table and fixture builder", () => {
     const storedNames = Object.keys(vectorFile.vectors).sort();
     const tableVectorNames = STORED_VECTOR_SPECS.map((s) => s.vectorName).sort();
     expect(tableVectorNames).toEqual(storedNames);
-    expect(OPEN_EVIDENCE_STATE_CASES.map((c) => c.name)).toEqual(["review-raw-duplicate-validator-key"]);
+    expect(OPEN_EVIDENCE_STATE_CASES.map((c) => c.name)).toEqual([]);
 
     const groups = new Set(EVIDENCE_STATE_CASES.map((c) => c.group));
     for (let n = 2; n <= 34; n += 1) {
