@@ -4,6 +4,7 @@ import { createContext, runInContext } from "node:vm";
 import { build } from "vite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
 import {
   EVIDENCE_HARD_LIMITS,
   STATE_COMMIT_OFFSET_BLOCKS,
@@ -27,6 +28,8 @@ import type { KnownBlock } from "../../src/substrate/evidence/start.js";
 import {
   FIXTURE_BASE_HEIGHT,
   FIXTURE_PROFILE_REVISION,
+  FIXTURE_TX_A,
+  FIXTURE_TX_B,
   buildSignedChain,
   makeValidators,
   precommitMessage,
@@ -213,7 +216,8 @@ describe("evidence state verification", () => {
     const lib = context.DacsEvidence as {
       verifyStorageEntry: (entry: unknown, options: unknown) => { status: string };
       verifyStateEvidence: (input: unknown, raw: unknown, trust: unknown) => Promise<{ verdict: string }>;
-    };
+    } & Pick<typeof import("../../src/substrate/evidence/index.js"),
+      "expectedOwnWrite" | "expectedPeerWrite" | "provenOtherRecord" | "whatWriteDid">;
     const inVm = <T>(value: T): T => runInContext(`JSON.parse(${JSON.stringify(JSON.stringify(value))})`, context) as T;
 
     expect(chunk.code).not.toMatch(/\bBuffer\.from\b|\bBuffer\.alloc\b|\bBuffer\.concat\b|\bBuffer\.byteLength\b/);
@@ -240,11 +244,15 @@ describe("evidence state verification", () => {
     const stateInput = structuredClone(chain.input);
     (stateInput.expect as { expectedOwner: string }).expectedOwner = didOwner;
     // Rebuild inside the VM context so objects and Uint8Array belong to that realm.
-    const vmInput = inVm(stateInput);
-    if (vmInput.packet.value.status === "present" && stateInput.packet.value.status === "present") {
-      context.__valueBytes = [...stateInput.packet.value.cells[0]!.valueBytes!];
-      (vmInput.packet.value.cells[0] as { valueBytes?: Uint8Array }).valueBytes = runInContext("new Uint8Array(__valueBytes)", context) as Uint8Array;
-    }
+    const inputInVm = (input: typeof chain.input): typeof chain.input => {
+      const built = inVm(input);
+      if (built.packet.value.status === "present" && input.packet.value.status === "present") {
+        context.__valueBytes = [...input.packet.value.cells[0]!.valueBytes!];
+        (built.packet.value.cells[0] as { valueBytes?: Uint8Array }).valueBytes = runInContext("new Uint8Array(__valueBytes)", context) as Uint8Array;
+      }
+      return built;
+    };
+    const vmInput = inputInVm(stateInput);
     const stateResult = await lib.verifyStateEvidence(vmInput, inVm(chain.raw), inVm(chain.trust));
     expect(stateResult).toMatchObject({ verdict: "present" });
 
@@ -256,6 +264,45 @@ describe("evidence state verification", () => {
     }
     const badStateResult = await lib.verifyStateEvidence(vmInput, inVm(badRaw), inVm(chain.trust));
     expect(badStateResult).toMatchObject({ verdict: "invalid", reason: "evidence-contradictory" });
+
+    // What one write did, from the same bundle: the stored record names FIXTURE_TX_A.
+    const item = chain.tree.items[0]!;
+    const height = FIXTURE_BASE_HEIGHT + 2;
+    const evidenceWith = (transaction: string) => {
+      const listing = buildSignedChain({
+        validators: chain.validators,
+        owner: chain.owner,
+        tree: chain.tree,
+        transactionsFor: (_index, at) => (at === height ? [transaction] : []),
+      });
+      return { input: inputInVm(listing.input), raw: inVm(listing.raw), trust: inVm(listing.trust) };
+    };
+    const row = {
+      hash: FIXTURE_TX_A,
+      status: "confirmed",
+      blockNumber: height,
+      content: { type: "storageProgram", from: chain.owner, to: item.storageAddress, amount: 0, nonce: 7, timestamp: 1 },
+    };
+    const terms = inVm({ chain: chain.trust.chain, kind: "vet-receipt" as const });
+    const answers = inVm({
+      status: { state: "included", blockNumber: height }, row, finalResultFrom: "not-active" as const,
+    });
+    const own = lib.expectedOwnWrite(inVm({
+      writeId: "write-1", generation: 1, kind: "immutable", operation: "create", stage: "broadcast-intent",
+      logicalName: item.logicalAddress, programName: item.record.programName, owner: chain.owner,
+      nativeAddress: item.storageAddress, valueHash: item.record.dataHash, nonce: 7, txRef: FIXTURE_TX_A,
+      signedTransactionHash: demosSignedTransactionProofHash(row), updatedAt: 1,
+    }), terms)!;
+    const { cells } = vmInput.packet.value as Extract<typeof vmInput.packet.value, { status: "present" }>;
+    const peer = lib.expectedPeerWrite(
+      inVm({ writer: chain.owner, logicalAddress: item.logicalAddress, record: item.value }), cells[0]!, inVm(row), terms,
+    )!;
+    for (const write of [own, peer]) {
+      expect(await lib.whatWriteDid(write, answers, evidenceWith(FIXTURE_TX_A))).toMatchObject({ did: "stored", block: height });
+      expect(await lib.provenOtherRecord(write, evidenceWith(FIXTURE_TX_A))).toBe(false);
+    }
+    const lost = { ...own, transactionHash: FIXTURE_TX_B, contentHash: sha256Hex("other content") };
+    expect(await lib.provenOtherRecord(lost, evidenceWith(FIXTURE_TX_B))).toBe(true);
   });
 
   it("refuses every question when the profile revision is null and refuses account-identity reads", async () => {

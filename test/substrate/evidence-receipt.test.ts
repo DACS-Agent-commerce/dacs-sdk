@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { logicalToStorageProgramName } from "../../src/canonical/addressing.js";
 import { sha256Hex } from "../../src/canonical/hash.js";
 import { canonicalize } from "../../src/canonical/jcs.js";
+import * as DemosAdapterModule from "../../src/substrate/DemosAdapter.js";
+import * as demosNodeAnswers from "../../src/substrate/demosNodeAnswers.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
 import type { DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
 import type {
@@ -1313,6 +1315,12 @@ describe("write receipt evaluation (finish)", () => {
       block: 74933,
       reason: "receipt-not-final",
     });
+  });
+
+  it("shares the readers of the node's answers with the adapter", () => {
+    for (const name of ["demosNonNegativeInteger", "demosRowAnswer", "demosStatusAnswer"] as const) {
+      expect(DemosAdapterModule[name]).toBe(demosNodeAnswers[name]);
+    }
   });
 
   it("never says stored with the product defaults", async () => {

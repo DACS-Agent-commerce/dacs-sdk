@@ -4,11 +4,7 @@ import { canonicalize } from "../../canonical/jcs.js";
 import { deepFreeze } from "../../internal/deepFreeze.js";
 import { isRecord } from "../../internal/isRecord.js";
 import { normalizeAnchorOwner } from "../anchorResolution.js";
-import {
-  demosNonNegativeInteger,
-  demosRowAnswer,
-  demosStatusAnswer,
-} from "../DemosAdapter.js";
+import { demosNonNegativeInteger, demosRowAnswer, demosStatusAnswer } from "../demosNodeAnswers.js";
 import { demosSignedTransactionProofHash } from "../demosWriteEvidence.js";
 import type { DemosWriteJournalRecord } from "../demosWriteJournal.js";
 import type { ExpectedDemosChainIdentity } from "../SubstrateAdapter.js";
