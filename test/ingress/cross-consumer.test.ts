@@ -279,7 +279,19 @@ describe("cross-consumer result comparator", () => {
     expect(fullReport.problems).toEqual([]);
     expect(fullReport.producers.directory?.source).toBe("external-repo");
     expect(fullReport.producers.directory?.artifacts.directoryCommit).toBe(PINNED_DIRECTORY_COMMIT);
+    for (const file of fullFiles) {
+      expect(fullReport.producers[file.producer]?.artifacts).toEqual(file.artifacts);
+    }
     expect(fullReport.counts.unsupported).toBe(25);
+
+    const sharedPkgFiles = cloneFiles(fullFiles);
+    const sharedDigest = "1".repeat(64);
+    (findFile(sharedPkgFiles, "sdk-wire") as { artifacts: Record<string, string> }).artifacts = { "@kynesyslabs/dacs": sharedDigest };
+    (findFile(sharedPkgFiles, "sdk-client") as { artifacts: Record<string, string> }).artifacts = { "@kynesyslabs/dacs": sharedDigest };
+    const sharedPkgReport = compareConsumerResults(sharedPkgFiles);
+    expect(sharedPkgReport.ok).toBe(true);
+    expect(sharedPkgReport.producers["sdk-wire"]?.artifacts["@kynesyslabs/dacs"]).toBe(sharedDigest);
+    expect(sharedPkgReport.producers["sdk-client"]?.artifacts["@kynesyslabs/dacs"]).toBe(sharedDigest);
 
     for (const id of ["sign.two-part/session-binding", "sign.two-part/auto-accept-instance"]) {
       const ex = examples.find((e) => e.id === id);
@@ -656,6 +668,40 @@ describe("cross-consumer result comparator", () => {
           return files;
         },
         check: (problems) => expect(hasProblem(problems, "CROSS-EXAMPLE-HASH-MISMATCH", "sdk-wire", "bytes.raw/unknown-and-proto-kept")).toBe(true),
+      },
+      {
+        name: "two different builds of the same package name across producers",
+        run: (files) => {
+          (findFile(files, "sdk-client") as { artifacts: Record<string, string> }).artifacts = { "@kynesyslabs/dacs": "1".repeat(64) };
+          (findFile(files, "sdk-wire") as { artifacts: Record<string, string> }).artifacts = { "@kynesyslabs/dacs": "2".repeat(64) };
+          return files;
+        },
+        check: (problems, report) => {
+          expect(hasProblem(problems, "CROSS-ARTIFACT-MISMATCH", "sdk-wire", null)).toBe(true);
+          expect(report.producers["sdk-client"]?.artifacts["@kynesyslabs/dacs"]).toBe("1".repeat(64));
+          expect(report.producers["sdk-wire"]?.artifacts["@kynesyslabs/dacs"]).toBe("2".repeat(64));
+        },
+      },
+      {
+        name: "two different builds under same secret package name do not echo it",
+        run: (files) => {
+          (findFile(files, "sdk-client") as { artifacts: Record<string, string> }).artifacts = { [SECRET_MARKER]: "1".repeat(64) };
+          (findFile(files, "sdk-wire") as { artifacts: Record<string, string> }).artifacts = { [SECRET_MARKER]: "2".repeat(64) };
+          return files;
+        },
+        check: (problems) => {
+          expect(hasProblem(problems, "CROSS-ARTIFACT-MISMATCH", "sdk-wire", null)).toBe(true);
+          expect(JSON.stringify(problems)).not.toContain(SECRET_MARKER);
+        },
+      },
+      {
+        name: "two different builds under one producer name",
+        run: (files) => {
+          const dup = structuredClone(findFile(files, "sdk-wire")) as { artifacts: Record<string, string> };
+          dup.artifacts = { "@kynesyslabs/dacs": "3".repeat(64) };
+          return [...files, dup];
+        },
+        check: (problems) => expect(hasProblem(problems, "CROSS-PRODUCER-DUPLICATE", "sdk-wire", null)).toBe(true),
       },
     ];
 

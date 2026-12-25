@@ -514,6 +514,15 @@ function compareWithMode(files, mode) {
   for (const producer of requiredProducers) {
     if (!validFiles.has(producer)) problems.push(problem("CROSS-PRODUCER-MISSING", producer, null, "required producer file is missing"));
   }
+  const artifactDigests = new Map();
+  for (const producer of [...validFiles.keys()].sort()) {
+    const file = validFiles.get(producer);
+    for (const [name, digest] of Object.entries(file.artifacts)) {
+      const seen = artifactDigests.get(name);
+      if (seen === undefined) artifactDigests.set(name, digest);
+      else if (seen !== digest) problems.push(problem("CROSS-ARTIFACT-MISMATCH", producer, null, "artifact digest differs across producers for the same package name"));
+    }
+  }
   const rowsByCase = new Map();
   const producerSummaries = {};
   for (const producer of [...validFiles.keys()].sort()) {
