@@ -131,9 +131,14 @@ export function readLedger(dir: string): LedgerRead {
 }
 
 function matchesCaseTitle(title: string, caseId: string): boolean {
+  const normalized = title.trim().toLowerCase();
   const alias = REPORT_TITLE_ALIASES[caseId];
-  if (alias !== undefined && title === alias) return true;
-  return title === caseId || title.startsWith(`${caseId} `) || title.startsWith(`${caseId}:`) || title.startsWith(`${caseId} —`);
+  if (alias !== undefined && normalized === alias.trim().toLowerCase()) return true;
+  const id = caseId.toLowerCase();
+  if (normalized === id) return true;
+  if (!normalized.startsWith(id)) return false;
+  const next = normalized[id.length]!;
+  return next === ":" || next === "—" || /\s/.test(next);
 }
 
 /** Reason recorded when more than one report row matches a case without any failing row. */

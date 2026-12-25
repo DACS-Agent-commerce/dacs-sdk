@@ -17,9 +17,14 @@ function reportTitleOf(entry: Case, aliases: Readonly<Record<string, string>> = 
 }
 
 function titleMatchesCase(title: string, caseId: string, aliases: Readonly<Record<string, string>>): boolean {
+  const normalized = title.trim().toLowerCase();
   const alias = aliases[caseId];
-  if (alias !== undefined && title === alias) return true;
-  return title === caseId || title.startsWith(`${caseId} `) || title.startsWith(`${caseId}:`) || title.startsWith(`${caseId} —`);
+  if (alias !== undefined && normalized === alias.trim().toLowerCase()) return true;
+  const id = caseId.toLowerCase();
+  if (normalized === id) return true;
+  if (!normalized.startsWith(id)) return false;
+  const next = normalized[id.length]!;
+  return next === ":" || next === "—" || /\s/.test(next);
 }
 
 function findFilelessTitleCollisions(
@@ -415,6 +420,36 @@ describe("acceptance ledger", () => {
       expect(runFromReport(ctx, entry, twiceSkippedRows).judged, `twice-skipped:${entry.id}`).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
       expect(runFromReport(ctx, entry, twiceFailedRows).judged, `twice-failed:${entry.id}`).toEqual({ result: "failed", why: "test failed" });
       expect(runFromReport(ctx, entry, []).judged, `none:${entry.id}`).toEqual({ result: "unknown", why: "not reported" });
+    }
+  });
+
+  it("matches case and whitespace title variants alongside a passing row over every catalog case", () => {
+    const ctx = { catalog: REAL_CATALOG, build: BUILD, host: "node 22", by: "case-list", kind: "fixture" as const, standIns: [] };
+    const variants: readonly { readonly name: string; readonly makeTitle: (entry: Case) => string }[] = [
+      { name: "upper", makeTitle: (entry) => reportTitleOf(entry).toUpperCase() },
+      { name: "spaces", makeTitle: (entry) => ` ${reportTitleOf(entry)} ` },
+      { name: "outer-tabs", makeTitle: (entry) => `\t${reportTitleOf(entry)}\n` },
+      { name: "tab-suffix", makeTitle: (entry) => `${entry.id}\tdetail` },
+    ];
+    for (const variant of variants) {
+      const passedRows: TestReportRow[] = REAL_CATALOG.cases.flatMap((entry) => [
+        { file: entry.file ?? "first-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+        { file: entry.file ?? "second-report.test.ts", title: variant.makeTitle(entry), outcome: "passed" },
+      ]);
+      const failedRows: TestReportRow[] = REAL_CATALOG.cases.flatMap((entry) => [
+        { file: entry.file ?? "first-report.test.ts", title: reportTitleOf(entry), outcome: "passed" },
+        { file: entry.file ?? "second-report.test.ts", title: variant.makeTitle(entry), outcome: "failed" },
+      ]);
+      for (const entry of REAL_CATALOG.cases) {
+        expect(
+          runFromReport(ctx, entry, passedRows).judged,
+          `${variant.name}-passed:${entry.id}`,
+        ).toEqual({ result: "unknown", why: DUPLICATE_REPORT_ROW_WHY });
+        expect(
+          runFromReport(ctx, entry, failedRows).judged,
+          `${variant.name}-failed:${entry.id}`,
+        ).toEqual({ result: "failed", why: "test failed" });
+      }
     }
   });
 
