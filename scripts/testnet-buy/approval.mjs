@@ -150,7 +150,9 @@ async function paidStep(work) {
  * content is not amount-checked. The path selects one session view, previews at `feeCeilingOs`, or at `ceilingOs`
  * when no `feeCeilingOs` member is passed, shows its canonical bytes with approval.promptExact, authorizes that exact
  * content into a one-use permit on the same view, and sends once with `{ paidApproval: permit }` inside an effect pass on the owner's fence, which is released on every
- * outcome. The pass refreshes the TP-1 binding, stops on approval.stopped and has a deadline `now() + 10_000`.
+ * outcome. The pass refreshes the TP-1 binding, stops on approval.stopped and has a deadline `now() + 10_000`. An optional
+ * `approval.synchronousChecks` array gives the pass its synchronous checks: each runs in the same turn as the signature and as
+ * each later request, gets `{ phase }`, and must throw to refuse.
  *
  * Each refusal resolves `{ success: false, data: null, error: { code, message } }`: paid_approval_unavailable when an
  * input is missing or invalid (no view is made), paid_amount_mismatch, user_rejected for a declined prompt, and the
@@ -176,7 +178,7 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     const fence = fenced.value;
     try {
       const pass = await paidStep(() => session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
-        finalStop: approval.stopped, synchronousChecks: [], feeCeilingOs, context: passContext() }));
+        finalStop: approval.stopped, synchronousChecks: approval.synchronousChecks === undefined ? [] : approval.synchronousChecks, feeCeilingOs, context: passContext() }));
       if (pass.refused) return pass.refused;
       return await session.runInEffectPass(pass.value, () => view.request(request, { paidApproval: permit }));
     } finally {
