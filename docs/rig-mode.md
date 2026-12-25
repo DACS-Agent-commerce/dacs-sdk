@@ -20,11 +20,11 @@ The wallet parts keep the network they were made for and refuse under any other:
 - Directly before each signature and each send they check the profile again, and that the node still reports its chain and signature domain. A signature covers `demos-tx:v1:<signatureChainId>:<hash>`.
 - `withRigProfile` waits until every write or send that was started inside it has ended, also when the caller did not await it. The scope closes when `run` settles: a write or send started after that is refused, and one that is still under way is refused at its next step. If the stage of a send was saved by then, its wallet stays held although nothing was sent. Await every send inside `run`.
 - Saved records carry the network's stamp. A record of another network is refused, and so is a record without a stamp.
-- A file-backed purchase store is refused under a profile, with `purchase_store_profile_mismatch`.
+- A purchase database is stamped with `stampSqlitePurchaseDatabase` before its first purchase, in a table of its own.
 - Under `withRigRecovery` journals open read-only, and nothing is signed, sent or saved.
 - A node's confirmation may carry an `attrs` field. It is checked and left out of the comparison with the signed bytes, only under a profile.
 
-Core `rails/payDem` and the purchase drivers do not use the rig scope and continue to follow the approved TP-1 pins.
+Core `rails/payDem` does not use the rig scope and continues to follow the approved TP-1 pins.
 
 Nothing enables rig mode by default.
 There is no environment switch, default profile path, hostname rule, or node reply that turns it on.
@@ -127,7 +127,19 @@ When `networkProfile` is absent, the seller stays on the public TP-1 network and
 - Endpoints, identity, and qualification: RPC URLs, seller public origins, directory origins, policy origins, deployment records, and enrollment trust pins follow the active profile instead of the TP-1 pins. Under a rig profile, `getNetworkInfo` accepts replies of up to 320 values (256 values unselected), and node build, commit, dirty-state, or chain-id drift is refused before signing.
 - Signing, sending, and runtime guards: transaction signing binds to the active profile's `signatureChainId` (refusing bare-hash signing, chain id `1`, inactive domain forks, and wrong activation heights), `getAddressNonce` accepts `extra: ""` in addition to `extra: null`, and signing, sending, journal, receipt, and operator-approval boundaries re-check the active network before each action.
 - Network-stamped seller records: the kit data-format marker, listing publication stages, effect history, operation suspensions, operator approval ledger, issuance journal binding and ledger headers, transport store config, durable state envelopes, payment-evidence journal metadata (`network_profile`), party vet store metadata (`network_profile`), testnet admission log, and backup manifest and summary carry the active rig stamp and refuse records from the public network or a different profile without modifying them.
-- The purchase driver does not yet follow the rig profile.
+
+## Purchase driver (scripts/testnet-buy/)
+
+The modules in `scripts/testnet-buy/` follow the active profile of the scope they are called in. The command `scripts/testnet-buy.mjs` opens no such scope and always uses the public testnet.
+
+With a profile, use a seller enrollment file from `make-enrollment.mjs`, a purchase policy whose `origin` is one of the profile's `policyOrigins`, and a `seller.json` whose `networkProfile` names a profile file with the same content.
+
+- A seller whose `seller.json` names another profile or none is refused, and one that reports a public origin outside `sellerOrigins`. Without a profile a seller that names one is refused.
+- The policy file, the purchase database, the wallet journal and the result record carry the profile's stamp. A state directory of another network is refused in both directions.
+- The profile is checked again directly before each signature and each send. When it has ended or another one is active, the key is not used and nothing is sent.
+- The fee ceilings, the spending limit and the approval of each exact request are the same as on the public testnet.
+
+A signed transaction names a block of its network, its reference block. No request and no approval names one, under a profile as without: the Demos SDK reads the node's height while it signs. A keystore wallet then refuses to use its key when that block is too far behind the node, and the node's confirmation must carry the signed block.
 
 ## Running the rig tests
 

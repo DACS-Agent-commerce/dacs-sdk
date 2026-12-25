@@ -6,6 +6,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { activeRig, matchesRigProfile } from '@kynesyslabs/dacs/rig';
 import { START_DRAIN_DEADLINE_MS } from '../../packages/dacs-seller/src/cli/start.mjs';
 
 /** How long the seller gets to report its listener and answer readiness before the run stops: 60 seconds. */
@@ -40,7 +41,15 @@ const realClock = Object.freeze({ now: () => Date.now(), setTimer: setTimeout, c
 // A refusal keeps its real cause and names its code; a settled rejection carries the child's outcome beside it.
 const refusal = (code, message, cause) => Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code });
 
-// The two seller.json fields the driver checks itself, read bounded and without following a link. Only those fields are
+// The seller must run on the buyer's network: its seller.json names the active rig profile, or no profile when none is active.
+function checkNetworkProfile(selected) {
+  if (selected === undefined && !activeRig()) return;
+  let same = false, cause;
+  try { same = selected?.kind === 'rig' && Object.keys(selected).length === 2 && matchesRigProfile(selected.file); } catch (error) { cause = error; }
+  if (!same) throw refusal('seller_config_invalid', 'the seller and buyer must select the same network profile', cause);
+}
+
+// The three seller.json fields the driver checks itself, read bounded and without following a link. Only those fields are
 // parsed; the seller's own reader admits the rest when it starts.
 function readStartupModes(sellerDataDir) {
   const path = join(sellerDataDir, SELLER_CONFIG_FILE);
@@ -66,6 +75,7 @@ function readStartupModes(sellerDataDir) {
   if (approval !== null && typeof approval?.mode !== 'string') throw refusal('seller_config_invalid', 'seller.json names no approval mode');
   if (approval?.mode === MANUAL_APPROVAL) throw refusal('seller_manual_mode_unsupported', 'manual seller approval cannot be answered by the driver');
   if (approval?.mode !== undefined && approval.mode !== POLICY_APPROVAL) throw refusal('seller_config_invalid', 'seller.json names an unknown approval mode');
+  checkNetworkProfile(config?.networkProfile);
 }
 
 // A sleep on the injected clock.
@@ -193,7 +203,8 @@ function watchStartup(stream, state, deadline) {
   });
 }
 
-// The parsed listener and public origin: loopback plain http, and an https origin with no path, query or credentials.
+// The parsed listener and public origin: loopback plain http, and an https origin with no path, query or credentials. Under a rig
+// profile the public origin must be one of its seller origins instead.
 function checkReportedUrls(listening, publicOrigin) {
   let listener;
   try { listener = new URL(listening); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed listening URL', cause); }
@@ -201,7 +212,10 @@ function checkReportedUrls(listening, publicOrigin) {
   if (!LOOPBACK_HOSTS.has(socketHostname(listener))) throw refusal('seller_listener_not_loopback', 'the seller listener is not on loopback');
   let origin;
   try { origin = new URL(publicOrigin); } catch (cause) { throw refusal('seller_output_invalid', 'the seller reported a malformed public origin', cause); }
-  if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
+  const rig = activeRig();
+  if (rig) {
+    if (!rig.sellerOrigins.includes(publicOrigin)) throw refusal('seller_output_invalid', 'the seller public origin is not listed in the rig profile');
+  } else if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search !== '' || origin.hash !== ''
       || origin.username !== '' || origin.password !== '') throw refusal('seller_output_invalid', 'the seller public origin is not a bare https origin');
   return { listener, origin };
 }

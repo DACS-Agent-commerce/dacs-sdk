@@ -4,6 +4,7 @@
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
 import { join } from 'node:path';
+import { activeRig, assertRigWrite, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { OutboundError, PAID_WRITE_FEE_CEILING_OS, canonicalize } from '@kynesyslabs/dacs-client';
 
 /** RUN_DEADLINE_MS is the run's hard stop: 30 minutes after armRunDeadline, the latch stops with reason `deadline`. */
@@ -19,8 +20,9 @@ const POLICY_KEYS = ['use', 'origin', 'purpose', 'challengeTtlMs', 'handoffTtlMs
 const APPROVED_TESTNET_POLICY = Object.freeze({ use: 'live-testnet', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 });
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/;
 const IPV4_MAPPED_IPV6 = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/;
-// Only tuples returned by validatePurchasePolicy are admitted; freezing a copy does not make one.
-const admittedPolicies = new WeakSet();
+// Only tuples returned by validatePurchasePolicy are admitted, each on the network it was checked for (a rig profile's hash, or
+// undefined for the public testnet); freezing a copy does not make one.
+const admittedPolicies = new WeakMap();
 
 const refusal = (Type, code, message, options) => Object.assign(new Type(message, options), { code });
 const policyRefusal = (why, options) => refusal(TypeError, 'purchase_policy_invalid', `purchase policy ${why}`, options);
@@ -142,8 +144,13 @@ const isBlockedIpv6 = (host) => {
   return (first & 0xffc0) === 0xfe80 || (first & 0xfe00) === 0xfc00;
 };
 
-/** Returns why an origin is not bare public HTTPS, or null; shared by policy and directory admission. */
-export function originProblem(origin) {
+/**
+ * Returns why an origin is not bare public HTTPS, or null; shared by policy and directory admission. Under a rig profile an origin
+ * is admitted only when the profile lists it for `role`, `directory` or `policy`.
+ */
+export function originProblem(origin, role = 'directory') {
+  const rig = activeRig();
+  if (rig) return (role === 'policy' ? rig.policyOrigins : rig.directoryOrigins).includes(origin) ? null : 'is not listed for this role in the rig profile';
   if (typeof origin !== 'string' || !URL.canParse(origin)) return 'is not a URL';
   const url = new URL(origin);
   if (url.protocol !== 'https:' || url.origin !== origin) return 'must be a bare HTTPS origin with no credentials, path, query or fragment';
@@ -156,7 +163,8 @@ export function originProblem(origin) {
 /**
  * validatePurchasePolicy(policy) checks a parsed purchase-policy config and returns the frozen tuple
  * `{ use, origin, purpose, challengeTtlMs, handoffTtlMs }`. The config must hold exactly those five fields with the
- * approved testnet values and a public HTTPS origin. Reads no file. Throws TypeError `purchase_policy_invalid`.
+ * approved testnet values and a public HTTPS origin, or one of the active rig profile's policy origins. Reads no file. Throws
+ * TypeError `purchase_policy_invalid`.
  */
 export function validatePurchasePolicy(policy) {
   const prototype = policy !== null && typeof policy === 'object' ? Object.getPrototypeOf(policy) : undefined;
@@ -166,10 +174,10 @@ export function validatePurchasePolicy(policy) {
   for (const [key, value] of Object.entries(APPROVED_TESTNET_POLICY)) {
     if (policy[key] !== value) throw policyRefusal(`${key} must be the approved testnet value`);
   }
-  const problem = originProblem(policy.origin);
+  const problem = originProblem(policy.origin, 'policy');
   if (problem) throw policyRefusal(`origin ${problem}`);
   const tuple = Object.freeze(Object.fromEntries(POLICY_KEYS.map((key) => [key, policy[key]])));
-  admittedPolicies.add(tuple);
+  admittedPolicies.set(tuple, activeRig()?.hash);
   return tuple;
 }
 
@@ -198,15 +206,18 @@ async function compareRetainedPolicy(fsOps, path, bytes) {
  * openPurchasePolicy({ stateDir, mode, policy, fsOps }) keeps or checks the run's policy in `<stateDir>/purchase-policy.json`.
  * `policy` must be a tuple returned by validatePurchasePolicy and `mode` `buy` or `readback`; otherwise it refuses before
  * any file call. On `buy` it creates the file exclusively with mode 0600 and syncs the file and the directory; on
- * `readback` it opens the file without following links and requires the same canonical bytes. `fsOps` is the
- * `open` seam, `node:fs/promises` by default. Returns the same tuple. Throws TypeError `purchase_policy_invalid`, or
- * the file system's own error when the `buy` file cannot be created.
+ * `readback` it opens the file without following links and requires the same canonical bytes. Under a rig profile the file also
+ * carries the profile's stamp, and the tuple must have been checked under that profile. `fsOps` is the `open` seam,
+ * `node:fs/promises` by default. Returns the same tuple. Throws TypeError `purchase_policy_invalid`, the profile's own refusal
+ * when its scope may not write, or the file system's own error when the `buy` file cannot be created.
  */
 export async function openPurchasePolicy({ stateDir, mode, policy, fsOps = nodeFs }) {
   if (!admittedPolicies.has(policy)) throw policyRefusal('was not returned by validatePurchasePolicy');
+  if (admittedPolicies.get(policy) !== activeRig()?.hash) throw policyRefusal('was checked for another network');
   if (mode !== 'buy' && mode !== 'readback') throw policyRefusal('mode must be buy or readback');
+  if (mode === 'buy') assertRigWrite();
   const path = join(stateDir, POLICY_FILE);
-  const bytes = `${canonicalize(policy)}\n`;
+  const bytes = `${canonicalize(stampEvidence(policy))}\n`;
   if (mode === 'buy') await persistPolicy(fsOps, stateDir, path, bytes);
   else await compareRetainedPolicy(fsOps, path, bytes);
   return policy;

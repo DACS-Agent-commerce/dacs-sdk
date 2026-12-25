@@ -1,6 +1,7 @@
 // The testnet buy driver's result record: one JSON line built from allowlisted fields, closed value sets and short
 // code tokens, written once to a file handle the caller opened exclusively. It never holds a message, a cause, a URL,
 // a path, an authority or an address.
+import { stampEvidence } from '@kynesyslabs/dacs/rig';
 import { isPurchaseOperationId } from '@kynesyslabs/dacs-client';
 
 const FORMAT = 'dacs-testnet-buy-result/v1';
@@ -88,13 +89,14 @@ function buildRecord(record) {
 /**
  * writeResultRecord(handle, record) writes the run's result as one UTF-8 JSON line to a `node:fs/promises` FileHandle
  * and syncs it. The line is built fresh from the allowlisted fields of `record` only; `code` and `causeCode` that are
- * not code tokens are written as `unknown_error`, and an unknown outcome always carries the fixed readback action.
- * Throws TypeError `result_record_invalid`, before any write, for a value outside the format or a line over 65,536
- * bytes, and Error `result_record_written` when this handle was already written to.
+ * not code tokens are written as `unknown_error`, and an unknown outcome always carries the fixed readback action. Under a
+ * rig profile the line also carries the profile's stamp, `networkProfile`. Throws TypeError `result_record_invalid`, before
+ * any write, for a value outside the format or a line over 65,536 bytes, and Error `result_record_written` when this handle
+ * was already written to.
  */
 export async function writeResultRecord(handle, record) {
   if (writtenHandles.has(handle)) throw Object.assign(new Error('the result record was already written to this file'), { code: 'result_record_written' });
-  const line = `${JSON.stringify(buildRecord(record))}\n`;
+  const line = `${JSON.stringify(stampEvidence(buildRecord(record)))}\n`;
   if (Buffer.byteLength(line, 'utf8') > RECORD_MAX_BYTES) throw invalid(`is over ${RECORD_MAX_BYTES} bytes`);
   writtenHandles.add(handle);
   await handle.writeFile(line, 'utf8');
