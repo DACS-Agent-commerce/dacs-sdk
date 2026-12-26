@@ -1,16 +1,18 @@
 import { api, mnemonicBytes, scriptedNode, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { contentHash } from '@kynesyslabs/dacs';
-import { assertTp1Authority, assertTp1Binding, bindTp1Profile, signSellerSessionDelegation, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { canonicalize, contentHash } from '@kynesyslabs/dacs';
+import { assertTp1Authority, assertTp1Binding, bindTp1Profile, DACS_SELLER_HTTP_PATHS, openWireEnvelope, signSellerSessionDelegation,
+  TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
 const { createAuthorityReader } = await import('../src/wallet/authority-reader.mjs');
+const { PURCHASE_STATUS_HELP } = await import('../src/purchases.mjs');
 const { createEffectFence } = await import('../src/wallet/effect-fence.mjs');
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
@@ -186,6 +188,79 @@ test('the production reader serves discovery and job checks from registered List
   await assert.rejects(signSellerSessionDelegation(delegationPayload(BUYER, UNKNOWN_JOB), signer, binding, current), mismatch, 'a row saved for another job answers nothing');
   assert.equal(signer.signs, 0, 'no refused case reached the signer');
   for (const name of Object.keys(w.sources)) assert.throws(() => createAuthorityReader({ ...w.sources, [name]: undefined }), TypeError, name);
+});
+
+const savedSellerStatuses = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified'];
+
+test('the payment handoff keeps the saved seller across enrollment changes and a buyer restart', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'purchase-authority-')), path = join(directory, 'rows.json');
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const unavailable = new Error('enrollment unavailable');
+  const paidJobs = savedSellerStatuses.map((status, i) => [JOB.slice(0, -1) + i, status]);
+  for (const entries of [[], [enrollment(SELLER, { revoked: true })], [enrollment(SELLER), enrollment(SELLER)], unavailable]) {
+    const first = readerWorld(t);
+    first.rows.get(JOB).status = 'approved';
+    for (const [id, status] of paidJobs) first.rows.set(id, { ...purchaseRow(id), status });
+    const initial = await first.bind();
+    await assertTp1Authority(initial, first.owner.currentLocal(), [BUYER, SELLER], JOB);
+    writeFileSync(path, JSON.stringify([...first.rows]));
+    for (const w of [first, readerWorld(t)]) {
+      if (w !== first) for (const [id, row] of JSON.parse(readFileSync(path, 'utf8'))) w.rows.set(id, row);
+      const binding = w === first ? initial : await w.bind(), local = w.owner.currentLocal();
+      let reads = 0;
+      w.sources.participantImplementations.entriesFor = () => {
+        reads++;
+        if (entries === unavailable) throw unavailable;
+        return entries;
+      };
+      const refusal = entries === unavailable ? error => error === unavailable : mismatch;
+      await assert.rejects(assertTp1Authority(binding, local, [BUYER, SELLER], JOB), refusal);
+      await assert.rejects(assertTp1Authority(binding, local, [SELLER], DISCOVERY), refusal);
+      assert.equal(reads, 2);
+      for (const [id] of paidJobs) await assertTp1Authority(binding, local, [BUYER, SELLER], id);
+      assert.equal(reads, 2);
+    }
+  }
+});
+
+test('all other purchase statuses require one current enrollment and paid jobs stay with their buyer and seller', async t => {
+  const w = readerWorld(t), binding = await w.bind(), local = w.owner.currentLocal();
+  const check = () => assertTp1Authority(binding, local, [BUYER, SELLER], JOB);
+  for (const status of [...Object.keys(PURCHASE_STATUS_HELP), 'unknown', undefined]) {
+    if (savedSellerStatuses.includes(status)) continue;
+    const row = purchaseRow(JOB);
+    if (status !== undefined) row.status = status;
+    w.rows.set(JOB, row);
+    w.enrolled.clear();
+    await assert.rejects(check(), mismatch, status);
+    w.enrolled.set(SELLER, [enrollment(SELLER)]);
+    await check();
+  }
+  const scope = { local, sessionId: JOB, participants: [BUYER, SELLER] };
+  for (const row of [purchaseRow(JOB, SELLER, OTHER_BUYER), purchaseRow(SECOND_JOB), purchaseRow(JOB, OTHER_SELLER)]) {
+    w.rows.set(JOB, { ...row, status: 'settled_verified' });
+    assert.deepEqual((await w.reader(scope)).participants, []);
+  }
+  assert.deepEqual((await w.reader({ ...scope, sessionId: UNKNOWN_JOB })).participants, []);
+});
+
+test('a settled job accepts only the saved seller key and the bound profile on a signed response', async t => {
+  const w = readerWorld(t), seller = createEphemeralWallet(), binding = await w.bind();
+  w.rows.set(JOB, { ...purchaseRow(JOB, seller.claim), status: 'settled_verified' });
+  w.enrolled.clear();
+  const open = (profile, signer = seller) => {
+    const payload = { version: '1', kind: 'response', method: 'POST', path: DACS_SELLER_HTTP_PATHS.payments,
+      jobId: JOB, buyer: BUYER, seller: seller.claim, listingPin: delegationPayload(BUYER, JOB).listingPin,
+      bodyHash: 'a'.repeat(64), requestHash: 'b'.repeat(64), agreementHash: 'c'.repeat(64),
+      nonce: Buffer.alloc(16, 1).toString('base64url'), expiresAt: T0 + 30000, status: 200, profile };
+    const signature = signer.signBytes(wireEnvelopeSigningBytes(payload)).toString('base64url');
+    return openWireEnvelope(Buffer.from(canonicalize({ payload, signature })).toString('base64url'), 'response',
+      { binding, local: w.owner.currentLocal(), purchaseProfile: binding.profile, principal: seller.claim });
+  };
+  assert.equal((await open(binding.profile)).payload.seller, seller.claim);
+  await assert.rejects(open({ ...binding.profile, pinVersion: 'TEST-other-pin' }), { code: 'tp1_profile_mismatch' });
+  await assert.rejects(open(binding.profile, createEphemeralWallet()), { code: 'peer_signature_invalid' });
+  assert.equal(w.reads.enrollment, 0);
 });
 
 test("the reader refuses a job whose saved purchase belongs to another buyer wallet or names no valid buyer, and no delegation is signed for it", async t => {
