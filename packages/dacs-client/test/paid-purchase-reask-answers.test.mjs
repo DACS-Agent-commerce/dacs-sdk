@@ -6,7 +6,6 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { SellerAgentError } = await import('../../dacs-seller/src/dacs/seller-agent.mjs');
 const { delegatedBuyerWorld, SESSION_LIFETIME_MS } = await import('./helpers/delegated-buyer-world.mjs');
 const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, paymentHeaders, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
@@ -124,9 +123,13 @@ test('a signed payment 429 keeps the order paid and open until the next report a
   assert.equal(b.signatures(), signatures);
 });
 
+/** The seller's signed 429 in place of an answer of the host, whose own key signs no undecided one. */
+const limited = (b) => refusing(b, 429, 'peer_job_capacity');
+/** A payment whose first report did no work at the seller and was answered with a signed 429. */
 async function rateLimitedClaim(b) {
   const p = await approvedPaidPurchase(b);
-  b.host.interceptNextBaseCall('submitDelegatedPayment', async () => { throw new SellerAgentError('peer_job_capacity', 'TEST at capacity', 429); });
+  b.host.interceptNextBaseCall('submitDelegatedPayment', async () => ({ status: 'indeterminate', reason: 'demos-observation-invalid-result' }));
+  b.changeNext(PAYMENTS, limited(b));
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
   return p;
 }
@@ -149,10 +152,11 @@ test('a late report uses the same bytes after the seller replays a signed paymen
   assert.equal(saved[0][1].refusal.status, 429);
   assertPaidAndOpen(b, p, 'rate limited');
   b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  b.changeNext(PAYMENTS, limited(b));
   await p.call('protocolRecheck');
   await afterLookupGap(b, p, 2);
   assertReceiptHeld(b, p);
-  assert.deepEqual(b.relayed(PAYMENTS).map(({ host }) => host.status), [429, 429, 200]);
+  assert.deepEqual(b.relayed(PAYMENTS).map(({ answer }) => answer.status), [429, 429, 200]);
   assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
   assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
   assert.deepEqual(entriesOn(b, p), saved);
@@ -181,13 +185,14 @@ for (const second of ['lost', '409 peer_request_replayed']) {
     b.advanceBoth(SESSION_LIFETIME_MS + 1);
     await b.host.restart();
     b.restart();
-    if (second !== 'lost') b.changeNext(PAYMENTS, replay);
+    // The lookup of the second request, and then the one of the first.
+    b.changeNext(PAYMENTS, (answer) => { b.changeNext(PAYMENTS, limited(b)); return second === 'lost' ? answer : replay(answer); });
     await p.call('protocolRecheck');
     await afterLookupGap(b, p, 4);
     assertReceiptHeld(b, p);
     assert.deepEqual(sentOn(b, PAYMENTS), [one, two, two, one, two]);
     assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, undefined, '1', '1', undefined]);
-    assert.equal(b.relayed(PAYMENTS).at(-2).host.status, 429);
+    assert.equal(b.relayed(PAYMENTS).at(-2).answer.status, 429);
     assert.equal(entriesOn(b, p).length, 2);
     assert.equal(b.signatures(), signatures);
   });
@@ -408,9 +413,10 @@ test('a signed 429 on the late report saves a full pause for that payment', asyn
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
   const [[id]] = entriesOn(b, p), [original] = sentOn(b, PAYMENTS), signatures = b.signatures();
   b.advanceBoth(SESSION_LIFETIME_MS + 1);
-  b.changeNext(PAYMENTS, (lookup) => {
-    b.changeNext(PAYMENTS, () => lookup);
-    return lookup;
+  b.changeNext(PAYMENTS, async (lookup) => {
+    const answer = await limited(b)(lookup);
+    b.changeNext(PAYMENTS, () => answer);
+    return answer;
   });
   await p.call('protocolRecheck');
   await afterLookupGap(b, p, 2);
@@ -420,6 +426,7 @@ test('a signed 429 on the late report saves a full pause for that payment', asyn
   assert.equal(saved.sellerRequests[sessionRequestKey(id)].undecided, true);
   b.restart();
   b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, limited(b));
   await p.call('protocolRecheck');
   await afterLookupGap(b, p, 4);
   assertReceiptHeld(b, p);
