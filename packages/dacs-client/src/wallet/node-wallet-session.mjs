@@ -285,7 +285,7 @@ const assertSynchronousCheck = result => {
 const assertFeeWithinCeiling = ({ feeDebitOs }, ceilingOs) => {
   if (BigInt(feeDebitOs) > BigInt(ceilingOs)) throw refuseGate('write-fee-cap', 'the finalized fee is above the ceiling for this write; nothing was signed');
 };
-// The accepted CREATE identifies the native payee across restarts. Check the purchase at each key attempt, including after a CREATE journal write.
+// The accepted CREATE identifies the native payee across restarts. Null when the wallet has no retained lane record.
 async function paymentAgreement({ journal, pins }, content) {
   const lane = walletLane({ ...pins, address: content.from });
   const record = await journal.get(walletLaneKey(lane));
