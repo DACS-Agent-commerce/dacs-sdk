@@ -217,6 +217,9 @@ await buyerRfq.sendOffer(jobId, proposal);
 await buyerRfq.receive(authenticatedCounterpartyPacket);
 await buyerRfq.sendAccept(jobId);
 
+const saved = await buyerRfq.getStatus(jobId);
+if (saved.status !== "ok") throw new Error(saved.status);
+
 // Work out the finished Agreement, show it, and go on only after the buyer's yes.
 const generatedAt = trustedClock();
 const agreement = deriveRfqAgreement({
@@ -282,8 +285,8 @@ Each step or sweep checks whether the buyer's wait for the seller's signature is
 
 With a `failure`, the talk stays `accepted` and the buyer's signature stays in the
 record, because the seller may hold it. Nothing is sent any more, and a later
-signature of the seller gets `negotiation.turn_late`. Nothing was paid, and the
-buyer can open a negotiation for a new job at any time.
+signature of the seller gets `negotiation.turn_late`. The buyer can open a
+negotiation for a new job at any time.
 
 Both roles end with the same finalized Agreement; the buyer-side orchestrator
 then passes it and the exact accepted checkpoint to `commitRfqAgreement()`.
