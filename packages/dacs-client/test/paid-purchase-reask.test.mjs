@@ -45,11 +45,11 @@ async function checkUntil(b, p, stage) {
 }
 /**
  * One check that is still asking when the seller's lease ends. The shared clock stands still while a call runs, so it is moved past the lease
- * once the buyer has saved two answers that the payment is in progress, in the pause before it asks again; the same call must then bring the order.
+ * once the buyer has recorded two answers that the payment is in progress, in the pause before it asks again; the same call must then bring the order.
  */
 async function checkPastTheLease(b, p) {
   b.advanceBoth(REASK_GAP_MS);
-  const saved = () => entriesOn(b, p, PAYMENTS).filter(([, entry]) => entry.stage === 'answered').length;
+  const saved = () => b.events(p.id).filter(({ type }) => type === 'protocol_payment_progress').length;
   const before = b.relayed(PAYMENTS).length, savedBefore = saved(), asked = () => sellerAnswers(b, PAYMENTS).slice(before);
   let over = false;
   const check = p.call('protocolRecheck').finally(() => { over = true; });
