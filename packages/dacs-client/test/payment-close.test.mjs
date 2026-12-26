@@ -452,7 +452,7 @@ test('the confirmed close and the end are saved together or not at all', async (
   for (const [name, when] of [['the confirmed close', "INSERT ON operation_events WHEN NEW.type = 'payment_close_checked'"], ['the status', 'UPDATE OF status ON operations'], ['the event of the end', "INSERT ON operation_events WHEN NEW.type = 'cancelled'"]]) {
     await t.test(`${name} cannot be saved`, async () => {
       w.db.exec(`CREATE TRIGGER TEST_refuse BEFORE ${when} BEGIN SELECT RAISE(ABORT, 'TEST-refused'); END`);
-      await staysHeld(w, p);
+      await assert.rejects(cancel(w, p), (error) => error?.code === 'purchase_store_failed' && /saving/i.test(error.message) && /held/i.test(error.message) && /TEST-refused/.test(error.cause?.message ?? ''));
       w.db.exec('DROP TRIGGER TEST_refuse');
       assert.equal(w.rows(), rows);
     });

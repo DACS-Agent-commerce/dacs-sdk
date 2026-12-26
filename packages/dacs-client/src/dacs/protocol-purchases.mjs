@@ -65,6 +65,7 @@ import {
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
 import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
+import { isPurchaseStoreFailure, storeCall } from './purchase-store-failure.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
@@ -3340,11 +3341,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // Asks `read`, one of the source's payment readers, over the purchase's own rows as they are now. A payer nonce it saw used is
   // kept on the purchase, so an older answer of the node later never makes the payment look unsent again.
-  const askSource = async (read, operation, { keepsUsed = () => true, ...options } = {}) => {
+  const askSource = async (read, operation, { keepsUsed = () => true, markStore = false, ...options } = {}) => {
+    const readStore = markStore ? storeCall : (run) => run();
     try {
-      return await read({ sourceCapability, signedLane, operation, coordinates: coordinates.get(operation.id), events: ops.history(operation.id), ...options });
+      return await read({ sourceCapability, signedLane, operation, coordinates: readStore(() => coordinates.get(operation.id)), events: readStore(() => ops.history(operation.id)), ...options });
     } catch (error) {
-      if (error.details?.usedNonce !== undefined && keepsUsed()) ops.record(operation.id, 'payment_nonce_used', { nonce: error.details.usedNonce });
+      if (error.details?.usedNonce !== undefined && keepsUsed()) readStore(() => ops.record(operation.id, 'payment_nonce_used', { nonce: error.details.usedNonce }));
       throw error;
     }
   };
@@ -3460,14 +3462,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // caller needs finishPaymentClose too.
     cancelNativePayment: async (operation, coords, payerNonce = null, caller = null) => {
       const closing = caller === BUYER_CANCEL && closePayment !== null;
+      const readStore = closing ? storeCall : (run) => run();
       let neverBegun = null, question = null; // neverBegun: every read of the relay so far answered `unsigned`; null before the first
       const readLane = (query) => { const before = neverBegun; neverBegun = false; const answer = signedLane(query); neverBegun = before !== false && answer === 'unsigned'; return answer; };
       const kept = (held) => (closing && (!neverBegun || payerNonce !== coords.nonceFence) ? { cancelled: false, claimed: null, unresolved: true } : held);
       if (!nativePayment || !sourceCapability || !usesNativeAgreementPayment(operation) || !Number.isSafeInteger(coords?.expectedNonce)) return kept({ cancelled: false, claimed: null });
-      const saved = () => ({ approval: db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(operation.id), original: coords });
-      const closingOptions = () => ({ operation: ops.get(operation.accountId, operation.id), signedLane: readLane, closing: saved() });
+      const saved = () => ({ approval: readStore(() => db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(operation.id)), original: coords });
+      const closingOptions = () => ({ operation: readStore(() => ops.get(operation.accountId, operation.id)), signedLane: readLane, closing: saved(), markStore: closing });
       const decide = (earlier) => askSource(decideWalletRelease, operation, { payerNonce, earlier, ...(closing ? { ...closingOptions(), keepsUsed: () => !neverBegun } : {}) })
-        .catch((error) => { if (error.code !== 'payment_recovery_uncertain') throw error; return { doubt: error.details }; });
+        .catch((error) => { if (isPurchaseStoreFailure(error) || error.code !== 'payment_recovery_uncertain') throw error; return { doubt: error.details }; });
       // Confirms, in the transaction that ends the purchase, that the relay still never took this payment.
       const neverTaken = ({ operation: { status }, coordinates: rows }) => {
         Promise.resolve(readLane({ operationId: operation.id, kind: 'native' })).catch(() => {}); // a promise is no answer
