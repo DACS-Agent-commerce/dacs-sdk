@@ -10,7 +10,7 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
-const { effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
+const { acknowledgeOpenOrder, effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
 const { REASK_GAP_MS } = await import('../../src/dacs/delegated-commands.mjs');
 const { protocolView } = await import('../../src/dacs/protocol-purchases.mjs');
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
@@ -30,7 +30,8 @@ export const outcomeOf = async (act) => { try { await act(); return 'answered'; 
  * One world with a purchase the seller committed at minute 0. Options: `world`, more options of `delegatedBuyerWorld`; `ownReader`, true for
  * a seller host with its own `contextSessionState`, which names each job in `ended`; `maxJobs`, that host's job limit; `hold`, true for a
  * hold of the payment work right after its chain read. Returns `{ b, p, start, minute(at), cleanUp(), ended, hold(), purchaseAgain() }`: `minute`
- * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase.
+ * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase,
+ * after the buyer acknowledged its open order `earlier` if there is one.
  */
 export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
   const ended = new Set(), observation = observationHold(), cleanUps = [], { setInterval } = globalThis;
@@ -48,8 +49,8 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
     if (beginAfterMs) b.advanceBoth(beginAfterMs);
     return p;
   } } });
-  const purchaseAgain = async () => {
-    const { p, signature } = await plannedPaidPurchase(limited);
+  const purchaseAgain = async ({ earlier } = {}) => {
+    const { p, signature } = await plannedPaidPurchase(limited, { earlier });
     await p.call('agreementSubmit', signature);
     // A step can outlast its real-time limit on a loaded machine; the buyer then checks again.
     for (let turn = 0; turn < 10 && b.stored(p.id).status === 'agreement_pending'; turn++) { await pause(); await p.call('protocolRecheck'); }
@@ -67,8 +68,10 @@ export async function paidReportLost(t, { approved = 20, paid = 21, ...options }
   const world = await committedPurchase(t, options);
   return { ...world, txHash: await loseReport(world, world.p, { approved, paid }) };
 }
-export async function loseReport({ b, minute }, p, { approved, paid }) {
+/** The same for one purchase `p` of a world; an order `earlier` that opened since `p` was committed is acknowledged first. */
+export async function loseReport({ b, minute }, p, { approved, paid, earlier }) {
   minute(approved);
+  if (earlier) await acknowledgeOpenOrder(p, earlier);
   await b.handOff(p);
   minute(paid);
   const txHash = b.buyerPays(p);

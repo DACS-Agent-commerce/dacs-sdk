@@ -105,7 +105,10 @@ test('work saved for a payment included after the end stays for a person, and on
 });
 
 test('a late report with another order\'s payment is refused, and that order keeps its credit and its one delivery', async (t) => {
-  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p: first } = w, firstReport = savedReport(b), second = await w.purchaseAgain();
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p: first } = w, firstReport = savedReport(b);
+  // The next order gets no Agreement to sign before the buyer acknowledged the open one.
+  await assert.rejects(w.purchaseAgain(), (error) => { assert.deepEqual([error.code, error.details.openPaidOrders.map(({ operationId }) => operationId)], ['open_paid_order', [first.id]]); return true; });
+  const second = await w.purchaseAgain({ earlier: first });
   await loseReport(w, second, { approved: 10, paid: 11 });
   const secondReport = savedReport(b), deliverables = () => [first, second].map((p) => effectsOf(b, p).deliverable);
   w.minute(41);
@@ -127,7 +130,7 @@ const ORDER_LOCKS = 'seller/seller-state.sqlite:seller_locks', PAYER_FIRST = 'th
 async function sharedPayment(t, names, options = {}) {
   const w = await committedPurchase(t, options), { b, p } = w, second = await w.purchaseAgain();
   const txHash = await loseReport(w, p, { approved: 8, paid: 9 }), report = savedReport(b);
-  await loseReport(w, second, { approved: 10, paid: 11 });
+  await loseReport(w, second, { approved: 10, paid: 11, earlier: p });
   const orders = [{ p, report }, { p: second, report: withPayment(savedReport(b), { txHash }) }];
   w.minute(41);
   return { ...w, orders: names === PAYER_FIRST ? orders : orders.reverse() };

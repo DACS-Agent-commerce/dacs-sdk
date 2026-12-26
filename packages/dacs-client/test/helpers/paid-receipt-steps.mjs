@@ -41,9 +41,13 @@ export function observationHold() {
   return { hold, capabilities: (built) => ({ ...built, afterPaymentObservation }) };
 }
 
-/** A purchase taken to its signed plan; `signature` is what `agreementSubmit` takes. */
-export async function plannedPaidPurchase(b) {
+/** The buyer reviewed the open order `earlier` of the same Listing and acknowledges it for purchase `p`. */
+export const acknowledgeOpenOrder = (p, earlier) => p.call('acknowledgePaidOrders', { operationIds: [earlier.id] });
+
+/** A purchase taken to its signed plan; `signature` is what `agreementSubmit` takes. An open order `earlier` is acknowledged first. */
+export async function plannedPaidPurchase(b, { earlier } = {}) {
   const p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  if (earlier) await acknowledgeOpenOrder(p, earlier);
   const begin = await p.call('agreementBeginRequest', { address: b.address });
   await p.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(begin.message) });
   const identity = await p.call('agreementIdentity', { address: b.address });
