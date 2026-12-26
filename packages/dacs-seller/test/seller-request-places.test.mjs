@@ -290,16 +290,19 @@ test('a body of more than 8,192 tokens is general before it is parsed or looked 
     for (const match of matchAll.call(this, pattern)) { tokens++; yield match; }
   });
   const order = (extra) => raw({ ...command, scope: { jobId, extra } });
-  const most = Array.from({ length: 4080 }, () => 1);
+  // The commas count, the numbers do not: a list with one more entry has one more token.
+  places.take(order([1]), paths.commands).end();
+  const most = Array.from({ length: 8193 - tokens }, () => 1);
+  tokens = 0;
   places.take(order(most), paths.commands).end();
-  places.take(order(most), paths.commands).end();
+  assert.equal(tokens, 8192);
   assert.equal(parse.mock.callCount(), 2);
   for (const body of ['['.repeat(64 * 1024), '[],'.repeat(21 * 1024)].map((text) => Buffer.from(text))) {
     tokens = 0;
     places.take(body, paths.commands)?.end();
     assert.equal(tokens, 8193);
   }
-  assert.equal(places.take(order(Array.from({ length: 8192 }, () => 1)), paths.commands), null);
+  assert.equal(places.take(order([...most, 1]), paths.commands), null);
   assert.equal(parse.mock.callCount(), 2);
 });
 
