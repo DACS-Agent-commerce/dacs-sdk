@@ -24,19 +24,23 @@ import { PASSPHRASE, addressOfFixture, keystoreDir } from '../../packages/dacs-c
 import { scriptedNode, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 
 // Local load hooks matching the measuring programs: pause delegated seller commands and expose passive service/ops.
+// The source with `from` replaced once. Another loader can answer it as bytes; a text that is gone fails here.
+function hooked(source, from, to) {
+  const text = typeof source === 'string' ? source : Buffer.from(source).toString('utf8');
+  assert.equal(text.split(from).length, 2, `the hooked text stands once: ${from.slice(0, 60)}`);
+  return text.replace(from, () => to);
+}
 registerHooks({
   load(url, ctx, next) {
     const out = next(url, ctx);
     if (url.endsWith('/dacs-seller/src/dacs/seller-http.mjs')) {
-      out.source = String(out.source).replace(
+      out.source = hooked(out.source,
         'if (commandRoute) return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly });',
         'if (commandRoute) { await globalThis.__testnetBuyPause?.(body.body.route, res); if (res.writableEnded) return; return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }); }',
       );
     }
     if (url.endsWith('/completed-purchase-world.mjs')) {
-      out.source = String(out.source)
-        .replace('const stopped = () => false;', 'const stopped = () => globalThis.__testnetBuyStopped?.() === true;')
-        .replace(
+      out.source = hooked(hooked(out.source, 'const stopped = () => false;', 'const stopped = () => globalThis.__testnetBuyStopped?.() === true;'),
           'return { inputs, db, protocol, operation:',
           'return { inputs, db, protocol, service, ops, passive: api.createPurchaseService({ ...common, passiveOnly: true, protocol: protocol("demDeliveryContext", true), verifier, accounts, challenges, config: { demAmountEncoding: "os-string", publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } }), operation:',
         );
