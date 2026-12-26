@@ -165,3 +165,18 @@ test('a write recorded as failed in a block stays held with reason failed_in_blo
     write: { hash: HASH_A, kind: 'Listing', nonce: 7, tries: undefined, lastTryAt: undefined, reason: 'failed_in_block' },
   });
 });
+
+for (const [sent, status] of [
+  [false, 'Never sent. Closed to sends.'],
+  [true, 'Sent with unknown outcome. Closed to further sends.'],
+  [undefined, 'Send history not yet classified. Closed to sends.'],
+]) {
+  test(`a closed commitment reports its send history and pending proof. ${status}`, () => {
+    const commitmentClose = { hash: HASH_A, nonce: 7, reason: 'waiting for closing block' };
+    if (sent !== undefined) commitmentClose.sent = sent;
+    const row = { input: { artifactKind: 'FinalityCommitmentRecord' }, commitmentClose };
+    const held = findHeldWrite({ sourceRows: [], artifactRows: [['demo/artifact/order', row]], isNativeWalletLaneKey: isLane });
+    assert.equal(held.state, 'held');
+    assert.equal(held.write.reason, `Commitment deadline reached. ${status} Number held for proof of non-execution. waiting for closing block.`);
+  });
+}

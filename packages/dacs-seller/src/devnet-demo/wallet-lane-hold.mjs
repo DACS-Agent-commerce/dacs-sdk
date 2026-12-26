@@ -87,9 +87,11 @@ export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey,
   for (const [key, row] of artifactRows) {
     const close = row?.commitmentClose;
     if (!key.startsWith('demo/artifact/') || !close || close.resolved || row.stage === 'expired' || row.stage === 'verified') continue;
+    const status = close.sent === false ? 'Never sent. Closed to sends.'
+      : close.sent === true ? 'Sent with unknown outcome. Closed to further sends.' : 'Send history not yet classified. Closed to sends.';
     const blocks = Number.isSafeInteger(close.needed) ? ` Needs block ${close.needed}. Current block ${close.head ?? 'unknown'}.` : '';
     return { state: 'held', write: { hash: close.hash, kind: row.input.artifactKind, nonce: close.nonce,
-      reason: `Commitment deadline reached. No send. Number held for proof of non-execution. ${close.reason}.${blocks}` } };
+      reason: `Commitment deadline reached. ${status} Number held for proof of non-execution. ${close.reason}.${blocks}` } };
   }
   const blocking = blockingSourceRows(sourceRows, artifactRows, { isNativeWalletLaneKey });
   if (blocking.length > 0) {
