@@ -430,7 +430,8 @@ describe("packet size on receipt", () => {
   test("applies the 4096 byte limit to the decoded message", async () => {
     const { seller: theirs } = await talk();
     const { channelId } = await theirs.record();
-    const { packetId: _id, ...packet } = packetOf(channelId, buyer, "offer", 1, { amount: "8" });
+    const { packetId, ...packet } = packetOf(channelId, buyer, "offer", 1, { amount: "8" });
+    expect(rfqLifecyclePacketId(packet)).toBe(packetId);
     for (const [size, code] of [[4096, "message_not_json"], [4097, "message_too_large"]] as const) {
       const body = { ...packet, message: Buffer.alloc(size, 0xff).toString("base64url") };
       expect(await answer(theirs.client.receive({ ...body, packetId: rfqLifecyclePacketId(body) }))).toBe(code);
