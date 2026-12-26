@@ -247,7 +247,7 @@ describe("a message of this side", () => {
   test("that the other side refuses is cleared, uses no turn, and its number stays used", async () => {
     const { buyer: ours, seller: theirs, fates } = await talk();
     fates.buyer.push("refused");
-    expect(await answer(ours.client.sendOffer(JOB_ID, proposal("8")))).toBe("rejected: the other side refused it");
+    expect(await answer(ours.client.sendOffer(JOB_ID, proposal("8")))).toBe("rejected: The transport reported that delivery was refused. Nothing was bought or paid.");
     const refused = await ours.record();
     expect(refused).toMatchObject({ numberGiven: 1, transcript: [], session: { status: "open", turnCount: 0 } });
     expect(refused.failure).toBeUndefined();

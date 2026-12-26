@@ -13,17 +13,19 @@ import { JOB_ID, NOTHING_HAPPENED, NOW, buyer, listing, openInput, proposal, sel
 const MINUTE = 60_000;
 /** The talk's 900 seconds from the accept, and the 30 seconds of the buyer's last read. */
 const LIMIT = NOW + 930_000;
+const REFUSED = "The transport reported that delivery was refused. Nothing was bought or paid.";
 const NO_ANSWER = `No answer in time. ${NOTHING_HAPPENED}`;
 
 describe("a buyer who has signed the Agreement", () => {
   /** Without a way, no packet of the buyer reaches the seller. "kept" is confirmed and never answered. */
-  type Way = "none" | "kept" | "answered";
+  type Way = "none" | "kept" | "answered" | "refused";
 
   /** The buyer has signed at NOW. An answered packet gets what the seller's client says to it. */
   async function signed(way: Way, validFor = 100_000_000) {
     const now: { way: Way; yes: boolean } = { way: "answered", yes: false };
     let theirs: Side;
     const deliver: DurableRfqLifecycleTransport<NegotiationSignature>["publish"] = async (packet) => {
+      if (now.way === "refused") return { disposition: "rejected", reason: "Payment sent. ".repeat(80_000) };
       if (now.way === "none") return { disposition: "indeterminate", reason: "no answer" };
       if (now.way === "kept") return { disposition: "acknowledged" };
       const result = await theirs.client.receive(packet);
@@ -103,7 +105,7 @@ describe("a buyer who has signed the Agreement", () => {
   test("asks again while the seller decides, and gets the seller's yes", async () => {
     const opened = await signed("answered");
     const { buyer: ours, started, now } = opened;
-    expect(started).toMatchObject({ status: "indeterminate", reason: "the Agreement waits for the seller's own approval" });
+    expect(started).toMatchObject({ status: "indeterminate", reason: "The transport could not confirm delivery. Nothing was bought or paid." });
     opened.clock(NOW + 14 * MINUTE);
     expect((await ours.client.resumeOutbox(JOB_ID)).status).toBe("indeterminate");
     expect((await ours.record()).failure).toBeUndefined();
@@ -118,6 +120,21 @@ describe("a buyer who has signed the Agreement", () => {
     expect(await ours.record()).toEqual(signedByBoth);
   });
 
+  test("keeps local delivery sentences through reconciliation and restart", async () => {
+    const opened = await signed("none");
+    const { buyer: ours, started, now } = opened;
+    const pending = `The transport could not confirm delivery. ${NOTHING_HAPPENED}`;
+    expect(started).toMatchObject({ status: "indeterminate", reason: pending });
+    expect((await ours.record()).outbox.at(-1)?.reason).toBe(pending);
+    now.way = "refused";
+    const result = await ours.client.resumeOutbox(JOB_ID);
+    expect(result).toMatchObject({ status: "rejected", reason: REFUSED });
+    const saved = await ours.record();
+    expect(saved.outbox.at(-1)?.reason).toBe(REFUSED);
+    expect(JSON.stringify(saved)).not.toContain("Payment sent.");
+    await endsWith(opened, { class: "transport", reason: REFUSED });
+  });
+
   test("learns that the seller refuses", async () => {
     const opened = await signed("answered");
     const { buyer: ours, seller: theirs } = opened;
@@ -125,9 +142,9 @@ describe("a buyer who has signed the Agreement", () => {
     expect(await status(theirs)).toBe("aborted");
     expect(await answer(ours.deliver())).toBe("talk_accepted");
     expect((await ours.client.resumeOutbox(JOB_ID)).status).toBe("rejected");
-    await endsWith(opened, { class: "transport", reason: "negotiation refused: negotiation.talk_ended" });
+    await endsWith(opened, { class: "transport", reason: REFUSED });
     opened.clock(LIMIT + 1);
-    await endsWith(opened, { class: "transport", reason: "negotiation refused: negotiation.talk_ended" });
+    await endsWith(opened, { class: "transport", reason: REFUSED });
     await buysAnew(opened);
   });
 
@@ -137,7 +154,7 @@ describe("a buyer who has signed the Agreement", () => {
     opened.now.yes = true;
     expect((await opened.buyer.client.resumeOutbox(JOB_ID)).status).toBe("rejected");
     expect(opened.seller.signAgreement).toHaveBeenCalledTimes(0);
-    await endsWith(opened, { class: "transport", reason: "the Listing has run out" });
+    await endsWith(opened, { class: "transport", reason: REFUSED });
   });
 
   test.each([[LIMIT, "ready", 2], [LIMIT + 1, "turn_late", 1]])(

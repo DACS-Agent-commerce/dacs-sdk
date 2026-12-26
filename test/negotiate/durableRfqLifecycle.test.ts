@@ -455,7 +455,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       if (loaded.status !== "ok") throw new Error("record did not load");
       expect(loaded.record.outbox[0]).toMatchObject({
         state: reconciledDisposition,
-        ...(reconciledReason === undefined ? {} : { reason: reconciledReason }),
+        ...(reconciledReason === undefined ? {} : { reason: "The transport reported that delivery was refused. Nothing was bought or paid." }),
       });
       expect(loaded.record.failure).toBeUndefined();
       expect(loaded.record.session.turnCount).toBe(reconciledDisposition === "rejected" ? 0 : 1);

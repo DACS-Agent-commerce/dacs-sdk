@@ -179,6 +179,10 @@ The receiver checks packet sizes before copying or hashing. Its budget is
 container and 32 levels of nesting. The signed turn still has a separate
 4,096-byte limit after Base64URL decoding.
 
+The client saves and returns its own delivery sentence for a refusal or
+unconfirmed delivery. It discards the transport's explanation, including any
+text supplied by the other side.
+
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is
@@ -273,7 +277,7 @@ The buyer's wait for the seller's signature always ends:
 | --- | --- |
 | The seller signs in time | `agreement.finalized` |
 | The seller is still deciding | the proposal stays `indeterminate`, and `resumeOutbox()` asks again |
-| The seller refuses, or says yes too late | `failure` of class `transport` with the reason, if the transport returns the seller's `rejected` as `rejected` |
+| The seller refuses, or says yes too late | `failure` of class `transport` with the delivery refusal sentence, if the transport returns the seller's `rejected` as `rejected` |
 | No answer, or a refusal that doesn't arrive | `failure` of class `timeout`, once the time limit since the accept and the 30 seconds of the last read are over |
 
 With a `failure`, the talk stays `accepted` and the buyer's signature stays in the

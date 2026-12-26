@@ -1250,29 +1250,39 @@ function captureWriteResult<TSignature>(
   throw new DacsError("RFQ lifecycle store write result is malformed");
 }
 
+const DELIVERY_REFUSED = nothingHappened("The transport reported that delivery was refused.");
+const DELIVERY_UNCONFIRMED = nothingHappened("The transport could not confirm delivery.");
+
+function failureReason(failure: DurableRfqLifecycleFailure): string {
+  return failure.class === "transport" ? DELIVERY_REFUSED : failure.reason;
+}
+
 function captureTransportResult(
   value: unknown,
   allowAbsent: boolean,
 ): RfqLifecycleTransportResult {
-  const result = snapshot(value, "RFQ lifecycle transport result") as unknown;
-  if (!isRecord(result) || typeof result.disposition !== "string") {
-    throw new DacsError("RFQ lifecycle transport result is malformed");
+  const malformed = () => new DacsError("RFQ lifecycle transport result is malformed");
+  if (!isRecord(value) || nodeTypes.isProxy(value)) throw malformed();
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) throw malformed();
+  const count = Reflect.ownKeys(value).length;
+  const field = (name: string): unknown => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, name);
+    if (!descriptor?.enumerable || !("value" in descriptor)) throw malformed();
+    return descriptor.value;
+  };
+  const disposition = field("disposition");
+  if (count === 1 && (disposition === "acknowledged" || (allowAbsent && disposition === "absent"))) {
+    return { disposition };
   }
-  if (
-    (result.disposition === "acknowledged" ||
-      (allowAbsent && result.disposition === "absent")) &&
-    exactKeys(result, ["disposition"])
-  ) {
-    return { disposition: result.disposition } as RfqLifecycleTransportResult;
+  if (count !== 2 || (disposition !== "rejected" && disposition !== "indeterminate")) throw malformed();
+  const reason = field("reason");
+  // Only inspect short diagnostics. Neither the record nor the caller needs the transport's text.
+  if (typeof reason !== "string" ||
+      (reason.length <= 512 && !isNonEmptyCanonical(snapshot(reason, "RFQ transport reason")))) {
+    throw malformed();
   }
-  if (
-    (result.disposition === "rejected" || result.disposition === "indeterminate") &&
-    exactKeys(result, ["disposition", "reason"]) &&
-    isNonEmptyCanonical(result.reason)
-  ) {
-    return { disposition: result.disposition, reason: result.reason };
-  }
-  throw new DacsError("RFQ lifecycle transport result is malformed");
+  return { disposition, reason: disposition === "rejected" ? DELIVERY_REFUSED : DELIVERY_UNCONFIRMED };
 }
 
 function storeKey(role: DurableRfqLifecycleRole, jobId: string): string {
@@ -1872,7 +1882,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (loaded.record.failure !== undefined) {
         return {
           status: "rejected",
-          reason: loaded.record.failure.reason,
+          reason: failureReason(loaded.record.failure),
           record: loaded.record,
         };
       }
@@ -1883,9 +1893,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (currentEntry.state === "rejected") {
         return {
           status: "rejected",
-          reason:
-            currentEntry.reason ??
-            "RFQ transport permanently rejected the packet",
+          reason: DELIVERY_REFUSED,
           record: loaded.record,
         };
       }
@@ -2593,7 +2601,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           return { status: "duplicate", record };
         }
         if (record.failure?.class === "transport") {
-          return { status: "rejected", reason: record.failure.reason, record };
+          return { status: "rejected", reason: failureReason(record.failure), record };
         }
         const result =
           packet.kind === "turn"
@@ -2610,7 +2618,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (loaded.status !== "ok") return loadFailure(loaded);
       const { record } = loaded;
       if (record.failure !== undefined) {
-        return { status: "rejected", reason: record.failure.reason, record };
+        return { status: "rejected", reason: failureReason(record.failure), record };
       }
       if (record.draft !== undefined) return signDraft(record);
       const { status } = record.session;
@@ -2637,7 +2645,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (loaded.status !== "ok") return loadFailure(loaded);
       const { record, now } = loaded;
       if (record.failure !== undefined) {
-        return { status: "rejected", reason: record.failure.reason, record };
+        return { status: "rejected", reason: failureReason(record.failure), record };
       }
       if (role !== "buyer" || record.session.status !== "accepted") {
         return { status: "rejected", reason: "buyer may start agreement only after RFQ acceptance", record };
