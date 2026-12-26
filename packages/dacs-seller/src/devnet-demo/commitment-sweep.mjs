@@ -3,7 +3,7 @@
 const TURN_MS = 30_000, ORDERS = 16;
 const FIRST_RETRY_MS = 120_000, MAX_RETRY_MS = 900_000;
 
-export function commitmentSweep(journal, visit, ended) {
+export function commitmentSweep(journal, visit, ended, retryNow = () => performance.now()) {
   const retries = new Map();
   let next = 0, running;
 
@@ -51,7 +51,8 @@ export function commitmentSweep(journal, visit, ended) {
         const { position, key, row } = pending[index];
         next = position + 1;
         const retry = retries.get(key);
-        if (retry?.after > performance.now()) continue;
+        const waiting = retry?.after > retryNow();
+        if (waiting && (row.stage === 'verified' || !row.commitmentClose)) continue;
 
         let asked = false, progressed = false, failed = false;
         const read = async (work, onTimeout) => {
@@ -71,12 +72,12 @@ export function commitmentSweep(journal, visit, ended) {
           finally { signal.removeEventListener('abort', abort); }
         };
         try {
-          await visit(key, row, { signal, check, read, progress() { progressed = true; } });
+          await visit(key, row, { signal, check, read: waiting ? undefined : read, progress() { progressed = true; } });
         } catch { failed = !signal.aborted; /* A busy lock or incomplete proof leaves this order held. */ }
         if (progressed) retries.delete(key);
-        else if (asked || failed) {
+        else if (!waiting && (asked || failed)) {
           const delay = Math.min(MAX_RETRY_MS, retry ? 2 * retry.delay : FIRST_RETRY_MS);
-          retries.set(key, { delay, after: performance.now() + delay });
+          retries.set(key, { delay, after: retryNow() + delay });
         }
       }
     } catch (error) {

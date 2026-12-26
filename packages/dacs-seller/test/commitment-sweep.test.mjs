@@ -81,6 +81,19 @@ test('idle reads wait up to fifteen minutes, a checkpoint resets the delay and a
   assert.equal(reads, 7);
 });
 
+test('the retry clock admits another read at two minutes', async () => {
+  let now = 0, reads = 0;
+  const sweep = commitmentSweep({ entries: () => [order(1)] }, (name, row, turn) =>
+    turn.read(async () => { reads++; }), new Map(), () => now);
+  await sweep();
+  now += 119_999;
+  await sweep();
+  assert.equal(reads, 1);
+  now++;
+  await sweep();
+  assert.equal(reads, 2);
+});
+
 test('a shared deadline interrupts the next proof with only the rest of the turn available', async t => {
   const advance = clock(t), reads = [], ready = Promise.withResolvers();
   const sweep = commitmentSweep({ entries: async () => [order(1), order(2), order(3)] }, async (name, row, turn) => {

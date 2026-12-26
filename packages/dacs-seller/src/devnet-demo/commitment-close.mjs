@@ -16,7 +16,7 @@ const closers = new WeakMap();
 const KIND = 'FinalityCommitmentRecord';
 const invalid = () => { throw new Error('the retained commitment cannot be matched to its signed bytes'); };
 
-export function trackCommitments({ session, claim, chain, stateLock, withheldReopen, approve, authenticate }) {
+export function trackCommitments({ session, claim, chain, stateLock, withheldReopen, approve, authenticate }, retryNow) {
   const { address: owner, transport, artifactJournal: journal } = session;
   const { pins, journal: source } = transport;
   const { network, chainIdentity } = pins;
@@ -148,6 +148,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (row.commitmentClose) await recheck(() => save({ resolved: true, ...evidence }));
       return;
     }
+    if (turn && !turn.read) return;
     const { status } = await withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
     if (!row.commitmentClose) {
@@ -191,7 +192,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     await close(key, turn, row);
     const after = await journal.get(key);
     if (after?.stage === 'expired' && after.commitmentClose?.proven) ended.set(artifact.jobId, artifact.agreementHash);
-  }, ended);
+  }, ended, retryNow);
   closers.set(journal, { close, ended, sweep: async (reader, startup, stop) => {
     unpaid ??= reader;
     unpaid?.begin();

@@ -90,7 +90,7 @@ function shop(stopAt = 0, sent = false) {
       }
     },
   } };
-  function open() {
+  function open(retryNow) {
     stopped = false;
     const artifactJournal = journal(artifacts);
     const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
@@ -108,7 +108,7 @@ function shop(stopAt = 0, sent = false) {
     const session = { transport, artifactJournal, address };
     bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
-      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } });
+      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
     return () => sweepCommitments(artifactJournal);
   }
@@ -310,11 +310,13 @@ test('an approval proven never to run stays free when another write uses its num
 });
 
 test('readback proving a different transaction used the number ends the close without recycling the number', async () => {
-  const s = shop(0, true), sweep = s.open();
+  let time = 0;
+  const s = shop(0, true), sweep = s.open(() => time);
   await sweep();
   s.node.number = 1;
   await sweep();
   assert.match(s.held().write.reason, /number used/);
+  time += 120_000;
   const other = sha256Hex('other');
   for (const key of [s.first.transfer, lane]) {
     const row = s.source.get(key);
@@ -389,6 +391,20 @@ test('a saved proof must cover all execution and safety blocks before retirement
   assert.equal(s.held().state, 'held');
 });
 
+test('a local inclusion ends a close during the node retry delay', async () => {
+  const s = shop(0, true), sweep = s.open(() => 0);
+  await sweep();
+  await sweep();
+  const calls = s.node.calls.length;
+  await sweep();
+  assert.equal(s.node.calls.length, calls);
+  for (const key of [s.first.transfer, lane]) s.source.set(key, { ...s.source.get(key), stage: 'observed' });
+  await sweep();
+  assert.equal(s.held().state, 'free');
+  assert.equal(s.node.calls.length, calls);
+  assert.equal(s.ended(), undefined);
+});
+
 test('confirmed readback ends the pending close and preserves the observed transfer', async () => {
   const s = shop(0, true), sweep = s.open();
   await sweep();
@@ -401,12 +417,14 @@ test('confirmed readback ends the pending close and preserves the observed trans
 });
 
 test('a pending send delays the mark and the next confirmed block starts the proof after restart', async () => {
-  const s = shop(0, true), sweep = s.open();
+  let time = 0;
+  const s = shop(0, true), sweep = s.open(() => time);
   s.node.sending = true;
   await sweep();
   assert.deepEqual(s.saved, []);
   assert.deepEqual(s.node.calls, []);
   s.node.sending = false;
+  time += 120_000;
   s.node.head = 200;
   await sweep();
   assert.equal(s.artifacts.get(s.first.key).commitmentClose.closingBlock.number, 200);
