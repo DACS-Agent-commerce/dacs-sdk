@@ -812,13 +812,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
     const limit = paymentFeeCeilingOs(operation, feeCeilingOs);
     assertWithinFeeCeiling(limit, networkFeeOs);
-    // Authoritative: always a fresh chain readback, never the preflight's.
-    const { outcome, recheck } = await recheckListing(operation, { fresh: true });
-    if (outcome === 'unanswered') return heldHandoff(operation, 'listing_recheck_unavailable');
-    if (outcome === 'changed') {
-      operation = move(operation, 'terms_changed', { checks: recheck.checks });
-      return { operation, payload: null };
-    }
+    const refuseListing = ({ outcome, recheck }) => outcome === 'unanswered'
+      ? heldHandoff(operation, 'listing_recheck_unavailable')
+      : { operation: move(operation, 'terms_changed', { checks: recheck.checks }), payload: null };
+    const initial = await recheckListing(operation, { fresh: true });
+    if (initial.outcome !== 'same') return refuseListing(initial);
     try {
       await assertBoundDomain(operation);
     } catch (error) {
@@ -865,6 +863,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
+    const final = await recheckListing(operation, { fresh: true });
+    if (final.outcome !== 'same') return refuseListing(final);
     let issued = false, coords;
     try { coords = transaction(db, () => {
       // A concurrent handoff may have saved first; its coordinates win.
@@ -881,7 +881,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       issued = true;
       // The handoff also binds the seller commitment it was verified against, as saved, for later readback.
       const witness = sellerCommitmentWitness(ops.get(operation.accountId, operation.id).state.protocol.commitment);
-      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
+      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: final.recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
       return saved;
     }); } catch (error) {
       if (error?.code !== 'payment_time_too_short') throw error;

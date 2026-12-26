@@ -34,7 +34,7 @@ import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listi
 import { EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, RETAINED_ROUTES, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
 import { appendDispatchRow, readSellerWireDispatch, registerDispatchAttempt } from './seller-wire-dispatch-history.mjs';
 import { purchaseListingPin } from './retained-seller-continuation.mjs';
-import { createSellerHttpsConnector } from './seller-https-connector.mjs';
+import { createSellerHttpsConnector, SellerHttpsConnectorError } from './seller-https-connector.mjs';
 import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
@@ -1398,27 +1398,27 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return requestId;
     });
   }
-  // Sends the command saved on handoff entry `requestId`, or answers from the entry with nothing sent once an answer is saved there.
-  // This includes a 5xx or held answer: readback never resends an answered command. A verified answer, or a definite signed
-  // refusal, is saved on the entry (with a proposal's Agreement binding after it) before the request records store the answer.
-  // A saved refusal is thrown as OperationError
-  // with the seller's code, message and status. The seller's withheld payment suspends the purchase and is thrown as that
-  // suspension, also when it is answered from the entry.
+  // Reuse every saved answer, including refusals. Only a timed out state read gets one more attempt here, with the same bytes.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
     if (entry.answer) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
-    // Both commitment paths and payment claims wait for the seller's native writes.
     const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
-    const body = savedCommandBody(entry);
-    const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: timeoutMs ?? (sellerWrite ? sellerRequestTimeoutMs : undefined) }));
+    const body = savedCommandBody(entry), end = performance.now() + sellerRequestTimeoutMs;
+    const send = ms => failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: ms }));
+    const sent = await send(timeoutMs ?? (sellerWrite ? sellerRequestTimeoutMs : undefined)).catch(error => {
+      if (entry.route !== DACS_SELLER_HTTP_PATHS.state || body.body?.route !== entry.route || !(error instanceof SellerHttpsConnectorError) || error.causeCode !== 'timeout') throw error;
+      const left = Math.min(approvalEnd(holder.get()), sellerSessionEnd(p)) - now();
+      const ms = Math.floor(Math.min(left, end - performance.now(), SELLER_REQUEST_POLICY[DACS_SELLER_SESSION_PATHS.commands].timeoutMs));
+      if (!(ms >= SELLER_TIMEOUT_MIN_MS)) throw error;
+      return send(ms);
+    });
     const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
     keepBinding(holder, saved);
     return finishAnswer(sent, requestRecords, saved);
   }
-  // Lets the request records store the answer of `sent`, saved on entry `saved`; a withheld payment is stored as the suspension
-  // that only the buyer's explicit resume clears, and thrown as it.
+  // Store the saved answer. A withheld payment raises a suspension that only the buyer's explicit resume clears.
   function finishAnswer(sent, requestRecords, saved) {
     const withheld = saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED;
     try { sent.finish(withheld ? SUSPENDED_FINISH : undefined); } catch (error) { requestRecords.failure(error); }
