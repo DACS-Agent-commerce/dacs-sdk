@@ -51,7 +51,7 @@ export function commitmentSweep(journal, visit, ended) {
         const retry = retries.get(key);
         if (retry?.after > performance.now()) continue;
 
-        let asked = false, progressed = false;
+        let asked = false, progressed = false, failed = false;
         const read = async work => {
           check();
           asked = true;
@@ -66,9 +66,9 @@ export function commitmentSweep(journal, visit, ended) {
         };
         try {
           await visit(key, row, { signal, check, read, progress() { progressed = true; } });
-        } catch { /* A busy lock or incomplete proof leaves this order held. */ }
+        } catch { failed = !signal.aborted; /* A busy lock or incomplete proof leaves this order held. */ }
         if (progressed) retries.delete(key);
-        else if (asked) {
+        else if (asked || failed) {
           const delay = Math.min(MAX_RETRY_MS, retry ? 2 * retry.delay : FIRST_RETRY_MS);
           retries.set(key, { delay, after: performance.now() + delay });
         }

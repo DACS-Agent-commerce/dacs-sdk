@@ -119,3 +119,18 @@ test('a late reply keeps the order held when the deadline has interrupted its pr
   await Promise.resolve();
   assert.equal(saves, 0);
 });
+
+test('an order whose records cannot be checked waits like one that was read, and the orders behind it go on', async t => {
+  const advance = clock(t), visits = [];
+  const sweep = commitmentSweep({ entries: async () => [order(1), order(2)] }, async name => {
+    visits.push(name);
+    if (name === key(1)) throw new Error('TEST unreadable record');
+  });
+  await sweep();
+  advance(119_999);
+  await sweep();
+  assert.deepEqual(visits, [key(1), key(2), key(2)]);
+  advance(1);
+  await sweep();
+  assert.equal(visits.filter(name => name === key(1)).length, 2);
+});
