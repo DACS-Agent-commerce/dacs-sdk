@@ -170,7 +170,7 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
     }
     if (accepted) current?.approved.push(request);
     if (accepted && approve.settle) current?.requests.push(request);
-    if (accepted === true && current && current.fresh !== false) {
+    if (accepted === true && current) {
       const now = () => clock?.now() ?? Date.now(), start = now(), steady = performance.now();
       current.expired = () => {
         if (current.signing) return false;
@@ -253,9 +253,8 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
     // Decides a request again after releasing what its earlier decision left held.
     async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
-    async decide(request, requestText, authorize, fresh = false) {
+    async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
-      attempt.fresh = fresh;
       let accepted, failure;
       // The ask ends when the approval cell's end signal aborts or the request's own check stops answering true.
       try { accepted = await runAheadApproval({ signal: approve.endSignal, authorize }, () => scope.run(attempt, () => ask(request))); } catch (error) { failure = error; }
@@ -309,7 +308,7 @@ function aheadApproval(wallet, approvalAttempt, stopped, network) {
     const captured = await approvalAttempt.capture(() => wallet.request({ method, params }));
     if (captured.answer !== undefined) return { answer: captured.answer };
     beforeAsking();
-    return approvalAttempt.decide(captured.request, captured.requestText, authorize, true);
+    return approvalAttempt.decide(captured.request, captured.requestText, authorize);
   };
 }
 
