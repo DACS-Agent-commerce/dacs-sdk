@@ -2198,6 +2198,13 @@ each node call and sends those bytes at most once. A presentation or Listing
 signature held back right after it was made is reused, with no new signature,
 only while no CREATE is stored for the Listing.
 
+The credentials that `ownCredentials` chooses are read from the seller's account
+record only for a new attempt. An unfinished attempt and a published Listing keep
+the claims they were stored with: linking a domain again, removing a link or an
+account record that can't be read changes nothing for them. To show a newer link,
+publish with a new `listingId`. Choosing other credentials in `seller.json` is
+refused like any other changed term.
+
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt, or the attempt was started by an earlier kit version that
 saved no report size, even though seller.json is unchanged; the attempt is kept and

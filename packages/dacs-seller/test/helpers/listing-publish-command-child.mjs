@@ -7,11 +7,12 @@
 //   (the node's broadcast, after or before it applies the CREATE) or `stage5` (the stage-5 link).
 // - `signal`: runs the real command and sends this process `options.signal` (SIGINT by default) at `options.at`, any of the
 //   points above but `scan` and `stage5`.
+// With `options.links` the node answers the seller's account record with these domain links.
 // The outcome is one `RESULT <JSON>` line: the refusal's code, detail and reason, the published stdout, the key and transaction
 // signatures, and the node's confirmations and broadcasts.
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { childContext, commandWorld } from './listing-publish-command-world.mjs';
+import { childContext, commandWorld, serveDomainLinks } from './listing-publish-command-world.mjs';
 
 const [mode, dataDirectory, optionsText] = process.argv.slice(2);
 const options = JSON.parse(optionsText);
@@ -51,6 +52,7 @@ function armCut() {
   }
 }
 
+if (options.links) serveDomainLinks(w.node, options.links);
 const result = {};
 try {
   armCut();

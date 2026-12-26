@@ -63,6 +63,7 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
   return records.some((record) => operations.has(record.operationId));
 }
 
+// The claims of a new attempt, from the seller's account record. An attempt that is stored and a published Listing keep theirs.
 async function chosenClaims({ endpoint, fetchImpl }, claim, chosen = []) {
   if (!chosen.length) return [];
   const address = addressForClaim(claim), account = address.slice(2);
@@ -82,17 +83,18 @@ async function chosenClaims({ endpoint, fetchImpl }, claim, chosen = []) {
   return claims;
 }
 
-const sameClaims = (bundle, claims) => canonicalize(bundle.claims.slice(1)) === canonicalize(claims);
+// True when `bundle` shows the credentials seller.json chooses. A link that changed since the claims were stored makes no difference.
+const sameChoice = (bundle, { ownCredentials = [] }) => canonicalize(bundle.claims.slice(1).map(({ ref }) => ref)) === canonicalize(ownCredentials);
 
 // True when `listing` has the seller `claim` and the terms the config gives at that version; a Listing the kit would not build differs.
-async function sameTerms(listing, config, claim, claims) {
+async function sameTerms(listing, config, claim) {
   let fromListing;
   try { fromListing = listingTermsFromListing(listing); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes });
-  return sameClaims(listing.seller.identity, claims) &&
+  return sameChoice(listing.seller.identity, config) &&
     canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
 }
 
@@ -134,7 +136,7 @@ async function adoptOrPublishListing(run) {
     return resumePublication(run, version, evidence);
   }
   const { listing, logicalAddress } = highest;
-  if (!(await sameTerms(listing, config, claim, run.claims))) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(listing, config, claim))) throw listingRefusal('listing_already_published');
   const { reference, receipt, signedProjection } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
   const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
     listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
@@ -144,10 +146,10 @@ async function adoptOrPublishListing(run) {
 
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
 // another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
-async function assertSameAttempt([intent], config, claim, claims) {
+async function assertSameAttempt([intent], config, claim) {
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
-  if (!sameClaims(intent.unsignedIdentityBundle, claims) ||
+  if (!sameChoice(intent.unsignedIdentityBundle, config) ||
       canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
     throw listingRefusal('listing_terms_differ_from_attempt');
   }
@@ -299,14 +301,14 @@ async function settlePublication(run) {
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) {
     if (stages.length > 0) {
-      await assertSameAttempt(stages, config, claim, run.claims);
+      await assertSameAttempt(stages, config, claim);
       await assertPinCapacity(dataDirectory);
       return resumePublication(run, stages[0].listingVersion, await publicationEvidence(run));
     }
     if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
-    return adoptOrPublishListing(run);
+    return adoptOrPublishListing({ ...run, claims: await chosenClaims(run.connection, claim, config.ownCredentials) });
   }
-  if (!(await sameTerms(published.listing, config, claim, run.claims))) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(published.listing, config, claim))) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
     expectedReference: published.reference, signedProjection: published.signedProjection });
   await syncListingStages(dataDirectory, listingId);
@@ -376,10 +378,9 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
     ({ claim } = await readStoredIdentity(config.keyPath, identity));
-    const claims = await chosenClaims(connection, claim, config.ownCredentials);
     reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
-    published = await settlePublication({ dataDirectory, config, claim, claims, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
+    published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
   } catch (error) {
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
