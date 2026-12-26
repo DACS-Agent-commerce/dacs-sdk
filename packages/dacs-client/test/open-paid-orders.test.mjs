@@ -759,7 +759,8 @@ test('an unreadable payment_uncertain foreign order without coordinates skips wi
     .run(cid, `TEST-n-${old}`, 'approve', 'TEST-other', '{}', 'msg', nowIso, nowIso);
   w.db.prepare('INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(`TEST-ap-${old}`, old, cid, other, hashOf(old), 'sig', nowIso);
-  const closingProtocol = createProtocolPurchases({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, store: createSqlitePurchaseStore(), closePayment: async () => ({}) });
+  const closingProtocol = createProtocolPurchases({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, store: createSqlitePurchaseStore(),
+    dacsProtocol: { signedLane: () => 'signed', closePayment: () => assert.fail('unexpected closePayment') } });
   closingProtocol.supportsMode = () => true;
   const service = createPurchaseService({
     db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, store: createSqlitePurchaseStore(), feeCeilingOs: '18000000000',

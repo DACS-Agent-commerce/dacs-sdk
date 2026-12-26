@@ -269,7 +269,7 @@ function pendingPaymentId(tx, row, { wire, seller, now, inFlight }) {
     const refused = holder.state === 'completed' && holder.status >= 400 && holder.text !== null;
     if (!original && !(refused && matchesAttempt(holder, last.requestHash))) continue;
     // A pending or prepared holder may give way only after it expires, its wire
-    // lease ends and no run of it is active here.
+    // lease ends and no command call for it is active in this process.
     const expired = ['prepared', 'pending'].includes(holder.state) && holder.text === null && holder.expiresAt <= time;
     if (running || inFlight.has(`${capabilityDigest}:${holder.requestId}`) || !(refused || expired)) uncertain();
     return payment.requestId;

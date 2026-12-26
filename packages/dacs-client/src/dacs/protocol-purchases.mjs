@@ -1356,7 +1356,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       try {
         const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload),
           remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })),
-          rebase: (patch) => pipe.holder.set(save(pipe.holder.get(), patch, { event: 'protocol_payment_progress' })) });
+          rebase: (_patch, time) => pipe.holder.set(save(pipe.holder.get(), (base) => rebaseLatePayment(base, payload, time), { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
         return answer;
       } finally { lateReports.delete(id); }
@@ -1718,7 +1718,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // event log only, and its flow ends with StaleProtocolCheck carrying its own
   // unsaved view, so nothing continues from a snapshot that was not saved.
   function save(operation, patch, { event = 'protocol_step', data = {}, toStatus, attempt } = {}) {
-    const own = { ...operation.state.protocol, ...patch, ...(attempt ? { attempts: withAttempt(operation.state.protocol, attempt) } : {}) };
+    const build = typeof patch === 'function' ? patch : () => patch;
+    const own = { ...operation.state.protocol, ...build(operation.state.protocol), ...(attempt ? { attempts: withAttempt(operation.state.protocol, attempt) } : {}) };
     const result = transaction(db, () => {
       const stored = ops.get(operation.accountId, operation.id);
       if (!stored) throw new OperationError('not_found', 'operation not found');
@@ -1732,7 +1733,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         return { notSaved };
       }
       const base = stored.state.protocol;
-      const protocol = { ...base, ...patch, ...(attempt ? { attempts: withAttempt(base, attempt) } : {}), revision: held + 1, progressGeneration: progressGenerationOf(stored) + 1 };
+      const resolved = build(base);
+      if (resolved === null) return { saved: stored };
+      const protocol = { ...base, ...resolved, ...(attempt ? { attempts: withAttempt(base, attempt) } : {}), revision: held + 1, progressGeneration: progressGenerationOf(stored) + 1 };
       // Retire the progress snapshot with its handoff. Only a verified result fills the space again.
       if (event === 'protocol_seller_command_answered' && base.delegatedCommandHandoffs?.[data.requestId]?.answer && paymentLookup(base, data.requestId)) {
         const key = sessionRequestKey(data.requestId), withheld = protocol.delegatedCommandHandoffs[data.requestId].refusal?.cause === EXPLICIT_RESUME_REQUIRED;

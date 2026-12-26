@@ -76,7 +76,7 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
 
   const time = now(), rebased = rebaseLatePayment(p, payload, time);
   if (rebased) {
-    rebase?.(rebased);
+    rebase?.(rebased, time);
     throw stillUndecided();
   }
   assertLatePaymentDue(p, payload, time);

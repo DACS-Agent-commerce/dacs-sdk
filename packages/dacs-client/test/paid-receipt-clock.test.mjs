@@ -130,3 +130,77 @@ test('a signed 429 replay refusal on a late lookup pauses and stops before askin
   assert.equal(asks, 1);
   assert.deepEqual(remembered, { requestId: 'r2', received: 20_000, pause: 5_000, lookup: true, lateAfterLookup: true });
 });
+
+test('reportLate rebases a future wait before sending and throws undecided', async () => {
+  const { assertLatePaymentDue, reportLate } = await import('../src/dacs/late-payment.mjs');
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const { canonicalize } = await import('@kynesyslabs/dacs');
+  const payload = { jobId: 'job', txHash: 'ef'.repeat(32) };
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller', expiresAt: 999_999 };
+  const bodyB64 = Buffer.from(canonicalize({ requestId: 'report', scope, delegation: { payload: {}, signature: 's' }, body: { route: PAYMENTS, jobId: 'job', payload } })).toString('base64url');
+  const key = sessionRequestKey('report'), time = 10_000;
+  const p = {
+    sessionBegin: { scope },
+    sessionCommandCapability: { generation: 1 },
+    sessionDelegation: { payload: {}, signature: 's' },
+    delegatedCommandHandoffs: { report: { ...scope, route: PAYMENTS, bodyB64, stage: 'pending', revision: 1 } },
+    paymentProgress: { requestId: 'report', received: time + CLOCK_BACK_MS, pause: 5_000, lookup: true },
+    sellerRequests: { [key]: { sentAt: time + CLOCK_BACK_MS, undecided: true } },
+  };
+  assert.throws(() => assertLatePaymentDue(p, payload, time), { code: 'seller_command_answer_invalid' });
+  let asks = 0, rebasedArgs = null;
+  await assert.rejects(reportLate({
+    holder: { get: () => ({ state: { protocol: p } }) },
+    failures: { send: (fn) => fn() },
+    client: { command: async () => { asks++; } },
+  }, payload, 10_000, 'report', {
+    now: () => time, minimum: 1_000, admit: () => 'report', remember: () => {},
+    rebase: (patch, at) => { rebasedArgs = { patch, at }; }, paymentOpen: () => true,
+  }), { code: 'seller_command_answer_invalid' });
+  assert.equal(asks, 0);
+  assert.deepEqual(rebasedArgs, {
+    at: time,
+    patch: {
+      paymentProgress: { requestId: 'report', received: time, pause: 5_000, lookup: true },
+      sellerRequests: { [key]: { sentAt: time, undecided: true } },
+    },
+  });
+});
+
+test('requestRecords.start rebases a late payment wait on the stored row and preserves concurrent request records', async () => {
+  const { createSellerRequestRecords } = await import('../src/dacs/protocol-purchases.mjs');
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const { canonicalize } = await import('@kynesyslabs/dacs');
+  const { DACS_SELLER_SESSION_PATHS } = await import('@kynesyslabs/dacs/wire');
+  const time = 10_000, payload = { jobId: 'job', txHash: '12'.repeat(32) };
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller', expiresAt: 999_999 };
+  const body = { requestId: 'report', scope, delegation: { payload: {}, signature: 's' }, body: { route: PAYMENTS, jobId: 'job', payload } };
+  const bodyHash = '0'.repeat(64);
+  const bodyB64 = Buffer.from(canonicalize(body)).toString('base64url');
+  const key = sessionRequestKey('report'), otherKey = sessionRequestKey('other');
+  let stored = {
+    id: 'op-1', accountId: 'acct-1', status: 'settled_verified', expiresAt: '2099-01-01T00:00:00.000Z',
+    state: {
+      protocol: {
+        revision: 2, progressGeneration: 2,
+        sessionBegin: { scope },
+        delegatedCommandHandoffs: { report: { ...scope, route: PAYMENTS, bodyB64, bodyHash, stage: 'pending', revision: 1 } },
+        sellerRequests: {
+          [key]: { path: DACS_SELLER_SESSION_PATHS.commands, bodyB64, bodyHash, attemptId: 1, lastClass: 'unknown', sentAt: time + CLOCK_BACK_MS, undecided: true },
+          [otherKey]: { path: DACS_SELLER_SESSION_PATHS.commands, bodyB64, bodyHash, attemptId: 1, lastClass: 'unknown', sentAt: time - 1_000 },
+        },
+      },
+    },
+  };
+  let seen = structuredClone(stored);
+  delete seen.state.protocol.sellerRequests[otherKey];
+  const ops = {
+    get: () => stored,
+    transition: (_id, _from, _to, { state }) => { stored = { ...stored, state: { ...stored.state, ...state } }; return stored; },
+  };
+  const holder = { get: () => seen, set: (next) => { seen = next; } };
+  const records = createSellerRequestRecords({ db: {}, ops, transaction: (_db, fn) => fn(), holder, now: () => time });
+  assert.throws(() => records.start(DACS_SELLER_SESSION_PATHS.commands, body, true), { code: 'seller_command_answer_invalid' });
+  assert.equal(seen.state.protocol.sellerRequests[key].sentAt, time);
+  assert.deepEqual(seen.state.protocol.sellerRequests[otherKey], stored.state.protocol.sellerRequests[otherKey]);
+});
