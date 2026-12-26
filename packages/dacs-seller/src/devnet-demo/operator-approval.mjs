@@ -379,6 +379,7 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
     const before=hourlyRows(live,at,'before');
     const committed=new Set(before.filter(row=>row.artifactKind==='FinalityCommitmentRecord'&&row.outcome==='spent').map(row=>row.jobId));
     const starts=new Set(before.filter(row=>row.contextSlot||(row.artifactKind==='CompositeVerificationRecord'&&!committed.has(row.jobId))).map(row=>row.jobId));
+    starts.delete(jobId);
     if(starts.size>=CONTEXT_START_PLACES)return 'hourly-write-limit';
   }
   return null;
