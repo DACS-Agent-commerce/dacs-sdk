@@ -3,6 +3,7 @@
 // one payload and one nonce. The purchase service, stores, protocol, Listing verifier and chain reader are the real ones over the
 // worlds in helpers/; only the node, the Directory, the seller and the clock are stand-ins.
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { contentHash } from '@kynesyslabs/dacs';
@@ -39,9 +40,9 @@ const ofType = (w, p, type) => w.history(p).filter((event) => event.type === typ
 const walletBlocked = (w) => w.coordinates.unresolvedForSender(w.wallet.address, '', BLOCKS_PURCHASE).length > 0;
 
 // The real service over a world's own database, stores and chain, with another Listing verifier or protocol.
-function serviceOver(w, { verifier, protocol }) {
+function serviceOver(w, { verifier, protocol, ops = w.ops }) {
   const store = createSqlitePurchaseStore(), now = () => NOW;
-  return createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, store, verifier, chain: w.chain, protocol, now, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
+  return createPurchaseService({ db: w.db, ops, coordinates: w.coordinates, store, verifier, chain: w.chain, protocol, now, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
     accounts: createLocalPurchaseAccount({ db: w.db, store, wallet: w.wallet.address, now }), purposes: { APPROVE_PURCHASE: PURPOSE },
     challenges: createPurchaseChallenges({ db: w.db, store, origin: ORIGIN, purpose: PURPOSE, ttlMs: 5 * MINUTE, now }), config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN } });
 }
@@ -226,11 +227,39 @@ test('without the protocol reader, delegated approval checks the purchase status
   assert.deepEqual([count(w, 'approvals'), w.sends()], [0, 0]);
 });
 
-test('after restart the service can accept a payment approval once for a purchase without a delegated session', async (t) => {
+test('after restart the service checks the saved terms under the write lock and accepts one approval without delegation', async (t) => {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.seedCommitted('TEST-payment-approval');
   const approval = await signedApproval(w, p);
   await w.restart();
-  const { operation, payload } = await w.service.approve(approval);
+  const writer = new DatabaseSync(w.db.location());
+  t.after(() => writer.close());
+  const change = writer.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')) WHERE id = ?`);
+  const original = w.operation(p).terms, unused = w.table('challenges');
+  change.run(p.operationId);
+  await assert.rejects(w.service.approve(approval), { code: 'approval_scope_changed' });
+  assert.equal(w.table('challenges'), unused);
+  assert.deepEqual([w.operation(p).status, count(w, 'approvals')], ['awaiting_approval', 0]);
+  writer.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(original), p.operationId);
+
+  // Try the same edit from a second connection as the approval reads the saved delegation.
+  let checked = false;
+  const ops = { ...w.ops, getByHandoff(...args) {
+    const row = w.ops.getByHandoff(...args);
+    if (row.status === 'awaiting_approval') {
+      const protocol = row.terms.protocol;
+      row.terms.protocol = { ...protocol, get sellerTransport() {
+        const saved = protocol.sellerTransport;
+        assert.throws(() => change.run(p.operationId), { errcode: 5 }); // SQLITE_BUSY
+        checked = true;
+        return saved;
+      } };
+    }
+    return row;
+  } };
+  const service = serviceOver(w, { ops, verifier: w.verifier, protocol: w.compose({ withStop: false }).protocol });
+  const { operation, payload } = await service.approve(approval);
+  assert.equal(checked, true);
+  assert.deepEqual(w.operation(p).terms, original);
   assert.equal(operation.status, 'payment_handoff');
   assert.ok(payload);
   await assert.rejects(w.service.approve(approval), { code: 'invalid_state' });

@@ -2835,13 +2835,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
+    if (operation.status === 'agreement_pending') throw new OperationError('approval_scope_changed', 'The approved values differ or are missing. No payment was started. This purchase can continue only with the approved values.');
     if (operation.status === 'payment_handoff') throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
     throw changedApproval();
   }
 
-  // Read the Agreement and commitment from the chain before approval, handoff and guard. Only approval can
-  // reuse proofs verified within the short TTL. A purchase readback cache hit for the Agreement reuses the
-  // authenticated transaction and block proof and reads the current program state again.
+  // Only approval can reuse recent chain proofs for the Agreement and commitment. An Agreement cache hit
+  // reuses the authenticated transaction and block proof and reads the current program state again.
   async function recheckCommitment(operation, { reuseVerified = false } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
