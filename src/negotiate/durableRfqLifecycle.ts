@@ -34,6 +34,8 @@ import {
   attachNegotiationSignature,
   buildNegotiationMessage,
   readNegotiationMessage,
+  NegotiationMessageError,
+  refuse as refuseMessage,
   type NegotiationAbortReason,
   type NegotiationDraft,
   type NegotiationMessageCode,
@@ -56,6 +58,7 @@ import {
   type RfqAgreementInput,
 } from "./rfqAgreement.js";
 import type { AgreementSigner } from "./fixedPrice.js";
+import { checkRfqPacketSize } from "./rfqPacketSize.js";
 import { negotiationChannelId } from "./negotiationId.js";
 import { nothingHappened, refuseTurn, type NegotiationTurnCode } from "./negotiationRefusals.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
@@ -530,6 +533,7 @@ function packetMaterial<TSignature>(
 export function rfqLifecyclePacketId<TSignature>(
   packet: Omit<RfqLifecyclePacket<TSignature>, "packetId">,
 ): string {
+  checkRfqPacketSize(packet);
   return sha256Hex(canonicalize(snapshot(packetMaterial(packet), "RFQ packet")));
 }
 
@@ -543,6 +547,7 @@ function withPacketId<TSignature>(
 }
 
 function capturePacket<TSignature>(value: unknown): RfqLifecyclePacket<TSignature> {
+  checkRfqPacketSize(value);
   const packet = snapshot(value, "RFQ lifecycle packet") as RfqLifecyclePacket<TSignature>;
   const required =
     packet.kind === "turn"
@@ -2565,6 +2570,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       try {
         packet = capturePacket(candidate);
       } catch (cause) {
+        if (cause instanceof NegotiationMessageError) {
+          return admissionFailure({ ...refuseMessage(cause.code), reason: cause.message });
+        }
         return {
           status: "rejected",
           reason: cause instanceof Error ? cause.message : "RFQ packet is malformed",

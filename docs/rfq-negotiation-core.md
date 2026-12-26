@@ -174,6 +174,11 @@ more at the limit. The time of a step is never earlier than the last saved time:
 a clock that is set back makes a talk longer by no more than that difference and
 never brings back a late message or an ended talk.
 
+The receiver checks packet sizes before copying or hashing. Its budget is
+64 KiB per packet, with up to 16 KiB of UTF-8 per field, 1,024 members per
+container and 32 levels of nesting. The signed turn still has a separate
+4,096-byte limit after Base64URL decoding.
+
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is

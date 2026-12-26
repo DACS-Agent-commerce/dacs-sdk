@@ -1,6 +1,8 @@
 import { describe, expect, test, vi } from "vitest";
 
+import * as canonicalSnapshot from "../../src/canonical/snapshot.js";
 import {
+  rfqLifecyclePacketId,
   createDurableRfqLifecycleClient,
   createInMemoryDurableRfqLifecycleStore,
   durableRfqLifecycleTransitionViolation,
@@ -396,4 +398,42 @@ test("an ended talk sends nothing more after a restart", async () => {
   expect(await answer(restarted.resumeOutbox(JOB_ID))).toBe("ready");
   expect(sent.buyer).toHaveLength(1);
   expect(await status(ours)).toBe("aborted");
+});
+
+describe("packet size on receipt", () => {
+  test("refuses a megabyte, nested fields and an oversized total before copying", async () => {
+    const { seller: theirs } = await talk();
+    const { channelId } = await theirs.record();
+    const packet = packetOf(channelId, buyer, "offer", 1, { amount: "8" });
+    const large = "a".repeat(1_048_576);
+    const copy = vi.spyOn(canonicalSnapshot, "snapshotCanonicalJsonRead");
+    try {
+      for (const fields of [
+        { message: large }, { jobId: large }, { sender: large }, { packetId: large },
+        { kind: "agreement-proposal", plan: { draft: { terms: large } } },
+        { kind: "agreement-contribution", sellerContribution: { signature: { value: large } } },
+        { extra: Array(9).fill("a".repeat(8192)) },
+        { extra: "€".repeat(6000) },
+      ]) {
+        const result = await theirs.client.receive({ ...packet, ...fields });
+        expect(copy).not.toHaveBeenCalled();
+        expect(result).toMatchObject({
+          status: "rejected", code: "negotiation.message_too_large",
+          sentence: `The other side sent a message that is too long. It was ignored. ${NOTHING_HAPPENED}`,
+        });
+      }
+    } finally {
+      copy.mockRestore();
+    }
+  });
+
+  test("applies the 4096 byte limit to the decoded message", async () => {
+    const { seller: theirs } = await talk();
+    const { channelId } = await theirs.record();
+    const { packetId: _id, ...packet } = packetOf(channelId, buyer, "offer", 1, { amount: "8" });
+    for (const [size, code] of [[4096, "message_not_json"], [4097, "message_too_large"]] as const) {
+      const body = { ...packet, message: Buffer.alloc(size, 0xff).toString("base64url") };
+      expect(await answer(theirs.client.receive({ ...body, packetId: rfqLifecyclePacketId(body) }))).toBe(code);
+    }
+  });
 });

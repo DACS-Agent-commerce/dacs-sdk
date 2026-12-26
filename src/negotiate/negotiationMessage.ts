@@ -284,7 +284,7 @@ export function readNegotiationMessage(
   return readMessage(bytes, channelId, members);
 }
 
-function refuse(code: NegotiationMessageCode): NegotiationRefusal {
+export function refuse(code: NegotiationMessageCode): NegotiationRefusal {
   const [decision, sentence] = REFUSALS[code];
   return { decision, code, sentence: `${sentence} Nothing was bought or paid.` };
 }
