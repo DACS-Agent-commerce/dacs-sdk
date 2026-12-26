@@ -1138,38 +1138,33 @@ export async function verifyBundleCore(
 
   const signatures: SignatureCheck[] = [];
   const seenSignatureClaims = new Set<string>();
+  const validSignerIdentities = new Set<string>();
   for (const s of sigs) {
     const party = typeof s.party === "string" ? s.party : "";
-    const parsedParty = parseCanonicalClaimReference(party);
-    const canonicalParty = parsedParty !== null;
-    const canonicalPartyIdentity = parsedParty
-      ? `${parsedParty.identity.scheme}:${parsedParty.identity.identifier}`
-      : null;
-    const authorizedParty = canonicalPartyIdentity !== null &&
-      partyIdentitySet.has(canonicalPartyIdentity);
+    const identity = claimIdentityKey(party);
     const encodedSignature = typeof s.value === "string" ? s.value : "";
     const signatureBytes = isCanonicalBase64Url(encodedSignature)
       ? Uint8Array.from(Buffer.from(encodedSignature, "base64url"))
       : null;
     let verdict: SignatureVerdict;
-    if (!canonicalParty) {
+    if (identity === null) {
       verdict = "unverified";
     } else if (
-      !authorizedParty ||
+      !partyIdentitySet.has(identity) ||
       s.algorithm !== "ed25519" ||
       signatureBytes === null ||
       signatureBytes.length !== 64 ||
-      seenSignatureClaims.has(canonicalPartyIdentity!)
+      seenSignatureClaims.has(identity)
     ) {
       // §10.4.1 / CORE §B.7: every carried signature must name a session
       // party, dispatch by its declared algorithm, and use exact SIG-6 bytes.
       // Unsupported algorithms are never reinterpreted as Ed25519.
       verdict = "invalid";
     } else {
-      seenSignatureClaims.add(canonicalPartyIdentity!);
+      seenSignatureClaims.add(identity);
       // Resolve once. The branch above deliberately avoids exposing an
       // unauthorized or algorithm-confused signature to caller callbacks.
-      const resolvedKey = await deps.resolvePublicKey(canonicalPartyIdentity!);
+      const resolvedKey = await deps.resolvePublicKey(identity);
       if (!resolvedKey) {
         verdict = "unverified";
       } else if (
@@ -1185,6 +1180,7 @@ export async function verifyBundleCore(
           Uint8Array.from(resolvedKey),
         );
         verdict = verified === true ? "valid" : "invalid";
+        if (verdict === "valid") validSignerIdentities.add(identity);
       }
     }
     signatures.push({ party, verdict });
@@ -1674,20 +1670,16 @@ export async function verifyBundleCore(
 
   const anyInvalid = signatures.some((c) => c.verdict === "invalid");
   const anyError = signatures.some((c) => c.verdict === "error");
-  const anyValid = signatures.some((c) => c.verdict === "valid");
-  const validSignatureClaims = signatures
-    .filter((c) => c.verdict === "valid")
-    .map((c) => c.party);
+  const anyValid = validSignerIdentities.size > 0;
   const missingRequiredSignatures = requiredSignatureClaims(
     bundle,
     agreementArtifact,
     parties,
     signatures.length,
-  ).filter((claim) =>
-    !validSignatureClaims.some((candidate) =>
-      sameCanonicalClaimIdentity(candidate, claim)
-    )
-  );
+  ).filter((claim) => {
+    const identity = claimIdentityKey(claim);
+    return identity === null || !validSignerIdentities.has(identity);
+  });
   const sigOk = canonicalBundleClaims && anyValid && !anyInvalid && !anyError;
   const fullyVerified =
     canonicalBundleClaims &&

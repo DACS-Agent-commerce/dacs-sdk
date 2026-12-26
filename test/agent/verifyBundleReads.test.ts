@@ -72,6 +72,15 @@ describe("claims read while a bundle with a claim that is not canonical is check
     expect(reads).toBeLessThan(20);
   });
 
+  it("reads a required claim once for all valid signers", async () => {
+    const parties = bundleWith({}).parties;
+    parties[1] = party("seller", LONG);
+    const signatures = parties.slice(2).map(({ primaryClaim }) => bundleSignature(primaryClaim));
+    const { result, reads } = await check({ parties, signatures });
+    expect(result.signatures).toEqual(signatures.map(({ party }) => ({ party, verdict: "valid" })));
+    expect(reads).toBeLessThan(20);
+  });
+
   it("reads the evaluated party of a vet record once for all bundle parties", async () => {
     const record = {
       recordVersion: "1",
