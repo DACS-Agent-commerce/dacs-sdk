@@ -350,29 +350,23 @@ describe("the time in the Agreement", () => {
     return opened;
   }
 
-  test("may be ten minutes from the clock of each side, the same as for a fixed price", async () => {
+  test.each([
+    [-WINDOW, "ready"], [WINDOW, "ready"], [-WINDOW - 1, FAR_FROM_CLOCK], [WINDOW + 1, FAR_FROM_CLOCK],
+  ])("checks a difference of %i ms against each clock", async (distance, expected) => {
     expect(GENERATED_AT_SKEW_MS).toBe(WINDOW);
     expect(SELLER_KIT_SKEW_MS).toBe(WINDOW);
-    for (const [distance, expected] of [
-      [-WINDOW, "ready"], [WINDOW, "ready"], [-WINDOW - 1, WRONG_TIME], [WINDOW + 1, FAR_FROM_CLOCK],
-    ] as const) {
-      const { buyer: ours, seller: theirs } = await acceptedLater();
-      const generatedAt = NOW + 800_000 + distance;
-      // The hash can't be worked out for a time that is refused, so any hash shows the refusal.
-      const approval = expected === WRONG_TIME
-        ? { generatedAt, approvedAgreementHash: "a".repeat(64) }
-        : approvalOf(await ours.record(), generatedAt);
-      expect(await answer(ours.client.startAgreement(JOB_ID, approval)), `buyer ${distance}`).toBe(expected);
-      if (expected !== WRONG_TIME) {
-        const packet = await proposalOf(theirs, generatedAt);
-        expect(await answer(theirs.client.receive(packet)), `seller ${distance}`).toBe(expected);
-      }
-    }
+    const { buyer: ours, seller: theirs, clock } = await acceptedLater();
+    const generatedAt = NOW + 800_000 + Math.max(0, distance);
+    clock(generatedAt - distance);
+    const approval = approvalOf(await ours.record(), generatedAt);
+    expect(await answer(ours.client.startAgreement(JOB_ID, approval)), `buyer ${distance}`).toBe(expected);
+    const packet = await proposalOf(theirs, generatedAt);
+    expect(await answer(theirs.client.receive(packet)), `seller ${distance}`).toBe(expected);
   });
 
   test.each([
     ["behind", -WINDOW, "ready"],
-    ["ahead", WINDOW, "ready"],
+    ["ahead", WINDOW, WRONG_TIME],
     ["too far behind", -WINDOW - 1, FAR_FROM_CLOCK],
     ["too far ahead", WINDOW + 1, WRONG_TIME],
   ])("is checked by the seller's own clock, here %s", async (_case, distance, expected) => {
@@ -382,22 +376,23 @@ describe("the time in the Agreement", () => {
     expect(theirs.signAgreement).toHaveBeenCalledTimes(expected === "ready" ? 1 : 0);
   });
 
-  test("counts from the accept, not from the start of the talk", async () => {
+  test("allows generation at the saved accept and refuses one millisecond earlier", async () => {
     const { buyer: ours, clock } = await acceptedLater();
     clock(NOW + 1_600_000);
     expect(await start(ours, NOW + 800_000)).toBe(FAR_FROM_CLOCK);
     const record = await ours.record();
-    expect(agreementOf(record, NOW + 200_000).generatedAt).toBe(NOW + 200_000);
-    expect(() => agreementOf(record, NOW + 199_999)).toThrow("generation time is invalid");
+    expect(agreementOf(record, NOW + 800_000).generatedAt).toBe(NOW + 800_000);
+    expect(() => agreementOf(record, NOW + 799_999)).toThrow("generation time is invalid");
+    expect(() => agreementOf(record, NOW + 200_000)).toThrow("generation time is invalid");
   });
 
   test("lies inside the validity of the Listing to the millisecond", async () => {
     const { buyer: ours } = await agreedTalk();
     const record = await ours.record();
     const { notBefore, notAfter } = record.authority.verifiedListing.listing.validity;
-    const at = (awaitingSince: number) => ({ ...record, session: { ...record.session, awaitingSince } });
-    expect(agreementOf(record, notBefore).generatedAt).toBe(notBefore);
-    expect(() => agreementOf(record, notBefore - 1)).toThrow("generation time is invalid");
+    const at = (awaitingSince: number) => ({ ...record, session: { ...record.session, startedAt: Math.min(NOW, awaitingSince), awaitingSince } });
+    expect(agreementOf(at(notBefore), notBefore).generatedAt).toBe(notBefore);
+    expect(() => agreementOf(at(notBefore - 1), notBefore - 1)).toThrow("generation time is invalid");
     expect(agreementOf(at(notAfter!), notAfter!).generatedAt).toBe(notAfter);
     expect(() => agreementOf(at(notAfter!), notAfter! + 1)).toThrow("generation time is invalid");
   });

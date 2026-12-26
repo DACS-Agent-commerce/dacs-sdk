@@ -269,7 +269,7 @@ export function deriveRfqAgreement(
   // side that holds it. The buyer's clock wrote generatedAt.
   if (
     !isSafeTime(input.generatedAt) ||
-    input.generatedAt < input.session.awaitingSince - GENERATED_AT_SKEW_MS ||
+    input.generatedAt < input.session.awaitingSince ||
     input.generatedAt < listing.validity.notBefore ||
     (listing.validity.notAfter !== undefined &&
       input.generatedAt > listing.validity.notAfter)

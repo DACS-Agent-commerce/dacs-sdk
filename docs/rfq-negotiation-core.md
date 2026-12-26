@@ -248,9 +248,9 @@ A negotiation has one Agreement: another proposal gets
 its signature. If the talk has ended meanwhile, the signature is neither saved
 nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
 
-`generatedAt` comes from the buyer's clock. It may be 10 minutes away from the
-clock of the side that checks it, either way, and 10 minutes before the accept
-was saved there. The seller's side compares it with `arrivedAt`, so a person may
+`generatedAt` comes from the buyer's clock. It must be at or after the time
+each side saved the accept and within 10 minutes of that side's clock.
+The seller's side compares it with `arrivedAt`, so a person may
 take longer to decide. The seller's yes comes too late when the Listing has run
 out, when the time for the delivery that counts from `generatedAt` is over, or
 when the time limit of the talk since the accept is over. The proposal then gets
