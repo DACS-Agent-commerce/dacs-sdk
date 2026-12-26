@@ -434,6 +434,135 @@ test("a run accepts 24 decision files and refuses 25", async () => {
   }
 });
 
+for (const [first, second, result] of [
+  ["unresolved payment", "finish", "refuse"],
+  ["stop after payment", "finish", "refuse"],
+  ["pay", "unresolved again", "refuse"],
+  ["pay", "fee readback", "match"],
+  ["pay", "fee readback", "different"],
+]) {
+  test(`repeated payment approvals require matching reported digests (${first}, ${second}, ${result})`, async () => {
+    const steps = second === "finish" ? [first, second] : [first, second, "pass"];
+    const { log, stage, produce, refuse } = await history(...steps);
+    if (second !== "finish") log(1, "payment");
+    if (result === "different") stage(1, "unreadable", previous => { previous.evidence.at(-1).sha256 = sha256Hex("other"); });
+    if (result === "match") assert.equal((await produce()).outcome, "created");
+    else await refuse(runId(1) + ".*payment");
+  });
+}
+
+test("one report cannot establish equal digests for two approvals in a single run", async () => {
+  const { approve, refuse } = await history("pay", "pass");
+  approve(runId(0), requestDecision("payment", 4));
+  await refuse(runId(0) + ".*payment");
+});
+
+test("each repeated payment approval needs a distinct report even after an equal pair", async () => {
+  const { log, refuse } = await history("pay", "fee readback", "pass");
+  log(1, "payment", "payment");
+  await refuse(runId(1) + ".*payment");
+});
+
+test("a seller timeout cannot account for an earlier unreported payment approval", async () => {
+  const { refuse } = await history("unresolved payment", "seller timeout", "pass");
+  await refuse(runId(1) + ".*missing decisions");
+});
+
+test("a paid run without decisions identifies its run and the missing payment approval", async () => {
+  const { refuse } = await history("wait", "fee readback", "pass");
+  await refuse(runId(1) + ".*missing.*payment.*decision");
+});
+
+test("a run with no record identifies the required install file", async () => {
+  const { set, refuse } = await history("stop before requests", "wait", "finish");
+  await set.fs.unlink(join(set.evidenceDirectory, "runs", runId(0), install + ".json"));
+  await refuse(runId(0) + ".*empty-directory-install.json");
+});
+
+test("a missing numbered decision identifies its run and file", async () => {
+  const { set, refuse } = await history("pay", "pass");
+  await set.fs.unlink(join(set.evidenceDirectory, "approvals", runId(0), "decision-2.json"));
+  await refuse(runId(0) + ".*decision-2.json");
+});
+
+test("an empty decision directory identifies the run missing its decisions", async () => {
+  const { set, refuse } = await history("wait", "wait again", "finish");
+  await set.fs.mkdir(join(set.evidenceDirectory, "approvals", runId(1)));
+  await refuse(runId(1) + ".*missing.*decisions");
+});
+
+for (const directory of ["approvals", "runs"]) {
+  test(`an unreadable ${directory} directory identifies the affected run`, async () => {
+    const { set, refuse } = await history("wait", "wait again", "finish");
+    const readdir = set.fs.readdir;
+    set.fs.readdir = (path, limit) => {
+      if (path === join(set.evidenceDirectory, directory, runId(0))) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return readdir(path, limit);
+    };
+    await refuse(runId(0) + ".*unreadable.*directory");
+  });
+}
+
+test("one run has at most one two-process result", async () => {
+  const { stage, refuse } = await history("pay", "pass");
+  stage(0, "waiting");
+  await refuse(runId(0) + ".*multiple.*records");
+});
+
+for (const [problem, change, field] of [
+  ["record kind", previous => { previous.kind = unreadable; }, "kind"],
+  ["extra binding", previous => { previous.bindings.extra = true; }, "bindings"],
+  ["unknown evidence", previous => { previous.evidence.push({ ...paid[0], name: "unknown" }); }, "evidence"],
+  ["repeated evidence", previous => { previous.evidence.push(previous.evidence[0]); }, "evidence"],
+  ["missing evidence", previous => { previous.evidence.shift(); }, "node-observed-evidence"],
+  ["absent seller", previous => { delete previous.seller; }, "seller"],
+]) {
+  test(`the earlier run identifies its inconsistent ${problem}`, async () => {
+    const { write, record, refuse } = await history("wait", "wait again", "finish");
+    const previous = { ...structuredClone(record), id: kind + ":" + runId(1), status: "failed",
+      cause: "two_process_client_failed: 1", jobId: null, evidence: structuredClone(observed) };
+    change(previous);
+    write(`runs/${runId(1)}/${kind}.json`, previous);
+    await refuse(runId(1) + ".*" + field);
+  });
+}
+
+test("a fee record with a missing paid write identifies the run and digest", async () => {
+  const { stage, refuse } = await history("pay", "pass");
+  stage(0, "unreadable", previous => { previous.evidence.pop(); });
+  await refuse(runId(0) + ".*paid-write-payment");
+});
+
+test("a passing readback needs its own creation digest", async () => {
+  const { set, record, refuse } = await history("unresolved payment", "pass");
+  set.writeResult({ ...record, id: kind + ":" + runId(1), evidence: [...observed, paid[1]] });
+  await refuse("paid-write-agreement-create");
+});
+
+for (const [field, change] of [
+  ["entry keys", entry => { entry.extra = 1; }],
+  ["mode", entry => { entry.mode = "other"; }],
+  ["timestamp type", entry => { entry.at = "1"; }],
+  ["address", entry => { entry.request.address = ""; }],
+  ["sign shape", entry => { entry.request.extra = true; }],
+  ["send keys", entry => { entry.request.extra = true; }],
+  ["purpose", entry => { entry.request.purpose = ""; }],
+  ["fee ceiling form", entry => { entry.request.content.feeCeilingOs = "01"; }],
+  ["payment action", entry => { entry.request.content.action = "other"; }],
+  ["creation kind", entry => { entry.kind = "other"; }],
+  ["jobId text", entry => { entry.request.content.jobId = 1; }],
+]) {
+  test(`a logged approval requires valid ${field}`, async () => {
+    const { approve, refuse } = await history("pay", "pass");
+    const entry = field === "sign shape" ? requestDecision("sign", 2) :
+      field === "payment action" ? requestDecision("payment", 3) : decision("job-1");
+    change(entry);
+    entry.requestSha256 = sha256Hex(canonicalize(entry.request));
+    approve(runId(0), entry);
+    await refuse(runId(0) + ".*decision-" + entry.seq + ".json");
+  });
+}
+
 const policyFile = "scripts/release-policy.json";
 function scratch(t) {
   const path = mkdtempSync(join(tmpdir(), "qualification-checkout-"));

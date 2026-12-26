@@ -91,7 +91,6 @@ npm run release:qualification:run -- plugin --evidence <dir> --run-id <id> --plu
 Use a new run id for every attempt. Releases use Node 22.22.2. Recording requires synchronous module hooks
 (Node 22.15+ in the 22 line or 23.5+). On older versions the recorder refuses and the failed run uses up its id.
 Set `DACS_RELEASE_NODE_RPC_URL` and `DACS_RELEASE_SELLER_CLAIM` for the node check. Neither reaches the tests.
-
 Keep the checkout at the frozen revision. Use the frozen set of five archives for the SDK dependencies in a separate candidate tree and record
 its graph first. The command checks the revision, reviewed suite, source, manifest, lock, graph receipt and node.
 Pass the directory containing both consume locks as `--receipts`. Use the clean SDK checkout described below.
@@ -342,6 +341,8 @@ What the fixture run does not show:
   After approval the client may fail again while the payment is unresolved. The passing readback must report
   both writes. Each recorded digest must match it. Once reported, both writes must appear on each readback
   without decisions. The records contain no store path or count of requests.
+- Each payment approval needs a separate matching pair of recorded digests if more than one approval appears.
+  A history error identifies the run and the missing or conflicting evidence. Keep the original records intact.
 - When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
   record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
 
