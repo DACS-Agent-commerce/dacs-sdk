@@ -318,7 +318,7 @@ for (const restart of [false, true]) for (const signed of [false, true]) {
     const full = Promise.withResolvers(), resume = Promise.withResolvers(), others = new Map();
     let active = 0, holding = false, installed = false;
     const wait = () => {
-      if (++active === 8 + 3 * others.size) full.resolve();
+      if (++active === 8 + 6 * others.size) full.resolve();
       return resume.promise;
     };
     const capabilities = (built) => {
@@ -355,7 +355,7 @@ for (const restart of [false, true]) for (const signed of [false, true]) {
     const health = await healthOf(b);
     holding = true;
     const requests = Array.from({ length: 8 }, health);
-    for (const body of others.values()) for (let i = 0; i < 3; i++) requests.push(ask(b, body));
+    for (const body of others.values()) for (let i = 0; i < 6; i++) requests.push(ask(b, body));
     try {
       await Promise.race([full.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
       holding = false;
