@@ -4,7 +4,7 @@
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
-import { hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
@@ -21,8 +21,8 @@ export const COMMIT_WAIT_INTERVAL_MS = 5_000;
 /** COMMIT_WAIT_MAX_ATTEMPTS caps how many `protocolRecheck` calls one run makes while waiting for the commitment. */
 export const COMMIT_WAIT_MAX_ATTEMPTS = 12;
 
-/** AGREEMENT_COMMIT_PENDING_MESSAGE tells the operator nothing was paid and how to continue at the commit wait limit. */
-export const AGREEMENT_COMMIT_PENDING_MESSAGE = 'The seller has not committed yet; nothing was paid, and the same command continues this purchase.';
+/** AGREEMENT_COMMIT_PENDING_MESSAGE tells the operator nothing was paid and how to continue while the token window is open. */
+export const AGREEMENT_COMMIT_PENDING_MESSAGE = 'The seller has not committed yet; nothing was paid, and the same command continues this purchase. Run it before the 14-minute token window ends.';
 
 // How often the active continuation re-observes a reported payment; it never repeats a payment or Agreement call.
 const POLL_INTERVAL_MS = 2_000;
@@ -193,13 +193,17 @@ const sleep = (clock, ms, latch) => new Promise((resolve) => {
 });
 
 function recordAnchorHashes(record, operation) {
-  const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
-  if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
+  const pushUnique = (hash) => {
+    if (typeof hash !== 'string' || !CREATE_HASH.test(hash)) return;
+    if (!record.transactions.some((entry) => entry.step === 'agreement-submit' && entry.hash === hash)) {
+      record.transaction('agreement-submit', hash);
+    }
+  };
+  pushUnique(operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value);
   const tuple = operation?.state?.protocol?.commitment?.anchoredB64;
   if (tuple) {
     const commitment = JSON.parse(Buffer.from(tuple, 'base64').toString('utf8'));
-    const hash = commitment?.anchorReceipt?.transactionRef?.value;
-    if (typeof hash === 'string' && CREATE_HASH.test(hash)) record.transaction('agreement-submit', hash);
+    pushUnique(commitment?.anchorReceipt?.transactionRef?.value);
   }
 }
 
@@ -668,10 +672,16 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     clock.clearTimer(tokenTimer);
   }
 
-  // Bounded wait for the seller's commitment using the service's own recheck of the saved purchase (no new submit or signatures).
+  // Bounded wait for the seller's commitment via protocolRecheck (may issue the single Agreement CREATE from saved signatures; requests no new signatures or payment).
   async function awaitAgreementCommit({ waitBeforeFirst }) {
     const stopPending = () => {
       if (latch.stopped()) return false;
+      if (clock.now() >= tokenWindowEnd) {
+        record.step('agreement-submit', 'incomplete', 'token_window_elapsed');
+        lastCodes = { code: 'token_window_elapsed' };
+        latch.stop('unknown-outcome');
+        return false;
+      }
       record.step('agreement-submit', 'refused', 'agreement_commit_pending');
       lastCodes = { code: 'agreement_commit_pending', action: CONTINUE_SAME_COMMAND_ACTION };
       latch.stop('refused');
@@ -708,6 +718,12 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
             operationId, token, ...(resumeSuspensionId ? { resumeSuspensionId } : {}),
           })), expired,
         ]));
+      } catch (error) {
+        if (error?.code === 'token_window_elapsed' || error?.code === 'run_stopped' || resumeSuspensionId
+          || HOST_STOP_SUSPENSION_CAUSES.has(error?.code) || error?.code === 'profile_not_admitted') throw error;
+        if (clock.now() >= tokenWindowEnd) throw refusalError('token_window_elapsed', 'the purchase token window ended');
+        if (classifyStepError(error).unknown) continue;
+        throw error;
       } finally { clock.clearTimer(timer); }
       if (answer === DEADLINE || clock.now() >= end) return stopPending();
       operation = answer?.operation ?? operation;

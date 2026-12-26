@@ -733,10 +733,12 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
     cells.buyer = () => { started += 1; return fakeBuyer(); };
     cells.seller = () => { started += 1; return sellerStub(); };
     const term = terminal();
-    assert.equal(await runTestnetBuy({ argv: buyArgv(endedWorld), io: term.io, clock: cliClock() }), 1);
+    const expectedExit = code === 'purchase_already_delivered' ? 0 : 1;
+    assert.equal(await runTestnetBuy({ argv: buyArgv(endedWorld), io: term.io, clock: cliClock() }), expectedExit);
     assert.equal(started, 0);
     assert.equal((await readRecord(endedWorld.resultPath)).stop.code, code);
     assert.match(term.written(), /new state directory/i);
+    if (code === 'purchase_cancelled') assert.match(term.written(), /transfer sent earlier can still arrive/i);
   }
 
   // Elapsed token window refuses without starting seller or calling buyer.

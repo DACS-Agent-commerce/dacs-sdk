@@ -461,3 +461,67 @@ test('formatTokenWindowElapsedMessage reports unreadable window, payment state a
   assert.match(unknown, /wallet's payments/i);
   assert.doesNotMatch(unknown, /readback/i);
 });
+
+test('resume with a saved Agreement signature calls protocolRecheck without waiting 5 seconds', async () => {
+  const delays = [];
+  let recheckSawTimer = null;
+  const manualClock = {
+    now: () => 5_000,
+    setTimer(_fire, ms) { delays.push(ms); return delays.length; },
+    clearTimer() {},
+  };
+  const buyer = makeBuyer();
+  buyer.on('protocolRecheck', () => {
+    recheckSawTimer = delays.includes(5_000);
+    return { operation: op('awaiting_approval', { stage: 'seller-committed', agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } }) };
+  });
+  const saved = op('agreement_pending', { stage: 'agreement-anchored', planned: {}, signatures: { agreement: 'SAVED-AGREE' } });
+  const { record } = await runResume(buyer, saved, { c: manualClock, tokenWindowEnd: 605_000 });
+  assert.equal(record.success, true);
+  assert.equal(recheckSawTimer, false);
+  assert.equal(buyer.count('protocolRecheck'), 1);
+});
+
+test('acquireRunLock refuses a second real process and frees the lock after exit or SIGKILL', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-lock-proc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const lockUrl = new URL('../../scripts/testnet-buy/resume.mjs', import.meta.url).href;
+  const holdCode = `import { acquireRunLock } from ${JSON.stringify(lockUrl)}; const lock = await acquireRunLock(${JSON.stringify(dir)}); process.stdout.write('LOCKED\\n'); setInterval(() => {}, 10_000);`;
+  const tryCode = `import { acquireRunLock } from ${JSON.stringify(lockUrl)}; try { const lock = await acquireRunLock(${JSON.stringify(dir)}); lock.release(); process.stdout.write('ACQUIRED\\n'); } catch (e) { process.stdout.write(String(e?.code) + '\\n'); process.exit(1); }`;
+
+  const holder = spawn(process.execPath, ['--input-type=module', '-e', holdCode], { stdio: ['ignore', 'pipe', 'pipe'] });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch { /* already gone */ } });
+  await new Promise((resolve, reject) => {
+    holder.stdout.on('data', (chunk) => { if (String(chunk).includes('LOCKED')) resolve(); });
+    holder.once('exit', (code) => reject(new Error(`holder exited early: ${code}`)));
+  });
+
+  const second = await new Promise((resolve) => {
+    let out = '';
+    const child = spawn(process.execPath, ['--input-type=module', '-e', tryCode], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.on('data', (chunk) => { out += String(chunk); });
+    child.once('exit', (code) => resolve({ code, out: out.trim() }));
+  });
+  assert.equal(second.code, 1);
+  assert.equal(second.out, 'state_dir_busy');
+
+  holder.kill('SIGKILL');
+  await new Promise((resolve) => holder.once('exit', resolve));
+
+  const third = await new Promise((resolve) => {
+    let out = '';
+    const child = spawn(process.execPath, ['--input-type=module', '-e', tryCode], { stdio: ['ignore', 'pipe', 'pipe'] });
+    child.stdout.on('data', (chunk) => { out += String(chunk); });
+    child.once('exit', (code) => resolve({ code, out: out.trim() }));
+  });
+  assert.equal(third.code, 0);
+  assert.equal(third.out, 'ACQUIRED');
+});
+
+test('classifySavedPurchase cancelled message states an earlier transfer can still arrive', () => {
+  const classified = classifySavedPurchase(op('cancelled', {}));
+  assert.equal(classified.code, 'purchase_cancelled');
+  assert.match(classified.message, /transfer sent earlier can still arrive/i);
+  assert.match(classified.message, /wallet's payments/i);
+});

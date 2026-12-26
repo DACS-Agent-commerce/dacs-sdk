@@ -838,3 +838,46 @@ test('agreementCommitPending routes an authenticated agreement_rejected from pro
   assert.equal(buyer.requestCount('sendTransaction'), 0);
   assert.deepEqual(record.stop, { reason: 'refused', code: 'agreement_rejected' });
 });
+
+test('agreementCommitPending continues past a throwing recheck and stops with agreement_commit_pending when failures persist', async () => {
+  const transient = happyBuyer();
+  let calls = 0;
+  transient.on('agreementSubmit', () => ({ operation: operation('agreement_pending', 'agreement-anchored') }));
+  transient.on('protocolRecheck', () => {
+    calls += 1;
+    if (calls === 1) throw new Error('temporary failure');
+    return { operation: operation('awaiting_approval', 'seller-committed', { state: { protocol: { stage: 'seller-committed',
+      agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } } } }) };
+  });
+  const okRun = await drive({ buyer: transient });
+  assert.equal(okRun.record.success, true);
+  assert.equal(calls, 2);
+
+  const failing = happyBuyer();
+  failing.on('agreementSubmit', () => ({ operation: operation('agreement_pending', 'agreement-anchored') }));
+  failing.on('protocolRecheck', () => { throw new Error('temporary failure'); });
+  const failRun = await drive({ buyer: failing });
+  assert.equal(failRun.record.success, false);
+  assert.equal(failing.count('protocolRecheck'), COMMIT_WAIT_MAX_ATTEMPTS);
+  assert.deepEqual(failRun.record.stop, { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' });
+});
+
+test('agreementCommitPending records each anchor transaction hash once across repeated rechecks', async () => {
+  const buyer = happyBuyer();
+  let calls = 0;
+  const commitHash = 'ef'.repeat(32);
+  const commitment = Buffer.from(JSON.stringify({ anchorReceipt: { transactionRef: { value: commitHash } } }), 'utf8').toString('base64');
+  const pendingOp = (status, stage) => operation(status, stage, { state: { protocol: { stage,
+    agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } }, commitment: { anchoredB64: commitment } } } });
+  buyer.on('agreementSubmit', () => ({ operation: pendingOp('agreement_pending', 'agreement-anchored') }));
+  buyer.on('protocolRecheck', () => {
+    calls += 1;
+    return { operation: calls < 3 ? pendingOp('agreement_pending', 'agreement-anchored') : pendingOp('awaiting_approval', 'seller-committed') };
+  });
+  const { record } = await drive({ buyer });
+  assert.equal(record.success, true);
+  assert.deepEqual(record.transactions.filter((entry) => entry.step === 'agreement-submit'), [
+    { step: 'agreement-submit', hash: CREATE_HASH },
+    { step: 'agreement-submit', hash: commitHash },
+  ]);
+});

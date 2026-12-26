@@ -144,7 +144,7 @@ export function classifySavedPurchase(operation) {
       state: 'ended',
       code: 'purchase_cancelled',
       status: 'cancelled',
-      message: 'The saved purchase was cancelled; a new purchase needs a new state directory.',
+      message: 'The saved purchase was cancelled; a transfer sent earlier can still arrive and settle it. Check the wallet\'s payments before starting a new purchase in a new state directory.',
     };
   }
   if (status === 'expired') {

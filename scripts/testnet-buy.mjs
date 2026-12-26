@@ -175,15 +175,7 @@ function readPassphrase({ input, output, latch }) {
   });
 }
 
-async function openStateRoot(command, stateDir) {
-  if (command === 'buy') {
-    try { await nodeFs.mkdir(stateDir, { mode: 0o700 }); }
-    catch (cause) {
-      if (cause?.code === 'EEXIST') throw Object.assign(new Error('the buy state directory already exists', { cause }), { code: 'state_dir_exists' });
-      throw Object.assign(new Error('the buy state directory could not be created', { cause }), { code: 'state_dir_invalid' });
-    }
-    return;
-  }
+async function openReadbackStateRoot(stateDir) {
   let info;
   try { info = await nodeFs.stat(stateDir); }
   catch (cause) {
@@ -299,6 +291,13 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       }
       const classified = classifySavedPurchase(resumeOp);
       if (classified.state !== 'open') {
+        if (classified.code === 'purchase_already_delivered') {
+          io.stdout.write(`${classified.message}\n`);
+          record.step('prepare', 'ok', classified.code, classified.status);
+          record.stop = { reason: 'none', code: classified.code, causeCode: classified.status };
+          record.success = true;
+          return;
+        }
         if (classified.code !== 'purchase_suspended') io.stdout.write(`${classified.message}\n`);
         const isEnded = classified.state === 'ended';
         record.step('prepare', isEnded ? 'refused' : 'unknown', classified.code, classified.status);
@@ -402,7 +401,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
 
 async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'];
-  await openStateRoot('readback', stateDir);
+  await openReadbackStateRoot(stateDir);
   const policy = await openPurchasePolicy({ stateDir, mode: 'readback', policy: values.policy });
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
   stopIfLatched(latch, 'readback');
@@ -505,7 +504,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     await finishRecord(handle, record, wallNow);
     if (record.stop?.code === 'agreement_commit_pending') output.write(`${AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
     if (record.stop?.code === 'purchase_suspended') output.write(`${PURCHASE_SUSPENDED_MESSAGE}\n`);
-    if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
+    if (!record.success && record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {
     disarm();
