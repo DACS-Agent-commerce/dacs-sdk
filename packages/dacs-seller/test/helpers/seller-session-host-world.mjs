@@ -131,6 +131,12 @@ const mapValues = (object, change) => Object.fromEntries(Object.entries(object).
 function paymentFixture(saved = null) {
   const transfers = new Map(saved?.transfers ?? []), blocks = new Map(saved?.blocks ?? []);
   const callOf = (row) => row.body?.params?.[0] ?? {};
+  // The node's other blocks and these name each other's hashes.
+  let blockHash;
+  const joinBlocks = (node) => {
+    const others = node.blockHash;
+    node.blockHash = blockHash = (number) => (blocks.has(number) ? sha256Hex(`TEST-payment-block:${number}`) : others(number));
+  };
   const isPaymentRead = (row) => {
     const { message, data } = callOf(row);
     return message === 'getBlockByNumber' ? blocks.has(data?.blockNumber) : TRANSFER_READS.has(message) && transfers.has(data?.hash);
@@ -139,8 +145,8 @@ function paymentFixture(saved = null) {
     const { message, data } = callOf(row);
     if (message === 'getBlockByNumber') {
       const block = blocks.get(data?.blockNumber);
-      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
-        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: blockHash(block.number),
+        content: { timestamp: block.includedAt / 1000, previousHash: blockHash(block.number - 1), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
@@ -156,7 +162,7 @@ function paymentFixture(saved = null) {
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
-  return { isPaymentRead, answer, include, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
+  return { isPaymentRead, answer, include, joinBlocks, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
 }
 
 // Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
@@ -649,6 +655,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   addresses = observeAddresses(node, payments.isPaymentRead);
   replies = replyChain(node);
   replies.add(payments.answer);
+  payments.joinBlocks(node);
   node.blockOf = blockAfterPayments;
   const participantImplementations = enrollment([buyer.claim, ...rowBuyers ?? []]);
   let buyerWithdrawn = false, currentLease = null;
