@@ -1928,7 +1928,7 @@ async function validateEntitlement(
     verifierBytes = signedBytes(ENTITLEMENT_SEPARATOR, hash);
     verifierRecordBefore = canonicalize(verifierRecord);
     verifierSignatureBefore = canonicalize(verifierSignature);
-    const expectedBytes = verifierBytes.slice();
+    const expectedBytes = Uint8Array.from(verifierBytes);
     verification = structuredClone(await deps.verifyEntitlementSignature({
       record: verifierRecord,
       signedBytes: verifierBytes,
@@ -2061,7 +2061,7 @@ async function validatePayloadAttestationRecord(
     signatureBytesInput = signedBytes(PAYLOAD_ATTESTATION_SEPARATOR, recordHash);
     signatureRecordBefore = canonicalize(signatureRecordInput);
     signatureEnvelopeBefore = canonicalize(signatureEnvelopeInput);
-    const expectedBytes = signatureBytesInput.slice();
+    const expectedBytes = Uint8Array.from(signatureBytesInput);
     signatureResult = structuredClone(await deps.verifyPayloadAttestationSignature({
       record: signatureRecordInput,
       signedBytes: signatureBytesInput,
@@ -2736,7 +2736,7 @@ async function signAuditSourceCommitment(
       SELLER_FULFILMENT_AUDIT_SOURCE_COMMITMENT_SEPARATOR,
       auditSourceCommitmentHash(unsigned),
     );
-    expectedBytes = bytes.slice();
+    expectedBytes = Uint8Array.from(bytes);
     contextBefore = canonicalize(context);
   } catch (error) {
     return {
