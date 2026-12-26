@@ -104,7 +104,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (result.proven) await retire(key, row, kept);
   }
 
-  closers.set(journal, { close, sweep: async (ended) => {
+  const ended = new Map();
+  closers.set(journal, { close, ended, sweep: async () => {
     for (const [key, row] of await journal.entries()) {
       if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified') continue;
       const artifact = row.input.artifact;
@@ -123,4 +124,5 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 }
 
 export const markClosedCommitment = (journal, key) => closers.get(journal)?.close(key, false);
-export const sweepCommitments = (journal, ended) => closers.get(journal)?.sweep(ended);
+export const sweepCommitments = (journal) => closers.get(journal)?.sweep();
+export const expiredAgreement = (journal, jobId) => closers.get(journal)?.ended.get(jobId);

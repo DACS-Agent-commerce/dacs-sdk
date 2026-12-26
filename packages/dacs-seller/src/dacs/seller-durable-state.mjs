@@ -16,7 +16,6 @@ import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './f
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
 
-/** The domain every local journal-integrity signature starts with. */
 // The transport store's job reader identifies this open host. Only its wallet's
 // completed proof can end a pending early commitment without an inclusion.
 const commitmentExpiry = new WeakMap();
@@ -24,6 +23,7 @@ export function bindCommitmentExpiry(jobSlotReleased, ended) {
   commitmentExpiry.set(jobSlotReleased, ended);
 }
 
+/** The domain every local journal-integrity signature starts with. */
 export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-state:v1:';
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);

@@ -4,7 +4,7 @@ import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesysla
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey, isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { bindCommitmentWindow, commitmentKey, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
-import { trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { expiredAgreement, trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { findHeldWrite } from '../src/devnet-demo/wallet-lane-hold.mjs';
 
 const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: 'a'.repeat(64) };
@@ -37,7 +37,8 @@ function shop(stopAt = 0) {
   const source = new Map([entry('signed'), entry('dispatch-started'), entry('dispatch-withheld'), [lane, issued], [transfer, issued]]);
   const artifacts = new Map([[key, intent], [wallet, issued]]);
   const node = { head: 100, number: 0, calls: [], owner: false, name: false, known: true };
-  const saved = [], ended = new Map();
+  const saved = [];
+  let ended;
   let locked = false, stopped = false, released = false;
   function save(key) {
     assert.ok(locked);
@@ -95,7 +96,8 @@ function shop(stopAt = 0) {
     bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => 40_001);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input }; } });
-    return () => sweepCommitments(artifactJournal, ended);
+    ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
+    return () => sweepCommitments(artifactJournal);
   }
   const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
   async function completeNext() {
@@ -115,7 +117,7 @@ function shop(stopAt = 0) {
     });
     return true;
   }
-  return { open, node, saved, ended, first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
+  return { open, node, saved, ended: () => ended(), first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
 }
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
@@ -137,7 +139,7 @@ for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
     assert.equal(s.held().state, 'free');
     assert.ok(s.node.calls.includes('getTxByHash'));
     assert.equal(s.node.calls.filter((name) => name === 'getBlockByNumber').length, 18);
-    assert.equal(s.ended.size, 1);
+    assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
     assert.equal(await s.completeNext(), true);
     assert.equal(s.node.number, 1);
     assert.equal(s.saved.filter((key) => key === 'approval').length, 1);

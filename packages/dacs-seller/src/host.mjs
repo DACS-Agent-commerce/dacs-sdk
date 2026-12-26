@@ -113,7 +113,7 @@ import { SellerTransportError, createSellerTransportStore, sellerStoreInternals 
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
-import { sweepCommitments } from './devnet-demo/commitment-close.mjs';
+import { expiredAgreement, sweepCommitments } from './devnet-demo/commitment-close.mjs';
 import { bindCommitmentExpiry } from './dacs/seller-durable-state.mjs';
 import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
@@ -450,12 +450,12 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
-    const endedCommitments = new Map();
     const commitmentEnded = (jobId) => {
-      if (!endedCommitments.has(jobId)) return false;
-      const session = agent.durableSessionOf(jobId);
-      return Boolean(session && session.agreementHash && session.agreementHash === endedCommitments.get(jobId)
-        && !session.commitment && !session.settlementBound);
+      const hash = productionPort && expiredAgreement(session.artifactJournal, jobId);
+      if (!hash) return false;
+      const order = agent.durableSessionOf(jobId);
+      return Boolean(order && order.agreementHash === hash && !order.commitment && !order.settlementBound
+        && !agent.holdsRecordedPayment(jobId));
     };
     const retainsUnfinishedWork = (target) => {
       if ([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path) && commitmentEnded(target.jobId)) return false;
@@ -587,7 +587,7 @@ export async function startSellerHost(options) {
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
       && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
     const checkCommitments = async () => {
-      if (productionPort) await sweepCommitments(session.artifactJournal, endedCommitments);
+      if (productionPort) await sweepCommitments(session.artifactJournal);
     };
     await checkCommitments().catch(() => {});
     capacity.releaseTerminalAllocations(keepPaidJobOpen);

@@ -23,10 +23,9 @@ for (const restart of [false, true]) {
     assert.equal(refused.buyerClass, 'suspended');
     assert.equal(asks, initial);
     assert.deepEqual(r.broadcasts(first), []);
-    const ended = new Map();
     r.node.room10 = true;
     const closing = r.node.head;
-    await sweepCommitments(artifacts, ended);
+    await sweepCommitments(artifacts);
     assert.match((await readHeldWrite(r.files.dataDirectory)).write.reason, new RegExp(`Needs block ${closing + 16}`));
     if (restart) await r.restart();
     const remove = r.world.addReply(({ body }) => {
@@ -37,10 +36,10 @@ for (const restart of [false, true]) {
     });
     try {
       r.node.head = closing + 15;
-      await sweepCommitments(artifacts, ended);
+      await sweepCommitments(artifacts);
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'held');
       r.node.head += 1;
-      await sweepCommitments(artifacts, ended);
+      await sweepCommitments(artifacts);
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'free');
       assert.equal(asks, initial);
     } finally { remove(); }
