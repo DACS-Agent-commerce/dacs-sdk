@@ -383,8 +383,8 @@ test("the final install lock must be bounded and regular", () => {
 
 test("the publisher refuses a final install lock whose graph matches the manifest but whose SDK entry is not an exact registry entry", () => {
   const edits = {
-    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.2.tgz"; return lock; },
-    "other version": (lock) => { lock.packages[`node_modules/${CORE}`].version = "0.1.0-alpha.3"; return lock; },
+    "file resolution": (lock) => { lock.packages[`node_modules/${CORE}`].resolved = "file:../dacs-0.1.0-alpha.3.tgz"; return lock; },
+    "other version": (lock) => { lock.packages[`node_modules/${CORE}`].version = "0.1.0-alpha.4"; return lock; },
   };
   for (const [label, edit] of Object.entries(edits)) {
     const fixture = publisherFixture({ existing: ALL_EXISTING, finalLock: edit, qualifiedLock: edit });
@@ -434,7 +434,7 @@ test("an archive with a correct SHA-256 receipt and wrong SHA-512 integrity refu
 });
 
 test("an archive that packs another name or version than its receipt refuses before npm", () => {
-  for (const packedManifest of [{ name: "TEST-other-package", version: PLANNED }, { name: HOST, version: "0.1.0-alpha.3" }]) {
+  for (const packedManifest of [{ name: "TEST-other-package", version: PLANNED }, { name: HOST, version: "0.1.0-alpha.4" }]) {
     const fixture = publisherFixture();
     const packed = packedArchive(packedManifest);
     writeFileSync(join(fixture.artifactDirectory, `${basename(HOST)}-${PLANNED}.tgz`), packed);
