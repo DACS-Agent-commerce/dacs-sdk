@@ -72,6 +72,7 @@ export class SellerAgentError extends Error {
 // What the native profile reads and writes instead of a fixture substrate.
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
 const NATIVE_PROFILE_FIXTURE = Object.freeze({ read: fixtureDisabled, write: fixtureDisabled });
+const COMMITMENT_RECORD_MARGIN_MS = 60_000;
 const DELIVERY_SCHEMA_DEADLINE_MS = 10_000;
 // The operator's check of an open order's report: how long after the request it starts, so that a slow module does not delay the
 // answer, and how long one check of a job stands for its later requests.
@@ -90,7 +91,7 @@ export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required',
 // A payment claim other than the one whose work the agent retains
 // (seller_native_evidence_conflict) is refused before anything of it runs, and
 // so is a payment whose transaction hash is not 64 hexadecimal digits (payment_tx_hash_invalid).
-// A first commitment at or after the Agreement deadline (agreement_deadline_passed) is refused before any write, signature or send.
+// A first commitment inside the recording margin (agreement_deadline_passed) is refused before any write, signature or send.
 export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', 'deliverable_unavailable', ...SELLER_PRE_EFFECT_REFUSALS]);
 /** Synchronous signing-time guard requiring that the deliverable check passed for the exact target hash in this call. */
 export function assertDeliverableChecked(checkedHash, expectedHash) {
@@ -1371,11 +1372,16 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ? { agreement: candidate, ref: fixtureRef(agreementAddress, session.agreementHash), native: null }
       : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection);
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
-    // A payment is accepted only when included before the Agreement's deadline, so a first commitment at or after it could never be paid.
-    // Work already retained (an attempt, a publication request or the commitment) is finished or read back as before.
+    // A fresh publication needs time for both the signature and its inclusion. Reads and retained sends have no clock gate.
+    let commitmentRefusal = null;
+    const assertSigningWindow = () => {
+      if (agreement.terms.deadline - now() <= COMMITMENT_RECORD_MARGIN_MS) {
+        commitmentRefusal = new SellerAgentError('agreement_deadline_passed', 'too little time remains to record the commitment before the Agreement deadline', 409);
+        throw commitmentRefusal;
+      }
+    };
     const assertBeforeDeadline = () => {
-      if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked
-          && now() >= agreement.terms.deadline) throw new SellerAgentError('agreement_deadline_passed', 'the Agreement deadline has passed, so no payment for it could be accepted', 409);
+      if (!session.commitment && session.commitCreatedAt === undefined && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked) assertSigningWindow();
     };
     assertBeforeDeadline();
     const firstCommitmentAttempt = !readbackOnly && !session.commitment && session.commitCreatedAt === undefined
@@ -1429,7 +1435,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let nativeCommitmentProjection;
     let readFailure;
     let commitmentMayPublishAgain = false;
-    let commitmentDeliverableRefusal = null;
     try {
       finalized = await commitFixedPriceAgreement(
         {
@@ -1444,9 +1449,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               jobId,
               recheck: () => {
                 if (readbackOnly) readbackRequired();
+                assertSigningWindow();
                 if (nativeProfile && deliverableProducer) {
                   try { assertDeliverableChecked(checkedCommitAgreementHash, session.agreementHash); }
-                  catch (error) { commitmentDeliverableRefusal = error; throw error; }
+                  catch (error) { commitmentRefusal = error; throw error; }
                 }
               },
             }),
@@ -1466,7 +1472,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
                   await verifyDeliverableBeforeSigning({ jobId, agreement });
                   checkedCommitAgreementHash = session.agreementHash;
                 } catch (error) {
-                  commitmentDeliverableRefusal = error;
+                  commitmentRefusal = error;
                   throw error;
                 }
               }
@@ -1486,12 +1492,17 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             if (session.commitmentPublishAsked && !commitmentMayPublishAgain) readbackRequired();
             if (nativeProfile && deliverableProducer) {
               try { assertDeliverableChecked(checkedCommitAgreementHash, session.agreementHash); }
-              catch (error) { commitmentDeliverableRefusal = error; throw error; }
+              catch (error) { commitmentRefusal = error; throw error; }
             }
-            heldFor(jobId)?.();
+            const authorizeSigning = () => {
+              const held = heldFor(jobId)();
+              assertSigningWindow();
+              return held;
+            };
+            authorizeSigning();
             session.commitmentPublishAsked = true;
             persist(session);
-            const out=await nativeArtifactAnchor.publish({logicalAddress,artifact:commitmentRecord,artifactKind:'FinalityCommitmentRecord',authorize:heldFor(jobId),authorizeSigning:heldFor(jobId),
+            const out=await nativeArtifactAnchor.publish({logicalAddress,artifact:commitmentRecord,artifactKind:'FinalityCommitmentRecord',authorize:heldFor(jobId),authorizeSigning,
               ...commitmentCreatePass(jobId,session)});
             if(out.status!=='present') throw new Error(out.reason ?? 'native commitment publication is indeterminate');
             nativeCommitmentProjection=out.signedProjection;
@@ -1501,6 +1512,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           ...commitmentReader(anchors, claim, (cause) => { readFailure = cause; }),
           submit: async (logicalAddress, commitmentRecord) => {
             if (readbackOnly) readbackRequired();
+            assertSigningWindow();
             const receipt = (await anchorOnce(logicalAddress, commitmentRecord)).receipt;
             return { record: commitmentRecord, nativeAddress: receipt.nativeAddress, anchorTxRef: fixtureTxRef(receipt), anchorReceipt: receipt };
           },
@@ -1508,7 +1520,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         commitmentVerifier,
       );
     } catch (error) {
-      if (commitmentDeliverableRefusal) throw commitmentDeliverableRefusal;
+      if (commitmentRefusal) throw commitmentRefusal;
       throw new SellerAgentError('commitment_failed', 'commitment_failed',503,{cause:readFailure ?? error});
     }
     if (early) {

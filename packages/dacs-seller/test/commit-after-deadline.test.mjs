@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB } from './helpers/protocol-fixture.mjs';
-import { NOW } from './helpers/protocol-fixture.mjs';
+import { JOB, NOW } from './helpers/protocol-fixture.mjs';
 import { SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 
+const signatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
 const untilDeadline = (agreement) => agreement.terms.deadline - NOW;
 
 test('a first commitment at the Agreement deadline is refused and leaves no commitment work', async (t) => {
@@ -16,10 +18,53 @@ test('a first commitment at the Agreement deadline is refused and leaves no comm
   assert.equal(f.local.writes.length, 0);
 });
 
-test('a first commitment one millisecond before the Agreement deadline is accepted', async (t) => {
+test('a first commitment with one millisecond beyond the signing margin is signed and published once', async (t) => {
   const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
-  f.advance(untilDeadline(agreement) - 1);
+  const before = signatures(f);
+  f.advance(untilDeadline(agreement) - 60_001);
   assert.equal((await agent.commit({ jobId: JOB })).status, 'committed');
+  assert.equal(signatures(f), before + 1);
+  assert.equal(f.local.writes.length, 1);
+});
+
+test('the signing margin excludes its boundary before and after restart', async (t) => {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  f.advance(untilDeadline(agreement) - 60_000);
+  for (const current of [agent, null]) {
+    const seller = current ?? await f.open(), before = signatures(f);
+    await assert.rejects(seller.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
+    assert.equal(seller.retainsCommitmentWork(JOB), false);
+    assert.equal(signatures(f), before);
+    assert.equal(f.local.writes.length, 0);
+    seller.close();
+  }
+});
+
+test('an unsigned CREATE is refused at the margin after restart', async (t) => {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  let asked = 0;
+  f.native.readRetained = async () => provenUnsignedAbsence('no CREATE intent');
+  f.native.publish = async () => { asked++; throw new Error('operator_closing'); };
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
+  agent.close();
+  f.advance(untilDeadline(agreement) - 60_000);
+  const fresh = await f.open(), before = signatures(f);
+  await assert.rejects(fresh.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
+  assert.equal(signatures(f), before);
+  assert.equal(asked, 1);
+  assert.equal(f.local.writes.length, 0);
+});
+
+test('the wallet checks the margin again when approval returns', async (t) => {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  const publish = f.native.publish;
+  f.native.publish = async (input) => {
+    f.advance(untilDeadline(agreement) - 60_000);
+    input.authorizeSigning();
+    return publish(input);
+  };
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
+  assert.equal(f.local.writes.length, 0);
 });
 
 test('a commitment made before the deadline is read back after it', async (t) => {
