@@ -234,6 +234,7 @@ export function parseCanonicalClaimReference(
     const query = remainder.slice(question + 1);
     if (!query) return null;
     const keys: string[] = [];
+    const seen = new Set<string>();
     for (const parameter of query.split("&")) {
       const equals = parameter.indexOf("=");
       if (equals <= 0 || equals !== parameter.lastIndexOf("=")) return null;
@@ -241,7 +242,8 @@ export function parseCanonicalClaimReference(
       const entry = parameter.slice(equals + 1);
       const decodedKey = decodeCanonicalParameterSegment(key);
       if (decodedKey === null || decodeCanonicalParameterSegment(entry) === null ||
-          keys.includes(decodedKey)) return null;
+          seen.has(decodedKey)) return null;
+      seen.add(decodedKey);
       keys.push(decodedKey);
     }
     if (keys.some((key, index) =>
@@ -279,6 +281,20 @@ export function requireCanonicalClaimReference(
     });
   }
   return parsed;
+}
+
+/** The CORE B.1 CF-3 identity as one string, equal for two references of one identity; null when not canonical. */
+export function claimIdentityKey(value: unknown): string | null {
+  const parsed = parseCanonicalClaimReference(value);
+  return parsed === null
+    ? null
+    : `${parsed.identity.scheme}:${parsed.identity.identifier}`;
+}
+
+/** Whether a claim has the CF-3 identity of `reference`, which is parsed once. */
+export function carriesClaim(claims: ReadonlyArray<{ readonly ref: unknown }>, reference: unknown): boolean {
+  const wanted = claimIdentityKey(reference);
+  return wanted !== null && claims.some((claim) => claimIdentityKey(claim.ref) === wanted);
 }
 
 /** CORE B.1 CF-3 comparison: scheme + identifier only; parameters are advisory. */

@@ -94,6 +94,7 @@ export const WEIGHTS = {
     "capacity-reconciliation.test.mjs": 17.3,
     "challenge-ledger.test.mjs": 6.5,
     "challenge-route-wire.test.mjs": 14.7,
+    "claim-reads.test.mjs": 0.7,
     "cli-approval-public.test.mjs": 39.3,
     "cli-approvals-command-host.test.mjs": 15.1,
     "cli-approvals-command.test.mjs": 0.7,

@@ -38,7 +38,7 @@ import {
 import { signedBytes } from "../crypto/signing.js";
 import { DacsError } from "../errors.js";
 import {
-  parseCanonicalClaimReference,
+  claimIdentityKey,
   sameCanonicalClaimIdentity,
 } from "../identity/claimReference.js";
 import { attestationBundleHash, bundleSignedScope } from "./twoSidedBundle.js";
@@ -180,13 +180,6 @@ const safeInteger = (value: unknown): value is number =>
 
 function canonicalRef(ref: AttestationRef): string {
   return canonicalize(ref as unknown as Record<string, unknown>);
-}
-
-function claimIdentityKey(value: unknown): string | null {
-  const parsed = parseCanonicalClaimReference(value);
-  return parsed === null
-    ? null
-    : `${parsed.identity.scheme}:${parsed.identity.identifier}`;
 }
 
 function reject(

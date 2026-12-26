@@ -22,6 +22,7 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { DacsError } from "../errors.js";
+import { carriesClaim, claimIdentityKey } from "../identity/claimReference.js";
 import {
   identityBundleHash,
   parseCanonicalClaimReference,
@@ -838,9 +839,7 @@ export function partyVetPinScopeHash(source: PartyVetPinScopeInput): string {
       !claimRequirement ||
       !claimRequirement.verificationRequired ||
       claimRequirement.scheme !== scheme ||
-      !identityBundle.claims.some((claim) =>
-        sameCanonicalClaimIdentity(claim.ref, attempt.claimSubject)
-      )
+      !carriesClaim(identityBundle.claims, attempt.claimSubject)
     ) {
       throw new DacsError(
         `party Vet pin-scope attempt ${index} does not bind its exact claim path`,
@@ -1090,9 +1089,7 @@ export function createPartyVetPlan(source: PartyVetPlanInput): PartyVetPlan {
         "through an external verification recipe",
       );
     }
-    if (!identityBundle.claims.some((claim) =>
-      sameCanonicalClaimIdentity(claim.ref, attempt.claimSubject)
-    )) {
+    if (!carriesClaim(identityBundle.claims, attempt.claimSubject)) {
       throw new DacsError(
         `party Vet attempt ${index} subject is not carried by the IdentityBundle`,
       );
@@ -1525,9 +1522,8 @@ function planSelectorAuthorized(
   if (selector === undefined) return true;
   const presented = parseCanonicalClaimReference(plan.identityBundle.presentedBy);
   if (!presented || presented.identity.scheme !== selector) return false;
-  const exactClaims = plan.identityBundle.claims.filter((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, plan.identityBundle.presentedBy)
-  );
+  const presentedKey = claimIdentityKey(plan.identityBundle.presentedBy);
+  const exactClaims = plan.identityBundle.claims.filter((claim) => claimIdentityKey(claim.ref) === presentedKey);
   if (exactClaims.length !== 1) return false;
   // BP-4 was authenticated before plan creation. The current closed profile
   // recognises its exact self-authenticating key as independent control.
@@ -1535,10 +1531,7 @@ function planSelectorAuthorized(
     plan.presentedClaimControlled === true;
   const verifiedSelector = plan.attempts.some((attempt) => {
     const outcome = completed.get(attempt.attemptId);
-    return sameCanonicalClaimIdentity(
-      attempt.claimSubject,
-      plan.identityBundle.presentedBy,
-    ) && effectiveAttemptDecision(
+    return claimIdentityKey(attempt.claimSubject) === presentedKey && effectiveAttemptDecision(
       attempt,
       outcome,
       evaluatedAt,
