@@ -72,7 +72,7 @@ test('one unanswered read is asked again within the same step, before the approv
   assert.equal(p.node.reads, 2);
   p.node.answers = [DOWN, NOT_FOUND];
   assert.ok((await p.approve(challenge)).payload);
-  assert.equal(p.node.reads, 5);
+  assert.equal(p.node.reads, 6);
 });
 
 for (const [when, answer] of [['is asked again', () => NOT_FOUND()], ['is read for the last time', (p) => p.stored()()]]) {
@@ -159,3 +159,21 @@ test('a node that names no chain identity leaves the purchase as it is, and anot
   p.w.chain.networkIdentity = networkIdentity;
   assert.deepEqual([(await p.handOff()).payload, p.status()], [null, 'terms_changed']);
 });
+
+for (const [result, answer, status] of [
+  ['changed', p => p.stored({ data: p.changedListing }), 'terms_changed'],
+  ['unavailable', () => DOWN, 'approved'],
+]) {
+  test(`a listing ${result} during the nonce read prevents payment handoff`, async t => {
+    const p = await listedPurchase(t), challenge = await p.ask(), { getAddressNonce } = p.w.chain;
+    p.w.chain.getAddressNonce = async address => {
+      const nonce = await getAddressNonce(address);
+      p.node.answer = answer(p);
+      return nonce;
+    };
+    const handoff = await p.approve(challenge);
+    assert.deepEqual([handoff.payload, p.status()], [null, status]);
+    if (status === 'approved') assert.equal(handoff.refused, 'listing_recheck_unavailable');
+    p.unpaid();
+  });
+}

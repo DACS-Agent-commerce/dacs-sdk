@@ -70,6 +70,8 @@ function copyCheckout(root) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     copyFileSync(join(REPOSITORY, file), join(root, file));
   }
+  const policyPath = join(root, "scripts/release-policy.json");
+  writeFileSync(policyPath, JSON.stringify({ ...JSON.parse(readFileSync(policyPath, "utf8")), seller: "TEST-seller", sellerOrigin: "https://seller.test" }));
   git(root, "init", "--quiet");
   git(root, "add", "--all");
   git(root, "commit", "--quiet", "--message", "release consume integration checkout");

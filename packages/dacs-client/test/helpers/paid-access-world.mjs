@@ -184,7 +184,7 @@ export function assertNoTrace(before, after, label) {
   assert.deepEqual([after.effects, after.signed, after.runs], [before.effects, before.signed, before.runs], label);
 }
 /** What the buyer reads, word for word, of a payment whose block came at or after the end of the approval. */
-const HELD_TEXT = 'paid; the payment has arrived and the seller is checking it (its block came at or after the end of this approval, so a person at the seller releases the delivery; send no second payment, keep the transaction hash and ask the seller)';
+const HELD_TEXT = 'paid. This program verified the payment on the chain. Its block came at or after the end of this approval. A person at the seller must release the delivery. Send no second payment. Keep the transaction hash and ask the seller.';
 /** Asserts that purchase `p` shows that text and no other, in `next` and in its last attempt. */
 export function assertHeldText(b, p, label) {
   const { next, lastAttempt, layers } = viewOf(b, p);

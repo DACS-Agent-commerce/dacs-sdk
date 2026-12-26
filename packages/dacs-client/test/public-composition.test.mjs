@@ -16,7 +16,7 @@ if (!packed) {
   installPurchaseAdmissionHook();
   ({ setPurchaseAdmission: setAdmission } = await loadAdmissionDouble());
 }
-const { compositionWorld, assertComplete, ACCOUNT_ID } = await import('./helpers/public-composition-world.mjs');
+const { compositionWorld, assertComplete, ACCOUNT_ID, NOW } = await import('./helpers/public-composition-world.mjs');
 
 const admitted = (t) => { setAdmission('testnet-tp1'); t.after(() => setAdmission('held')); };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -64,6 +64,66 @@ test('a new purchase\'s Start reads the seller\'s discovery once, before any wal
     (error) => [error, error?.cause].some((value) => value?.code === 'seller_not_ready'));
   assert.equal(notReady.counters.sellerLookups, 1);
   assert.equal(notReady.ops.get(ACCOUNT_ID, held.id).state.protocol.delegationMessage, undefined, 'no wallet message was saved');
+});
+
+test('a stop during the nonce read leaves the purchase key available for prepare', async (t) => {
+  admitted(t);
+  let stopped = false;
+  const world = await compositionWorld(t, { stopped: () => stopped });
+  const nonce = world.chain.getAddressNonce, before = world.rows();
+  world.chain.getAddressNonce = async (...args) => {
+    const result = await nonce(...args);
+    stopped = true;
+    return result;
+  };
+  await assert.rejects(world.prepare(), { code: 'writes_stopped' });
+  assert.equal(world.rows(), before);
+  world.chain.getAddressNonce = nonce;
+  stopped = false;
+  const { created, operation } = await world.prepare();
+  assert.equal(created, true);
+  assert.equal((await world.prepare()).operation.id, operation.id);
+});
+
+test('a stop during discovery leaves the delegation for the next identity request', async (t) => {
+  admitted(t);
+  let stopped = false, pause = true;
+  const world = await compositionWorld(t, { stopped: () => stopped, ready: () => { stopped = pause; return true; } });
+  const row = world.saveBegin((await world.prepare()).operation);
+  const request = () => world.protocol.identityRequest(row, world.wallet.address);
+  const before = world.rows();
+  await assert.rejects(request(), { code: 'writes_stopped' });
+  assert.equal(world.rows(), before);
+  pause = false;
+  stopped = false;
+  assert.ok((await request()).delegation.message);
+});
+
+test('a stop during the context read defers the plan and a stop during the fee read leaves its signature unsaved', async (t) => {
+  admitted(t);
+  let stopped = false;
+  const gate = Promise.withResolvers();
+  const world = await compositionWorld(t, { stopped: () => stopped, contextGate: gate.promise });
+  const args = await world.preparedWithIdentity();
+  const current = () => world.ops.get(ACCOUNT_ID, args.operationId);
+  const planning = world.protocol.planRequest(current(), args.signature);
+  await untilContextRead(world);
+  const before = world.rows();
+  stopped = true;
+  gate.resolve();
+  await assert.rejects(planning, { code: 'writes_stopped' });
+  assert.equal(world.rows(), before);
+  stopped = false;
+  const { request } = await world.service.agreementPlan(args);
+  const agreementSignature = world.wallet.signHex(request.agreementMessage);
+  // The seller session that the Agreement needs time in, as its bootstrap saves it.
+  const row = current(), { protocol } = row.state;
+  world.ops.transition(row.id, row.status, row.status, { state: { ...row.state, protocol: { ...protocol, revision: protocol.revision + 1,
+    sessionCommandCapability: { ...protocol.sessionCommandCapability, expiresAt: NOW + 3_600_000 } } }, event: 'TEST-seller-session', data: {} });
+  const planned = world.rows();
+  world.chain.getTransactionFees = async () => { stopped = true; return 1n; };
+  await assert.rejects(world.protocol.submitAgreement(current(), { agreementSignature }), { code: 'writes_stopped' });
+  assert.equal(world.rows(), planned);
 });
 
 test('agreementPlan with no running flight (runningPlan resolves null) starts exactly one plan', async (t) => {

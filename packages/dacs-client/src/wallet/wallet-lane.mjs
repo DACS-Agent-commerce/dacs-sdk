@@ -22,6 +22,9 @@ export function walletLaneKey(lane) {
   return WALLET_PREFIX + lane;
 }
 
+/** Returns whether `key` is the journal key of a wallet lane. */
+export const isWalletLaneKey = (key) => key.startsWith(WALLET_PREFIX);
+
 /**
  * Returns get, put and withWalletLock over the caller's journal.
  * Throws TypeError('wallet_lane_journal_required') without those journal methods.

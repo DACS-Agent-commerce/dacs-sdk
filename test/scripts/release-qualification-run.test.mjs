@@ -1112,6 +1112,8 @@ async function twoProcessSetup(t, checkout = false) {
     archivePorts.loadPolicy = loadPolicy;
     provenance.source.lockfileSha256 = sha256Hex(await readFile(join(REPOSITORY, "package-lock.json")));
   }
+  const readPolicy = archivePorts.loadPolicy;
+  archivePorts.loadPolicy = async root => ({ ...await readPolicy(root), seller: listing.seller, sellerOrigin });
   const model = createEvidenceFsModel(), set = await frozenSet({ model });
   // Make both consumer locks and both plugin locks refer to the archives actually packed.
   set.writeFile(PROVENANCE, Buffer.from(JSON.stringify(provenance)));
@@ -1170,7 +1172,11 @@ async function twoProcessSetup(t, checkout = false) {
   const context = { ...cleanContext, env: nodeEnv, fs: nodeEvidenceFs, ...fixedClock(0), ports };
   const runs = join(options.evidence, "runs"), runDirectory = join(runs, "run-19700101T000000Z-abababab");
   const read = kind => JSON.parse(readFileSync(join(runDirectory, kind + ".json")));
-  const produce = record => {
+  const produce = async record => {
+    if (record?.kind === runKind && model.listVisible(join(EVIDENCE, "approvals")).includes("run-1")) {
+      await model.fs.unlink(join(EVIDENCE, "approvals/run-1"));
+      set.stagePurchase(bindings.sourceCommit, "run-19700101T000000Z-abababab", readFileSync(fixturePath("stand-in-child")), listing.seller, sellerOrigin, "job");
+    }
     if (record) set.writeResult(record);
     model.operations.length = 0;
     return produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "check", recheckTestRun: async () => {} });
@@ -1194,6 +1200,29 @@ async function checkRecordRoundTrip(setup, record, required) {
     delete copy[key];
     assert.throws(() => validate(copy), key);
   }
+}
+
+for (const missing of ["seller", "sellerOrigin"]) {
+  test(`two-process requires ${missing} in the frozen policy before requesting approval or starting a purchase`, async t => {
+    const { afterStep, calls, closed, context, options, ports, run } = await twoProcessSetup(t);
+    afterStep.load = candidate => {
+      const policy = { ...candidate.policy };
+      delete policy[missing];
+      return { ...candidate, policy };
+    };
+    options["approval-source"] = "manual";
+    context.stderr = capture();
+    ports.readOperatorLine = assert.fail;
+    ports.driverStart = assert.fail;
+    await assert.rejects(run(), {
+      code: "policy_invalid",
+      message: "Set seller and sellerOrigin in scripts/release-policy.json before freezing the checkout.",
+    });
+    assert.deepEqual(calls.map(call => call.name), ["load"]);
+    assert.deepEqual(context.stderr.chunks, []);
+    assert.deepEqual(closed, ["channel", 7]);
+    assert.equal(existsSync(options.evidence), false);
+  });
 }
 
 test("a node record whose commit or qualified operations differ from the fresh observation stops the run before any purchase starts", async t => {
