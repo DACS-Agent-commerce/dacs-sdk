@@ -8,7 +8,8 @@ function savedBuyerClaim(row) {
   try { return claimForAddress(row.terms.buyer?.wallet); } catch { return undefined; }
 }
 
-/** The seller named by this wallet's saved Listing for the job, or null when the row identifies no such peer. */
+/** The peer of this wallet's saved purchase for the job, or null when the row identifies none: `claims` holds the seller its saved Listing
+ * names, `useOwnProfile` says whether the row's status keeps that seller without an enrollment. */
 export function purchasePeers(row, jobId, own) {
   if (row?.terms?.protocol?.jobId !== jobId || savedBuyerClaim(row) !== own) return null;
   const seller = row.state?.protocol?.listing?.seller?.identity?.presentedBy;
