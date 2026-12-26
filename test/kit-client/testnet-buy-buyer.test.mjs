@@ -1039,3 +1039,54 @@ test("the composed buyer's native terms pass the wallet network check for the TP
   assert.ok(prepared.terms.sellerTransport, 'the terms declare the seller transport');
   assert.equal(prepared.terms.sellerAgent, ORIGIN);
 });
+
+test('composeTestnetBuyer creates the purchase store tables on an empty directory', async (t) => {
+  const world = await composedBuyer(t);
+  const db = new DatabaseSync(join(world.dir, 'purchases.sqlite'), { readOnly: true });
+  try {
+    const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+    assert.ok(tables.includes('operations'));
+    assert.ok(tables.includes('accounts'));
+    assert.ok(tables.length >= 7, `expected purchase store tables, found ${tables.join(', ')}`);
+  } finally {
+    db.close();
+  }
+});
+
+test('a state directory with a tableless or empty purchase database opens for a new purchase on resume while readback and duplicate rows still refuse', async (t) => {
+  const tablelessDir = await stateRoot(t);
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  await openPurchasePolicy({ stateDir: tablelessDir, mode: 'buy', policy });
+  await fs.writeFile(join(tablelessDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const emptyFile = new DatabaseSync(join(tablelessDir, 'purchases.sqlite'));
+  emptyFile.close();
+
+  await assert.rejects(openBuyerState({ stateDir: tablelessDir, mode: 'readback', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  const resumedEmpty = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(resumedEmpty.emptyPurchase, true);
+  const tables = resumedEmpty.db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+  assert.ok(tables.includes('operations'));
+  resumedEmpty.close();
+
+  const resumedNoRows = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(resumedNoRows.emptyPurchase, true);
+  resumedNoRows.close();
+
+  const enrollmentFile = await writeEnrollment(await stateRoot(t), { entries: [] });
+  const buyer = await composeTestnetBuyer({ stateDir: tablelessDir, mode: 'resume', rpcUrl: OWNER_ENDPOINT, transportAuthority: OWNER_AUTHORITY,
+    keystorePath: keystoreDir(t).file(), passphrase: PASSPHRASE, buyerAddress: await addressOfFixture(t),
+    feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, latch: createRunLatch(), approval: { approve: async () => false },
+    clock: manualClock(10_000), now: () => T0, fetchImpl: scriptedNode().fetch, directoryOrigin: DIRECTORY_ORIGIN,
+    purchasePolicy: policy, sellerEnrollmentFile: enrollmentFile, selection: SELECTION });
+  await buyer.close();
+
+  const dupState = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  try {
+    retainPurchase(dupState, { key: 'k1' });
+    retainPurchase(dupState, { key: 'k2' });
+  } finally {
+    dupState.close();
+  }
+  await assert.rejects(openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), withCode('retained_purchase_not_singular'));
+});

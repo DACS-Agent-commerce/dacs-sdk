@@ -116,16 +116,38 @@ export function soleRetainedPurchase({ db, ops }) {
  * for another network's database (on `buy` as the cause of `state_dir_invalid`), the profile's own refusal when its scope may not
  * write, or the file system's error when the `buy` secret cannot be created.
  */
+// Classifies a purchase database as having no tables, zero operations rows, or existing rows.
+function purchaseDbEmptiness(db) {
+  const tables = db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+  if (tables.length === 0) return 'no-tables';
+  if (!tables.includes('operations')) return 'non-empty';
+  return db.prepare('SELECT 1 FROM operations LIMIT 1').get() === undefined ? 'no-operations' : 'non-empty';
+}
+
 export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
   if (mode !== 'buy' && mode !== 'resume' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy, resume or readback');
   if (mode === 'buy' || mode === 'resume') assertRigWrite();
   const handoffSecret = mode === 'buy' ? await createHandoffSecret(fsOps, stateDir) : await readHandoffSecret(fsOps, stateDir);
-  const db = openDatabase(stateDir, mode === 'readback' ? 'readback' : 'resume');
+  const db = openDatabase(stateDir, mode);
   try {
     const store = createSqlitePurchaseStore();
     const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
-    if (mode === 'readback' || mode === 'resume') {
+    if (mode === 'resume') {
+      const emptiness = purchaseDbEmptiness(db);
+      if (emptiness === 'no-tables') {
+        stampSqlitePurchaseDatabase(db);
+        checkSqlitePurchaseDatabase(db);
+        db.exec(PURCHASE_STATE_SCHEMA);
+      } else {
+        checkSqlitePurchaseDatabase(db);
+      }
+      if (emptiness !== 'non-empty') {
+        return { db, store, ops, policy: validatedPolicy, handoffSecret, emptyPurchase: true, close: () => { if (db.isOpen) db.close(); } };
+      }
+    } else if (mode === 'readback') {
       checkSqlitePurchaseDatabase(db);
+    }
+    if (mode === 'readback' || mode === 'resume') {
       const { operationId, token } = soleRetainedPurchase({ db, ops });
       if (ops.getByHandoff(operationId, token)?.id !== operationId) throw refusal('handoff_secret_invalid', 'the handoff secret does not authenticate the retained purchase');
     }
@@ -475,17 +497,24 @@ export async function composeTestnetBuyer(options) {
     const state = await openBuyerState({ stateDir, mode, validatedPolicy: purchasePolicy, fsOps, now });
     closers.push(() => state.close());
     const { db, store, ops } = state;
-    const retained = isResume ? soleRetainedPurchase({ db, ops }) : null;
+    const isEmptyResume = isResume && state.emptyPurchase === true;
+    const isNewPurchase = mode === 'buy' || isEmptyResume;
+    const retained = isResume && !isEmptyResume ? soleRetainedPurchase({ db, ops }) : null;
     const coordinates = createCoordinateStore({ db, now });
     const binder = createSelectionBinder({ selection });
     const sellerEnrollment = await readSellerEnrollment({ file: sellerEnrollmentFile, fsOps });
     const readers = createKeystoreReaders({ selection: binder, purchaseDb: db, sellerEnrollment });
-    const challenges = mode === 'buy' || isResume ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
-    const localAccounts = mode === 'buy' ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
+    const challenges = isNewPurchase || isResume ? createPurchaseChallenges({ db, store, origin: purchasePolicy.origin, purpose: purchasePolicy.purpose, ttlMs: purchasePolicy.challengeTtlMs, now }) : null;
+    const localAccounts = isNewPurchase ? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now }) : null;
     const listingChain = createDemosPublicChainReader({ rpcUrl, network: 'testnet', pinnedIdentity: networkIdentityRecord().chainIdentity, fetchImpl });
     const owner = createNodeTransportOwner({ endpoint: rpcUrl, transportAuthority, fetchImpl });
     closers.push(() => owner.close());
-    const journal = openDurableWalletJournal({ path: join(stateDir, JOURNAL_FILE), mode: mode === 'buy' ? 'create' : 'open' });
+    const journalPath = join(stateDir, JOURNAL_FILE);
+    const journalExists = await (fsOps.lstat ?? nodeFs.lstat)(journalPath).then(() => true, (error) => {
+      if (error?.code === 'ENOENT') return false;
+      throw refusal('state_dir_invalid', 'the wallet journal path could not be inspected', { cause: error });
+    });
+    const journal = openDurableWalletJournal({ path: journalPath, mode: isNewPurchase && !journalExists ? 'create' : 'open' });
     closers.push(() => journal.close());
     const composition = await openKeystoreWalletSession({ keystorePath, passphrase, expectedAddress: buyerAddress, owner, journal,
       deliverySource: { ...deliverySourceOptions(networkSourceOptions()),
@@ -497,7 +526,7 @@ export async function composeTestnetBuyer(options) {
     const { binding, transport: sourceCapability, deliveryAuthority: token } = composition;
     const walletAddress = composition.wallet.getPublicAccount().address;
     const accountId = localAccounts?.accountId ?? retained?.accountId ?? `local:${walletAddress}`;
-    if (isResume && accountId !== `local:${walletAddress}`) {
+    if (isResume && !isEmptyResume && accountId !== `local:${walletAddress}`) {
       throw refusal('buyer_access_mismatch', 'the purchase wallet is not the buyer account');
     }
     const admission = { binding, currentLocal: owner.currentLocal };

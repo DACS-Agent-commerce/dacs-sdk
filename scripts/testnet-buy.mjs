@@ -262,16 +262,25 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       if (mode === 'resume' && error?.code === 'purchase_policy_invalid') io.stdout.write(`${formatMismatchMessage('policy')}\n`);
       throw error;
     }
-    let resumeOp = null, tokenWindowEnd = null;
+    let resumeOp = null, tokenWindowEnd = null, resumingExisting = false;
     if (mode === 'resume') {
       const preState = await openBuyerState({ stateDir, mode: 'resume', validatedPolicy: policy, now: wallNow });
       try {
-        const retained = soleRetainedPurchase(preState);
-        resumeOp = preState.ops.get(retained.accountId, retained.operationId);
-        record.purchaseId = retained.operationId;
+        if (preState.emptyPurchase === true) {
+          if (enrollment.entriesFor(values['seller-claim']).length === 0) {
+            throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled', step: 'seller-start' });
+          }
+        } else {
+          const retained = soleRetainedPurchase(preState);
+          resumeOp = preState.ops.get(retained.accountId, retained.operationId);
+          record.purchaseId = retained.operationId;
+          resumingExisting = true;
+        }
       } finally {
         preState.close();
       }
+    }
+    if (resumingExisting) {
       try {
         checkResumeMatch({ operation: resumeOp, selection, buyerAddress: values['buyer-address'], feeCeilingOs: values['fee-ceiling-os'] });
       } catch (error) {
@@ -312,7 +321,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     record.step('seller-ready', 'ok');
     stopIfLatched(latch, 'seller-ready');
 
-    const isPaidResume = mode === 'resume' && PAID_STATUSES.has(resumeOp.status);
+    const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
     if (!isPaidResume) {
       const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
         seller: selection.seller, fresh: true }));
@@ -320,7 +329,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
         throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
       }
-      if (mode === 'resume') {
+      if (resumingExisting) {
         try {
           checkResumeListingMatch({ operation: resumeOp, verified });
         } catch (error) {
@@ -354,7 +363,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     }
 
     const passiveReadback = createInRunPassiveReadback(buyer);
-    if (mode === 'resume') {
+    if (resumingExisting) {
       const retained = buyer.soleRetainedOperation();
       const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
         publicEndpoint: seller.publicOrigin, idempotencyKey: 'resume', protocol: OFFLINE_AGREEMENT_MODE };
