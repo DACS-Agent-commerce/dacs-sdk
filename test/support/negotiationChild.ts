@@ -65,6 +65,7 @@ export interface ChildAnswer {
   status: string;
   turnCount: number;
   agreed?: string;
+  arrivedAt?: number;
   numberGiven: number;
   drafts: number;
   /** Signatures on the finished Agreement. */
@@ -72,8 +73,6 @@ export interface ChildAnswer {
   refusal?: { code: string; sentence: string; reason: string };
   terminalReason?: string;
   failureReason?: string;
-  /** First arrival time saved for the Agreement proposal, when present. */
-  arrivedAt?: number;
   numbers: number[];
 }
 
