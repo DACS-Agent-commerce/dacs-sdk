@@ -28,7 +28,7 @@ export async function resolverWorld(t, { configure, connected = () => {} } = {})
   const get = () => world.stored(purchase.id);
   const accept = () => purchase.call('agreementContextAccept');
   const plan = () => world.protocol.planRequest(get(), signature);
-  return { world, get, accept, plan };
+  return { world, purchase, get, accept, plan };
 }
 
 /**

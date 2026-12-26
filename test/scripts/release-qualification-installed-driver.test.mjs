@@ -904,19 +904,19 @@ caseTest("a host stop during the payment report preserves the suspension and nev
 
 caseTest("after a restart before payment, a payment check refuses changed terms and expired or malformed saved times before signing and signs when in time", async t => {
   const { DatabaseSync } = await import("node:sqlite");
-  // The last read before the wallet is called refuses changed terms and every end of the approval; the check inside the wallet also reads the
-  // approval's snapshot.
+  // The last read before the wallet is called refuses changed terms and every end of the approval, those of the approval's snapshot included:
+  // the changed or ended approval when it checks the commitment again, the ends in the snapshot after its reads, just before the wallet.
   // The end of the seller session's own key holds no payment back: that payment is reported late.
-  for (const [label, mode, expectedCode, beforeWallet] of [
+  for (const [label, mode, expectedCode, atRecheck] of [
     ["in-time control after restart", "control", null],
     ["saved payment time changed in the approved terms after restart", "terms-changed", "approval_scope_changed", true],
     ["approval over on the buyer's clock after restart", "clock", "session_key_expired", true],
     ["saved seller session ended after restart", "session-ended", "session_key_expired", true],
     ["malformed saved time after restart", "malformed", "session_key_expired", true],
-    ["approved payment time elapsed after restart", "snapshot-expired", "payment_window_elapsed", false],
-    ["approved session elapsed after restart", "snapshot-session-ended", "session_key_expired", false],
+    ["approved payment time elapsed after restart", "snapshot-expired", "payment_window_elapsed"],
+    ["approved session elapsed after restart", "snapshot-session-ended", "payment_window_elapsed"],
     ["saved session key ended after restart", "key-ended", null],
-    ["malformed approved time after restart", "snapshot-malformed", "approval_unreadable", false],
+    ["malformed approved time after restart", "snapshot-malformed", "approval_unreadable"],
   ]) {
     await t.test(label, async t => {
       let phase = "first";
@@ -971,21 +971,15 @@ caseTest("after a restart before payment, a payment check refuses changed terms 
         await completed(second, undefined, { declinedApprovals: 1 });
         assert.equal(w.checkpoint().payments, 1);
       } else {
-        refusal(second, beforeWallet ? expectedCode : "payment_unresolved");
+        refusal(second, expectedCode);
         assert.equal(w.checkpoint().payments, 0);
         assert.equal(w.checkpoint().appliedPayments, 0);
         const op = await w.operation();
         assert.equal(op.status, "payment_handoff");
         const events = await w.query("SELECT type, data FROM operation_events WHERE operation_id = '" + op.id + "' ORDER BY seq");
-        const [type, other] = beforeWallet ? ["commitment_recheck_refused", "wallet_error"] : ["handoff_not_issued", "commitment_recheck_refused"];
-        const notIssued = events.find(row => row.type === type);
-        assert.ok(notIssued, JSON.stringify(events));
-        assert.ok(!events.some(row => row.type === other), JSON.stringify(events));
-        if (beforeWallet) {
-          assert.deepEqual(JSON.parse(notIssued.data), { stage: "wallet-native-lane-read", reason: expectedCode });
-          return;
-        }
-        assert.equal(JSON.parse(notIssued.data).code, expectedCode);
+        const refused = events.filter(row => row.type === "commitment_recheck_refused").map(row => JSON.parse(row.data));
+        assert.deepEqual(refused, atRecheck ? [{ stage: "wallet-native-lane-read", reason: expectedCode }] : []);
+        assert.ok(!events.some(row => ["protocol_native_wallet_guard_issued", "wallet_error"].includes(row.type)), JSON.stringify(events));
       }
     });
   }

@@ -188,6 +188,21 @@ function paymentLands(w, p, hash) {
 const listingAnswer = (w) => ({ transactable: true, payee: w.seller.address, price: { amount: '2.5', amountOs: '2500000000' }, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } });
 const verify = (w, p, txHash) => w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, ...(txHash ? { txHash } : {}) });
 
+test('a stop during the network identity read keeps the purchase pending for a fresh approval check', async (t) => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-stop-network');
+  const identity = w.chain.networkIdentity, before = w.history(p).length;
+  w.chain.networkIdentity = async () => {
+    w.stop = true;
+    return { identity: OTHER_CHAIN, mode: 'public-chain-read' };
+  };
+  await assert.rejects(challengeFor(w, p), { code: 'writes_stopped' });
+  assert.equal(w.operation(p).status, 'awaiting_approval');
+  assert.deepEqual(w.history(p).slice(before).map(event => event.type), ['seller_suspended']);
+  w.chain.networkIdentity = identity;
+  w.stop = false;
+  assert.ok((await challengeFor(w, p)).challengeId);
+});
+
 for (const [name, change] of [['content', { contentHash: 'd'.repeat(64) }], ['price', { price: { amount: '9.5', amountOs: '9500000000' } }],
   ['payee', { payee: `0x${'5'.repeat(64)}` }]]) {
   test(`a Listing whose ${name} changed after the buyer signed hands the wallet nothing, ends the purchase and leaves the wallet free`, async (t) => {

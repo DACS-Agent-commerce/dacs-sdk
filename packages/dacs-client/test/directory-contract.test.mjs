@@ -473,3 +473,25 @@ test('the public createListingVerifier still rejects profile_not_admitted before
   await assert.rejects(verifier.verify({ listingId: listing.listingId, version: listing.listingVersion, seller }), { code: 'profile_not_admitted' });
   assert.equal(directoryRequests, 0);
 });
+
+test('two equal fresh active rows reach rail admission together within a page or across pages', async () => {
+  const row = activeRow(), copy = Object.fromEntries(Object.entries(row).reverse());
+  for (const w of [world({ rows: [row, copy] }), world({ pages: { '': { listings: [row], cursor: '1' }, 1: { listings: [copy] } } })]) {
+    assertReachesRailAdmission(w, await w.verify());
+  }
+});
+
+test('a different raw row or a third match still makes the directory result ambiguous', async () => {
+  const row = activeRow();
+  for (const rows of [[row, activeRow({ catalogObservedAt: row.catalogObservedAt - 1 })],
+    [row, activeRow({ extra: true })], [row, row, row], [revokedRow(), revokedRow()]]) {
+    assertRowRefused(await world({ rows }).verify(), 'directory_row_ambiguous');
+  }
+});
+
+test('two equal stale rows cannot establish a fresh catalog observation', async () => {
+  const row = activeRow({ catalogObservedAt: CHECKED_AT - DAY_MS - 1 });
+  const result = await world({ rows: [row, row] }).verify();
+  assert.equal(checkNamed(result, 'catalog-observation-fresh')?.ok, false);
+  assert.equal(result.transactable, false);
+});

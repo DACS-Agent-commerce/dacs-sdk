@@ -1,10 +1,12 @@
 // One buyer wallet's Agreement CREATEs over real files: the purchase store and the durable wallet journal are SQLite files that
 // `reopen()` closes and opens again, as after a restart. The purchase service, protocol, wallet bridge, adapter and payment lane
 // checks are the real ones; the node, the wallet's signer and the seller exchange are stand-ins. Every key is made at test time.
-import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { contentHash, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes, sha256Hex } from '@kynesyslabs/dacs';
 import { BLOCK_SECONDS, IDENTITY, scriptedNode } from './agreement-create-node.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
@@ -29,17 +31,32 @@ const { createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
 const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
+const { formatHolderInstance, OS_IDENTITY } = await import('../../src/wallet/holder-incarnation.mjs');
 
 const NETWORK = 'testnet', ENDPOINT = 'https://rpc.invalid/', SELLER_ENDPOINT = 'https://seller.invalid';
 const WINDOW_MS = 3_600_000, PRICE_OS = 1_000_000_000n, SESSION_KEY = 'a'.repeat(64);
 const RECEIPT_LIMITS = { receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000' };
 const JOBS = ['01M5YKPJG0248H248H248H248H', '01M5YKPJG0248H248H248H249A', '01M5YKPJG0248H248H248H249B'];
 
+// The locks held when an image was taken belong to the killed process: its lease is free and its PID names no process or another one.
+function leaveLocks(directory) {
+  const db = new DatabaseSync(join(directory, 'journal.sqlite'));
+  try {
+    const locks = db.prepare('SELECT key FROM locks').all();
+    if (locks.length === 0) return;
+    const { pid } = spawnSync(process.execPath, ['--version']), killed = '00000000-0000-4000-8000-000000000001';
+    const instance = formatHolderInstance('0'.repeat(32), { pid, process: killed, namespace: { ...OS_IDENTITY.self, start: '1' } });
+    mkdirSync(join(directory, 'holders'), { mode: 0o700 });
+    writeFileSync(join(directory, 'holders', `${killed}.sqlite`), '', { mode: 0o600 });
+    for (const { key } of locks) db.prepare('UPDATE locks SET instance = ?, pid = ? WHERE key = ?').run(instance, pid, key);
+  } finally { db.close(); }
+}
+
 function signedAgreement(buyer, seller, jobId) {
   const party = (role, wallet) => ({ role, primaryClaim: wallet.claim, bundleHash: 'e'.repeat(64), vetRecordRef: { anchor: { kind: 'https', locator: 'https://example.invalid/vet' }, contentHash: 'f'.repeat(64) } });
   const draft = { payeeBoundAgreementVersion: '1', derivedFromPattern: 'fixed-price', jobId, listingRef: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, generatedAt: BLOCK_SECONDS * 1000,
     parties: [party('buyer', buyer), party('seller', seller)], terms: { price: { currency: 'DEM', amount: '1' }, rail: { railId: 'demos-native:DEM', railVersion: 1 },
-      payoutBindings: [{ payeeAddress: seller.address, phaseIndex: 2, railId: 'demos-native:DEM' }], deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline: BLOCK_SECONDS * 1000 + 60_000 } };
+      payoutBindings: [{ payeeAddress: seller.address, phaseIndex: 2, railId: 'demos-native:DEM' }], deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline: Date.now() + 2 * WINDOW_MS } };
   const bytes = fixedPriceAgreementSignedBytes(createFixedPriceAgreementSigningPlan(draft));
   return { ...draft, signatures: [buyer, seller].map((wallet) => ({ party: wallet.claim, algorithm: 'ed25519', value: wallet.signBytes(bytes).toString('base64url') })) };
 }
@@ -50,7 +67,7 @@ function signedAgreement(buyer, seller, jobId) {
  * `stop.on` stops the host. `bridgeFor` replaces the packaged wallet bridge; with `serviceBridge` the service builds its own, with no host
  * callback. `readAgreementDelivery` is the host's delivery record. `onPut(key, record)` sees each journal write first, and `rows(entries)` replaces what the journal reads back.
  * `at(point)` runs at each named point of a CREATE: handoff, signed, confirm-started, lane-record, broadcast (the node took it) and accepted.
- * `image()` copies both files as a process killed there leaves them, without this process's lease, and `reopen(image)` starts from that copy.
+ * `image()` copies both files as a process killed there leaves them, its locks included, and `reopen(image)` starts from that copy.
  * `purchase()` saves a new purchase whose Agreement the buyer signed; `reachGuard(id)` takes it on to its payment offer and guard.
  */
 export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDelivery } = {}) {
@@ -89,6 +106,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }
       const record = { stage: 'broadcast-started', hash, nonce: content.nonce, signedTransaction, networkBinding: await open.source.observeBinding() };
       await anchorJournal.put(walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address }), { ...record, approved: structuredClone(approved) });
+      await world.afterLane?.();
       for (const key of [nativeWalletLaneKey(expected, buyer.address), `devnet/native-transfer/${hash}`]) await open.journal.put(key, record);
       await world.at?.('lane-record');
       node.take(signedTransaction);
@@ -148,7 +166,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
   // The getters stay getters: after `reopen()` they answer for the files that are open then.
   return Object.defineProperties(world, Object.getOwnPropertyDescriptors({
     accountId, seller, signCreate, reopen: (from = directory) => { close(); directory = from; open = start(); },
-    image: () => { const copy = join(root, `image-${images += 1}`); cpSync(directory, copy, { recursive: true, filter: (from) => basename(from) !== 'holders' }); return copy; },
+    image: () => { const copy = join(root, `image-${images += 1}`); cpSync(directory, copy, { recursive: true, filter: (from) => basename(from) !== 'holders' }); leaveLocks(copy); return copy; },
     get directory() { return directory; }, get journalId() { return journalId; }, get service() { return open.service; }, get options() { return open.options; }, get coordinates() { return open.coordinates; }, get source() { return open.source; }, get protocol() { return open.protocol; },
     get journal() { return open.journal; }, get ops() { return open.ops; }, get db() { return open.db; }, packagedBridge, row, planOf,
     events: (id, type) => open.ops.history(id).filter((event) => event.type === type).map(({ data }) => data),
