@@ -289,7 +289,7 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
     ['wrong signature', (message, data) => message === 'getTxByHash' && data.hash === f.wallet[1].hash
       ? response({ ...f.wallet[1], signature: f.wallet[0].signature }) : undefined],
     ['wrong bytes', (message, data) => message === 'getTxByHash' && data.hash === f.wallet[1].hash
-      ? response({ ...f.wallet[1], content: { ...f.wallet[1].content, to: buyer.address } }) : undefined],
+      ? response({ ...f.wallet[1], content: { ...f.wallet[1].content, to: '0x' + 'c'.repeat(64) } }) : undefined],
   ]) {
     time += 900_000;
     f.override = fault;
