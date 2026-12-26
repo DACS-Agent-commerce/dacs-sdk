@@ -299,10 +299,11 @@ test('a withheld delegated payment is an undecided answer, which is not signed, 
   assert.deepEqual([w.counts.baseCalls.submitPayment, w.counts.baseCalls.submitDelegatedPayment], [0, 1]);
 });
 
-test('a lookup of a withheld payment, whose undecided answer is not signed, says that the payment is in progress', async (t) => {
+test('a lookup of an ended payment with a withheld CREATE returns an unsigned stop', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope, order } = await withheldPayment(w), before = effects(w), row = rowOf(w, requestId);
   const looked = await w.command(s, { route: PAYMENTS, requestId, payload: body, headers: { 'x-dacs-replay-only': '1' } });
-  await assertInProgress(w, looked);
+  assert.deepEqual([looked.status, refusalOf(looked), looked.peerHeader, looked.derivedHeader], [503, 'seller_stopped', null, null]);
+  assert.match(looked.json.message, /^explicit_resume_required:/);
   assert.deepEqual([effects(w), rowOf(w, requestId), w.order(s.jobId), await w.scopeOf(s.jobId)], [before, row, order, scope], 'the lookup changes nothing');
 });
 

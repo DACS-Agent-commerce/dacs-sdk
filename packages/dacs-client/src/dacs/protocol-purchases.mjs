@@ -1323,13 +1323,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (selected && pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected].stage === 'pending') return resendProposal(pipe, selected);
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
-  // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
-  // on the stored row. A running payment is looked up under the saved ID. Other open answers take a new ID; after a signed refusal without
-  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, payment 429, or commitment 422 `agreement_not_anchored`) it waits for the gap.
-  // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
-  // seller is asked once more when its resend gets no usable answer. After the seller's undecided answer each of these asks waits for the
-  // same gap, unless the session or the approval ends before it. Once the session has ended, an open payment is looked up and
-  // then reported late (`reportLate`).
+  // Read running payments under the saved ID. A withheld lookup permits one ordinary linked report inside the same budget.
+  // Reuse final answers, space retries without a result and look up open payments before reporting them late.
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
@@ -1350,17 +1345,22 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         sentBefore: (requestId) => mayHaveReachedSeller(p, requestId), admitAgain: askAnew });
     }
     const held = reaskHeldBack(p, reaskOf, now());
-    return held ? savedAnswer(held) : runCommand(pipe, payments && paymentLookup(p, selected) ? selected : askAnew(), timeoutMs);
+    if (held) return savedAnswer(held);
+    if (!payments || !paymentLookup(p, selected)) return runCommand(pipe, askAnew(), timeoutMs);
+    const end = performance.now() + timeoutMs;
+    try { return await runCommand(pipe, selected, timeoutMs); } catch (error) {
+      const left = Math.floor(end - performance.now());
+      if (error?.code !== 'seller_command_answer_invalid' || !error.details?.withheldLookup || left < SELLER_TIMEOUT_MIN_MS || sessionEnded(p)) throw error;
+      return runCommand(pipe, askAnew(), left);
+    }
   }
-  // The payment report on `route` of a transfer already on the chain. While the seller answers that the payment is still running, the
-  // same payload is asked about again after a pause, all within one seller timeout; a later call goes on from the saved commands.
+  // Payment reports and their progress checks share one seller timeout.
   async function paymentCommand(pipe, route, payload) {
     const { holder } = pipe;
     return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS,
       ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
       remember: (paymentProgress) => holder.set(save(holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
   }
-  // Whether the seller takes no new command under protocol state `p` any more: its capability, or the approval behind it, has ended.
   function sessionEnded(p) {
     return now() >= sellerSessionEnd(p);
   }

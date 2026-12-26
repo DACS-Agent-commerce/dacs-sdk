@@ -225,6 +225,15 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     return Object.freeze({ status: answer.status, ...members, replayed, finish });
   }
 
+  // Only a new, unscoped report may follow this unsigned lookup. It grants no resume or change of outcome.
+  function withheldLookup({ status, body }) {
+    if (status !== 503) return false;
+    let value;
+    try { value = JSON.parse(STRICT_UTF8.decode(body)); } catch { return false; }
+    return isRecord(value) && sameNames(value, ['error', 'message']) && value.error === 'seller_stopped'
+      && typeof value.message === 'string' && value.message.startsWith(`${EXPLICIT_RESUME_REQUIRED}:`);
+  }
+
   // The mark only delays another send. No unsigned answer finishes the attempt.
   function markUndecided({ answer, attempt }) {
     if (!undecidedForm(answer)) return;
@@ -274,7 +283,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') {
       if (!replayOnly) markUndecided(sent);
-      throw commandRefused({ unsignedStatus: answer.status });
+      throw commandRefused({ unsignedStatus: answer.status, ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
     }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;
