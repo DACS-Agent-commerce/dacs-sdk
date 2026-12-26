@@ -10,7 +10,8 @@ import { AGREEMENT_CONTEXT_SOURCE } from '../../src/dacs/agreement-context-consu
 import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-consumer.mjs';
 import { provenUnsignedAbsence } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { purchaseSupport } from '../../src/dacs/listing.mjs';
-import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
+import { startSellerHost } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
 import { presentationFor } from './context-wire-world.mjs';
 import { HOST_CONTEXT_CALLBACKS, presentContextAnswer } from './host-context-callbacks.mjs';

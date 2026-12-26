@@ -11,7 +11,7 @@ import { createSellerTransportStore } from './helpers/bound-transport-store.mjs'
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { sellerContextScopeHash, sellerContextChallengeScope, SellerTransportError, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createSellerChallengeLedger } from '../src/dacs/seller-challenge-ledger.mjs';
-import { KIT_TP1_VET_MODE } from '../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
 import { NOW, testWallet, buyer as agentBuyer, seller as agentSeller } from './helpers/protocol-fixture.mjs';
 import { proposalAdmissionFixture } from './helpers/proposal-admission-fixture.mjs';

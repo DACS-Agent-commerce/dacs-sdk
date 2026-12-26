@@ -7,7 +7,7 @@ import { isCanonicalEd25519Signature } from '../../packages/dacs-seller/src/dacs
 import { verifyComponent } from '../../packages/dacs-seller/src/dacs/listing.mjs';
 import { agreementInput } from '../../packages/dacs-seller/src/dacs/purchase-protocol.mjs';
 import { SELLER_REQUIREMENT } from '../../packages/dacs-seller/src/devnet-demo/agreement-context.mjs';
-import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/src/host.mjs';
+import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/test/helpers/seller-vet-mode.mjs';
 import { createSessionAdmissionFixture } from '../../packages/dacs-seller/test/helpers/session-admission-fixture.mjs';
 
 /** The answer the Base fixture gives for a job it has no context for. */
