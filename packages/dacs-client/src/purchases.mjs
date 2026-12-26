@@ -320,12 +320,16 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     AND status IN (${[...ACTIONABLE].map((status) => `'${status}'`).join(', ')})
     AND NOT (status IN ('awaiting_approval', 'agreement_pending') AND expires_at <= ?)`;
   const unpaidAccount = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND account_id = ?`);
+  const unpaidWalletRecords = `SELECT from_address AS raw FROM write_coordinates WHERE operation_id = operations.id
+    UNION ALL SELECT signer_address AS raw FROM approvals WHERE operation_id = operations.id
+    UNION ALL SELECT from_address AS raw FROM wallet_nonce_consumptions WHERE operation_id = operations.id`;
+  const validWalletAddress = `typeof(raw) = 'text' AND length(lower(trim(raw))) = 66
+    AND substr(lower(trim(raw)), 1, 2) = '0x' AND substr(lower(trim(raw)), 3) NOT GLOB '*[^0-9a-f]*'`;
   const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases}
     AND lower(CASE WHEN json_valid(terms) THEN json_extract(terms, '$.buyer.wallet')
-      WHEN (SELECT typeof(from_address) = 'text' AND length(lower(trim(from_address))) = 66
-          AND substr(lower(trim(from_address)), 1, 2) = '0x' AND substr(lower(trim(from_address)), 3) NOT GLOB '*[^0-9a-f]*'
-        FROM write_coordinates WHERE operation_id = operations.id)
-      THEN (SELECT trim(from_address) FROM write_coordinates WHERE operation_id = operations.id)
+      WHEN (SELECT count(*) > 0 AND min(CASE WHEN ${validWalletAddress} THEN 1 ELSE 0 END) = 1
+          AND min(lower(trim(raw))) = max(lower(trim(raw))) FROM (${unpaidWalletRecords}))
+      THEN (SELECT trim(raw) FROM (${unpaidWalletRecords}) LIMIT 1)
       ELSE json_extract(terms, '$.buyer.wallet') END) = lower(?)`);
   // A purchase handed to this wallet whose saved coordinates are gone. Over a host that closes payments it stays held.
   const withoutCoordinates = db.prepare(`SELECT id AS operationId, status FROM operations WHERE kind = 'purchase' AND status IN ('payment_handoff', 'payment_uncertain')

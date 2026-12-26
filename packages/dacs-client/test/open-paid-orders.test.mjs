@@ -713,21 +713,38 @@ test('a foreign order with damaged terms and a non-0x nonce consumption stays he
 
 test('an unreadable unpaid foreign order uses write coordinates and holds when neither can be read', async t => {
   const future = new Date(Date.now() + 60_000).toISOString();
-  for (const status of ['agreement_pending', 'awaiting_approval', 'approved']) {
+  const addresses = [['other', other], ['own', wallet], ['malformed', 'not-an-address'], ['missing', null]];
+  for (const status of ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']) {
     for (const readable of [true, false]) {
-      for (const [coordKind, coord] of [['other', other], ['own', wallet], ['malformed', 'not-an-address'], ['missing', null]]) {
-        const w = world(t, true);
-        const old = previous(w, `TEST-unpaid-${status}-${readable}-${coordKind}`, status, { accountId: 'TEST-other', wallet: other, coordinates: false });
-        w.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(future, old);
-        if (!readable) w.db.prepare("UPDATE operations SET terms = '{' WHERE id = ?").run(old);
-        if (coord !== null) {
-          w.db.prepare('INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at) VALUES (?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?)')
-            .run(old, 'dem-transfer', domain.network, coord, payee, price.amountOs, '{}', hashOf(old), new Date().toISOString());
+      for (const [coordKind, coord] of addresses) {
+        for (const [approvalKind, approval] of addresses) {
+          const w = world(t, true);
+          const old = previous(w, `TEST-unpaid-${status}-${readable}-${coordKind}-${approvalKind}`, status, { accountId: 'TEST-other', wallet: other, coordinates: false });
+          w.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(future, old);
+          if (!readable) w.db.prepare("UPDATE operations SET terms = '{' WHERE id = ?").run(old);
+          if (coord !== null) {
+            w.db.prepare('INSERT INTO write_coordinates (operation_id, kind, network, from_address, nonce_fence, expected_nonce, target, amount_os, payload, payload_hash, saved_at) VALUES (?, ?, ?, ?, 1, 2, ?, ?, ?, ?, ?)')
+              .run(old, 'dem-transfer', domain.network, coord, payee, price.amountOs, '{}', hashOf(old), new Date().toISOString());
+          }
+          if (approval !== null) {
+            const cid = `TEST-ch-${old}`, nowIso = new Date().toISOString();
+            w.db.prepare('INSERT INTO challenges (id, nonce, purpose, account_id, binding, message, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(cid, `TEST-n-${old}`, 'approve', 'TEST-other', '{}', 'msg', nowIso, nowIso);
+            w.db.prepare('INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+              .run(`TEST-ap-${old}`, old, cid, approval, hashOf(old), 'sig', nowIso);
+          }
+          const label = `status=${status} readable=${readable} coord=${coordKind} approval=${approvalKind}`;
+          const otherOnly = (coordKind === 'other' && approvalKind === 'other')
+            || (coordKind === 'other' && approvalKind === 'missing')
+            || (coordKind === 'missing' && approvalKind === 'other');
+          const ownOnly = (coordKind === 'own' && approvalKind === 'own')
+            || (coordKind === 'own' && approvalKind === 'missing')
+            || (coordKind === 'missing' && approvalKind === 'own');
+          if (status === 'payment_handoff' && coordKind === 'own') await assert.rejects(w.prepare(), { code: 'unresolved_payment' }, label);
+          else if (readable || otherOnly) assert.deepEqual((await w.prepare()).openPaidOrders, [], label);
+          else if (ownOnly) await assert.rejects(w.prepare(), { code: 'unpaid_purchase_wallet_limit' }, label);
+          else await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' }, label);
         }
-        const label = `status=${status} readable=${readable} coord=${coordKind}`;
-        if (readable || coordKind === 'other') assert.deepEqual((await w.prepare()).openPaidOrders, [], label);
-        else if (coordKind === 'own') await assert.rejects(w.prepare(), { code: 'unpaid_purchase_wallet_limit' }, label);
-        else await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' }, label);
       }
     }
   }
