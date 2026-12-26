@@ -53,7 +53,7 @@ async function canBeCancelled(w, p, why) {
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'), why);
   const ended = await cancel(w, p);
   assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled'], why);
-  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
   assert.equal(w.operation(next).status, 'payment_handoff', why);
   const nextRequest = await signPayment(w, next), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
   try { await sendPayment(relay, nextRequest); } finally { await relay.transport.close(); }

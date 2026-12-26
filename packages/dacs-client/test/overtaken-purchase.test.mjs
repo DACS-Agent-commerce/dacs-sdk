@@ -502,7 +502,7 @@ test('a recheck takes no payment from the journal of the wallet that a cancelled
     const w = await retainedLaneWorld(t, standIns), earlier = await w.handOff('TEST-earlier', { createNonce: 1 });
     w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled'); // with no record of it at the source
     if (!shared) w.chainNonce += 1;
-    const p = await w.handOff('TEST-later', { createNonce: shared ? 1 : w.chainNonce }), saved = (one) => w.coordinates.get(one.operationId);
+    const p = await w.handOff('TEST-later', { createNonce: shared ? 1 : w.chainNonce }, earlier), saved = (one) => w.coordinates.get(one.operationId);
     assert.equal(saved(p).expectedNonce === saved(earlier).expectedNonce, shared, why);
     if (lost) w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(earlier.operationId);
     await w.sendRecorded(p, { hash: OWN });

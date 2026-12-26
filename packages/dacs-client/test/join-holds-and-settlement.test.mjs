@@ -347,7 +347,7 @@ test('a payment found from the wallet own bytes settles once and never under the
     const repeat = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
     assert.equal(repeat.verification.outcome, 'verified');
     assert.equal(await saved(), afterFirst);
-    await w.handOff('TEST-after-settle', { createNonce: w.chainNonce });
+    await w.handOff('TEST-after-settle', { createNonce: w.chainNonce }, p);
   }
 });
 

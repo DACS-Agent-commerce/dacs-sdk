@@ -195,7 +195,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
 
   // A native purchase in `status` with its retained Agreement and seller commitment, as commitment readback leaves it,
   // and its CREATE's broadcast-accepted wallet lane at `createNonce`.
-  world.seedCommitted = async (key, { status = 'awaiting_approval', createNonce = 1, expiresAt = iso(NOW + 1_800_000), deadline } = {}) => {
+  world.seedCommitted = async (key, { listingId = 'TEST-listing', status = 'awaiting_approval', createNonce = 1, expiresAt = iso(NOW + 1_800_000), deadline } = {}) => {
     const jobId = generateCanonicalJobId(), logicalAddress = fixedPriceAgreementLogicalAddress(jobId);
     const debit = { type: 'balance', operation: 'remove', account: wallet.address, amount: 1 };
     const content = { from: wallet.address, nonce: createNonce, to: logicalAddress, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 },
@@ -203,7 +203,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     const txHash = sha256Hex(JSON.stringify(content));
     const receipt = anchorReceipt({ logicalAddress, writer: wallet.claim, txHash, nonce: createNonce });
     const terms = { approvalExpiresAt: expiresAt, buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: world.price, network: 'testnet', rail: 'demos-native:DEM',
-      listing: { listingId: 'TEST-listing', version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
+      listing: { listingId, version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
       protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, jobId, transportBinding: world.native.source.transportBinding } };
     const commitmentAddress = finalityCommitmentAddress(jobId);
     const sellerCommitment = { address: commitmentAddress, contentHash: sha256Hex(`TEST-commitment:${key}`), signer: seller.claim, committedAt: iso(NOW - 90_000), verifiedAt: iso(NOW - 60_000), substrate: 'source-native-one-node' };
@@ -222,9 +222,10 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   };
 
   // The buyer approves and the active handoff runs, as the portal calls it; the guard is not yet issued.
-  world.handOff = async (key, options) => {
+  world.handOff = async (key, options, earlier) => {
     const purchase = await world.seedCommitted(key, options);
     const request = { operationId: purchase.operationId, token: purchase.token };
+    if (earlier) await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] });
     const challenge = await world.service.issueApprovalChallenge({ ...request, address: wallet.address });
     const handoff = await world.service.approve({ ...request, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) });
     if (!handoff.payload) throw new Error(`TEST handoff refused: ${handoff.refused ?? handoff.operation.status}`);
@@ -235,8 +236,8 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   };
 
   // After the handoff, the active lane read issues the one-time wallet guard once.
-  world.issue = async (key, options) => {
-    const purchase = await world.handOff(key, options);
+  world.issue = async (key, options, earlier) => {
+    const purchase = await world.handOff(key, options, earlier);
     const request = { operationId: purchase.operationId, token: purchase.token };
     const guard = await world.service.nativePaymentLane({ ...request, key: purchase.key });
     const issued = world.ops.get(world.accountId, purchase.operationId);

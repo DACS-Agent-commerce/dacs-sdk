@@ -102,7 +102,7 @@ for (const reported of [false, true]) {
     await assert.rejects(cancel(w, p), code('invalid_state'));
     assert.equal(await stateOf(w), saved);
     // The next purchase uses a later nonce and is paid once.
-    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }, p), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
     try { await sendPayment(sender, request); } finally { await sender.transport.close(); }
     assert.deepEqual([sender.confirms, sender.broadcasts, w.sends()], [[request.hash], [request.hash], 0]);
     w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content });
@@ -833,9 +833,9 @@ test('without its saved coordinates a purchase that was never handed over is can
     const { w, p } = await begun(t, { fileBacked: false, ...options });
     cell('operations', 'status', () => status)({ w, p });
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
-    if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce });
+    if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce, listingId: 'TEST-meanwhile' });
     assert.equal((await cancel(w, p)).cancelled, true, status);
-    if (!('closePayment' in options)) await w.handOff('TEST-next', { createNonce: p.createNonce });
+    if (!('closePayment' in options)) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
   }
 });
 
@@ -1165,7 +1165,7 @@ for (const [at, stop, entries] of [['closed', 'the payment is closed', 0], ['ent
       assert.equal((await cancel(w, p)).cancelled, true);
     }
     await endedOnce(w, p);
-    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }));
+    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }, p));
   });
 }
 

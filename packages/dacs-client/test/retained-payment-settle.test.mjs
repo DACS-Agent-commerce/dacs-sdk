@@ -125,7 +125,7 @@ for (const [killAt, hasRows] of [['confirm-started', false], ['dispatch-started'
     await w.recheck(p);
     assert.equal(w.operation(p).state.protocol.stage, 'payment-observed');
     await readsVerified(w, p, request.hash, 'after the recheck moved the stage');
-    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
     assert.equal(w.operation(next).status, 'payment_handoff');
     assert.equal(w.sends(), 0);
   });
@@ -385,7 +385,7 @@ for (const [why, seed] of [
 test('a purchase with nothing signed stays unknown beside a settled one of the same wallet', async (t) => {
   const { w, p, request } = await leftBeforeStop(t);
   await settlesAs(w, p, request.hash);
-  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
   await settlesNothing(w, next, 'nothing signed');
 });
 

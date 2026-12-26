@@ -384,7 +384,7 @@ test('a transfer that paid one purchase is not accepted for the next one with th
   const w = await retainedLaneWorld(t, standIns), first = await w.issue('TEST-first');
   paymentLands(w, first, PAID);
   assert.equal((await verify(w, first, PAID)).operation.status, 'settled_verified');
-  const second = await w.issue('TEST-second', { createNonce: first.expectedNonce + 1 });
+  const second = await w.issue('TEST-second', { createNonce: first.expectedNonce + 1 }, first);
   for (const claim of [() => w.reportPortal(second, PAID), () => verify(w, second, PAID)]) {
     const { verification } = await claim(), { verifiedAt, reportedTxHash } = w.coordinates.get(second.operationId);
     assert.deepEqual([verification.outcome, w.operation(second).status, verifiedAt, reportedTxHash, walletBlocked(w)], ['pointer_rejected', 'payment_uncertain', null, null, true]);

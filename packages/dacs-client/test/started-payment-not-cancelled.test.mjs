@@ -101,7 +101,7 @@ const agreementCreate = ({ w, source, payload }) => {
   Object.assign(create.content.data[1].metadata, { artifactKind: 'Agreement', networkBinding: structuredClone(source.transportBinding) });
   return create;
 };
-const nextPayment = async ({ w, p }) => w.coordinates.get((await w.issue('TEST-next', { createNonce: p.expectedNonce })).operationId).payload;
+const nextPayment = async ({ w, p }) => w.coordinates.get((await w.issue('TEST-next', { createNonce: p.expectedNonce }, p)).operationId).payload;
 for (const [name, prepare] of [
   ['the next Agreement CREATE at the same transaction number', agreementCreate],
   ['the next purchase\'s payment of the same amount to the same payee', nextPayment],

@@ -53,8 +53,8 @@ function holdNext(chain, name, { answered = false } = {}) {
 
 const blocked = (w, p) => assert.rejects(w.handOff('TEST-too-early', { createNonce: p.createNonce }), code('unresolved_payment'));
 // The wallet's next purchase, whose own Agreement took a later nonce, is approved and handed to the wallet.
-async function nextPurchaseIsHandedOut(w, p) {
-  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce + 1 });
+async function nextPurchaseIsHandedOut(w, p, review = false) {
+  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce + 1 }, review ? p : undefined);
   assert.deepEqual([statusOf(w, next), next.expectedNonce], ['payment_handoff', p.expectedNonce + 2]);
 }
 function assertPaidOnce(w, p, hash) {
@@ -126,7 +126,7 @@ test('a failed payment blocks the wallet until a later read confirms it, and the
   nodeReports(w, p, A);
   for (let read = 0; read < 2; read++) assert.equal((await verify(w, p)).verification.outcome, 'verified');
   assertPaidOnce(w, p, A);
-  await nextPurchaseIsHandedOut(w, p);
+  await nextPurchaseIsHandedOut(w, p, true);
 });
 
 for (const replacementState of ['payment_handoff', 'payment_uncertain']) {
@@ -144,7 +144,7 @@ for (const replacementState of ['payment_handoff', 'payment_uncertain']) {
     assertPaidOnce(w, p, hash);
     const { operation, verification } = await verify(w, replacement);
     assert.deepEqual([operation.status, verification.supersededBy, verification.nativeLaneResolved, paid(w, replacement)], ['superseded', p.operationId, true, false]);
-    await nextPurchaseIsHandedOut(w, p);
+    await nextPurchaseIsHandedOut(w, p, true);
   });
 }
 
@@ -216,7 +216,7 @@ for (const [label, arrange, outcome, thenConfirmed = false] of [
       assert.equal((await verify(w, p)).verification.outcome, 'verified');
       assertPaidOnce(w, p, A);
     }
-    await nextPurchaseIsHandedOut(w, p);
+    await nextPurchaseIsHandedOut(w, p, thenConfirmed || outcome !== 'execution_failed');
   });
 }
 
@@ -226,6 +226,7 @@ test('a payment another key signed at the next nonce does not refuse the next ha
     await approve(w, first);
     nodeReports(w, first, X, { signer });
     assert.equal((await w.reportPortal(first, X)).operation.status, 'settled_verified');
+    await w.service.acknowledgePaidOrders({ operationId: second.operationId, token: second.token, operationIds: [first.operationId] });
     const handoff = await approve(w, second).catch((error) => error);
     if (refusal) assert.deepEqual([handoff.code, statusOf(w, second), w.coordinates.get(second.operationId)], [refusal, 'approved', null]);
     else assert.deepEqual([handoff.payload?.content.nonce, statusOf(w, second)], [w.chainNonce + 1, 'payment_handoff']);
@@ -274,7 +275,7 @@ test('a hash another key signed is dropped from a cancelled purchase when it is 
   const { operation, verification } = await verify(w, p);
   assert.deepEqual([verification.outcome, operation.status, pointer(w, p), paid(w, p)], ['pointer_rejected', 'cancelled', null, false]);
   assert.deepEqual(usedByWallet(w), []);
-  await nextPurchaseIsHandedOut(w, p);
+  await nextPurchaseIsHandedOut(w, p, true);
 });
 
 test('an unproven read of a cancelled purchase that ends after its payment was confirmed returns the stored settlement and continues the purchase', async (t) => {
