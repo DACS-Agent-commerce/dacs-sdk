@@ -20,8 +20,8 @@ const purchaseRoutes = [proposals, commitments, commitmentSignature, payments];
 /**
  * Whether complete records prove that nothing was paid for the job and that nothing can still be: no attempt is open, and both
  * `retainsCommitmentWork(jobId)` and `holdsPayment(jobId)` answer exactly false. When `retainsOrder(jobId)` does not answer true the
- * seller's record of the order is missing; that proves something only for a job whose proposal, commitment and payment steps are all
- * known to have stored no answer. Synchronous and read only; an error of a reader is thrown, and it proves nothing.
+ * seller's record of the order is missing; that proves something only for a job whose four purchase steps (proposal, commitment, its
+ * co-signature and payment) are all known to have stored no answer. Synchronous and read only; an error of a reader is thrown, and it proves nothing.
  */
 export function provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder }) {
   if (retainsCommitmentWork(jobId) !== false || holdsPayment(jobId) !== false) return false;
@@ -41,7 +41,7 @@ export function provenUnpaid(jobId, { operationState, retainsCommitmentWork, hol
  * holds no payment, once `ABANDONED_PURCHASE_MS` has passed since its admission and its Agreement's deadline has passed (a purchase
  * that retains no Agreement has no deadline to wait for). `retainsOrder(jobId)` says whether the seller has a record of the order at all.
  * It answers `null` (unknown) for everything else: retained commitment work, a held payment, an open attempt, a missing order record
- * while the journal shows a completed proposal, commitment or payment step, a retained Agreement with no readable deadline, and a
+ * while the journal shows a completed purchase step, a retained Agreement with no readable deadline, and a
  * read that throws.
  */
 export function createAbandonedPurchaseState({ admissionRecord, operationState, retainsCommitmentWork, holdsPayment, retainsOrder, agreementDeadline, now }) {

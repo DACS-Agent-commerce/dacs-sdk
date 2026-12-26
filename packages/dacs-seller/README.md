@@ -26,8 +26,10 @@ wallet journal's `broadcast` is the operator's own callback, so an
 operator-supplied anchor or broadcast can still reach a real Demos node: take
 them only from the reviewed, pinned TP-1 testnet composition. It is not
 qualified for mainnet. The standalone host preserves job ownership and refuses
-new jobs before admission at `maxJobs` (default 10,000) unless completed work
-can safely retire. Terminal DACS-5 bundle completion is not wired; slot retirement
+new jobs before admission at `maxJobs` (default 10,000) with `peer_job_capacity` (503) unless a job can safely retire.
+An ended order keeps its place until the seller can prove delivery or prove that it was unpaid and can no longer be paid.
+A committed order can keep a place indefinitely, even if the buyer never pays. The operator can raise `maxJobs` to admit more orders.
+Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
 host's own reading of abandoned purchases (described below) supplies.
 Native writes refuse unless the serving node's build qualifies (see
@@ -262,12 +264,14 @@ systemd stops restarting it and marks the unit failed; once the cause is fixed, 
 
 ## The seller host
 
-The optional `contextSessionState({ jobId })` host capability is synchronous and
-returns a DACS-5 state name or `null` (unknown). Only a terminal DACS-5 name lets
-the host retire that job's challenge and context slots. Completed answers and
-their admission proofs remain available for retries. A terminal name does not
-retire a job whose payment or commitment a retry must still finish. An unknown name,
-an agent stage name or an unreadable answer keeps them. A throw, Promise or
+The optional synchronous `contextSessionState({ jobId })` capability returns a DACS-5 state name or `null` (unknown).
+A terminal state releases unspent units and closes the job to new work. The order still counts toward `maxJobs` until
+its retention windows pass, its attempts finish and the seller has proof of delivery or proof it can never be paid.
+A completed payment answer or the seller's verified delivery record proves delivery. When the seller publishes delivery
+evidence, its own record must include the receipt. This covers late reports and orders from earlier versions.
+A missing order record beside an answered purchase step in either journal, a pending commitment signature or an
+unreadable step leaves the place occupied. Completed answers and admission proofs remain available for retries.
+An unknown name, an agent stage name or an unreadable answer keeps the slots. A throw, Promise or
 non-null non-string refuses issuance and new work with `session_admission_unavailable`
 503 and its cause; only explicit `null` means unknown. Promise results are ignored
 and rejections observed. A source
@@ -328,16 +332,13 @@ its open slots. It commits with the work that saw it or, when that work is refus
 fails or is rolled back, in a transaction of its own before the answer leaves. A failed write keeps its error and the observation stays
 pending, so no later transaction or request passes it. A closure answers terminal
 after a restart whatever the port then says; an unknown, nonterminal or
-asynchronous answer creates none. The coordinator refuses a request for a closed job
-`context_session_terminal` (409) after inspecting its operation and before any
-accounting, with two exceptions. An operation that already completed under the
-request's binding is answered again. A payment retry under the request's binding
-goes on when the agent still holds a payment it recorded for the job and the
-operation has no stored answer yet, so that payment is finished once. Neither
-writes a closure. After the terminal check, the coordinator runs the synchronous,
-read-only gates registered with `addPreAccountingGate` in registration order.
-Completed operations skip the gates too; a payment retry that finishes a recorded
-payment does not. The host registers a gate that refuses a request with a fresh
+asynchronous answer creates none. The coordinator refuses fresh work on a closed job with
+`context_session_terminal` (409) before accounting. A completed operation under the same binding replays its answer.
+A retry can finish an already recorded payment. On the direct route the buyer can also report a payment for the
+job's retained, verified commitment and Agreement, including after a restart. An earlier attempt must have the same
+binding. The seller still checks that the transfer was included before the deadline and accepts only one payment.
+The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
+Completed operations skip the gates. First payment reports and retries still pass through them. The host registers a gate that refuses a request with a fresh
 nonce under the binding of an operation whose unfinished attempt is still inside
 its lease `seller_effect_pending` (503), so that retry is not charged and its
 nonce is not published. `terminalSession(jobId)`, reached through `sellerStoreInternals(store)`,
