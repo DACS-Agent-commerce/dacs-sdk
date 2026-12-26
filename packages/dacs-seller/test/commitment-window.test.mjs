@@ -106,6 +106,27 @@ if (process.argv[2] === 'sender') {
     assert.equal(sends, 0);
   });
 
+  for (const mismatch of ['transaction hash', 'logical address']) {
+    test(`first confirmation requires a matching ${mismatch} under the send lock`, async () => {
+      const hash = 'a'.repeat(64);
+      const bytes = Buffer.from(JSON.stringify({ hash, content })).toString('base64');
+      let intent = row, sends = 0;
+      const artifacts = { get: async () => intent };
+      bindCommitmentWindow(artifacts, session, () => 1);
+      const gate = guardCommitmentPasses({
+        appendUnderLock: async () => {},
+        withWalletLock: async (key, work) => work(),
+      }, artifacts, { read: async () => [{ state: 'signed', bytes, passId: record.passId }] });
+      await gate.run(async () => {
+        await gate.journal.appendUnderLock('lane', 'key', { ...record, state: 'confirm-started' });
+        if (mismatch === 'logical address') intent = { input: { ...row.input, logicalAddress: 'dacs3:commit:other' } };
+        const key = 'devnet/commitment-send/' + (mismatch === 'transaction hash' ? 'b'.repeat(64) : hash);
+        await assert.rejects(gate.journal.withWalletLock(key, () => { sends += 1; }), { code: 'not-authorized' });
+      });
+      assert.equal(sends, 0);
+    });
+  }
+
   test('a close under the wallet lock fences a paused sender in another process', async (t) => {
     const path = mkdtempSync(join(tmpdir(), 'commitment-'));
     t.after(() => rmSync(path, { recursive: true, force: true }));
