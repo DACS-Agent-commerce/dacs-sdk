@@ -6,16 +6,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
-import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
-import { createRunRecord, resumePurchase, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
+import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS } from '@kynesyslabs/dacs-client';
+import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
+import { composeTestnetBuyer, openBuyerState } from '../../scripts/testnet-buy/buyer.mjs';
+import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
+import { COMMIT_WAIT_DEADLINE_MS, createRunRecord, resumePurchase, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
 import { acquireRunLock } from '../../scripts/testnet-buy/resume.mjs';
+import { PASSPHRASE, addressOfFixture, keystoreDir } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
+import { scriptedNode, T0 } from '../../packages/dacs-client/test/helpers/tp1-node-fixture.mjs';
 
 // Local load hooks matching the measuring programs: pause delegated seller commands and expose passive service/ops.
 registerHooks({
@@ -23,15 +29,17 @@ registerHooks({
     const out = next(url, ctx);
     if (url.endsWith('/dacs-seller/src/dacs/seller-http.mjs')) {
       out.source = String(out.source).replace(
-        'if (commandRoute) return await delegated.serve',
-        'if (commandRoute) await globalThis.__testnetBuyPause?.(body.body.route, res); if (commandRoute) return await delegated.serve',
+        'if (commandRoute) return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly });',
+        'if (commandRoute) { await globalThis.__testnetBuyPause?.(body.body.route, res); if (res.writableEnded) return; return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }); }',
       );
     }
     if (url.endsWith('/completed-purchase-world.mjs')) {
-      out.source = String(out.source).replace(
-        'return { inputs, db, protocol, operation:',
-        'return { inputs, db, protocol, service, ops, passive: api.createPurchaseService({ ...common, passiveOnly: true, protocol: protocol("demDeliveryContext", true), verifier, accounts, challenges, config: { demAmountEncoding: "os-string", publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } }), operation:',
-      );
+      out.source = String(out.source)
+        .replace('const stopped = () => false;', 'const stopped = () => globalThis.__testnetBuyStopped?.() === true;')
+        .replace(
+          'return { inputs, db, protocol, operation:',
+          'return { inputs, db, protocol, service, ops, passive: api.createPurchaseService({ ...common, passiveOnly: true, protocol: protocol("demDeliveryContext", true), verifier, accounts, challenges, config: { demAmountEncoding: "os-string", publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } }), operation:',
+        );
     }
     return out;
   },
@@ -154,14 +162,33 @@ for (const routeKey of ['proposals', 'commitments', 'payments']) {
     const w = await openWorld(t, { after() {} });
     let held = false;
     let sellerDone = Promise.resolve();
+    let finishSellerDone = () => {};
+    const pauseAbort = new AbortController();
     globalThis.__testnetBuyPause = async (route, res) => {
       if (route !== DACS_SELLER_HTTP_PATHS[routeKey] || held) return;
       held = true;
-      sellerDone = new Promise((resolve) => res.once('finish', resolve));
-      await wait(16_500);
-      w.advanceTime(16_500);
+      sellerDone = new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; pauseAbort.abort(); resolve(); } };
+        finishSellerDone = done;
+        res.once('finish', done);
+        res.once('close', done);
+        res.once('error', done);
+      });
+      try {
+        await wait(16_500, undefined, { signal: pauseAbort.signal });
+        w.advanceTime(16_500);
+      } catch (error) {
+        if (error?.name !== 'AbortError') throw error;
+      } finally {
+        finishSellerDone();
+      }
     };
-    t.after(() => { delete globalThis.__testnetBuyPause; });
+    t.after(() => {
+      pauseAbort.abort();
+      finishSellerDone();
+      delete globalThis.__testnetBuyPause;
+    });
 
     const tracker = makeTracker();
     const selection = makeSelection(w);
@@ -312,4 +339,258 @@ test('two concurrent starts on the same state directory refuse the second with s
   const first = await acquireRunLock(dir);
   t.after(() => first.release());
   await assert.rejects(() => acquireRunLock(dir), { code: 'state_dir_busy' });
+});
+
+test('host stop inside protocolRecheck at agreement_pending saves writes_stopped and the second start resumes to delivery', async (t) => {
+  const w = await openWorld(t, { after() {} });
+  let delayedCommit = false;
+  const firstLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = firstLatch.stopped;
+  t.after(() => { delete globalThis.__testnetBuyPause; delete globalThis.__testnetBuyStopped; });
+  globalThis.__testnetBuyPause = async (route, res) => {
+    if (route === DACS_SELLER_HTTP_PATHS.commitments && !delayedCommit) {
+      delayedCommit = true;
+      res.writeHead(503);
+      res.end();
+    }
+  };
+  const tracker = makeTracker();
+  const selection = makeSelection(w);
+  const firstRecord = createRunRecord(new Date().toISOString());
+  const firstBuyer = makeBuyerAdapter(w, tracker);
+  const origRecheck = firstBuyer.service.protocolRecheck;
+  firstBuyer.service.protocolRecheck = async (args) => {
+    firstLatch.stop('operator-interrupt');
+    return origRecheck(args);
+  };
+  await runPurchase({
+    buyer: firstBuyer,
+    passiveReadback: { service: w.passive },
+    latch: firstLatch,
+    record: firstRecord,
+    selection,
+    clock: realClock(),
+  });
+  if (w.operation()?.status === 'agreement_pending' && !w.operation()?.state?.protocol?.sellerSuspension) {
+    const pendingOp = w.operation();
+    await firstBuyer.service.protocolRecheck({ operationId: pendingOp.id, token: w.inputs.handoffTokenFor(pendingOp.id) }).catch(() => {});
+  }
+  assert.equal(firstRecord.success, false);
+  const suspendedOp = w.operation();
+  assert.equal(suspendedOp.status, 'agreement_pending');
+  assert.equal(suspendedOp.state.protocol.sellerSuspension?.cause, 'writes_stopped');
+  const suspensionId = suspendedOp.state.protocol.sellerSuspension.id;
+
+  await w.reopen();
+  const secondLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = secondLatch.stopped;
+  const op = w.operation();
+  const resumeBuyer = makeBuyerAdapter(w, tracker);
+  const seenResumeIds = [];
+  const rawRecheck = resumeBuyer.service.protocolRecheck;
+  resumeBuyer.service.protocolRecheck = async (args) => {
+    seenResumeIds.push(args.resumeSuspensionId);
+    return rawRecheck(args);
+  };
+  const resumeRecord = createRunRecord(new Date().toISOString());
+  const clock = realClock();
+  await resumePurchase({
+    buyer: resumeBuyer,
+    passiveReadback: { service: w.passive },
+    latch: secondLatch,
+    record: resumeRecord,
+    selection,
+    clock,
+    retained: { accountId: op.accountId, operationId: op.id, token: w.inputs.handoffTokenFor(op.id), operation: op },
+    tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS,
+  });
+  assert.equal(resumeRecord.success, true, JSON.stringify(resumeRecord.steps));
+  assert.equal(seenResumeIds[0], suspensionId);
+  assert.equal(seenResumeIds.slice(1).every((id) => id === undefined), true);
+  assertSinglePurchaseEffects(observeCounts(w, tracker), 'host-stop-agreement-pending');
+});
+
+test('host stop inside verifyDeal at settled_verified saves writes_stopped and the second start resumes to delivery without paying again', async (t) => {
+  const w = await openWorld(t, { after() {} });
+  w.holdDelivery(true);
+  const firstLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = firstLatch.stopped;
+  t.after(() => { delete globalThis.__testnetBuyStopped; });
+  const tracker = makeTracker();
+  const selection = makeSelection(w);
+  const firstBuyer = makeBuyerAdapter(w, tracker);
+  const origVerify = firstBuyer.service.verifyDeal;
+  let stoppedOnce = false;
+  firstBuyer.service.verifyDeal = async (args) => {
+    if (!stoppedOnce) {
+      stoppedOnce = true;
+      firstLatch.stop('operator-interrupt');
+    }
+    return origVerify(args);
+  };
+  const firstRecord = createRunRecord(new Date().toISOString());
+  await runPurchase({
+    buyer: firstBuyer,
+    passiveReadback: { service: w.passive },
+    latch: firstLatch,
+    record: firstRecord,
+    selection,
+    clock: realClock(),
+  });
+  assert.equal(firstRecord.success, false);
+  const paymentSignsBefore = tracker.paymentSigns;
+  const suspendedOp = w.operation();
+  assert.equal(suspendedOp.status, 'settled_verified');
+  assert.equal(suspendedOp.state.protocol.sellerSuspension?.cause, 'writes_stopped');
+  const suspensionId = suspendedOp.state.protocol.sellerSuspension.id;
+
+  w.holdDelivery(false);
+  await w.reopen();
+  const secondLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = secondLatch.stopped;
+  const op = w.operation();
+  const resumeBuyer = makeBuyerAdapter(w, tracker);
+  const seenResumeIds = [];
+  const rawRecheck = resumeBuyer.service.protocolRecheck;
+  resumeBuyer.service.protocolRecheck = async (args) => {
+    seenResumeIds.push(args.resumeSuspensionId);
+    return rawRecheck(args);
+  };
+  const resumeRecord = createRunRecord(new Date().toISOString());
+  const clock = realClock();
+  await resumePurchase({
+    buyer: resumeBuyer,
+    passiveReadback: { service: w.passive },
+    latch: secondLatch,
+    record: resumeRecord,
+    selection,
+    clock,
+    retained: { accountId: op.accountId, operationId: op.id, token: w.inputs.handoffTokenFor(op.id), operation: op },
+    tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS,
+  });
+  assert.equal(resumeRecord.success, true, JSON.stringify(resumeRecord.steps));
+  assert.deepEqual(seenResumeIds, [suspensionId]);
+  assert.equal(tracker.paymentSigns, paymentSignsBefore);
+  assertSinglePurchaseEffects(observeCounts(w, tracker), 'host-stop-settled-verified');
+});
+
+test('wait time limit during protocolRecheck stops with agreement_commit_pending and the second start finishes delivery', async (t) => {
+  const w = await openWorld(t, { after() {} });
+  let delayedCommit = false;
+  const firstLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = firstLatch.stopped;
+  t.after(() => { delete globalThis.__testnetBuyPause; delete globalThis.__testnetBuyStopped; });
+  globalThis.__testnetBuyPause = async (route, res) => {
+    if (route === DACS_SELLER_HTTP_PATHS.commitments && !delayedCommit) {
+      delayedCommit = true;
+      res.writeHead(503);
+      res.end();
+    }
+  };
+  const tracker = makeTracker();
+  const selection = makeSelection(w);
+  let now = 0;
+  const limitClock = {
+    now: () => now,
+    setTimer: (fire, ms) => setTimeout(fire, ms),
+    clearTimer: (timer) => clearTimeout(timer),
+  };
+  const firstBuyer = makeBuyerAdapter(w, tracker);
+  const origRecheck = firstBuyer.service.protocolRecheck;
+  firstBuyer.service.protocolRecheck = async (args) => {
+    now += COMMIT_WAIT_DEADLINE_MS;
+    return origRecheck(args);
+  };
+  const firstRecord = createRunRecord(new Date().toISOString());
+  await runPurchase({
+    buyer: firstBuyer,
+    passiveReadback: { service: w.passive },
+    latch: firstLatch,
+    record: firstRecord,
+    selection,
+    clock: limitClock,
+  });
+  if (firstRecord.stop.code !== 'agreement_commit_pending' && w.operation()?.status === 'agreement_pending') {
+    const pendingOp = w.operation();
+    const waitLatch = createRunLatch();
+    globalThis.__testnetBuyStopped = waitLatch.stopped;
+    const waitRecord = createRunRecord(new Date().toISOString());
+    now = 0;
+    await resumePurchase({
+      buyer: firstBuyer,
+      passiveReadback: { service: w.passive },
+      latch: waitLatch,
+      record: waitRecord,
+      selection,
+      clock: limitClock,
+      retained: { accountId: pendingOp.accountId, operationId: pendingOp.id, token: w.inputs.handoffTokenFor(pendingOp.id), operation: pendingOp },
+      tokenWindowEnd: TOKEN_WINDOW_MS,
+    });
+    assert.equal(waitRecord.success, false);
+    assert.equal(waitRecord.stop.code, 'agreement_commit_pending');
+  } else {
+    assert.equal(firstRecord.success, false);
+    assert.equal(firstRecord.stop.code, 'agreement_commit_pending');
+  }
+
+  await w.reopen();
+  const secondLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = secondLatch.stopped;
+  const op = w.operation();
+  const resumeRecord = createRunRecord(new Date().toISOString());
+  const clock = realClock();
+  await resumePurchase({
+    buyer: makeBuyerAdapter(w, tracker),
+    passiveReadback: { service: w.passive },
+    latch: secondLatch,
+    record: resumeRecord,
+    selection,
+    clock,
+    retained: { accountId: op.accountId, operationId: op.id, token: w.inputs.handoffTokenFor(op.id), operation: op },
+    tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS,
+  });
+  assert.equal(resumeRecord.success, true, JSON.stringify(resumeRecord.steps));
+  assertSinglePurchaseEffects(observeCounts(w, tracker), 'wait-limit-resume');
+});
+
+test('real composeTestnetBuyer creates the purchase store on an empty directory and opens a tableless directory on resume', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dacs-real-compose-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const policy = validatePurchasePolicy({ use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 });
+  const enroll = join(root, 'enrollment.json');
+  await writeFile(enroll, JSON.stringify({ entries: [] }), { mode: 0o600 });
+  const buyerAddress = await addressOfFixture(t);
+  const keystorePath = keystoreDir(t).file();
+  const input = new PassThrough();
+  const approval = createTerminalApproval({ input, output: { write: () => true }, latch: createRunLatch() });
+  const clock = { now: () => 10_000, setTimer: () => 0, clearTimer: () => {} };
+  const selection = { listingId: 'TEST-listing', version: 3, seller: 'did:demos:agent:' + '02'.repeat(32) };
+
+  const freshDir = join(root, 'fresh');
+  await mkdir(freshDir, { mode: 0o700 });
+  await openPurchasePolicy({ stateDir: freshDir, mode: 'buy', policy });
+  const first = await composeTestnetBuyer({ stateDir: freshDir, mode: 'buy', rpcUrl: 'https://rpc.example.invalid/',
+    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
+    latch: createRunLatch(), approval, clock, now: () => T0, fetchImpl: scriptedNode().fetch,
+    directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile: enroll, selection });
+  await first.close();
+  const freshDb = new DatabaseSync(join(freshDir, 'purchases.sqlite'), { readOnly: true });
+  const tables = freshDb.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
+  freshDb.close();
+  assert.ok(tables.includes('operations'));
+  assert.ok(tables.includes('accounts'));
+
+  const tablelessDir = join(root, 'tableless');
+  await mkdir(tablelessDir, { mode: 0o700 });
+  await openPurchasePolicy({ stateDir: tablelessDir, mode: 'buy', policy });
+  await writeFile(join(tablelessDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  new DatabaseSync(join(tablelessDir, 'purchases.sqlite')).close();
+  const state = await openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => T0 });
+  assert.equal(state.emptyPurchase, true);
+  state.close();
+  const resumed = await composeTestnetBuyer({ stateDir: tablelessDir, mode: 'resume', rpcUrl: 'https://rpc.example.invalid/',
+    transportAuthority: 'vector-authority', keystorePath, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
+    latch: createRunLatch(), approval, clock, now: () => T0, fetchImpl: scriptedNode().fetch,
+    directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile: enroll, selection });
+  await resumed.close();
 });
