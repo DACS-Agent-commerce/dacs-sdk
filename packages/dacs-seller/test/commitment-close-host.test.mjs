@@ -30,7 +30,6 @@ for (const restart of [false, true]) {
     assert.equal(refused.buyerClass, 'suspended');
     assert.equal(asks, initial);
     assert.deepEqual(r.broadcasts(first), []);
-    r.node.room10 = true;
     const closing = r.node.head;
     await sweepCommitments(artifacts);
     assert.match((await readHeldWrite(r.files.dataDirectory)).write.reason, new RegExp(`Needs block ${closing + 16}`));
@@ -50,6 +49,8 @@ for (const restart of [false, true]) {
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'free');
       assert.equal(asks, initial);
     } finally { remove(); }
+    r.clock.advance(999); // Block times are whole seconds.
+    r.node.blockAt = r.clock.now(); // The next order's block is written now.
     const completed = await r.commit(second, { onSignature: restart });
     assert.equal(completed.status, 200, JSON.stringify(completed.body));
     assert.equal(r.broadcasts(second).length, 1);
@@ -78,6 +79,11 @@ for (const outcome of ['delivery', 'restart', 'late']) {
         attempts++;
         return Promise.reject(new Error('TEST no broadcast answer'));
       }
+      // Each later block names the one before it, as a node answers.
+      if (call?.message === 'getBlockByNumber' && call.data.blockNumber > 1 && call.data.blockNumber <= r.node.head) {
+        return jsonResponse(ok({ number: call.data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
+          content: { timestamp: Math.floor((r.node.blockAt ?? r.clock.now()) / 1000), previousHash: 'b'.repeat(64), ordered_transactions: [] } }));
+      }
       if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
       if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
       return undefined;
@@ -88,7 +94,6 @@ for (const outcome of ['delivery', 'restart', 'late']) {
       assert.equal(await r.eligibility(first), 'earlier-possible');
       const { deadline } = r.job(first).agreement.terms;
       r.clock.advance(deadline - 60_000 - r.clock.now());
-      r.node.room10 = true;
       const closing = r.node.head;
       await sweepCommitments(artifacts);
       const needed = new RegExp(`Needs block ${closing + 17}`);
@@ -135,6 +140,9 @@ for (const outcome of ['delivery', 'restart', 'late']) {
       r.node.head++;
       await sweepCommitments(artifacts);
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'free');
+      remove(); // The node's own blocks answer the next order, which is written now.
+      remove = () => {};
+      r.node.blockAt = r.clock.now();
       assert.equal((await r.pay(second)).status, 200);
       assert.equal(r.broadcasts(second, deliverableAddress(second)).length, 1);
       assert.equal(r.confirms(first).length, confirms);
@@ -175,7 +183,6 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
   const before = allocation();
   assert.equal(before.state, 'live');
   assert.equal(before.slots[paths.payments], 'open');
-  r.node.room10 = true;
   const remove = r.world.addReply(({ body }) => {
     const call = body?.params?.[0];
     if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });

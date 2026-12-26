@@ -401,7 +401,7 @@ for (const early of [false, true]) for (const proof of ['used by another write',
     const current = await f.open({ nativeArtifactAnchor: f.native });
     assert.equal(current.retainsCommitmentWork(JOB), !dead);
     const state = createAbandonedPurchaseState({
-      admissionRecord: () => ({ state: 'settled', admittedAt: NOW }), operationState: () => 'complete',
+      admissionRecord: () => ({ state: 'settled', admittedAt: NOW }), operationState: () => 'completed',
       retainsCommitmentWork: current.retainsCommitmentWork, holdsPayment: () => false, retainsOrder: job => current.stageOf(job) !== null,
       agreementDeadline: () => deadline, now: () => Math.max(deadline, NOW + ABANDONED_PURCHASE_MS),
     });

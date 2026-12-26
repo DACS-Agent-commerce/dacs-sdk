@@ -59,7 +59,8 @@ test('a real child killed at broadcast-started, and separately after recovery co
     assert.equal(lane.hash, leased.hash);
 
     assert.deepEqual(await world.readback(leased.hash), { disposition: 'pending', hash: leased.hash, nonce: 2, noResend: true, referenceBlock: 0, tries: { count: 0, nextAt: NOW + GAP } });
-    assert.deepEqual(journal.inspectLocks(), [], 'the readback reclaimed the dead holder\'s lock');
+    // A readback never takes the send lock. The next send of these bytes takes it over from the exited process.
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[sendKey, 'exited']], 'the readback reclaimed the dead holder\'s lane lock');
     assert.ok(!journal.inspectLocks().some((lock) => lock.key === world.reservationKey), 'the readback cleared the dead holder\'s reservation lock row');
     assert.equal(await journal.get(world.reservationKey), undefined, 'the readback wrote no reservation record');
     await assert.rejects(world.lease(), { code: 'outcome_unknown' });
@@ -74,14 +75,15 @@ test('a real child killed at broadcast-started, and separately after recovery co
     const crashed = await killedChild(t, { path, scenario: 'recovery' });
     assert.equal(crashed.signal, 'SIGKILL');
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
-    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited']]);
+    const sendKey = `devnet/commitment-send/${retained.hash}`;
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [sendKey, 'exited']]);
     const lane = await journal.get(world.laneKey);
     assert.deepEqual([lane.storageWriteResends, lane.storageWriteTries], [1, { count: 1, lastAt: NOW }], 'the resend was counted before the kill');
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true, reason: 'resend_not_due' });
     }
-    assert.deepEqual(journal.inspectLocks(), []);
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[sendKey, 'exited']]);
     assert.deepEqual(await journal.get(world.laneKey), lane, 'the lane record is untouched');
     assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'recovery resends nothing inside the gap');
   }

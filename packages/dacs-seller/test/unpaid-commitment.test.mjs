@@ -28,6 +28,12 @@ const response = value => jsonResponse(ok(value));
 async function shop(t) {
   let artifacts, pins;
   const agreements = new Map(), wallet = [];
+  let tick;
+  const every = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+    if (ms === 60_000) tick = callback;
+    return every(callback, ms, ...args);
+  });
   const r = await resumeHostWorld(t, {
     deadlineSecAfterCommit: 1800,
     afterFinalize({ session }, members) {
@@ -60,7 +66,9 @@ async function shop(t) {
   const state = job => db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job);
   const places = () => db.prepare(`SELECT count(*) n FROM kit_job_holds h WHERE NOT EXISTS
     (SELECT 1 FROM kit_slot_retirements r WHERE r.job=h.jobId AND r.job_retired=1)`).get().n;
+  // One timed pass of the running seller gives back the places whose proof was saved before it.
   const refresh = async () => {
+    await tick();
     const reply = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(`${r.world.url}/ready`);
     await reply.text();
     assert.equal(reply.status, 200);
@@ -83,7 +91,6 @@ async function shop(t) {
     },
     override: () => undefined,
   };
-  r.node.room10 = true;
   const install = () => r.world.addReply(({ body }) => {
     const { message, data } = body?.params?.[0] ?? {};
     const replacement = fixture.override(message, data);
@@ -180,6 +187,7 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   await r.restart();
   assert.equal(f.places(), 1);
   f.advanceTo(f.admitted(job) + HOUR);
+  await f.sweep(); // The running seller reads the saved proof on its first timed sweep.
   await f.refresh();
   assert.equal(f.places(), 0);
   await r.restart();
@@ -234,6 +242,7 @@ for (const stop of [false, true]) {
       answer.resolve(response(f.wallet.length));
       await running;
       assert.ok((await f.proof(job)).digest);
+      await tick(); // The next pass gives the proven place back.
       assert.equal(f.places(), 0);
     }
   });
@@ -317,7 +326,7 @@ for (const [label, fault] of [
     f.override = fault(deadline, r.node);
     await f.mark(job);
     f.override = () => undefined;
-    r.node.room10 = true;
+    r.node.room10 = null;
     const sweepAt = async head => {
       r.node.head = head;
       time += 900_000;
