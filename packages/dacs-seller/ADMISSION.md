@@ -23,7 +23,7 @@ pre-payment write, except where the approved testnet's Listing admission applies
 | --- | --- | --- | --- |
 | Signed routes | SDK wire domain and bound purchase profile; payments and bundles re-admit durable commitment/Agreement and verify the current receipt under the signed Listing | Every route, the challenge and the context step included, is on the wire domain; an old-domain request is refused | wire-signed-routes.test.mjs (every route, the challenge and the context step included, answers under the wire response domain; an old-domain request is refused unsigned; payments and bundles run on the durable commitment) |
 | App purchase-source configuration | Refused | The kit has only seller-owned state | d5-admission.test.mjs A1 |
-| Fresh authenticated context, seller-issued challenge, exact scope, access and limits satisfied | Admit the context and reserve at most two Vet writes; each write stays held for exact seller approval unless the pinned testnet policy's fresh admitted, unrevoked Listing check applies | A transport signature authorizes this bounded request, while seller records cannot establish buyer-side cancellation | d5-admission.test.mjs A2; d5-limits-before-effects.test.mjs B1–B5; cli-approval-public.test.mjs ("default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE"; "testnet pre-payment approval requires an admitted Listing and exact named kinds") |
+| Fresh authenticated context, seller-issued challenge, exact scope, access and limits satisfied | Admit the context for at most two Vet writes. Each write stays held for exact seller approval unless the pinned testnet policy's fresh admitted, unrevoked Listing check applies | A transport signature authorizes this bounded request, while seller records cannot establish buyer-side cancellation | d5-admission.test.mjs A2; d5-limits-before-effects.test.mjs B1–B5; cli-approval-public.test.mjs ("default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE"; "testnet pre-payment approval requires an admitted Listing and exact named kinds") |
 | Authenticated context challenge request | May write one bounded challenge record; never a Vet or sign-authorization record | Seller-generated challenge binds job, buyer, seller, Listing and exact scope before the bundle is presented | d5-limits-before-effects.test.mjs B22–B25, B27–B28, B30 |
 | Pre-payment commitment with an open seller record | Held for exact seller approval unless the pinned testnet policy's fresh admitted, unrevoked Listing check applies | The authenticated proposal does not establish cancellation state | d5-admission.test.mjs A3; cli-approval-public.test.mjs ("default seller policy reaches delivery-ready with seven accepted transactions and no delivery evidence CREATE"; "testnet pre-payment approval requires an admitted Listing and exact named kinds") |
 | Paid-job evidence or Deliverable, exact bytes, bindings and policy budgets satisfied | May authorize one bounded automatic write; sync its sign-authorization record before returning approval | Seller-owned payment intake established the paid fact | d5-admission.test.mjs A4, A8 |
@@ -114,10 +114,17 @@ repeat work.
 
 On the testnet the policy allows six writes per job and up to 50 DEM per write.
 Each rolling hour allows 24 writes and 1,200 DEM before payment and another
-24 writes and 1,200 DEM after payment by default. Ten new orders can occupy
-start places. Each start holds two writes at the fee cap, or 100 DEM. A Vet
-uses a held slot once. A spent commitment frees the start place while its
-writes still count. Unresolved writes count until completed, spent writes for
+24 writes and 1,200 DEM after payment by default. The shipped seller admits
+up to twelve starts per rolling hour, five per buyer, without reserving Vet
+writes. Two Vets per start can use all 24 before-payment writes, leaving
+commitments waiting for room.
+
+Hosts that use `createSellerContextAdmission` reserve two writes per start
+at the fee cap (100 DEM by default). When `maxWritesPerHour` is omitted,
+up to ten jobs can occupy these places. A job reuses its own place. Each Vet
+uses one held slot. A spent commitment frees the job's place once its slots
+are used or released. Its writes still count against the hourly limits.
+Unresolved writes count until completed, spent writes for
 an hour after completion, and released writes cease to count. An approval
 without an artifact kind counts in both phases. The seller README describes
 how each configured hourly ceiling applies.
@@ -191,7 +198,7 @@ is required even when admission refuses; holds, provider calls and new effects
 remain absent on refusal. Buyer-owned seller challenges use a separate durable
 ledger and the exact accepted seller presentation is retained per job.
 
-A context start records its intent, opens its policy hold and accepts the
+A context start records its intent, opens any configured policy hold and accepts the
 presentation before the wire reservation commits. A reservation refused after
 the acceptance, or a provider that fails by itself, ends the row and releases
 its hold and slot once each Vet address shows no signed write, a Vet that
@@ -201,9 +208,9 @@ and the wire journal are not one atomic transaction: a crash after completion
 or during release can leave an unfinished row or an open policy hold, which the
 startup and periodic sweeps finish or retry.
 
-A host mounting the context route must hold its process-lifetime seller state
-lock, open its retained transport store, and pass that same store to policy
-admission before serving requests:
+A host using policy holds must hold its process-lifetime seller state lock,
+open its retained transport store and pass that store to policy admission
+before serving requests.
 
 ```js
 const admission = createSellerContextAdmission({
@@ -228,9 +235,8 @@ request bytes, consumed challenges and transport answers remain unchanged.
 Completion is not proof of Vet success; cached present answers still require
 source readback. Retain both ledgers: replacing a lost transport journal with an
 empty one is not recovery. Omitting `transportStore` retains the low-level
-ledger-only API and does not perform startup recovery. The standalone host
-mounts the context route with no policy hold: it has no approval ledger, so its
-admission takes and releases no hold. `context-hold-startup.test.mjs` covers these crash
+ledger-only API and does not perform startup recovery. The shipped seller
+checks each Vet write through its approver without a context hold. `context-hold-startup.test.mjs` covers these crash
 windows, gating, repeat startup, inconsistent records and a fresh process.
 
 

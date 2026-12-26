@@ -1,5 +1,5 @@
 // Before and after payment, the default rolling hour allows 24 writes and 1,200 DEM.
-// Each context start occupies one of ten places and holds two writes at the fee cap.
+// With default context holds, each start occupies one of ten places and holds two writes at the fee cap.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
