@@ -39,8 +39,13 @@ pre-payment write, except where the approved testnet's Listing admission applies
 | Invalid identity/scope/time/authentication, including multiple claims | Refused before an effect or provider call; an issued challenge is consumed on an attempted presentation | This profile admits one authenticated Demos claim | d5-limits-before-effects.test.mjs B7–B8 |
 | Authenticated or unauthenticated traffic over byte, rate, concurrency or body-time limits | Refused before authentication, journaling or provider work | Bound resource use even when no peer identity is available | d5-limits-before-effects.test.mjs B9–B13 |
 
-The default ingress limits remain 64 KiB per body, 4 KiB per authentication
-header, 120 general requests per minute, eight general requests at once (a delegated host adds an allowance for each purchase, see the README) and a five-second
+The handler defaults to 120 general requests per minute and eight concurrent general requests.
+Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
+On a delegated host, each recognized purchase has its own request allowance. A buyer with a signed
+or paid order can still report a payment, ask about the order and retrieve its delivery after approval
+expires. The usual request and purchase checks apply.
+
+The default limits are 64 KiB per body, 4 KiB per authentication header and five seconds per
 body read. Authenticated responses are capped at 512 KiB. Context starts are
 limited to five per buyer and twelve globally per rolling hour; only accepted
 starts count, durably, including after restart. A start exactly one hour old is
