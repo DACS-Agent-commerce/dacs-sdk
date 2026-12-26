@@ -54,8 +54,8 @@ const sides: Record<"buyer" | "seller", Pick<ChildWork, "role" | "seed" | "claim
       { send: "offer", number: 1, amount: "8" },
       received(seller, "counter", 2, { amount: "9", repliesTo: 1 }),
       { send: "accept", number: 3 },
-      { approve: NOW },
-      { signedByOther: NOW, seed: SELLER_SEED, claim: seller.claim },
+      { approve: NOW + MINUTE },
+      { signedByOther: NOW + MINUTE, seed: SELLER_SEED, claim: seller.claim },
     ],
   },
   seller: {
@@ -64,7 +64,7 @@ const sides: Record<"buyer" | "seller", Pick<ChildWork, "role" | "seed" | "claim
       received(buyer, "offer", 1, { amount: "8" }),
       { send: "counter", number: 2, amount: "9" },
       received(buyer, "accept", 3, { amount: "9", repliesTo: 2 }),
-      { signedByOther: NOW, seed: BUYER_SEED, claim: buyer.claim },
+      { signedByOther: NOW + MINUTE, seed: BUYER_SEED, claim: buyer.claim },
     ],
   },
 };
