@@ -105,7 +105,8 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       const pass = { operationId: `TEST-${hash}`, lane: nativeWalletLaneKey(expected, buyer.address), kind: 'create', paidWrite: true, debitOs: '0', pinVersion: expected.pinVersion, artifactHash: sha256Hex(bytes), passId: 'p1' };
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }
       const record = { stage: 'broadcast-started', hash, nonce: content.nonce, signedTransaction, networkBinding: await open.source.observeBinding() };
-      await anchorJournal.put(walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address }), { ...record, approved: structuredClone(approved) });
+      const lane = walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address });
+      await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved) });
       await world.afterLane?.();
       for (const key of [nativeWalletLaneKey(expected, buyer.address), `devnet/native-transfer/${hash}`]) await open.journal.put(key, record);
       await world.at?.('lane-record');

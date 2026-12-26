@@ -25,6 +25,9 @@ import { nodeTransactionAnswer, unprovedReferenceBlocks } from '../../../test/he
 registerHooks({ resolve });
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { createLocalPurchaseAccount } = await import('../src/host/local-account.mjs');
+const { NATIVE_AGREEMENT_PAYMENT, nativeAgreementPaymentConfig } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const localBuyer = (db, wallet) => createLocalPurchaseAccount({ db, store: { transaction, isUniqueViolation }, wallet, now: () => T0 });
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
@@ -253,17 +256,19 @@ test('verifyReceipt preserves valid invalid and indeterminate from the SDK verif
 // back to the service; `reconcileFirst` reads the anchor back before anchoring, as the SDK exchange does, and hands any answer
 // other than `absent` back. `feeCeilingOs` is the purchase's fee limit and `quotedFeeOs` the fee it reads for one write.
 // `feeReads()` counts the service's fee reads.
-function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} }, feeCeilingOs = '50000000000', quotedFeeOs = 1n } = {}) {
+function purchaseService(t, walletAgreement, input, { share, allowRefusal = false, reconcileFirst = false, expiresAt, buyerAccess = { assertWallet() {} }, feeCeilingOs = '50000000000', quotedFeeOs = 1n, native = false } = {}) {
   const { artifact, logicalAddress } = input, agreementHash = contentHash(artifact);
   // The exchange below stands in for the seller, and the seller command client answers the commit command offline.
   const sessionKey = 'a'.repeat(64);
   const sellerTransport = createSourceDemoSellerTransport({ authority: 'TEST-wallet-bridge', delegatedCommandsFor: () => ({ endpoint: 'https://seller.invalid', approval }), sessionPolicyFor: () => ({}), endpointProofFor: () => ({}), effectBoundary: readOnlyBoundary });
-  share ??= purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt);
+  share ??= purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt, native);
   const { db, ops, op } = share, coordinates = createCoordinateStore({ db });
   const handBack = (answer, stage) => ({ disposition: answer.disposition, stage, reason: answer.reason });
   let feeReads = 0;
   globalThis[Symbol.for('TEST-wallet-protocol-flow')] = {
-    payment: null, evidence: null, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
+    payment: native ? nativeAgreementPaymentConfig(walletAgreement.sourceCapability, { walletConfig: walletAgreement,
+      sellerSr2Commitment: { publicProjection: true }, coordinates, now: () => T0 }) : null,
+    evidence: null, chain: { readCommitment: async () => ({ status: 'indeterminate', reason: 'TEST-readback-pending' }) },
     answer: async () => { throw new Error('TEST-seller-offline'); },
     async exchange({ anchorAdapter }) {
       const anchorInput = { artifact, agreementHash, logicalAddress };
@@ -286,14 +291,16 @@ function purchaseService(t, walletAgreement, input, { share, allowRefusal = fals
   const approval = fixtureApproval({ db, binding: admission.binding, approvedAt: T0 });
   // The exchange above also stands in for the Listing reads: none is made.
   const listingVerifier = { verify: () => assert.fail('no Listing read') };
-  const service = createProtocolPurchases({ db, ops, admission, coordinates, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport },
+  const limits = native ? { receiptFeeCeilings: { payFeeCeilingOs: '1000', anchorFeeCeilingOs: '2000' }, buyerMandateCapOs: '100000000000' } : {};
+  const service = createProtocolPurchases({ db, ops, admission, coordinates, ...limits, dacsProtocol: { walletAgreement, nativeSellerCommitment, sellerTransport,
+    ...(native ? { nativeAgreementPayment: walletAgreement.sourceCapability } : {}) },
     listingVerifier, service: { kind: 'fixed-text' }, store: { transaction, isUniqueViolation }, buyerAccess, now: () => T0, feeCeilingOs, chain: { getTransactionFees: async () => { feeReads += 1; return quotedFeeOs; } } });
   return { service, ops, share, coordinates, feeReads: () => feeReads, get: () => ops.get(op.accountId, op.id) };
 }
 
 // The purchase row for `input` in a new database, which closes when the test ends. By default the purchase stays inside
 // its approval window on the wall clock as well as on the T0 service clock.
-function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt = new Date(Math.max(T0, Date.now()) + 3600000).toISOString()) {
+function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, expiresAt = new Date(Math.max(T0, Date.now()) + 3600000).toISOString(), native = false) {
   const directory = mkdtempSync(join(tmpdir(), 'purchase-wallet-bridge-'));
   const path = join(directory, 'state.sqlite');
   const { db, ops } = openPurchase(t, path);
@@ -312,10 +319,18 @@ function purchaseRow(t, walletAgreement, input, sellerTransport, sessionKey, exp
     sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
     sessionBegin: { scope: { jobId: artifact.jobId, buyer: input.writer, seller, listingPin: { ...artifact.listingRef }, contextScopeHash: 'c'.repeat(64),
       agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } }, agreementBinding: { agreementHash } };
-  const op = ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
+  const accounts = native ? localBuyer(db, terms.buyer.wallet) : null;
+  if (native) {
+    terms.price.amount = '1';
+    terms.domain = { network: terms.network, rail: terms.rail, mode: 'public-chain-read', chainIdentity: walletAgreement.sourceCapability.pins.chainIdentity };
+    terms.protocol.nativePayment = NATIVE_AGREEMENT_PAYMENT;
+  }
+  const op = ops.createIdempotent({ accountId: accounts?.accountId ?? 'TEST-buyer', kind: 'purchase', idempotencyKey: 'TEST', request: {}, status: 'agreement_pending', terms, termsHash: agreementHash,
     state: { protocol }, expiresAt, jobId: artifact.jobId }).operation;
   seedApproval(db, op, offlineBinding, T0);
-  return { db, ops, op, path };
+  // The portal checks both the fixture clock and the wall clock.
+  if (native) db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(op.id);
+  return { db, ops, op, path, accounts };
 }
 
 function openPurchase(t, path) {
@@ -323,6 +338,117 @@ function openPurchase(t, path) {
   t.after(() => { if (db.isOpen) db.close(); });
   const ops = createOperationStore({ db, handoffSecret: 'TEST-only-wallet-bridge-secret-000000000', now: () => T0 });
   return { db, ops, path };
+}
+
+for (const mode of ['empty lane', 'older accepted CREATE', 'reopened stores', 'saved receipt']) {
+  test(`an included Agreement at confirm-started permits one keystore payment with ${mode}`, async t => {
+    const { createPurchaseService: purchaseWithApproval } = await import('../src/purchases.mjs?wallet-flow');
+    const { cutHistory } = await import('./helpers/finalized-node-world.mjs');
+    const { finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
+    const { createPurchaseChallenges } = await import('../src/host/purchase-challenges.mjs');
+    const file = keystoreDir(t).file();
+    let purchase, stopped = false;
+    const purchases = { findByJobId: id => purchase?.get().terms.protocol.jobId === id ? purchase.get() : null };
+    const journalWrap = cutHistory(record => {
+      if (record.state === 'confirm-started' && !stopped) {
+        stopped = true;
+        throw new Error('TEST stop at confirm-started');
+      }
+    });
+    let w = await keystoreWorld(t, file, { purchases }, { journalWrap });
+    let counts = await buildCountingSigns(t, w);
+    readableNode(w.node, w.session.transport.pins.chainIdentity);
+    const input = await agreementInput(w), { jobId } = input.artifact;
+    const address = w.session.wallet.getPublicAccount().address, { network, chainIdentity } = w.session.transport.pins;
+    const lane = walletLane({ network, chainIdentity, address }), key = walletLaneKey(lane);
+    const open = share => {
+      const config = agreementConfiguration(w), { bridge } = paidBridge(w, config, paidHost());
+      purchase = purchaseService(t, { ...config, bridgeFor: () => bridge }, input, { share, allowRefusal: true, native: true });
+      const { accounts, db, ops, op } = purchase.share, { terms } = op;
+      const store = { transaction, isUniqueViolation }, now = () => T0;
+      const purpose = 'TEST-approve', origin = 'https://portal.invalid';
+      const challenges = createPurchaseChallenges({ db, store, now, origin, purpose, ttlMs: 300000 });
+      const verifier = { verify: async () => ({ transactable: true, contentHash: terms.listing.contentHash,
+        price: terms.price, payee: terms.seller.payee, checks: [], evidence: { chainMode: 'public-chain-read' } }) };
+      const chain = { network, pinnedIdentity: chainIdentity, networkIdentity: async () => ({ identity: chainIdentity, mode: 'public-chain-read' }),
+        getAddressNonce: async () => w.node.nonce, getTransactionFees: async () => 1n };
+      return purchaseWithApproval({ db, ops, accounts, coordinates: purchase.coordinates, protocol: purchase.service, verifier, chain, now, store,
+        challenges, purposes: { APPROVE_PURCHASE: purpose }, config: { demAmountEncoding: 'os-string', publicOrigin: origin }, feeCeilingOs: '50000000000' });
+    };
+    if (mode === 'older accepted CREATE') {
+      stopped = true;
+      const previous = await agreementInput(w, SECOND_JOB);
+      const { bridge } = paidBridge(w, agreementConfiguration(w), paidHost());
+      assert.equal((await bridge.anchor(previous)).status, 'native-read-visible');
+      assert.equal((await w.journal.get(key)).stage, 'broadcast-accepted');
+      stopped = false;
+    }
+    let service = open();
+    const { op } = purchase.share, request = { accountId: op.accountId, operationId: op.id };
+    const before = counts.inSign;
+    await purchase.service.submitAgreement(purchase.get());
+    assert.equal(stopped, true);
+    assert.equal(counts.inSign, before + 1);
+    const records = await w.records();
+    const retained = records.find(r => r.state === 'signed' && r.kind === 'create'
+      && JSON.parse(Buffer.from(r.bytes, 'base64')).content.data[1].data.jobId === jobId);
+    assert.ok(retained);
+    assert.ok(records.some(r => r.state === 'confirm-started' && r.artifactHash === retained.artifactHash));
+    const signed = JSON.parse(Buffer.from(retained.bytes, 'base64'));
+    assert.equal(w.node.applied.has(signed.hash), false);
+    w.node.applied.set(signed.hash, signed);
+    w.node.nonce = signed.content.nonce;
+    const settle = async () => assert.equal((await service.settleRetainedAgreement(request)).verification.outcome, 'verified');
+    await settle();
+    if (mode === 'saved receipt') {
+      const record = await w.journal.get(key);
+      delete record.lane;
+      await w.journal.put(key, record);
+      await settle();
+      assert.deepEqual(await w.journal.get(key), { ...record, lane });
+    }
+    assert.equal(counts.inSign, before + 1);
+    if (mode === 'reopened stores') {
+      const { db, path } = purchase.share;
+      db.close();
+      await w.close();
+      w = await keystoreWorld(t, file, { purchases }, { path: w.path });
+      t.mock.restoreAll();
+      counts = await buildCountingSigns(t, w);
+      readableNode(w.node, chainIdentity);
+      w.node.applied.set(signed.hash, signed);
+      w.node.nonce = signed.content.nonce;
+      const reopened = openPurchase(t, path);
+      service = open({ ...reopened, op, accounts: localBuyer(reopened.db, address) });
+    }
+    const beforePayment = counts.inSign;
+    const flow = globalThis[Symbol.for('TEST-wallet-protocol-flow')], commitment = finalityCommitmentAddress(jobId);
+    flow.answer = async () => ({ status: 'committed', address: commitment, resumed: false,
+      publicSignedCreates: { [commitment]: { version: 'TEST-signed' } },
+      sellerReceipt: { agreementHash: contentHash(input.artifact), reservedMaximumOs: '1000003000' } });
+    flow.chain.readCommitment = async ({ signedProjection }) => ({ status: 'verified', address: commitment, anchored: { address: commitment }, chainSignedCreate: signedProjection,
+      contentHash: 'e'.repeat(64), signer: op.terms.seller.claim, committedAt: new Date(T0).toISOString() });
+    const committed = await purchase.service.recheck(purchase.get());
+    assert.equal(committed.status, 'awaiting_approval');
+    assert.equal(committed.state.protocol.sellerReceipt.agreementHash, contentHash(input.artifact));
+    const page = { operationId: op.id, token: purchase.ops.handoffTokenFor(op.id) };
+    const challenge = await service.issueApprovalChallenge({ ...page, address });
+    const approval = await w.session.wallet.request({ method: 'sign', params: [challenge.message] });
+    assert.equal(approval.success, true, approval.error?.code);
+    const handoff = await service.approve({ ...page, challengeId: challenge.challengeId, signature: '0x' + approval.data.signature });
+    assert.equal(handoff.operation.status, 'payment_handoff', handoff.refused);
+    assert.equal((await service.nativePaymentLane({ ...page, key: lane })).record.hash, signed.hash);
+    const payment = { method: 'sendTransaction', params: [handoff.payload] }, wallet = w.session.wallet;
+    const feeCeilingOs = handoff.paymentFeeCeilingOs;
+    bindRequestFeeCeiling(payment, feeCeilingOs);
+    const preview = await wallet.preparePaidWrite(payment, { feeCeilingOs });
+    const paidApproval = await wallet.authorizePaidWrite(preview.prepared, preview.content);
+    const answer = await inPlainPass(w, () => wallet.request(payment, { paidApproval }), feeCeilingOs);
+    assert.equal(answer.success, true, answer.error?.code);
+    assert.equal((await service.prepareHandoff(page)).payload, null);
+    assert.equal(counts.inSign, beforePayment + 1);
+    assert.equal(w.node.broadcasts.filter(tx => tx.content.type === 'native').length, 1);
+  });
 }
 
 test("protocol projection reads the verified CREATE from the bridge's shared walletAgreement journal", async t => {

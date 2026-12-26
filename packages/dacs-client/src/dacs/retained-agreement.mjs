@@ -1,7 +1,8 @@
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
 import { agreementTerms, plainJson } from './purchase-protocol.mjs';
 import { assertRetainedProofUnchanged } from './retained-native-lane-proof.mjs';
 import { settleClaimedAgreementCreate } from './demos-sr2-wallet-bridge.mjs';
+import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 
 const contexts = new WeakMap();
 
@@ -36,11 +37,44 @@ export function settlementRequest({ assertPurchaseOpen, assertPassiveRequest, pa
   };
 }
 
+// A saved receipt needs no new chain read. Only its exact accepted CREATE can inherit the journal key's lane.
+async function settleSaved(context, { operation, owner, signal, unavailable, assertPurchaseOpen }) {
+  const receipt = receiptOf(operation), claim = context?.createClaim.soleClaimOf(operation);
+  if (!claim) return verified(operation);
+  const { network, journal, sourceCapability } = context.walletConfig;
+  const address = operation.terms.buyer.wallet, chainIdentity = sourceCapability.pins.chainIdentity;
+  if (network !== operation.terms.network || chainIdentity !== operation.terms.domain?.chainIdentity) return unavailable;
+  const lane = walletLane({ network, chainIdentity, address }), key = walletLaneKey(lane);
+  try {
+    return await journal.withWalletLock(key, async () => {
+      const row = await journal.get(key), hash = receipt.transactionRef.value;
+      if (row == null) return verified(operation);
+      if (Object.hasOwn(row, 'lane') && row.lane !== lane) return unavailable;
+      if (row.hash !== hash && /^[0-9a-f]{64}$/.test(row.hash) && Number.isSafeInteger(row.nonce) && row.nonce > claim.nonce) return verified(operation);
+      if (row.stage !== 'broadcast-accepted' || row.hash !== hash || row.nonce !== claim.nonce || String(row.nonce) !== receipt.nonce
+        || row.signedTransaction?.hash !== hash || demosSignedTransactionProofHash(row.signedTransaction) !== decodeDemosAnchorReceiptProof(receipt).signedTransactionHash) return unavailable;
+      const plan = await journal.get('sr2/adapter/' + claim.planId);
+      if (plan?.stage !== 'verified' || plan.owner !== address || plan.transactionHash !== hash || plan.nonce !== row.nonce
+        || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(row.signedTransaction)) return unavailable;
+      if (row.lane === lane) return verified(operation);
+      assertPurchaseOpen();
+      signal?.throwIfAborted();
+      if (canonicalize(owner()) !== canonicalize(operation)) return unavailable;
+      const repaired = { ...row, lane };
+      await journal.put(key, repaired);
+      return canonicalize(await journal.get(key)) === canonicalize(repaired) ? verified(operation) : unavailable;
+    });
+  } catch {
+    assertPurchaseOpen();
+    return unavailable;
+  }
+}
+
 /** Finish only this purchase's included Agreement. Submission and settlement take the same locks in the same order. */
 export async function settleAgreement(protocol, request, passiveAnchorRead) {
   const context = contexts.get(protocol);
   const { operation, read, readRows, owner, signal, unavailable, assertPurchaseOpen } = request;
-  if (receiptOf(operation)) return verified(operation);
+  if (receiptOf(operation)) return settleSaved(context, request);
   if (!context || !['agreement_pending', 'expired', 'cancelled', 'agreement_rejected'].includes(operation.status)) return unavailable;
   const { walletConfig, nativePayment, withAgreementLock, createClaim, note, now } = context;
   const snapshot = () => ({ snapshot: canonicalize([readRows().snapshot, createClaim.soleClaimOf(owner()), createClaim.isWithdrawn(operation)]) });

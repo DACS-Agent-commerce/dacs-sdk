@@ -199,7 +199,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false }
   const signedInJournal = plan => hasSignedCopy({ journal, sourceCapability }, plan);
   // Only a sending source can use the absence of signed bytes as part of the wallet's own proof.
   const signedInHistory = plan => typeof sourceCapability.rpc !== 'function' || signedInJournal(plan);
-  return { laneKey, adapterJournal, exactPut, requestHash, keyCallRow, signedInJournal, signedInHistory };
+  return { lane, laneKey, adapterJournal, exactPut, requestHash, keyCallRow, signedInJournal, signedInHistory };
 }
 
 // The one place that builds the call a wallet is given, so a release compares the host's record with exactly what was sent.
@@ -329,15 +329,16 @@ async function restoredRecord(network, source, plan, signedTransaction, signal) 
     signatureDomain = signatureDomainFromNetworkInfo(reply.response);
   }
   const approved = sendRequest(network, plan, DEVNET_AGREEMENT_KIND, { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0];
-  return { stage: 'broadcast-started', hash, nonce: plan.nonce, approved, signedTransaction, signatureDomain };
+  const lane = walletLane({ network, chainIdentity: source.pins.chainIdentity, address: plan.owner });
+  return { lane, stage: 'broadcast-started', hash, nonce: plan.nonce, approved, signedTransaction, signatureDomain };
 }
 
 /** Finish a proven Agreement under its wallet lock using only the signed bytes in dispatch history. */
 export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check }) {
   const { network, journal, rpcUrl, sourceCapability } = config;
   const { plan, signedProjection, receipt } = claimedCreates.get(found);
-  const { laneKey, adapterJournal, exactPut } = planLane(config);
-  const key = laneKey(plan.owner), hash = signedProjection.hash;
+  const { lane: laneFor, adapterJournal, exactPut } = planLane(config);
+  const expectedLane = laneFor(plan.owner), key = walletLaneKey(expectedLane), hash = signedProjection.hash;
   return journal.withWalletLock(key, async () => {
     const retained = await retainedCreate(config, intent, claim);
     if (!retained || plan.planId !== claim.planId || canonicalize(retained.plan) !== canonicalize(plan)
@@ -345,6 +346,7 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
       || (plan.stage === 'verified' && (plan.transactionHash !== hash || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(signedProjection)))) fail('journal-error', 'the claimed CREATE changed during readback');
     const lane = await journal.get(key);
     check();
+    if (lane != null && Object.hasOwn(lane, 'lane') && lane.lane !== expectedLane) fail('journal-error', 'the wallet lane differs from the included CREATE');
     const other = lane && lane.hash !== hash && /^[0-9a-f]{64}$/.test(lane.hash) && Number.isSafeInteger(lane.nonce) && lane.nonce >= 0;
     if (other && plan.stage === 'verified' && lane.nonce > plan.nonce) return receipt;
     const restore = lane == null || (other && lane.stage === 'broadcast-accepted' && lane.nonce < plan.nonce);
@@ -358,7 +360,9 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
     await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
     const adopted = staged.get(plan.planId);
     const anchorReceipt = await adapter.write({ ...intent, transactionHash: hash });
-    const accepted = { ...record, stage: 'broadcast-accepted', anchorReceipt, observation: 'native-read-visible' };
+    const accepted = record.stage === 'broadcast-accepted' && !Object.hasOwn(record, 'lane')
+      ? { ...record, lane: expectedLane }
+      : { ...record, lane: expectedLane, stage: 'broadcast-accepted', anchorReceipt, observation: 'native-read-visible' };
     check();
     await readBackSource(sourceCapability, plan.owner, hash, 'Agreement');
     check();
