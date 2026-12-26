@@ -149,7 +149,7 @@ jobs:
   release-candidate:
     if: github.event_name == 'workflow_dispatch' && inputs.releaseCandidate
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     name: release-candidate archives (node 22.22.2)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
