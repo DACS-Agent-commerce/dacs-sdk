@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import {
   createDurableRfqLifecycleClient,
@@ -7,7 +7,7 @@ import {
 } from "../../src/negotiate/index.js";
 import { endingClass } from "../../src/negotiate/durableRfqLifecycle.js";
 import { approvalOf } from "../support/negotiationApproval.js";
-import { answer, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
+import { answer, directTalk, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
 import { JOB_ID, NOW, buyer, listing, openInput, proposal, seller } from "../support/negotiationTalk.js";
 
 const MINUTE = 60_000;
@@ -146,6 +146,38 @@ describe("a buyer who has signed the Agreement", () => {
     opened.clock(LIMIT + 1);
     await endsWith(opened, { class: "transport", reason: REFUSED });
     await buysAnew(opened);
+  });
+
+  test("refuses the seller's stop, and no path of the seller signs after it", async () => {
+    const decision = { yes: false };
+    const mayCosign = vi.fn(() => decision.yes);
+    const { buyer: ours, seller: theirs, agreed } = await directTalk({ seller: { mayCosign } });
+    await agreed();
+    const started = await ours.client.startAgreement(JOB_ID, approvalOf(await ours.record(), NOW));
+    expect(started.status).toBe("indeterminate");
+    const { packet } = (await theirs.record()).agreementProposal!;
+
+    expect(await answer(theirs.client.sendAbort(JOB_ID))).toBe(`rejected: ${REFUSED}`);
+    expect((await ours.record()).session.status).toBe("accepted");
+    const stopped = await theirs.record();
+    expect(stopped.session).toMatchObject({ status: "aborted", terminalReason: "Seller ended the negotiation." });
+    expect(stopped.outbox.at(-1)?.state).toBe("rejected");
+    expect(endingClass(stopped)).toBeNull();
+
+    // From here on the seller's rules would say yes.
+    decision.yes = true;
+    const restarted = createDurableRfqLifecycleClient(theirs.options);
+    for (const client of [theirs.client, restarted]) {
+      await client.resumeOutbox(JOB_ID);
+      expect(await answer(client.receive(packet))).toBe("talk_ended");
+    }
+    for (const _again of [1, 2]) {
+      expect(await answer(ours.client.resumeOutbox(JOB_ID))).toBe(`rejected: ${REFUSED}`);
+    }
+    expect((await ours.record()).failure?.class).toBe("transport");
+    expect(mayCosign).toHaveBeenCalledTimes(1);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+    expect(await theirs.record()).toEqual(stopped);
   });
 
   test("learns that the seller's yes came too late", async () => {

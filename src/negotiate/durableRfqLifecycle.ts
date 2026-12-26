@@ -1929,11 +1929,15 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         : reported;
       const observedAt = loaded.now;
       const own = ownMessage(loaded.record, index);
-      const code = own !== null && result.disposition === "acknowledged"
-        ? turnRefusal(loaded.record.session, own.message, loaded.record.agreement !== undefined)
-        : null;
-      if (code !== null) return refused(code, "rejected", { record: loaded.record });
-      const confirmed = own !== null && result.disposition === "acknowledged"
+      const code = own === null
+        ? null
+        : turnRefusal(loaded.record.session, own.message, loaded.record.agreement !== undefined);
+      if (code !== null && result.disposition === "acknowledged") {
+        return refused(code, "rejected", { record: loaded.record });
+      }
+      // The seller's own stop ends its talk, also when the other side refuses the message.
+      const stops = role === "seller" && own?.message.type === "abort" && result.disposition === "rejected";
+      const confirmed = own !== null && code === null && (stops || result.disposition === "acknowledged")
         ? confirmation(loaded.record, own, observedAt)
         : null;
       const outbox = structuredClone(loaded.record.outbox);

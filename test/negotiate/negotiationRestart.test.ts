@@ -15,7 +15,7 @@ import {
   buildNegotiationChild, linesOf, runNegotiationChild,
   type ChildAnswer, type ChildMove, type ChildWork,
 } from "../support/negotiationChild.js";
-import { agreedTalk, answer, packetOf, start, talk } from "../support/negotiationConnection.js";
+import { agreedTalk, answer, packetOf, proposalOf, start, talk } from "../support/negotiationConnection.js";
 import {
   BUYER_NONCE, JOB_ID, NOTHING_HAPPENED, NOW, SELLER_NONCE,
   buyer, listing, openInput, proposal, seller,
@@ -199,6 +199,26 @@ test("a seller without a receipt for its accept signs the proposal that names it
   for (const { kill, answer, signed, sent } of runs) {
     expect(answer, kill).toMatchObject(end);
     expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
+    expect(sent, kill).toHaveLength(2);
+  }
+}, PROCESS_TIMEOUT_MS);
+
+test("a seller's refused stop ends its talk, whatever step it is killed after", async () => {
+  const proposed = { receive: await proposalOf((await agreedTalk({ offered: input.verifiedListing.listing })).seller) };
+  const ends: ChildMove[] = [{ send: "abort", number: 103 }, proposed];
+  const work = {
+    ...sides.seller, moves: [...sides.seller.moves.slice(0, 3), proposed, ...ends], input, now: NOW,
+    decline: true, stopRefused: true,
+  };
+  // After the restart the seller's rules would say yes.
+  const { whole, runs } = await killedAfterEach("stopped", work, { decline: false, moves: ends }, "save proposal");
+  const end = { status: "aborted", numbers: [1, 2, 3, 103], signatures: 0, terminalReason: "Seller ended the negotiation." };
+  expect(whole).toMatchObject(end);
+  expect(whole.steps.slice(-6)).toEqual(["save proposal", "save proposal", "sign", "save proposal", "send", "save proposal"]);
+  expect(runs).toHaveLength(6);
+  for (const { kill, answer, signed, sent } of runs) {
+    expect(answer, kill).toMatchObject(end);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "103"]);
     expect(sent, kill).toHaveLength(2);
   }
 }, PROCESS_TIMEOUT_MS);

@@ -12,6 +12,7 @@ import {
   createFsDurableRfqLifecycleStore,
   type DurableRfqLifecycleStore,
   type NegotiationSignature,
+  type RfqLifecyclePacket,
 } from "../../src/negotiate/index.js";
 import { agreementPacketOf, approvalOf } from "../support/negotiationApproval.js";
 import type { ChildAnswer, ChildWork } from "../support/negotiationChild.js";
@@ -58,6 +59,14 @@ const signer = (claim: string, seed: number[]) => {
   };
 };
 const own = signer(work.claim, work.seed);
+/** What the other side says to a packet that arrived. */
+const answerTo = (packet: RfqLifecyclePacket<NegotiationSignature>) => {
+  const stop = packet.kind === "turn" && Buffer.from(packet.message, "base64url").includes('"type":"abort"');
+  if (stop && work.stopRefused) return { disposition: "rejected" as const, reason: "a price was agreed" };
+  return work.silent
+    ? { disposition: "indeterminate" as const, reason: "no answer" }
+    : { disposition: "acknowledged" as const };
+};
 const client = createDurableRfqLifecycleClient<NegotiationSignature>({
   role: work.role,
   store,
@@ -65,12 +74,11 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
     async publish(packet) {
       appendFileSync(file("sent"), `${JSON.stringify(packet)}\n`);
       step("send");
-      return work.silent ? { disposition: "indeterminate", reason: "no answer" } : { disposition: "acknowledged" };
+      return answerTo(packet);
     },
-    async reconcile({ packetId }) {
-      const arrived = lines("sent").some((line) => (JSON.parse(line) as { packetId: string }).packetId === packetId);
-      if (!arrived) return { disposition: "absent" };
-      return work.silent ? { disposition: "indeterminate", reason: "no answer" } : { disposition: "acknowledged" };
+    async reconcile(packet) {
+      const arrived = lines("sent").some((line) => (JSON.parse(line) as { packetId: string }).packetId === packet.packetId);
+      return arrived ? answerTo(packet) : { disposition: "absent" };
     },
   },
   signChannelMessage({ message, messageHash, signedBytes }) {

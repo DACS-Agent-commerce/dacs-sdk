@@ -149,7 +149,8 @@ A message of this side goes through these steps, each saved before the next:
 3. Once its receipt is confirmed, the message counts, uses its turn and enters
    the transcript. An answer that names the message confirms it too. If the
    other side refuses it, it uses no turn, its number stays used, and the talk
-   goes on.
+   goes on. Only the seller's own abort is different: it ends the seller's talk
+   even if the buyer refuses it.
 
 While a message waits for its receipt, nothing else is signed except an abort;
 other requests get `negotiation.turn_not_yours`. The next number is one above the
@@ -259,7 +260,10 @@ price. For the buyer's Agreement proposal the client goes in this order:
    nothing is signed or sent. The result is `indeterminate` with the code
    `negotiation.seller_deciding`. To ask again, pass the saved
    `record.agreementProposal.packet` to `receive()`. The first arrival time
-   stays the same. To decline, call `sendAbort()`.
+   stays the same. To decline, call `sendAbort()`. A buyer that has signed refuses
+   the abort, but the seller's talk is over and its side signs no Agreement for
+   it any more, also after a restart. The buyer learns this from the answer to its
+   proposal when it calls `resumeOutbox()`.
 5. It signs, checks both signatures, saves its contribution and sends it.
 
 `rejected` ends the purchase for the buyer, so `receive()` gives it only for a
