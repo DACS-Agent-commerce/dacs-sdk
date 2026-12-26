@@ -336,6 +336,16 @@ symbolic-link substitution, rollback attempts, and non-append-only history fail
 closed. Use a backend with equivalent keyed authenticity, exclusive creation,
 atomic compare-and-swap, and generation fencing when multiple hosts can write.
 
+Each write takes a lock file in `locks` under this directory. The lock of a process
+that has ended is cleared by itself after `lockStaleMs`. A program that is killed
+during a write can get the same process number at its next start, which is usual
+in a container. Its old lock then looks like the live lock of another worker or
+of a second copy of this module in the same process, so it isn't cleared. Every
+write of that talk answers `negotiation.not_saved`, and the sweep counts the talk
+as `unreadable`. To clear such a lock by hand, stop every program that uses this
+directory, delete the files in `locks`, including those whose name starts with
+`.reclaim`, and start the program again. Never delete files in `records`.
+
 `createInMemoryRfqLifecycleNetwork()` and
 `createInMemoryDurableRfqLifecycleStore()` are deterministic local/test
 implementations. The in-memory store is not a production authenticity or
