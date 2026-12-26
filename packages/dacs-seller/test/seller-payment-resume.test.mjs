@@ -823,6 +823,45 @@ test('an approval or authorization refusal during a stop writes withheld', async
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
+test('operator_closing leaves prepared only when its cause is absent, an abort, or a wait or lock interruption', async (t) => {
+  const runMarked = async (error, { abortDuringAsk = false, expected } = {}) => {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+    w.rewriteMarker(input.logicalAddress, 'prepared');
+    const db = new DatabaseSync(w.path);
+    t.after(() => db.close());
+    const store = createPaymentCreateMarkers({ db, table: 'deliverable_creates', journalId: journal.journalId });
+    const marker = w.marker(input.logicalAddress);
+    const stop = new AbortController();
+    const send = store.markedSend({
+      activeRig: () => false, network: { assertWrite() {} }, assertLiveRow() {},
+      locked: async (run) => run(),
+      authorizationOf: (permit) => () => { permit(); return true; },
+      approvalWait: stop.signal,
+      keptUnsent: (txHash, cause) => Object.assign(new Error('kept unsent', { cause }), { code: 'operator_closing', txHash }),
+      approvesAhead: true,
+      approveSendAhead: async () => { if (abortDuringAsk) stop.abort(); throw error; },
+      readSignatureDomain: async () => null, readTimeoutMs: 200,
+      withDeadline: (run) => run(new AbortController().signal),
+      broadcast: async () => { throw new Error('must not broadcast'); },
+    });
+    await assert.rejects(send({ signedTransaction: '{}', txHash: marker.hash }, allow, input, undefined, marker), { code: 'operator_closing' });
+    assert.equal(w.marker(input.logicalAddress).disposition, expected, String(error?.code ?? error?.name));
+  };
+  for (const code of ['unexpected_fault', 'SQLITE_IOERR', 'retained_transaction_invalid', 'kit_operation_guard_off', 'profile_not_admitted', 'transaction_already_executed', 'not-authorized']) {
+    await runMarked(Object.assign(new Error(`TEST ${code}`), { code }), { abortDuringAsk: true, expected: 'withheld' });
+  }
+  await runMarked(Object.assign(new Error('TEST nested', { cause: Object.assign(new Error('TEST leaf'), { code: 'unexpected_fault' }) }), { code: 'operator_closing' }), { abortDuringAsk: true, expected: 'withheld' });
+  const cycle = Object.assign(new Error('TEST cycle'), { code: 'operator_closing' });
+  cycle.cause = cycle;
+  await runMarked(cycle, { expected: 'withheld' });
+  await runMarked(Object.assign(new Error('TEST no cause'), { code: 'operator_closing' }), { expected: 'prepared' });
+  await runMarked(Object.assign(new Error('TEST abort', { cause: new DOMException('aborted', 'AbortError') }), { code: 'operator_closing' }), { expected: 'prepared' });
+  await runMarked(Object.assign(new Error('TEST abort err', { cause: Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }) }), { code: 'operator_closing' }), { expected: 'prepared' });
+  await runMarked(Object.assign(new Error('TEST busy'), { code: 'wallet_journal_busy' }), { abortDuringAsk: true, expected: 'prepared' });
+});
+
 test('waiting, busy, locked, and unreadable domain errors before sending keep the CREATE prepared', async (t) => {
   const runMarked = async (code, { activeRig = false, domainError = null, expected = 'prepared' } = {}) => {
     const w = approvingWallet(t), input = w.input(), journal = w.open();

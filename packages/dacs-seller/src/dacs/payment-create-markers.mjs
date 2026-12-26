@@ -5,21 +5,26 @@ import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmis
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
 const RESUMABLE = new Set(['prepared', 'withheld']); // A CREATE in these dispositions provably never reached a broadcast.
-const WAIT_INTERRUPTED = new Set(['wallet_broadcast_timeout', 'wallet_journal_busy', 'wallet_signature_domain_unreadable', 'SQLITE_BUSY', 'SQLITE_LOCKED', 'operator_closing']); // Lock wait, busy commit, unreadable domain or stop before `sending`: leave `prepared`.
-const APPROVAL_REFUSAL = new Set(['user_rejected', 'approval_required', 'approval_refused', 'approval_mismatch', 'wallet_not_authorized', 'context_authorization_required', 'session_scope_refused']);
+// Lock wait, busy commit or unreadable domain before `sending`: leave `prepared`.
+// `operator_closing` leaves `prepared` only when its cause chain ends at an absent cause, an abort, or one of those waits; any other cause writes `withheld`.
+const WAIT_INTERRUPTED = new Set(['wallet_broadcast_timeout', 'wallet_journal_busy', 'wallet_signature_domain_unreadable']);
 const isSqliteBusyOrLocked = (code) => typeof code === 'string' && (code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_') || code === 'SQLITE_LOCKED' || code.startsWith('SQLITE_LOCKED_'));
-const hasRefusalCause = (error) => {
+const isAbortError = (error) => error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
+const isWaitInterrupted = (error) => {
   const seen = new Set();
+  let inClosing = false;
   for (let current = error; current && typeof current === 'object' && !seen.has(current); current = current.cause) {
     seen.add(current);
-    if (APPROVAL_REFUSAL.has(current.code)) return true;
+    if (WAIT_INTERRUPTED.has(current.code) || isSqliteBusyOrLocked(current.code)) return true;
+    if (current.code === 'operator_closing') {
+      inClosing = true;
+      if (current.cause === undefined || current.cause === null) return true;
+      continue;
+    }
+    if (inClosing && isAbortError(current)) return true;
+    return false;
   }
   return false;
-};
-const isWaitInterrupted = (error) => {
-  const code = error?.code;
-  if (code === 'operator_closing') return !hasRefusalCause(error.cause);
-  return WAIT_INTERRUPTED.has(code) || isSqliteBusyOrLocked(code);
 };
 const PAYMENT_MODES = new Set(['direct', 'delegated']);
 const markerText = (jobId, hash, disposition) => JSON.stringify({ jobId, hash, disposition });
