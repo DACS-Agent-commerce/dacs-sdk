@@ -48,7 +48,7 @@ function basePieces() {
   const toolchain = { node: "v22.22.2", npm: PINNED_ACCEPTANCE_NPM_VERSION };
   const archives = Object.fromEntries(NAMES.map((name) => [name, { bytes: Buffer.from(`TEST-archive ${name}`), packedManifest: { name, version: plannedVersion } }]));
   return {
-    source: { commit, tree, lockfileSha256, workflowCommit: commit },
+    source: { commit, tree, lockfileSha256, workflowCommit: commit, seller: "TEST-seller", sellerOrigin: "https://seller.test", driverSha256: hex("TEST-driver") },
     toolchain,
     archives,
     sboms: Object.fromEntries(NAMES.map((name) => [name, sbomOf(name, archives[name].bytes)])),
