@@ -55,9 +55,10 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
     }
     const lookup = running(answer);
     try { answer = await ask(timeoutMs); } catch (error) {
-      const undecided = error?.details?.unsignedStatus === 503, lost = error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
+      const status = error?.details?.unsignedStatus, undecided = status === 503;
+      const lost = [500, 502, 504].includes(status) || error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
       const received = now();
-      // The seller's own 503 always gets a pause. A lookup without any answer gets one only where the next ask is a new report.
+      // An unsigned 503 always gets a pause. Server and transport failures get one only when a linked report is due.
       if (lookup && (undecided || lost) && id === selected() && paymentLookup(protocol(), id) && (undecided || leaseElapsed(protocol(), id, received))) {
         remember({ requestId: id, received, pause: Math.max(REASK_GAP_MS, pause), lookup: true });
       }

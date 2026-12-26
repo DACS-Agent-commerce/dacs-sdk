@@ -407,3 +407,29 @@ async function countedProgress(t, budget, asksExpected) {
     maxAnswer: Math.max(...entries.map(([, entry]) => Buffer.byteLength(canonicalize(entry.answer)))) }));
   held.release();
 }
+
+for (const status of [500, 502, 504]) {
+  test(`an unsigned ${status} lookup after the payment lease leads to one spaced report`, async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+    b.changeNext(PAYMENTS, resignedAnswer(b, () => IN_PROGRESS));
+    stopAfterAnswer(b);
+    await report(b, p).catch(() => {});
+    b.failWrites(null);
+    const [[requestId, first]] = entriesOn(b, p);
+    assert.deepEqual(first.answer.result.answer, IN_PROGRESS);
+    b.advanceBoth(301_000);
+    const signatures = b.signatures();
+    b.changeNext(PAYMENTS, () => ({ status, headers: { 'content-type': 'application/json' }, body: Buffer.from('{}') }));
+    await p.call('protocolRecheck');
+    const { received, pause } = protocolOf(b, p).paymentProgress;
+    assert.deepEqual(protocolOf(b, p).paymentProgress, { requestId, received: b.now(), pause: 5_000, lookup: true });
+    assertLookups(b, entriesOn(b, p));
+    b.restart();
+    b.advanceBoth(received + pause - b.now());
+    await p.call('protocolRecheck');
+    assertReceiptHeld(b, p);
+    assert.deepEqual(paymentHeaders(b).map((h) => h['x-dacs-replay-only']), [undefined, '1', undefined]);
+    assertReasks(entriesOn(b, p));
+    assert.equal(b.signatures(), signatures);
+  });
+}
