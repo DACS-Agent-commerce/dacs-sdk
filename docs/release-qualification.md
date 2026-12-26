@@ -330,12 +330,16 @@ What the fixture run does not show:
 - Keep `<evidence>/approvals/<run-id>/decision-1.json` and all following numbered decisions for each run, together
   with the records under `<evidence>/runs/<run-id>/`. The producer reads the canonical files in sequence, up to 24
   decisions per run. Use the same evidence directory and purchase store throughout a retry.
-- When the passing run has no Agreement creation decision, the producer looks for exactly one accepted creation
-  in earlier runs. It checks up to 256 run entries, the source commit, five archives, nine graphs, plugin revisions,
+- The producer requires exactly one accepted Agreement creation across the purchase. It checks up to 256 run
+  entries, the source commit, five archives, nine graphs, plugin revisions,
   node record and evidence digests, wallet address and all recorded seller, origin, driver and purchase fields.
-  A failed run can stop before reporting either paid write. Each available transaction digest must match the
-  passing result. An earlier run without decisions must repeat both digests of an already logged purchase.
-  The evidence contains no store path or count of requests. A repeated pair identifies the same paid writes.
+  A failed run may have null fields. If the run stopped before writing a result, keep its
+  `empty-directory-install.json` with the matching run ID and frozen bindings. A refusal with a reason counts
+  as no approval in an earlier run. A refusal in the passing run stops production.
+- Before payment approval a run may have no decisions and no paid writes, for example during a commitment wait.
+  After approval the client may fail again while the payment is unresolved. The passing readback must report
+  both writes. Each recorded digest must match it. Once reported, both writes must appear on each readback
+  without decisions. The records contain no store path or count of requests.
 - When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
   record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
 

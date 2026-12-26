@@ -156,6 +156,7 @@ for (const change of ["matches", "another job", "another agreement", "another pa
 }
 
 const unreadable = "two-process-paid-fee-unreadable";
+const install = "empty-directory-install";
 const runId = index => "run-20260101T" + new Date(index * 1000).toISOString().slice(11, 19).replaceAll(":", "") + "Z-12345678";
 const observed = ["node-observed-evidence", "node-record-raw"].map(name => ({ name, sha256: sha256Hex(name) }));
 
@@ -171,6 +172,13 @@ async function retrySet(last) {
   function log(index, ...requests) {
     requests.forEach((request, i) => approve(runId(index), request === "create" ? decision("job-1", i + 1) : requestDecision(request, i + 1)));
   }
+  function installed(index, change = () => {}) {
+    const id = runId(index);
+    const result = { ...structuredClone(set.records[install]), id: install + ":" + id,
+      evidence: [{ name: "node20-output", sha256: sha256Hex("node20") }] };
+    change(result);
+    write(`runs/${id}/${install}.json`, result);
+  }
   function stage(index, outcome, change = () => {}) {
     const id = runId(index);
     const evidence = structuredClone(outcome === "waiting" ? observed : [...observed, ...paid]);
@@ -183,7 +191,7 @@ async function retrySet(last) {
     write(`runs/${id}/${previous.kind}.json`, previous);
   }
   set.writeResult({ ...record, id: kind + ":" + runId(last), evidence: [...observed, ...paid] });
-  return { ...fixture, stage, log };
+  return { ...fixture, stage, log, installed };
 }
 
 for (const [sequence, steps] of [
@@ -205,15 +213,134 @@ for (const [sequence, steps] of [
   });
 }
 
-for (const problem of ["no creation", "other purchase", "two purchases", "missing approvals", "missing first payment approvals",
+// Every attempt publishes the install before starting the seller. The driver reports writes only at completion.
+async function history(...steps) {
+  const fixture = await retrySet(steps.length - 1);
+  const { installed, stage, log, approve } = fixture;
+  steps.forEach((step, index) => {
+    installed(index);
+    if (step === "finish") log(index, "sign", "payment");
+    if (step === "finish" || step === "pass" || step === "stop before requests") return;
+    if (step === "wait") log(index, "create");
+    if (step === "decline") approve(runId(index), { ...decision("job-1"), mode: "manual", decision: "refuse", reason: "operator_declined" });
+    if (["unresolved payment", "pay", "stop after payment"].includes(step)) log(index, "create", "sign", "payment");
+    if (step === "stop after payment") return;
+    if (step === "pay" || step === "fee readback") stage(index, "unreadable");
+    else stage(index, "waiting", previous => {
+      if (step === "seller timeout") Object.assign(previous, { seller: null, driverSha256: null, cause: "two_process_timeout" });
+    });
+  });
+  return fixture;
+}
+
+for (const steps of [
+  ["wait", "wait again", "finish"],
+  ["seller timeout", "wait", "finish"],
+  ["wait", "seller timeout", "finish"],
+  ["seller timeout", "pay", "pass"],
+  ["unresolved payment", "unresolved again", "pass"],
+  ["unresolved payment", "fee readback", "pass"],
+  ["stop after payment", "pass"],
+  ["stop before requests", "wait", "finish"],
+  ["decline", "wait", "finish"],
+]) {
+  test(`one purchase spans ${steps.join(", ")}`, async () => {
+    const { produce } = await history(...steps);
+    assert.equal((await produce()).outcome, "created");
+  });
+}
+
+for (const field of ["seller", "sellerOrigin", "driverSha256", "jobId"]) {
+  test(`a wait without requests checks the recorded ${field}`, async () => {
+    const { stage, refuse } = await history("wait", "wait again", "finish");
+    stage(1, "waiting", previous => { previous[field] = other[field]; });
+    await refuse(field);
+  });
+}
+
+for (const field of ["id", "sourceCommit", "archives"]) {
+  test(`an interrupted run requires its install's ${field}`, async () => {
+    const { installed, refuse } = await history("stop after payment", "pass");
+    installed(0, result => {
+      if (field === "id") result.id = install + ":" + runId(1);
+      else result.bindings[field] = null;
+    });
+    await refuse(field);
+  });
+}
+
+test("the payment after a wait must use the same wallet", async () => {
+  const { approve, refuse } = await history("wait", "wait again", "finish");
+  const entry = requestDecision("payment", 2);
+  entry.request.address = "other-buyer";
+  entry.requestSha256 = sha256Hex(canonicalize(entry.request));
+  approve(runId(2), entry);
+  await refuse("address");
+});
+
+test("a fee readback of an unresolved payment must match the payment digest", async () => {
+  const { stage, refuse } = await history("unresolved payment", "fee readback", "pass");
+  stage(1, "unreadable", previous => { previous.evidence.at(-1).sha256 = sha256Hex("other"); });
+  await refuse("paid-write-payment");
+});
+
+test("a run without decisions cannot omit the paid writes after a reported payment", async () => {
+  const { refuse } = await history("pay", "unresolved again", "pass");
+  await refuse("jobId");
+});
+
+test("an install alone cannot account for an earlier payment approval", async () => {
+  const { refuse } = await history("unresolved payment", "stop before requests", "pass");
+  await refuse("jobId");
+});
+
+test("a readback after payment approval must report both writes together", async () => {
+  const { stage, refuse } = await history("unresolved payment", "unresolved again", "pass");
+  stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
+  await refuse("jobId");
+});
+
+test("a passing readback needs the payment digest for an unresolved payment", async () => {
+  const { set, record, refuse } = await history("unresolved payment", "unresolved again", "pass");
+  set.writeResult({ ...record, id: kind + ":" + runId(2), evidence: [...observed, paid[0]] });
+  await refuse("paid-write-payment");
+});
+
+test("a stopped attempt needs the install record when the run record is absent", async () => {
+  const { set, refuse } = await history("stop after payment", "pass");
+  await set.fs.unlink(join(set.evidenceDirectory, "runs", runId(0), install + ".json"));
+  await refuse("jobId");
+});
+
+test("a second creation after a wait is refused even for the same jobId", async () => {
+  const { log, refuse } = await history("wait", "wait again", "finish");
+  log(2, "create", "payment");
+  await refuse("jobId");
+});
+
+test("an earlier refusal requires a reason", async () => {
+  const { approve, refuse } = await history("decline", "wait", "finish");
+  approve(runId(0), { ...decision("job-1"), decision: "refuse" });
+  await refuse("jobId");
+});
+
+test("a run without requests or writes can precede both approvals and a matching readback", async () => {
+  const { stage, log, produce } = await retrySet(2);
+  stage(0, "waiting");
+  stage(1, "unreadable");
+  log(1, "create", "payment");
+  assert.equal((await produce()).outcome, "created");
+});
+
+for (const problem of ["no creation", "other purchase", "two purchases", "missing first payment approvals",
   "unreadable decision", "invalid JSON", "malformed payment", "other wallet", "unreadable record"]) {
   test(`purchase history refuses ${problem} even with a matching readback`, async () => {
     const { set, stage, log, approve, refuse } = await retrySet(2);
     stage(0, "waiting");
     stage(1, "unreadable");
     if (problem === "no creation") log(0, "sign");
-    else if (problem !== "missing approvals") approve(runId(0), decision(problem === "other purchase" ? "other" : "job-1"));
-    if (problem === "two purchases" || problem === "missing approvals") log(1, "create", "payment");
+    else approve(runId(0), decision(problem === "other purchase" ? "other" : "job-1"));
+    if (problem === "two purchases") log(1, "create", "payment");
     else if (problem !== "missing first payment approvals") log(1, "payment");
     const path = join(set.evidenceDirectory, "approvals", runId(1), "decision-1.json");
     if (problem === "unreadable decision" || problem === "unreadable record") {
