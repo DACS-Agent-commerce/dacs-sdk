@@ -41,9 +41,8 @@ pre-payment write, except where the approved testnet's Listing admission applies
 
 The handler defaults to 120 general requests per minute and eight concurrent general requests.
 Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
-On a delegated host, each recognized purchase has its own request allowance. A buyer with a signed
-or paid order can still report a payment, ask about the order and retrieve its delivery after approval
-expires. The seller reads the bounded body and its own records to recognize the purchase. The usual
+On a delegated host, each order with a signed Agreement has its own request allowance. After approval
+expires, its buyer can still report a payment, look up the report's answer and retrieve the delivery. The seller reads the bounded body and its own records to recognize the purchase. The usual
 request and purchase checks apply.
 
 The default limits are 64 KiB per body, 4 KiB per authentication header and five seconds per

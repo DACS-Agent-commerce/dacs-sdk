@@ -892,8 +892,10 @@ not stored, so start one data directory with the same value every time.
 The HTTP handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
 Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
 
-On a delegated host, each recognized purchase has its own request allowance. With a signed or paid order,
-a buyer can still report a payment, ask about the order and retrieve its delivery after approval expires.
+Use a front end with a per-client limiter for a public host.
+
+On a delegated host, each order with a signed Agreement has its own request allowance. After approval expires, its buyer
+can still report a payment, look up the report's answer and retrieve the delivery.
 The seller checks the purchase and the request, including after a restart.
 
 ## Listener modes
@@ -2627,7 +2629,7 @@ that the buyer's wallet signed; the seller's clock is not asked. It then does on
 the delivery, or the exact bytes of a CREATE that was signed and never sent. A finished order is only read back. No order is delivered twice.
 
 - The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
-  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order and 8 per host.
+  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order at a time.
 - The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
   `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
 - A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and

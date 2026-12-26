@@ -143,7 +143,7 @@ function refusalBinding(path, requestBytes) {
  * `commitOnSignature` throws a TypeError. A begin whose order time is past `newOrdersUntil` (default none) is refused `context_generated_at`.
  * Once `now()` is past it, a begin with a new request ID is refused `seller_not_ready` (503) with nothing stored, and a stored one goes on.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, holdsRecordedPayment = () => false, commitOnSignature = false, newOrdersUntil = Infinity }) {
+export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
   const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
   const inFlight = new Set();
@@ -399,7 +399,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return reserveRoute(route, (row) => resumeIdentity(route, row, bound));
   };
 
-  const jobOf = createJobLook({ db: internals.db, now, holdsRecordedPayment }, DACS_SELLER_SESSION_PATHS);
+  const jobOf = createJobLook({ db: internals.db, now }, DACS_SELLER_SESSION_PATHS);
   return Object.freeze({ jobOf, handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
     [SESSION_IDENTITY_PATH]: guarded(handleIdentity) }) });
 }

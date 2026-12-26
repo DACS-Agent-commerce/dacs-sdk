@@ -21,9 +21,9 @@ function lookup(t) {
       expiresAt INTEGER, delegation_expires_at INTEGER, agreementHash TEXT)`);
   db.prepare("INSERT INTO seller_delegated_keys VALUES (?, ?, 'live', 1, ?)").run(jobId, claim, MINUTE * 2);
   db.prepare('INSERT INTO seller_delegated_capabilities VALUES (?, ?, 1, ?, ?, NULL)').run(sha(capability), jobId, MINUTE, MINUTE + 1);
-  const clock = { ms: 0 }, payment = new Set();
-  const open = () => createJobLook({ db, now: () => clock.ms, holdsRecordedPayment: (id) => payment.has(id) }, paths);
-  return { db, clock, open, payment };
+  const clock = { ms: 0 };
+  const open = () => createJobLook({ db, now: () => clock.ms }, paths);
+  return { db, clock, open };
 }
 
 test('only the command capability in the live generation identifies its own purchase', (t) => {
@@ -60,8 +60,8 @@ test('the bootstrap and identity claim belongs to a live, unexpired start', (t) 
   assert.equal(jobOf(raw(start), paths.identity), null);
 });
 
-test('expiry of either deadline keeps signed orders and recognizes recorded work on reopening', (t) => {
-  const { db, open, payment, clock } = lookup(t);
+test('expiry of either deadline keeps signed orders, also on reopening', (t) => {
+  const { db, open, clock } = lookup(t);
   const jobOf = open(), body = raw(command);
   clock.ms = MINUTE;
   assert.equal(jobOf(body, paths.commands), null);
@@ -72,10 +72,9 @@ test('expiry of either deadline keeps signed orders and recognizes recorded work
   assert.deepEqual(jobOf(body, paths.commands), { jobId, stage: 'ended' });
   db.exec('UPDATE seller_delegated_capabilities SET expiresAt = expiresAt + 2');
   clock.ms++;
-  payment.add(jobId);
-  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'paid' });
+  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'ended' });
   clock.ms += MINUTE * 2;
-  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'paid' });
+  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'ended' });
   db.exec('UPDATE seller_delegated_keys SET generation = 2');
   assert.equal(open()(body, paths.commands), null);
 });
@@ -111,7 +110,7 @@ test('eight general and six open requests leave two places for delivery in any r
     assert.ok(held.every(Boolean));
     for (const stage of ['started', 'open']) assert.equal(places.take({ jobId, stage }), null);
     assert.equal(places.take(null), null);
-    const paid = { jobId, stage: 'paid' };
+    const paid = { jobId, stage: 'ended' };
     const first = places.take(paid), second = places.take(paid);
     assert.ok(first && second);
     for (const place of held.reverse()) place.end();
@@ -147,7 +146,7 @@ test('purchase counts refill evenly across a minute boundary and a clock reversa
   for (let i = 0; i < 120; i++) assert.ok(ask(null));
   assert.equal(ask(null), false);
   clock.ms = MINUTE - 1;
-  for (const [stage, count] of [['open', 60], ['started', 10], ['ended', 12], ['paid', 12]]) {
+  for (const [stage, count] of [['open', 60], ['started', 10], ['ended', 12]]) {
     const job = { jobId: stage, stage };
     for (let i = 0; i < count; i++) assert.ok(ask(job));
     assert.equal(ask(job), false);
@@ -158,22 +157,18 @@ test('purchase counts refill evenly across a minute boundary and a clock reversa
     clock.ms--;
   }
   clock.ms = MINUTE + 5000;
-  const paid = { jobId: 'paid', stage: 'paid' };
+  const paid = { jobId: 'ended', stage: 'ended' };
   assert.ok(ask(paid));
   assert.equal(ask(paid), false);
 });
 
-test('each ended purchase has its own count through payment', () => {
+test('each ended purchase has its own count', () => {
   const { ask } = harness();
   for (let n = 0; n < 6; n++) {
     for (let i = 0; i < 12; i++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
   }
   const job = { jobId, stage: 'ended' };
-  assert.ok(ask(job));
-  assert.ok(ask(job));
-  assert.ok(ask(job));
-  job.stage = 'paid';
-  for (let i = 0; i < 9; i++) assert.ok(ask(job));
+  for (let i = 0; i < 12; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
 });
 
@@ -185,7 +180,7 @@ test('a full table preserves active and spent counts and reserves paid delivery'
   const held = Array.from({ length: 3 }, () => places.take(open));
   assert.ok(held.every(Boolean));
   for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'ended' }));
-  const paid = { jobId: 'delivery', stage: 'paid' };
+  const paid = { jobId: 'delivery', stage: 'ended' };
   for (let i = 0; i < 12; i++) assert.ok(ask(paid));
   assert.equal(ask(paid), false);
   assert.equal(ask(open), false);
@@ -200,9 +195,9 @@ test('a full table preserves active and spent counts and reserves paid delivery'
 
 test('all configured delivery places can be active together beyond the usual table size', () => {
   const { places, ask } = harness({ maxConcurrent: 1027 });
-  const held = Array.from({ length: 1024 }, (_, n) => places.take({ jobId: String(n), stage: 'paid' }));
+  const held = Array.from({ length: 1024 }, (_, n) => places.take({ jobId: String(n), stage: 'ended' }));
   assert.ok(held.every(Boolean));
-  const job = { jobId, stage: 'paid' };
+  const job = { jobId, stage: 'ended' };
   const first = places.take(job), second = places.take(job);
   assert.ok(first && second);
   assert.equal(ask(job), false);
@@ -237,13 +232,12 @@ test('body reads bound the number waiting, bytes and time and release interrupte
   for (const stream of [...streams, large, broken]) assert.equal(stream.listenerCount('data'), 0);
 });
 
-test('at capacity an order keeps its active requests and draws when its payment is recorded', () => {
+test('at capacity an ended order keeps its active requests and draws', () => {
   const { ask, places } = harness();
   for (let n = 0; n < 1024; n++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
   const job = { jobId, stage: 'ended' };
   const report = places.take(job);
   assert.ok(report);
-  job.stage = 'paid';
   const delivery = places.take(job);
   assert.ok(delivery);
   assert.equal(ask(job), false);
@@ -252,8 +246,7 @@ test('at capacity an order keeps its active requests and draws when its payment 
   for (let i = 0; i < 10; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
   for (let i = 0; i < 11; i++) assert.ok(ask({ jobId: 'other-' + i, stage: 'ended' }));
-  assert.ok(ask({ jobId: 'another', stage: 'ended' }));
-  assert.ok(ask({ jobId: 'another', stage: 'paid' }));
+  for (let i = 0; i < 2; i++) assert.ok(ask({ jobId: 'another', stage: 'ended' }));
 });
 
 test('one indexed lookup precedes admission and an unavailable lookup uses the general allowance', () => {
@@ -288,6 +281,28 @@ test('the first unmatched quote ends the scan of a 64 KiB body', (t) => {
   assert.deepEqual(tokens, ['"']);
 });
 
+test('a body of more than 8,192 tokens is general before it is parsed or looked up', (t) => {
+  const { places } = harness({ maxRequestsPerWindow: 1, jobOf: lookup(t).open() });
+  const parse = t.mock.method(JSON, 'parse');
+  const { matchAll } = String.prototype;
+  let tokens = 0;
+  t.mock.method(String.prototype, 'matchAll', function* (pattern) {
+    for (const match of matchAll.call(this, pattern)) { tokens++; yield match; }
+  });
+  const order = (extra) => raw({ ...command, scope: { jobId, extra } });
+  const most = Array.from({ length: 4080 }, () => 1);
+  places.take(order(most), paths.commands).end();
+  places.take(order(most), paths.commands).end();
+  assert.equal(parse.mock.callCount(), 2);
+  for (const body of ['['.repeat(64 * 1024), '[],'.repeat(21 * 1024)].map((text) => Buffer.from(text))) {
+    tokens = 0;
+    places.take(body, paths.commands)?.end();
+    assert.equal(tokens, 8193);
+  }
+  assert.equal(places.take(order(Array.from({ length: 8192 }, () => 1)), paths.commands), null);
+  assert.equal(parse.mock.callCount(), 2);
+});
+
 test('each signed purchase has three concurrent requests alongside the other purchases', () => {
   for (const maxConcurrent of [1, 2, 3, 8]) {
     const { places, ask } = harness({ maxConcurrent });
@@ -298,14 +313,14 @@ test('each signed purchase has three concurrent requests alongside the other pur
       assert.equal(ask(job), false);
     }
     assert.ok(held.every(Boolean));
-    for (const stage of ['signed', 'ended', 'paid']) assert.ok(ask({ jobId: stage, stage }));
+    for (const stage of ['signed', 'ended']) assert.ok(ask({ jobId: stage, stage }));
     assert.equal(ask(null), false);
     for (const place of held) place.end();
   }
 });
 
 test('each signed and late order has its own draws beyond the unsigned table size', () => {
-  for (const [stage, count] of [['signed', 60], ['ended', 12], ['paid', 12]]) {
+  for (const [stage, count] of [['signed', 60], ['ended', 12]]) {
     const { ask } = harness();
     for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage }));
     for (let i = 0; i < 2; i++) {
@@ -382,32 +397,6 @@ test('a full reader takes every new body and ends the one without data for the l
   for (const body of await Promise.all([...pending.slice(3), ...next])) assert.equal(body.toString(), '2');
 });
 
-test('late purchases check their own count before reading a recorded payment', (t) => {
-  const { db } = lookup(t);
-  db.exec("UPDATE seller_delegated_capabilities SET agreementHash = 'signed'");
-  let reads = 0, unavailable = false;
-  const jobOf = createJobLook({ db, now: () => MINUTE, holdsRecordedPayment: () => {
-    reads++;
-    if (unavailable) throw new Error('unavailable');
-    return true;
-  } }, paths);
-  const bytes = raw(command), { places, clock } = harness({ jobOf, maxRequestsPerWindow: 1 });
-  const take = () => places.take(bytes, paths.commands);
-  const held = [take(), take()];
-  assert.ok(held.every(Boolean));
-  assert.equal(take(), null);
-  assert.equal(reads, 2);
-  for (const place of held) place.end();
-  for (let i = 0; i < 10; i++) take().end();
-  unavailable = true;
-  assert.equal(take(), null);
-  assert.equal(reads, 12);
-  clock.ms += 5000;
-  take().end();
-  assert.equal(places.take(null), null);
-  assert.equal(reads, 13);
-});
-
 test('only well-formed UTF-8 JSON reaches the indexed purchase lookup', () => {
   let reads = 0;
   const db = { prepare: () => ({ get: () => { reads++; return undefined; } }) };
@@ -419,7 +408,7 @@ test('only well-formed UTF-8 JSON reaches the indexed purchase lookup', () => {
   assert.equal(reads, 0);
 });
 
-test('an expired signed order is recognized without a payment reader', (t) => {
+test('an expired signed order is recognized from its capability row alone', (t) => {
   const { db } = lookup(t);
   db.exec("UPDATE seller_delegated_capabilities SET agreementHash = 'signed'");
   const identify = createJobLook({ db, now: () => MINUTE }, paths);
@@ -452,7 +441,7 @@ test('starts share a bound across distinct jobs and refill over the window', () 
 });
 
 test('malformed purchase identifiers and stages count as general requests', () => {
-  for (const job of [{ jobId: '', stage: 'signed' }, { jobId: 1, stage: 'paid' }, { jobId, stage: ['paid'] }, { jobId, stage: 'toString' }]) {
+  for (const job of [{ jobId: '', stage: 'signed' }, { jobId: 1, stage: 'ended' }, { jobId, stage: ['ended'] }, { jobId, stage: 'toString' }]) {
     const { ask } = harness({ maxRequestsPerWindow: 1 });
     assert.ok(ask(job));
     assert.equal(ask(null), false);

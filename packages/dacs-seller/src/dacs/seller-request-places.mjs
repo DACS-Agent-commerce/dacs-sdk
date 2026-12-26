@@ -7,12 +7,13 @@ const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
 const CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const MAX_ENTRIES = 1024;
 const MAX_READING = 256;
+// A command in a 64 KiB body has far fewer. A body with more is a general request.
+const MAX_TOKENS = 8192;
 const STAGE_LIMITS = Object.freeze({
   started: Object.freeze({ requests: 10, atOnce: 2 }),
   open: Object.freeze({ requests: 60, atOnce: 3 }),
   signed: Object.freeze({ requests: 60, atOnce: 3 }),
   ended: Object.freeze({ requests: 12, atOnce: 2 }),
-  paid: Object.freeze({ requests: 12, atOnce: 2 }),
 });
 
 // Scan literal field names and string values in the bounded body once. Ignore payload data,
@@ -22,9 +23,9 @@ function requestFields(bytes) {
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   const tokens = /"((?:[^"\\]|\\.)*)"([ \t\r\n]*:)?|[{}[\],]|"/g;
   const stack = [], fields = Object.create(null);
-  let key = null, name = null;
+  let key = null, name = null, count = 0;
   for (const [token, string, colon] of text.matchAll(tokens)) {
-    if (token === '"') return null;
+    if (token === '"' || ++count > MAX_TOKENS) return null;
     if (colon) {
       key = string;
       if (stack.length === 1 && (key === 'claim' || key === 'capability')) name = key;
@@ -50,9 +51,9 @@ function requestFields(bytes) {
 
 // The custody tables are initialized lazily by the session store. Read only the indexed
 // projection needed for admission, including the live generation in the same statement.
-export function createJobLook({ db, now, holdsRecordedPayment = () => false }, paths) {
+export function createJobLook({ db, now }, paths) {
   let byDigest, byStart;
-  return (rawBody, path, canTakeLate = () => true) => {
+  return (rawBody, path) => {
     const command = path === paths.commands;
     if (!command && path !== paths.bootstrap && path !== paths.identity) return null;
     if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) return null;
@@ -76,11 +77,7 @@ export function createJobLook({ db, now, holdsRecordedPayment = () => false }, p
     if (row.expiresAt > time && row.delegation_expires_at > time) {
       return { jobId, stage: row.agreementHash === null ? 'open' : 'signed' };
     }
-    if (row.agreementHash === null) return null;
-    // Both late stages draw from the same bucket. An exhausted order needs
-    // only the capability projection, regardless of its payment record.
-    const paid = canTakeLate(jobId) && holdsRecordedPayment(jobId) === true;
-    return { jobId, stage: paid ? 'paid' : 'ended' };
+    return row.agreementHash === null ? null : { jobId, stage: 'ended' };
   };
 }
 
@@ -125,7 +122,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
   // Only starts and unsigned orders use the shared overflow allowance. An overflow
   // bucket can admit at most twice its capacity per window plus work still active.
   const capacity = Math.max(MAX_ENTRIES, 2 * maxConcurrent);
-  const pools = Object.fromEntries(['started', 'open', 'signed', 'paid'].map((stage) => [stage, {
+  const pools = Object.fromEntries(['started', 'open', 'signed', 'ended'].map((stage) => [stage, {
     entries: new Map(), idle: new Map(), overflow: totals[stage] ? newEntry(stage) : null,
   }]));
   // The idle queue is in release order. Reclaim a bounded number per visit, even
@@ -140,7 +137,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     }
   };
   const entryFor = ({ jobId, stage }) => {
-    const pool = stage === 'ended' ? pools.paid : pools[stage];
+    const pool = pools[stage];
     const time = now();
     for (const table of Object.values(pools)) reclaim(table, time);
     if (stage === 'signed' && pools.open.entries.has(jobId)) {
@@ -161,14 +158,10 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     return entry;
   };
 
-  const canTakeLate = (jobId) => {
-    const entry = pools.paid.entries.get(jobId);
-    return !entry || (entry.active < entry.atOnce && entry.requests.ready());
-  };
   const known = (rawBody, path) => {
     if (jobOf === null || rawBody === null) return null;
     try {
-      const found = jobOf(rawBody, path, canTakeLate);
+      const found = jobOf(rawBody, path);
       if (!found || typeof found.jobId !== 'string' || !found.jobId) return null;
       return typeof found.stage === 'string' && Object.hasOwn(STAGE_LIMITS, found.stage) ? found : null;
     } catch {
