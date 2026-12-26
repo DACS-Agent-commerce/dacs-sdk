@@ -182,7 +182,11 @@ async function submit(session) {
   const answer = await session.service.agreementSubmit({ ...session.auth, agreementSignature });
   if (answer.operation.status !== 'awaiting_approval') {
     const { status, state } = answer.operation;
-    refuse('agreement_create_unverified', 'the Agreement is still ' + status, state.protocol.attempts?.at(-1) ?? status);
+    const last = state.protocol.attempts?.at(-1);
+    if (status === 'agreement_pending' && state.protocol.stage === 'agreement-signing' && state.protocol.signatures?.agreement && last?.causeCode === 'timeout') {
+      refuse('agreement_create_unverified', 'The Agreement signature is saved and the result is still unknown. To check progress, run again for the same purchase.', last);
+    }
+    refuse('agreement_create_unverified', 'the Agreement is still ' + status, last ?? status);
   }
   receipt(answer.operation.state.protocol);
   return { operation: answer.operation, refs };
