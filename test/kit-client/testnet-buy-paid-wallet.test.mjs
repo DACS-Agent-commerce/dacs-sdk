@@ -138,6 +138,29 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
   assert.deepEqual(v.marks(), untouched);
 });
 
+test('synchronous checks of the approval run in the turn of the signature and of each request, a throwing one signs nothing, and without them the pass has none', async (t) => {
+  const plain = await paidWorld(t);
+  assert.equal((await plain.factory()().request(plain.native(), { agreedAmountOs: PRICE_OS })).success, true);
+  assert.deepEqual(plain.passes[0].synchronousChecks, []);
+
+  const w = await paidWorld(t), before = w.marks(), steps = [];
+  const watched = { ...w.approval, synchronousChecks: [({ phase }) => { steps.push([phase, w.marks()]); }] };
+  assert.equal((await w.factory({ approval: watched })().request(w.native(), { agreedAmountOs: PRICE_OS })).success, true);
+  assert.deepEqual(steps[0], ['sign', before], 'the first check runs before the signature');
+  assert.deepEqual(steps.slice(1).map(([phase]) => phase), ['confirmTx', 'broadcastTx']);
+  assert.deepEqual(w.marks(), { signed: before.signed + 1, effects: before.effects + 2, broadcasts: before.broadcasts + 1 });
+
+  const v = await paidWorld(t), untouched = v.marks();
+  const refusing = { ...v.approval, synchronousChecks: [() => { throw codedError('TEST-too-late'); }] };
+  refusedWith(await v.factory({ approval: refusing })().request(v.native(), { agreedAmountOs: PRICE_OS }), 'TEST-too-late');
+  assert.deepEqual(v.marks(), untouched);
+  // One that is not a list of functions never opens a pass.
+  for (const synchronousChecks of [null, 'check', [undefined], {}]) {
+    refusedWith(await v.factory({ approval: { ...v.approval, synchronousChecks } })().request(v.native(), { agreedAmountOs: PRICE_OS }), 'effect_pass_invalid');
+  }
+  assert.deepEqual(v.marks(), untouched);
+});
+
 test('an approved payment reads back in either form a node returns, and one changed value in the answer is refused', async (t) => {
   for (const form of ['the reference block beside the content', 'the signed content as it is']) {
     const w = await paidWorld(t), wallet = w.factory()();

@@ -1,5 +1,5 @@
-// Which other transaction finishes a retained write of the same account number: one whose content has the asked hash, and that this
-// wallet signed in the form of that transaction's own block, or keeps itself. The real transport and durable journal run against a scripted TEST
+// Which other transaction finishes a retained write of the same account number: one whose content has the asked hash, when this wallet
+// signed both of them in the form of that transaction's own block, or keeps that transaction itself. The real transport and durable journal run against a scripted TEST
 // node. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
@@ -156,10 +156,10 @@ for (const write of Object.keys(WRITES)) {
     'its block is the last of the activation window': [activeFrom(BLOCK - 50), PREFIXED],
     'its block is the first after the activation window': [activeFrom(BLOCK - 51), PREFIXED],
   };
-  test(`${write} is finished by another transaction signed in the form of its own block, and stays held when the write names an inactive domain`, async (t) => {
+  test(`${write} is finished by signature proof only when both signatures match the other transaction's block`, async (t) => {
     for (const [place, [network, proven]] of Object.entries(PROVEN_FORM)) for (const held of [BARE, PREFIXED]) {
       const world = await retained(t, write, { held, other: proven, network }), { c, tx, node } = world;
-      if (network === INACTIVE && held === PREFIXED) await assertHeld(world, node.hash, `${place}, held '${held}'`);
+      if (held !== proven) await assertHeld(world, node.hash, `${place}, held '${held}'`);
       else await assertReleased(c, tx, node.hash, `${place}, held '${held}'`);
     }
   });
@@ -246,6 +246,11 @@ for (const write of Object.keys(WRITES)) {
         await assertHeld(world, node.hash, `the node names ${name}, held '${held}', other '${other}'`);
       }
       node.network = activeFrom(0);
+      if (held === BARE) {
+        await assertHeld(world, node.hash, 'the node names the chain id and the held write covers the bare hash');
+        node.network = activeFrom(BLOCK + 1);
+        node.prefix = BARE;
+      }
       await assertReleased(c, tx, node.hash, `held '${held}', the node names the form again`);
     }
   });
