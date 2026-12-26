@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, renameSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
-import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
+import { forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
@@ -30,9 +30,8 @@ const response = value => jsonResponse(ok(value));
 // Add the buyer's actual account sequence to the two-party host fixture. The
 // Agreement reader and the node name the same signed storage transaction.
 // The blocks before the commitment's are `earlier` ms older.
-async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
+async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, stateFile = undefined, kept = null, agreements = new Map(), wallet = [] } = {}) {
   let artifacts, pins, room;
-  const agreements = new Map(), wallet = [];
   let tick;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
@@ -40,7 +39,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
     return every(callback, ms, ...args);
   });
   const r = await resumeHostWorld(t, {
-    deadlineSecAfterCommit: 1800,
+    deadlineSecAfterCommit: 1800, files, stateFile, kept,
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
       pins = session.transport.pins;
@@ -109,20 +108,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
     },
     override: () => undefined,
     tick: () => tick(),
-    // The seller stops as a kill leaves it: its data directory goes back to what it held before the close wrote anything.
-    // This process lives on, so the lock file that would name a dead one is left out.
-    async kill() {
-      const { dataDirectory } = r.files, held = `${dataDirectory}-killed`, { close } = r.world;
-      cpSync(dataDirectory, held, { recursive: true, filter: path => !path.endsWith('seller-state.lock') });
-      r.world.close = async () => {
-        await close();
-        db.close();
-        rmSync(dataDirectory, { recursive: true });
-        renameSync(held, dataDirectory);
-      };
-      await r.restart();
-      db = openStore();
-    },
+    close: async () => { db.close(); await r.world.close(); },
     ordersFit: () => room.report().ordersFit,
     // Accepted orders of other buyers that go on beside the test's own; each keeps the room of a whole order.
     openOthers(count) {
@@ -648,7 +634,6 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
   'the next order started right after the proof, across restart': { next: true, early: true, stop: 'restart' },
   'only a challenge followed the proof': { early: true, asks: true },
   'only a challenge followed the proof, across restart': { early: true, asks: true, stop: 'restart' },
-  'only a challenge followed the proof, across a kill': { early: true, asks: true, stop: 'kill' },
   'only a challenge followed the proof, two passes later': { early: true, asks: true, passes: 2 },
   'only a challenge followed the proof, twice at once': { early: true, asks: true, reports: 2 },
   'another order holds that place, twice at once': { next: true, reports: 2 },
@@ -672,7 +657,6 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
   assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
   for (let pass = 0; pass < passes; pass++) await f.tick();
   if (stop === 'restart') await r.restart();
-  if (stop === 'kill') await f.kill();
   const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
   const places = f.places(), allocations = live();
   assert.equal(places, next ? 1 : 0);
@@ -690,6 +674,56 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
   assert.deepEqual([again.status, again.body], [200, first.body]);
   assert.deepEqual([r.broadcasts(job, address).length, r.effects(), signatures(), r.node.nonce], [1, effects, signed, nonce]);
   assert.deepEqual([f.places(), live()], [places, allocations], 'the late payment takes no place from another order');
+});
+
+test('a transfer included before the deadline is delivered once when it is reported after only a challenge followed the proof, across a kill', async t => {
+  const shared = sharedFiles(t), agreements = new Map(), wallet = [];
+  const f = await shop(t, { files: shared.files, stateFile: shared.stateFile, agreements, wallet });
+  const { r } = f, job = resumeJob(208), other = resumeJob(209);
+  const deadline = await f.begin(job);
+  f.advanceTo(deadline - 1000);
+  const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
+  assert.ok(includedAt < deadline);
+  // Save the unpaid proof one millisecond before the hour so startup in the child leaves the job open until the challenge runs.
+  const remove = f.reads();
+  await f.mark(job);
+  r.node.head += 16;
+  f.advanceTo(f.admitted(job) + HOUR - 1);
+  await f.tick();
+  assert.ok((await f.proof(job))?.digest);
+  assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
+  remove();
+  const kept = r.snapshot();
+  await f.close();
+  const child = await forkResumeChild(t, 'challenge-then-die', shared, {
+    kept, jobId: other, retiredJob: job, advanceMs: 1, deadlineSecAfterCommit: 1800,
+  });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  assert.equal(child.report?.status, 200, JSON.stringify(child.report));
+  assert.deepEqual(child.report.before, { job: 1, retired: 0, closed: 0 });
+  assert.deepEqual(child.report.after, { job: 0, retired: 1, closed: 1 });
+  assert.equal(existsSync(join(shared.files.dataDirectory, 'seller-state.lock')), true);
+  const raw = new Database(join(shared.files.dataDirectory, 'transport', 'transport.sqlite'));
+  try { assert.deepEqual(jobRows({ db: raw }, job), { job: 0, retired: 1, closed: 1 }); }
+  finally { raw.close(); }
+  const after = await shop(t, { files: shared.files, stateFile: shared.stateFile, kept: child.report.kept, agreements, wallet });
+  assert.deepEqual(jobRows(after, job), { job: 0, retired: 1, closed: 1 });
+  const live = () => after.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
+  const places = after.places(), allocations = live();
+  assert.equal(places, 0);
+  assert.equal(allocations.includes(job), false);
+  showTransfer(after);
+  const address = deliverableAddress(job), signatures = () => after.r.world.trace.events().filter(event => event === 'sign').length;
+  const signedBefore = signatures(), first = await reportPayment(after, job, txHash);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(after.r.broadcasts(job, address).length, 1);
+  assert.equal(after.r.confirms(job, address).length, 1);
+  const effects = after.r.effects(), signed = signatures(), { nonce } = after.r.node;
+  assert.ok(signed > signedBefore);
+  const again = await reportPayment(after, job, txHash);
+  assert.deepEqual([again.status, again.body], [200, first.body]);
+  assert.deepEqual([after.r.broadcasts(job, address).length, after.r.effects(), signatures(), after.r.node.nonce], [1, effects, signed, nonce]);
+  assert.deepEqual([after.places(), live()], [places, allocations], 'the late payment takes no place from another order');
 });
 
 for (const [label, { closed = false, late = false }] of Object.entries({
