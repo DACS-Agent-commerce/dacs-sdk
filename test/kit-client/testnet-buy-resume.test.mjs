@@ -609,3 +609,37 @@ test('resume keeps host-stop suspension id across non-liftable statuses and lift
     assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
   }
 });
+
+test('resume passes host-stop id to payment recovery, stops when identity lift stays suspended, and classifies non-host stop at settled_verified', async () => {
+  // Payment recovery receives the host-stop id on the first protocolRecheck call.
+  const recovery = makeBuyer();
+  const seen = [];
+  recovery.on('protocolRecheck', (args) => {
+    seen.push(args.resumeSuspensionId);
+    return { operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } };
+  });
+  const recRun = await runResume(recovery, op('payment_handoff', { stage: 'seller-committed', sellerSuspension: { id: 'susp_pay', cause: 'writes_stopped' } }));
+  assert.equal(recRun.record.success, true);
+  assert.deepEqual(seen, ['susp_pay']);
+  assert.equal(recovery.sends.length, 0);
+
+  // Identity-stage host stop that stays set after protocolRecheck stops with purchase_suspended without continuing.
+  const stuck = makeBuyer();
+  const stuckCalls = [];
+  stuck.on('protocolRecheck', (args) => {
+    stuckCalls.push(args.resumeSuspensionId);
+    return { operation: op('agreement_pending', { stage: 'identity', sellerSuspension: { id: 'susp_id', cause: 'writes_stopped' } }) };
+  });
+  const stuckRun = await runResume(stuck, op('agreement_pending', { stage: 'identity', sellerSuspension: { id: 'susp_id', cause: 'writes_stopped' } }));
+  assert.equal(stuckRun.record.success, false);
+  assert.deepEqual(stuckCalls, ['susp_id']);
+  assert.equal(stuck.count('agreementBeginRequest'), 0);
+  assert.equal(stuck.sends.length, 0);
+  assert.deepEqual(stuckRun.record.stop, { reason: 'refused', code: 'purchase_suspended' });
+
+  // Non-host suspension at settled_verified classifies as ended purchase_suspended.
+  const nonHostSettled = classifySavedPurchase(op('settled_verified', { stage: 'payment-evidenced', sellerSuspension: { id: 'susp_nh', cause: 'seller_stopped' } }));
+  assert.equal(nonHostSettled.state, 'ended');
+  assert.equal(nonHostSettled.code, 'purchase_suspended');
+  assert.equal(nonHostSettled.status, 'settled_verified');
+});

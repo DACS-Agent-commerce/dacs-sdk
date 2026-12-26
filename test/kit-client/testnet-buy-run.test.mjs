@@ -881,3 +881,24 @@ test('agreementCommitPending records each anchor transaction hash once across re
     { step: 'agreement-submit', hash: commitHash },
   ]);
 });
+
+test('agreementCommitPending reports token_window_elapsed instead of agreement_commit_pending when the window ends before stopPending', async () => {
+  const buyer = happyBuyer();
+  const base = testClock();
+  const clock = {
+    ...base,
+    setTimer(fire, ms) {
+      if (ms > 0 && ms <= COMMIT_WAIT_INTERVAL_MS) { base.advance(ms); fire(); return 0; }
+      return base.setTimer(fire, ms);
+    },
+  };
+  delete buyer.service.protocolRecheck;
+  buyer.on('agreementSubmit', () => {
+    clock.advance(840_000);
+    return { operation: operation('agreement_pending', 'agreement-anchored') };
+  });
+  const { record } = await drive({ buyer, clock });
+  assert.equal(record.success, false);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+  assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'token_window_elapsed' });
+});

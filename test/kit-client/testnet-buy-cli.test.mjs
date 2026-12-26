@@ -822,6 +822,99 @@ test('a non-host suspension refuses before starting the seller with purchase_sus
   assert.equal(term.written().match(/suspended/gi).length, 1);
 });
 
+test('policy mismatch on a paid purchase reports saved status, listing mismatch after read omits requested, and empty-store resume runs a new purchase or enforces enrollment and journal refusal', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase, prevRun = cells.runPurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; cells.runPurchase = prevRun; });
+
+  // Policy mismatch reads saved payment_handoff status from SQLite and names readback.
+  const paidPolicyWorld = await setup(t);
+  await mkdir(paidPolicyWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(paidPolicyWorld.stateDir, 'purchase-policy.json'), `${canonicalize({ ...POLICY, origin: 'https://other.example.com' })}\n`, { mode: 0o600 });
+  const paidDb = new DatabaseSync(join(paidPolicyWorld.stateDir, 'purchases.sqlite'));
+  paidDb.exec("CREATE TABLE operations (id TEXT PRIMARY KEY, kind TEXT, status TEXT, terms TEXT)");
+  paidDb.prepare('INSERT INTO operations VALUES (?, ?, ?, ?)').run(RETAINED_ID, 'purchase', 'payment_handoff', JSON.stringify(savedTerms));
+  paidDb.close();
+  let started = 0;
+  cells.buyer = () => { started += 1; return fakeBuyer(); };
+  cells.seller = () => { started += 1; return sellerStub(); };
+  const paidPolicyTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(paidPolicyWorld), io: paidPolicyTerm.io, clock: cliClock() }), 1);
+  assert.equal(started, 0);
+  assert.match(paidPolicyTerm.written(), /policy/);
+  assert.match(paidPolicyTerm.written(), /payment may already have been sent/i);
+  assert.match(paidPolicyTerm.written(), /readback/i);
+
+  // Listing mismatch after listing verification prints `This start paid nothing.` without `requested`.
+  const listingMismatchWorld = await setup(t);
+  await mkdir(listingMismatchWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(listingMismatchWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(listingMismatchWorld.stateDir, 'purchases.sqlite'), '');
+  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'identity' } } };
+  cells.buyerState = () => ({ retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' }, ops: { get: () => openOp }, close() {} });
+  cells.buyer = () => fakeBuyer({ verified: verifiedListing({ contentHash: '0'.repeat(64) }) });
+  cells.seller = sellerStub;
+  const listTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(listingMismatchWorld), io: listTerm.io, clock: cliClock() }), 1);
+  assert.match(listTerm.written(), /This start paid nothing\./);
+  assert.doesNotMatch(listTerm.written(), /requested/i);
+  assert.equal((await readRecord(listingMismatchWorld.resultPath)).stop.code, 'resume_selector_mismatch');
+
+  // Empty store with enrolled seller composes in resume mode and invokes runPurchase (not resumePurchase).
+  const emptyOkWorld = await setup(t);
+  await mkdir(emptyOkWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(emptyOkWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(emptyOkWorld.stateDir, 'purchases.sqlite'), '');
+  let emptyMode = null, ranNew = 0, ranResume = 0;
+  cells.buyerState = () => ({ emptyPurchase: true, close() {} });
+  cells.buyer = (options) => { emptyMode = options.mode; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  cells.runPurchase = async ({ record }) => { ranNew += 1; return passingRunPurchase({ record }); };
+  cells.resumePurchase = async () => { ranResume += 1; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(emptyOkWorld), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(emptyMode, 'resume');
+  assert.equal(ranNew, 1);
+  assert.equal(ranResume, 0);
+
+  // Empty store with unenrolled seller refuses seller_not_enrolled before starting buyer or seller.
+  const emptyUnenrolledWorld = await setup(t, { entries: [] });
+  await mkdir(emptyUnenrolledWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(emptyUnenrolledWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(emptyUnenrolledWorld.stateDir, 'purchases.sqlite'), '');
+  let unenrolledStarted = 0;
+  cells.buyerState = () => ({ emptyPurchase: true, close() {} });
+  cells.buyer = () => { unenrolledStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { unenrolledStarted += 1; return sellerStub(); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(emptyUnenrolledWorld), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(unenrolledStarted, 0);
+  assert.equal((await readRecord(emptyUnenrolledWorld.resultPath)).stop.code, 'seller_not_enrolled');
+
+  // Empty store blocked by wallet journal prints the refusal naming readback and payment may have been sent.
+  const journalBlockedWorld = await setup(t);
+  await mkdir(journalBlockedWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(journalBlockedWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(journalBlockedWorld.stateDir, 'purchases.sqlite'), '');
+  cells.buyerState = () => {
+    throw refusal('wallet_journal_not_empty', 'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Run readback on this same state directory before starting any new purchase.');
+  };
+  let journalStarted = 0;
+  cells.buyer = () => { journalStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { journalStarted += 1; return sellerStub(); };
+  const journalTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(journalBlockedWorld), io: journalTerm.io, clock: cliClock() }), 1);
+  assert.equal(journalStarted, 0);
+  assert.match(journalTerm.written(), /payment may already have been sent/i);
+  assert.match(journalTerm.written(), /readback/i);
+  assert.equal((await readRecord(journalBlockedWorld.resultPath)).stop.code, 'wallet_journal_not_empty');
+});
+
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
   'https://172.16.0.1', 'https://192.168.1.1', 'https://169.254.1.2', 'https://0.0.0.0', 'https://[::1]', 'https://[::]',
   'https://[fc00::1]', 'https://[fe80::1]', 'https://[::ffff:7f00:1]']) {
