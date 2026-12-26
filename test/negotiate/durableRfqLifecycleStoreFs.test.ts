@@ -349,16 +349,18 @@ describe("keyed durable RFQ filesystem store", () => {
   );
 
   boundaryTest(
-    "record size boundary: reports an oversized transport rejection as indeterminate",
+    "record size boundary: saves an oversized transport rejection with the fixed sentence",
     async () => {
       const parent = await root();
       const dir = join(parent, "oversized-transport-rejection");
       const integrityKey = randomBytes(32);
       const rejectionReason = "x".repeat(MAX_RECORD_BYTES);
+      const publish = vi.fn(async () => ({
+        disposition: "rejected" as const,
+        reason: rejectionReason,
+      }));
       const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
-        async publish() {
-          return { disposition: "rejected", reason: rejectionReason };
-        },
+        publish,
         async reconcile() {
           return { disposition: "absent" };
         },
@@ -371,22 +373,117 @@ describe("keyed durable RFQ filesystem store", () => {
       const client = createDurableRfqLifecycleClient(clientOptions(store, transport));
       await expect(client.open(openInput())).resolves.toMatchObject({ status: "ready" });
 
-      await expect(
-        client.sendOffer(JOB_ID, {
-          rfqProposalVersion: "1",
-          price: { amount: "9", currency: "DEM" },
-        }),
-      ).resolves.toEqual({
-        status: "indeterminate",
-        reason: "RFQ filesystem CAS failed",
+      const fixedReason =
+        "The transport reported that delivery was refused. Nothing was bought or paid.";
+      const answer = await client.sendOffer(JOB_ID, {
+        rfqProposalVersion: "1",
+        price: { amount: "9", currency: "DEM" },
       });
+      expect(answer).toMatchObject({ status: "rejected", reason: fixedReason });
+      expect(publish).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(answer)).not.toContain(rejectionReason);
 
       const loaded = await store.load("buyer", JOB_ID);
       expect(loaded.status).toBe("ok");
       if (loaded.status !== "ok") return;
       expect(loaded.record.failure).toBeUndefined();
       expect(loaded.record.outbox).toHaveLength(1);
-      expect(loaded.record.outbox[0]).toMatchObject({ state: "pending", attempts: 0 });
+      expect(loaded.record.outbox[0]).toMatchObject({
+        state: "rejected",
+        attempts: 1,
+        reason: fixedReason,
+      });
+      expect(JSON.stringify(loaded.record)).not.toContain(rejectionReason);
+    },
+    60_000,
+  );
+
+  test.each(["rejected", "acknowledged"] as const)(
+    "reports a %s transport answer as indeterminate when saving it fails and keeps the packet for restart",
+    async (disposition) => {
+      const parent = await root();
+      const dir = join(parent, `cas-failure-after-${disposition}`);
+      const recordsDir = join(dir, "records");
+      const integrityKey = randomBytes(32);
+      const sent: RfqLifecyclePacket<NegotiationSignature>[] = [];
+      const publish = vi.fn(
+        async (packet: Readonly<RfqLifecyclePacket<NegotiationSignature>>) => {
+          sent.push(structuredClone(packet));
+          await chmod(recordsDir, 0o500);
+          return disposition === "rejected"
+            ? { disposition: "rejected" as const, reason: "refused by transport" }
+            : { disposition: "acknowledged" as const };
+        },
+      );
+      const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
+        publish,
+        async reconcile() {
+          return { disposition: "absent" };
+        },
+      };
+      const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
+        dir,
+        role: "buyer",
+        integrityKey,
+      });
+      const client = createDurableRfqLifecycleClient(clientOptions(store, transport));
+      await expect(client.open(openInput())).resolves.toMatchObject({ status: "ready" });
+
+      try {
+        await expect(
+          client.sendOffer(JOB_ID, {
+            rfqProposalVersion: "1",
+            price: { amount: "9", currency: "DEM" },
+          }),
+        ).resolves.toEqual({
+          status: "indeterminate",
+          reason: "RFQ filesystem CAS failed",
+        });
+        expect(publish).toHaveBeenCalledTimes(1);
+
+        const loaded = await store.load("buyer", JOB_ID);
+        expect(loaded.status).toBe("ok");
+        if (loaded.status !== "ok") return;
+        expect(loaded.record.failure).toBeUndefined();
+        expect(loaded.record.outbox).toHaveLength(1);
+        expect(loaded.record.outbox[0]).toMatchObject({ state: "pending", attempts: 0 });
+        expect(loaded.record.outbox[0]!.packet).toEqual(sent[0]);
+      } finally {
+        await chmod(recordsDir, 0o700);
+      }
+
+      const restartedStore = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
+        dir,
+        role: "buyer",
+        integrityKey,
+      });
+      const resent: RfqLifecyclePacket<NegotiationSignature>[] = [];
+      const restartedClient = createDurableRfqLifecycleClient(
+        clientOptions(restartedStore, {
+          async publish(packet) {
+            resent.push(structuredClone(packet));
+            return { disposition: "acknowledged" };
+          },
+          async reconcile({ packetId }) {
+            return disposition === "acknowledged" && sent[0]?.packetId === packetId
+              ? { disposition: "acknowledged" }
+              : { disposition: "absent" };
+          },
+        }),
+      );
+      await expect(restartedClient.resumeOutbox(JOB_ID)).resolves.toMatchObject({
+        status: "ready",
+      });
+      const afterRestart = await restartedStore.load("buyer", JOB_ID);
+      expect(afterRestart.status).toBe("ok");
+      if (afterRestart.status !== "ok") return;
+      expect(afterRestart.record.outbox).toHaveLength(1);
+      expect(afterRestart.record.outbox[0]!.packet).toEqual(sent[0]);
+      if (disposition === "acknowledged") {
+        expect(resent).toHaveLength(0);
+      } else {
+        expect(resent).toEqual(sent);
+      }
     },
     60_000,
   );
