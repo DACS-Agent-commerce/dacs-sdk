@@ -52,7 +52,11 @@ function shop(stopAt = 0, sent = false) {
       get: async (name) => structuredClone(rows.get(name)),
       entries: async () => structuredClone([...rows]),
       put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
-      withWalletLock: async (name, work) => { assert.ok(locked); return work(); },
+      withWalletLock: async (name, work) => {
+        assert.ok(locked);
+        if (name === `devnet/commitment-send/${hash}` && node.sending) throw new Error('journal-busy');
+        return work();
+      },
     };
   }
   const chain = { source: {
@@ -67,13 +71,14 @@ function shop(stopAt = 0, sent = false) {
       switch (message) {
         case 'getAddressNonce': return json(ok(node.number));
         case 'getLastBlockNumber': return json(ok(node.head));
-        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
+        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
         case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
         case 'getTransactionStatus':
           assert.equal(data.hash, hash);
-          return json(ok({ state: node.included ? 'included' : 'unknown' }));
+          return json(ok({ state: node.states?.shift() ?? (node.included ? 'included' : 'unknown') }));
         case 'getTxByHash':
           assert.equal(data.hash, hash);
+          if (node.failed) return json(ok({ ...tx, status: 'failed', blockNumber: node.listedAt }));
           return json({ result: 400, response: 'error', extra: null, require_reply: false });
         case 'searchStoragePrograms':
           assert.equal(data.query, tx.content.data[1].programName);
@@ -177,7 +182,7 @@ test('an acknowledged commitment closes to sends and stays held on inclusion', a
   const observed = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
   assert.equal(await s.recovery().resendIfEligible(s.first.hash, s.first.tx, observed, { resend: true }), false);
   assert.match(await s.recovery().waitsFor(s.first.hash, observed, s.first.tx), /bytes are not sent again/);
-  s.node.head = 116;
+  s.node.head = 117;
   await sweep();
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
@@ -195,11 +200,11 @@ for (const listed of [false, true]) {
         if (s.stopped()) { sweep = s.open(); await sweep(); }
       };
       await check(100);
-      assert.match(s.held().write.reason, /Needs block 116/);
+      assert.match(s.held().write.reason, /Needs block 117/);
       if (listed) s.node.listedAt = s.first.tx.content.reference_block + 11;
-      await check(115);
-      assert.equal(s.released(), false);
       await check(116);
+      assert.equal(s.released(), false);
+      await check(117);
       assert.equal(s.released(), !listed);
       if (listed) {
         assert.match(s.held().write.reason, /not proven absent/);
@@ -361,7 +366,7 @@ test('the locked check leaves a commitment open with one millisecond remaining',
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
   const s = shop(5, true), sweep = s.open();
   await sweep();
-  s.node.head = 115;
+  s.node.head = 116;
   await sweep();
   s.node.head++;
   await sweep();
@@ -383,4 +388,48 @@ test('confirmed readback ends the pending close and preserves the observed trans
   assert.equal(s.held().state, 'free');
   assert.equal(s.source.get(lane).stage, 'observed');
   assert.equal(s.ended(), undefined);
+});
+
+test('a pending send delays the mark and the next confirmed block starts the proof after restart', async () => {
+  const s = shop(0, true), sweep = s.open();
+  s.node.sending = true;
+  await sweep();
+  assert.deepEqual(s.saved, []);
+  assert.deepEqual(s.node.calls, []);
+  s.node.sending = false;
+  s.node.head = 200;
+  await sweep();
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose.closingBlock.number, 200);
+  const reopened = s.open();
+  s.node.head = 216;
+  await reopened();
+  assert.match(s.held().write.reason, /Needs block 217/);
+  assert.equal(s.released(), false);
+  s.node.head++;
+  await reopened();
+  assert.equal(s.released(), true);
+  assert.equal(s.held().state, 'free');
+});
+
+for (const [name, change] of Object.entries({
+  'failed execution in a confirmed block': { listedAt: 110, states: ['failed'], failed: true },
+  'included status with a failed body': { listedAt: 110, states: ['included'], failed: true },
+  'pending status': { states: ['pending'] },
+  'unknown status with a returned body': { failed: true, listedAt: 98 },
+  'unanswered status': { fail: 'getTransactionStatus' },
+  'unanswered body': { fail: 'getTxByHash' },
+  'different closing block on restart': { fork: 'other' },
+  'status disagreement during lookup': { states: ['unknown', 'included'] },
+  'used number': { number: 1 },
+  'occupied address': { owner: true },
+  'occupied name': { name: true },
+})) test(`a sent commitment stays held on ${name}`, async () => {
+  const s = shop(0, true);
+  await s.open()();
+  Object.assign(s.node, change, { head: 117 });
+  await s.open()();
+  assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.ended(), undefined);
+  assert.equal(await s.completeNext('Deliverable'), false);
 });

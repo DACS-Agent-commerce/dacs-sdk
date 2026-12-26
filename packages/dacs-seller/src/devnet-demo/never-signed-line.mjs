@@ -12,13 +12,11 @@
 // - An account number that is used ends the line only when the transaction that used it is proven: its content rebuilt to its hash,
 //   signed by this wallet and in its block. When it is exactly the approved write, the line ends as spent, which frees nothing.
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
-import { isDeepStrictEqual } from 'node:util';
-import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, includedInBlock,
-  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
+  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -144,7 +142,7 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
   // The public reader names its network by its own label; the chain is the one of `pins`.
   const transactionAt = (nonce) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
     .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal });
-  // What proveNeverExecuted reads. It has no hash to look up here, so no history and no failed record is asked for.
+  // A known commitment hash in any state keeps its reservation, including a failed execution.
   const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild: () => readQualifiedBuild({ signal }) };
   const program = (address) => fetchBoundedJson(`${origin}/storage-program/${encodeURIComponent(address)}`, { ...READ_LIMITS, expectedOrigin: origin, fetchImpl });
   return { node, program, accountNumber, head, connection, onBoundChain, onKnownBuild, transactionAt, fate };
@@ -286,13 +284,16 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
 
 // A known, authenticated CREATE closed to every sender. The caller has persisted
 // the mark before entering here and saves the closing block before the proof.
-export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, save }) {
+export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, sent, save }) {
   const signal = AbortSignal.timeout(PROOF_DEADLINE_MS);
   const reads = chainReads(chain, { pins, address, signal });
   const { hash, content } = tx, { nonce, reference_block: reference } = content;
   const create = content.data[1];
   let head;
-  let needed = closingBlock ? closingBlock.number + PROOF_BLOCKS : undefined;
+  // The head sampled after the mark may already have existed when the send ended.
+  // For a possible broadcast, start the execution window at its confirmed successor.
+  const distance = PROOF_BLOCKS + (sent ? 1 : 0);
+  let needed = closingBlock ? closingBlock.number + distance : undefined;
   const wait = (reason) => ({ reason, head, needed });
   if (!Number.isSafeInteger(reference) || reference < 0) return wait('missing reference block');
   try {
@@ -311,7 +312,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
       await save(closingBlock);
     }
     if (!Number.isSafeInteger(closingBlock.number) || closingBlock.number < reference) return wait('invalid closing block');
-    needed = closingBlock.number + PROOF_BLOCKS;
+    needed = closingBlock.number + distance;
     const number = await reads.accountNumber();
     if (number >= nonce) {
       const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
@@ -321,9 +322,15 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     if (number !== nonce - 1) return wait('account number behind');
     await reads.onKnownBuild(connection);
     if (head < needed) return wait('waiting for confirmed blocks');
-    const failedMatches = (record) => isDeepStrictEqual(record.signature, tx.signature)
-      && demosTransactionContentMatches(content, { reference_block: reference, ...record.content }, hash);
-    const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock, address, pins, signal, reads: { ...reads.fate, failedMatches } });
+    let start = closingBlock;
+    if (sent) {
+      const block = await reads.node('getBlockByNumber', { blockNumber: closingBlock.number });
+      const entries = block?.content?.ordered_transactions;
+      if (block?.number !== closingBlock.number || block.status !== 'confirmed' || block.hash !== closingBlock.hash
+        || !Array.isArray(entries) || entries.includes(hash)) return wait('commitment not proven absent, awaiting readback');
+      start = await closingBlockAt(reads, closingBlock.number + 1);
+    }
+    const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock: start, address, pins, signal, reads: reads.fate });
     if (proof.numberUsedBy !== null || proof.sameLogicalAddress) return wait('number used, awaiting readback');
 
     // A native miss alone says nothing about another CREATE of the same name.
@@ -343,6 +350,9 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
       },
     });
     if (lookup.status !== 'absent' || !lookup.complete || lookup.others > 32) return wait('commitment name not proven empty, awaiting readback');
+    const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
+    const body = await reads.fate.call('getTxByHash', { hash }, signal);
+    if (!storageWriteAbsentThrough(status, body, needed)) return wait('commitment not proven absent, awaiting readback');
     if (await reads.accountNumber() !== number || await reads.head() < head) return wait('chain observation changed');
     await bound();
     return { proven: true, head, needed };

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
-import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { closedCommitmentProof } from './never-signed-line.mjs';
@@ -56,7 +56,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const consumed = same(transfer) && isReleasedRow(transfer) && isProvenOnChainFailure(transfer)
       && transfer.failure.supersededByHash !== hash && (current?.hash !== hash || isDeepStrictEqual(current, transfer));
     if (!consumed && [transfer, current].some((value) => same(value) && isReleasedRow(value))) return null;
-    return { scope: { operationId, lane, hash }, tx, request, wallets, neverRuns, observed,
+    return { scope: { operationId, lane, hash }, tx, request, wallets, neverRuns, observed, historyStatus: classifyDispatchHistory(records).status,
       numberUsedBy: consumed ? transfer.failure.supersededByHash : null };
   }
 
@@ -94,11 +94,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (!kept) return;
     const { tx, scope } = kept;
     if (row.commitmentClose?.proven && !kept.observed && !kept.numberUsedBy) {
-      const { closingBlock, nonce, head, needed } = row.commitmentClose;
+      const { closingBlock, nonce, head, needed, sent } = row.commitmentClose;
       const reference = tx.content.reference_block;
       if (nonce !== tx.content.nonce || !Number.isSafeInteger(reference) || reference < 0
         || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < reference || !/^[0-9a-f]{64}$/.test(closingBlock.hash)
-        || !Number.isSafeInteger(needed) || needed !== closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS
+        || kept.historyStatus === 'unavailable' || (kept.historyStatus === 'earlier-possible' && sent !== true)
+        || !Number.isSafeInteger(needed) || needed !== closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + (sent ? 1 : 0)
         || !Number.isSafeInteger(head) || head < needed) invalid();
       return retire(key, row, kept);
     }
@@ -117,12 +118,17 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     }
     const { status } = await withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
-    if (!row.commitmentClose) await save({ hash: tx.hash, nonce: tx.content.nonce, reason: 'waiting for closing block' });
+    if (!row.commitmentClose) {
+      // A transport timeout can leave the request running under this lock.
+      await source.withWalletLock(`devnet/commitment-send/${tx.hash}`, () =>
+        save({ hash: tx.hash, nonce: tx.content.nonce, reason: 'waiting for closing block' }));
+    }
     if (!prove) return;
-    const result = await closedCommitmentProof({ chain, pins, address: owner, tx, closingBlock: row.commitmentClose.closingBlock,
+    const sent = status === 'earlier-possible';
+    const result = await closedCommitmentProof({ chain, pins, address: owner, tx, sent, closingBlock: row.commitmentClose.closingBlock,
       save: (closingBlock) => save({ closingBlock }) });
     if (result.proven && (await withheldReopen.eligibility(scope)).status !== status) return;
-    const change = { reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
+    const change = { sent, reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
     if (Object.keys(change).some((field) => row.commitmentClose[field] !== change[field])) await save(change);
     if (result.proven) await retire(key, row, kept);
   }

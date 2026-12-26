@@ -37,7 +37,9 @@ if (process.argv[2] === 'sender') {
   await proceed;
   mkdirSync(join(path, 'wallet.lock'));
   try {
-    await assert.rejects(dispatch('dispatch-started'), { code: 'agreement_deadline_passed' });
+    for (const stage of ['confirm', 'dispatch', 'recovery-confirm', 'recovery-dispatch']) {
+      await assert.rejects(dispatch(stage + '-started'), { code: 'agreement_deadline_passed' });
+    }
     process.send(starts);
   } finally { rmdirSync(join(path, 'wallet.lock')); process.disconnect(); }
 } else {
