@@ -726,6 +726,49 @@ test('a transfer included before the deadline is delivered once when it is repor
   assert.deepEqual([after.places(), live()], [places, allocations], 'the late payment takes no place from another order');
 });
 
+test('a transfer included before the deadline is delivered once when /ready retires the unpaid order through fitsNewPurchase', async t => {
+  const f = await shop(t), { r } = f, job = resumeJob(213);
+  const deadline = await f.begin(job);
+  f.advanceTo(deadline - 1000);
+  const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
+  assert.ok(includedAt < deadline);
+  // Save the unpaid proof one millisecond before the hour so the tick leaves the job open.
+  const remove = f.reads();
+  await f.mark(job);
+  r.node.head += 16;
+  f.advanceTo(f.admitted(job) + HOUR - 1);
+  await f.tick();
+  assert.ok((await f.proof(job))?.digest);
+  assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
+  remove();
+  // Fill the remaining room for another whole order, then advance past the hour without running any pass.
+  f.openOthers(f.ordersFit());
+  assert.equal(f.ordersFit(), 0);
+  f.advanceTo(f.admitted(job) + HOUR);
+  assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
+  assert.equal(f.places(), 1);
+  const reply = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(`${r.world.url}/ready`);
+  await reply.text();
+  assert.equal(reply.status, 200);
+  assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
+  const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
+  const places = f.places(), allocations = live();
+  assert.equal(places, 0);
+  assert.equal(allocations.includes(job), false);
+  showTransfer(f);
+  const address = deliverableAddress(job), signatures = () => r.world.trace.events().filter(event => event === 'sign').length;
+  const signedBefore = signatures(), first = await reportPayment(f, job, txHash);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.equal(r.broadcasts(job, address).length, 1);
+  assert.equal(r.confirms(job, address).length, 1);
+  const effects = r.effects(), signed = signatures(), { nonce } = r.node;
+  assert.ok(signed > signedBefore);
+  const again = await reportPayment(f, job, txHash);
+  assert.deepEqual([again.status, again.body], [200, first.body]);
+  assert.deepEqual([r.broadcasts(job, address).length, r.effects(), signatures(), r.node.nonce], [1, effects, signed, nonce]);
+  assert.deepEqual([f.places(), live()], [places, allocations], 'the late payment takes no place from another order');
+});
+
 for (const [label, { closed = false, late = false }] of Object.entries({
   'an order closed without the unpaid proof takes no payment report': { closed: true },
   'a transfer included after the deadline is not delivered once the place is given back': { late: true },
