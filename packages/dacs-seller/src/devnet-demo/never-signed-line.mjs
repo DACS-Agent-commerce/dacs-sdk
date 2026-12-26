@@ -420,8 +420,7 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
     if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return { historyMissing: true };
     const used = await numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash });
     const { content } = used;
-    if (used.blockNumber < ref.blockNumber || used.blockNumber > head
-      || (nonce <= closingBlock.account && used.blockNumber > number)) return {};
+    if (used.blockNumber < ref.blockNumber || used.blockNumber > head) return {};
     if (content.type === 'storageProgram' && content.data?.[0] === 'storageProgram') continue;
     const send = content.data?.[1];
     if (content.type !== 'native' || content.data?.[0] !== 'native' || send?.nativeOperation !== 'send'

@@ -236,6 +236,41 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
   assert.deepEqual(r.effects(), before);
 });
 
+for (const [label, offset, payment, missing = false] of [
+  ['another recipient just after the sampled head', 1, false],
+  ['seller payment before the sampled head', -1, true],
+  ['seller payment at the sampled head', 0, true],
+  ['seller payment just after the sampled head', 1, true],
+  ['missing buyer number', 1, false, true],
+]) {
+  test(`the closing account covers ${label}`, async t => {
+    const held = payment || missing;
+    const f = await shop(t), { r } = f, job = resumeJob(210);
+    await f.begin(job);
+    const payee = r.world.driver.state(job).agreement.terms.payoutBindings[0].payeeAddress;
+    f.reads();
+    let advanced = false;
+    f.override = (message, data) => {
+      if (!advanced && message === 'getBlockByNumber' && data.blockNumber === MARK) {
+        advanced = true;
+        f.transfer(payment ? payee : buyer.address);
+        f.wallet.at(-1).blockNumber = MARK + offset;
+        r.node.head++;
+      }
+      if (missing && message === 'getTransactionHistory') return response([]);
+      return undefined;
+    };
+    await f.mark(job);
+    assert.equal((await f.proof(job)).closingBlock.account, 2);
+    r.node.head = MARK + 16;
+    await f.sweep();
+    assert.equal(Boolean((await f.proof(job)).digest), !held);
+    f.advanceTo(f.admitted(job) + HOUR);
+    await f.refresh();
+    assert.equal(f.places(), held ? 1 : 0);
+  });
+}
+
 test('a transfer to the seller with no order stays held while another order returns its place', async t => {
   const f = await shop(t), { r } = f, first = resumeJob(203), second = resumeJob(204);
   await f.begin(first);
