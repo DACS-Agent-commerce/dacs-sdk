@@ -1250,8 +1250,13 @@ function captureWriteResult<TSignature>(
   throw new DacsError("RFQ lifecycle store write result is malformed");
 }
 
-const DELIVERY_REFUSED = nothingHappened("The transport reported that delivery was refused.");
-const DELIVERY_UNCONFIRMED = nothingHappened("The transport could not confirm delivery.");
+const DELIVERY_REFUSED = "The transport reported that delivery was refused.";
+const DELIVERY_UNCONFIRMED = "The transport could not confirm delivery.";
+
+function outcome(record: Readonly<DurableRfqLifecycleRecord>, sentence: string): string {
+  // A signature interrupted before saving never left this machine.
+  return record.agreement || record.agreementProposal ? sentence : nothingHappened(sentence);
+}
 
 function failureReason(failure: DurableRfqLifecycleFailure): string {
   return failure.class === "transport" ? DELIVERY_REFUSED : failure.reason;
@@ -1580,6 +1585,10 @@ function nextRecord<TSignature>(
     revision: record.revision + 1,
     updatedAt: Math.max(record.updatedAt, now),
   };
+  if (record.session.status === "accepted" && next.session.terminalReason !== undefined) {
+    next.session.terminalReason = outcome(next, next.session.terminalReason);
+    if (next.failure?.class === "timeout") next.failure.reason = next.session.terminalReason;
+  }
   delete next.draft;
   if (draft && turnRefusal(next.session, draft, next.agreement !== undefined) === null) {
     next.draft = structuredClone(draft);
@@ -1868,7 +1877,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
   async function updateOutbox(
     jobId: string,
     packetId: string,
-    result: Exclude<RfqLifecycleTransportResult, { disposition: "absent" }>,
+    reported: Exclude<RfqLifecycleTransportResult, { disposition: "absent" }>,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
       const loaded = await current(jobId);
@@ -1893,10 +1902,14 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (currentEntry.state === "rejected") {
         return {
           status: "rejected",
-          reason: DELIVERY_REFUSED,
+          reason: outcome(loaded.record, DELIVERY_REFUSED),
           record: loaded.record,
         };
       }
+      const result = reported.disposition !== "acknowledged" &&
+        (reported.reason === DELIVERY_REFUSED || reported.reason === DELIVERY_UNCONFIRMED)
+        ? { ...reported, reason: outcome(loaded.record, reported.reason) }
+        : reported;
       const observedAt = loaded.now;
       const own = ownMessage(loaded.record, index);
       const code = own !== null && result.disposition === "acknowledged"
@@ -2105,7 +2118,8 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       return {
         status: "rejected",
         reason: "RFQ message has no number left",
-        sentence: nothingHappened(
+        sentence: outcome(
+          record,
           "There is no number left for your message, so it wasn't sent. The negotiation ends when its time is over.",
         ),
         record,

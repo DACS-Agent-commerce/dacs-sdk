@@ -174,7 +174,9 @@ function ended(
   status: Exclude<RfqSessionStatus, "open" | "accepted">,
   sentence: string,
 ): Readonly<RfqSessionState> {
-  const next: RfqSessionState = { ...state, status, terminalReason: nothingHappened(sentence) };
+  // After acceptance only the durable record can say whether a signature was saved.
+  const terminalReason = state.status === "open" ? nothingHappened(sentence) : sentence;
+  const next: RfqSessionState = { ...state, status, terminalReason };
   delete next.agreed;
   return deepFreeze(next);
 }

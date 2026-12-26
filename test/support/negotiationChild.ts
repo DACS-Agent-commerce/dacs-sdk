@@ -37,6 +37,7 @@ export function buildTestChild(dir: string, ...entries: string[]): void {
 export type ChildMove =
   | { receive: unknown }
   | { send: "accept"; number: number }
+  | { send: "abort"; number: number }
   | { send: "offer" | "counter"; number: number; amount: string }
   /** The buyer's approval of the Agreement of this time. */
   | { approve: number }
@@ -53,6 +54,7 @@ export interface ChildWork {
   input: OpenDurableRfqLifecycleInput;
   now: number;
   moves: ChildMove[];
+  decline?: boolean;
   /** The process kills itself right after this step; the first step is 1. */
   stopAfter?: number;
 }
@@ -67,6 +69,9 @@ export interface ChildAnswer {
   drafts: number;
   /** Signatures on the finished Agreement. */
   signatures: number;
+  refusal?: { code: string; sentence: string; reason: string };
+  terminalReason?: string;
+  failureReason?: string;
   numbers: number[];
 }
 

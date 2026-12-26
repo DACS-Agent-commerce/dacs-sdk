@@ -81,20 +81,22 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
   agreementSigner: {
     ...own,
     sign(bytes) {
+      const signature = own.sign(bytes);
       appendFileSync(file("signed"), `agreement ${sha256Hex(bytes)}\n`);
       step("sign");
-      return own.sign(bytes);
+      return signature;
     },
   },
   verifyAgreementContribution: ({ party, value, signedBytes }) =>
     ed25519Verify(signedBytes, Buffer.from(value, "base64url"), publicKeyFromRaw(Buffer.from(party.slice(-64), "hex")))
       ? "valid"
       : "invalid",
-  mayCosign: () => true,
+  mayCosign: () => !work.decline,
   nowMs: () => work.now,
 });
 
 const { jobId } = work.input;
+let refusal: ChildAnswer["refusal"];
 await client.open(work.input);
 await client.resumeOutbox(jobId);
 for (const move of work.moves) {
@@ -104,12 +106,16 @@ for (const move of work.moves) {
   else if ("approve" in move) await client.startAgreement(jobId, approvalOf(status.record, move.approve));
   else if ("signedByOther" in move) {
     const other = work.role === "buyer" ? "seller" : "buyer";
-    await client.receive(
+    const result = await client.receive(
       await agreementPacketOf(status.record, other, signer(move.claim, move.seed), move.signedByOther),
     );
+    if (result.status === "rejected" && result.code && result.sentence) {
+      refusal = { code: result.code, sentence: result.sentence, reason: result.reason };
+    }
   }
   else if (!status.record.transcript.some(({ sequence }) => sequence === move.number)) {
     if (move.send === "accept") await client.sendAccept(jobId);
+    else if (move.send === "abort") await client.sendAbort(jobId);
     else {
       const proposal = { rfqProposalVersion: "1" as const, price: { amount: move.amount, currency: "DEM" } };
       await (move.send === "offer" ? client.sendOffer(jobId, proposal) : client.sendCounter(jobId, proposal));
@@ -124,6 +130,9 @@ const answer: ChildAnswer = {
   ...(session.agreed === undefined ? {} : { agreed: session.agreed.amount }),
   numbers: transcript.map(({ sequence }) => sequence),
   signatures: agreement?.finalized?.signatures.length ?? 0,
+  ...(refusal && { refusal }),
+  ...(session.terminalReason && { terminalReason: session.terminalReason }),
+  ...(status.record.failure && { failureReason: status.record.failure.reason }),
   ...(agreementProposal === undefined ? {} : { arrivedAt: agreementProposal.arrivedAt }),
 };
 process.stdout.write(JSON.stringify(answer));

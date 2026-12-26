@@ -20,6 +20,7 @@ const SENTENCES = {
 } as const;
 
 export type NegotiationTurnCode = keyof typeof SENTENCES;
+export const turnCodes = Object.keys(SENTENCES) as readonly NegotiationTurnCode[];
 
 export interface NegotiationTurnRefusal {
   readonly decision: "fail";
@@ -33,5 +34,8 @@ export interface NegotiationTurnRefusal {
 export const nothingHappened = (sentence: string): string => `${sentence} Nothing was bought or paid.`;
 
 export function refuseTurn(code: NegotiationTurnCode): NegotiationTurnRefusal {
-  return { decision: "fail", code, sentence: nothingHappened(SENTENCES[code]), reason: `negotiation refused: ${code}` };
+  const open = code === "negotiation.turn_type" || code === "negotiation.turn_last" ||
+    code === "negotiation.price_range" || code === "negotiation.price_mismatch";
+  const sentence = open ? nothingHappened(SENTENCES[code]) : SENTENCES[code];
+  return { decision: "fail", code, sentence, reason: `negotiation refused: ${code}` };
 }

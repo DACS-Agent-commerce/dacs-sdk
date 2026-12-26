@@ -17,7 +17,7 @@ import {
 } from "../support/negotiationChild.js";
 import { agreedTalk, answer, packetOf, start, talk } from "../support/negotiationConnection.js";
 import {
-  BUYER_NONCE, JOB_ID, NOW, SELLER_NONCE,
+  BUYER_NONCE, JOB_ID, NOTHING_HAPPENED, NOW, SELLER_NONCE,
   buyer, listing, openInput, seller,
   type MessageFields, type Party,
 } from "../support/negotiationTalk.js";
@@ -65,6 +65,7 @@ const sides: Record<"buyer" | "seller", Pick<ChildWork, "role" | "seed" | "claim
       { send: "counter", number: 2, amount: "9" },
       received(buyer, "accept", 3, { amount: "9", repliesTo: 2 }),
       { signedByOther: NOW + MINUTE, seed: BUYER_SEED, claim: buyer.claim },
+      { signedByOther: NOW + MINUTE + 1, seed: BUYER_SEED, claim: buyer.claim },
     ],
   },
 };
@@ -75,11 +76,13 @@ async function folder(name: string): Promise<string> {
   return path;
 }
 
+const buyerSteps = [
+  "save", "sign", "save", "send", "save", "save", "save", "sign", "save", "send", "save",
+  "sign", "save", "send", "save", "save",
+];
+
 test.each([
-  ["buyer", [
-    "save", "sign", "save", "send", "save", "save", "save", "sign", "save", "send", "save",
-    "sign", "save", "send", "save", "save",
-  ], ["1", "3", "agreement"]],
+  ["buyer", buyerSteps, ["1", "3", "agreement"]],
   ["seller", [
     "save", "save", "sign", "save", "send", "save", "save",
     "save proposal", "sign", "save", "send", "save",
@@ -89,6 +92,13 @@ test.each([
   const end = {
     status: "accepted", agreed: "9", turnCount: 3, numbers: [1, 2, 3], numberGiven: Number(own.at(-2)), drafts: 0,
     signatures: 2,
+    ...(role === "seller" && {
+      refusal: {
+        code: "negotiation.talk_accepted",
+        sentence: "A price was already agreed. The new message was ignored.",
+        reason: "negotiation refused: negotiation.talk_accepted",
+      },
+    }),
   };
   expect(whole.answer).toMatchObject(end);
 
@@ -121,6 +131,48 @@ test.each([
     expect(sent, kill).toHaveLength(own.length);
   }
   expect(whole.answer?.steps).toEqual(["save opening", ...steps]);
+}, PROCESS_TIMEOUT_MS);
+
+test.each(["before", "after"])("a buyer interrupted %s saving its signature reaches the time limit", async (when) => {
+  const dir = await folder(when);
+  const work = { ...sides.buyer, dir, input, now: NOW };
+  const signed = buyerSteps.lastIndexOf("sign") + 2; // The opening is saved first.
+  const stopAfter = when === "before" ? signed : signed + 1;
+  expect(await runNegotiationChild(built, { ...work, stopAfter })).toEqual({ signal: "SIGKILL" });
+  const expired = { ...work, moves: [], now: NOW + 16 * MINUTE };
+  expect(await runNegotiationChild(built, { ...expired, stopAfter: 1 })).toEqual({ signal: "SIGKILL" });
+  const reason = `No answer in time. ${NOTHING_HAPPENED}`;
+  expect((await runNegotiationChild(built, expired)).answer).toMatchObject({
+    steps: [], signatures: 0,
+    ...(when === "before"
+      ? { status: "timed-out", terminalReason: reason, failureReason: reason }
+      : { status: "accepted", failureReason: "No answer in time." }),
+  });
+  expect(await linesOf(dir, "signed")).toHaveLength(3);
+  expect(await linesOf(dir, "sent")).toHaveLength(2);
+}, PROCESS_TIMEOUT_MS);
+
+test.each(["Buyer", "Seller", "Timeout"])("a seller keeps the signed proposal when the talk ends (%s)", async (by) => {
+  const dir = await folder(by);
+  const work = { ...sides.seller, dir, input, now: NOW, decline: true, moves: sides.seller.moves.slice(0, -1) };
+  const waiting = (await runNegotiationChild(built, work)).answer;
+  expect(waiting).toMatchObject({ status: "accepted", arrivedAt: NOW, signatures: 0 });
+  const stop: ChildMove[] = by === "Seller" ? [{ send: "abort", number: 103 }]
+    : by === "Buyer" ? [received(buyer, "abort", 103, {})] : [];
+  const end = { ...work, moves: stop, now: by === "Timeout" ? NOW + 16 * MINUTE : NOW };
+  // A local abort saves a draft, the signed packet and its receipt.
+  for (const stopAfter of by === "Seller" ? [1, 2, 2] : [1]) {
+    expect(await runNegotiationChild(built, { ...end, stopAfter })).toEqual({ signal: "SIGKILL" });
+  }
+  const ended = (await runNegotiationChild(built, { ...end, moves: [] })).answer;
+  expect(ended).toMatchObject({
+    steps: [], arrivedAt: NOW, signatures: 0,
+    ...(by === "Timeout"
+      ? { status: "timed-out", terminalReason: "No answer in time.", failureReason: "No answer in time." }
+      : { status: "aborted", terminalReason: `${by} ended the negotiation.` }),
+  });
+  expect(await linesOf(dir, "signed")).toHaveLength(by === "Seller" ? 2 : 1);
+  expect(await linesOf(dir, "sent")).toHaveLength(by === "Seller" ? 2 : 1);
 }, PROCESS_TIMEOUT_MS);
 
 async function savedSide(name: string, role: "buyer" | "seller") {

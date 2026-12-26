@@ -14,6 +14,8 @@ import {
   type NegotiationSignature,
   type UnsignedNegotiationMessage,
 } from "../../src/negotiate/index.js";
+import { messageCodes, refuse } from "../../src/negotiate/negotiationMessage.js";
+import { turnCodes, refuseTurn } from "../../src/negotiate/negotiationRefusals.js";
 
 type Json = Record<string, unknown>;
 type Members = readonly [NegotiationMember, NegotiationMember];
@@ -432,6 +434,14 @@ describe("the order of the checks", () => {
 });
 
 describe("what the user reads", () => {
+  test("only refusals confined to an open turn can rule out a purchase", () => {
+    const refusals = [...messageCodes.map(refuse), ...turnCodes.map(refuseTurn)];
+    const claims = refusals.filter(({ sentence }) => /bought|paid/i.test(sentence));
+    expect(claims.map(({ code }) => code).sort()).toEqual([
+      "negotiation.price_mismatch", "negotiation.price_range", "negotiation.turn_last", "negotiation.turn_type",
+    ]);
+  });
+
   test.each<[string, string, string, () => NegotiationReadResult]>([
     ["too_large", "error", "The other side sent a message that is too long. It was ignored.", NEIGHBOURS[0]![2]],
     ["not_json", "error", "The other side sent a message this app can't read. It was ignored.", NEIGHBOURS[1]![2]],

@@ -121,6 +121,7 @@ const REFUSALS = {
 } as const satisfies Record<string, readonly [Exclude<VerificationDecision, "pass">, string]>;
 
 export type NegotiationMessageCode = keyof typeof REFUSALS;
+export const messageCodes = Object.keys(REFUSALS) as readonly NegotiationMessageCode[];
 
 export interface NegotiationRefusal {
   readonly decision: Exclude<VerificationDecision, "pass">;
@@ -286,7 +287,7 @@ export function readNegotiationMessage(
 
 export function refuse(code: NegotiationMessageCode): NegotiationRefusal {
   const [decision, sentence] = REFUSALS[code];
-  return { decision, code, sentence: `${sentence} Nothing was bought or paid.` };
+  return { decision, code, sentence };
 }
 
 /** The member's key, or null when it can't be read. This SDK verifies Ed25519 only. */
