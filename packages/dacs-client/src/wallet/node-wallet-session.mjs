@@ -10,7 +10,7 @@ import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
-import { approvalDate, assertNotStoppedNow } from './approval-hold.mjs';
+import { approvalDate, assertNotStoppedNow, assertSigningStatus } from './approval-hold.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 import { claimForAddress, normalizeDemosAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
@@ -312,6 +312,7 @@ function checkBuyerSignature({ stopped, purchases }, content, observed, clock) {
   observed.purchase = true;
   if (row.terms.protocol?.jobId !== jobId || row.terms.buyer.wallet !== content.from
     || (payment && p.agreement?.anchorReceipt?.transactionRef?.value !== retained.hash)) fail('approval_scope_changed');
+  assertSigningStatus(row.status, payment);
   const ends = [approvalDate(row.terms.approvalExpiresAt), row.expiresAt === undefined ? saved?.currentDeadline : approvalDate(row.expiresAt), terms?.deadline];
   if (payment) ends.push(p.agreement.terms?.deadline, p.agreement.artifact?.terms?.deadline);
   if (row.terms.protocol.sellerTransport?.delegation || begin || p.sessionDelegation || p.sessionCommandCapability) {

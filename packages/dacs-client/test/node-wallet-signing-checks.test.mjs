@@ -5,6 +5,7 @@ import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './h
 import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { walletLane, walletLaneKey } from '../src/wallet/wallet-lane.mjs';
+import { PURCHASE_STATUS_HELP } from '../src/purchases.mjs';
 
 const feeCeilingOs = '50000000000';
 const later = T0 + 60000;
@@ -70,6 +71,32 @@ for (const create of [false, true]) {
     exercise(t, create, ({ stop }) => stop(), 'writes_stopped'));
   test(write + ' checks the current payment deadline at the key', t =>
     exercise(t, create, ({ purchase }) => { purchase.expiresAt = iso(T0); }, 'payment_window_elapsed'));
+  const signedIn = create ? 'agreement_pending' : 'payment_handoff';
+  for (const status of Object.keys(PURCHASE_STATUS_HELP).filter(name => name !== signedIn)) {
+    test(`${write} is not signed for a purchase that became ${status}`, t =>
+      exercise(t, create, ({ purchase }) => { purchase.status = status; }, 'approval_scope_changed'));
+  }
+  for (const status of [undefined, null, 'TEST-unknown']) {
+    test(`${write} is not signed for a purchase with the status ${status}`, t =>
+      exercise(t, create, ({ purchase }) => { purchase.status = status; }, 'approval_unreadable'));
+  }
+  test(`${create ? 'Agreement' : write} is not signed for a purchase cancelled after its permit`, async t => {
+    const { w, wallet, counts, request, purchase } = await setup(t, create);
+    const paidApproval = await authorize(wallet, request), before = counts.inSign;
+    purchase.status = 'cancelled';
+    const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }));
+    assert.equal(answer.error?.code, 'approval_scope_changed');
+    assert.equal(counts.inSign, before);
+    assert.deepEqual(w.effects(), []);
+  });
+  test(`${create ? 'Agreement' : write} is signed once for a purchase in ${signedIn}`, async t => {
+    const { w, wallet, counts, request } = await setup(t, create);
+    const paidApproval = await authorize(wallet, request), before = counts.inSign;
+    const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }));
+    assert.equal(answer.error?.code, undefined);
+    assert.equal(counts.inSign, before + 1);
+    assert.equal(w.node.broadcasts.length, 1);
+  });
   test(write + ' checks the seller delegation at the key', t =>
     exercise(t, create, ({ protocol, clock }) => { protocol.sessionDelegation.payload.expiresAt = T0 + 1; clock.advance(1); }, 'session_key_expired'));
 }
@@ -115,11 +142,12 @@ test('a fresh transfer to another address after a settled purchase signs once', 
   assert.deepEqual(w.node.broadcasts.map(tx => tx.content.to), [other]);
 });
 
-test('a fresh transfer to the settled payee checks the retained purchase deadline', async t => {
-  const { w, wallet, counts, transfer, payee } = await paidPurchase(t);
+test('a fresh transfer to the settled payee is refused', async t => {
+  const { w, wallet, counts, transfer, payee, purchase } = await paidPurchase(t);
+  purchase.expiresAt = iso(later);
   const request = transfer(payee), paidApproval = await authorize(wallet, request), before = counts.inSign;
   const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }));
-  assert.equal(answer.error?.code, 'payment_window_elapsed');
+  assert.equal(answer.error?.code, 'approval_scope_changed');
   assert.equal(counts.inSign, before);
   assert.deepEqual(w.effects(), []);
 });
