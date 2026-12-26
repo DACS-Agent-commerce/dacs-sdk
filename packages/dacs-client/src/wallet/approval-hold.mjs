@@ -2,10 +2,23 @@
 // writes nothing: the signer reservation keeps the durable approval request and id. Its states are `held` -> `taken` -> `ended`,
 // or `held` -> `ended`, kept in a module WeakMap, so a copied object is not a hold.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { OperationError } from '../client-errors.mjs';
 import { createHostStop } from '../host-stop.mjs';
+
+/** The buyer's text of a refusal by the purchase approval. */
+export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 
 const holds = new WeakMap();
 const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
+
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
+  const ms = Date.parse(value);
+  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) {
+    throw new OperationError('approval_unreadable', NOT_AUTHORIZED, undefined, { cause: value });
+  }
+  return ms;
+}
 
 /**
  * Reads `stopped()` once, synchronously. Returns when it answers false. Throws OperationError `writes_stopped` when it answers
