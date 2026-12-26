@@ -355,6 +355,8 @@ test('a full unsigned table reuses fully refilled idle entries', () => {
 test('a fully refilled entry keeps its active requests through table reuse', () => {
   const { places, ask, clock } = harness();
   const job = { jobId, stage: 'signed' };
+  // The purchase was idle before, so its entry must have left the cleanup's queue.
+  assert.ok(ask(job));
   const held = Array.from({ length: 3 }, () => places.take(job));
   assert.ok(held.every(Boolean));
   for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'signed' }));
@@ -365,25 +367,19 @@ test('a fully refilled entry keeps its active requests through table reuse', () 
   assert.ok(ask(job));
 });
 
-test('the reader keeps new and progressing bodies and evicts a stalled body immediately', async () => {
-  const { places, clock } = harness();
+test('a full reader takes every new body and ends the one without data for the longest time', async () => {
+  const { places } = harness();
   const streams = Array.from({ length: 258 }, () => new PassThrough());
   const read = (stream) => places.read(stream, { timeoutMs: 5000, maxBytes: 4 });
   const pending = streams.slice(0, 256).map(read);
-  const full = read(streams[256]);
-  assert.equal(streams[0].isPaused(), false);
-  assert.equal(streams[256].isPaused(), true);
-  await assert.rejects(full, { code: 'body_timeout', status: 408 });
-  clock.ms += 3000;
   streams[0].write('1');
-  const next = read(streams[257]);
-  assert.equal(streams[1].isPaused(), true);
-  assert.equal(streams[0].isPaused(), false);
-  await assert.rejects(pending[1], { code: 'body_timeout', status: 408 });
+  const next = [read(streams[256]), read(streams[257])];
+  for (const [n, paused] of [[0, false], [1, true], [2, true], [3, false], [256, false], [257, false]]) assert.equal(streams[n].isPaused(), paused, String(n));
+  for (const n of [1, 2]) await assert.rejects(pending[n], { code: 'body_timeout', status: 408 });
   streams[0].end('2');
-  for (const stream of streams.slice(2)) stream.end('2');
+  for (const stream of streams.slice(3)) stream.end('2');
   assert.equal((await pending[0]).toString(), '12');
-  for (const body of await Promise.all([...pending.slice(2), next])) assert.equal(body.toString(), '2');
+  for (const body of await Promise.all([...pending.slice(3), ...next])) assert.equal(body.toString(), '2');
 });
 
 test('late purchases check their own count before reading a recorded payment', (t) => {

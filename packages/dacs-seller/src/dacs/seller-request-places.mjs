@@ -217,7 +217,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     let total = 0;
     let done = false;
     const chunks = [];
-    const reader = { progress: now(), evict: () => pauseAndError(new SellerTransportError('body_timeout', 408)) };
+    const reader = { evict: () => pauseAndError(new SellerTransportError('body_timeout', 408)) };
     const cleanup = () => {
       reading.delete(reader);
       clearTimeout(timer);
@@ -247,7 +247,6 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
         return;
       }
       if (chunk.byteLength) {
-        reader.progress = now();
         reading.delete(reader);
         reading.add(reader);
         chunks.push(chunk);
@@ -261,12 +260,8 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     };
     const timer = setTimeout(() => pauseAndError(new SellerTransportError('body_timeout', 408)), timeoutMs);
     // Readers are ordered by the last byte received, or arrival for an empty
-    // body. Give each reader half a body deadline to make progress.
-    if (reading.size >= MAX_READING) {
-      const oldest = reading.values().next().value;
-      if (reader.progress - oldest.progress < timeoutMs / 2) return reader.evict();
-      oldest.evict();
-    }
+    // body. A full set ends the one that waited longest, never the new one.
+    if (reading.size >= MAX_READING) reading.values().next().value.evict();
     reading.add(reader);
     req.on('data', data);
     req.once('end', end);

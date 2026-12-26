@@ -43,7 +43,8 @@ The handler defaults to 120 general requests per minute and eight concurrent gen
 Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
 On a delegated host, each recognized purchase has its own request allowance. A buyer with a signed
 or paid order can still report a payment, ask about the order and retrieve its delivery after approval
-expires. The usual request and purchase checks apply.
+expires. The seller reads the bounded body and its own records to recognize the purchase. The usual
+request and purchase checks apply.
 
 The default limits are 64 KiB per body, 4 KiB per authentication header and five seconds per
 body read. Authenticated responses are capped at 512 KiB. Context starts are
