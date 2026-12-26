@@ -80,7 +80,8 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce
 
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
-  const signed = { ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } };
+  const copy = structuredClone(bundle);
+  const signed = { ...copy, presentation: { kind: 'per-claim', signatures: [{ ref: copy.presentedBy, signature: value }] } };
   const input = signingBytesFor(signed, 'IdentityBundle', isIdentityBundle);
   if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({

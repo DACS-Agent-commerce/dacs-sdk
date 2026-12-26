@@ -101,7 +101,10 @@ export function identityPresentationInput(bundle) {
   return input.value;
 }
 
-const presentedBundle = (bundle, value) => ({ ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } });
+const presentedBundle = (bundle, value) => {
+  const copy = structuredClone(bundle);
+  return { ...copy, presentation: { kind: 'per-claim', signatures: [{ ref: copy.presentedBy, signature: value }] } };
+};
 
 /**
  * The unsigned identity `bundle` at the canonical size attachIdentityPresentation gives it, with a placeholder where the

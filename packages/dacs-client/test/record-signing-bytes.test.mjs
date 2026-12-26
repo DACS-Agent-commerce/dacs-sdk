@@ -144,3 +144,19 @@ test('the buyer checks the exact domain and hash for each purchase record', (t) 
     assert.deepEqual(input.value.bytes, new TextEncoder().encode('dacs-evidence:v1:' + contentHash(payment)));
   }
 });
+
+test('attachIdentityPresentation reads presentedBy once from the caller object', (t) => {
+  observeVerification(t);
+  const input = { address, presentedAt: 1, sessionNonce: 'a'.repeat(64) };
+  const unsigned = buildUnsignedIdentityBundle(input);
+  let reads = 0;
+  const bundle = { ...unsigned.bundle };
+  Object.defineProperty(bundle, 'presentedBy', {
+    enumerable: true,
+    get() { return ++reads === 1 ? buyer : seller; },
+  });
+  const signed = attachIdentityPresentation({ bundle, bundleHash: unsigned.bundleHash }, value);
+  assert.equal(reads, 1);
+  assert.equal(signed.presentedBy, buyer);
+  assert.equal(signed.presentation.signatures[0].ref, buyer);
+});

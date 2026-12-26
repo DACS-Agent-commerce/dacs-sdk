@@ -166,7 +166,7 @@ async function section(name, produce) {
 
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
- * `deployment-record`, `approvals`, `payments-to-check` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
+ * `deployment-record`, `approvals`, `payments-to-check`, `domain-links` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
  * STATUS_ROW_LIMIT rows and an `... and <n> more` count. The `wallet` section is one line: `free`, `held` with the write that
  * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). A source over its bound shows
  * `incomplete{report_limit_exceeded}` and one that cannot be read `unreadable{<cause>}`, with no rows. It reads only: it creates no file, opens nothing for writing, takes no lock, makes no
