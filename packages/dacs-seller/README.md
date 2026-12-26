@@ -122,6 +122,11 @@ debits at most 50 DEM, network fee included, and no setting raises that ceiling.
 With `sellerApproval` in `policy` mode the seller approves by default at most
 24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
 hourly amounts. These amounts are not the receipt fee ceilings of step 7.
+With the defaults the seller starts at most 10 orders in a rolling hour, where it
+started 12 before. Each start holds two writes and 100 DEM. The seller now keeps
+three writes and 150 DEM free for orders that are already paid, so that their
+payment evidence, Deliverable and delivery evidence are not held up by new orders. An hourly limit below six writes, or below
+six times the DEM limit for one write, keeps nothing free.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
 wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
