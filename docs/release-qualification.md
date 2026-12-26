@@ -342,9 +342,10 @@ What the fixture run does not show:
   A failed run may have null fields. If the run stopped before writing a result, keep its
   `empty-directory-install.json` with the matching run ID and frozen bindings. A refusal with a reason counts
   as no approval in an earlier run. A refusal in the passing run stops production.
-- An earlier attempt can report neither paid write, even after payment approval or a complete readback.
-  A fee readback can report both writes first. The passing run must report both digests. A partial pair
-  or a differing digest is refused. The records contain no store path or count of requests.
+- An interrupted attempt can report neither paid write, either one or both. Each reported write needs
+  its own approval in that attempt or a strictly earlier one. A fee readback can report both writes first.
+  The selected pass and any paid-fee-unreadable record must include both digests. Every reported digest
+  must match the selected pass. The records contain no store path or count of requests.
 - Only the passing run and strictly earlier timestamped runs can supply decisions. The producer checks
   up to 257 entries under `approvals/` and refuses any other populated folder by name. The runner creates
   a run's approvals folder on the first request, so a run without requests can have no folder.

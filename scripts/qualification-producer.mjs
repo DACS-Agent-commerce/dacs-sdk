@@ -296,7 +296,7 @@ function checkPrevious(previous, kind, runId, record) {
     if (kind === RUN && previous[field] === null) continue;
     if (previous[field] !== record[field]) throw invalid(field);
   }
-  if (kind === INSTALL) return 0;
+  if (kind === INSTALL) return new Set();
   // Failure before the terminal driver output can leave either or both paid writes unreported.
   const seen = new Set();
   if (!Array.isArray(previous.evidence) || !previous.evidence.every(isPlainObject)) throw invalid("evidence");
@@ -309,7 +309,7 @@ function checkPrevious(previous, kind, runId, record) {
   for (const { name } of record.evidence) {
     if (!seen.has(name) && (kind === PAID_RUN || !PAID_WRITES.includes(name))) throw invalid("missing " + name);
   }
-  return PAID_WRITES.filter(name => seen.has(name)).length;
+  return seen;
 }
 
 async function readRunRecord(fs, directory, id, file) {
@@ -365,12 +365,9 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     const writes = checkPrevious(previous, kind, name, record);
     await readDecisions(fs, root, purchase, { id: name, earlier });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw approvalMismatch(name, "agreement-create jobId");
-    // A fee readback or the passing run can supply the first pair of paid writes.
-    if (!writes) continue;
-    if (writes !== PAID_WRITES.length) throw runMismatch(name, "incomplete paid writes");
     const approved = run => run && (run.id === name || run.earlier < earlier);
-    if (!approved(purchase.payment)) throw approvalMismatch(name, "missing earlier payment decision");
-    if (!approved(purchase.creation)) throw approvalMismatch(name, "missing earlier agreement-create decision");
+    if (writes.has("paid-write-payment") && !approved(purchase.payment)) throw approvalMismatch(name, "missing earlier payment decision");
+    if (writes.has("paid-write-agreement-create") && !approved(purchase.creation)) throw approvalMismatch(name, "missing earlier agreement-create decision");
   }
 }
 

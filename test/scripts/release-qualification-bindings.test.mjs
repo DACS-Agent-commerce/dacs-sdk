@@ -306,11 +306,11 @@ test("a client timeout without writes can follow a fee readback", async () => {
   assert.equal((await produce()).outcome, "created");
 });
 
-test("a signature cannot complete a partial paid readback", async () => {
-  const { log, stage, refuse } = await history("pay", "wait again", "pass");
+test("a signed readback can report one previously approved write", async () => {
+  const { log, stage, produce } = await history("pay", "wait again", "pass");
   log(1, "sign");
   stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
-  await refuse(runId(1) + ".*incomplete paid writes");
+  assert.equal((await produce()).outcome, "created");
 });
 
 test("a passing run needs both paid writes even without a runs directory", async () => {
@@ -320,11 +320,29 @@ test("a passing run needs both paid writes even without a runs directory", async
   await refuse(runId(0) + ".*paid-write-payment");
 });
 
-test("a readback after payment approval must report both writes together", async () => {
-  const { stage, refuse } = await history("unresolved payment", "unresolved again", "pass");
+test("a readback after payment approval can report creation alone", async () => {
+  const { stage, produce } = await history("unresolved payment", "unresolved again", "pass");
   stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
-  await refuse("jobId");
+  assert.equal((await produce()).outcome, "created");
 });
+
+for (const [write, approval, otherApproval] of [[paid[0], "create", "payment"], [paid[1], "payment", "create"]]) {
+  test(`an earlier ${write.name} needs only its own approval by that attempt`, async () => {
+    const { log, stage, produce } = await retrySet(1);
+    stage(0, "waiting", previous => { previous.evidence.push(write); });
+    log(0, approval);
+    log(1, otherApproval);
+    assert.equal((await produce()).outcome, "created");
+  });
+
+  test(`a later approval cannot authorize an earlier ${write.name}`, async () => {
+    const { log, stage, refuse } = await retrySet(1);
+    stage(0, "waiting", previous => { previous.evidence.push(write); });
+    log(0, otherApproval);
+    log(1, approval);
+    await refuse("approvals/" + runId(0) + " missing earlier " + write.name.slice("paid-write-".length) + " decision");
+  });
+}
 
 test("a passing readback needs the payment digest for an unresolved payment", async () => {
   const { set, record, refuse } = await history("unresolved payment", "unresolved again", "pass");
