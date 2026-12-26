@@ -43,7 +43,7 @@ function advancingChain(world) {
   const block = (number) => {
     const { response } = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
     const included = [...node.applied.values()].filter((transaction) => node.blockOf(transaction) === number).map(({ hash }) => hash);
-    return { ...response, number, content: { ...response.content, ordered_transactions: [...included, ...failedIn(number)] } };
+    return { ...response, number, hash: node.blockHash(number), content: { ...response.content, previousHash: node.blockHash(number - 1), ordered_transactions: [...included, ...failedIn(number)] } };
   };
   const previous = node.reply;
   node.reply = async (row) => {

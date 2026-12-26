@@ -964,7 +964,7 @@ test('doctor and live capacityReport agree on used and allotted at one clock acr
   const auth = source('dacs/seller-transport-auth.mjs');
   assert.match(auth, /\nexport function retainedReservationRead\(\{ nonceWindowMs, nowMs \}\)/);
   assert.match(auth, /const retainedReservationCount = \(time\) => \{\n\s+const \{ where, cutoff \} = retainedReservationRead\(\{ nonceWindowMs, nowMs: time \}\);/);
-  assert.equal(auth.split("state <> 'reserving'").length, 2, 'one copy of the retention rule');
+  assert.equal(auth.split('w.key < kit_reservations.key').length, 2, 'one copy of the retention rule');
   const admission = source('dacs/seller-admission-transaction.mjs');
   assert.match(admission, /\nexport const admissionCleanupRead = \(\) => /);
   assert.match(admission, /function cleanupPending\(\) \{\n\s+return db\.prepare\(`[^`]*WHERE \$\{admissionCleanupRead\(\)\}`\)/);

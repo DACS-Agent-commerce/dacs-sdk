@@ -98,7 +98,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * `keyed`, when given, is the host world's own option.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
-  afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined } = {}) {
+  deadlineSecAfterCommit, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -120,7 +120,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, newOrdersUntil, keyed });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, newOrdersUntil, keyed });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.

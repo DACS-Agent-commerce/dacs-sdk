@@ -113,6 +113,10 @@ import { SellerTransportError, createSellerTransportStore, sellerStoreInternals 
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
+import { watchUnpaidCommitments } from './devnet-demo/unpaid-commitment.mjs';
+import { expiredAgreement, sweepCommitments } from './devnet-demo/commitment-close.mjs';
+import { bindCommitmentExpiry } from './dacs/seller-durable-state.mjs';
+import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
 import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
 import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
@@ -417,7 +421,8 @@ export async function startSellerHost(options) {
     // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
     // the signed routes keep the binding.
     stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: sellerListingPin,
-      retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_SCOPES });
+      retainedJob: (jobId) => admissionRecord(jobId),
+      maxConcurrent: Math.min(Number.MAX_SAFE_INTEGER, SELLER_HTTP_MAX_SCOPES * Math.ceil(maxJobs / DEFAULT_SELLER_MAX_JOBS)) });
     const stages = await startup.step('stages', stagesOpening);
     const { binding } = stages;
     const generation = randomBytes(16).toString('hex');
@@ -447,8 +452,22 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
-    // The agent's own records of an order: the store reads them before an ended order gives its place back, and so does the host's reader.
-    const orderReaders = { retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
+    // Set once the admission records exist, below. No reader answers on it before.
+    let unpaid = null;
+    const commitmentEnded = (jobId) => {
+      const hash = productionPort && expiredAgreement(session.artifactJournal, jobId);
+      if (!hash) return false;
+      const order = agent.durableSessionOf(jobId);
+      return Boolean(order && order.agreementHash === hash && !order.commitment && !order.settlementBound
+        && !agent.holdsRecordedPayment(jobId));
+    };
+    const retainsUnfinishedWork = (target) => {
+      if ([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path) && commitmentEnded(target.jobId)) return false;
+      return agent.retainsUnfinishedWork(target);
+    };
+    // The agent's own records of an order, less a commitment proven absent or unpaid: the store reads them before an ended order gives
+    // its place back, and so does the host's reader.
+    const orderReaders = { retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId) && !unpaid?.ended(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId), retainsOrder: (jobId) => agent.stageOf(jobId) !== null };
     // A late report or an earlier seller can finish delivery without a wire answer. Keep the actual operation state for replay.
     const wireOperationView = (target) => {
@@ -461,8 +480,9 @@ export async function startSellerHost(options) {
     };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView, retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
-      ...orderReaders, keepsPurchase: orderReaders.retainsCommitmentWork, delegatedKeys: delegatedKey !== null });
+      wireOperationView, retainsUnfinishedWork, ...orderReaders,
+      // A proven unpaid order keeps its details: a payment included before the deadline can still be reported late.
+      keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
@@ -479,7 +499,7 @@ export async function startSellerHost(options) {
     const cleanupReads = cleanupReader === null ? artifact : boundedArtifactReads(cleanupReader, { signal: lease.signal, timeoutMs: TIMEOUTS.requestTimeout });
     // The host's own work beside its requests (provider work, payments that outlast their command, the sweep, readbacks), stopped once by stopHostWork.
     const contextWork = createContextWorkRegistry();
-    let sweeping = null;
+    let sweeping = null, checking = null;
     // Set as close() begins, before its first wait; the sweep stops then too.
     let closeCalled = false;
     let hostWorkStopped = null;
@@ -499,13 +519,17 @@ export async function startSellerHost(options) {
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
     });
+    if (productionPort) {
+      bindCommitmentWindow(session.artifactJournal, agent.durableSessionOf, now);
+      bindCommitmentExpiry(store.jobSlotReleased, commitmentEnded);
+    }
     // Runs once, from close() after the requests drained or from release(), and before the agent and the store close.
     const stopHostWork = () => hostWorkStopped ??= (async () => {
       // No provider step starts from here on. The lease's signal has aborted the underlying native work: a capability that
       // honours it stops early; one that does not keeps ownership until it finishes.
       contextWork.stop();
       // Provider work outlives its answer when the attempt's deadline sent it; its checkpoint persistence still writes to the stores.
-      await Promise.allSettled([sweeping, contextWork.drain()]);
+      await Promise.allSettled([sweeping, checking, contextWork.drain()]);
       await Promise.all([artifact.drain(), cleanupReads.drain()]);
     })();
     ownership.adopt('host-work', stopHostWork);
@@ -543,13 +567,22 @@ export async function startSellerHost(options) {
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
+    unpaid = productionPort && reconciliation.ready && contextSessionState === null
+      ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
+        profile: binding.profile, now, held: lock.held }) : null;
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
-      operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
+      operationState: ({ jobId, path }) => {
+        const operation = inspectWireOperation(journal, { jobId, seller: sellerClaim, path });
+        // A proven closed commitment has no work for an expired attempt.
+        if (path === DACS_SELLER_HTTP_PATHS.commitments && operation.state === 'pending'
+          && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
+        return operation.state;
+      },
       ...orderReaders });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
     const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: target => inspectWireOperation(journal, target), admissionTransaction: admission,
-      retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
+      retainsUnfinishedWork });
     reservations.addPreAccountingGate(closedBootstrapGate);
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
@@ -573,6 +606,11 @@ export async function startSellerHost(options) {
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
       && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
+    const checkCommitments = async (startupPass = false) => {
+      if (productionPort) await sweepCommitments(session.artifactJournal, unpaid, startupPass, lease.signal);
+    };
+    // Restore saved decisions locally. The first timed sweep starts the chain reads.
+    await startup.step('commitments', checkCommitments(true).catch(() => {}));
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
@@ -628,7 +666,7 @@ export async function startSellerHost(options) {
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const hostClosing = () => closeCalled || phases.phase() === 'closed';
-    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now, explicitResume, sessionRoutes,
+    const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now: () => performance.now(), explicitResume, sessionRoutes,
       delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
     const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
@@ -652,9 +690,20 @@ export async function startSellerHost(options) {
     finishOpenPayments();
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
-      sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
-        .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
+      sweeping ??= (async () => {
+        try { capacity.releaseTerminalAllocations(keepPaidJobOpen); } catch { /* the next tick tries again */ }
+        try { await admission.sweep({ startup: false }); } catch { /* the next tick tries again */ }
+        await custody?.sessions.sweep();
+      })().catch(() => {}).finally(() => { sweeping = null; });
+      // Local cleanup runs on every tick, including while a chain read is pending.
+      // An order that this pass proved ended gives its units back, and newly proven retirements go through the ordinary capacity check.
+      checking ??= Promise.all([sweeping, checkCommitments().then(() => {
+        if (!productionPort || lease.signal.aborted) return;
+        try { capacity.releaseTerminalAllocations(keepPaidJobOpen); }
+        finally { admission.fitsNewPurchase(); }
+      }).catch(() => {})]).finally(() => { checking = null; });
       finishOpenPayments();
+      return checking;
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first

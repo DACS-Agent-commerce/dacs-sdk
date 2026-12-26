@@ -536,3 +536,82 @@ test('a host over an existing store stays not ready while a nonce key names no a
   assert.equal(await readiness(), true, 'the journal and the store agree again');
   assert.equal(refusals().length, 1, 'the ready start after it adds no line');
 });
+
+const HOUR_MS = 3_600_000;
+const sweepJob = (w, jobId = JOB) => w.within(() => w.internals.retireSlotsWithin(w.f.now(), jobId));
+
+for (const cut of ['accounting', 'nonce']) {
+  test(`an expired charge cut at ${cut} stops counting with its retired job`, async t => {
+    const w = await purchase(t, { fillers: 1 });
+    await request(w, PATHS.proposals, cut);
+    assert.equal((await w.restart()).ready, true);
+    const files = fileBytes(w), rows = w.f.rows();
+    assert.deepEqual(labels(w, PATHS.proposals), [cut === 'nonce' ? 'no-attempt' : 'not-published']);
+    w.f.setTime(T0 + HOUR_MS);
+    sweepJob(w);
+    assert.equal(totals(w).used, 2);
+    w.control.state = id => id.jobId === JOB ? 'aborted-by-self' : null;
+    sweepJob(w);
+    assert.equal(w.store.jobSlotReleased(JOB), true);
+    assert.equal(totals(w).used, 1);
+    assert.equal((await w.restart()).ready, true);
+    sweepJob(w);
+    assert.equal(totals(w).used, 1);
+    assert.deepEqual(w.f.rows(), rows);
+    assert.deepEqual(fileBytes(w), files);
+  });
+}
+
+test('34 stops before publication leave the default job places available to the next buyer request', async t => {
+  const f = await accountingFixture(t, { leaveCapacityToTest: true });
+  function open() {
+    const store = f.store(), port = sellerStoreInternals(store);
+    const capacity = createPurchaseCapacity({ store, now: f.now, sessionState: port.sessionState });
+    const reconciler = createAccountingReconciler({ store, capacity, journal: f.journal, inspectOperation: target => inspectWireOperation(f.journal, target) });
+    return { port, capacity, reconciler };
+  }
+  let w = open();
+  for (let i = 0; i < 34; i++) {
+    const jobId = generateCanonicalJobId({ timestamp: f.now(), entropy: Buffer.alloc(10, i) });
+    const payload = f.payload({ jobId, path: PATHS.context });
+    const input = f.args(payload);
+    input.checked.reserve = async () => { throw cutError; };
+    await assert.rejects(f.reserve(input), cutError);
+    f.setTime(f.now() + HOUR_MS);
+    const record = { jobId, state: 'aborted', compensation: { proof: 'no-effect' }, cleanup: { releasePending: false } };
+    f.db.prepare('INSERT INTO kit_context_admissions VALUES (?, ?, ?, ?, 1, ?)').run(jobId, payload.buyer, f.now() - HOUR_MS, record.state, JSON.stringify(record));
+    f.db.prepare('UPDATE kit_job_owners SET closed = 1 WHERE job = ?').run(jobId);
+    w.port.transaction(() => w.port.retireSlotsWithin(f.now()));
+    assert.equal(w.capacity.capacityReport().used, 1);
+    f.reopen();
+    w = open();
+    assert.equal((await w.reconciler.reconcileStartup()).ready, true);
+    w.port.transaction(() => w.port.retireSlotsWithin(f.now()));
+    assert.equal(w.capacity.capacityReport().used, 0);
+    assert.equal(f.store().jobSlotReleased(jobId), true);
+  }
+  assert.equal(f.rows().length, 34);
+  assert.equal((await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state, 'new');
+});
+
+test('missing or changed journal evidence and charges with attempts remain counted', async t => {
+  for (const cut of ['missing-key', 'missing-result', 'changed', 'new', 'recover']) {
+    const w = await purchase(t, { fillers: 0 });
+    const attempted = ['new', 'recover'].includes(cut);
+    await request(w, PATHS.proposals, attempted ? 'attempt' : 'nonce');
+    if (cut === 'recover') {
+      w.f.setTime(T0 + PAST_LEASE_MS);
+      await request(w, PATHS.proposals, 'attempt');
+    }
+    assert.equal((await w.restart()).ready, true);
+    if (cut === 'missing-key') rmSync(join(w.f.journalDir, nonceFiles(w)[0]));
+    if (cut === 'missing-result') w.f.db.prepare('DELETE FROM kit_reservation_results').run();
+    if (cut === 'changed') await request(w, PATHS.proposals);
+    if (cut === 'recover') assert.deepEqual(labels(w, PATHS.proposals), ['attempt-unresolved', 'recover/1']);
+    w.control.state = () => 'aborted-by-self';
+    w.f.setTime(T0 + HOUR_MS);
+    sweepJob(w);
+    assert.equal(w.store.jobSlotReleased(JOB), false, cut);
+    assert.equal(totals(w).used, w.f.rows().length, cut);
+  }
+});

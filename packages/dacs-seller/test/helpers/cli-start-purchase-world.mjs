@@ -141,13 +141,15 @@ function agreementRecord(agreement, binding, blockNumber) {
 
 // The buyer's transfers, each answered on `node` by its hash and its own block. `include` resolves the transfer's hash.
 function transferReads(node) {
-  const transfers = new Map(), blocks = new Map(), answerOthers = node.intercept;
+  const transfers = new Map(), blocks = new Map(), answerOthers = node.intercept, otherHashes = node.blockHash;
+  // The node's other blocks and these name each other's hashes.
+  node.blockHash = (number) => (blocks.has(number) ? sha256Hex(`TEST-payment-block:${number}`) : otherHashes(number));
   const answer = (row) => {
     const { message, data } = row.body?.params?.[0] ?? {};
     if (message === 'getBlockByNumber' && blocks.has(data?.blockNumber)) {
       const block = blocks.get(data.blockNumber);
-      return jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
-        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+      return jsonResponse(ok({ number: block.number, status: 'confirmed', hash: node.blockHash(block.number),
+        content: { timestamp: block.includedAt / 1000, previousHash: node.blockHash(block.number - 1), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
