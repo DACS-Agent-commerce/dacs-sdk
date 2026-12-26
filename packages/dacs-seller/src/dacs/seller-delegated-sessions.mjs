@@ -10,7 +10,7 @@
 // refusal is an unsigned SellerTransportError that leaves the buyer nothing to keep. Nothing here writes HTTP or signs by itself.
 import { randomBytes } from 'node:crypto';
 import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { addressForClaim } from './demos-claims.mjs';
 import { purchaseSupport, verifyComponent } from './listing.mjs';
@@ -18,6 +18,7 @@ import { listingPin } from './purchase-protocol.mjs';
 import { bundleAuthentic, scopeTermsProblem } from './seller-context-route.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
+import { createJobLook } from './seller-request-places.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
 
@@ -135,7 +136,7 @@ function refusalBinding(path, requestBytes) {
  * The delegated session routes over the host's Listing, wire context, session store (`sellerSessionStore(internals)`), custody
  * handle, public `sessions`, host lease, Listing-pinned `publicEndpoint`, seller clock `now`, context challenge route `context`
  * (its `challengeOnWire`) and capability store (`sellerCapabilityStore(internals)`). Returns the frozen
- * `{ handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
+ * `{ jobOf, handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
  * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID. The identity step mints
  * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
@@ -398,6 +399,7 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return reserveRoute(route, (row) => resumeIdentity(route, row, bound));
   };
 
-  return Object.freeze({ handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
+  const jobOf = createJobLook({ db: internals.db, now }, DACS_SELLER_SESSION_PATHS);
+  return Object.freeze({ jobOf, handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
     [SESSION_IDENTITY_PATH]: guarded(handleIdentity) }) });
 }
