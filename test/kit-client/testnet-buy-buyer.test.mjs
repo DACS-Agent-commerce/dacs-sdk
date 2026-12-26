@@ -1090,3 +1090,52 @@ test('a state directory with a tableless or empty purchase database opens for a 
   }
   await assert.rejects(openBuyerState({ stateDir: tablelessDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), withCode('retained_purchase_not_singular'));
 });
+
+test('resume initializes purchase schema after zero or any partial subset of schema statements and refuses unknown, non-prefix or corrupt stores', async (t) => {
+  const { PURCHASE_STATE_SCHEMA } = await import('@kynesyslabs/dacs-client');
+  const statements = PURCHASE_STATE_SCHEMA.split(';').map((s) => s.trim()).filter(Boolean);
+  assert.equal(statements.length, 12);
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  for (let count = 0; count <= statements.length; count += 1) {
+    const dir = await stateRoot(t);
+    await openPurchasePolicy({ stateDir: dir, mode: 'buy', policy });
+    await fs.writeFile(join(dir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+    const db = new DatabaseSync(join(dir, 'purchases.sqlite'));
+    for (let i = 0; i < count; i += 1) db.exec(`${statements[i]};`);
+    db.close();
+    const state = await openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+    try {
+      assert.equal(state.emptyPurchase, true, `prefix ${count} opens as empty`);
+      const tables = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
+      for (const required of ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates', 'wallet_nonce_consumptions']) {
+        assert.ok(tables.includes(required), `prefix ${count} created ${required}`);
+      }
+      const indexes = state.db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'index' AND name NOT LIKE 'sqlite_%'").all().map((row) => row.name);
+      assert.equal(indexes.length, 5, `prefix ${count} created all schema indexes`);
+    } finally {
+      state.close();
+    }
+  }
+
+  // Unknown table is never treated as empty.
+  const unknownDir = await stateRoot(t);
+  await fs.writeFile(join(unknownDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const unknownDb = new DatabaseSync(join(unknownDir, 'purchases.sqlite'));
+  unknownDb.exec('CREATE TABLE foreign_table (id TEXT PRIMARY KEY);');
+  unknownDb.close();
+  await assert.rejects(openBuyerState({ stateDir: unknownDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  // Dependent table without operations is never treated as empty.
+  const nonPrefixDir = await stateRoot(t);
+  await fs.writeFile(join(nonPrefixDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  const nonPrefixDb = new DatabaseSync(join(nonPrefixDir, 'purchases.sqlite'));
+  nonPrefixDb.exec('CREATE TABLE write_coordinates (operation_id TEXT PRIMARY KEY);');
+  nonPrefixDb.close();
+  await assert.rejects(openBuyerState({ stateDir: nonPrefixDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }), /no such table: operations/);
+
+  // Corrupt store is never treated as empty.
+  const corruptDir = await stateRoot(t);
+  await fs.writeFile(join(corruptDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  await fs.writeFile(join(corruptDir, 'purchases.sqlite'), 'not a sqlite database');
+  await assert.rejects(openBuyerState({ stateDir: corruptDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }));
+});

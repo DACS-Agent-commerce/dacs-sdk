@@ -24,6 +24,7 @@ import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durabl
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { checkSqlitePurchaseDatabase, stampSqlitePurchaseDatabase } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
+import { classifyPurchaseStoreEmptiness } from './empty-store.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -116,38 +117,34 @@ export function soleRetainedPurchase({ db, ops }) {
  * for another network's database (on `buy` as the cause of `state_dir_invalid`), the profile's own refusal when its scope may not
  * write, or the file system's error when the `buy` secret cannot be created.
  */
-// Classifies a purchase database as having no tables, zero operations rows, or existing rows.
-function purchaseDbEmptiness(db) {
-  const tables = db.prepare("SELECT name FROM main.sqlite_schema WHERE type = 'table'").all().map((row) => row.name);
-  if (tables.length === 0) return 'no-tables';
-  if (!tables.includes('operations')) return 'non-empty';
-  return db.prepare('SELECT 1 FROM operations LIMIT 1').get() === undefined ? 'no-operations' : 'non-empty';
-}
-
 export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
   if (mode !== 'buy' && mode !== 'resume' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy, resume or readback');
   if (mode === 'buy' || mode === 'resume') assertRigWrite();
   const handoffSecret = mode === 'buy' ? await createHandoffSecret(fsOps, stateDir) : await readHandoffSecret(fsOps, stateDir);
   const db = openDatabase(stateDir, mode);
   try {
-    const store = createSqlitePurchaseStore();
-    const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
     if (mode === 'resume') {
-      const emptiness = purchaseDbEmptiness(db);
-      if (emptiness === 'no-tables') {
+      const emptiness = classifyPurchaseStoreEmptiness(db);
+      if (emptiness !== 'non-empty') {
         stampSqlitePurchaseDatabase(db);
         checkSqlitePurchaseDatabase(db);
         db.exec(PURCHASE_STATE_SCHEMA);
       } else {
         checkSqlitePurchaseDatabase(db);
       }
+      const store = createSqlitePurchaseStore();
+      const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
       if (emptiness !== 'non-empty') {
         return { db, store, ops, policy: validatedPolicy, handoffSecret, emptyPurchase: true, close: () => { if (db.isOpen) db.close(); } };
       }
-    } else if (mode === 'readback') {
-      checkSqlitePurchaseDatabase(db);
+      const { operationId, token } = soleRetainedPurchase({ db, ops });
+      if (ops.getByHandoff(operationId, token)?.id !== operationId) throw refusal('handoff_secret_invalid', 'the handoff secret does not authenticate the retained purchase');
+      return { db, store, ops, policy: validatedPolicy, handoffSecret, close: () => { if (db.isOpen) db.close(); } };
     }
-    if (mode === 'readback' || mode === 'resume') {
+    const store = createSqlitePurchaseStore();
+    const ops = createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs: validatedPolicy.handoffTtlMs, now });
+    if (mode === 'readback') {
+      checkSqlitePurchaseDatabase(db);
       const { operationId, token } = soleRetainedPurchase({ db, ops });
       if (ops.getByHandoff(operationId, token)?.id !== operationId) throw refusal('handoff_secret_invalid', 'the handoff secret does not authenticate the retained purchase');
     }
