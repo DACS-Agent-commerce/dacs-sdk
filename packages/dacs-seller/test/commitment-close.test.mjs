@@ -266,6 +266,27 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
   assert.equal(calls, before);
 });
 
+test('a closing mark alone stops recovery and reports no further send inside the time window', async () => {
+  const { key, hash, tx, intent } = order('01J8N4YV7YVYQ4DB7M8T000001');
+  const { metadata } = tx.content.data[1];
+  Object.assign(metadata.artifactBinding, { authority: 'fixture', logicalAddress: metadata.logicalAddress });
+  let locks = 0;
+  const journal = {
+    get: async name => name === key ? { commitmentClose: { hash, nonce: 1 } } : null,
+    withWalletLock: async (name, work) => { locks++; await work(); },
+    put: assert.fail,
+  };
+  bindCommitmentWindow(journal, () => ({ agreementHash: intent.input.artifact.agreementHash,
+    agreement: { terms: { deadline: 100_000 } } }), () => 1);
+  const recovery = createRetainedCreateRecovery({ journal, claim, keyFor: () => key,
+    sourceCapability: { demoArtifactPublication: { authority: 'fixture' } }, projectionAuthentic: () => true,
+    stopped: () => false, now: () => 1, qualify: assert.fail, signRpc: assert.fail, runCreate: assert.fail });
+  const pending = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
+  assert.match(await recovery.waitsFor(hash, pending, tx), /its bytes are not sent again/);
+  await recovery.resendIfEligible(hash, tx, pending, { resend: true, authorizeResend: assert.fail });
+  assert.equal(locks, 1);
+});
+
 test('a read without a host window leaves a pending commitment with readback', async () => {
   const { hash, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
   const journal = { get: async () => null };

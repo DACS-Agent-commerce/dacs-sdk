@@ -122,8 +122,7 @@ debits at most 50 DEM, network fee included, and no setting raises that ceiling.
 In `policy` mode the default rolling hour allows 24 writes and 1,200 DEM
 before payment and another 24 writes and 1,200 DEM after payment, up to
 48 writes and 2,400 DEM combined. The shipped seller admits up to twelve
-starts per rolling hour, five per buyer. Two Vet writes per start can fill
-the before-payment hour and delay commitments. See [Seller approval](#seller-approval)
+starts per rolling hour, five per buyer. See [Seller approval](#seller-approval)
 for configured limits. Step 7 sets separate receipt fee ceilings.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`

@@ -116,8 +116,7 @@ On the testnet the policy allows six writes per job and up to 50 DEM per write.
 Each rolling hour allows 24 writes and 1,200 DEM before payment and another
 24 writes and 1,200 DEM after payment by default. The shipped seller admits
 up to twelve starts per rolling hour, five per buyer, without reserving Vet
-writes. Two Vets per start can use all 24 before-payment writes, leaving
-commitments waiting for room.
+writes.
 
 Hosts that use `createSellerContextAdmission` reserve two writes per start
 at the fee cap (100 DEM by default). When `maxWritesPerHour` is omitted,

@@ -157,7 +157,8 @@ const DELEGATED_KEY_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_keys (
     generation INTEGER NOT NULL CHECK (generation >= 0), expiresAt INTEGER NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1));
   CREATE TABLE IF NOT EXISTS seller_delegated_retirement_reports (jobId TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL);`;
 // Admission counts accepted starts across restarts, up to five per buyer and twelve overall per rolling hour.
-// The default wallet policy reserves three of its 24 writes for paid work, leaving room for ten two-Vet starts.
+// With an explicit policy limit, new work before payment leaves three writes when the hourly count is at least six
+// and three fee caps when the hourly amount covers at least six capped writes.
 const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 });
 /** The store's default window for a buyer's nonces, in milliseconds. */
 export const DEFAULT_NONCE_WINDOW_MS = 60_000;
