@@ -260,12 +260,21 @@ async function runEntries(fs, directory, id, label, limit) {
   catch (cause) { throw historyMismatch(id, `unreadable ${label} directory`, cause); }
 }
 
+function emptyFolder(path, missing) {
+  return refusal("result_binding_mismatch", `Cannot verify jobId for ${path} (${missing}). ` +
+    "Remove this empty folder only when no qualification command or producer is running and the attempt stopped before its first file here.");
+}
+
 async function readDecisions(fs, root, purchase, run) {
   const directory = join(root, run.id);
   const names = await runEntries(fs, directory, run.id, "approvals/" + run.id, APPROVAL_DECISION_LIMIT);
   if (!names) return;
   purchase.read.add(run.id);
-  if (!names.length) throw approvalMismatch(run.id, "missing decisions in approvals directory");
+  if (!names.length) throw emptyFolder("approvals/" + run.id, "missing decisions in approvals directory");
+  if (names.some(name => name.startsWith(".staging-"))) {
+    throw refusal("result_binding_mismatch", `approvals/${run.id} contains a staging file. ` +
+      "Remove leftover staging files only when no qualification command or producer is running.");
+  }
   if (names.length > APPROVAL_DECISION_LIMIT) throw approvalMismatch(run.id, `too many decisions, limit ${APPROVAL_DECISION_LIMIT}`);
   for (let seq = 1; seq <= names.length; seq++) {
     const file = `decision-${seq}.json`;
@@ -327,6 +336,7 @@ async function readRun(fs, directory, id, earlier, record) {
   if (kinds.length > 1) throw runMismatch(id, "multiple run records, limit 1");
   const kind = kinds[0] ?? INSTALL;
   const file = kind + ".json";
+  if (earlier && !files.length) throw emptyFolder("runs/" + id, "missing run record and " + file);
   if (earlier && !files.includes(file)) throw runMismatch(id, "missing run record and " + file);
   let previous;
   for (const entry of files) {
