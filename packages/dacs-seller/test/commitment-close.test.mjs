@@ -111,7 +111,7 @@ function shop(stopAt = 0, sent = false) {
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
-    return () => sweepCommitments(artifactJournal);
+    return (startup = false) => sweepCommitments(artifactJournal, undefined, startup);
   }
   const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
   async function completeNext(artifactKind = kind) {
@@ -609,7 +609,7 @@ test('inclusion of the retained transaction withdraws a saved approval end throu
   for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
   await sweep();
   assert.equal(s.ended(), undefined);
-  await s.open()();
+  await s.open()(true);
   assert.equal(s.ended(), undefined);
   assert.equal(s.released(), false);
 });
@@ -629,4 +629,33 @@ test('a busy review preserves a confirmed end until the wallet records inclusion
   s.artifacts.get(wallet).included = true;
   await sweep();
   assert.equal(s.ended(), undefined);
+});
+
+test('the saved approval end survives readback of another write at the same number and startup', async () => {
+  const s = shop(), { key, transfer, intent, tx } = s.first, sweep = s.open();
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  const saved = s.artifacts.get(key).commitmentClose;
+  assert.equal(saved.resolved, true);
+  assert.equal(saved.neverRuns, true);
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  const next = order('01J8N4YV7YVYQ4DB7M8T000002');
+  assert.equal(next.tx.content.nonce, tx.content.nonce);
+  assert.notEqual(next.hash, tx.hash);
+  s.node.number = next.tx.content.nonce;
+  s.source.set(lane, { hash: next.hash, signedTransaction: next.tx, stage: 'observed' });
+  s.source.set(transfer, { ...s.source.get(transfer), stage: 'failed',
+    failure: { supersededByHash: next.hash, blockNumber: 101 } });
+  const calls = s.node.calls.length;
+  await sweep();
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  const restart = s.open();
+  assert.equal(s.ended(), undefined);
+  await restart(true);
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  assert.deepEqual(s.artifacts.get(key).commitmentClose, saved);
+  assert.equal(s.source.get(lane).hash, next.hash);
+  assert.equal(s.node.calls.length, calls);
+  assert.equal(s.released(), false);
 });
