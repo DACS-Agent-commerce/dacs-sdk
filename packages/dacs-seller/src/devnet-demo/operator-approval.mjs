@@ -986,13 +986,13 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
     if(closeSignal.aborted)throw stoppedClosingError();
-    let accepted,decidedAt;
+    let accepted,answerAge=0;
     if(authorize){
       // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
       const operation=currentCreateOperation();
       const answer=await new Promise((done,fail)=>{
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
-        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}),at=>{decidedAt=at;})).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
+        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}),age=>{answerAge=age;})).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
       if(answer===STOPPED||closeSignal.aborted)throw stoppedClosingError();
       accepted=answer===true;
@@ -1008,7 +1008,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(closeSignal.aborted)throw stoppedClosingError();
     accepted&&=JSON.stringify(request)===requestBytes;
     // The operator's answer precedes both the ledger lock and any policy recheck.
-    if(accepted)decisions.set(request,decisionWindow(clock,decidedAt??clock(),()=>serializedPolicy(evidencePath,async()=>{
+    if(accepted)decisions.set(request,decisionWindow(clock,clock()-answerAge,()=>serializedPolicy(evidencePath,async()=>{
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,
         totalOs:declared.toString(),decision:'rejected',reason:'approval-expired',recordedAt:clock()});
     })));

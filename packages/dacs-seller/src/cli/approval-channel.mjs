@@ -80,7 +80,8 @@ export async function openApprovalChannel({ dataDirectory, signal, clock = SYSTE
     const decision = read.state === 'ok' && read.bytes.length <= APPROVAL_SUMMARY_MAX_BYTES ? parseDecision(read.bytes) : null;
     if (decision?.approvalId !== ask.approvalId || decision.approvalHash !== ask.approvalHash || !(clock.wall() < decision.expiresAt)) return;
     if (asks.get(ask.approvalId) === ask && stillLive(ask)) settle(ask, () => {
-      if (decision.decision === 'approve') ask.onApproval?.(Math.min(decision.decidedAt, clock.wall()));
+      // The answer's age, not its time: the approver's hour runs on its own clock.
+      if (decision.decision === 'approve') ask.onApproval?.(Math.max(0, clock.wall() - decision.decidedAt));
       ask.resolve(decision.decision === 'approve');
     });
   };
