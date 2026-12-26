@@ -111,7 +111,7 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
     return assertApprovedCreate(approvals, row, tx);
   }
   trackCommitments({ session, claim: signer.claim, chain, stateLock, withheldReopen, approve, authenticate });
-  const neverSigned = createNeverSignedProof({ journal: session.transport.journal, pins: session.transport.pins, address: session.address, stateLock, chain });
+  const neverSigned = createNeverSignedProof({ journal: session.transport.journal, artifactJournal: session.artifactJournal, pins: session.transport.pins, address: session.address, stateLock, chain });
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included) => approve.reconcile(included, neverSigned) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,

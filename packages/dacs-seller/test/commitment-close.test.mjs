@@ -5,6 +5,7 @@ import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { bindCommitmentWindow, commitmentKey, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
 import { expiredAgreement, trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { findHeldWrite } from '../src/devnet-demo/wallet-lane-hold.mjs';
 
 const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: 'a'.repeat(64) };
@@ -171,4 +172,35 @@ test('a dispatch that may have left stays with readback and has no closing mark'
   assert.equal(s.artifacts.get(s.first.key).commitmentClose, undefined);
   assert.deepEqual(s.saved, []);
   assert.equal(s.released(), false);
+});
+
+test('a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
+  const { entry, key, intent, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
+  const line = { operationId: key, walletAsked: true, referenceBlock: 99,
+    request: { content: { wallet: address, nonce: 1, artifactKind: kind, exactCreate: JSON.stringify(tx.content.data[1]) } } };
+  const path = import.meta.filename, stateLock = { held: () => true, path };
+  const journal = { entries: async () => [entry('signed'), entry('confirm-started'), entry('confirm-unknown')] };
+  const artifactJournal = { get: async (name) => { assert.equal(name, key); return intent; } };
+  let head = 110, calls = 0;
+  const chain = { source: {
+    observeIdentity: async () => pins.chainIdentity, currentLocal: () => ({ connectionId: 'one' }),
+    fetchImpl: async (url, options) => {
+      calls++;
+      const { message, data } = JSON.parse(options.body).params[0];
+      if (message === 'getAddressNonce') return json(ok(0));
+      if (message === 'getLastBlockNumber') return json(ok(head));
+      if (message === 'getNetworkInfo') return json(ok({ forks: { referenceBlockRoom10: { activated: true } } }));
+      assert.equal(message, 'getBlockByNumber');
+      return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: [] } }));
+    },
+  } };
+  const prove = createNeverSignedProof({ journal, artifactJournal, pins, address, stateLock, chain });
+  line.closingBlock = (await prove(line, path, [])).closingBlock;
+  assert.equal(line.closingBlock?.number, 110);
+  head = 126;
+  assert.equal((await prove(line, path, [])).reason, 'never-executed');
+  intent.commitmentClose = { hash: tx.hash, nonce: 1 };
+  const before = calls;
+  assert.equal((await prove(line, path, [])).reason, 'wallet-asked');
+  assert.equal(calls, before);
 });

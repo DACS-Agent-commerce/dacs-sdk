@@ -25,6 +25,7 @@ import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dac
 import { signatureDomainFromNetworkInfo } from '../dacs/signature-domain.mjs';
 import { verifyTransactionSignature } from '../dacs/transaction-signature.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
+import { commitmentKey } from './commitment-window.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
 import { signLineOfThisProcess } from './wallet-asks.mjs';
 
@@ -245,7 +246,7 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
  * proof is missing) or `number-used` (the transaction that used the number is not proven).
  * It reads only, ends nothing by a clock and never rejects.
  */
-export function createNeverSignedProof({ journal, pins, address, stateLock, chain = null }) {
+export function createNeverSignedProof({ journal, artifactJournal, pins, address, stateLock, chain = null }) {
   const lane = nativeWalletLaneKey(pins, address);
   const lockCovers = (ledgerPath) => {
     try { return stateLock.held() === true && dirname(realpathSync(ledgerPath)) === dirname(stateLock.path); } catch { return false; }
@@ -255,21 +256,27 @@ export function createNeverSignedProof({ journal, pins, address, stateLock, chai
     if (!lockCovers(ledgerPath)) return 'seller-lock-not-held';
     if (line.operationId === null || line.request.content.wallet !== address) return 'operation-unnamed';
     if (line.walletAsked && chain === null) return 'wallet-asked';
-    let own, signedBlocks, beside = null;
+    let own, signedBlocks, commitment, beside = null;
     try {
       // One read of the journal, so the operation and the numbers are judged on the same rows.
       const rows = await journal.entries(), { nonce } = line.request.content;
       if (line.walletAsked) beside = openBeside({ line, rows: ledgerRows, evidenceSigned: signedByEvidenceSigner(rows, { address, nonce }), address });
       const records = await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId });
-      // A retained commitment has a known hash and its own close under the wallet lock.
-      const commitment = line.request.content.artifactKind === 'FinalityCommitmentRecord';
-      own = records.length > 0 && (commitment || !(line.walletAsked && onlyConfirmed(records, line)));
+      own = records.length > 0 && !(line.walletAsked && onlyConfirmed(records, line));
+      if (!own && records.length && line.request.content.artifactKind === 'FinalityCommitmentRecord') {
+        commitment = commitmentKey(signedContent(records.find((record) => record.state === 'signed')));
+        own = Boolean((await artifactJournal.get(commitment))?.commitmentClose);
+      }
       signedBlocks = signedAtNumber(rows, { lane, address, nonce });
     } catch { return 'history-unreadable'; }
     // A signature that was sent is the readback's to decide, by its own bytes. Another operation's signature at the number may still run, so
     // it holds a line that was never asked, which nothing else proves; the proof of an asked line covers every transaction at the number.
     if (own || (!line.walletAsked && signedBlocks.length > 0)) return { reason: line.walletAsked ? 'wallet-asked' : 'signature-recorded', says: own ? OWN_SAVED : OTHER_SAVED };
     const end = line.walletAsked ? await askedLineEnd({ line, signedBlocks, beside, chain, pins, address }) : null;
+    if (commitment && end?.outcome) {
+      try { if ((await artifactJournal.get(commitment))?.commitmentClose) return 'wallet-asked'; }
+      catch { return 'history-unreadable'; }
+    }
     return lockCovers(ledgerPath) ? end : 'seller-lock-not-held';
   };
 }
