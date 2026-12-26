@@ -202,16 +202,21 @@ const runStamp = id => /^run-(\d{8}T\d{6}Z)-[a-f0-9]{8}$/.exec(id)?.[1];
 const MAX_RUNS = 256;
 const DECISION_BYTES = 262_656;
 
-async function directoryExists(fs, path) {
+async function directoryExists(fs, path, id, label) {
   let stat;
   try { stat = await fs.lstat(path); }
-  catch (error) { if (error.code === "ENOENT") return false; throw error; }
-  if (!stat.isDirectory()) throw mismatch("jobId");
+  catch (cause) {
+    if (cause.code === "ENOENT") return false;
+    throw historyMismatch(id, `unreadable ${label} directory`, cause);
+  }
+  if (!stat.isDirectory()) throw historyMismatch(id, `expected ${label} directory`);
   return true;
 }
 
 const RUN = "two-process-run";
 const historyMismatch = (runId, field, cause) => mismatch(`jobId (${runId} ${field})`, cause);
+const approvalMismatch = (id, field, cause) => historyMismatch("approvals/" + id, field, cause);
+const runMismatch = (id, field, cause) => historyMismatch("runs/" + id, field, cause);
 
 function hasKeys(value, keys) {
   return isPlainObject(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -220,7 +225,7 @@ function hasKeys(value, keys) {
 // Check every logged request, including the signatures and payment of a resumed purchase.
 function checkDecision(entry, purchase, run) {
   const { request, kind, decision, reason, mode, at } = entry;
-  const invalid = field => historyMismatch(run.id, `decision-${entry.seq}.json ${field}`);
+  const invalid = field => approvalMismatch(run.id, `decision-${entry.seq}.json ${field}`);
   if (!hasKeys(entry, ["seq", "at", "mode", "decision", "reason", "kind", "requestSha256", "request"]) ||
       !["manual", "policy"].includes(mode) || !Number.isSafeInteger(at) || !isText(request?.address) ||
       entry.requestSha256 !== sha256Hex(canonicalize(request))) throw invalid("invalid request or decision metadata");
@@ -249,18 +254,18 @@ function checkDecision(entry, purchase, run) {
 }
 
 async function runEntries(fs, directory, id, label, limit) {
-  try {
-    if (await directoryExists(fs, directory)) return await fs.readdir(directory, limit);
-  } catch (cause) { throw historyMismatch(id, "unreadable " + label + " directory", cause); }
+  if (!await directoryExists(fs, directory, id, label)) return;
+  try { return await fs.readdir(directory, limit); }
+  catch (cause) { throw historyMismatch(id, `unreadable ${label} directory`, cause); }
 }
 
 async function readDecisions(fs, root, purchase, run) {
   const directory = join(root, run.id);
-  const names = await runEntries(fs, directory, run.id, "approvals", APPROVAL_DECISION_LIMIT);
+  const names = await runEntries(fs, directory, run.id, "approvals/" + run.id, APPROVAL_DECISION_LIMIT);
   if (!names) return false;
   purchase.read.add(run.id);
-  if (!names.length) throw historyMismatch(run.id, "missing decisions in approvals directory");
-  if (names.length > APPROVAL_DECISION_LIMIT) throw historyMismatch(run.id, "too many decisions");
+  if (!names.length) throw approvalMismatch(run.id, "missing decisions in approvals directory");
+  if (names.length > APPROVAL_DECISION_LIMIT) throw approvalMismatch(run.id, `too many decisions, limit ${APPROVAL_DECISION_LIMIT}`);
   let accepted = false;
   for (let seq = 1; seq <= names.length; seq++) {
     const file = `decision-${seq}.json`;
@@ -268,8 +273,8 @@ async function readDecisions(fs, root, purchase, run) {
     try {
       bytes = await readNoFollowEvidence(fs, join(directory, file), DECISION_BYTES);
       entry = admitRawJson(bytes, { maxBytes: DECISION_BYTES });
-    } catch (cause) { throw historyMismatch(run.id, "missing or unreadable " + file, cause); }
-    if (entry?.seq !== seq || !bytes.equals(Buffer.from(canonicalize(entry)))) throw historyMismatch(run.id, file);
+    } catch (cause) { throw approvalMismatch(run.id, `missing or unreadable ${file}, limit ${DECISION_BYTES} bytes`, cause); }
+    if (entry?.seq !== seq || !bytes.equals(Buffer.from(canonicalize(entry)))) throw approvalMismatch(run.id, file);
     checkDecision(entry, purchase, run);
     if (entry.decision === "accept") accepted = true;
   }
@@ -277,7 +282,7 @@ async function readDecisions(fs, root, purchase, run) {
 }
 
 function checkPrevious(previous, kind, runId, record) {
-  const invalid = field => historyMismatch(runId, field);
+  const invalid = field => runMismatch(runId, field);
   const status = kind === INSTALL ? "passed" : kind === PAID_RUN ? "paid-fee-unreadable" : "failed";
   if (previous.kind !== kind) throw invalid("kind");
   if (previous.id !== kind + ":" + runId) throw invalid("id");
@@ -310,59 +315,60 @@ function checkPrevious(previous, kind, runId, record) {
 }
 
 async function readPrevious(fs, directory, id) {
-  const files = await runEntries(fs, directory, id, "run", MAX_RUNS);
-  if (!files) throw historyMismatch(id, "missing run directory");
-  if (files.length > MAX_RUNS) throw historyMismatch(id, "too many run entries");
+  const files = await runEntries(fs, directory, id, "runs/" + id, MAX_RUNS);
+  if (!files) throw runMismatch(id, "missing run directory");
+  if (files.length > MAX_RUNS) throw runMismatch(id, `too many run entries, limit ${MAX_RUNS}`);
   const kinds = [PAID_RUN, RUN].filter(kind => files.includes(kind + ".json"));
-  if (kinds.length > 1) throw historyMismatch(id, "multiple run records");
+  if (kinds.length > 1) throw runMismatch(id, "multiple run records, limit 1");
   const kind = kinds[0] ?? INSTALL;
   const file = kind + ".json";
-  if (!files.includes(file)) throw historyMismatch(id, "missing run record and " + file);
+  if (!files.includes(file)) throw runMismatch(id, "missing run record and " + file);
   try {
     const bytes = await readNoFollowEvidence(fs, join(directory, file), RESULT_RECORD_MAX_BYTES);
     return { kind, previous: parseResultRecord(bytes).record };
-  } catch (cause) { throw historyMismatch(id, "unreadable " + file, cause); }
+  } catch (cause) { throw runMismatch(id, `unreadable ${file}, limit ${RESULT_RECORD_MAX_BYTES} bytes`, cause); }
 }
 
 async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase) {
   const runs = join(evidenceDirectory, "runs"), stamp = runStamp(runId);
   for (const name of PAID_WRITES) {
-    if (!record.evidence.some(item => item.name === name)) throw historyMismatch(runId, "missing " + name);
+    if (!record.evidence.some(item => item.name === name)) throw runMismatch(runId, "missing " + name);
   }
-  if (!stamp || !await directoryExists(fs, runs)) return;
-  const names = await fs.readdir(runs, MAX_RUNS);
-  if (names.length > MAX_RUNS) throw mismatch("jobId");
+  if (!stamp) return;
+  const names = await runEntries(fs, runs, runId, "runs", MAX_RUNS);
+  if (!names) return;
+  if (names.length > MAX_RUNS) throw historyMismatch(runId, `runs directory exceeds ${MAX_RUNS} entries`);
   for (const name of names.sort()) {
     const earlier = runStamp(name);
     if (!earlier || earlier >= stamp) continue;
     const { kind, previous } = await readPrevious(fs, join(runs, name), name);
     const writes = checkPrevious(previous, kind, name, record);
     const logged = await readDecisions(fs, root, purchase, { id: name, earlier });
-    if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw historyMismatch(name, "agreement-create jobId");
+    if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw approvalMismatch(name, "agreement-create jobId");
     // A fee readback or the passing run can supply the first pair of paid writes.
     if (!writes) continue;
-    if (writes !== PAID_WRITES.length) throw historyMismatch(name, "incomplete paid writes");
-    if (!logged && (!purchase.payment || purchase.payment.earlier >= earlier)) throw historyMismatch(name, "missing earlier payment decision");
+    if (writes !== PAID_WRITES.length) throw runMismatch(name, "incomplete paid writes");
+    if (!logged && (!purchase.payment || purchase.payment.earlier >= earlier)) throw approvalMismatch(name, "missing earlier payment decision");
   }
 }
 
 async function approvedJob(fs, evidenceDirectory, record) {
   const runId = /^two-process-run:([a-zA-Z0-9-]{1,64})$/.exec(record.id)?.[1];
   const root = join(evidenceDirectory, "approvals"), purchase = { read: new Set() };
-  if (!runId) throw mismatch("jobId");
-  if (!await directoryExists(fs, root)) throw historyMismatch(runId, "missing approvals directory");
+  if (!runId) throw historyMismatch(record.id, "invalid approvals folder ID, expected two-process-run: plus 1 to 64 letters, digits or hyphens");
+  if (!await directoryExists(fs, root, runId, "approvals")) throw historyMismatch(runId, "missing approvals directory");
   await earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase);
   await readDecisions(fs, root, purchase, { id: runId });
   const folders = await runEntries(fs, root, runId, "approvals", MAX_RUNS + 1);
   if (!folders) throw historyMismatch(runId, "missing approvals directory");
   for (const id of folders) {
     if (purchase.read.has(id)) continue;
-    const entries = await runEntries(fs, join(root, id), id, "approvals", 0);
+    const entries = await runEntries(fs, join(root, id), runId, "approvals/" + id, 0);
     if (entries?.length !== 0) throw historyMismatch(runId, "unread approvals/" + id);
   }
   if (folders.length > MAX_RUNS + 1) throw historyMismatch(runId, `approvals directory exceeds ${MAX_RUNS + 1} entries`);
-  if (purchase.jobId === undefined) throw historyMismatch(runId, "missing agreement-create decision");
-  if (!purchase.payment) throw historyMismatch(runId, "missing payment decision");
+  if (purchase.jobId === undefined) throw approvalMismatch(runId, "missing agreement-create decision");
+  if (!purchase.payment) throw approvalMismatch(runId, "missing payment decision");
   return purchase.jobId;
 }
 
@@ -372,9 +378,9 @@ async function checkRun(record, commit, evidenceDirectory, fs) {
   try { jobId = await approvedJob(fs, evidenceDirectory, record); }
   catch (cause) {
     if (cause.code === "result_binding_mismatch") throw cause;
-    throw mismatch("jobId", cause);
+    throw historyMismatch(record.id, "unreadable runs or approvals directory", cause);
   }
-  if (jobId !== record.jobId) throw mismatch("jobId");
+  if (jobId !== record.jobId) throw historyMismatch(record.id, "approvals agreement-create jobId");
 }
 
 const byRecordId = (one, other) => (one.record.id < other.record.id ? -1 : one.record.id > other.record.id ? 1 : 0);

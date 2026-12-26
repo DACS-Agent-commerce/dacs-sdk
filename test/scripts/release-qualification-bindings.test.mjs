@@ -488,6 +488,32 @@ test("a passing readback after a commitment wait requires a payment approval", a
   await refuse(runId(1) + ".*missing payment decision");
 });
 
+for (const folder of ["runs", "approvals"]) {
+  test(`a file in place of ${folder} identifies the passing run and folder`, async () => {
+    const { set, refuse } = await history("pay", "pass");
+    set.writeFile(join(set.evidenceDirectory, folder), Buffer.from("file"));
+    await refuse(runId(1) + ".*" + folder + " directory");
+  });
+  test(`an oversized ${folder} directory identifies the passing run and limit`, async () => {
+    const { set, refuse } = await history("pay", "pass");
+    const limit = folder === "runs" ? 256 : 257;
+    for (let i = 0; i <= limit; i++) await set.fs.mkdir(join(set.evidenceDirectory, folder, "extra-" + i));
+    await refuse(runId(1) + ".*" + folder + ".*" + limit);
+  });
+}
+
+test("an invalid run identifier names the record and approvals folder requirements", async () => {
+  const { set, record, refuse } = await setup();
+  set.writeResult({ ...record, id: kind + ":bad.id" });
+  await refuse("bad[.]id.*approvals.*64");
+});
+
+test("the decision limit identifies the approvals folder", async () => {
+  const { log, refuse } = await retrySet(0);
+  log(0, "create", "payment", ...Array(23).fill("sign"));
+  await refuse("approvals/" + runId(0) + ".*24");
+});
+
 for (const [first, second, result] of [
   ["unresolved payment", "finish", "refuse"],
   ["stop after payment", "finish", "refuse"],
