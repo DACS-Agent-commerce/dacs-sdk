@@ -5,17 +5,17 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, inspectWireOperation, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
-import { forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
 
 // Loaded after the worlds, whose purchase switch the product must see.
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
-const { agreementTerms, deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { agreementTerms, deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
 const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
@@ -30,7 +30,7 @@ const response = value => jsonResponse(ok(value));
 // Add the buyer's actual account sequence to the two-party host fixture. The
 // Agreement reader and the node name the same signed storage transaction.
 // The blocks before the commitment's are `earlier` ms older.
-async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, stateFile = undefined, kept = null, agreements = new Map(), wallet = [] } = {}) {
+async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, stateFile = undefined, kept = null, agreements = new Map(), wallet = [], contextSessionState = undefined } = {}) {
   let artifacts, pins, room;
   let tick;
   const every = globalThis.setInterval;
@@ -39,7 +39,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     return every(callback, ms, ...args);
   });
   const r = await resumeHostWorld(t, {
-    deadlineSecAfterCommit: 1800, files, stateFile, kept,
+    deadlineSecAfterCommit: 1800, files, stateFile, kept, contextSessionState,
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
       pins = session.transport.pins;
@@ -767,6 +767,99 @@ test('a transfer included before the deadline is delivered once when /ready reti
   assert.deepEqual([again.status, again.body], [200, first.body]);
   assert.deepEqual([r.broadcasts(job, address).length, r.effects(), signatures(), r.node.nonce], [1, effects, signed, nonce]);
   assert.deepEqual([f.places(), live()], [places, allocations], 'the late payment takes no place from another order');
+});
+
+test('a delivered order whose payment wire attempt ended without an answer replays the recorded delivery after retirement', async t => {
+  const controlJob = resumeJob(214), job = resumeJob(215);
+  let sessionState = null, blockAfterDelivered = true;
+  const f = await shop(t, { contextSessionState: ({ jobId }) => (jobId === job ? sessionState : jobId === controlJob ? 'finalised' : null) });
+  const { r } = f;
+  const savedSession = (id) => {
+    const path = join(r.files.dataDirectory, 'seller', 'seller-state.sqlite');
+    if (!existsSync(path)) return null;
+    const state = new Database(path, { readonly: true });
+    try {
+      const row = state.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(id);
+      return row ? JSON.parse(row.value).payload.body.session : null;
+    } finally { state.close(); }
+  };
+  const controlDeadline = await f.begin(controlJob);
+  f.advanceTo(controlDeadline - 1000);
+  const { txHash: controlTx } = await r.world.payShared([{ jobId: controlJob }]);
+  showTransfer(f);
+  const control = await reportPayment(f, controlJob, controlTx);
+  assert.equal(control.status, 200, JSON.stringify(control.body));
+  assert.equal(control.body.delivery?.status, 'delivered');
+
+  const deadline = await f.begin(job);
+  f.advanceTo(deadline - 1000);
+  const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
+  assert.ok(includedAt < deadline);
+  // Fail only the Deliverable transaction readback once the delivered session is persisted:
+  // the first request stops in revalidation (leaving the attempt pending), and the retry returns held (ending it with no outcome).
+  const stopReads = r.world.addReply(({ body }) => {
+    const call = body?.params?.[0], session = blockAfterDelivered ? savedSession(job) : null;
+    if (session?.stage !== 'delivered') return undefined;
+    const deliverableHash = session.deliveryReady.anchorReceipt.transactionRef.value;
+    if (['getTxByHash', 'getTransactionStatus'].includes(call?.message) && call.data?.hash === deliverableHash) {
+      return new Response('TEST read unavailable', { status: 503 });
+    }
+    return undefined;
+  });
+  const halted = await reportPayment(f, job, txHash);
+  assert.equal(halted.status, 503, JSON.stringify(halted.body));
+  assert.equal(halted.body.error, 'seller_source_unavailable');
+  const recorded = savedSession(job);
+  assert.equal(recorded?.stage, 'delivered');
+  assert.ok(recorded.deliveryReady && recorded.deliveryEvidenceWork?.receipt);
+  const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
+  const target = { seller: r.world.signer.claim, jobId: job, path: paths.payments };
+  assert.equal(inspectWireOperation(journal, target).state, 'pending');
+
+  r.clock.advance(PAST_LEASE_MS);
+  const held = await reportPayment(f, job, txHash);
+  assert.equal(held.status, 200, JSON.stringify(held.body));
+  assert.equal(inspectWireOperation(journal, target).state, 'ended');
+  blockAfterDelivered = false;
+  stopReads();
+
+  // With the operator session reader reporting a terminal state, the delivered order returns its place after the hour.
+  sessionState = 'finalised';
+  f.advanceTo(f.admitted(job) + HOUR);
+  await f.refresh();
+  assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
+  const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
+  const places = f.places(), allocations = live();
+  assert.equal(places, 0);
+  assert.equal(allocations.includes(job), false);
+
+  const deliverable = deliverableAddress(job), evidence = deliveryEvidenceAddress(job);
+  const signatures = () => r.world.trace.events().filter(event => event === 'sign').length;
+  const deliverables = r.broadcasts(job, deliverable).length, evidences = r.broadcasts(job, evidence).length;
+  const effects = r.effects(), signed = signatures(), { nonce } = r.node;
+  assert.deepEqual([deliverables, evidences], [1, 1]);
+
+  const first = await reportPayment(f, job, txHash);
+  assert.equal(first.status, 200, JSON.stringify(first.body));
+  assert.deepEqual(Object.keys(first.body).sort(), Object.keys(control.body).sort());
+  assert.deepEqual(Object.keys(first.body.delivery).sort(), Object.keys(control.body.delivery).sort());
+  assert.deepEqual([first.body.status, first.body.delivery.status, first.body.delivery.evidencePublication],
+    [control.body.status, control.body.delivery.status, control.body.delivery.evidencePublication]);
+  assert.deepEqual([first.body.settlementId, first.body.evidenceAddress, first.body.evidenceHash],
+    [recorded.nativeEvidenceWork.intake.settlementId, recorded.nativeEvidenceWork.address, recorded.nativeEvidenceWork.intake.evidenceHash]);
+  assert.deepEqual([first.body.delivery.fulfilmentId, first.body.delivery.logicalAddress, first.body.delivery.contentHash,
+    first.body.delivery.evidenceHash, first.body.delivery.deliveryBinding, first.body.delivery.evidenceReceipt],
+  [recorded.deliveryReady.fulfilmentId, recorded.deliveryReady.logicalAddress, recorded.deliveryReady.contentHash,
+    recorded.deliveryReady.evidenceHash, recorded.deliveryReady.deliveryBinding, recorded.deliveryEvidenceWork.receipt]);
+  assert.deepEqual([r.broadcasts(job, deliverable).length, r.broadcasts(job, evidence).length, r.effects(), signatures(), r.node.nonce],
+    [deliverables, evidences, effects, signed, nonce]);
+  assert.deepEqual([f.places(), live()], [places, allocations], 'the replay takes no place or allocation');
+
+  const again = await reportPayment(f, job, txHash);
+  assert.deepEqual([again.status, again.body], [200, first.body]);
+  assert.deepEqual([r.broadcasts(job, deliverable).length, r.broadcasts(job, evidence).length, r.effects(), signatures(), r.node.nonce],
+    [deliverables, evidences, effects, signed, nonce]);
+  assert.deepEqual([f.places(), live()], [places, allocations]);
 });
 
 for (const [label, { closed = false, late = false }] of Object.entries({
