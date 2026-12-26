@@ -149,7 +149,7 @@ function undecidedForm({ status, body }) {
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
  * when the ID has a stored answer. Only a verified replacement can update progress. An unsigned answer rejects with `details.unsignedStatus`; one in
- * the seller's undecided form (503 `operation_uncertain`) also calls the attempt's `undecided()`, so the caller can wait before it asks again.
+ * the seller's undecided form (503 `operation_uncertain`) sets `details.undecided` and marks a report's attempt. A lookup keeps its original attempt.
  * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
  * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer
  * proof, which must verify over those bytes and name this command's request ID, route, job and body hash; the call resolves with these four
@@ -283,7 +283,8 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') {
       if (!replayOnly) markUndecided(sent);
-      throw commandRefused({ unsignedStatus: answer.status, ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
+      throw commandRefused({ unsignedStatus: answer.status, ...(undecidedForm(answer) ? { undecided: true } : {}),
+        ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
     }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;

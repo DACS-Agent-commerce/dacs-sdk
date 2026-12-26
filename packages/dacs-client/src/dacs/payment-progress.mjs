@@ -55,12 +55,14 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
     }
     const lookup = running(answer);
     try { answer = await ask(timeoutMs); } catch (error) {
-      const status = error?.details?.unsignedStatus, undecided = status === 503;
+      const status = error?.details?.unsignedStatus, undecided = status === 503 && error.details.undecided === true;
       const lost = [500, 502, 504].includes(status) || error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
       const received = now();
-      // An unsigned 503 always gets a pause. Server and transport failures get one only when a linked report is due.
-      if (lookup && (undecided || lost) && id === selected() && paymentLookup(protocol(), id) && (undecided || leaseElapsed(protocol(), id, received))) {
-        remember({ requestId: id, received, pause: Math.max(REASK_GAP_MS, pause), lookup: true });
+      // For the same running payment, a generic 503 renews the current pause. An undecided lookup
+      // or a failed lookup after the lease waits at least one full re-ask gap.
+      if (lookup && (status === 503 || lost) && id === selected() && paymentLookup(protocol(), id)) {
+        const spaced = undecided || leaseElapsed(protocol(), id, received);
+        if (spaced || status === 503) remember({ requestId: id, received, pause: spaced ? Math.max(REASK_GAP_MS, pause) : pause, lookup: spaced });
       }
       throw error;
     }
