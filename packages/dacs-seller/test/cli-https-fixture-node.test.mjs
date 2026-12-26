@@ -47,9 +47,10 @@ const OTHER_GENESIS = sha256Hex('TEST another chain');
 // What the installed `listing publish` reads to adopt a held Listing: the history scan's chain check (the identity call's 404,
 // then the genesis block), its prefix page and the candidate program; then the passive reader's genesis check, exact-name
 // search and storage program, the owner's storage history (its page, the end and the head again), the CREATE transaction it is
-// rebuilt from and the program again; then the CREATE transaction, its status, node build and the block that includes the CREATE.
+// rebuilt from and the program again; then the CREATE transaction, its status, node build, the block that includes the CREATE
+// and the status once more.
 const ADOPTION_READS = ['getChainIdentity', 'getBlockByNumber', 'searchStoragePrograms', 'GET /storage-program/', 'getBlockByNumber', 'searchStoragePrograms',
-  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber'];
+  'GET /storage-program/', 'getTransactionHistory', 'getTransactionHistory', 'getTransactionHistory', 'getTxByHash', 'GET /storage-program/', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber', 'getTransactionStatus'];
 
 // The prepared seller consumer, outside the repository and current for these sources.
 function preparedConsumer() {
@@ -528,9 +529,9 @@ test('the seller child runs as this user unless every disposable-runner gate hol
 });
 
 // What the installed `start` reads to confirm its adopted Listing before the host binds: the passive reader's genesis check,
-// storage program at its known address, CREATE transaction, its status, node build and the block that includes the CREATE, then the
-// exact-name search for a second program of the same owner.
-const START_CONFIRMATION_READS = ['getBlockByNumber', 'GET /storage-program/', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber', 'searchStoragePrograms'];
+// storage program at its known address, CREATE transaction, its status, node build, the block that includes the CREATE and the status
+// once more, then the exact-name search for a second program of the same owner.
+const START_CONFIRMATION_READS = ['getBlockByNumber', 'GET /storage-program/', 'getTxByHash', 'getTransactionStatus', 'getNetworkInfo', 'getBlockByNumber', 'getTransactionStatus', 'searchStoragePrograms'];
 const LOCK_FILE = 'seller-state.lock';
 const INSTALLED_SELLER = ['node_modules', '@kynesyslabs', 'dacs-seller'];
 const QUALIFICATION_MODULE = [...INSTALLED_SELLER, 'src', 'devnet-demo', 'deployment-qualification.mjs'];

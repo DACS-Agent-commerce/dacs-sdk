@@ -259,6 +259,58 @@ test('a storage write that appears after two current 404 misses is read back pen
   assert.equal(broadcasts, 1);
 });
 
+test('a storage write whose block has no recorded result yet stays pending until resultCommittedInBlock reaches the next block', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'storage-write-uncommitted-result-'));
+  const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
+  let tx = null, committed = false, broadcasts = 0;
+  const world = createWorld({
+    journal,
+    referenceBlock: () => R,
+    storageProgram: () => {
+      const op = tx.content.data[1];
+      return {
+        success: true, owner: tx.content.from, storageAddress: tx.content.to, programName: op.programName,
+        data: op.data, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash],
+      };
+    },
+    answer: (message, call) => {
+      if (message === 'broadcastTx') {
+        broadcasts += 1;
+        return mempoolReply(call.data.response.data.transaction.hash);
+      }
+      if (message === 'getTransactionStatus') {
+        return {
+          result: 200,
+          response: committed
+            ? { state: 'included', blockNumber: R + 2, checkedThroughBlock: R + 3, resultCommittedInBlock: R + 3 }
+            : { state: 'included', blockNumber: R + 2, checkedThroughBlock: R + 2, resultCommittedInBlock: null },
+          require_reply: false,
+          extra: null,
+        };
+      }
+      if (message === 'getTxByHash') {
+        return { result: 200, response: nodeTransactionAnswer(tx, { blockNumber: R + 2 }), require_reply: false, extra: null };
+      }
+      if (message === 'getBlockByNumber' && call.data?.blockNumber === R + 2) {
+        return { result: 200, response: { number: R + 2, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [tx.hash] } }, require_reply: false, extra: null };
+      }
+      return undefined;
+    },
+  });
+  tx = await world.makeCreate(JOB_IDS[0], 1);
+  const lease = await world.lease();
+  const confirmation = await world.confirm(tx);
+  await world.broadcast(lease, confirmation, tx.hash);
+  assert.equal((await world.readback(tx.hash)).disposition, 'pending');
+  assert.equal(broadcasts, 1);
+  committed = true;
+  const included = await world.readback(tx.hash);
+  assert.equal(included.disposition, 'included');
+  assert.equal(included.receipt.hash, tx.hash);
+  assert.equal(broadcasts, 1);
+});
+
 test('an unclear reply to a resend does not overwrite the saved submission or stage', async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
   const [beforeLane, beforeIntent] = await rows(c, tx);
