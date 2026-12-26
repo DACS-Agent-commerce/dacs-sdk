@@ -28,8 +28,8 @@ const CLOSED_FORMAT='dacs-node2-seller-policy-wallet-closed/v1';
 export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
 
-// Kept only for this exact request, never reconstructed from ledger history.
-const decisions=new WeakMap();
+// Decision windows belong to live requests. Recorded expiry belongs to the matching ledger entry.
+const decisions=new WeakMap(),expiredManual=new WeakSet();
 function decisionWindow(clock,start,recordExpiry){
   const steady=performance.now();
   return {ended:false,recordExpiry,expired(){
@@ -144,12 +144,11 @@ export const decidedFromJournals=(row)=>row.policy&&row.decision==='approved'&&r
 // attributed to a job and were never policy decisions, so they count towards
 // neither limit. Any other malformed line fails closed. `written` keeps every
 // line that decided a write, those included with a null request.
-// Exported read-only for the operator health report, which must count the
-// same ledger as admission.
+// The read-only health report counts the same ledger as admission.
 export function parsePolicyLedger(text){
   const malformed=()=>{throw new Error('seller approval evidence is malformed');};
   // waivers: each waivable refusal line by its waiverId, and whether the manual line that names it has been read.
-  const rows=[],byReservationId=new Map(),attempts=new Map(),waivers=new Map(),written=[];
+  const rows=[],byReservationId=new Map(),attempts=new Map(),waivers=new Map(),written=[],manual=new Map();
   const wrote=(row,request)=>written.push({request,approvalHash:row.approvalHash,approved:row.format===SIGN_FORMAT||row.decision==='approved'});
   let header=null,lineNumber=0,seenEntry=false;
   // A line that fails keeps its error; ledgerLine (1-based) names that line.
@@ -262,6 +261,11 @@ export function parsePolicyLedger(text){
     if(linked){authorized.confirmed=row.decision;authorized.confirmation=row.confirmation;if(row.decision==='approved')authorized.totalOs=totalOs;continue;}
     const entry={decision:row.decision,policy:policyRow,held:Object.hasOwn(row,'policyHold'),...(answer?{retainedAnswer:true}:{}),jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs,recordedAt:row.recordedAt,
       reservationId:row.decision==='approved'?row.reservationId:null,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,request,originLine:attempt?attempt.originLine:lineNumber};
+    if(!policyRow&&!answer&&!attempt){
+      const approvals=manual.get(row.approvalHash)??[];
+      if(row.decision==='approved'){approvals.push(entry);manual.set(row.approvalHash,approvals);}
+      else if(row.reason==='approval-expired'&&approvals.length)expiredManual.add(approvals.pop());
+    }
     rows.push(entry);
     if(typeof entry.reservationId==='string')byReservationId.set(entry.reservationId,entry);
     if(attempt){
@@ -415,12 +419,10 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * confirmation whose line is already appended runs the same checks and syncs the ledger again, and is true only for
  * the transaction the line records, so a line whose sync failed can be retried. Through confirm, a repeat after a
  * confirmation that answered true is false, since the write is no longer prepared.
- * approve.approvedCreateRequests lists the recorded approvals of the deciding approvals, when they have them: the manual approval's in
- * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so in policy mode a Listing needs a manual
- * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). The deciding approval's
- * releaseUnsent ends the exact request's open sign lines after proof of withholding or non-execution. Manual answers open no sign line.
- * approve.reconcile(included, proof) forwards policy reconciliation to the deciding policy, with the anchor's inclusion reader and the
- * wallet's never-signed proof.
+ * approve.approvedCreateRequests reads manual approvals and, in policy mode, policy approvals. A Listing needs a recorded
+ * manual answer in policy mode or rejects approval_refused with reason listing-answer-not-recorded before asking.
+ * releaseUnsent ends the exact sign lines on caller proof of withholding or non-execution. Manual answers open no sign line.
+ * approve.reconcile(included, proof) forwards the inclusion reader and never-signed proof to the deciding policy.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
  * write whose exact bytes the caller retains for replay. The request is one of two kinds, each with exactly its own
  * members: devnet-settlement-evidence-storage-create, or the client payment-evidence adapter's
@@ -490,8 +492,7 @@ export function composeSellerApproval({mode,policy,manual}){
     }
     return answer==='signed';
   };
-  // The write stays prepared until its confirmation gate answers: a gate that rejects (a purchase read that
-  // failed, a stop) decided nothing, and the same confirmation may be retried.
+  // A rejected confirmation gate leaves the write prepared for a retry.
   approve.confirm=async(validity)=>{
     const current=prepared;
     if(!current||validity===undefined)return false;
@@ -503,7 +504,7 @@ export function composeSellerApproval({mode,policy,manual}){
   approve.settle=(request,outcome)=>{
     if(outcome==='released'&&prepared===request)prepared=null;
     const decision=decisions.get(request);
-    if(outcome==='released'&&decision?.ended){
+    if(outcome==='released'&&decision?.expired()){
       if(mode!=='policy'||request.content?.artifactKind==='Listing')return decision.expiry ??= decision.recordExpiry();
       return policy.settle(request,outcome,'approval-expired');
     }
@@ -649,10 +650,10 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * while that attempt is open and unsigned in its ledger, for the same bytes; otherwise it is false and writes
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
- * approvedCreateRequests({seller, address, sourceBinding}) reads, with no lock or write, each `{request, approvalHash}` of an APPROVE or policy sign line for that seller wallet, a Listing's included. One that ended
- * never-executed has `neverRuns: true` too: no signature given for that request can run, and none may be sent.
- * With {writesTo, asked} it reads what may have been decided for that address: `{request, approvalHash, approved}` of every decision line, of any
- * wallet, binding or shape (request null when the line keeps no bytes), or null when the ledger holds no decision, or names no such address although the write was asked for.
+ * approvedCreateRequests({seller, address, sourceBinding}) reads recorded manual approvals without an expiry line and policy sign lines,
+ * including Listings, without locks or writes. Each has {request, approvalHash} and neverRuns when non-execution is proven.
+ * With {writesTo, asked} it reads all decisions as {request, approvalHash, approved}, including null requests for missing bytes.
+ * It returns null for no decisions or an asked address absent from the ledger.
  * Retained payment-evidence authorizations (composeSellerApproval's approve.retained) are sign lines marked
  * retained:true, held by ledger id until settleById: authorizeRetained(request) resolves {ledgerId, requestText} (the
  * open one for exactly these bytes, else a new marked sign line), or {waiver} for a refusal manual approval may waive,
@@ -1072,9 +1073,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     }));
   };
   // The caller proves that this exact write was withheld or that its closed commitment can never execute.
-  approve.releaseUnsent=(request,reason)=>fly(serializedPolicy(evidencePath,async()=>{
+  approve.releaseUnsent=(request,reason='unsent-at-restart')=>fly(serializedPolicy(evidencePath,async()=>{
+    if(reason!=='never-executed'&&reason!=='unsent-at-restart')throw new TypeError('a known release reason is required');
     for(const row of(await readPolicyLedger(evidencePath)).rows.filter(entry=>entry.signAuthorized&&entry.outcome===null&&entry.retained!==true&&JSON.stringify(entry.request)===JSON.stringify(request))){
-      appendCompletion(row,'released',reason==='never-executed'?'never-executed':'unsent-at-restart',lineIds(row));
+      appendCompletion(row,'released',reason,lineIds(row));
       open.delete(row.reservationId);
       for(const[held,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(held);
     }
@@ -1210,13 +1212,11 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       appendCompletion(row,outcome,reason,{reservationId:row.reservationId,approvalHash:row.approvalHash});
     }));
   };
-  // A refusal, a waiver answer and an open attempt are no approval; the parser has checked each line's hash.
-  // With writesTo it lists every decision line instead, whatever wallet, binding or shape it has, or answers null when the ledger cannot
-  // say what was decided for that address: it holds no decision, or none of its lines names the address of a write that was `asked` for.
+  // Address history includes expired decisions so the caller can still detect a possible signature.
   const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
     const{rows,written}=await readPolicyLedger(evidencePath);
     if(writesTo!==undefined)return written.length===0||(asked&&!written.some(line=>line.request?.content?.logicalAddress===writesTo))?null:written;
-    return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
+    return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer&&!expiredManual.has(row)))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   };
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});

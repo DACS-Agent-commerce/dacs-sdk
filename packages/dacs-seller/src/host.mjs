@@ -482,7 +482,7 @@ export async function startSellerHost(options) {
     const cleanupReads = cleanupReader === null ? artifact : boundedArtifactReads(cleanupReader, { signal: lease.signal, timeoutMs: TIMEOUTS.requestTimeout });
     // The host's own work beside its requests (provider work, payments that outlast their command, the sweep, readbacks), stopped once by stopHostWork.
     const contextWork = createContextWorkRegistry();
-    let sweeping = null;
+    let sweeping = null, checking = null;
     // Set as close() begins, before its first wait; the sweep stops then too.
     let closeCalled = false;
     let hostWorkStopped = null;
@@ -512,7 +512,7 @@ export async function startSellerHost(options) {
       // honours it stops early; one that does not keeps ownership until it finishes.
       contextWork.stop();
       // Provider work outlives its answer when the attempt's deadline sent it; its checkpoint persistence still writes to the stores.
-      await Promise.allSettled([sweeping, contextWork.drain()]);
+      await Promise.allSettled([sweeping, checking, contextWork.drain()]);
       await Promise.all([artifact.drain(), cleanupReads.drain()]);
     })();
     ownership.adopt('host-work', stopHostWork);
@@ -674,11 +674,16 @@ export async function startSellerHost(options) {
     finishOpenPayments();
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
-      sweeping ??= checkCommitments().catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
+      sweeping ??= Promise.resolve().then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
         .then(() => admission.sweep({ startup: false })).catch(() => {})
         .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
+      // Local cleanup runs on every tick, including while a chain read is pending.
+      // Apply any newly proven retirements through the ordinary capacity check.
+      checking ??= Promise.all([sweeping, checkCommitments().then(() => {
+        if (productionPort && !lease.signal.aborted) admission.fitsNewPurchase();
+      }).catch(() => {})]).finally(() => { checking = null; });
       finishOpenPayments();
-      return sweeping;
+      return checking;
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first

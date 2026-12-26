@@ -143,3 +143,25 @@ test('a marked commitment needs unsigned proof at the margin before publication'
   agent.close();
   assert.equal((await f.open()).retainsCommitmentWork(JOB), true);
 });
+
+test('the margin check reads the same commitment passively before clearing the attempt', async t => {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  const reads = [];
+  f.native.readRetained = async (input, options) => {
+    reads.push({ ...input, resend: options.resend });
+    if (reads.length === 1) {
+      f.advance(untilDeadline(agreement) - 60_000);
+      return provenUnsignedAbsence('no CREATE intent');
+    }
+    return { status: 'indeterminate', reason: 'readback pending' };
+  };
+  f.native.publish = assert.fail;
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'agreement_deadline_passed' });
+  assert.equal(reads.length, 2);
+  assert.equal(reads[1].logicalAddress, 'dacs3:commit:' + JOB);
+  assert.equal(reads[1].resend, false);
+  assert.equal(reads[1].fresh, true);
+  assert.equal(reads[1].proofOfNoIntent, true);
+  assert.equal(agent.retainsCommitmentWork(JOB), true);
+  assert.equal(f.local.writes.length, 0);
+});

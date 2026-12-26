@@ -201,6 +201,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['closedCommitmentProof', 'createNeverSignedProof'] },
   // Closing an expired commitment reads the chain and the journals and saves the decision; it signs and sends nothing.
   'src/devnet-demo/commitment-close.mjs': { effect: {}, pure: ['expiredAgreement', 'markClosedCommitment', 'sweepCommitments', 'trackCommitments'] },
+  'src/devnet-demo/commitment-sweep.mjs': { effect: {}, pure: ['commitmentSweep'] },
   'src/devnet-demo/commitment-window.mjs': { effect: {}, pure: ['bindCommitmentWindow', 'commitmentKey', 'commitmentWindow', 'guardCommitmentPasses'] },
   'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['watchUnpaidCommitments'] },
   'src/devnet-demo/unpaid-history.mjs': { effect: {}, pure: ['checkUnpaidHistory'] },

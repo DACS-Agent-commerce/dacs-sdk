@@ -65,7 +65,7 @@ async function shop(t) {
     key.startsWith('demo/artifact/') && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === job);
   const proof = async job => (await entry(job))[1].unpaidClose;
   const fixture = {
-    r, wallet, db, places, refresh, entry, proof, sweep: () => sweepCommitments(artifacts),
+    r, wallet, db, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
     transfer(to) {
@@ -161,7 +161,10 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   await f.sweep();
   assert.equal((await f.proof(job)).digest, undefined);
   r.node.head++;
+  const at = performance.now();
+  const steady = t.mock.method(performance, 'now', () => at + 120_000);
   await Promise.all([f.sweep(), f.sweep()]);
+  steady.mock.restore();
   const proof = await f.proof(job);
   assert.ok(proof.digest);
   await r.restart();
@@ -233,10 +236,13 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
   f.reads();
   f.advanceTo(deadline);
   r.node.head = MARK;
+  let time = performance.now();
+  const steady = t.mock.method(performance, 'now', () => time);
   f.markTime = deadline - 1000;
   await f.sweep();
   assert.equal(await f.proof(job), undefined);
   f.markTime = deadline;
+  time += 120_000;
   await f.mark(job);
   const mark = await f.proof(job);
   r.node.head += 16;
@@ -268,10 +274,12 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
     ['wrong bytes', (message, data) => message === 'getTxByHash' && data.hash === f.wallet[1].hash
       ? response({ ...f.wallet[1], content: { ...f.wallet[1].content, to: buyer.address } }) : undefined],
   ]) {
+    time += 900_000;
     f.override = fault;
     await f.sweep();
     assert.deepEqual(await f.proof(job), mark, label);
   }
+  time += 900_000;
   assert.equal(statuses, 2);
   assert.equal(accounts, 2);
   assert.deepEqual(lines, ["Seller places held because the node no longer shows the buyer's wallet transactions: 1\n"]);
@@ -282,6 +290,7 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
   await f.sweep();
   await f.refresh();
   assert.equal(f.places(), 0);
+  steady.mock.restore();
   assert.match(lines.at(-1), /transactions: 0\n$/);
   assert.deepEqual(r.effects(), before);
 });
@@ -451,4 +460,34 @@ test('a payment command that has not reached the wire keeps the commitment open'
   await f.refresh();
   assert.equal((await f.proof(job)).digest, undefined);
   assert.equal(f.places(), 1);
+});
+
+test('a new order commits, pays and takes delivery during an unanswered unpaid proof', async t => {
+  const f = await shop(t), { r } = f, old = resumeJob(501), paid = resumeJob(502);
+  await f.begin(old);
+  const remove = f.reads();
+  await f.mark(old);
+  r.node.head += 16;
+  const entered = Promise.withResolvers(), answer = Promise.withResolvers();
+  f.override = (message, data) => {
+    if (message !== 'getAddressNonce' || data.address !== buyer.address) return undefined;
+    entered.resolve();
+    return answer.promise;
+  };
+  const pass = f.sweep();
+  await entered.promise;
+  remove();
+  try {
+    const [key] = await f.entry(old);
+    assert.equal(f.locks().some(lock => lock.key === key), false);
+    r.node.blockAt = r.clock.now();
+    assert.equal((await r.pay(paid)).status, 200);
+    assert.equal(r.broadcasts(paid).length, 1);
+    assert.equal(r.broadcasts(paid, deliverableAddress(paid)).length, 1);
+    assert.equal((await f.proof(old)).digest, undefined);
+  } finally {
+    answer.reject(new Error('no reply'));
+    await pass;
+  }
+  assert.equal((await f.proof(old)).digest, undefined);
 });
