@@ -160,8 +160,13 @@ without a code, and the talk ends by its time.
 
 The time limit needs no message. `getStatus()`, `receive()`, `resumeOutbox()` and
 every request end and save a talk whose time is over before they do anything
-else. The SDK starts no timer of its own: call `getStatus()` from one. Each side
-uses its own clock. The time starts when the other side's last message was
+else. The SDK starts no timer. At startup and periodically, the host calls
+`sweepOverdueRfqTalks(storeOptions, nowMs)` for each local filesystem store.
+This internal function returns the number of endings it saved (`ended`) and
+the number of records it could not process (`unreadable`). It skips damaged
+records and can run again after an interruption.
+
+Each side uses its own clock. The time starts when the other side's last message was
 saved, and for a message of this side when its receipt was confirmed, or when it
 was first sent as long as no receipt is there. An answer that the buyer's side
 finds up to 30 seconds after the limit is on time, so that the host can read once

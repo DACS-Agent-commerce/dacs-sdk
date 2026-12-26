@@ -1572,6 +1572,65 @@ function nextRecord<TSignature>(
   return next;
 }
 
+function trustedNow(nowMs: () => number): number {
+  const value = nowMs();
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new DacsError("durable RFQ clock returned an invalid unix-ms value");
+  }
+  return value;
+}
+
+/**
+ * The saved talk and the time of this step, which is never earlier than the
+ * last saved time. A talk whose time is over is ended and saved first. The
+ * buyer's wait for the seller's signature on the Agreement ends the same way:
+ * the talk stays accepted with the buyer's signature, and `failure` ends it.
+ */
+export async function readCurrentRfq<TSignature>(
+  load: () => Promise<DurableRfqRecordLoad<TSignature>>,
+  write: (prior: Readonly<DurableRfqLifecycleRecord<TSignature>>, next: DurableRfqLifecycleRecord<TSignature>) =>
+    Promise<DurableRfqRecordWrite<TSignature>> | DurableRfqRecordWrite<TSignature>,
+  nowMs: () => number,
+): Promise<
+  | (Extract<DurableRfqRecordLoad<TSignature>, { status: "ok" }> & { now: number; ended: boolean })
+  | Exclude<DurableRfqRecordLoad<TSignature>, { status: "ok" }>
+> {
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+    const loaded = await load();
+    if (loaded.status !== "ok") return loaded;
+    const { record } = loaded;
+    let now: number;
+    try {
+      now = Math.max(trustedNow(nowMs), record.updatedAt);
+    } catch (cause) {
+      return {
+        status: "unavailable",
+        reason: cause instanceof DacsError ? cause.message : "RFQ clock failed",
+      };
+    }
+    const closed = record.agreement?.finalized !== undefined || record.failure !== undefined
+      ? record.session
+      : closeIfOverdue(record.session, now, deadlineOf(record));
+    if (closed === record.session) return { ...loaded, now, ended: false };
+    const written = await write(
+      record,
+      nextRecord(record, now, {
+        session: record.agreement === undefined ? closed : record.session,
+        failure: {
+          failureVersion: "1",
+          class: "timeout",
+          reason: closed.terminalReason!,
+          recordedAt: now,
+        },
+      }),
+    );
+    if (written.status === "written") return { status: "ok", record: written.record, now, ended: true };
+    if ("reason" in written || "version" in written) return written;
+    if (written.status === "missing") return { status: "missing" };
+  }
+  return { status: "unavailable", reason: "RFQ lifecycle state changed concurrently" };
+}
+
 function bindCallable<T>(owner: object, key: string, label: string): T {
   let candidate: unknown;
   try {
@@ -1693,14 +1752,6 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
   );
   const agreementSigner = captureLifecycleAgreementSigner(signerSource);
 
-  function trustedNow(): number {
-    const value = nowMs();
-    if (!Number.isSafeInteger(value) || value < 0) {
-      throw new DacsError("durable RFQ clock returned an invalid unix-ms value");
-    }
-    return value;
-  }
-
   async function load(jobId: string) {
     let raw: unknown;
     try {
@@ -1791,51 +1842,12 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     };
   }
 
-  /**
-   * The saved talk and the time of this step, which is never earlier than the
-   * last saved time. A talk whose time is over is ended and saved first. The
-   * buyer's wait for the seller's signature on the Agreement ends the same way:
-   * the talk stays accepted with the buyer's signature, and `failure` ends it.
-   */
-  async function current(jobId: string): Promise<
-    | (Extract<DurableRfqRecordLoad<TSignature>, { status: "ok" }> & { now: number })
-    | Exclude<DurableRfqRecordLoad<TSignature>, { status: "ok" }>
-  > {
-    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-      const loaded = await load(jobId);
-      if (loaded.status !== "ok") return loaded;
-      const { record } = loaded;
-      let now: number;
-      try {
-        now = Math.max(trustedNow(), record.updatedAt);
-      } catch (cause) {
-        return {
-          status: "unavailable",
-          reason: cause instanceof DacsError ? cause.message : "RFQ clock failed",
-        };
-      }
-      const closed = record.agreement?.finalized !== undefined || record.failure !== undefined
-        ? record.session
-        : closeIfOverdue(record.session, now, deadlineOf(record));
-      if (closed === record.session) return { ...loaded, now };
-      const written = await compareAndSwap(
-        jobId,
-        record.revision,
-        nextRecord(record, now, {
-          session: record.agreement === undefined ? closed : record.session,
-          failure: {
-            failureVersion: "1",
-            class: "timeout",
-            reason: closed.terminalReason!,
-            recordedAt: now,
-          },
-        }),
-      );
-      if (written.status === "written") return { status: "ok", record: written.record, now };
-      if ("reason" in written || "version" in written) return written;
-      if (written.status === "missing") return { status: "missing" };
-    }
-    return { status: "unavailable", reason: "RFQ lifecycle state changed concurrently" };
+  function current(jobId: string) {
+    return readCurrentRfq<TSignature>(
+      () => load(jobId),
+      (prior, next) => compareAndSwap(jobId, prior.revision, next),
+      nowMs,
+    );
   }
 
   async function updateOutbox(
@@ -2408,7 +2420,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       }
       let startedAt: number;
       try {
-        startedAt = trustedNow();
+        startedAt = trustedNow(nowMs);
       } catch (cause) {
         return {
           status: "rejected",

@@ -13,10 +13,10 @@ const CHILD = "test/fixtures/negotiation-child";
 
 /** Puts the child and all it imports into `dir` as JavaScript, so that each process starts fast. */
 export function buildNegotiationChild(dir: string): void {
-  buildTestChild(dir, CHILD);
+  buildTestChild(dir, CHILD, "test/fixtures/negotiation-sweep");
 }
 
-export function buildTestChild(dir: string, entry: string): void {
+export function buildTestChild(dir: string, ...entries: string[]): void {
   const build = (path: string) => {
     const target = join(dir, `${path}.js`);
     if (existsSync(target)) return;
@@ -29,7 +29,7 @@ export function buildTestChild(dir: string, entry: string): void {
       if (fileName.startsWith(".")) build(join(dirname(path), fileName).replace(/\.js$/, ""));
     }
   };
-  build(entry);
+  entries.forEach(build);
   writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
   symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"));
 }
@@ -67,8 +67,6 @@ export interface ChildAnswer {
   drafts: number;
   /** Signatures on the finished Agreement. */
   signatures: number;
-  /** When the buyer's proposal first arrived, on the seller's side. */
-  arrivedAt?: number;
   numbers: number[];
 }
 

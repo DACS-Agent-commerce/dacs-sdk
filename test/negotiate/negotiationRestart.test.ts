@@ -1,16 +1,21 @@
 // A side of a negotiation is a real process here. It is killed after each of its steps and started again.
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { promisify } from "node:util";
 
 import { afterAll, beforeAll, expect, test } from "vitest";
 
-import { negotiationChannelId } from "../../src/negotiate/index.js";
+import {
+  createDurableRfqLifecycleClient, createFsDurableRfqLifecycleStore, negotiationChannelId, type NegotiationSignature,
+} from "../../src/negotiate/index.js";
+import { sweepOverdueRfqTalks } from "../../src/negotiate/durableRfqLifecycleStoreFs.js";
 import {
   buildNegotiationChild, linesOf, runNegotiationChild,
   type ChildAnswer, type ChildMove, type ChildWork,
 } from "../support/negotiationChild.js";
-import { packetOf } from "../support/negotiationConnection.js";
+import { agreedTalk, answer, packetOf, start, talk } from "../support/negotiationConnection.js";
 import {
   BUYER_NONCE, JOB_ID, NOW, SELLER_NONCE,
   buyer, listing, openInput, seller,
@@ -117,3 +122,76 @@ test.each([
   }
   expect(whole.answer?.steps).toEqual(["save opening", ...steps]);
 }, PROCESS_TIMEOUT_MS);
+
+async function savedSide(name: string, role: "buyer" | "seller") {
+  const options = { dir: await folder(name), role, integrityKey: new Uint8Array(32).fill(7) };
+  const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>(options);
+  return { options, store };
+}
+
+test("two processes finish an interrupted sweep once per talk and count a damaged record", async () => {
+  const { options, store } = await savedSide("interrupted", "buyer");
+  const { buyer: ours } = await talk({ buyer: { store } });
+  const jobs = [JOB_ID, JOB_ID.slice(0, -1) + "2", JOB_ID.slice(0, -1) + "3"];
+  for (const jobId of jobs.slice(1)) expect((await ours.client.open({ ...input, jobId })).status).toBe("ready");
+  const revision = (await ours.record()).revision;
+  await writeFile(join(options.dir, "records", "8".repeat(64) + ".json"), "{", { mode: 0o600 });
+  const limit = NOW + 900_000;
+  expect(await sweepOverdueRfqTalks(options, () => limit)).toEqual({ ended: 0, unreadable: 1 });
+  const sweep = async (stop = 0) => {
+    const { stdout } = await promisify(execFile)(process.execPath, [
+      join(built, "test/fixtures/negotiation-sweep.js"), options.dir, String(limit + 1), String(stop),
+    ]);
+    return JSON.parse(stdout) as { ended: number; unreadable: number };
+  };
+  await expect(sweep(2)).rejects.toMatchObject({ signal: "SIGKILL" });
+  const [first, second] = await Promise.all([sweep(), sweep()]);
+  expect([first.unreadable, second.unreadable]).toEqual([1, 1]);
+  expect(first.ended + second.ended).toBe(2);
+  for (const jobId of jobs) {
+    expect(await store.load("buyer", jobId)).toMatchObject({
+      status: "ok", record: { revision: revision + 1, session: { status: "timed-out" }, failure: { class: "timeout" } },
+    });
+  }
+});
+
+test("a sweep ends a seller's unsigned acceptance after the last on-time millisecond", async () => {
+  const { options, store } = await savedSide("accepted", "seller");
+  const { seller: theirs } = await agreedTalk({ seller: { store } });
+  const before = await theirs.record();
+  expect(before.session.status).toBe("accepted");
+  expect(await sweepOverdueRfqTalks(options, () => NOW + 900_000)).toEqual({ ended: 0, unreadable: 0 });
+  expect(await sweepOverdueRfqTalks(options, () => NOW + 900_001)).toEqual({ ended: 1, unreadable: 0 });
+  expect((await theirs.record()).session.status).toBe("timed-out");
+  expect(theirs.signAgreement).not.toHaveBeenCalled();
+});
+
+test("a buyer keeps its signature and wait outcome across restart and ignores a late countersignature", async () => {
+  const { options, store } = await savedSide("signed", "buyer");
+  const opened = await talk({ buyer: { store }, seller: { mayCosign: () => true } });
+  const { buyer: ours, seller: theirs, network, clock } = opened;
+  await opened.offered();
+  expect(await answer(theirs.client.sendAccept(JOB_ID))).toBe("ready");
+  expect(await answer(ours.deliver())).toBe("ready");
+  expect(await start(ours)).toBe("ready");
+  const signed = await ours.record();
+  expect(signed.agreement?.contributions).toHaveLength(1);
+  expect(await answer(theirs.deliver())).toBe("ready");
+  const packet = network.take(buyer.claim);
+  for (const elapsed of [901_000, 930_000]) {
+    expect(await sweepOverdueRfqTalks(options, () => NOW + elapsed)).toEqual({ ended: 0, unreadable: 0 });
+    expect(await ours.record()).toEqual(signed);
+  }
+  clock(NOW + 930_001);
+  expect(await sweepOverdueRfqTalks(options, ours.options.nowMs)).toEqual({ ended: 1, unreadable: 0 });
+  const ended = await ours.record();
+  expect(ended).toMatchObject({ session: { status: "accepted" }, failure: { class: "timeout" } });
+  expect(ended.agreement).toEqual(signed.agreement);
+  const reopened = await createFsDurableRfqLifecycleStore<NegotiationSignature>(options);
+  const restarted = createDurableRfqLifecycleClient({ ...ours.options, store: reopened });
+  expect(await answer(restarted.receive(packet))).toBe("turn_late");
+  expect(await restarted.getStatus(JOB_ID)).toEqual({ status: "ok", record: ended });
+  expect(ended.agreement?.finalized).toBeUndefined();
+  expect(ours.signAgreement).toHaveBeenCalledTimes(1);
+  expect(network.take(seller.claim)).toBeUndefined();
+});
