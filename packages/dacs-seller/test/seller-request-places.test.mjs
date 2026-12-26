@@ -146,7 +146,7 @@ test('purchase counts refill evenly across a minute boundary and a clock reversa
   for (let i = 0; i < 120; i++) assert.ok(ask(null));
   assert.equal(ask(null), false);
   clock.ms = MINUTE - 1;
-  for (const [stage, count] of [['open', 60], ['started', 10], ['ended', 12]]) {
+  for (const [stage, count] of [['open', 60], ['started', 30], ['ended', 240]]) {
     const job = { jobId: stage, stage };
     for (let i = 0; i < count; i++) assert.ok(ask(job));
     assert.equal(ask(job), false);
@@ -156,36 +156,48 @@ test('purchase counts refill evenly across a minute boundary and a clock reversa
     assert.equal(ask(job), false);
     clock.ms--;
   }
-  clock.ms = MINUTE + 5000;
+  clock.ms = MINUTE + 250;
   const paid = { jobId: 'ended', stage: 'ended' };
   assert.ok(ask(paid));
   assert.equal(ask(paid), false);
 });
 
+test('a program that asks three times a second is never refused, from the start of a payment to a late delivery', () => {
+  const { ask, clock } = harness(), job = { jobId, stage: 'open' };
+  for (let i = 0; i < 60; i++) assert.ok(ask(job));
+  for (const stage of ['signed', 'ended']) {
+    job.stage = stage;
+    for (let second = 0; second < 180; second++) {
+      clock.ms += 1000;
+      for (let i = 0; i < 3; i++) assert.ok(ask(job), `${stage} ${second}`);
+    }
+  }
+});
+
 test('each ended purchase has its own count', () => {
   const { ask } = harness();
   for (let n = 0; n < 6; n++) {
-    for (let i = 0; i < 12; i++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
+    for (let i = 0; i < 240; i++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
   }
   const job = { jobId, stage: 'ended' };
-  for (let i = 0; i < 12; i++) assert.ok(ask(job));
+  for (let i = 0; i < 240; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
 });
 
 test('a full table preserves active and spent counts and reserves paid delivery', () => {
   const { ask, places, clock } = harness();
   const first = { jobId, stage: 'ended' };
-  for (let i = 0; i < 12; i++) assert.ok(ask(first));
+  for (let i = 0; i < 240; i++) assert.ok(ask(first));
   const open = { jobId: 'live', stage: 'open' };
   const held = Array.from({ length: 3 }, () => places.take(open));
   assert.ok(held.every(Boolean));
   for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'ended' }));
   const paid = { jobId: 'delivery', stage: 'ended' };
-  for (let i = 0; i < 12; i++) assert.ok(ask(paid));
+  for (let i = 0; i < 240; i++) assert.ok(ask(paid));
   assert.equal(ask(paid), false);
   assert.equal(ask(open), false);
   assert.equal(ask(first), false);
-  clock.ms = 4999;
+  clock.ms = 249;
   assert.equal(ask(first), false);
   clock.ms++;
   assert.ok(ask(first));
@@ -203,7 +215,7 @@ test('all configured delivery places can be active together beyond the usual tab
   assert.equal(ask(job), false);
   first.end();
   second.end();
-  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  for (let i = 0; i < 238; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
   for (const place of held) place.end();
 });
@@ -243,7 +255,7 @@ test('at capacity an ended order keeps its active requests and draws', () => {
   assert.equal(ask(job), false);
   report.end();
   delivery.end();
-  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  for (let i = 0; i < 238; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
   for (let i = 0; i < 11; i++) assert.ok(ask({ jobId: 'other-' + i, stage: 'ended' }));
   for (let i = 0; i < 2; i++) assert.ok(ask({ jobId: 'another', stage: 'ended' }));
@@ -306,13 +318,13 @@ test('a body of more than 8,192 tokens is general before it is parsed or looked 
   assert.equal(parse.mock.callCount(), 2);
 });
 
-test('each signed purchase has three concurrent requests alongside the other purchases', () => {
+test('each signed purchase has six concurrent requests alongside the other purchases', () => {
   for (const maxConcurrent of [1, 2, 3, 8]) {
     const { places, ask } = harness({ maxConcurrent });
     const held = Array.from({ length: maxConcurrent }, () => places.take(null));
     for (const id of ['one', 'two', 'three']) {
       const job = { jobId: id, stage: 'signed' };
-      for (let i = 0; i < 3; i++) held.push(places.take(job));
+      for (let i = 0; i < 6; i++) held.push(places.take(job));
       assert.equal(ask(job), false);
     }
     assert.ok(held.every(Boolean));
@@ -323,7 +335,7 @@ test('each signed purchase has three concurrent requests alongside the other pur
 });
 
 test('each signed and late order has its own draws beyond the unsigned table size', () => {
-  for (const [stage, count] of [['signed', 60], ['ended', 12]]) {
+  for (const [stage, count] of [['signed', 240], ['ended', 240]]) {
     const { ask } = harness();
     for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage }));
     for (let i = 0; i < 2; i++) {
@@ -340,11 +352,11 @@ test('open requests and signed requests draw on one count through signing', () =
   const open = places.take(job);
   assert.ok(open);
   job.stage = 'signed';
-  const signed = [places.take(job), places.take(job)];
+  const signed = Array.from({ length: 5 }, () => places.take(job));
   assert.ok(signed.every(Boolean));
   assert.equal(ask(job), false);
   for (const place of [open, ...signed]) place.end();
-  for (let i = 0; i < 57; i++) assert.ok(ask(job));
+  for (let i = 0; i < 234; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
 });
 
@@ -353,7 +365,7 @@ test('the unsigned table bounds additional orders while signed orders keep their
   for (let i = 0; i < 1024 + 60; i++) assert.ok(ask({ jobId: String(i), stage: 'open' }));
   assert.equal(ask({ jobId, stage: 'open' }), false);
   const promoted = { jobId: '1024', stage: 'signed' };
-  for (let i = 0; i < 59; i++) assert.ok(ask(promoted));
+  for (let i = 0; i < 239; i++) assert.ok(ask(promoted));
   assert.equal(ask(promoted), false);
   assert.ok(ask({ jobId, stage: 'signed' }));
 });
@@ -375,7 +387,7 @@ test('a fully refilled entry keeps its active requests through table reuse', () 
   const job = { jobId, stage: 'signed' };
   // The purchase was idle before, so its entry must have left the cleanup's queue.
   assert.ok(ask(job));
-  const held = Array.from({ length: 3 }, () => places.take(job));
+  const held = Array.from({ length: 6 }, () => places.take(job));
   assert.ok(held.every(Boolean));
   for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'signed' }));
   clock.ms = MINUTE;

@@ -32,9 +32,14 @@ const noWork = (w, leg) => assert.deepEqual(work(w), [0, 0, 0, 0, 0], leg);
 const unknownJob = (answer, leg) => refused(answer, 404, 'peer_unknown_job', leg);
 
 test('seller custody refuses a foreign expired or unleased delegation before signing or reading', async (t) => {
+  // Each control comes two seconds after the one before, so this one order stays within its request allowance.
+  const realNow = performance.now.bind(performance);
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => realNow() + elapsed);
   const w = await commandWorld(t);
   const s = await mint(w, 1, { sessionMs: 2 * LIFETIME_MS, delegationMs: 3 * LIFETIME_MS });
   const control = async (requestId, leg) => {
+    elapsed += 2000;
     w.reset();
     unknownJob(await send(w, commandOf(s, { requestId })), `${leg}: the control request is admitted`);
     assert.equal(commandRows(w).filter((row) => row.requestId === requestId).length, 1, `${leg}: the control request prepares its row`);

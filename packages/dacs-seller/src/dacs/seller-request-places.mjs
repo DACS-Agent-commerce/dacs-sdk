@@ -9,11 +9,14 @@ const MAX_ENTRIES = 1024;
 const MAX_READING = 256;
 // A command in a 64 KiB body has far fewer. A body with more is a general request.
 const MAX_TOKENS = 8192;
+// While a payment is in progress the buyer's program asks again every second, and after the approval it also looks up
+// each answer first. The counts of a signed order leave twice that pace, also right after a restart. Its six places at once
+// hold the running payment, the four reports that may wait for it, and one more that is told it is in progress.
 const STAGE_LIMITS = Object.freeze({
-  started: Object.freeze({ requests: 10, atOnce: 2 }),
+  started: Object.freeze({ requests: 30, atOnce: 2 }),
   open: Object.freeze({ requests: 60, atOnce: 3 }),
-  signed: Object.freeze({ requests: 60, atOnce: 3 }),
-  ended: Object.freeze({ requests: 12, atOnce: 2 }),
+  signed: Object.freeze({ requests: 240, atOnce: 6 }),
+  ended: Object.freeze({ requests: 240, atOnce: 2 }),
 });
 
 // Scan literal field names and string values in the bounded body once. Ignore payload data,
@@ -82,7 +85,7 @@ export function createJobLook({ db, now }, paths) {
 }
 
 function createBucket(capacity, windowMs, now) {
-  const maxScaled = capacity * windowMs;
+  let maxScaled = capacity * windowMs;
   let scaled = maxScaled;
   let at = now();
   const refill = () => {
@@ -99,6 +102,13 @@ function createBucket(capacity, windowMs, now) {
     },
     draw() {
       scaled -= windowMs;
+    },
+    // A larger capacity from now on. What was drawn stays drawn.
+    grow(larger) {
+      refill();
+      scaled += (larger - capacity) * windowMs;
+      capacity = larger;
+      maxScaled = larger * windowMs;
     },
   };
 }
@@ -146,6 +156,8 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       pools.open.idle.delete(jobId);
       entry.pool = pool;
       entry.overflow = null;
+      entry.atOnce = STAGE_LIMITS.signed.atOnce;
+      entry.requests.grow(STAGE_LIMITS.signed.requests);
       pool.entries.set(jobId, entry);
       if (!entry.active) pool.idle.set(jobId, time);
     }
