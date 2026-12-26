@@ -1,7 +1,10 @@
 import { describe, expect, test } from "vitest";
+import { charactersNormalized, charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 
 import {
   aggregateCompositeVerification,
+  aggregatePresenceAwareCompositeVerification,
+  classifyPresenceClaimRequirement,
   canonicalize,
   contentHash,
   ed25519Sign,
@@ -243,6 +246,102 @@ async function withResult(
     ...patch,
   });
 }
+
+describe("claim references in presence decisions", () => {
+  const long = `${VERIFIER}?note=`.padEnd(64 * 1024, "a");
+  const member = { scheme: "key", verificationRequired: false };
+  const selection: CompositeBundleRequirement = {
+    requirementVersion: "1", required: [member], primaryClaimSelector: "key",
+  };
+
+  function identity(presentedBy: string): IdentityBundle {
+    return {
+      bundleVersion: "1", presentedBy, presentedAt: NOW - 1,
+      claims: [
+        ...Array.from({ length: 128 }, (_, i) => ({ ref: `key:${i.toString(16)}` })),
+        { ref: VERIFIER },
+      ],
+      presentation: { kind: "siwd", address: presentedBy, message: "test", signature: "pending" },
+    };
+  }
+
+  test("reads one exact reference across claims of its scheme", () => {
+    const bundle = identity(VERIFIER);
+    const read = charactersNormalized(() => {
+      expect(classifyPresenceClaimRequirement(bundle, member, NOW, long)).toBe("pass");
+    });
+    expect(read).toBeLessThan(8 * long.length);
+  });
+
+  test("reads the presenter once when selecting a presence claim", () => {
+    const bundle = identity(long);
+    const read = charactersNormalized(() => {
+      expect(aggregatePresenceAwareCompositeVerification({
+        bundle, requirement: selection, evaluatedAt: NOW, verified: [],
+      })).toBe("pass");
+    });
+    expect(read).toBeLessThan(8 * long.length);
+  });
+
+  test("matches verified entries against one presented identity", async () => {
+    const { ref } = await fixture();
+    const bundle = identity(VERIFIER);
+    bundle.claims = [{ ref: long, verifiedBy: ref }];
+    const requirement = { scheme: "key", verificationRequired: true };
+    const verified = identity(VERIFIER).claims.map((claim) => ({
+      requirement, ref, decision: "pass" as const, claimRef: claim.ref,
+    }));
+    const read = charactersNormalized(() => {
+      expect(aggregatePresenceAwareCompositeVerification({
+        bundle, requirement: { ...selection, required: [requirement] }, evaluatedAt: NOW, verified,
+      })).toBe("pass");
+    });
+    expect(read).toBeLessThan(8 * long.length);
+  });
+
+  test("shares parsed claims across presence requirements", () => {
+    const bundle = identity(VERIFIER);
+    bundle.claims = [{ ref: long }];
+    const required = Array.from({ length: 48 }, () => ({ scheme: "lei", verificationRequired: false }));
+    const read = charactersNormalized(() => {
+      expect(aggregatePresenceAwareCompositeVerification({
+        bundle, requirement: { requirementVersion: "1", required }, evaluatedAt: NOW, verified: [],
+      })).toBe("fail");
+    });
+    expect(read).toBeLessThan(12 * long.length);
+  });
+
+  test("reads one presenter in the authenticated record selector", async () => {
+    const f = await fixture();
+    const bundle = identity(long);
+    const bundleHash = identityBundleHash(bundle);
+    const bytes = signedBytes("dacs-bundle-presentation:v1:", bundleHash);
+    if (bundle.presentation.kind !== "siwd") throw new Error("expected SIWD");
+    bundle.presentation.signature = Buffer.from(
+      ed25519Sign(bytes, privateKeyFromSeed(VERIFIER_SEED)),
+    ).toString("hex");
+    const record = await withRecord(f.record, {
+      evaluatedParty: VERIFIER, bundleHash, requirementHash: sha256Hex(canonicalize(selection)),
+      dealSpecific: [], overallDecision: "pass",
+    });
+    const read = await charactersNormalizedUntilSettled(async () => {
+      await expect(verifyCompositeVerificationRecord(record, {
+        ...f.expected, evaluatedParty: VERIFIER, bundleHash, requirement: selection, dealSpecific: [],
+        presence: { bundle, sessionRecipeRegistrySnapshotHash: "c".repeat(64) },
+      }, {
+        ...f.deps,
+        isSessionRecipeRegistrySnapshotAuthenticated: () => true,
+        verifyIdentityPresentation: ({ bundle: candidate, bundleHash: hash }) =>
+          candidate.presentation.kind === "siwd" && ed25519Verify(
+            signedBytes("dacs-bundle-presentation:v1:", hash),
+            Buffer.from(candidate.presentation.signature, "hex"),
+            publicKeyFromSeed(VERIFIER_SEED),
+          ),
+      })).resolves.toMatchObject({ status: "valid" });
+    });
+    expect(read).toBeLessThan(32 * long.length);
+  });
+});
 
 describe("strict DACS-2 composite verification closure", () => {
   test("implements the complete §7.7.1 required, oneOf and cross-precedence matrix", async () => {
