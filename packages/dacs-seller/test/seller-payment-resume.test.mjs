@@ -409,12 +409,17 @@ test('a stop during the writer wait keeps the delegated CREATE unsent', async (t
 });
 
 test('a busy SQLite writer cannot start a send after the broadcast timeout', async (t) => {
-  const w = approvingWallet(t), input = w.input(), journal = w.open(), writer = new DatabaseSync(w.path);
+  const w = approvingWallet(t), input = w.input();
+  let writer = null;
+  const journal = w.open({
+    approveSendAhead: async () => {
+      writer.exec('BEGIN IMMEDIATE');
+      return { approval: { release: async () => writer.exec('ROLLBACK') } };
+    },
+  });
+  writer = new DatabaseSync(w.path);
   t.after(() => { writer.close(); journal.close(); });
-  w.grant.send = 'open';
-  w.grant.atSendApproval = () => writer.exec('BEGIN IMMEDIATE');
   await assert.rejects(delegated(journal, input), { code: 'wallet_broadcast_timeout' });
-  writer.exec('ROLLBACK');
   await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' });
   assert.deepEqual([w.calls.broadcast, w.marker(input.logicalAddress).disposition], [0, 'prepared']);
 });
@@ -596,15 +601,18 @@ test('the marker store refuses both replacement and send of a live sending CREAT
 
 test('a stop during SQLite writer contention ends the send wait before broadcast', async (t) => {
   const w = approvingWallet(t), input = w.input(), stop = new AbortController();
-  const journal = w.open({ approvalSignal: stop.signal }), writer = new DatabaseSync(w.path);
+  let writer = null;
+  const journal = w.open({
+    approvalSignal: stop.signal,
+    approveSendAhead: async () => {
+      writer.exec('BEGIN IMMEDIATE');
+      setImmediate(() => stop.abort());
+      return { approval: { release: async () => writer.exec('ROLLBACK') } };
+    },
+  });
+  writer = new DatabaseSync(w.path);
   t.after(() => { writer.close(); journal.close(); });
-  w.grant.send = 'open';
-  w.grant.atSendApproval = () => {
-    writer.exec('BEGIN IMMEDIATE');
-    setImmediate(() => stop.abort());
-  };
   await assert.rejects(delegated(journal, input), { code: 'operator_closing' });
-  writer.exec('ROLLBACK');
   assert.equal(w.marker(input.logicalAddress).disposition, 'prepared');
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
@@ -681,36 +689,47 @@ test('a delegated CREATE kept prepared across a separate writer process or a sto
     await new Promise((resolve) => { child.once('close', resolve); child.stdin.end(); });
   };
   t.after(releaseChild);
-  w.grant.send = 'open';
-  w.grant.atSendApproval = holdInChild;
+  journal.close();
+  journal = w.open({
+    approveSendAhead: async () => {
+      await holdInChild();
+      return { approval: { release: releaseChild } };
+    },
+    broadcast: async (signed) => { w.calls.broadcast++; sent.push(signed.signedTransaction); w.node.land(signed.txHash); },
+  });
   await assert.rejects(delegated(journal, input), { code: 'wallet_broadcast_timeout' });
   const kept = await journal.readSignedProjection(input);
-  await releaseChild();
   assert.equal(w.marker(input.logicalAddress).disposition, 'prepared');
   assert.deepEqual([w.calls.sign, w.calls.broadcast], [1, 0]);
   journal.close();
   journal = w.open({ broadcast: async (signed) => { w.calls.broadcast++; sent.push(signed.signedTransaction); w.node.land(signed.txHash); } });
-  w.grant.atSendApproval = null;
+  w.grant.send = 'open';
   const scope = await scopeOf(journal, input);
   assert.equal((await delegated(journal, input, { resume: true, scope })).status, 'rebroadcast');
   assert.deepEqual([w.calls.sign, w.calls.broadcast, sent.length], [1, 1, 1]);
   assert.deepEqual(JSON.parse(sent[0]), kept);
 
-  // Stop and reopen during the writer wait.
+  // Stop and reopen during the writer wait; release the lock before withhold runs.
   const s = approvingWallet(t), sInput = s.input(), sSent = [];
   const stop = new AbortController();
-  let sJournal = s.open({ approvalSignal: stop.signal, broadcast: async (signed) => { s.calls.broadcast++; sSent.push(signed.signedTransaction); s.node.land(signed.txHash); } });
-  const writer = new DatabaseSync(s.path);
+  let writer = null;
+  let sJournal = s.open({
+    approvalSignal: stop.signal,
+    approveSendAhead: async () => {
+      writer.exec('BEGIN IMMEDIATE');
+      setImmediate(() => stop.abort());
+      return { approval: { release: async () => writer.exec('ROLLBACK') } };
+    },
+    broadcast: async (signed) => { s.calls.broadcast++; sSent.push(signed.signedTransaction); s.node.land(signed.txHash); },
+  });
+  writer = new DatabaseSync(s.path);
   t.after(() => { writer.close(); sJournal.close(); });
-  s.grant.send = 'open';
-  s.grant.atSendApproval = () => { writer.exec('BEGIN IMMEDIATE'); setImmediate(() => stop.abort()); };
   await assert.rejects(delegated(sJournal, sInput), { code: 'operator_closing' });
   const sKept = await sJournal.readSignedProjection(sInput);
-  writer.exec('ROLLBACK');
   assert.equal(s.marker(sInput.logicalAddress).disposition, 'prepared');
   sJournal.close();
   sJournal = s.open({ broadcast: async (signed) => { s.calls.broadcast++; sSent.push(signed.signedTransaction); s.node.land(signed.txHash); } });
-  s.grant.atSendApproval = null;
+  s.grant.send = 'open';
   const sScope = await scopeOf(sJournal, sInput);
   assert.equal((await delegated(sJournal, sInput, { resume: true, scope: sScope })).status, 'rebroadcast');
   assert.deepEqual([s.calls.sign, s.calls.broadcast, sSent.length], [1, 1, 1]);
@@ -804,7 +823,7 @@ test('an approval or authorization refusal during a stop writes withheld', async
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
-test('unreadable signature domain and extended SQLite busy or locked codes keep the CREATE prepared', async (t) => {
+test('waiting, busy, locked, and unreadable domain errors before sending keep the CREATE prepared', async (t) => {
   const runMarked = async (code, { activeRig = false, domainError = null, expected = 'prepared' } = {}) => {
     const w = approvingWallet(t), input = w.input(), journal = w.open();
     t.after(() => journal.close());
@@ -836,7 +855,7 @@ test('unreadable signature domain and extended SQLite busy or locked codes keep 
     activeRig: true,
     domainError: Object.assign(new Error('TEST domain read timed out', { cause: new Error('timed out') }), { code: 'wallet_signature_domain_unreadable' }),
   });
-  for (const code of ['SQLITE_BUSY_RECOVERY', 'SQLITE_BUSY_SNAPSHOT', 'SQLITE_LOCKED_SHAREDCACHE', 'SQLITE_LOCKED_VTAB']) {
+  for (const code of ['wallet_journal_busy', 'SQLITE_LOCKED', 'SQLITE_BUSY_RECOVERY', 'SQLITE_BUSY_SNAPSHOT', 'SQLITE_LOCKED_SHAREDCACHE', 'SQLITE_LOCKED_VTAB']) {
     await runMarked(code);
   }
   await runMarked('SQLITE_BUSYISH', { expected: 'withheld' });
