@@ -11,7 +11,7 @@ import {
   snapshotCanonicalJsonConfig,
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
-import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type { AttestationRef, ChainTxRef } from "../artifacts/types.js";
 import { isComponentSignature } from "../artifacts/signatures.js";
 import {
@@ -835,7 +835,7 @@ async function evaluateSettlementEvidence(
   }
 
   // ── Attestation ref (§7.5.2 content addressing) ─────────────────────────
-  const signing = recordSigningBytes(record, "SettlementEvidence", isSettlementEvidence);
+  const signing = signingBytesFor(record, "SettlementEvidence", isSettlementEvidence);
   if (!signing.ok) fail("evidence has no bytes that a signature could cover");
   if (
     ctx.paymentAddress && isObj(ctx.paymentAddress) &&

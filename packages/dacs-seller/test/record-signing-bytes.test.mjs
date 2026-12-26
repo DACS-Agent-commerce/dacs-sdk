@@ -5,7 +5,7 @@ import {
   identityBundleHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isIdentityBundle, isListing,
   isPayeeBoundAgreementDocument, isRailDefinitionWire, isRevocationMarker, isSettlementEvidence, signComponentArtifact, signedBytes,
 } from '@kynesyslabs/dacs';
-import { capture, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { capture, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { admitWireRequestBody, WireError } from '@kynesyslabs/dacs/wire';
 import {
   attachIdentityPresentation, attachListingSignature, buildUnsignedIdentityBundle, identityPresentationInput, listingSigningMessage,
@@ -36,7 +36,7 @@ const others = kind => Object.values(records).filter(value => value !== records[
 function sameBytes(kind, record) {
   const [label, passes] = kinds[kind];
   const hash = kind === 'IdentityBundle' ? identityBundleHash(record) : contentHash(record);
-  const input = recordSigningBytes(record, kind, passes);
+  const input = signingBytesFor(record, kind, passes);
   assert.equal(input.ok, true, kind);
   assert.equal(input.value.recordHash, hash);
   assert.deepEqual(input.value.bytes, new TextEncoder().encode(label + hash));
@@ -51,7 +51,7 @@ for (const [kind, [, passes]] of Object.entries(kinds)) {
 
   test(`other records have no signed bytes as a ${kind}`, () => {
     for (const other of others(kind)) {
-      const result = recordSigningBytes(other, kind, passes);
+      const result = signingBytesFor(other, kind, passes);
       assert.equal(result.ok, false);
       assert.equal(result.error.code, 'SIGNING-RECORD-INVALID');
       assert.equal(result.error.next, 'stop');
@@ -68,18 +68,18 @@ test('only presentation bytes allow a value changed by canonical encoding', () =
     for (const extra of [-0, undefined]) {
       const value = { ...record, extra };
       if (kind === 'IdentityBundle') sameBytes(kind, value);
-      else assert.equal(recordSigningBytes(value, kind, () => true).error.code, 'SIGNING-RECORD-INVALID');
+      else assert.equal(signingBytesFor(value, kind, () => true).error.code, 'SIGNING-RECORD-INVALID');
     }
   }
 });
 
 test('a type outside the table stops before validation', () => {
-  const result = recordSigningBytes(records.Listing, 'EntitlementRecord', () => assert.fail('unexpected validation'));
+  const result = signingBytesFor(records.Listing, 'EntitlementRecord', () => assert.fail('unexpected validation'));
   assert.equal(result.error.code, 'SIGNING-PAIR-NOT-LISTED');
 });
 
 test('a record exceeding the byte limit has no signing input', () => {
-  const result = recordSigningBytes({ extra: 'a'.repeat(1_048_577) }, 'Listing', () => true);
+  const result = signingBytesFor({ extra: 'a'.repeat(1_048_577) }, 'Listing', () => true);
   assert.equal(result.error.code, 'BYTE-LIMIT-EXCEEDED');
 });
 
@@ -155,7 +155,7 @@ test('only an authentic revocation marker establishes revocation', async t => {
 
 test('payment evidence passes the validated bytes directly to the effect signer', async t => {
   const { createSellerAgent } = await privateModule(new URL('../src/dacs/seller-agent.mjs', import.meta.url), [], source => source
-    .replace('signEvidence = async (jobId, unsigned)', 'signEvidence = async (jobId, unsigned, sign, recordSigningBytes)')
+    .replace('signEvidence = async (jobId, unsigned)', 'signEvidence = async (jobId, unsigned, sign, signingBytesFor)')
     .replace('  return api;', '  return { ...api, signEvidence };'));
   const now = () => NOW;
   const agent = await createSellerAgent({ ...agentSigning({ claim: seller.claim, sign: assert.fail }),
@@ -166,7 +166,7 @@ test('payment evidence passes the validated bytes directly to the effect signer'
   const result = new Uint8Array(64).fill(37);
   let validated;
   function captureInput(...args) {
-    const input = recordSigningBytes(...args);
+    const input = signingBytesFor(...args);
     validated = input.value.bytes;
     return input;
   }
@@ -184,9 +184,9 @@ test('payment evidence passes the validated bytes directly to the effect signer'
     }, captureInput);
     assert.deepEqual(actual, artifact);
   }
-  await assert.rejects(agent.signEvidence(draft.jobId, {}, assert.fail, recordSigningBytes), { code: 'evidence_invalid', status: 500 });
+  await assert.rejects(agent.signEvidence(draft.jobId, {}, assert.fail, signingBytesFor), { code: 'evidence_invalid', status: 500 });
   const failure = new Error('signing unavailable');
-  await assert.rejects(agent.signEvidence(draft.jobId, draft, () => { throw failure; }, recordSigningBytes), error => error === failure);
+  await assert.rejects(agent.signEvidence(draft.jobId, draft, () => { throw failure; }, signingBytesFor), error => error === failure);
 });
 
 test('seeded seller records keep the exact signing bytes', () => {

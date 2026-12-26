@@ -1,7 +1,7 @@
 // Run-time port of http-mcp/src/dacs/delivery-evidence.mjs at DACS-Agent-commerce/frontend
 // 15fdf23: the whole file.
 import { isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===[...keys].sort().join(',');
@@ -15,7 +15,7 @@ export function isNativeDeliveryEvidence(value,writer,logicalAddress){
     ||!exact(value.deliverableAnchor,['kind','locator'])||value.deliverableAnchor.kind!=='storage-program'||value.deliverableAnchor.locator!==`dacs4:deliverable:${value.jobId}`
     ||!Number.isSafeInteger(value.observedAt)||value.observedAt<0||!exact(value.signature,['algorithm','signer','value'])||value.signature.algorithm!=='ed25519'||value.signature.signer!==writer)return false;
   try {
-    const input=recordSigningBytes(value,'SettlementEvidence',isSettlementEvidence);
+    const input=signingBytesFor(value,'SettlementEvidence',isSettlementEvidence);
     return input.ok && verifyDemosSignature({address:addressForClaim(writer),message:Buffer.from(input.value.bytes).toString('utf8'),signature:value.signature.value});
   } catch { return false; }
 }

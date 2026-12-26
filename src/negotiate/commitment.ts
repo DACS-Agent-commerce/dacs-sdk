@@ -17,7 +17,7 @@ import {
   TransientError,
 } from "../errors.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   COMPONENT_SIGNATURE_ALGORITHMS,
   signComponentArtifact,
@@ -1225,7 +1225,7 @@ function recordBytes(
   kind: "PayeeBoundAgreementDocument" | "FinalityCommitmentRecord",
   check: (value: unknown) => boolean,
 ): Uint8Array {
-  const input = recordSigningBytes(record, kind, check);
+  const input = signingBytesFor(record, kind, check);
   if (!input.ok) throw new DacsError(`${kind} has no bytes to sign or check (${input.error.code})`);
   return input.value.bytes;
 }
@@ -1627,7 +1627,7 @@ async function commitAgreementForPattern(
     signer: input.commitmentSigner.signer,
     value: PLACEHOLDER_SIGNATURE_VALUE,
   };
-  const signing = recordSigningBytes(unsigned, "FinalityCommitmentRecord", (value) =>
+  const signing = signingBytesFor(unsigned, "FinalityCommitmentRecord", (value) =>
     isRecord(value) && isFinalityCommitmentRecord({ ...value, signature: placeholder }));
   if (!signing.ok) {
     throw new DacsError("finality commitment draft is not normative");

@@ -28,7 +28,7 @@ import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { keepVetCleanupReads } from './vet-cleanup-read.mjs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize, sameCanonicalClaimIdentity, contentHash,
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
@@ -100,7 +100,7 @@ const released=(answer)=>answer?.disposition==='failed' && answer.resolved===tru
 function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
   if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
   const signed=(passes,signer)=>{
-    const input=recordSigningBytes(value,kind,passes);
+    const input=signingBytesFor(value,kind,passes);
     return input.ok && sameCanonicalClaimIdentity(value.signature.signer,signer)
       && verifyComponent({signedBytes:input.value.bytes,signature:value.signature});
   };

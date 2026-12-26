@@ -18,7 +18,7 @@
 // bytes. Nothing marks a value as verified, so there is nothing to forge.
 import { types } from "node:util";
 
-import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type { AgreementArtifact, Listing } from "../artifacts/types.js";
 import { isPayeeBoundAgreementDocument, isChainTxRef, isListing, isReadableAnchorReceipt, isReadableFinalityCommitmentRecord } from "../artifacts/validators.js";
 import { contentHash } from "../canonical/hash.js";
@@ -139,7 +139,7 @@ function assertListingSignature(listing: Listing): void {
   if (signature.algorithm !== "ed25519" || key === null ||
       !carriesClaim(listing.seller.identity.claims, signature.signer) || typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");
-  const input = recordSigningBytes(listing, "Listing", isListing);
+  const input = signingBytesFor(listing, "Listing", isListing);
   if (!input.ok || !verifyEd25519(input.value.bytes, Buffer.from(signature.value, "base64url"), Buffer.from(key).toString("hex"))) fail("continuation_listing_invalid", 500, "LISTING-SIGNATURE");
 }
 
@@ -241,7 +241,7 @@ function assertCommittedAgreement(value: unknown, record: JsonRecord): { agreeme
   // no `priorPaymentDispositionRef` unless the Listing has a `pay-alternative` phase, and TP-1 has none.
   if (OTHER_DISCRIMINATORS.some((name) => name in agreement)) fail("continuation_agreement_invalid", 500, "DISCRIMINATOR");
   if ("priorPaymentDispositionRef" in (agreement.terms as JsonRecord)) fail("continuation_agreement_invalid", 500, "PRIOR-DISPOSITION");
-  const input = recordSigningBytes(agreement, "PayeeBoundAgreementDocument", isPayeeBoundAgreementDocument);
+  const input = signingBytesFor(agreement, "PayeeBoundAgreementDocument", isPayeeBoundAgreementDocument);
   if (!input.ok || input.value.recordHash !== record.agreementHash || agreement.jobId !== record.jobId || !sameCanonical(agreement.listingRef, record.listingRef)) return agreementInvalid();
   const parties = agreement.parties as JsonRecord[];
   const claims = [parties.find((p) => p.role === "buyer")?.primaryClaim, parties.find((p) => p.role === "seller")?.primaryClaim];
@@ -316,7 +316,7 @@ export async function commitmentReceiptTime(value: unknown, agreement: unknown, 
   if (!hasKeys(signature, ["algorithm", "signer", "value"]) || signature.algorithm !== "ed25519" || !sameCanonicalClaimIdentity(signature.signer, scope.seller) ||
       typeof signature.value !== "string" || !SIGNATURE.test(signature.value) ||
       Buffer.from(signature.value, "base64url").toString("base64url") !== signature.value) invalid();
-  const input = recordSigningBytes(record, "FinalityCommitmentRecord", isReadableFinalityCommitmentRecord);
+  const input = signingBytesFor(record, "FinalityCommitmentRecord", isReadableFinalityCommitmentRecord);
   const sellerKey = canonicalDemosAgentPublicKey(scope.seller);
   if (!input.ok || sellerKey === null || !verifyEd25519(input.value.bytes, Buffer.from(signature.value as string, "base64url"), Buffer.from(sellerKey).toString("hex"))) return invalid();
   // CA-6 says who committed; CA-7 that both parties agreed to what was committed.

@@ -3,7 +3,7 @@ import { types as nodeTypes } from "node:util";
 import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { signedBytes } from "../crypto/index.js";
 import type { AnchorReceipt } from "../artifacts/types.js";
-import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   isAnchorReceipt,
   isAttestationRef,
@@ -347,7 +347,7 @@ const isSafeUint = (value: unknown): value is number =>
 const clone = <T>(value: T): T => structuredClone(value);
 
 function evidenceBytes(evidence: unknown, evidenceHash: string): Uint8Array {
-  const input = recordSigningBytes(evidence, "SettlementEvidence", isSettlementEvidence);
+  const input = signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence);
   if (!input.ok || input.value.recordHash !== evidenceHash) {
     throw new Error("durable evidence publication signature is not authenticated");
   }

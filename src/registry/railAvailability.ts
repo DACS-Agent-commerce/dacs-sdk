@@ -1,6 +1,6 @@
 import { types as nodeTypes } from "node:util";
 
-import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
@@ -211,7 +211,7 @@ export function evaluateRailAvailabilitySelection(
     return result("fail", "signature-invalid");
   }
 
-  const input = recordSigningBytes(rail, "RailDefinition", (value) => !malformedRail(value));
+  const input = signingBytesFor(rail, "RailDefinition", (value) => !malformedRail(value));
   if (!input.ok) return result("error", "malformed-rail");
   const railDigest = input.value.recordHash;
   if (authority.stewardClaim === null || authority.stewardPublicKey === null) {

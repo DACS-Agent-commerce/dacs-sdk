@@ -27,7 +27,7 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, isSettlementEvidence, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
@@ -880,7 +880,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!isIdentityBundle(bundle)) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
     // CORE SIG-6: exactly the canonical unpadded Base64URL of 64 bytes.
-    const input = recordSigningBytes(bundle, 'IdentityBundle', isIdentityBundle);
+    const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
     const ok = input.ok && proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({
       signedBytes: input.value.bytes,
       signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
@@ -1576,7 +1576,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
 
   const signEvidence = async (jobId, unsigned) => {
     const signature = { algorithm: 'ed25519', signer: claim, value: PLACEHOLDER_SIGNATURE_VALUE };
-    const input = recordSigningBytes(unsigned, 'SettlementEvidence', draft => isSettlementEvidence({ ...draft, signature }));
+    const input = signingBytesFor(unsigned, 'SettlementEvidence', draft => isSettlementEvidence({ ...draft, signature }));
     if (!input.ok) throw new SellerAgentError('evidence_invalid', `the settlement evidence cannot be signed (${input.error.code})`, 500);
     const value = Buffer.from(await sign(input.value.bytes, { jobId, resumesAfterStop: true })).toString('base64url');
     return { ...unsigned, signature: { ...signature, value } };

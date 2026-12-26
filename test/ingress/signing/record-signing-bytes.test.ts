@@ -356,7 +356,7 @@ for (const type of Object.keys(variedField) as (keyof typeof variedField)[]) {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
         const record = { ...base, [field]: Number(base[field]) + 1 + seed };
         const hash = type === "IdentityBundle" ? identityBundleHash(record as unknown as IdentityBundle) : contentHash(record);
-        const input = given(recordSigningBytes(record, type, passes));
+        const input = given(signingBytesFor(record, type, passes));
         expect(text(input.bytes), String(i)).toBe(domain + hash);
       }
     });

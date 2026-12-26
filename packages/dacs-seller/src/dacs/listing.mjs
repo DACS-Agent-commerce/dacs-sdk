@@ -28,7 +28,7 @@ import {
   BASE_REQUIREMENT, NO_CHOICE, requirementFor,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
@@ -54,7 +54,7 @@ export function utf8(bytes) {
 }
 
 function listingDraftBytes(draft) {
-  const input = recordSigningBytes(draft, 'Listing', isListingDraft);
+  const input = signingBytesFor(draft, 'Listing', isListingDraft);
   if (!input.ok) throw new Error(`the listing draft cannot be signed (${input.error.code})`);
   return input.value.bytes;
 }
@@ -96,7 +96,7 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed,
 }
 
 export function identityPresentationInput(bundle) {
-  const input = recordSigningBytes(bundle, 'IdentityBundle', value => isIdentityBundle(presentedBundle(value, PLACEHOLDER_SIGNATURE_VALUE)));
+  const input = signingBytesFor(bundle, 'IdentityBundle', value => isIdentityBundle(presentedBundle(value, PLACEHOLDER_SIGNATURE_VALUE)));
   if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
   return input.value;
 }
@@ -114,7 +114,7 @@ export function identityBundleAtSignedSize(bundle) {
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
   const signed = presentedBundle(bundle, value);
-  const input = recordSigningBytes(signed, 'IdentityBundle', isIdentityBundle);
+  const input = signingBytesFor(signed, 'IdentityBundle', isIdentityBundle);
   if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
     signedBytes: input.value.bytes,

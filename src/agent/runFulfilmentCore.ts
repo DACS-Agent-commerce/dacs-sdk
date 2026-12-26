@@ -29,7 +29,7 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
 import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
 import {
@@ -2553,7 +2553,7 @@ async function verifySignedEvidence(
   deps: SellerFulfilmentDeps,
 ): Promise<{ status: "ok" } | { status: "invalid" | "indeterminate"; reason: string }> {
   let input: Parameters<SellerFulfilmentDeps["verifyEvidenceSignature"]>[0];
-  const signing = recordSigningBytes(evidence, "SettlementEvidence", isSettlementEvidence);
+  const signing = signingBytesFor(evidence, "SettlementEvidence", isSettlementEvidence);
   if (!signing.ok) {
     return { status: "indeterminate", reason: `SettlementEvidence cannot be checked (${signing.error.code})` };
   }
@@ -2791,7 +2791,7 @@ async function publishEvidence(
   let evidenceHash: string;
   try {
     const signature = { algorithm: evidenceSigner.algorithm, signer: evidenceSigner.signer, value: PLACEHOLDER_SIGNATURE_VALUE };
-    const input = recordSigningBytes(evidence, "SettlementEvidence", (value) =>
+    const input = signingBytesFor(evidence, "SettlementEvidence", (value) =>
       isRecord(value) && isSettlementEvidence({ ...value, signature }));
     if (!input.ok) throw new TypeError(`SettlementEvidence cannot be signed (${input.error.code})`);
     signed = await signComponentArtifact(

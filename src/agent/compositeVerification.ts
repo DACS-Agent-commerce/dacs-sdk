@@ -34,7 +34,7 @@ import {
 } from "../identity/index.js";
 import { sameParsedClaimIdentity } from "../identity/claimReference.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
-import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 
 /** Exact DACS-1 §6.3.3 subset consumed by DACS-2 §7.7.1 aggregation. */
 export interface CompositeClaimRequirement {
@@ -1650,7 +1650,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
     );
   }
 
-  if (!recordSigningBytes(record, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
+  if (!signingBytesFor(record, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
     return invalid("record-shape");
   }
   const recordSignature = await verifyComponentSignature(

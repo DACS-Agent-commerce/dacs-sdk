@@ -3,7 +3,7 @@ import {
   contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, isAnchorReceipt,
   isAttestationRef, isCanonicalJobId, isPayeeBoundAgreementDocument, paymentEvidenceAddress, sha256Hex,
 } from '@kynesyslabs/dacs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, claimForAddress, verifyDemosSignature } from '../signatures.mjs';
 
 export const COMPLETION_READINESS_STANDARD_PIN = 'd45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20';
@@ -60,7 +60,7 @@ export function evaluateCompletionReadiness(operation, protocolView) {
   try { buyer = claimForAddress(t.buyer?.wallet); } catch {}
   const seller = t.seller?.claim;
   const a = p.agreement, artifact = a?.artifact;
-  const agreementInput = recordSigningBytes(artifact, 'PayeeBoundAgreementDocument', isPayeeBoundAgreementDocument);
+  const agreementInput = signingBytesFor(artifact, 'PayeeBoundAgreementDocument', isPayeeBoundAgreementDocument);
   const agreementHash = agreementInput.ok ? agreementInput.value.recordHash : hash(artifact);
   const native = t.protocol?.transportBinding?.source === 'devnet-agreement-transport/v1';
   const view = protocolView;

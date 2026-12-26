@@ -30,7 +30,7 @@ import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../da
 import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 
 export const DEVNET_NATIVE_RPC_PATH = '/portal/api/devnet-native-wallet-rpc';
@@ -1018,7 +1018,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const op=c?.data?.[1];
     const createKind=op?.metadata?.artifactKind;
     const evidence=createKind==='SettlementEvidence' && settlement && !Object.hasOwn(op.data ?? {},'artifactType')
-      && recordSigningBytes(op.data,'SettlementEvidence',isSettlementEvidence);
+      && signingBytesFor(op.data,'SettlementEvidence',isSettlementEvidence);
     const settlementArtifact=evidence && evidence.ok
       && op.data.phase===publication.phase && op.data.outcome==='success' && op.data.paymentAmount?.currency==='DEM'
       && op.metadata.logicalAddress===paymentEvidenceAddress(op.data.jobId,publication.railId,publication.phaseIndex)

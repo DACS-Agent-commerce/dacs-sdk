@@ -14,7 +14,7 @@ import {
   fixedPriceAgreementSignedBytes,
   paymentEvidenceAddress,
 } from '@kynesyslabs/dacs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { bindRequestFeeCeiling, requestFeeCeilingOf, SDK_GAS_OS, signedFeeOs, signedGasAndFeesOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
@@ -90,7 +90,7 @@ export const createPathOf = (bridge) => createPaths.get(bridge);
 // signature, but never rewrites the signed artifact.
 function settlementEvidenceMatches(input, value) {
   if (input.artifactKind !== 'SettlementEvidence' || Object.hasOwn(value, 'artifactType')) return false;
-  const evidence = recordSigningBytes(value, 'SettlementEvidence', isSettlementEvidence);
+  const evidence = signingBytesFor(value, 'SettlementEvidence', isSettlementEvidence);
   if (!evidence.ok
     || !exactKeys(value, ['evidenceVersion', 'jobId', 'phase', 'outcome', 'paymentTxRefs', 'paymentAmount', 'settlementFinality', 'observedAt', 'signature'])
     || value.phase !== 'pay-dem' || value.outcome !== 'success'

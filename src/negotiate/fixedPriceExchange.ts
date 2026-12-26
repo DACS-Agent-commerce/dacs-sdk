@@ -14,7 +14,7 @@ import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
 import { signedBytes as domainSignedBytes } from "../crypto/index.js";
 import { DacsError } from "../errors.js";
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type {
   AgreementSigner,
   UnsignedAgreementArtifact,
@@ -275,7 +275,7 @@ function agreementSigningInput(
     const agreementHash = contentHash(draft as unknown as Record<string, unknown>);
     return { agreementHash, separator, signedBytes: domainSignedBytes(separator, agreementHash) };
   }
-  const input = recordSigningBytes(draft, "PayeeBoundAgreementDocument", (value) =>
+  const input = signingBytesFor(draft, "PayeeBoundAgreementDocument", (value) =>
     isAgreementArtifact(placeholderAgreement(value as UnsignedAgreementArtifact, requiredSigners)));
   if (!input.ok) throw new DacsError(`agreement draft cannot be signed (${input.error.code})`);
   return { agreementHash: input.value.recordHash, separator, signedBytes: input.value.bytes };

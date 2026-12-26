@@ -1,11 +1,11 @@
 import { isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===[...keys].sort().join(',');
 
 export function isNativeDeliveryEvidence(value,writer,logicalAddress){
-  const input=recordSigningBytes(value,'SettlementEvidence',isSettlementEvidence);
+  const input=signingBytesFor(value,'SettlementEvidence',isSettlementEvidence);
   if(!input.ok||!exact(value,['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'])
     ||value.evidenceVersion!=='1'||!isCanonicalJobId(value.jobId)||value.phase!=='deliver-storage-program'||value.outcome!=='success'
     ||!/^[0-9a-f]{64}$/.test(value.dacsSdkAuditSourceHash??'')||logicalAddress!==`dacs4:evidence:${value.jobId}`||!/^[0-9a-f]{64}$/.test(value.deliverableContentHash??'')

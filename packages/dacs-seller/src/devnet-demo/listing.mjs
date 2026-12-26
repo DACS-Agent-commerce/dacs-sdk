@@ -1,4 +1,4 @@
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { assertListingFitsStorage, logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -23,7 +23,7 @@ const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing
  * verifies over its content hash. Pure: it reads nothing and calls no anchor, reader or wallet.
  */
 export function signedListingValid(listing, writer) {
-  const input = recordSigningBytes(listing, 'Listing', isListing);
+  const input = signingBytesFor(listing, 'Listing', isListing);
   return input.ok && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
     && verifyComponent({ signedBytes: input.value.bytes, signature: listing.signature });
 }

@@ -5,7 +5,7 @@
 // CORE CF-1 / CF-2 / SIG-1 and DACS-1 Listing reader. Implementation imports
 // resolve to this repository's SDK workspace; no historical demo is authority.
 import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal, stripSignature } from '@kynesyslabs/dacs/canonical';
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { evaluateRailAvailabilitySelection } from '@kynesyslabs/dacs/registry';
 import {
   signedBytes,
@@ -59,7 +59,7 @@ export function isSignedListing(value) {
 }
 
 function identityPresentationInput(bundle) {
-  const input = recordSigningBytes(bundle, 'IdentityBundle', (draft) => isIdentityBundle({
+  const input = signingBytesFor(bundle, 'IdentityBundle', (draft) => isIdentityBundle({
     ...draft, presentation: { kind: 'per-claim', signatures: [{ ref: draft.presentedBy, signature: PLACEHOLDER_SIGNATURE_VALUE }] },
   }));
   if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
@@ -81,7 +81,7 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
   const signed = { ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } };
-  const input = recordSigningBytes(signed, 'IdentityBundle', isIdentityBundle);
+  const input = signingBytesFor(signed, 'IdentityBundle', isIdentityBundle);
   if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
     signedBytes: input.value.bytes,

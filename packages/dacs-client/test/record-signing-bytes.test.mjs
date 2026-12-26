@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import test from 'node:test';
 import { canonicalize, contentHash, isCompositeVerificationRecord, isSettlementEvidence, sha256Hex } from '@kynesyslabs/dacs';
-import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { DEM_RAIL_RECORD, attachIdentityPresentation, buildUnsignedIdentityBundle } from '../src/dacs/listing.mjs';
 import { evaluateCompletionReadiness } from '../src/dacs/completion-readiness.mjs';
 import { isNativeDeliveryEvidence } from '../src/dacs/delivery-evidence.mjs';
@@ -116,7 +116,7 @@ test('the buyer checks the exact domain and hash for each purchase record', (t) 
     const payment = { evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success', observedAt: presentedAt, signature,
       paymentTxRefs: [{ kind: 'demos', txHash: hash, blockNumber: seed }], paymentAmount: terms.price,
       settlementFinality: { model: 'bft-final', finalityObservedAt: presentedAt } };
-    const input = recordSigningBytes(payment, 'SettlementEvidence', isSettlementEvidence);
+    const input = signingBytesFor(payment, 'SettlementEvidence', isSettlementEvidence);
     assert.equal(input.ok, true);
     assert.equal(input.value.recordHash, contentHash(payment));
     assert.deepEqual(input.value.bytes, new TextEncoder().encode('dacs-evidence:v1:' + contentHash(payment)));

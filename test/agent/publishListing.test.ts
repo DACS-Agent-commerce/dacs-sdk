@@ -500,8 +500,8 @@ describe("publishListingCore (§6.3.4 versioned + write-once — #29/#46)", () =
       RUNS.RailDefinition, RUNS.PayeeBoundAgreementDocument, RUNS.FinalityCommitmentRecord, RUNS.SettlementEvidence]) {
       await expect(publishListingCore((await run()).record as ListingDraft, deps)).rejects.toThrow();
     }
-    const build = signing.recordSigningBytes;
-    const check = vi.spyOn(signing, "recordSigningBytes").mockImplementationOnce((record, kind) => build(record, kind, () => false));
+    const build = signing.signingBytesFor;
+    const check = vi.spyOn(signing, "signingBytesFor").mockImplementationOnce((record, kind) => build(record, kind, () => false));
     try {
       await expect(publishListingCore(listing(), deps)).rejects.toThrow("Listing draft cannot be signed");
     } finally {
