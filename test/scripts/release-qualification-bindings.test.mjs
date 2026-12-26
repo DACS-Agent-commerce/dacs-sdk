@@ -558,6 +558,68 @@ test("a paid run without decisions identifies its run and the missing payment ap
   await refuse(runId(1) + ".*missing.*payment.*decision");
 });
 
+test("a refusal alone supplies no approval for a paid readback", async () => {
+  const { approve, refuse } = await history("wait", "fee readback", "finish");
+  approve(runId(1), { ...requestDecision("payment", 1), decision: "refuse", reason: "operator_declined" });
+  await refuse(runId(1) + ".*missing earlier payment decision");
+});
+
+for (const type of [install, unreadable]) {
+  test(`a ${type} record cannot report a null driver digest`, async () => {
+    const { installed, stage, refuse } = await history("stop after payment", "pass");
+    const clear = previous => { previous.driverSha256 = null; };
+    if (type === install) installed(0, clear);
+    else stage(0, "unreadable", clear);
+    await refuse(runId(0) + ".*driverSha256");
+  });
+}
+
+for (const [problem, evidence] of [["object", {}], ["null item", [null]]]) {
+  test(`earlier evidence must be a list of objects (${problem})`, async () => {
+    const { stage, refuse } = await history("pay", "pass");
+    stage(0, "waiting", previous => { previous.evidence = evidence; });
+    await refuse(runId(0) + ".*evidence");
+  });
+}
+
+for (const [folder, index, error] of [["runs/" + runId(0), 0, "missing run directory"], ["approvals", 1, "missing approvals directory"]]) {
+  test(`a missing ${folder} directory identifies the affected run`, async () => {
+    const { set, refuse } = await history("pay", "pass");
+    const lstat = set.fs.lstat;
+    set.fs.lstat = path => {
+      if (path === join(set.evidenceDirectory, folder)) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+      return lstat(path);
+    };
+    await refuse(runId(index) + ".*" + error);
+  });
+}
+
+test("an earlier run identifies its own entry limit", async () => {
+  const { write, refuse } = await history("pay", "pass");
+  for (let i = 0; i < 255; i++) write(`runs/${runId(0)}/extra-${i}`, {});
+  await refuse("runs/" + runId(0) + ".*too many run entries.*256");
+});
+
+test("the earlier creation identifies its differing jobId", async () => {
+  const { approve, refuse } = await history("wait", "finish");
+  approve(runId(0), decision("different"));
+  await refuse("approvals/" + runId(0) + ".*agreement-create jobId");
+});
+
+test("a payment in the same second cannot authorize a readback", async () => {
+  const { write, record, refuse } = await history("pay", "pass");
+  const id = runId(0).replace("12345678", "aaaaaaaa");
+  write(`runs/${id}/${kind}.json`, { ...record, id: kind + ":" + id, status: "failed",
+    cause: "two_process_timeout", evidence: [...observed, ...paid] });
+  await refuse(id + ".*missing earlier payment decision");
+});
+
+test("a payment without a creation identifies the missing approval", async () => {
+  const { log, refuse } = await retrySet(0);
+  log(0, "payment");
+  await refuse("approvals/" + runId(0) + ".*missing agreement-create decision");
+});
+
 test("a run with no record identifies the required install file", async () => {
   const { set, refuse } = await history("stop before requests", "wait", "finish");
   await set.fs.unlink(join(set.evidenceDirectory, "runs", runId(0), install + ".json"));
