@@ -5,10 +5,10 @@
 // CORE CF-1 / CF-2 / SIG-1 and DACS-1 Listing reader. Implementation imports
 // resolve to this repository's SDK workspace; no historical demo is authority.
 import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal, stripSignature } from '@kynesyslabs/dacs/canonical';
+import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { evaluateRailAvailabilitySelection } from '@kynesyslabs/dacs/registry';
 import {
   signedBytes,
-  identityBundleHash,
   isIdentityBundle,
   isListingDraft,
   DACS_STANDARD_PIN,
@@ -40,7 +40,6 @@ export const DEM_RAIL_RECORD = Object.freeze({
 });
 
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
-const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 const SESSION_NONCE = /^[0-9a-f]{64}$/;
 
 export function utf8(bytes) {
@@ -59,6 +58,14 @@ export function isSignedListing(value) {
   return typeof signature?.value === 'string' && isListingDraft(draft);
 }
 
+function identityPresentationInput(bundle) {
+  const input = recordSigningBytes(bundle, 'IdentityBundle', (draft) => isIdentityBundle({
+    ...draft, presentation: { kind: 'per-claim', signatures: [{ ref: draft.presentedBy, signature: PLACEHOLDER_SIGNATURE_VALUE }] },
+  }));
+  if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
+  return input.value;
+}
+
 /**
  * Builds the unsigned identity bundle `address` presents to the seller, with its hash and the wallet message that signs it.
  * `sessionNonce` is the nonce of the seller's challenge; the client derives none. Throws TypeError unless it is 64 lowercase hex.
@@ -67,16 +74,17 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce
   if (typeof sessionNonce !== 'string' || !SESSION_NONCE.test(sessionNonce)) throw new TypeError('the session nonce must be the seller challenge nonce: 64 lowercase hex');
   const claim = claimForAddress(address);
   const bundle = { bundleVersion: '1', presentedBy: claim, presentedAt, sessionNonce, claims: [{ ref: claim }] };
-  const bundleHash = sha256Hex(canonicalize(bundle));
-  return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
+  const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
+  return { bundle, bundleHash, message: utf8(bytes) };
 }
 
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
   const signed = { ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } };
-  if (!isIdentityBundle(signed) || identityBundleHash(signed) !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
+  const input = recordSigningBytes(signed, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
-    signedBytes: signedBytes(PRESENTATION_SEPARATOR, bundleHash),
+    signedBytes: input.value.bytes,
     signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value },
   });
   if (!ok) throw new Error('identity presentation signature does not verify for the agent wallet');

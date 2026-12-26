@@ -30,7 +30,8 @@ import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../da
 import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
-import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 
 export const DEVNET_NATIVE_RPC_PATH = '/portal/api/devnet-native-wallet-rpc';
 export const DEVNET_NATIVE_BINDING_PATH = '/portal/api/devnet-native-wallet-binding';
@@ -1016,11 +1017,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const native=c?.type === 'native' && c.data?.[0] === 'native' && c.data?.[1]?.nativeOperation === 'send' && Array.isArray(c.data[1].args) && c.data[1].args.length === 2 && c.data[1].args[0] === c.to;
     const op=c?.data?.[1];
     const createKind=op?.metadata?.artifactKind;
-    const settlementArtifact=createKind==='SettlementEvidence' && settlement && !Object.hasOwn(op.data ?? {},'artifactType') && isSettlementEvidence(op.data)
+    const evidence=createKind==='SettlementEvidence' && settlement && !Object.hasOwn(op.data ?? {},'artifactType')
+      && recordSigningBytes(op.data,'SettlementEvidence',isSettlementEvidence);
+    const settlementArtifact=evidence && evidence.ok
       && op.data.phase===publication.phase && op.data.outcome==='success' && op.data.paymentAmount?.currency==='DEM'
       && op.metadata.logicalAddress===paymentEvidenceAddress(op.data.jobId,publication.railId,publication.phaseIndex)
-      && contentHash(op.data)===op.metadata.contentHash && op.data.signature?.signer===`did:demos:agent:${c?.from?.replace(/^0x/,'')}`
-      && verifyDemosSignature({address:c?.from,message:Buffer.from(signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence,op.metadata.contentHash)).toString('utf8'),signature:op.data.signature?.value});
+      && evidence.value.recordHash===op.metadata.contentHash && op.data.signature?.signer===`did:demos:agent:${c?.from?.replace(/^0x/,'')}`
+      && verifyDemosSignature({address:c?.from,message:Buffer.from(evidence.value.bytes).toString('utf8'),signature:op.data.signature?.value});
     const db=op?.metadata?.deliveryBinding;
     const deliveryArtifact=createKind==='Deliverable' && delivery && !Object.hasOwn(op.data ?? {},'artifactType')
       && op.data?.reportVersion==='1' && op.data?.kind==='dacs-chatgpt-plugin/fixture-test-report'

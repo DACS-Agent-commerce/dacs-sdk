@@ -1,4 +1,5 @@
-import { CounterpartyError, DacsError, faultCategory, FINALITY_COMMITMENT_SEPARATOR, isReadableFinalityCommitmentRecord, NotImplementedError, signedBytes, UnsupportedCapabilityError, contentHash } from '@kynesyslabs/dacs';
+import { CounterpartyError, DacsError, faultCategory, isReadableFinalityCommitmentRecord, NotImplementedError, UnsupportedCapabilityError, contentHash } from '@kynesyslabs/dacs';
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { commitmentVerifier, listingPin } from '../dacs/purchase-protocol.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from '../dacs/seller-sr2-agreement-consumer.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
@@ -42,8 +43,9 @@ export function commitmentContradicted(error,{receiptContradicted=false,recordCo
 // own Listing pin) is no contradiction.
 export function commitmentRecordContradicts(record,{agreement,listing,session}) {
   try{
-    if(!isReadableFinalityCommitmentRecord(record)||record.signature.algorithm!=='ed25519'||record.signature.signer!==session.orchestrator)return false;
-    if(commitmentVerifier({signer:record.signature.signer,algorithm:'ed25519',value:record.signature.value,signedBytes:signedBytes(FINALITY_COMMITMENT_SEPARATOR,contentHash(record))})!=='valid')return false;
+    const input=recordSigningBytes(record,'FinalityCommitmentRecord',isReadableFinalityCommitmentRecord);
+    if(!input.ok||record.signature.algorithm!=='ed25519'||record.signature.signer!==session.orchestrator)return false;
+    if(commitmentVerifier({signer:record.signature.signer,algorithm:'ed25519',value:record.signature.value,signedBytes:input.value.bytes})!=='valid')return false;
     const pin=listingPin(listing),samePin=(ref)=>ref?.listingId===pin.listingId&&ref.version===pin.version&&ref.contentHash===pin.contentHash;
     const parties=['buyer','seller'].map((role)=>agreement.parties.find((p)=>p.role===role)?.primaryClaim);
     if(!samePin(agreement.listingRef)||parties.some((claim)=>typeof claim!=='string'))return false;

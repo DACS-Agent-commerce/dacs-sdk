@@ -5,7 +5,6 @@
 // readback. Only an injected operator signer permits identical recovery of a
 // seller evidence CREATE; the user's wallet path remains readback-only.
 import {
-  ARTIFACT_SEPARATORS,
   canonicalize,
   contentHash,
   sha256Hex,
@@ -14,8 +13,8 @@ import {
   createFixedPriceAgreementSigningPlan,
   fixedPriceAgreementSignedBytes,
   paymentEvidenceAddress,
-  signedBytes,
 } from '@kynesyslabs/dacs';
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { bindRequestFeeCeiling, requestFeeCeilingOf, SDK_GAS_OS, signedFeeOs, signedGasAndFeesOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
@@ -89,8 +88,10 @@ export const createPathOf = (bridge) => createPaths.get(bridge);
 // than the SDK's forward-readable validator: this bridge binds the seller
 // writer, phase, rail, phase index, job, address and original component
 // signature, but never rewrites the signed artifact.
-function settlementEvidenceMatches(input, value, hash) {
-  if (input.artifactKind !== 'SettlementEvidence' || Object.hasOwn(value, 'artifactType') || !isSettlementEvidence(value)
+function settlementEvidenceMatches(input, value) {
+  if (input.artifactKind !== 'SettlementEvidence' || Object.hasOwn(value, 'artifactType')) return false;
+  const evidence = recordSigningBytes(value, 'SettlementEvidence', isSettlementEvidence);
+  if (!evidence.ok
     || !exactKeys(value, ['evidenceVersion', 'jobId', 'phase', 'outcome', 'paymentTxRefs', 'paymentAmount', 'settlementFinality', 'observedAt', 'signature'])
     || value.phase !== 'pay-dem' || value.outcome !== 'success'
     || input.logicalAddress !== paymentEvidenceAddress(value.jobId, settlementRail, settlementPhaseIndex)
@@ -101,7 +102,7 @@ function settlementEvidenceMatches(input, value, hash) {
     || !exactKeys(value.settlementFinality, ['model', 'finalityObservedAt']) || value.settlementFinality.model !== 'bft-final'
     || !Number.isSafeInteger(value.observedAt) || value.observedAt < 0 || value.settlementFinality.finalityObservedAt !== value.observedAt
     || !exactKeys(value.signature, ['algorithm', 'signer', 'value']) || value.signature.algorithm !== 'ed25519' || value.signature.signer !== input.writer) return false;
-  const message = Buffer.from(signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, hash)).toString('utf8');
+  const message = Buffer.from(evidence.value.bytes).toString('utf8');
   return verifyDemosSignature({ address: addressForClaim(input.writer), message, signature: value.signature.value });
 }
 
@@ -144,7 +145,7 @@ function snapshot(input) {
       const { signatures, ...draft } = value;
       const message = Buffer.from(fixedPriceAgreementSignedBytes(createFixedPriceAgreementSigningPlan(draft))).toString('utf8');
       if (signatures.some((s) => s.algorithm !== 'ed25519' || !verifyDemosSignature({ address: addressForClaim(s.party), message, signature: s.value }))) fail('invalid', 'Agreement signatures do not authorize these exact signed bytes');
-    } else if (!settlementEvidenceMatches(input, value, hash) && !deliverableMatches(input,value,hash)) {
+    } else if (!settlementEvidenceMatches(input, value) && !deliverableMatches(input,value,hash)) {
       fail('invalid', 'explicit SettlementEvidence/Deliverable kind or bound bytes differ');
     }
   }
