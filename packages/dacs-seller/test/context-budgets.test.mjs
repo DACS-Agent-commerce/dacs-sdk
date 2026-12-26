@@ -369,6 +369,17 @@ test('releasing a hold id ends only that hold, and releasing an effect ends only
  assert.deepEqual(await open(),[`${effect}:x`]);
 });
 
+test('an open commitment keeps its start place after both Vets use their slots', async t => {
+  const f = await fixture(t), { admission, policy, spend } = phasePolicy(t, f.evidencePath);
+  const start = jobId => admission.reserve({ jobId, effect, writes: 2, hold: jobId });
+  assert.equal(await start(JOBS[0]), null);
+  await spend(requestFor({ artifactKind: 'CompositeVerificationRecord', party: buyer, nonce: 1 }));
+  await spend(requestFor({ artifactKind: 'CompositeVerificationRecord', party: seller, nonce: 2 }));
+  assert.equal(await policy.prepare(requestFor({ artifactKind: 'FinalityCommitmentRecord', nonce: 3 })), true);
+  for (let i = 0; i < 9; i++) assert.equal(await start(JOB.slice(0, -1) + i), null);
+  assert.equal(await start(otherJob), 'hourly-write-limit');
+});
+
 test('a committed order can record payment and deliver beside ten unrelated starts', async t => {
   const f = await fixture(t), sellerPolicy = phasePolicy(t, f.evidencePath);
   const start = jobId => sellerPolicy.admission.reserve({ jobId, effect, writes: 2, hold: jobId });

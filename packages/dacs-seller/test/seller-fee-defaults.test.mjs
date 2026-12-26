@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { sellerApprovalFromConfig } from '../src/cli/config.mjs';
 import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuthority, T0, JOBS, PAYMENT_TX_REF, deliveredHashFor, requestFor, confirmationFor } from './helpers/d5-policy-fixtures.mjs';
 
 const { composeSellerApproval, createExactOperatorApproval, createSellerContextAdmission, heldPolicyBudget, parsePolicyLedger, policyRefusal, sellerApprovalSettings, SELLER_POLICY_DEFAULTS, withContextHolds } = await import('../src/devnet-demo/operator-approval.mjs');
@@ -35,6 +36,15 @@ test('the per-write default is 50 DEM and the hourly default 1,200 DEM; a 50 DEM
   const refusal = (rpcFeeDem) => policyRefusal(requestFor({ rpcFeeDem }), policyInputs(paidJob), sellerApprovalSettings(undefined));
   assert.equal(await refusal('47'), null, 'a write whose whole debit is 50 DEM passes');
   assert.equal(await refusal('47.000000001'), 'write-fee-cap', 'one OS more is refused');
+});
+
+test('the default policy from seller config admits all 24 before-payment writes', async t => {
+  const evidencePath = await ledgerPath(t), sellerApproval = sellerApprovalFromConfig({ sellerApproval: null });
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval, now: () => T0 });
+  for (const jobId of JOBS.slice(0, 4)) {
+    assert.equal(await admission.reserve({ jobId, effect: EFFECT, writes: 6, hold: jobId }), null);
+  }
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 24, totalOs: 1200n * DEM });
 });
 
 test('the 1,200 DEM hourly default admits a 100 DEM two-Vet hold that 96 DEM would refuse; ten new starts fill the available places', async (t) => {

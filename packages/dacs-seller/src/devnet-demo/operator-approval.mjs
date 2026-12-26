@@ -1265,13 +1265,11 @@ function freezeRequest(value){
   }
 }
 
-// Under the policy lock, a context step reserves all its Vet writes at the
-// fee cap against the job and before-payment limits in one synced hold line.
-// Each Vet write that starts on a later ledger line
-// converts one held write (contextHoldRows), so the step's second write is
-// never refused for a budget its first one used, and a write that started
-// before the hold never uses the hold's capacity. Manual mode reserves
-// nothing: each write is approved by hand. Resolves null once reserved, or
+// Optional context holds. The shipped seller uses NO_HOLD_POLICY.
+// Under the policy lock, reserve all Vet writes at the fee cap against the
+// job and before-payment limits in one synced line. Only later Vet writes
+// convert slots (contextHoldRows), one per write. Manual mode reserves
+// nothing and requires approval per write. Resolves null once reserved, or
 // the refusal: 'request-shape', 'hold-conflict' (the holdId is bound to
 // another job, effect, write count or fee cap), 'hold-released', or a limit
 // (budgetRefusal). Refusals append nothing; an exact retry syncs the retained
