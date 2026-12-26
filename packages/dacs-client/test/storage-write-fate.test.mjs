@@ -202,3 +202,25 @@ test('the previous hash links each confirmed block to its predecessor', async ()
     await assert.rejects(prove(linked(height)), { code: FATE_UNPROVEN });
   }
 });
+
+// Two consecutive blocks as a node answered them. The proof must follow the field that links these, so a field no node sends turns it red.
+test('the link between blocks is read from the field that recorded node replies carry', async () => {
+  const recorded = JSON.parse(readFileSync(new URL('../../../test/rig/node-replies-b4f11ef.json', import.meta.url), 'utf8'))
+    .filter(({ message, data }) => message === 'getBlockByNumber' && data.blockNumber > 0).map(({ raw }) => JSON.parse(raw).response);
+  const [first, second] = recorded, links = (block, value) => Object.entries(block).flatMap(([key, field]) =>
+    (field === value ? [[key]] : field && typeof field === 'object' && !Array.isArray(field) ? links(field, value).map(path => [key, ...path]) : []));
+  assert.deepEqual([first.number, second.number], [1, 2]);
+  const [path, ...more] = links(second, first.hash);
+  assert.deepEqual(more, [], 'one field links the two recorded blocks');
+  const hashOf = number => number === CLOSING ? CLOSING_HASH : String(number).padStart(64, '0');
+  const replayed = mismatch => node({ replies: {
+    getBlockByNumber: ({ blockNumber }) => {
+      const block = structuredClone(second), at = path.slice(0, -1).reduce((part, key) => part[key], block);
+      Object.assign(block, { number: blockNumber, status: 'confirmed', hash: hashOf(blockNumber) });
+      at[path.at(-1)] = blockNumber === mismatch ? OTHER : hashOf(blockNumber - 1);
+      return envelope(200, block);
+    },
+  } });
+  assert.deepEqual(await prove(replayed()), NEVER);
+  for (const height of [CLOSING + 1, END]) await assert.rejects(prove(replayed(height)), { code: FATE_UNPROVEN });
+});
