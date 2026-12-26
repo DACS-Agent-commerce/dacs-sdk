@@ -804,6 +804,44 @@ test('an approval or authorization refusal during a stop writes withheld', async
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
+test('unreadable signature domain and extended SQLite busy or locked codes keep the CREATE prepared', async (t) => {
+  const runMarked = async (code, { activeRig = false, domainError = null, expected = 'prepared' } = {}) => {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+    w.rewriteMarker(input.logicalAddress, 'prepared');
+    const db = new DatabaseSync(w.path);
+    t.after(() => db.close());
+    const store = createPaymentCreateMarkers({ db, table: 'deliverable_creates', journalId: journal.journalId });
+    const marker = w.marker(input.logicalAddress);
+    let failedOnce = false;
+    const send = store.markedSend({
+      activeRig: () => activeRig, network: { assertWrite() {} }, assertLiveRow() {},
+      locked: async (run) => {
+        if (!domainError && !failedOnce) { failedOnce = true; throw Object.assign(new Error(`TEST ${code}`), { code }); }
+        return run();
+      },
+      authorizationOf: (permit) => () => { permit(); return true; },
+      approvalWait: new AbortController().signal,
+      keptUnsent: (txHash, cause) => Object.assign(new Error('kept unsent', { cause }), { code: 'operator_closing', txHash }),
+      approvesAhead: true, approveSendAhead: async () => ({ approval: { release: async () => {} } }),
+      readSignatureDomain: async () => { if (domainError) throw domainError; return null; }, readTimeoutMs: 200,
+      withDeadline: (run) => run(new AbortController().signal),
+      broadcast: async () => { throw new Error('must not broadcast'); },
+    });
+    await assert.rejects(send({ signedTransaction: '{}', txHash: marker.hash }, allow, input, undefined, marker), { code });
+    assert.equal(w.marker(input.logicalAddress).disposition, expected, code);
+  };
+  await runMarked('wallet_signature_domain_unreadable', {
+    activeRig: true,
+    domainError: Object.assign(new Error('TEST domain read timed out', { cause: new Error('timed out') }), { code: 'wallet_signature_domain_unreadable' }),
+  });
+  for (const code of ['SQLITE_BUSY_RECOVERY', 'SQLITE_BUSY_SNAPSHOT', 'SQLITE_LOCKED_SHAREDCACHE', 'SQLITE_LOCKED_VTAB']) {
+    await runMarked(code);
+  }
+  await runMarked('SQLITE_BUSYISH', { expected: 'withheld' });
+});
+
 test('delegated submit and resume only read back a live CREATE without its marker', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
