@@ -1427,7 +1427,7 @@ function admittedJson(text){
 // The request as the packaged wallet shows it, before any member is used:
 // exact members, this seller's wallet and network, and well-typed coordinates.
 // purpose, evidence, sending and debit.note are display text.
-// Only a selected rig CREATE can carry referenceBlock, pinned to the active rig genesis; a payment-evidence request never does.
+// No request names a referenceBlock any more. A saved approval of an older rig seller can, pinned to that rig's genesis; it stays readable.
 function hasRigReference(c){
   return c?.kind!==PAYMENT_EVIDENCE_CREATE_KIND && Number.isSafeInteger(c?.referenceBlock) && c.referenceBlock>=0
     && typeof c.chainIdentity==='string' && activeRig()?.chain.genesisHash===c.chainIdentity;
