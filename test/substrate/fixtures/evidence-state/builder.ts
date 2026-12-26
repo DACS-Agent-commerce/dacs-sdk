@@ -313,13 +313,14 @@ export function makeTree(owner: string, specs: ReadonlyArray<{
   readonly omitCreatedByTx?: boolean;
   readonly omitLastModifiedByTx?: boolean;
   readonly logicalAddress?: string;
+  readonly storageAddress?: string;
   readonly createdByTx?: string;
   readonly lastModifiedByTx?: string;
 }>): FixtureTree {
   const nullHash = sha256Hex("null");
   const items: FixtureTreeItem[] = specs.map((spec) => {
     const logicalAddress = spec.logicalAddress ?? `dacs1:listing:${spec.label}`;
-    const storageAddress = storageAddressFor(spec.label);
+    const storageAddress = spec.storageAddress ?? storageAddressFor(spec.label);
     const valueBytes = new TextEncoder().encode(fixtureCanonicalJson(spec.value));
     const dataHash = sha256Hex(valueBytes);
     const metadataHash = spec.metadata === undefined ? nullHash : sha256Hex(fixtureCanonicalJson(spec.metadata));
@@ -398,6 +399,7 @@ export interface BuildChainOptions {
   readonly tree?: FixtureTree;
   readonly itemIndex?: number;
   readonly absenceLabel?: string;
+  readonly absence?: { logicalAddress: string; storageAddress: string };
   readonly genesisHash?: string;
   readonly chainId?: number;
   readonly maxAgeMs?: number;
@@ -554,10 +556,11 @@ export function buildSignedChain(options: BuildChainOptions = {}): MutableChain 
   };
 
   const item = tree.items[options.itemIndex ?? 0]!;
-  const absentStorageAddress = options.absenceLabel === undefined ? undefined : storageAddressFor(options.absenceLabel);
+  const absentStorageAddress = options.absence?.storageAddress ??
+    (options.absenceLabel === undefined ? undefined : storageAddressFor(options.absenceLabel));
   const selectedLogical = absentStorageAddress === undefined
     ? item.logicalAddress
-    : `dacs1:listing:${options.absenceLabel}`;
+    : options.absence?.logicalAddress ?? `dacs1:listing:${options.absenceLabel}`;
   const selectedKey = absentStorageAddress ?? item.storageAddress;
   const entry = absentStorageAddress === undefined
     ? tree.entries[item.storageAddress]!

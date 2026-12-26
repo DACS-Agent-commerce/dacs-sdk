@@ -10,7 +10,6 @@ import {
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Identities } from "@kynesyslabs/demosdk/abstraction";
 import type { Demos } from "@kynesyslabs/demosdk/websdk";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -22,7 +21,7 @@ import type { CredentialRead, SavedPass } from "../../src/credentials/types.js";
 import { rawPublicKey } from "../../src/crypto/ed25519Verify.js";
 import type { DemosGcrDomainMetadata, DemosGcrResolution } from "../../src/identity/domainClaimVerification.js";
 import { DAY_SEC, DEFAULT_CREDENTIAL_AGE_DAYS } from "../../src/ingress/v1/contract/compatibility.js";
-import { DemosAdapter, type DemosAnchorReceiptLookup } from "../../src/substrate/DemosAdapter.js";
+import type { DemosAdapter, DemosAnchorReceiptLookup } from "../../src/substrate/DemosAdapter.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
 import type { DemosWriteJournal, DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
 import {
@@ -52,15 +51,15 @@ import type {
 import { stateFactsFromRaw, verifyStateEvidence } from "../../src/substrate/evidence/state.js";
 import type { RawStateProofBundle } from "../../src/substrate/evidence/state.js";
 import {
-  FIXTURE_BASE_TIMESTAMP_SEC,
   FIXTURE_BLOCK_INTERVAL_SEC,
   FIXTURE_MAX_AGE_MS,
   FIXTURE_MAX_FUTURE_SKEW_MS,
   buildSignedChain,
   makeTree,
   makeValidators,
-  storageAddressFor,
 } from "../substrate/fixtures/evidence-state/builder.js";
+import { nodeInclusionAnswer, nodeStorageAnswer } from "../helpers/node-transaction-answer.mjs";
+import recorded from "../../packages/dacs-client/test/fixtures/sr2-public-creates.json" with { type: "json" };
 import type { FixtureBlock, MutableChain } from "../substrate/fixtures/evidence-state/builder.js";
 
 // The source sets no profile revision yet, so these tests supply an example
@@ -164,23 +163,23 @@ const sha256Bytes = (bytes: Uint8Array): string => createHash("sha256").update(b
 
 const SAVED_RPC_URL = "https://saved-node.invalid";
 const CHAIN_ID = 7;
-const GENESIS_HASH = sha256Text("node-evidence-genesis");
+const GENESIS_HASH = recorded.pins.chainIdentity;
 const VALIDATORS = makeValidators(4);
-const WRITER = VALIDATORS[0]!.identity;
+const WRITER = recorded.owner;
 const WRITER_HEX = WRITER.slice(2);
 const WRITER_DID = `did:demos:agent:${WRITER_HEX}`;
 const OTHER_WRITER = VALIDATORS[1]!.identity;
 
-const LOGICAL = "dacs1:listing:example";
+const LOGICAL = recorded.logical;
 const PROGRAM = logicalToStorageProgramName(LOGICAL);
-const NATIVE = storageAddressFor("example");
-const DATA: Record<string, unknown> = { example: true };
+const NATIVE = recorded.valid.content.to;
+const DATA: Record<string, unknown> = recorded.artifact;
 const OTHER_DATA: Record<string, unknown> = { example: false };
 const CONTENT_HASH = sha256Hex(canonicalize(DATA));
-const TX_HASH = sha256Text("example-create-tx");
+const TX_HASH = recorded.valid.hash;
 const OLDER_TX_HASH = sha256Text("example-older-tx");
 const OTHER_TX_HASH = sha256Text("example-update-tx");
-const BLOCK_99_SEC = FIXTURE_BASE_TIMESTAMP_SEC;
+const BLOCK_99_SEC = recorded.valid.content.timestamp / 1_000 - FIXTURE_BLOCK_INTERVAL_SEC;
 const CREDENTIAL_LINK_AT = Date.UTC(2026, 10, 3, 12, 0, 0);
 const DAY_MS = DAY_SEC * 1_000;
 const CHECKER_DID = `did:demos:agent:${"cc".repeat(32)}`;
@@ -250,7 +249,8 @@ const makeTx = (
   signature: { data: "synthetic-signature", type: "ed25519" },
 });
 
-const OUR_CREATE_TX = makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100);
+const OUR_CREATE_TX = { ...recorded.valid, status: "confirmed", blockNumber: 100 };
+const INCLUDED = nodeInclusionAnswer(OUR_CREATE_TX);
 const OLDER_CREATE_TX = makeTx(OLDER_TX_HASH, "CREATE_STORAGE_PROGRAM", OTHER_DATA, 99, { nonce: 6 });
 const OTHER_UPDATE_TX = makeTx(OTHER_TX_HASH, "WRITE_STORAGE", OTHER_DATA, 102, { nonce: 8 });
 const INVENTED_SIGNATURES = {
@@ -263,12 +263,8 @@ const INVENTED_SIGNATURES = {
 };
 const EMPTY_SIGNATURES = { signatures: {} };
 
-const GOOD_STORAGE_READ = {
-  success: true,
-  storageAddress: NATIVE,
-  owner: WRITER,
-  programName: PROGRAM,
-  data: DATA,
+const GOOD_STORAGE_READ: Record<string, unknown> = {
+  ...nodeStorageAnswer(OUR_CREATE_TX),
   createdByTx: TX_HASH,
   lastModifiedByTx: TX_HASH,
   interactionTxs: [TX_HASH],
@@ -288,7 +284,8 @@ function makeExpectedWrite(): Readonly<SentWrite> {
     owner: WRITER,
     nativeAddress: NATIVE,
     valueHash: CONTENT_HASH,
-    nonce: 7,
+    metadataHash: sha256Hex(canonicalize(GOOD_STORAGE_READ.metadata)),
+    nonce: OUR_CREATE_TX.content.nonce,
     txRef: TX_HASH,
     signedTransactionHash: demosSignedTransactionProofHash(OUR_CREATE_TX),
     updatedAt: (BLOCK_99_SEC + FIXTURE_BLOCK_INTERVAL_SEC) * 1_000,
@@ -335,7 +332,7 @@ function buildGoodChain(options: {
   value?: Record<string, unknown>;
   createdByTx?: string;
   lastModifiedByTx?: string;
-  absenceLabel?: string;
+  absent?: boolean;
   txsFor?: (height: number) => string[];
   genesisHash?: string;
   tree?: ReturnType<typeof makeTree>;
@@ -343,6 +340,9 @@ function buildGoodChain(options: {
   const owner = options.owner ?? WRITER;
   const tree = options.tree ?? makeTree(owner, [{
     label: "example",
+    logicalAddress: LOGICAL,
+    storageAddress: NATIVE,
+    metadata: GOOD_STORAGE_READ.metadata,
     value: options.value ?? DATA,
     createdByTx: options.createdByTx ?? TX_HASH,
     lastModifiedByTx: options.lastModifiedByTx ?? TX_HASH,
@@ -356,7 +356,7 @@ function buildGoodChain(options: {
     startTimestampSec: BLOCK_99_SEC,
     genesisHash: options.genesisHash ?? GENESIS_HASH,
     chainId: CHAIN_ID,
-    absenceLabel: options.absenceLabel,
+    absence: options.absent ? { logicalAddress: LOGICAL, storageAddress: NATIVE } : undefined,
     transactionsFor: (_i, height) => options.txsFor ? options.txsFor(height) : height === 100 ? [TX_HASH] : [],
   });
 }
@@ -376,7 +376,7 @@ function buildCases(): readonly SavedAnswers[] {
   });
   const trulyAbsentChain = buildGoodChain({
     tree: makeTree(WRITER, [{ label: "other", value: DATA }]),
-    absenceLabel: "example",
+    absent: true,
   });
   const olderChain = buildGoodChain({
     startHeight: 98,
@@ -414,7 +414,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(block100) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: goodChain.raw,
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
@@ -425,7 +425,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(block100, INVENTED_SIGNATURES) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: badSigRaw,
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
@@ -436,7 +436,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(block100, EMPTY_SIGNATURES) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: emptySigRaw,
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
@@ -447,7 +447,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(findBlock(laterChain, 100)) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: laterChain.raw,
       trust: laterChain.trust,
       clock: laterChain.input.clock!,
@@ -456,9 +456,9 @@ function buildCases(): readonly SavedAnswers[] {
     {
       name: "row failed, status included, record names this write",
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
-      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
+      transactions: { [TX_HASH]: { ...OUR_CREATE_TX, status: "failed" } },
       blocks: { 100: rpcBlockFromFixture(block100) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: goodChain.raw,
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
@@ -469,7 +469,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: null },
       blocks: { 100: rpcBlockFromFixture(block100) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: goodChain.raw,
       trust: goodChain.trust,
       clock: goodChain.input.clock!,
@@ -480,7 +480,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, owner: OTHER_WRITER } },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(findBlock(otherOwnerChain, 100)) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: otherOwnerChain.raw,
       trust: otherOwnerChain.trust,
       clock: otherOwnerChain.input.clock!,
@@ -491,7 +491,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: { ...GOOD_STORAGE_READ, data: OTHER_DATA } },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(findBlock(otherContentChain, 100)) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: otherContentChain.raw,
       trust: otherContentChain.trust,
       clock: otherContentChain.input.clock!,
@@ -515,7 +515,7 @@ function buildCases(): readonly SavedAnswers[] {
         100: rpcBlockFromFixture(findBlock(replacedChain, 100)),
         102: rpcBlockFromFixture(findBlock(replacedChain, 102)),
       },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: replacedChain.raw,
       trust: replacedChain.trust,
       clock: replacedChain.input.clock!,
@@ -526,7 +526,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(findBlock(trulyAbsentChain, 100)) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: trulyAbsentChain.raw,
       trust: trulyAbsentChain.trust,
       clock: trulyAbsentChain.input.clock!,
@@ -544,9 +544,9 @@ function buildCases(): readonly SavedAnswers[] {
     {
       name: "row failed, status included, record absent",
       storageReads: { [NATIVE]: { success: false, errorCode: "NOT_FOUND", error: "Storage program not found" } },
-      transactions: { [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }) },
+      transactions: { [TX_HASH]: { ...OUR_CREATE_TX, status: "failed" } },
       blocks: { 100: rpcBlockFromFixture(findBlock(trulyAbsentChain, 100)) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: trulyAbsentChain.raw,
       trust: trulyAbsentChain.trust,
       clock: trulyAbsentChain.input.clock!,
@@ -563,14 +563,14 @@ function buildCases(): readonly SavedAnswers[] {
         },
       },
       transactions: {
-        [TX_HASH]: makeTx(TX_HASH, "CREATE_STORAGE_PROGRAM", DATA, 100, { status: "failed" }),
+        [TX_HASH]: { ...OUR_CREATE_TX, status: "failed" },
         [OLDER_TX_HASH]: OLDER_CREATE_TX,
       },
       blocks: {
         99: rpcBlockFromFixture(findBlock(olderChain, 99)),
         100: rpcBlockFromFixture(findBlock(olderChain, 100)),
       },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       raw: olderChain.raw,
       trust: olderChain.trust,
       clock: olderChain.input.clock!,
@@ -581,7 +581,7 @@ function buildCases(): readonly SavedAnswers[] {
       storageReads: { [NATIVE]: GOOD_STORAGE_READ },
       transactions: { [TX_HASH]: OUR_CREATE_TX },
       blocks: { 100: rpcBlockFromFixture(block100) },
-      nodeCalls: { getTransactionStatus: { state: "included", blockNumber: 100 } },
+      nodeCalls: { getTransactionStatus: INCLUDED },
       finalResultFrom: 100,
       raw: goodChain.raw,
       trust: goodChain.trust,
@@ -742,9 +742,9 @@ function stateInputFromRaw(
     contractVersion: EVIDENCE_CONTRACT_VERSION,
     profileRevision: profile.revision ?? "",
     chain: trust.chain,
-    purpose: "verify stored listing record",
+    purpose: "verify stored create",
     mode: "ordinary-read",
-    kind: "listing",
+    kind: "storage-write",
     logicalAddress: LOGICAL,
     nativeAddress: NATIVE,
     expectedOwner,
@@ -842,6 +842,7 @@ async function savedNode(answers: SavedAnswers): Promise<SavedNode> {
     },
   };
 
+  const { DemosAdapter } = await import("../../src/substrate/DemosAdapter.js");
   const adapter = new DemosAdapter({
     rpc: SAVED_RPC_URL,
     chainIdentity: GENESIS_HASH,
@@ -1311,7 +1312,8 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
           credentialEarlierSame:
             JSON.stringify(earlierAnswer.read.credentials) === JSON.stringify(savedCredRead.credentials),
           credentialReusePassed: reuseAnswer.read.credentials.some(
-            (entry) => entry.standing === "checked" && entry.decision === "pass",
+            (entry) => entry.standing === "checked" && entry.decision === "pass" &&
+              entry.readFor === savedCredRead.jobId && entry.fetchedAt === savedPass.fetchedAt,
           ),
           credentialReusedCount: reuseAnswer.reused.length,
           secondFetchCount: forbidden.secondFetch,
@@ -1324,6 +1326,9 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
     }, 30_000);
   });
 } else {
+  const { DemosAdapter } = await import("../../src/substrate/DemosAdapter.js");
+  const { Identities } = await import("@kynesyslabs/demosdk/abstraction");
+
   afterEach(() => {
     vi.restoreAllMocks();
   });
