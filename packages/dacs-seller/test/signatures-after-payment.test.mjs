@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { contentHash, logicalToStorageProgramName, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 import { verifyComponent } from '../src/dacs/listing.mjs';
 import { verifyFixtureRecord } from '../src/dacs/fixture-anchors.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/signature-domain.mjs';
@@ -26,7 +26,7 @@ async function replay() {
     try {
       assert.equal((await f.agent.commit({ jobId })).status, 'committed');
       const payment = { jobId, txHash: 'a'.repeat(64), payerPayingKey: f.buyer.claim };
-      writeFileSync(file, JSON.stringify({ payment, rows: [...f.anchors.rows], writes: [], messages: [], steps: [] }));
+      writeFileSync(file, JSON.stringify({ payment, rows: [...f.anchors.rows], writes: [], messages: [], octets: [], steps: [] }));
     } finally { f.close(); }
     const steps = ['payment saved', 'signature saved', 'signature saved', 'record saved', 'signature saved', 'record saved',
       'signature saved', 'signature saved', 'record saved', 'answer saved'];
@@ -43,7 +43,20 @@ async function replay() {
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-const { rows, messages, writes, answer, replay: repeated } = await replay();
+const { rows, messages, octets, writes, answer, replay: repeated } = await replay();
+
+test('the signer receives the exact evidence and write bytes across restarts', () => {
+  const expected = [];
+  for (const address of [answer.evidenceAddress, answer.deliverableAddress, answer.deliveryEvidenceAddress]) {
+    const scope = { ...rows.get(address).artifact };
+    delete scope.signature;
+    delete scope.signatures;
+    const hash = sha256Hex(canonicalize(scope));
+    if (address !== answer.deliverableAddress) expected.push('dacs-evidence:v1:' + hash);
+    expected.push('dacs-chatgpt-plugin/fixture-sr2-write/v1:' + address + ':' + hash);
+  }
+  assert.deepEqual(octets, expected.map(message => [...Buffer.from(message, 'utf8')]));
+});
 
 test('the seller signs payment and delivery evidence for a delivered order', () => {
   assert.equal(answer.status, 'delivered');

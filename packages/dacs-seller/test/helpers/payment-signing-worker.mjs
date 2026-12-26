@@ -21,6 +21,7 @@ const effectSigner = {
     queueMicrotask(() => {
       if (f.store.signature('signature:' + sha256Hex(bytes)).disposition !== 'present') throw new Error('signature not retained');
       state.messages.push(Buffer.from(bytes).toString());
+      state.octets.push([...bytes]);
       stop('signature saved');
     });
     return signature;
