@@ -122,10 +122,10 @@ debits at most 50 DEM, network fee included, and no setting raises that ceiling.
 With `sellerApproval` in `policy` mode the seller approves by default at most
 24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
 hourly amounts. These amounts are not the receipt fee ceilings of step 7.
-With the defaults the seller starts at most 10 orders in a rolling hour, where it
-started 12 before. Each start holds two writes and 100 DEM. The seller now keeps
-three writes and 150 DEM free for orders that are already paid, so that their
-payment evidence, Deliverable and delivery evidence are not held up by new orders. An hourly limit below six writes, or below
+The default limits allow up to ten new orders per rolling hour because each start
+holds two writes and 100 DEM and the seller reserves three writes and 150 DEM
+for payment evidence, the Deliverable and delivery evidence on paid orders.
+An hourly limit below six writes, or below
 six times the DEM limit for one write, keeps nothing free.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
@@ -2247,7 +2247,10 @@ orders stored in the data directory cannot be read; `doctor` names the cause.
 
 `init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
 seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
-hour. Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
+rolling hour. The default limits allow up to ten new orders per rolling hour because
+reserving three writes and 150 DEM for paid orders leaves 21 writes and 1,050 DEM
+for starts that each require two writes and 100 DEM.
+Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
 approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
 the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
 manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
@@ -2363,10 +2366,12 @@ records a close. At the cutoff the host closes the retained signed commitment un
 including when a broadcast may have reached the node. It checks at startup and during admission sweeps.
 The wallet section of seller status gives the hold reason and the required and observed blocks when known.
 
-To reuse the number, the seller must prove that the exact signed transaction did not execute. The confirmed
-closing block must cover its reference block. The seller checks the retained hash, the closing block and
-the next 11 blocks plus five safety blocks, the unused account number, the empty storage address and a
-complete exact-name lookup on the bound connection. It saves the proof before ending reservations.
+The seller saves the close mark once the send has settled, then records a confirmed block at or
+above the signed reference block. If a broadcast may have reached the node, the seller starts the
+count at the next confirmed block. It checks 11 execution blocks and five safety blocks after that.
+Reuse requires an unknown transaction hash, an unused account number, an empty storage address
+and a complete exact-name lookup on the bound connection. A failed transaction known to the node
+keeps the number held. The seller saves the proof before ending reservations.
 Inclusion and a used number go through readback. A restart, elapsed time or a failed read leaves the hold in place.
 
 A resend starts only when something reads that write or needs the wallet: an order's
