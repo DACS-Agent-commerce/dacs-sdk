@@ -63,7 +63,9 @@ function shop(stopAt = 0, sent = false) {
     currentLocal: () => ({ connectionId: 'one' }),
     observeIdentity: async () => pins.chainIdentity,
     fetchImpl: async (url, options) => {
-      assert.ok(locked && artifacts.get(key).commitmentClose);
+      assert.equal(locked, false);
+      assert.ok(artifacts.get(key).commitmentClose);
+      node.onRead?.();
       if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
       const { message, data } = JSON.parse(options.body).params[0];
       node.calls.push(message);
@@ -132,18 +134,22 @@ function shop(stopAt = 0, sent = false) {
 }
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
-  test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async () => {
+  test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async t => {
+    let time = 0;
+    t.mock.method(performance, 'now', () => time);
     const s = shop(stopAt);
     let sweep = s.open();
     await sweep();
     if (s.stopped()) { sweep = s.open(); await sweep(); }
     assert.equal(s.held().state, 'held');
     assert.match(s.held().write.reason, /Needs block 116.*Current block 100/);
+    time += 120_000;
     s.node.head = 115;
     await sweep();
     if (s.stopped()) { sweep = s.open(); await sweep(); }
     assert.equal(await s.completeNext(), false);
     assert.equal(s.released(), false);
+    time += 120_000;
     s.node.head = 116;
     await sweep();
     if (s.stopped()) { sweep = s.open(); await sweep(); }
@@ -192,10 +198,13 @@ test('an acknowledged commitment closes to sends and stays held on inclusion', a
 for (const listed of [false, true]) {
   const saves = listed ? 6 : 10;
   for (let stop = 0; stop <= saves; stop++) {
-    test(`an acknowledged commitment ${listed ? 'listed in the last execution block stays held' : 'absent through the margin frees the number'}${stop ? ' after save ' + stop : ''}`, async () => {
+    test(`an acknowledged commitment ${listed ? 'listed in the last execution block stays held' : 'absent through the margin frees the number'}${stop ? ' after save ' + stop : ''}`, async t => {
+      let time = 0;
+      t.mock.method(performance, 'now', () => time);
       const s = shop(stop, true);
       let sweep = s.open();
       const check = async (head) => {
+        time += 120_000;
         s.node.head = head;
         await sweep();
         if (s.stopped()) { sweep = s.open(); await sweep(); }
@@ -344,7 +353,7 @@ for (const offset of [-1, 0, 1]) {
     const s = shop();
     s.node.now = 40_000 + offset;
     await s.open()();
-    assert.equal(s.node.locks, offset < 0 ? 0 : 1);
+    assert.equal(s.node.locks, offset < 0 ? 0 : 3);
     assert.equal(Boolean(s.artifacts.get(s.first.key).commitmentClose), offset >= 0);
     if (offset < 0) {
       assert.deepEqual(s.saved, []);
@@ -455,4 +464,17 @@ test('a sent commitment stays held when the successor of the saved head names a 
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
   assert.equal(s.ended(), undefined);
+});
+
+test('a change to the commitment during chain readback keeps every reservation', async () => {
+  const s = shop(), sweep = s.open();
+  await sweep();
+  s.node.head = 116;
+  const { key } = s.first;
+  const changed = { ...s.artifacts.get(key), revision: 2 };
+  s.node.onRead = () => { s.artifacts.set(key, changed); };
+  await sweep();
+  assert.deepEqual(s.artifacts.get(key), changed);
+  assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'held');
 });

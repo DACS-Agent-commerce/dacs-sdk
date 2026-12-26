@@ -58,7 +58,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     return { scope, address, payee, deadline, ref, tx, commitment };
   }
 
-  async function check({ key, row, artifacts, chain, pins }, stop) {
+  async function check({ key, row, artifacts, chain, pins }, turn) {
     const { jobId } = row.input.artifact;
     if (db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId)) {
       missing.delete(jobId);
@@ -83,11 +83,17 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || row.receipt.transactionRef.value !== row.hash || row.receipt.blockRef.height !== String(tx.blockNumber)
       || !isDeepStrictEqual(row.receipt.blockRef, commitment.anchorReceipt.blockRef)
       || commitment.anchorReceipt.transactionRef.value !== row.hash) return;
+    if (!isDeepStrictEqual(row, await artifacts.get(key))) return;
     const save = async change => {
-      if (!isDeepStrictEqual(row, await artifacts.get(key)) || order(jobId)?.scope !== scope) throw new Error('order changed');
-      row = { ...row, unpaidClose: { scope, ...change } };
-      await artifacts.put(key, row);
-      if (!isDeepStrictEqual(row, await artifacts.get(key))) throw new Error('closing record changed');
+      turn.check();
+      return artifacts.withWalletLock(key, async () => {
+        if (!isDeepStrictEqual(row, await artifacts.get(key)) || order(jobId)?.scope !== scope) throw new Error('order changed');
+        turn.check();
+        row = { ...row, unpaidClose: { scope, ...change } };
+        await artifacts.put(key, row);
+        if (!isDeepStrictEqual(row, await artifacts.get(key))) throw new Error('closing record changed');
+        turn.progress();
+      });
     };
     const saved = row.unpaidClose;
     if (saved !== undefined && (saved?.scope !== scope || !count(saved.closingBlock?.time) || saved.closingBlock.time < current.deadline
@@ -102,9 +108,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         if (!checked) return save({ closingBlock });
         if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
-      const result = await closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } }, stop);
-      if (stop?.aborted) return;
+      const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } }, turn.signal));
+      turn.check();
       if (result.timedOut) timedOut.add(jobId);
       else timedOut.delete(jobId);
       if (result.historyMissing) missing.add(jobId);
@@ -113,6 +119,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       const { head, first, last } = result, { closingBlock } = row.unpaidClose;
       await save({ closingBlock, head, first, last, digest: hashOf({ scope, closingBlock, head, first, last }) });
     }
+    turn.check();
     if (complete(row.unpaidClose, scope) && order(jobId)?.scope === scope) {
       missing.delete(jobId);
       timedOut.delete(jobId);

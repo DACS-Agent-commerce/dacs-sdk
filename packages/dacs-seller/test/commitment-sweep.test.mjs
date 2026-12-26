@@ -1,0 +1,121 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { commitmentSweep } from '../src/devnet-demo/commitment-sweep.mjs';
+
+const key = n => 'demo/artifact/' + n;
+const order = (n, stage = 'verified') => [key(n), { stage, input: { artifactKind: 'FinalityCommitmentRecord', artifact: { jobId: n } } }];
+
+function clock(t) {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  return ms => { now += ms; t.mock.timers.tick(ms); };
+}
+
+test('a timed sweep continues behind the last read and reaches 200 unpaid orders among 10,000 closed rows', async t => {
+  const advance = clock(t), rows = [];
+  for (let n = 0; n < 200; n++) {
+    for (let i = 0; i < 50; i++) rows.push(order(200 + n * 50 + i, 'expired'));
+    rows.push(order(n));
+  }
+  const reads = [], closed = new Set(), visited = new Set();
+  let answering = false, started;
+  const sweep = commitmentSweep({ entries: async () => rows }, async (name, row, turn) => {
+    visited.add(row.stage);
+    if (closed.has(name)) return;
+    await turn.read(async () => {
+      reads.push(name);
+      started.resolve();
+      if (!answering) await new Promise(() => {});
+    });
+    turn.check();
+    closed.add(name);
+    row.unpaidClose = { digest: name };
+  });
+  for (let n = 0; n < 200; n++) {
+    started = Promise.withResolvers();
+    const pass = sweep();
+    await started.promise;
+    advance(30_000);
+    await pass;
+    assert.equal(reads.length, n + 1);
+    assert.equal(closed.size, 0);
+    advance(30_000);
+  }
+  assert.equal(new Set(reads).size, 200);
+  answering = true;
+  for (let n = 0; n < 13; n++) {
+    const count = reads.length;
+    await sweep();
+    assert.equal(reads.length - count, Math.min(16, 400 - count));
+    advance(60_000);
+  }
+  assert.equal(closed.size, 200);
+  assert.deepEqual([...visited], ['verified']);
+});
+
+test('idle reads wait up to fifteen minutes, a checkpoint resets the delay and a saved proof is usable immediately', async t => {
+  const advance = clock(t), rows = [order(1)];
+  let reads = 0, saved = 0, checkpoint = false;
+  const sweep = commitmentSweep({ entries: async () => rows }, async (name, row, turn) => {
+    if (row.unpaidClose?.digest) { saved++; return; }
+    await turn.read(async () => { reads++; });
+    if (checkpoint) turn.progress();
+  });
+  for (const delay of [120, 240, 480, 900, 900]) {
+    const count = reads;
+    await sweep();
+    advance(delay * 1000 - 1);
+    await sweep();
+    assert.equal(reads, count + 1);
+    advance(1);
+  }
+  checkpoint = true;
+  await sweep();
+  checkpoint = false;
+  await sweep();
+  assert.equal(reads, 7);
+  rows[0][1].unpaidClose = { digest: 'saved' };
+  await sweep();
+  assert.equal(saved, 1);
+  assert.equal(reads, 7);
+});
+
+test('a shared deadline interrupts the next proof with only the rest of the turn available', async t => {
+  const advance = clock(t), reads = [], ready = Promise.withResolvers();
+  const sweep = commitmentSweep({ entries: async () => [order(1), order(2), order(3)] }, async (name, row, turn) => {
+    await turn.read(async () => {
+      reads.push(name);
+      if (name === key(1)) advance(29_999);
+      else if (name === key(2)) { ready.resolve(turn.signal); await new Promise(() => {}); }
+    });
+  });
+  const pass = sweep(), signal = await ready.promise;
+  assert.equal(signal.aborted, false);
+  advance(1);
+  await pass;
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(reads, [key(1), key(2)]);
+  await sweep();
+  assert.equal(reads[2], key(3));
+});
+
+test('a late reply keeps the order held when the deadline has interrupted its proof', async t => {
+  const advance = clock(t), entered = Promise.withResolvers(), answer = Promise.withResolvers();
+  let saves = 0;
+  const sweep = commitmentSweep({ entries: async () => [order(1)] }, async (name, row, turn) => {
+    await turn.read(async () => {
+      entered.resolve();
+      await answer.promise;
+      turn.check();
+      saves++;
+    });
+  });
+  const pass = sweep();
+  await entered.promise;
+  advance(30_000);
+  await pass;
+  answer.resolve();
+  await Promise.resolve();
+  assert.equal(saves, 0);
+});
