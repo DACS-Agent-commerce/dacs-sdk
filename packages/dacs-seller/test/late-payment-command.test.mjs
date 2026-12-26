@@ -214,3 +214,17 @@ test('signature review keeps the late read deadline while the observation hook r
   assert.equal(check(), false);
   assert.deepEqual([w.seen.released, w.seen.entered], [[], 0]);
 });
+
+test('late authority timeouts through two causes give an unsigned undecided refusal', async (t) => {
+  let failure;
+  const w = lateHost(t, { readback: () => { throw failure; } });
+  failure = error('tp1_authority_timeout', 500);
+  for (let depth = 0; depth <= 2; depth++) {
+    const { refused, answer } = await w.ask(reportOf('one'));
+    assert.deepEqual([refused?.status, refused?.code, answer], [503, 'operation_uncertain', undefined], 'depth ' + depth);
+    failure = new Error('authority read', { cause: failure });
+  }
+  failure = error('session_scope_refused', 403);
+  assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
+  assert.deepEqual([w.seen.runs, w.seen.released, w.seen.entered], [[], [], 0]);
+});

@@ -40,6 +40,9 @@ function requireJobId(jobId) {
 
 /** Transport refusal with a stable code, HTTP status and optional original cause. */
 export class SellerTransportError extends Error {
+  static isAuthorityTimeout(error) {
+    return [error, error?.cause, error?.cause?.cause].some(cause => cause?.code === 'tp1_authority_timeout');
+  }
   constructor(code, status = 401, options) { super(code, options); this.code = code; this.status = status; }
 }
 

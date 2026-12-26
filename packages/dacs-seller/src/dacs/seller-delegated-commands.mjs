@@ -195,7 +195,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   // A read can time out while opening the request, checking its endpoint proof or signing the answer.
   // None of those failures establishes an outcome for the buyer.
   const unsignedFailure = (res, error) => {
-    const timedOut = [error, error?.cause, error?.cause?.cause].some((cause) => cause?.code === 'tp1_authority_timeout');
+    const timedOut = SellerTransportError.isAuthorityTimeout(error);
     return refuseUnsigned(res, timedOut ? new SellerTransportError('operation_uncertain', 503, { cause: error }) : error);
   };
 
