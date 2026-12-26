@@ -80,6 +80,9 @@ async function sameTerms(listing, config, claim) {
  * the purchased report cannot carry (empty or over 200 characters). Returns nothing.
  */
 export function assertTp1ListingTerms(terms) {
+  if (!Number.isSafeInteger(terms.deadlineSecAfterCommit) || terms.deadlineSecAfterCommit < 61) {
+    throw new SellerConfigError('seller_config_invalid', 'listing.deadlineSecAfterCommit');
+  }
   let origin = null;
   try { origin = new URL(terms.publicEndpoint).origin; } catch { /* refused below */ }
   if (!isPublicEndpoint(terms.publicEndpoint) || origin !== terms.publicEndpoint) throw new SellerConfigError('seller_config_invalid', 'publicOrigin');

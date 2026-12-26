@@ -984,7 +984,7 @@ test('the reachable listing publish command under the state lock reads 32 valid 
 test('each represented term changed after a stage-5 publication from local stages is refused listing_already_published before any read, and a term changed during an unfinished attempt is refused listing_terms_differ_from_attempt without changing the attempt, also through the real dispatcher\'s refusal report', async (t) => {
   const w = await publishWorld(t);
   await storeLocalStages(w);
-  const changes = { title: 'TEST other', description: 'TEST other', displayName: 'TEST other', category: 'test.other', tags: ['other'], priceDem: '2', deadlineSecAfterCommit: 60 };
+  const changes = { title: 'TEST other', description: 'TEST other', displayName: 'TEST other', category: 'test.other', tags: ['other'], priceDem: '2', deadlineSecAfterCommit: 61 };
   for (const config of [...Object.entries(changes).map(([key, value]) => ({ ...w.config, listing: { ...w.config.listing, [key]: value } })),
     { ...w.config, publicOrigin: 'https://other.example.invalid' }]) {
     writeConfig(w.dataDirectory, config);

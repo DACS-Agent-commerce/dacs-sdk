@@ -148,7 +148,11 @@ The placeholders:
 - `<listener-port>`: the loopback port the seller listens on behind Caddy.
 - `<listing-id>`, `<listing-display-name>`, `<listing-title>`, `<listing-description>`,
 `<listing-category>` and `<price-dem>`, with `tags`: the held Listing's terms as published.
-- `<deadline-seconds>`: the Listing's delivery deadline after commitment, in seconds.
+- `<deadline-seconds>` sets the Agreement deadline in whole seconds from the order timestamp.
+  The minimum is 61 seconds. The seller signs a fresh commitment only with more than
+  60 seconds left to record it. Allow time for both Vets, the Agreement and approval.
+  At the minimum those steps must finish in under one second. A published Listing
+  with a shorter deadline can still start and reports its deadline at startup.
 - `<service-text>`: the text the seller delivers.
 - `<enrollment-attestation-key>`: the 32-byte Ed25519 public key that the testnet node
 operator has published for enrollment attestations, as 43 characters of canonical
