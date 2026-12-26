@@ -6,7 +6,9 @@ the qualification scripts write.
 ## The evidence directory
 
 - Use a separate evidence directory for each release candidate and each purchase. Keep the same
-  directory for every attempt at that purchase, including readbacks.
+  directory for every attempt at that purchase, including readbacks. If more than one attempt passed,
+  select the latest passing run by its UTC timestamp. Keep the earlier passes and their approvals.
+  Runs in the same second cannot establish which came first.
 - The scripts create `index/` and `manifests/` inside it. `index/` holds one small file per result id. It
   records which content hash that id was qualified with.
 - Never edit a result or an index entry in place. A result whose content changed under an existing id is

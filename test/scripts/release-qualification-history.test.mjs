@@ -48,6 +48,31 @@ test("a tied failed run with matching paid writes is refused even with an empty 
   await refuse(tied, "paid-write-agreement-create");
 });
 
+test("the latest passing run can read back a purchase approved in an earlier pass", async () => {
+  const { set, result, store, produce } = await purchase(passing);
+  store(passing, result);
+  store(later, result);
+  set.writeResult({ ...result, id: result.kind + ":" + later });
+  assert.equal((await produce()).outcome, "created");
+});
+
+test("selecting an earlier pass identifies the later passing run", async () => {
+  const { result, store, refuse } = await purchase(passing);
+  store(passing, result);
+  store(later, result);
+  await refuse(later, "select the latest passing run");
+});
+
+test("a second passing run cannot approve payment again for matching digests", async () => {
+  const { set, result, store, produce } = await purchase(passing);
+  store(passing, result);
+  store(later, result);
+  set.writeResult({ ...result, id: result.kind + ":" + later });
+  const payment = JSON.parse(await set.fs.readFile(join(set.evidenceDirectory, "approvals", passing, "decision-2.json")));
+  set.writeFile(join(set.evidenceDirectory, "approvals", later, "decision-1.json"), Buffer.from(canonicalize({ ...payment, seq: 1 })));
+  await assert.rejects(produce(), { code: "result_binding_mismatch", message: /multiple payment approvals/ });
+});
+
 test("a retained passing run must match the selected result", async () => {
   const { result, store, refuse } = await purchase(passing);
   store(passing, { ...result, evidence: [result.evidence[0]] });

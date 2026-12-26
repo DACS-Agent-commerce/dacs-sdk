@@ -285,7 +285,7 @@ function checkPrevious(previous, kind, runId, record) {
   if (previous.kind !== kind) throw invalid("kind");
   if (previous.id !== kind + ":" + runId) throw invalid("id");
   if (previous.authority !== "production") throw invalid("authority");
-  if (previous.status !== status) throw invalid("status");
+  if (previous.status !== status && !(kind === RUN && previous.status === "passed")) throw invalid("status");
   if (!isPlainObject(previous.bindings)) throw invalid("bindings");
   for (const [field, value] of Object.entries(record.bindings)) {
     if (!Object.hasOwn(previous.bindings, field) || canonicalize(previous.bindings[field]) !== canonicalize(value)) throw invalid(field);
@@ -341,6 +341,9 @@ async function readRun(fs, directory, id, earlier, record) {
     }
     if (!Array.isArray(candidate.evidence) || !candidate.evidence.every(isPlainObject)) throw runMismatch(id, entry + " evidence");
     const write = candidate.evidence.find(item => PAID_WRITES.includes(item.name));
+    if (write && entry === RUN + ".json" && candidate.status === "passed" && runStamp(id) > runStamp(record.id.slice(RUN.length + 1))) {
+      throw refusal("result_binding_mismatch", `runs/${id} reports ${write.name} in a later pass, so select the latest passing run for this purchase.`);
+    }
     if (write) throw runMismatch(id, entry + " unexpected " + write.name);
   }
   return { kind, previous };
