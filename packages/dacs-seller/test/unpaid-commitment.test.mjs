@@ -640,7 +640,7 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
 })) test(`a transfer included before the deadline is delivered once when it is reported after ${label}`, async t => {
   const f = await shop(t), { r } = f, job = resumeJob(208), other = resumeJob(209);
   const deadline = await f.begin(job);
-  // Room for no further order beside this one. A restart would refuse these bare rows, so `early` goes without them.
+  // Room for no further order beside this one. Skip these rows for `early` so the tick that saves the proof leaves the job for the next call to retire.
   if (next && !early) f.openOthers(f.ordersFit());
   f.advanceTo(deadline - 1000);
   const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
@@ -666,6 +666,11 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
   const signedBefore = signatures(), answers = await Promise.all(Array.from({ length: reports }, () => reportPayment(f, job, txHash)));
   const first = answers.find(answer => answer.status === 200);
   assert.ok(first, JSON.stringify(answers.map(answer => answer.body)));
+  for (const otherAnswer of answers) {
+    if (otherAnswer === first) continue;
+    if (otherAnswer.status === 200) assert.deepEqual(otherAnswer.body, first.body);
+    else assert.deepEqual([otherAnswer.status, otherAnswer.body], [503, { error: 'seller_effect_pending', message: 'seller_effect_pending' }]);
+  }
   assert.equal(r.broadcasts(job, address).length, 1);
   assert.equal(r.confirms(job, address).length, 1);
   const effects = r.effects(), signed = signatures(), { nonce } = r.node;
