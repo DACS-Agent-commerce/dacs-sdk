@@ -5,7 +5,10 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
+import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
 import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
+import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
 
 const fixture = (path) => JSON.parse(readFileSync(new URL(`../../../test/${path}`, import.meta.url), 'utf8'));
@@ -93,6 +96,19 @@ test('with its block given, a recorded transaction is proven only in the one for
   await assert.rejects(provenUsedNumberContent({ transaction: SENT, hash: SENT.hash, held: signedOf(SENT, PUBLIC_PINS), address: SENT.content.from, pins: PUBLIC_PINS, rows: [], blockNumber: block,
     readNetworkInfo: async () => { throw new Error('TEST the node is down'); } }), /TEST the node is down/, 'a failed read is the caller\'s');
 });
+
+for (const [place, blockNumber] of [['before activation', 499], ['at activation', 500], ['after activation', 501]]) {
+  test(`a competing payment ${place} proves its number only with a held signature of the same form`, async () => {
+    const { address, signHex } = createEphemeralWallet();
+    const info = activeFrom(500), prefix = signatureDomainPrefix(info.chainId);
+    const payment = (amount, form) => signedTransaction(nativePaymentContent({ from: address, to: SENT.content.from, amount, nonce: 1, timestamp: 1_793_102_400_000 }), signHex, form);
+    const [same, other] = blockNumber < 500 ? ['', prefix] : [prefix, ''];
+    const transaction = payment('1', same);
+    const check = (form) => prove(transaction, OWN_PINS, { held: payment('2', form), info, blockNumber });
+    assert.deepEqual(await check(same), { content: transaction.content, reads: 1 });
+    assert.deepEqual(await check(other), { content: null, reads: 1 });
+  });
+}
 
 test('a recorded answer that differs from the signed transaction in one member proves nothing', async () => {
   const changes = {

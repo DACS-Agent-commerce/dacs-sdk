@@ -234,12 +234,13 @@ test('an order whose bytes are kept over the bare hash waits while the present f
   assert.deepEqual(await r.sign('a'), r.kept);
 });
 
-for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, true], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
-  test(`across the switch a number used by a payment signed in the ${form} form, in a block ${proves ? 'of that form ends' : 'of the other form does not end'} the hold`, async () => {
+for (const [form, prefix, activationHeight, proves] of [['bare', '', REFERENCE + 2, true], ['bare', '', REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 1, false], ['chain-bound', PREFIX, REFERENCE + 2, false]]) {
+  test(`a bare-hash write ${proves ? 'ends' : 'stays held'} when a ${form} payment uses its number ${activationHeight === REFERENCE + 1 ? 'at' : 'one block before'} activation`, async () => {
     const r = await signedOnce({ before: dropped });
     r.chain.activationHeight = activationHeight;
     const other = numberUsed(r, ({ content }) => signedTransaction(content, signText, prefix));
     r.chain.head = OVER;
+    assert.equal(await numberProvenBy(r, other), proves ? r.kept.nonce : null);
     assert.deepEqual(await r.state(), proves ? { state: 'never-executed', numberUsedBy: other, sameLogicalAddress: false } : PENDING);
     assert.deepEqual([(await r.wallet.reservation()).active === null, r.counts()], [proves, { signatures: 1, sends: 1 }]);
   });

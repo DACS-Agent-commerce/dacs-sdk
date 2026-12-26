@@ -560,7 +560,7 @@ test('artifact anchor accepts an empty extra on getAddressNonce only under a rig
   await assert.rejects(() => runWithExtra(''), { code: 'indeterminate' });
   await assert.rejects(() => runWithExtra('unexpected'), { code: 'indeterminate' });
 
-  // Under a rig profile: extra: '' succeeds and sets reference_block, and the kept intent names the form the node answered;
+  // Under a rig profile: extra: '' succeeds, the CREATE names no block (the wallet's SDK fills it in while it signs), and the kept intent names the form the node answered;
   // an anchor made under rig A refuses under rig B with 0 wallet calls.
   const nodeA = await fakeNode(t);
   const nodeB = await fakeNode(t, { sellerOrigins: ['http://127.0.0.1:8797'] });
@@ -579,7 +579,7 @@ test('artifact anchor accepts an empty extra on getAddressNonce only under a rig
     rigAnchor = f.open();
     await rigAnchor.publish({ logicalAddress: `dacs3:commit:${FIXTURE_JOB}`, artifact: rigCommit, artifactKind: 'FinalityCommitmentRecord', writer: fixtureSeller.claim });
     assert.equal(rigWalletCalls, 1);
-    assert.equal(f.captured[0].transaction.content.reference_block, 42);
+    assert.equal(Object.hasOwn(f.captured[0].transaction.content, 'reference_block'), false);
     const kept = [...f.sourceJournal.rows.values(), ...f.journal.rows.values()].filter((row) => row?.signatureDomain !== undefined);
     assert.ok(kept.length > 0);
     for (const row of kept) assert.deepEqual(row.signatureDomain, { activated: true, chainId: rig.signatureChainId });
