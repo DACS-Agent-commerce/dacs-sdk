@@ -30,7 +30,7 @@ export async function openBridge({ origins, route, fresh, node, after }) {
     if (!Object.values(origins).includes(origin)) throw Error("fixture_origin_invalid");
     const result = await route(call, active);
     const payload = JSON.stringify({ status: result.status, headers: Object.fromEntries(result.headers),
-      body: (await bytes(result.body)).toString("base64") });
+      body: (await bytes(result.body)).toString("base64"), clockAheadMs: node.buyerClockAheadMs });
     if (Buffer.byteLength(payload) > LIMIT) throw Error("fixture_exchange_oversized");
     node.exchanges.push(Buffer.byteLength(payload));
     response.writeHead(200, { "content-type": "application/json" });
@@ -70,7 +70,10 @@ export function leaseFor(loader, signalAfter) {
 
 /** Installs the bounded, local-only child dispatcher and returns its seller connector. */
 export function installFixtureTransport({ bridgeUrl, worldToken, origins, lease }) {
-  const localFetch = globalThis.fetch;
+  const localFetch = globalThis.fetch, clock = Date.now;
+  // A world that sets `buyerClockAheadMs` moves the child's Date.now with its next answer.
+  let aheadMs = 0;
+  Date.now = () => clock() + aheadMs;
   globalThis.fetch = async (input, init = {}) => {
     const url = new URL(input);
     if (!Object.values(origins).includes(url.origin)) throw Error("fixture_origin_invalid");
@@ -81,6 +84,7 @@ export function installFixtureTransport({ bridgeUrl, worldToken, origins, lease 
     const response = await localFetch(bridgeUrl + "/" + worldToken, { method: "POST", body, redirect: "error",
       signal: init.signal ? AbortSignal.any([init.signal, timeout]) : timeout });
     const answer = JSON.parse(await bytes(response.body));
+    aheadMs = answer.clockAheadMs ?? 0;
     return new Response(Buffer.from(answer.body, "base64"), { status: answer.status, headers: answer.headers });
   };
   return async call => {

@@ -68,6 +68,8 @@ export function createInstalledPurchaseNode({ feeForm }) {
     if (child && !call) {
       const tx = [...node.applied.values()].find(tx => url.endsWith(tx.content.to));
       if (tx) node.buyerReads.add(kind(tx));
+      // The buyer reads its Agreement and the commitment again after the payment is approved, before it asks the wallet to sign.
+      if (tx && node.buyerClockPassesMs) node.buyerClockAheadMs = node.buyerClockPassesMs - Date.now();
     }
     if (call?.message === "getBlockByNumber" && call.data.blockNumber > 0) {
       const block = await response.json();
