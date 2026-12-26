@@ -336,7 +336,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   time and at most SELLER_BACKGROUND_PAYMENTS_MAX at once; the same report made meanwhile is answered `payment_in_progress`. It
  *   resolves with `{ status, text, sessionAnswer }`: `text` is the canonical `{ request: { requestId, route, jobId, bodyHash }, result: { answer } }`
  *   and `sessionAnswer` the seller key's own proof of it (signSessionAnswer), made on every ask and never stored. A report that is not
- *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log.
+ *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log. One whose
+ *   signature form a person has to check, or whose answer lost its authority read, is refused operation_uncertain (503), unsigned.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability

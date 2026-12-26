@@ -929,7 +929,10 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       const freshId = !prior && protocol.delegatedCommandHandoffs && [state, bundleBuyerCopy, bundleRequest, bundleCountersignature].includes(route);
       const previous = freshId ? routeEntries(protocol, route)[0]?.[0] : undefined;
       const last = previous ? protocol.sellerRequests?.[sessionRequestKey(previous)] : prior, time = now();
-      if (last?.undecided && time >= last.sentAt && time - last.sentAt < REASK_GAP_MS) {
+      // As in `reaskWait`, a wait that would run past the end of the session holds nothing back. One that starts after that end does.
+      const end = protocol.sessionCommandCapability ? sellerSessionEnd(protocol) : protocol.sessionBegin?.scope?.expiresAt ?? Infinity;
+      const crossesEnd = last?.sentAt < end && last.sentAt + REASK_GAP_MS >= end;
+      if (last?.undecided && !crossesEnd && time >= last.sentAt && time - last.sentAt < REASK_GAP_MS) {
         if (route) throw stillUndecided();
         throw new OperationError('seller_session_answer_invalid', 'the seller has not answered yet; ask again after the wait');
       }
@@ -1286,7 +1289,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const wait = reaskWait(state(), requestId, contextAskEnd);
       if (undecided || wait) timeoutMs = Math.floor(end - performance.now() - wait);
       if (undecided && (wait === null || timeoutMs < SELLER_TIMEOUT_MIN_MS)) throw undecided;
-      if (wait) await new Promise((resolve) => { setTimeout(resolve, wait); });
+      if (wait) {
+        await new Promise((resolve) => { setTimeout(resolve, wait); });
+        timeoutMs = Math.min(timeoutMs, Math.floor(end - performance.now()));
+        if (timeoutMs < SELLER_TIMEOUT_MIN_MS) throw undecided ?? stillUndecided();
+      }
       try { return await runCommand(pipe, requestId, timeoutMs); } catch (error) {
         if (error?.code !== 'seller_command_answer_invalid') throw error;
         undecided = error;
@@ -1458,7 +1465,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function resendProposal(pipe, requestId) {
     const p = pipe.holder.get().state.protocol, body = savedCommandBody(p.delegatedCommandHandoffs[requestId]);
     if (body.scope.agreementHash !== null) return runCommand(pipe, requestId);
-    if (undecidedWait(p, requestId, now())) throw stillUndecided();
+    if (reaskWait(p, requestId)) throw stillUndecided();
     if (!undecidedAgain(p, requestId)) {
       try { return await runCommand(pipe, requestId); }
       catch (error) {
@@ -1511,7 +1518,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     });
     const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
     if (entry.answer && !answered.refusal && canonicalize(entry.answer) === canonicalize(answered.answer)) return finishAnswer(sent, requestRecords, entry);
-    const saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: entry.answer ? { paymentProgress: undefined } : {} }));
+    // A lookup keeps the time its payment was sent, so a signed answer without a result saves its own pause before the next ask.
+    const paymentProgress = refusedWithoutResult(entry.route, answered.refusal) ? { requestId, received: now(), pause: REASK_GAP_MS, lookup: false } : undefined;
+    const saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: entry.answer ? { paymentProgress } : {} }));
     if (entry.answer && saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED) requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, entry.route);
     keepBinding(holder, saved);
     return finishAnswer(sent, requestRecords, saved);

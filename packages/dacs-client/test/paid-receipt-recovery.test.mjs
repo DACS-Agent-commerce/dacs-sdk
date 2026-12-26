@@ -148,6 +148,35 @@ test('a payment lookup after the seller restarts and its lease ends leads to one
   assert.equal(b.signatures(), signatures);
 });
 
+for (const [name, second, headers] of [
+  ['unsigned 503', () => ({ status: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'operation_uncertain', message: 'TEST' })) }), [undefined, '1', '1']],
+  ['signed 429', (b) => refusedWith(b, 429, 'peer_buyer_nonce_limit'), [undefined, '1', undefined]],
+]) {
+  test(`after a payment lookup answered ${name} the next ask waits five seconds, also across a restart`, async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), pauses = [], timer = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+      if (!progressTimer()) return timer(callback, ms, ...args);
+      pauses.push(ms);
+      b.advanceBoth(ms);
+      return setImmediate(callback);
+    });
+    const running = resignedAnswer(b, () => IN_PROGRESS), answer = name === 'signed 429' ? second(b) : second;
+    b.changeNext(PAYMENTS, (first) => { b.changeNext(PAYMENTS, answer); return running(first); });
+    await report(b, p);
+    assert.deepEqual([pauses, b.commandSends(PAYMENTS).length], [[1_000], 2]);
+    const { received, pause } = protocolOf(b, p).paymentProgress, signatures = b.signatures();
+    assert.deepEqual([received, pause], [b.now(), 5_000]);
+    assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'payment-observed']);
+    b.restart();
+    b.advanceBoth(1_000);
+    await p.call('protocolRecheck');
+    assert.deepEqual(pauses, [1_000, 4_000], 'the restarted buyer waits for what is left of the pause');
+    assertReceiptHeld(b, p);
+    assert.deepEqual(paymentHeaders(b).map((sent) => sent['x-dacs-replay-only']), headers);
+    assert.equal(b.signatures(), signatures);
+  });
+}
+
 test('a delivery lookup overtaken by a saved payment pause returns a stale check and a later lookup verifies delivery', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
   b.changeNext(PAYMENTS, resignedAnswer(b, () => IN_PROGRESS));

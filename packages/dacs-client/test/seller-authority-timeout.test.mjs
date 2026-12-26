@@ -55,12 +55,13 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
     return p;
   };
 
-  // A command already has its one internal signature when the Base route opens it. An answer read comes after dispatch.
+  // A command is stopped at the read after the one that ends its internal signature: its signed request is stored by then, and the Base
+  // route opens it. An answer read comes after dispatch.
   // A late report has no internal signature and takes its authority at the session answer.
   b.stall = (p, route, at = 'request') => {
     const snapshot = () => ({ order: b.host.order(p.jobId), effects: effects(b, p), signed: [counts.effect, counts.readOnly],
       delegated: b.host.counts.delegatedSignatures, responses: b.host.counts.responseSignatures });
-    let before, after, stage;
+    let before, after, stage, signedReads = 0;
     b.control.beforeTransmit = (path) => {
       if (path !== route) return;
       b.control.beforeTransmit = undefined;
@@ -69,7 +70,7 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       stall = () => {
         if (at === 'late' && sessionAnswers === proofs) return false;
         if (at === 'answer' && b.host.asked.length === answers) return false;
-        if (at === 'request' && !admission(route) && b.host.counts.delegatedSignatures === signed) return false;
+        if (at === 'request' && !admission(route) && (b.host.counts.delegatedSignatures === signed || signedReads++ === 0)) return false;
         before = snapshot();
         const row = b.stored(p.id);
         stage = [row.status, row.state.protocol.stage];
@@ -96,7 +97,9 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       const view = next(b, p);
       assert.match(view, /ask again/i);
       assert.doesNotMatch(view, /refused|failed|finished/i);
-      const end = row.status === 'settled_verified' ? protocol.agreement.artifact.terms.deadline : Date.parse(row.expiresAt);
+      // A proposal is asked for only while the session's command key lasts, which ends before the approval here.
+      const end = row.status === 'settled_verified' ? protocol.agreement.artifact.terms.deadline
+        : route === routes.proposals ? Math.min(Date.parse(row.expiresAt), protocol.sessionCommandCapability.expiresAt) : Date.parse(row.expiresAt);
       assert.ok(view.includes(new Date(end).toISOString()), view);
       return attempt.sentAt;
     };

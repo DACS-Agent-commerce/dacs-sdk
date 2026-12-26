@@ -15,7 +15,7 @@ const { commandExpectation, delegatedCommandBody, savedCommandBody, REASK_GAP_MS
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
 
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
-const { SELLER_DELEGATION_SAFETY_MARGIN_MS } = await import('../src/dacs/protocol-purchases.mjs');
+const { SELLER_DELEGATION_SAFETY_MARGIN_MS, sellerSessionEnd } = await import('../src/dacs/protocol-purchases.mjs');
 const { SELLER_REQUEST_POLICY } = await import('../src/dacs/seller-http.mjs');
 
 const { contextChallenge: CHALLENGE, context: CONTEXT, commitments: COMMITMENTS, payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
@@ -148,6 +148,23 @@ test('a payment with an undecided answer is asked about again only after the gap
   await recheckAt(b, p, REASK_GAP_MS, PAYMENTS);
   assert.ok(b.commandSends(PAYMENTS).length > sends, 'after it the payment is asked about again');
   assert.ok(entriesOn(b, p).slice(1).every(([, { reaskOf }]) => reaskOf === first), 'under a new ID that names the first');
+  assertReceiptHeld(b, p);
+  assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
+});
+
+test('a payment whose undecided answer came right before the end of the session is asked about at once after that end', async (t) => {
+  const startAt = Math.floor(Date.now() / 1000) * 1000;
+  const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
+  const end = sellerSessionEnd(protocolOf(b, p));
+  b.advanceBoth(end - 2_000 - b.now());
+  b.changeNext(PAYMENTS, unsigned());
+  await p.call('reportWalletResult', { txHash });
+  const [id] = idsOn(b, PAYMENTS), before = paidAndWritten(b, p);
+  assert.deepEqual([b.commandSends(PAYMENTS).length, recordOf(b, p, id).undecided, recordOf(b, p, id).sentAt], [1, true, end - 2_000]);
+  b.advanceBoth(2_500);
+  b.restart();
+  await p.call('protocolRecheck');
+  assert.ok(b.commandSends(PAYMENTS).length > 1, 'the wait does not run past the end of the session');
   assertReceiptHeld(b, p);
   assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
 });

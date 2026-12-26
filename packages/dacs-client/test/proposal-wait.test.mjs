@@ -183,6 +183,19 @@ test('a lost resend allows immediate recovery and preserves the first completed 
   assert.doesNotMatch(w.view().next, /waiting for the seller/i);
 });
 
+test('a wait that would run past the end of the session or the approval holds no proposal back', async (t) => {
+  for (const ends of [{ capability: START + 9_000 }, { session: START + 9_000 }, { approval: START + 9_000 }]) {
+    const w = purchase(t, ['undecided', 'undecided', 'scope'], ends);
+    await assert.rejects(w.ask(), invalid);
+    w.at(5_000);
+    await assert.rejects(w.settle(), invalid);
+    w.counts(2, 1, 0);
+    w.at(5_001);
+    await assert.rejects(w.settle(), invalid);
+    assert.equal(w.requests.length, 3, `${Object.keys(ends)[0]}: the next ask goes out before the end`);
+  }
+});
+
 test('the planned scope stays on one ID through another undecided reply', async (t) => {
   const w = purchase(t, ['undecided', 'undecided', 'undecided', 'scope']);
   for (const [ms, sends, ids] of [[0, 1, 1], [4_999, 1, 1], [5_000, 2, 1], [9_999, 2, 1], [10_000, 3, 2], [14_999, 3, 2], [15_000, 4, 2]]) {

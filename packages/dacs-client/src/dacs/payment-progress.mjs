@@ -52,9 +52,10 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
     }
     const lookup = running(answer);
     try { answer = await ask(timeoutMs); } catch (error) {
-      const failed = error?.details?.unsignedStatus === 503 || error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
+      const undecided = error?.details?.unsignedStatus === 503, lost = error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
       const received = now();
-      if (lookup && failed && id === selected() && paymentLookup(protocol(), id) && leaseElapsed(protocol(), id, received)) {
+      // The seller's own 503 always gets a pause. A lookup without any answer gets one only where the next ask is a new report.
+      if (lookup && (undecided || lost) && id === selected() && paymentLookup(protocol(), id) && (undecided || leaseElapsed(protocol(), id, received))) {
         remember({ requestId: id, received, pause: Math.max(REASK_GAP_MS, pause), lookup: true });
       }
       throw error;
