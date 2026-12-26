@@ -1,0 +1,264 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { PassThrough } from 'node:stream';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { createJobLook, createRequestPlaces } from '../src/dacs/seller-request-places.mjs';
+
+const MINUTE = 60_000;
+const paths = { commands: '/commands', bootstrap: '/bootstrap', identity: '/identity' };
+const raw = (value) => Buffer.from(JSON.stringify(value));
+const sha = (text) => createHash('sha256').update(text).digest('hex');
+const claim = 'did:demos:agent:' + sha('session');
+const jobId = '0'.repeat(26), capability = 'a'.repeat(43);
+const command = { body: { jobId, payload: {} }, capability, delegation: { payload: { jobId } }, scope: { jobId } };
+
+function lookup(t) {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE seller_delegated_keys (jobId TEXT PRIMARY KEY, claim TEXT, status TEXT, generation INTEGER, expiresAt INTEGER);
+    CREATE TABLE seller_delegated_capabilities (capabilityDigest TEXT PRIMARY KEY, jobId TEXT, generation INTEGER,
+      expiresAt INTEGER, delegation_expires_at INTEGER, agreementHash TEXT)`);
+  db.prepare("INSERT INTO seller_delegated_keys VALUES (?, ?, 'live', 1, ?)").run(jobId, claim, MINUTE * 2);
+  db.prepare('INSERT INTO seller_delegated_capabilities VALUES (?, ?, 1, ?, ?, NULL)').run(sha(capability), jobId, MINUTE, MINUTE + 1);
+  const clock = { ms: 0 }, payment = new Set();
+  const open = () => createJobLook({ db, now: () => clock.ms, holdsRecordedPayment: (id) => payment.has(id) }, paths);
+  return { db, clock, open, payment };
+}
+
+test('only the command capability in the live generation identifies its own purchase', (t) => {
+  const { db, open } = lookup(t);
+  const jobOf = open(), body = raw(command);
+  assert.deepEqual(jobOf(body, paths.commands), { jobId, stage: 'open' });
+  for (const path of [paths.identity, paths.bootstrap, '/begin', '/health']) assert.equal(jobOf(body, path), null);
+  const { capability: code, ...rest } = command;
+  const other = '1'.repeat(26);
+  for (const value of [rest, { ...rest, claim }, { ...rest, capability: sha(code) }, { ...rest, capability: 'x'.repeat(43) },
+    { ...rest, payload: { capability } }, { ...rest, text: JSON.stringify({ capability }) }, [command],
+    { ...command, scope: { jobId: other } }, { ...command, body: { jobId: other } },
+    { ...command, delegation: { payload: { jobId: other } } }]) {
+    assert.equal(jobOf(raw(value), paths.commands), null);
+  }
+  assert.equal(jobOf(Buffer.from('{"capability":"wrong",' + body.toString().slice(1)), paths.commands), null);
+  db.exec('UPDATE seller_delegated_keys SET generation = 2');
+  assert.equal(jobOf(body, paths.commands), null);
+  db.exec("UPDATE seller_delegated_keys SET generation = 1, status = 'retired'");
+  assert.equal(jobOf(body, paths.commands), null);
+});
+
+test('the bootstrap and identity claim belongs to a live, unexpired start', (t) => {
+  const { db, open, clock } = lookup(t);
+  db.exec('UPDATE seller_delegated_keys SET generation = 0');
+  const jobOf = open(), start = { claim, scope: { jobId } };
+  for (const route of [paths.bootstrap, paths.identity]) {
+    assert.deepEqual(jobOf(raw(start), route), { jobId, stage: 'started' });
+    assert.equal(jobOf(raw({ ...start, claim: 'did:demos:agent:' + sha('other') }), route), null);
+    assert.equal(jobOf(raw({ ...start, capability }), route), null);
+  }
+  assert.equal(jobOf(raw(start), paths.commands), null);
+  clock.ms = MINUTE * 2;
+  assert.equal(jobOf(raw(start), paths.identity), null);
+});
+
+test('expiry of either deadline keeps signed orders and recognizes recorded work on reopening', (t) => {
+  const { db, open, payment, clock } = lookup(t);
+  const jobOf = open(), body = raw(command);
+  clock.ms = MINUTE;
+  assert.equal(jobOf(body, paths.commands), null);
+  db.prepare('UPDATE seller_delegated_capabilities SET agreementHash = ?').run(sha('agreement'));
+  clock.ms--;
+  assert.deepEqual(jobOf(body, paths.commands), { jobId, stage: 'signed' });
+  clock.ms++;
+  assert.deepEqual(jobOf(body, paths.commands), { jobId, stage: 'ended' });
+  db.exec('UPDATE seller_delegated_capabilities SET expiresAt = expiresAt + 2');
+  clock.ms++;
+  payment.add(jobId);
+  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'paid' });
+  clock.ms += MINUTE * 2;
+  assert.deepEqual(open()(body, paths.commands), { jobId, stage: 'paid' });
+  db.exec('UPDATE seller_delegated_keys SET generation = 2');
+  assert.equal(open()(body, paths.commands), null);
+});
+
+class Refusal extends Error {
+  constructor(code, status) { super(code); this.code = code; this.status = status; }
+}
+
+function harness(options = {}) {
+  const clock = { ms: 0 };
+  const places = createRequestPlaces({ now: () => clock.ms, maxConcurrent: 16, maxRequestsPerWindow: 120,
+    windowMs: MINUTE, jobOf: (job) => job, ...options }, Refusal);
+  const ask = (job) => {
+    const place = places.take(job);
+    place?.end();
+    return place !== null;
+  };
+  return { places, ask, clock };
+}
+
+test('eight general and six open requests leave two places for delivery in any release order', () => {
+  for (let n = 0; n <= 8; n++) {
+    const { places } = harness();
+    const held = Array.from({ length: n }, () => places.take(null));
+    for (let i = n; i < 14; i++) held.push(places.take({ jobId: String(i), stage: 'open' }));
+    assert.ok(held.every(Boolean));
+    for (const stage of ['ended', 'started', 'open']) assert.equal(places.take({ jobId, stage }), null);
+    assert.equal(places.take(null), null);
+    const paid = { jobId, stage: 'paid' };
+    const first = places.take(paid), second = places.take(paid);
+    assert.ok(first && second);
+    for (const place of held.reverse()) place.end();
+    assert.equal(places.take(paid), null);
+    first.end();
+    first.end();
+    const again = places.take(paid);
+    assert.ok(again);
+    assert.equal(places.take(paid), null);
+    again.end();
+    second.end();
+  }
+});
+
+test('general requests keep their window and concurrency settings through a clock reversal', () => {
+  const { ask, places, clock } = harness({ maxRequestsPerWindow: 3, maxConcurrent: 2, jobOf: null });
+  const held = [places.take(null), places.take(null)];
+  assert.ok(held.every(Boolean));
+  assert.equal(ask(null), false);
+  for (const place of held) place.end();
+  clock.ms = MINUTE - 1;
+  assert.equal(ask(null), false);
+  clock.ms++;
+  for (let n = 0; n < 3; n++) assert.ok(ask(null));
+  clock.ms = 0;
+  assert.equal(ask(null), false);
+  clock.ms = MINUTE;
+  assert.equal(ask(null), false);
+});
+
+test('purchase counts refill evenly across a minute boundary and a clock reversal', () => {
+  const { ask, clock } = harness();
+  for (let i = 0; i < 120; i++) assert.ok(ask(null));
+  assert.equal(ask(null), false);
+  clock.ms = MINUTE - 1;
+  for (const [stage, count] of [['open', 60], ['started', 10], ['ended', 12], ['paid', 12]]) {
+    const job = { jobId: stage, stage };
+    for (let i = 0; i < count; i++) assert.ok(ask(job));
+    assert.equal(ask(job), false);
+    clock.ms = 0;
+    assert.equal(ask(job), false);
+    clock.ms = MINUTE;
+    assert.equal(ask(job), false);
+    clock.ms--;
+  }
+  clock.ms = MINUTE + 5000;
+  const paid = { jobId: 'paid', stage: 'paid' };
+  assert.ok(ask(paid));
+  assert.equal(ask(paid), false);
+});
+
+test('ended requests have two individual draws and share sixty more, with one late count through payment', () => {
+  const { ask } = harness();
+  for (let n = 0; n < 6; n++) {
+    for (let i = 0; i < 12; i++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
+  }
+  const job = { jobId, stage: 'ended' };
+  assert.ok(ask(job));
+  assert.ok(ask(job));
+  assert.equal(ask(job), false);
+  job.stage = 'paid';
+  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  assert.equal(ask(job), false);
+});
+
+test('a full table preserves active and spent counts and reserves paid delivery', () => {
+  const { ask, places, clock } = harness();
+  const first = { jobId, stage: 'ended' };
+  for (let i = 0; i < 12; i++) assert.ok(ask(first));
+  const open = { jobId: 'live', stage: 'open' };
+  const held = Array.from({ length: 3 }, () => places.take(open));
+  assert.ok(held.every(Boolean));
+  for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'ended' }));
+  const paid = { jobId: 'delivery', stage: 'paid' };
+  for (let i = 0; i < 12; i++) assert.ok(ask(paid));
+  assert.equal(ask(paid), false);
+  assert.equal(ask(open), false);
+  assert.equal(ask(first), false);
+  clock.ms = 4999;
+  assert.equal(ask(first), false);
+  clock.ms++;
+  assert.ok(ask(first));
+  assert.equal(ask(first), false);
+  for (const place of held) place.end();
+});
+
+test('all configured delivery places can be active together beyond the usual table size', () => {
+  const { places, ask } = harness({ maxConcurrent: 1027 });
+  const held = Array.from({ length: 1024 }, (_, n) => places.take({ jobId: String(n), stage: 'paid' }));
+  assert.ok(held.every(Boolean));
+  const job = { jobId, stage: 'paid' };
+  const first = places.take(job), second = places.take(job);
+  assert.ok(first && second);
+  assert.equal(ask(job), false);
+  first.end();
+  second.end();
+  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  assert.equal(ask(job), false);
+  for (const place of held) place.end();
+});
+
+test('body reads bound the number waiting, bytes and time and release interrupted readers', async () => {
+  const { places } = harness();
+  const read = (req, timeoutMs = 5000) => places.read(req, { timeoutMs, maxBytes: 4 });
+  const streams = Array.from({ length: 257 }, () => new PassThrough());
+  const pending = streams.map((stream) => read(stream));
+  await assert.rejects(pending[0], { code: 'body_timeout', status: 408 });
+  assert.equal(streams[0].isPaused(), true);
+  for (const stream of streams.slice(1)) stream.end('1234');
+  for (const body of await Promise.all(pending.slice(1))) assert.equal(body.toString(), '1234');
+  const large = new PassThrough(), tooLarge = read(large);
+  large.write('123');
+  large.write('45');
+  await assert.rejects(tooLarge, { code: 'body_too_large', status: 413 });
+  const broken = new PassThrough(), interrupted = read(broken);
+  broken.emit('aborted');
+  await assert.rejects(interrupted, { code: 'body_interrupted', status: 408 });
+  await assert.rejects(read(new PassThrough(), 1), { code: 'body_timeout', status: 408 });
+  for (const stream of [...streams, large, broken]) assert.equal(stream.listenerCount('data'), 0);
+});
+
+test('at capacity an order keeps its active requests and draws when its payment is recorded', () => {
+  const { ask, places } = harness();
+  for (let n = 0; n < 1024; n++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
+  const job = { jobId, stage: 'ended' };
+  const report = places.take(job);
+  assert.ok(report);
+  job.stage = 'paid';
+  const delivery = places.take(job);
+  assert.ok(delivery);
+  assert.equal(ask(job), false);
+  report.end();
+  delivery.end();
+  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  assert.equal(ask(job), false);
+  for (let i = 0; i < 11; i++) assert.ok(ask({ jobId: 'other-' + i, stage: 'ended' }));
+  assert.equal(ask({ jobId: 'another', stage: 'ended' }), false);
+  assert.ok(ask({ jobId: 'another', stage: 'paid' }));
+});
+
+test('one indexed lookup precedes admission and an unavailable lookup uses the general allowance', () => {
+  let reads = 0;
+  const db = { prepare: () => ({ get: (digest) => {
+    reads++;
+    assert.equal(digest, sha(capability));
+    return { jobId, expiresAt: MINUTE, delegation_expires_at: MINUTE, agreementHash: null };
+  } }) };
+  const lookup = createJobLook({ db, now: () => 0 }, paths);
+  const bytes = raw(command);
+  assert.deepEqual(lookup(bytes, paths.commands), { jobId, stage: 'open' });
+  assert.equal(reads, 1);
+  const { places } = harness({ maxRequestsPerWindow: 1, jobOf: () => { throw new Error('unavailable'); } });
+  const first = places.take(bytes, paths.commands);
+  assert.ok(first);
+  first.end();
+  assert.equal(places.take(null), null);
+});

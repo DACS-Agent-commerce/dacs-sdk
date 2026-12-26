@@ -583,7 +583,7 @@ export async function startSellerHost(options) {
     const capabilityStore = custody === null ? null : deferredStore(() => sellerCapabilityStore(custody.internals));
     const sessionRoutes = custody === null ? null : createDelegatedSessionRoutes({ listing, wire, store: sessionStore,
       internals: custody.internals, sessions: custody.sessions, hostLease: custody.hostLease, publicEndpoint: listing.seller.publicEndpoint, now, context,
-      capabilityStore, commitOnSignature, newOrdersUntil });
+      capabilityStore, holdsRecordedPayment: agent.holdsRecordedPayment, commitOnSignature, newOrdersUntil });
     // The caller's last step before anything is served, such as delivering the operator's queued abort requests.
     if (beforeListen !== undefined) await startup.step('beforeListen', beforeListen({ requestAdmissionCompensation: createOperatorAbort(admission), register: lease.register }));
     // The state directories and the new transport database entry are durable

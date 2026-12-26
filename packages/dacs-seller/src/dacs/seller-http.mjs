@@ -11,7 +11,7 @@
 // With `context`, the challenge (`context.challengeOnWire`) is on the wire too, before any Agreement and with no journal; so is the
 // context step when `context.handleContext` (from `createWireSellerContextRoute`) is given, and without it that path is not found.
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
-import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
@@ -27,6 +27,7 @@ import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
 import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
+import { createRequestPlaces } from './seller-request-places.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
 import { commitmentBody } from './commit-on-signature.mjs';
@@ -36,7 +37,7 @@ export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-com
 export { sellerFailureAttempt, sellerFailureCause, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError } from './seller-client-failures.mjs';
 
 const MAX_BODY = 64 * 1024;
-/** How many requests one handler serves at once unless its `maxConcurrent` says otherwise. */
+/** How many general requests one handler serves at once unless its `maxConcurrent` says otherwise. */
 export const SELLER_HTTP_MAX_CONCURRENT = 8;
 /** The bound of a host's live bootstrap scopes: one for each request served at once and each payment that goes on after its command's answer. */
 export const SELLER_HTTP_MAX_SCOPES = SELLER_HTTP_MAX_CONCURRENT + SELLER_BACKGROUND_PAYMENTS_MAX;
@@ -237,27 +238,6 @@ export function createCompletedOutcomeReader({ journal, seller }) {
   });
 }
 
-function readRequest(req, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    let total = 0;
-    const chunks = [];
-    const cleanup = () => {
-      clearTimeout(timer);
-      req.off('data', data); req.off('end', end); req.off('error', error); req.off('aborted', aborted);
-    };
-    const error = (cause) => { cleanup(); reject(cause); };
-    const aborted = () => error(new SellerTransportError('body_interrupted', 408));
-    const data = (chunk) => {
-      total += chunk.byteLength;
-      if (total > MAX_BODY) { req.pause(); return error(new SellerTransportError('body_too_large', 413)); }
-      chunks.push(chunk);
-    };
-    const end = () => { cleanup(); resolve(Buffer.concat(chunks)); };
-    const timer = setTimeout(() => { req.pause(); error(new SellerTransportError('body_timeout', 408)); }, timeoutMs);
-    req.on('data', data); req.once('end', end); req.once('error', error); req.once('aborted', aborted);
-  });
-}
-
 // `context` (seller-context-route.mjs, seller context route) mounts the
 // Vet and Agreement-context route. Without it the route table is unchanged.
 // `wire` (a createWireContext context made for this `agent`) is the only authenticator. It opens each request and signs each
@@ -269,8 +249,8 @@ function readRequest(req, timeoutMs) {
 // those paths answer 404.
 // `listener` is the host's policy, `{ mode: 'proxy' | 'tls', expectedHost }`: `expectedHost` is the authority of the Listing's endpoint, the
 // one `Host` served (with `:443` added when it names no port), and `tls` mode serves non-loopback sockets. `now` reads the clock of the rate window.
-// A request is refused before its body is read, in this order: a non-loopback socket (no policy or proxy mode), the rate and concurrency
-// limits, a missing, repeated or other `Host` (421), a repeated content-type, content-encoding or peer header (400), then route and method.
+// General requests take a place after the socket check. Delegated commands, bootstrap and identity take one after
+// the bounded read, before JSON admission. Host, duplicate headers, method, media type and length precede that read.
 // With `explicitResume` (createExplicitResume) a malformed resume header is refused 401 explicit_resume_invalid, and one on a public route, the
 // context challenge or a signed read 409 explicit_resume_mismatch; a new or live recovered attempt of a route that can resume hands
 // the agent a one-use `admitResume`, the context step hands the header to its route (which uses it only to recover an accepted
@@ -306,6 +286,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   if (sessionRoutes !== null && (sessionRoutes?.handlers === null || typeof sessionRoutes?.handlers !== 'object' || !Object.values(sessionRoutes.handlers).every((handler) => typeof handler === 'function'))) {
     throw new TypeError('sessionRoutes must be { handlers: { [path]: handler } }');
   }
+  const jobOf = sessionRoutes?.jobOf ?? null;
+  if (jobOf !== null && typeof jobOf !== 'function') throw new TypeError('sessionRoutes.jobOf must be a function');
   if (delegatedCommands !== null && wire.requireDelegation !== true) throw new TypeError('delegatedCommands needs a wire context made with requireDelegation: true');
   const diagnostic = createRefusalDiagnostics(new Set([...Object.values(DACS_SELLER_HTTP_PATHS), DELEGATED_COMMANDS_PATH, ...Object.keys(sessionRoutes?.handlers ?? {})]), now);
   const report = (res, status, error) => {
@@ -329,9 +311,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // `headersDistinct` keeps every copy of a header; `headers.host` keeps only the first.
   const hostServed = (req) => { const hosts = req.headersDistinct.host; return hosts?.length === 1 && servedHosts.has(hosts[0].toLowerCase()); };
   const repeatsSingleValueHeader = (req) => SINGLE_VALUE_HEADERS.some((name) => req.headersDistinct[name]?.length > 1);
-  let windowStart = now();
-  let requests = 0;
-  let active = 0;
+  // Delegated handlers have an equal number of additional places for purchases.
+  const places = createRequestPlaces({ now, maxConcurrent: jobOf === null ? maxConcurrent : 2 * maxConcurrent,
+    maxRequestsPerWindow, windowMs: rateWindowMs, jobOf }, SellerTransportError);
   // The headers of one answer, signed over its exact text by the wire when there is an authenticated request.
   const signedHeaders = async (status, text, request, close = false) => {
     const headers = { 'content-type': 'application/json', 'cache-control': 'no-store', ...(close ? { connection: 'close' } : {}) };
@@ -622,23 +604,31 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   const delegated = delegatedCommands === null ? null
     : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
   return Object.assign(async (req, res) => {
-    let counted = false;
+    let place = null;
+    const rateRefusal = () => send(res, 429, { error: 'seller_rate_limited' }, null, { close: true });
+    const refuseEarly = (status, error) => {
+      place ??= places.take(null);
+      return place === null ? rateRefusal() : send(res, status, { error }, null, { close: true });
+    };
     try {
       if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
-      if (now() - windowStart >= rateWindowMs) { windowStart = now(); requests = 0; }
-      if (++requests > maxRequestsPerWindow || active >= maxConcurrent) return await send(res, 429, { error: 'seller_rate_limited' }, null, { close: true });
-      active++; counted = true;
-      if (servedHosts !== null && !hostServed(req)) return await send(res, 421, { error: 'host_not_served' }, null, { close: true });
-      if (repeatsSingleValueHeader(req)) return await send(res, 400, { error: 'duplicate_header' }, null, { close: true });
+      const commandRoute = delegated !== null && req.url === DELEGATED_COMMANDS_PATH;
+      const lookup = jobOf !== null && req.method === 'POST' && (commandRoute
+        || req.url === DACS_SELLER_SESSION_PATHS.bootstrap || req.url === DACS_SELLER_SESSION_PATHS.identity);
+      if (!lookup) {
+        place = places.take(null);
+        if (place === null) return await rateRefusal();
+      }
+      if (servedHosts !== null && !hostServed(req)) return await refuseEarly(421, 'host_not_served');
+      if (repeatsSingleValueHeader(req)) return await refuseEarly(400, 'duplicate_header');
       const resumeHeader = explicitResume === null ? null : carryResumeHeader(req.headers);
       if (publicRoutes?.serves(req.url)) { refuseMisplacedResume(resumeHeader); return await servePublic(req, res); }
       // Match the raw request target exactly: query strings, alternate paths
       // and encoded aliases cannot evade the path authenticated by the peer.
       const { route, contextChallenge, contextStep } = baseRouteOf(req.url);
       const sessionHandler = sessionRoutes !== null && Object.hasOwn(sessionRoutes.handlers, req.url) ? sessionRoutes.handlers[req.url] : null;
-      const commandRoute = delegated !== null && req.url === DELEGATED_COMMANDS_PATH;
-      if (!route && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await send(res, 404, { error: 'not_found' }, null, { close: true });
-      if (req.method !== 'POST') return await send(res, 405, { error: 'method_not_allowed' }, null, { close: true });
+      if (!route && !contextChallenge && !contextStep && sessionHandler === null && !commandRoute) return await refuseEarly(404, 'not_found');
+      if (req.method !== 'POST') return await refuseEarly(405, 'method_not_allowed');
       // A delegated host serves a Base route only to a dispatched command, never to a direct request; the refusal leaves the body unread.
       if (delegated !== null && sessionHandler === null && !commandRoute) {
         try { delegated.admitDelegatedBasePath({ path: req.url, dispatch: null }); } catch (error) { return await refuseUnsigned(res, error, { close: true }); }
@@ -647,10 +637,14 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       // scope pointer, before the command is admitted.
       let explicitResumeScope = null, replayOnly = false;
       if (commandRoute) { refuseMisplacedResume(resumeHeader); explicitResumeScope = carryResumeScope(req.headers); replayOnly = carryReplayOnly(req.headers); }
-      if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await send(res, 415, { error: 'json_required' }, null, { close: true });
-      if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await send(res, 415, { error: 'encoded_body_unsupported' }, null, { close: true });
-      if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await send(res, 413, { error: 'body_too_large' }, null, { close: true });
-      const rawBody = await readRequest(req, bodyTimeoutMs);
+      if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] ?? '')) return await refuseEarly(415, 'json_required');
+      if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await refuseEarly(415, 'encoded_body_unsupported');
+      if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await refuseEarly(413, 'body_too_large');
+      const rawBody = await places.read(req, { timeoutMs: bodyTimeoutMs, maxBytes: MAX_BODY });
+      if (lookup) {
+        place = places.take(rawBody, req.url);
+        if (place === null) return await rateRefusal();
+      }
       let body;
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
@@ -662,7 +656,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       // A request refused before its route ran was never opened: its refusal goes out unsigned.
       try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch (failure) { writeUncertain(res, failure); }
     } finally {
-      if (counted) active--;
+      place?.end();
     }
   // The seller's own attempt for a payment request it accepted before (seller-open-payments.mjs); its unsigned answer goes to nobody.
   }, { finishAccepted: (accepted, rawBody, body) => runRoute(new DispatchedAnswer(), { path: PAYMENT_PATH, method: 'POST', header: null, rawBody, body, resumeHeader: null, onOpened: () => {}, table: commandRoutes, accepted }) });

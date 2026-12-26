@@ -232,3 +232,62 @@ test('a payment starts with seven minutes left before the end, and with one mill
   await b.handOff(later);
   assert.deepEqual([b.stored(later.id).status, b.commandSends(PAYMENTS).length], ['payment_handoff', 0]);
 });
+
+async function healthOf(b) {
+  const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
+  const get = fetchAsHost({ authority: new URL(b.native.listing.seller.publicEndpoint).host });
+  return () => get(b.native.host().url + '/health');
+}
+
+for (const at of [9, 31]) {
+  test(`a buyer reports at minute ${at} and reads one delivery alongside the full general allowance`, async (t) => {
+    const { b, p, minute } = await paidReportLost(t, { approved: 8, paid: 9 });
+    if (at === 31) {
+      await b.host.restart();
+      minute(at);
+    }
+    const health = await healthOf(b);
+    let status;
+    for (let n = 0; n <= 120 && status !== 429; n++) {
+      ({ status } = await health());
+      assert.ok(status === 200 || status === 429);
+    }
+    assert.equal(status, 429);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    if (at === 31) assertLateDelivery(await askToEnd(b, savedReport(b)));
+    assert.equal((await health()).status, 429);
+  });
+}
+
+test('a recorded payment reaches delivery alongside eight public requests after restart and approval expiry', async (t) => {
+  const { b, p, minute, nodeAnswers } = await paidAndRecorded(t);
+  const seams = globalThis[Symbol.for('TEST-host-seams')], optionsOf = seams.testHandlerOptions;
+  const full = Promise.withResolvers(), resume = Promise.withResolvers();
+  let active = 0;
+  t.mock.method(seams, 'testHandlerOptions', (...args) => {
+    const options = optionsOf(...args), routes = options.publicRoutes;
+    return { ...options, publicRoutes: { ...routes, answer: async (path) => {
+      if (path === '/health' && active < 8) {
+        if (++active === 8) full.resolve();
+        await resume.promise;
+      }
+      return routes.answer(path);
+    } } };
+  });
+  await b.host.restart();
+  minute(31);
+  nodeAnswers();
+  const health = await healthOf(b);
+  const requests = Array.from({ length: 8 }, health);
+  try {
+    await Promise.race([full.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
+    assert.equal((await health()).status, 429);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assertLateDelivery(await askToEnd(b, savedReport(b)));
+  } finally {
+    resume.resolve();
+    await Promise.all(requests);
+  }
+});
