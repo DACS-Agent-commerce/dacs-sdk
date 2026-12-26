@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fork } from 'node:child_process';
+import { fork, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { bindCommitmentWindow, commitmentKey, commitmentWindow, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
 
@@ -59,6 +59,51 @@ if (process.argv[2] === 'sender') {
     assert.deepEqual(starts, ['dispatch-started']);
     now = 39_999;
     await assert.rejects(dispatch('recovery-dispatch-started', () => { now += 1; }), { code: 'agreement_deadline_passed' });
+  });
+
+  test('first confirmation checks the close under the send lock even when the clock moves back', async (t) => {
+    const path = mkdtempSync(join(tmpdir(), 'confirm-'));
+    t.after(() => rmSync(path, { recursive: true, force: true }));
+    const entry = join(path, commitmentKey(content).split('/').at(-1));
+    const lock = join(path, 'send.lock');
+    const hash = 'a'.repeat(64);
+    writeFileSync(entry, JSON.stringify(row));
+    let now = 39_999, saved = false, sends = 0, locked = false;
+    const artifacts = { get: async (key) => {
+      assert.equal(key, commitmentKey(content));
+      assert.equal(locked, saved);
+      return JSON.parse(readFileSync(entry));
+    } };
+    bindCommitmentWindow(artifacts, session, () => now);
+    const gate = guardCommitmentPasses({
+      appendUnderLock: async () => { saved = true; },
+      withWalletLock: async (key, work) => {
+        assert.equal(key, 'devnet/commitment-send/' + hash);
+        mkdirSync(lock);
+        locked = true;
+        try { return await work(); }
+        finally { locked = false; rmdirSync(lock); }
+      },
+    }, artifacts, { read: async () => [{ state: 'signed', bytes: Buffer.from(JSON.stringify({ hash, content })).toString('base64'), passId: 'p2' }] });
+    await gate.run(async () => {
+      await gate.journal.appendUnderLock('lane', 'key', { ...record, state: 'confirm-started' });
+      assert.equal(saved, true);
+      now = 40_000;
+      const peer = spawnSync(process.execPath, ['-e', `
+        const fs = require('node:fs');
+        const [, lock, entry, hash] = process.argv;
+        fs.mkdirSync(lock);
+        fs.writeFileSync(entry, JSON.stringify({ ...JSON.parse(fs.readFileSync(entry)), commitmentClose: { hash } }));
+        fs.rmdirSync(lock);
+      `, lock, entry, hash], { encoding: 'utf8' });
+      assert.equal(peer.status, 0, peer.stderr);
+      now = 39_000;
+      await assert.rejects(gate.journal.withWalletLock('devnet/commitment-send/' + hash, () => {
+        gate.check();
+        sends += 1;
+      }), { code: 'agreement_deadline_passed' });
+    });
+    assert.equal(sends, 0);
   });
 
   test('a close under the wallet lock fences a paused sender in another process', async (t) => {

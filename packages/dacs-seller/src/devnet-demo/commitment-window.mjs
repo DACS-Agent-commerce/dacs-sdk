@@ -31,10 +31,8 @@ export function commitmentKey(content) {
   return 'demo/artifact/' + createHash('sha256').update(JSON.stringify(scope)).digest('hex');
 }
 
-// Every native CREATE pass appends its start while holding the wallet lane. Read
-// the intent here, even on a repeat with a different operation id. The broadcast
-// keeps the same lock through the send. Its final synchronous gate checks time
-// again, after any waits between the append and transmission.
+// Check the intent at the lane append and under the same hash lock as the
+// close. The final synchronous gate checks time after any further waits.
 export function guardCommitmentPasses(journal, artifacts, history) {
   const passes = new AsyncLocalStorage();
   async function appendUnderLock(lane, key, record) {
@@ -42,23 +40,36 @@ export function guardCommitmentPasses(journal, artifacts, history) {
       const records = await history.read({ lane, artifactHash: record.artifactHash });
       const signed = records.find((r) => r.state === 'signed' && r.passId === record.passId);
       if (!signed) throw unavailable();
-      const { content } = JSON.parse(Buffer.from(signed.bytes, 'base64').toString('utf8'));
+      const { hash, content } = JSON.parse(Buffer.from(signed.bytes, 'base64').toString('utf8'));
       const create = content.data[1];
       if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
-        const row = await artifacts.get(commitmentKey(content));
-        if (!row || row.input?.logicalAddress !== create.metadata.logicalAddress
-          || row.input?.artifact?.jobId !== create.data.jobId || row.input.artifact.agreementHash !== create.data.agreementHash) throw unavailable();
-        if (row.commitmentClose) throw ended();
         const pass = passes.getStore();
         if (!pass) throw unavailable();
+        pass.checkIntent = async (sendKey) => {
+          if (sendKey && sendKey !== `devnet/commitment-send/${hash}`) throw unavailable();
+          const row = await artifacts.get(commitmentKey(content));
+          if (!row || row.input?.logicalAddress !== create.metadata.logicalAddress
+            || row.input?.artifact?.jobId !== create.data.jobId || row.input.artifact.agreementHash !== create.data.agreementHash) throw unavailable();
+          if (row.commitmentClose) throw ended();
+        };
+        await pass.checkIntent();
         pass.window = commitmentWindow(artifacts, create.data);
         pass.window.check();
       }
     }
     return journal.appendUnderLock(lane, key, record);
   }
+  function withWalletLock(key, work) {
+    const pass = passes.getStore();
+    if (!pass || !key.startsWith('devnet/commitment-send/')) return journal.withWalletLock(key, work);
+    return journal.withWalletLock(key, async (owner) => {
+      if (!pass.checkIntent) throw unavailable();
+      await pass.checkIntent(key);
+      return work(owner);
+    });
+  }
   return {
-    journal: { ...journal, appendUnderLock },
+    journal: { ...journal, appendUnderLock, withWalletLock },
     run: (work) => passes.run({}, work),
     check: () => passes.getStore()?.window?.check(),
   };
