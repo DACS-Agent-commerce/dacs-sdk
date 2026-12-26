@@ -2,7 +2,7 @@
 // seller's private admission of that job, is kept with a marker before any send approval is asked, and is marked withheld only when
 // its send stopped before the broadcast was invoked. A withheld (or never invoked) CREATE is sent only under the matching explicit
 // resume scope; a send that may have reached the node is read back only.
-import test, { mock } from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -18,6 +18,7 @@ import { createSignedCreateJournal } from '../src/dacs/payment-evidence-wallet-j
 import { withDelegatedPaymentCreate, withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { OutboundError } from '../src/util/http.mjs';
 import { deliverableInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
+import { stopOnWriterWait, withWalletClockPaused } from './helpers/payment-resume-events.mjs';
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
 const allow = () => true;
@@ -71,6 +72,7 @@ function walletAt(path, make = createDeliverableWalletJournal) {
 const named = (journal, input, mode) => ({ ...input, ...(mode === null ? {} : { paymentCreateAdmission: mode }), expectedJournalId: journal.journalId });
 const delegated = (journal, input, { jobId = input.jobId, scope = null, mode = 'delegated', authorize = allow, resume = false } = {}) =>
   withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, () => journal[resume ? 'resume' : 'submitAuthorized'](named(journal, input, mode), authorize));
+const waitForSend = (journal, input, options) => withWalletClockPaused(() => delegated(journal, input, options));
 const direct = (journal, input, { resume = false } = {}) => withDirectPaymentCreate({ jobId: input.jobId }, () => journal[resume ? 'resume' : 'submitAuthorized'](named(journal, input, 'direct'), allow));
 const scopeOf = (journal, input) => journal.readWithheldCreateScope({ logicalAddress: input.logicalAddress, jobId: input.jobId, expectedJournalId: journal.journalId });
 
@@ -199,7 +201,7 @@ test('an attempted broadcast is readback only after a crash or unknown result', 
   assert.deepEqual(scope, { operationId: journal.journalId, lane: input.logicalAddress, hash: w.marker(input.logicalAddress).hash });
   await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' });
   w.grant.send = 'open';
-  assert.deepEqual(await delegated(journal, input, { resume: true, scope }), { status: 'rebroadcast', txHash: scope.hash }, 'the matching scope sends the kept bytes once');
+  assert.deepEqual(await waitForSend(journal, input, { resume: true, scope }), { status: 'rebroadcast', txHash: scope.hash }, 'the matching scope sends the kept bytes once');
   assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: scope.hash }, 'applied readback needs no scope and sends nothing');
   assert.deepEqual([w.calls.sign, w.calls.broadcast, w.marker(input.logicalAddress).disposition], [1, 1, 'applied']);
 
@@ -392,7 +394,7 @@ test('a restart during another signature sends the prepared CREATE once with its
   assert.deepEqual([seen, w.marker(input.logicalAddress).disposition], [[], 'prepared']);
   const scope = await scopeOf(journal, input);
   w.grant.send = 'open';
-  assert.equal((await delegated(journal, input, { resume: true, scope })).status, 'rebroadcast');
+  assert.equal((await waitForSend(journal, input, { resume: true, scope })).status, 'rebroadcast');
   assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
   assert.deepEqual([seen.length + w.calls.broadcast, w.calls.sign, w.marker(input.logicalAddress).disposition], [1, 0, 'sending']);
 });
@@ -476,9 +478,7 @@ test('authorization checked after the sending commit can leave a CREATE readback
 // Grant the send during the other signature. Observe the commit from a second connection inside broadcast.
 // The time limits stand still here, so the case waits for its events and not for the machine's speed.
 async function interruptBroadcast(w, checkpoint) {
-  const start = performance.now(), clock = mock.method(performance, 'now', () => start);
-  mock.timers.enable({ apis: ['setTimeout'] });
-  try { return await interruptedBroadcast(w, checkpoint); } finally { mock.timers.reset(); clock.mock.restore(); }
+  return withWalletClockPaused(() => interruptedBroadcast(w, checkpoint));
 }
 
 async function interruptedBroadcast(w, checkpoint) {
@@ -555,7 +555,7 @@ test('an applied CREATE stays held across a complete absence answer at its nonce
   const w = approvingWallet(t), input = w.input();
   let journal = w.open();
   w.grant.send = 'open';
-  const { reconciliationId: hash } = await delegated(journal, input);
+  const { reconciliationId: hash } = await waitForSend(journal, input);
   assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: hash });
   journal.close();
   journal = w.open({ readTransactionState: async () => ({ state: 'absent', checkedThroughBlock: w.node.accountNonce() }) });
@@ -585,7 +585,7 @@ test('the marker store refuses both replacement and send of a live sending CREAT
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
   w.grant.send = 'open';
-  const { reconciliationId: txHash } = await delegated(journal, input);
+  const { reconciliationId: txHash } = await waitForSend(journal, input);
   const marker = w.marker(input.logicalAddress), db = new DatabaseSync(w.path);
   t.after(() => db.close());
   const store = createPaymentCreateMarkers({ db, table: 'deliverable_creates', journalId: journal.journalId });
@@ -605,15 +605,11 @@ test('a stop during SQLite writer contention ends the send wait before broadcast
   let writer = null;
   const journal = w.open({
     approvalSignal: stop.signal,
-    approveSendAhead: async () => {
-      writer.exec('BEGIN IMMEDIATE');
-      setImmediate(() => stop.abort());
-      return { approval: { release: async () => writer.exec('ROLLBACK') } };
-    },
+    approveSendAhead: async () => stopOnWriterWait(writer, stop),
   });
   writer = new DatabaseSync(w.path);
   t.after(() => { writer.close(); journal.close(); });
-  await assert.rejects(delegated(journal, input), { code: 'operator_closing' });
+  await assert.rejects(waitForSend(journal, input), { code: 'operator_closing' });
   assert.equal(w.marker(input.logicalAddress).disposition, 'prepared');
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
@@ -622,7 +618,7 @@ test('a sending marker without its signed row blocks a new signature', async (t)
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
   w.grant.send = 'open';
-  const { reconciliationId: hash } = await delegated(journal, input);
+  const { reconciliationId: hash } = await waitForSend(journal, input);
   const db = new DatabaseSync(w.path);
   try { assert.equal(db.prepare('DELETE FROM deliverable_creates WHERE tx_hash = ?').run(hash).changes, 1); }
   finally { db.close(); }
@@ -637,13 +633,13 @@ test('complete absence through an overtaken nonce permits a new delegated CREATE
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
   w.grant.send = 'open';
-  const first = await delegated(journal, input);
+  const first = await waitForSend(journal, input);
   assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
   assert.equal(w.marker(input.logicalAddress).disposition, 'sending');
   w.node.other();
   assert.equal((await delegated(journal, input, { resume: true })).status, 'unsigned');
   assert.equal(await scopeOf(journal, input), null);
-  const second = await delegated(journal, input);
+  const second = await waitForSend(journal, input);
   assert.notEqual(second.reconciliationId, first.reconciliationId);
   assert.deepEqual(w.marker(input.logicalAddress), { jobId: input.jobId, hash: second.reconciliationId, disposition: 'sending' });
   assert.deepEqual(w.calls, { sign: 2, broadcast: 2 });
@@ -653,7 +649,7 @@ test('an applied delegated CREATE needs no send approval after a failed read', a
   const w = approvingWallet(t), input = w.input();
   let journal = w.open();
   w.grant.send = 'open';
-  const { reconciliationId: hash } = await delegated(journal, input);
+  const { reconciliationId: hash } = await waitForSend(journal, input);
   assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: hash });
   journal.close();
   journal = w.open({ readTransactionState: async () => { throw new Error('TEST no transaction answer'); } });
@@ -706,7 +702,7 @@ test('a delegated CREATE kept prepared across a separate writer process or a sto
   journal = w.open({ broadcast: async (signed) => { w.calls.broadcast++; sent.push(signed.signedTransaction); w.node.land(signed.txHash); } });
   w.grant.send = 'open';
   const scope = await scopeOf(journal, input);
-  assert.equal((await delegated(journal, input, { resume: true, scope })).status, 'rebroadcast');
+  assert.equal((await waitForSend(journal, input, { resume: true, scope })).status, 'rebroadcast');
   assert.deepEqual([w.calls.sign, w.calls.broadcast, sent.length], [1, 1, 1]);
   assert.deepEqual(JSON.parse(sent[0]), kept);
 
@@ -716,23 +712,19 @@ test('a delegated CREATE kept prepared across a separate writer process or a sto
   let writer = null;
   let sJournal = s.open({
     approvalSignal: stop.signal,
-    approveSendAhead: async () => {
-      writer.exec('BEGIN IMMEDIATE');
-      setImmediate(() => stop.abort());
-      return { approval: { release: async () => writer.exec('ROLLBACK') } };
-    },
+    approveSendAhead: async () => stopOnWriterWait(writer, stop),
     broadcast: async (signed) => { s.calls.broadcast++; sSent.push(signed.signedTransaction); s.node.land(signed.txHash); },
   });
   writer = new DatabaseSync(s.path);
   t.after(() => { writer.close(); sJournal.close(); });
-  await assert.rejects(delegated(sJournal, sInput), { code: 'operator_closing' });
+  await assert.rejects(waitForSend(sJournal, sInput), { code: 'operator_closing' });
   const sKept = await sJournal.readSignedProjection(sInput);
   assert.equal(s.marker(sInput.logicalAddress).disposition, 'prepared');
   sJournal.close();
   sJournal = s.open({ broadcast: async (signed) => { s.calls.broadcast++; sSent.push(signed.signedTransaction); s.node.land(signed.txHash); } });
   s.grant.send = 'open';
   const sScope = await scopeOf(sJournal, sInput);
-  assert.equal((await delegated(sJournal, sInput, { resume: true, scope: sScope })).status, 'rebroadcast');
+  assert.equal((await waitForSend(sJournal, sInput, { resume: true, scope: sScope })).status, 'rebroadcast');
   assert.deepEqual([s.calls.sign, s.calls.broadcast, sSent.length], [1, 1, 1]);
   assert.deepEqual(JSON.parse(sSent[0]), sKept);
 });
@@ -971,7 +963,7 @@ test('delegated submit and resume only read back a live CREATE without its marke
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
   w.grant.send = 'open';
-  await delegated(journal, input);
+  await waitForSend(journal, input);
   const db = new DatabaseSync(w.path);
   try { assert.equal(db.prepare('DELETE FROM journal_meta WHERE key = ?').run(`payment-create:${input.logicalAddress}`).changes, 1); }
   finally { db.close(); }
