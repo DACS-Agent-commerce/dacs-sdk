@@ -64,7 +64,7 @@ import {
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
-import { assertLatePaymentDue, reportLate } from './late-payment.mjs';
+import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
@@ -1010,11 +1010,17 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     assertNotStopped: path => suspendOnHold(path, () => readBeginState && path === DACS_SELLER_SESSION_PATHS.begin
       ? checkBegin(holder.get()) : hostStop.assert()),
     start(path, body, late = false, readback = false) {
+      let rebased = null;
       const result = onRow(path, (row) => {
         if (readBeginState && path === DACS_SELLER_SESSION_PATHS.begin) checkBegin(row);
         const drafted = draft(row, path, body);
+        if (drafted.policy.session && late && path === DACS_SELLER_SESSION_PATHS.commands && body.body?.route === DACS_SELLER_HTTP_PATHS.payments) {
+          const patch = rebaseLatePayment(row.state.protocol, body.body.payload, now());
+          if (patch) { rebased = writeProtocol(row, patch, 'protocol_payment_progress'); return null; }
+        }
         return drafted.policy.session ? startSession(row, path, body, drafted.canonical, undefined, late, readback) : record(row, path, drafted);
       });
+      if (rebased) { holder.set(rebased); throw stillUndecided(); }
       holder.set(result.row);
       return result.attempt;
     },
@@ -1349,7 +1355,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       lateReports.add(id);
       try {
         const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload),
-          remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
+          remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })),
+          rebase: (patch) => pipe.holder.set(save(pipe.holder.get(), patch, { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
         return answer;
       } finally { lateReports.delete(id); }

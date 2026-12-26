@@ -16,18 +16,42 @@ function* matching(p, payload) {
   }
 }
 
+// A clock set back restarts the wait from now, never drops it to zero or extends it past its length.
+function remainingWait(start, duration, time) {
+  if (!Number.isSafeInteger(start)) return 0;
+  return time < start ? duration : Math.max(0, duration - (time - start));
+}
+
+// Returns the rebased pause and send times when the clock moved behind a saved wait, else null.
+export function rebaseLatePayment(p, payload, time) {
+  const pause = p.paymentProgress;
+  let paymentProgress, sellerRequests;
+  for (const { id, entry } of matching(p, payload)) {
+    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && Number.isSafeInteger(pause.received) && time < pause.received) {
+      paymentProgress = { ...pause, received: time };
+    }
+    const key = sessionRequestKey(id), record = p.sellerRequests?.[key];
+    if ((record?.undecided || entry.refusal?.status === 429) && Number.isSafeInteger(record?.sentAt) && time < record.sentAt) {
+      sellerRequests ??= { ...p.sellerRequests };
+      sellerRequests[key] = { ...record, sentAt: time };
+    }
+  }
+  if (!paymentProgress && !sellerRequests) return null;
+  return { ...(paymentProgress ? { paymentProgress } : {}), ...(sellerRequests ? { sellerRequests } : {}) };
+}
+
 // Check every ask of these bytes, including resumes and earlier request IDs.
 // Check again on the current row in the transaction recording the late send.
 export function assertLatePaymentDue(p, payload, time) {
   const pause = p.paymentProgress;
   for (const { id, entry } of matching(p, payload)) {
     const record = p.sellerRequests?.[sessionRequestKey(id)];
-    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && time < pause.received + pause.pause) throw stillUndecided();
-    if ((record?.undecided || entry.refusal?.status === 429) && time >= record?.sentAt && time - record.sentAt < REASK_GAP_MS) throw stillUndecided();
+    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && remainingWait(pause.received, pause.pause, time) > 0) throw stillUndecided();
+    if ((record?.undecided || entry.refusal?.status === 429) && remainingWait(record?.sentAt, REASK_GAP_MS, time) > 0) throw stillUndecided();
   }
 }
 
-export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, paymentOpen }) {
+export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, rebase, paymentOpen }) {
   const { holder, client, failures } = pipe, p = holder.get().state.protocol;
   const deadline = performance.now() + timeoutMs;
   let firstAsk = true;
@@ -50,7 +74,12 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
     return answer;
   }
 
-  assertLatePaymentDue(p, payload, now());
+  const time = now(), rebased = rebaseLatePayment(p, payload, time);
+  if (rebased) {
+    rebase?.(rebased);
+    throw stillUndecided();
+  }
+  assertLatePaymentDue(p, payload, time);
   if (selected !== null) {
     const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
     if (held) return savedAnswer(held);
@@ -73,7 +102,7 @@ async function readPaymentBack(p, payload, ask, exhausted) {
     } catch (error) {
       if (error === exhausted) throw error;
       if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
-      if (error.details?.undecided || error.details?.unsignedStatus === 429) throw error;
+      if (error.details?.undecided || error.details?.unsignedStatus === 429 || error.details?.status === 429) throw error;
       unknown = error;
     }
   }
