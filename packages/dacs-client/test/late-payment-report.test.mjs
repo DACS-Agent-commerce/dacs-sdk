@@ -39,7 +39,10 @@ test('every late report the seller does not take gets the same refusal and leave
   const { b, p, txHash, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { stampedAt } } }), own = savedReport(b), { script } = b.native.node;
   minute(31);
   const reads = (answer) => async (act) => { script.transferRead = answer; try { return await act(); } finally { script.transferRead = null; } };
-  const { amountOs } = b.coordinates(p.id), foreign = transferFrom(b, p, testWallet(41)), larger = transferLike(b, p, { amountOs: String(BigInt(amountOs) + 1n) }), elsewhere = transferLike(b, p, { to: OTHER });
+  const { amountOs } = b.coordinates(p.id);
+  // In a block of before the end, so that the payer, the amount or the recipient is what the seller refuses.
+  block.native = protocolOf(b, p).transfer.includedAt;
+  const foreign = transferFrom(b, p, testWallet(41)), larger = transferLike(b, p, { amountOs: String(BigInt(amountOs) + 1n) }), elsewhere = transferLike(b, p, { to: OTHER });
   block.native = Number.NaN;
   const timeless = transferLike(b, p);
   block.native = null;
