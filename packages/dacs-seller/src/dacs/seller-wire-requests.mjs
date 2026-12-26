@@ -316,9 +316,9 @@ export function wireAuthenticator(wire, agent) {
   };
   const store = Object.freeze({
     reserve: async (request) => {
-      const { checked, retainedWork } = admitted.get(request) ?? {};
+      const { checked, retainedWork, retainsCommitment } = admitted.get(request) ?? {};
       if (typeof checked?.reserve !== 'function') return refuse('peer_expired', 408);
-      const current = { body: checked.body, reserve: () => {
+      const current = { body: checked.body, retainsCommitment, reserve: () => {
         const code = lapse(request);
         if (code !== null) return refuse(code, 408);
         return checked.reserve();
@@ -380,7 +380,10 @@ export function wireAuthenticator(wire, agent) {
     open: async (input) => {
       let opened = null;
       const { checked, body, readbackOnly, recheck, retainedWork, delegation } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; input.onOpened(request); } });
-      admitted.set(opened, { checked, retainedWork });
+      // The wire verified the Agreement and commitment. Check that the direct order still has both under the operation mutex.
+      const retainsCommitment = opened.path === DACS_SELLER_HTTP_PATHS.payments && delegation === null && !wire.requireDelegation
+        ? () => agent.continuationEvidenceOf(opened.jobId) !== null : undefined;
+      admitted.set(opened, { checked, retainedWork, retainsCommitment });
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
       return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },

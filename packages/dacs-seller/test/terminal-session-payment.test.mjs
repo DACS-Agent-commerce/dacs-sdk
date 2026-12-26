@@ -2,6 +2,11 @@
 // job: the buyer's retry of that payment finishes it once, and a later retry answers from the stored outcome.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { listingPin } from '../src/dacs/purchase-protocol.mjs';
+import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 
 const TERMINAL = 'settle-failed';
@@ -74,4 +79,43 @@ test('a second payment retry under a terminal session answers the delivered paym
   assert.deepEqual([again.status, again.body], [200, first.body], 'the stored answer is given again');
   assert.deepEqual({ wallet: walletSteps(w), evidenceSignatures: w.counts.evidenceSignatures, sources: w.snapshot(p).sources, outcome: w.wireState(p) }, settled,
     'no second evidence CREATE, Deliverable or delivery evidence, and nothing is signed or sent');
+});
+
+for (const early of [false, true]) {
+  test(`a direct report after closure and restart delivers once ${early ? 'after an inconclusive transfer read' : 'on the first report'}`, async (t) => {
+    const { w, terminal } = await terminalWorld(t), p = await w.purchase(), txHash = p.pay();
+    if (early) {
+      w.node.script.transferRead = (hash, record) => (hash === txHash ? null : record);
+      assert.equal((await p.claim(txHash)).status, 'indeterminate');
+      w.node.script.transferRead = null;
+    }
+    terminal.add(p.jobId);
+    w.advance(2 * 3_600_000);
+    await w.restart();
+    assert.equal(w.closure(p), TERMINAL);
+    assert.equal(w.wireState(p).state, early ? 'ended' : 'none');
+    terminal.clear();
+    const first = await retryDeliversOnce(w, p, txHash);
+    const before = [...walletSteps(w), w.counts.evidenceSignatures, w.snapshot(p).sources];
+    const again = await p.send(txHash);
+    assert.deepEqual([again.status, again.body], [200, first.body]);
+    assert.deepEqual([...walletSteps(w), w.counts.evidenceSignatures, w.snapshot(p).sources], before);
+    assert.deepEqual(delivered(w, p), [1, 1, 1]);
+  });
+}
+
+test('a direct report for a terminal job without a commitment is refused before reservation', async (t) => {
+  const { w, terminal } = await terminalWorld(t), p = await w.purchase({ commit: false });
+  terminal.add(p.jobId);
+  await w.restart();
+  // Build the envelope directly because the buyer's client requires a commitment before it makes a report.
+  const text = JSON.stringify({ jobId: p.jobId, txHash: sha256Hex('uncommitted'), payerPayingKey: w.buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+  const payload = { version: '1', kind: 'request', method: 'POST', path: DACS_SELLER_HTTP_PATHS.payments, bodyHash: sha256Hex(text),
+    jobId: p.jobId, buyer: w.buyerKey.claim, seller: w.sellerKey.claim, listingPin: listingPin(w.listing), agreementHash: p.agreementHash,
+    nonce: Buffer.alloc(24, 7).toString('base64url'), expiresAt: w.clock() + 30000, profile: FIXTURE_PROFILE };
+  const signature = w.buyerKey.sign(Buffer.from(DACS_SELLER_HTTP_DOMAINS.request + canonicalize(payload))).toString('base64url');
+  const response = await p.post({ text, header: Buffer.from(canonicalize({ payload, signature })).toString('base64url') });
+  assert.deepEqual([response.status, response.body.error], [409, 'peer_agreement_uncommitted']);
+  assert.equal(w.wireState(p).state, 'none');
+  assert.deepEqual(delivered(w, p), [0, 0, 0]);
 });

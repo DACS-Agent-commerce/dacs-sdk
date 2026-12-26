@@ -210,7 +210,7 @@ function createKeyedMutex() {
  * Compose the reservation coordinator over the accounting, the purchase capacity and `inspectOperation(payload)`, the
  * synchronous read-only wire inspection of the payload's operation. `admissionTransaction`, when given, validates the job lease the
  * context route borrows. `retainsUnfinishedWork({ jobId, path })` is the agent's synchronous read of the work a retry on that route
- * must still finish; without it no job has any, so a terminal session refuses every retry that has not completed.
+ * must still finish. The direct wire also supplies checked.retainsCommitment for a verified payment report.
  * Returns an object with reserveCoordinated and addPreAccountingGate; throws a TypeError when a port is missing or
  * unusable. The capacity supplies the terminal check (`terminalSession`) and the pending-observation barrier it forwards from the store.
  */
@@ -263,16 +263,17 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
       throw new SellerTransportError(answer.code, answer.status);
     }
   }
-  // A payment retry that must finish a payment the seller already recorded: the wire journal holds this operation open or ended without
-  // an outcome under the request's binding, and the agent's durable job still holds the payment's work. The buyer has paid, so a terminal
-  // session does not stop that payment from being finished; a new operation, another binding or a job with no recorded payment does not qualify.
-  const finishesRecordedPayment = (payload, inspection) => payload.path === PAYMENT_PATH && ['pending', 'ended'].includes(inspection?.state)
-    && inspection.binding === wireOperationBinding(payload) && retainsUnfinishedWork({ jobId: payload.jobId, path: payload.path }) === true;
-  // A terminal session refuses, then each gate may, unless this very operation already completed under the
-  // request's binding, whose source-verified replay stays available. A retry that finishes a recorded payment meets the gates only.
-  function refuseBeforeAccounting({ payload, route }, inspection) {
-    if (inspection?.state === 'completed' && inspection.binding === wireOperationBinding(payload)) return;
-    if (!finishesRecordedPayment(payload, inspection) && capacity.terminalSession(payload.jobId).terminal) fail('context_session_terminal', 409);
+  // A recorded payment retry can finish without observing a closure. A direct report on a closed job still needs
+  // its verified commitment, and an existing attempt must belong to this binding. Both meet every pre-accounting gate.
+  function refuseBeforeAccounting({ payload, route, checked }, inspection) {
+    const payment = payload.path === PAYMENT_PATH;
+    const bound = inspection?.state !== 'none' && inspection?.binding === wireOperationBinding(payload);
+    if (inspection?.state === 'completed' && bound) return;
+    const retry = payment && bound && ['pending', 'ended'].includes(inspection?.state);
+    const recorded = retry && retainsUnfinishedWork({ jobId: payload.jobId, path: payload.path }) === true;
+    if (!recorded && capacity.terminalSession(payload.jobId).terminal) {
+      if (!(retry || (payment && inspection?.state === 'none')) || checked?.retainsCommitment?.() !== true) fail('context_session_terminal', 409);
+    }
     refuseByGates(Object.freeze({ route, jobId: payload.jobId, payload, inspection }));
   }
   async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }) {
@@ -323,8 +324,9 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
      * `ownership.jobLease` its caller holds instead, validated against the job and never released here.
      * After the inspection, an operation completed under this request's binding classifies as before and meets neither the terminal
      * check nor a gate. A payment retry whose operation is pending or ended under this request's binding, for a job whose recorded payment
-     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. Any other request is
-     * refused context_session_terminal 409 once its job's closure is durable, or by a gate, before
+     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. A direct report
+     * with a verified commitment can start or retry its bound payment after closure. Other requests are
+     * refused context_session_terminal 409 once the job's closure is durable, or by a gate, before
      * any accounting row, unit or agent call. A failed write of the closure, or of an earlier pending one, is thrown as it is, and so is
      * an error from `retainsUnfinishedWork`.
      * Throws seller_effect_pending 503 (the timeout as its cause) after 10,000 ms without the mutex, before inspecting and with no
