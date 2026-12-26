@@ -31,7 +31,9 @@ import {
 } from "../seller/fulfilmentAuditSource.js";
 import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
 import {
+  ACCESS_TERM_UNSENT,
   VetModeMismatchError,
+  accessTermEnd,
   runFulfilmentCore,
   sellerFulfilmentAuditSourceViolation,
   sellerFulfilmentId,
@@ -1591,6 +1593,8 @@ const DPA_PAYLOAD_ABSENCE_REASON =
   "payload publication authoritatively absent before DPA terminalization";
 const DPA_DELIVERY_ABSENCE_REASON =
   "delivery submission authoritatively absent before DPA terminalization";
+const ACCESS_TERM_DELIVERY_ABSENCE_REASON =
+  "delivery submission authoritatively absent after the access term ended";
 const DPA_TERMINAL_REASON_PREFIX = "DPA terminal: ";
 const NON_DPA_TERMINAL_REASON_PREFIX = "non-DPA terminal: ";
 
@@ -4517,8 +4521,9 @@ class DurableCoordinator {
     }
     const output = decodeDurable<unknown>(data.output);
     if (!isDeliverySubmission(output) || output.status === "indeterminate" ||
-        (hasAuthoritativeAbsence &&
-          (output.status !== "rejected" || output.reason !== DPA_DELIVERY_ABSENCE_REASON))) {
+        (hasAuthoritativeAbsence && (output.status !== "rejected" ||
+          (output.reason !== DPA_DELIVERY_ABSENCE_REASON &&
+            output.reason !== ACCESS_TERM_DELIVERY_ABSENCE_REASON)))) {
       throw new Error("durable delivery outcome is not definitive");
     }
     return {
@@ -4603,7 +4608,7 @@ class DurableCoordinator {
     }
   }
 
-  async #settleDeliveryIntentForDpa(): Promise<boolean> {
+  async #settleDeliveryIntent(absenceReason: string): Promise<boolean> {
     if (!this.#authority) return false;
     const checkpoint = this.#readDeliveryCheckpoint(await this.#load());
     if (!checkpoint || checkpoint.stage === "outcome") return true;
@@ -4621,7 +4626,7 @@ class DurableCoordinator {
     if (isAuthoritativeAbsence(reconciled)) {
       outcome = {
         status: "rejected",
-        reason: DPA_DELIVERY_ABSENCE_REASON,
+        reason: absenceReason,
       };
     } else if (isDeliverySubmission(reconciled)) {
       if (reconciled.status === "indeterminate") return false;
@@ -4711,7 +4716,7 @@ class DurableCoordinator {
       // submission reconciler, whose absence result could otherwise conflict
       // with the stronger retained terminal fact.
       await this.#reconcileDeliveryEffect(input);
-    } else if (!await this.#settleDeliveryIntentForDpa()) {
+    } else if (!await this.#settleDeliveryIntent(DPA_DELIVERY_ABSENCE_REASON)) {
       return "pending";
     }
     let record = await this.#load();
@@ -4889,6 +4894,32 @@ class DurableCoordinator {
     return this.#reconcileDeliveryEffect(input);
   }
 
+  /**
+   * Turns the proof that nothing was sent into the order's fixed failure once the kept entitlement is over.
+   * The caller saves it before anything is signed, so a later answer of the reconciler can't replace it.
+   * A submission that may have been sent leaves the order open.
+   */
+  async #endedUnsent(
+    absent: Extract<SellerDeliveryReconciliation, { status: "absent" }>,
+  ): Promise<SellerDeliveryReconciliation> {
+    const { candidate } = this.#authority!.handoff;
+    const endsAt = candidate.status === "prepared"
+      ? accessTermEnd(candidate.delivery.artifact)
+      : undefined;
+    if (endsAt === undefined) return absent;
+    const now = this.applicationNow();
+    if (!isSafeUint(now)) throw new Error("clock must return non-negative unix milliseconds");
+    if (now < endsAt) return absent;
+    if (!await this.#settleDeliveryIntent(ACCESS_TERM_DELIVERY_ABSENCE_REASON) ||
+        this.#readDeliveryCheckpoint(await this.#load())?.output?.status === "accepted") {
+      return {
+        status: "indeterminate",
+        reason: "the access term ended while a submission is not proven unsent",
+      };
+    }
+    return { status: "failed", reason: ACCESS_TERM_UNSENT, observedAt: endsAt };
+  }
+
   async #reconcileDeliveryEffect(
     input: DeliveryReconciliationInput,
   ): Promise<SellerDeliveryReconciliation> {
@@ -4944,6 +4975,7 @@ class DurableCoordinator {
     if (result.status === "failed") {
       result = { ...result, reason: nonDpaTerminalReason(result.reason) };
     }
+    if (result.status === "absent") result = await this.#endedUnsent(result);
     if (result.status !== "complete" && result.status !== "failed") return result;
     if (!this.#deliveryReconciliationBindsInput(result, callbackInput)) {
       throw new Error("delivery reconciliation changed its reconciliation identity");

@@ -765,9 +765,19 @@ const indeterminate = (
   options: Omit<Extract<SellerFulfilmentInternalResult, { decision: "indeterminate" }>, "decision" | "code" | "reasons">,
 ): SellerFulfilmentInternalResult => ({ decision: "indeterminate", code, reasons, ...options });
 
-/** Why a paid order stays open when its entitlement is over before the buyer has it. */
+/** Why a paid order with an unused permit stays open when its entitlement is over: a fresh one completes it. */
 const ACCESS_TERM_PASSED = "the access term passed while waiting";
 const ACCESS_TERM_PASSED_CODE = "access-term-passed-while-waiting";
+/** The signed reason when the kept entitlement is over and the reconciler proved that nothing was sent. */
+export const ACCESS_TERM_UNSENT = "the access term ended before anything was sent";
+
+/** When the term of an entitlement ends; undefined for every other delivery and for a term that can't be read. */
+export function accessTermEnd(artifact: unknown): number | undefined {
+  if (!isRecord(artifact) || artifact.kind !== "deliver-entitlement" ||
+      !isRecord(artifact.cleartextPayload)) return undefined;
+  const { endsAt } = artifact.cleartextPayload;
+  return isSafeUint(endsAt) ? endsAt : undefined;
+}
 
 /** The code of an undecided delivery check. Some callers keep only the code, so it names the case. */
 const undecidedCode = (reason: string, otherwise: string): string =>
@@ -1941,8 +1951,6 @@ async function validateEntitlement(
       reason: verification.reason,
     };
   }
-  // Only an order with a permit gets here, so its payment is proven: a term that is over is no failure.
-  if (endsAt <= observedAt) return { status: "indeterminate", reason: ACCESS_TERM_PASSED };
   return { status: "ok", hash };
 }
 
@@ -2428,6 +2436,11 @@ async function validatePreparedArtifact(
       deps,
     );
     if (entitlement.status !== "ok") return entitlement;
+    // Only an order with a permit gets here, so its payment is proven: a term that is over is no failure yet.
+    const endsAt = accessTermEnd(artifact);
+    if (mode === "prepared" && endsAt !== undefined && endsAt <= observedAt) {
+      return { status: "indeterminate", reason: ACCESS_TERM_PASSED };
+    }
     deliverableContentHash = entitlement.hash;
     anchoredHash = entitlement.hash;
   } else {
@@ -2539,6 +2552,15 @@ async function validateDeliveredArtifact(
     deps,
   );
   if (receipt.status !== "ok") return receipt;
+  const endsAt = accessTermEnd(resolved.artifact);
+  if (endsAt !== undefined && endsAt <= observedAt) {
+    // The exact entitlement did arrive, but too late to be used. The evidence's `observedAt` is its time.
+    return {
+      status: "invalid",
+      reason: "the delivery arrived late, at or after the end of its access term; " +
+        `its content hash is ${validated.deliverableContentHash}`,
+    };
+  }
   return {
     status: "ok",
     deliverableContentHash: validated.deliverableContentHash,
@@ -3574,22 +3596,27 @@ async function runFulfilmentCoreInner(
   const retainedValidationFloor = retainedHandoff?.validationFloorAt ??
     minimumDeliveryTime;
 
-  /** The answer for an entitlement that is over by now, asked right before a step that can't be undone. */
-  const accessTermStop = (safeToRetryDelivery: boolean): SellerFulfilmentInternalResult | undefined => {
-    if (preparedArtifact?.kind !== "deliver-entitlement") return undefined;
-    const { endsAt } = preparedArtifact.cleartextPayload as { endsAt: number };
+  /**
+   * The answer for an entitlement that is over by now, asked right before a step that can't be undone.
+   * `endsAt` is there only when the clock says that the term is over.
+   */
+  const accessTermStop = (
+    safeToRetryDelivery: boolean,
+  ): { stop: SellerFulfilmentInternalResult; endsAt?: number } | undefined => {
+    const endsAt = accessTermEnd(preparedArtifact);
+    if (endsAt === undefined) return undefined;
     const facts = { fulfilmentId: id, safeToRetryDelivery };
     let now: number;
     try {
       now = deps.nowMs();
     } catch (error) {
-      return indeterminate("clock-failed", [String(error)], facts);
+      return { stop: indeterminate("clock-failed", [String(error)], facts) };
     }
     if (!isSafeUint(now)) {
-      return indeterminate("clock-invalid", ["clock must return non-negative unix milliseconds"], facts);
+      return { stop: indeterminate("clock-invalid", ["clock must return non-negative unix milliseconds"], facts) };
     }
     return endsAt <= now
-      ? indeterminate(ACCESS_TERM_PASSED_CODE, [ACCESS_TERM_PASSED], facts)
+      ? { stop: indeterminate(ACCESS_TERM_PASSED_CODE, [ACCESS_TERM_PASSED], facts), endsAt }
       : undefined;
   };
 
@@ -3950,7 +3977,7 @@ async function runFulfilmentCoreInner(
     }
     // A verifier or signer may have taken long. An unused permit still takes a fresh entitlement.
     const ended = accessTermStop(true);
-    if (ended) return ended;
+    if (ended) return ended.stop;
     let consumed: Awaited<ReturnType<SellerFulfilmentReceiptStore["consumePermit"]>>;
     try {
       consumed = await deps.receiptStore.consumePermit(
@@ -4154,12 +4181,30 @@ async function runFulfilmentCoreInner(
         }
       }
     }
-    if (reconciliation.status === "failed") {
-      // Preparation/record publication failed conclusively; no deliverable was submitted.
-    } else {
     // The reconciler proved that nothing was sent yet, so this touches no delivery that is on its way.
-    const ended = accessTermStop(false);
-    if (ended) return ended;
+    const ended = reconciliation.status === "absent" ? accessTermStop(false) : undefined;
+    if (ended) {
+      if (ended.endsAt === undefined) return ended.stop;
+      // Only a proof that is asked for after the end closes the order. The end itself is the time of the
+      // failure, so that every later run gives the same evidence.
+      const afterEnd = await reconcile(deps, {
+        fulfilmentId: id,
+        jobId: agreement.jobId,
+        phaseIndex: request.deliveryPhaseIndex,
+        phase,
+      });
+      if (afterEnd.status !== "absent" && afterEnd.status !== "failed") {
+        return indeterminate("delivery-reconciliation-pending", [
+          afterEnd.status === "complete" ? "a delivery appeared after its access term ended" : afterEnd.reason,
+        ], { fulfilmentId: id, safeToRetryDelivery: false, recovery: { action: "reconcile-delivery" } });
+      }
+      reconciliation = afterEnd.status === "failed"
+        ? afterEnd
+        : { status: "failed", reason: ACCESS_TERM_UNSENT, observedAt: ended.endsAt };
+    }
+    if (reconciliation.status === "failed") {
+      // Preparation/record publication failed conclusively, or the access term ended; no deliverable was submitted.
+    } else {
     let submission: SellerDeliverySubmission;
     const submissionInput = {
       fulfilmentId: id,

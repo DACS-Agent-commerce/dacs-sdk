@@ -1125,10 +1125,10 @@ describe("createX402SellerSpine", () => {
   });
 
   it.each([
-    ["with its permit unused", "verified", 0],
-    ["with its permit used and nothing sent", "permitUsed", 0],
-    ["with a delivery that arrived at the end", "arrived", 1],
-  ] as const)("asks for no second payment while the access term of a paid order is over, %s", async (_state, moment, delivery) => {
+    ["stays open with its permit unused", "verified", 0],
+    ["ends as failed with its permit used and nothing sent", "permitUsed", 0],
+    ["ends as failed with a delivery that arrived at the end", "arrived", 1],
+  ] as const)("asks for no second payment when the access term of a paid order is over: it %s", async (_state, moment, delivery) => {
     const host: EntitlementHost = { now: NOW, startsAt: 5_900 };
     const harness = makeHarness({ entitlement: host });
     // Before the payment, a request without one is asked to pay.
@@ -1139,10 +1139,12 @@ describe("createX402SellerSpine", () => {
 
     const other = structuredClone(paymentPayload);
     other.payload.authorization = { ...other.payload.authorization as object, validBefore: "9" };
-    const reason = "access-term-passed-while-waiting";
+    const open = moment === "verified";
+    const reason = open ? "access-term-passed-while-waiting" : "seller-fulfilment-permanent";
     for (let request = 0; request < 3; request += 1) {
       await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({
-        disposition: "fulfilment-indeterminate", settled: true, reason, response: { status: 503, body: { error: reason } },
+        disposition: open ? "fulfilment-indeterminate" : "fulfilment-failed", settled: true, reason,
+        response: { status: open ? 503 : 500, body: { error: reason } },
       });
       for (const payment of [null, other]) {
         await expect(harness.runThroughPaywallCore(payment)).resolves.toMatchObject({
@@ -1151,9 +1153,9 @@ describe("createX402SellerSpine", () => {
       }
     }
     expect(harness.asked).toEqual({ request: 2, settlement: 1 });
-    expect(harness.counts).toEqual({ delivery, evidence: 0, final: 0, render: 0 });
+    expect(harness.counts).toEqual({ delivery, evidence: open ? 0 : 1, final: open ? 0 : 1, render: 0 });
 
-    if (moment !== "verified") return;
+    if (!open) return;
     delete host.verified;
     host.startsAt = host.now;
     await expect(harness.runThroughPaywallCore()).resolves.toMatchObject({

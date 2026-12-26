@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +18,7 @@ import {
 import { contentHash } from "../../src/canonical/index.js";
 import { createFsSellerReceiptStore } from "../../src/seller/receiptStoreFs.js";
 import { NOW, anchorReceipt, defaultArtifact, durableHarness, fixture } from "../helpers/durableFulfilmentHarness.js";
+import { buildTestChild } from "../support/negotiationChild.js";
 
 const PHASE = 2;
 const WAIT = 60_000;
@@ -32,6 +35,11 @@ const TERM_PASSED = {
   reasons: ["the access term passed while waiting"],
   fulfilmentId: expect.any(String) as string,
 };
+
+const UNSENT = "the access term ended before anything was sent";
+const late = (artifact: SellerDeliveredArtifact) =>
+  "the delivery arrived late, at or after the end of its access term; its content hash is " +
+  contentHash(artifact.cleartextPayload as Record<string, unknown>);
 
 /** The seller's entitlement of one hour from `startsAt` on. */
 function grant(startsAt: number, changes: Record<string, unknown> = {}): SellerDeliveredArtifact {
@@ -87,6 +95,12 @@ async function paidOrder() {
     /** Set: the clock says this once the delivery has arrived. */
     arrivesAt: undefined as number | undefined,
     readable: true,
+    /** Set: what the reconciler answers instead of what it sees. */
+    reconciler: undefined as (() => unknown) | undefined,
+    /** Set: what the submission's own reconciler answers. */
+    submission: undefined as unknown,
+    /** The process ends right after it saved the step in front of the sending. */
+    endsBeforeSending: false,
   };
 
   const start = async () => {
@@ -108,13 +122,16 @@ async function paidOrder() {
           : { disposition: "valid" as const };
       },
       submitDelivery: async ({ artifact }: { artifact: Readonly<SellerDeliveredArtifact> }) => {
+        if (host.endsBeforeSending) throw new Error("the process ended");
         host.now = host.arrivesAt ?? host.now;
         sent = { artifact: structuredClone(artifact), observedAt: host.now };
         return { status: "accepted" as const, reconciliationId: DELIVERY_ID };
       },
-      reconcileDelivery: async () => sent
-        ? { status: "complete" as const, reconciliationId: DELIVERY_ID, observedAt: sent.observedAt }
-        : { status: "absent" as const, reason: "nothing was sent" },
+      reconcileDelivery: async () => host.reconciler
+        ? host.reconciler() as { status: "absent"; reason: string }
+        : sent
+          ? { status: "complete" as const, reconciliationId: DELIVERY_ID, observedAt: sent.observedAt }
+          : { status: "absent" as const, reason: "nothing was sent" },
       resolveDelivery: async () => sent && host.readable
         ? {
             status: "verified" as const,
@@ -150,7 +167,11 @@ async function paidOrder() {
         },
       }, calls, "receiptStore."),
     }, calls);
-    const durability = counted({ ...h.durability, leaseNowMs: () => host.now }, calls);
+    const durability = counted({
+      ...h.durability,
+      leaseNowMs: () => host.now,
+      reconcileDeliverySubmission: async () => host.submission as { status: "absent"; reason: string },
+    }, calls);
     return {
       store,
       run: () => runDurableFulfilmentCore({ ...h.fixture.request, paymentPermitId: host.permitId }, deps, durability),
@@ -163,6 +184,8 @@ async function paidOrder() {
     host,
     calls,
     start,
+    /** The entitlement reaches the buyer without this seller's doing, for example from a second sender. */
+    arrive: () => { sent = { artifact: structuredClone(host.grant), observedAt: host.now }; },
     permit: async () => (await openPermits()).inspectPermit(permitId),
     /** Every saved file with its text. */
     files: async () => {
@@ -187,27 +210,42 @@ type Process = Awaited<ReturnType<Order["start"]>>;
 const NOTHING_MADE = { payment: 0, delivery: 0, signedEvidence: 0, evidence: 0, final: 0 };
 const ALL_MADE = { payment: 0, delivery: 1, signedEvidence: 1, evidence: 1, final: 1 };
 
-/** The order stays open for its ended term: nothing is delivered or signed, and no final state is saved. */
-async function expectOpen(order: Order, process: Process, permit: "unused" | "used", delivery: 0 | 1 = 0) {
+/** The order stays open with its permit unused: nothing is delivered or signed, and nothing is saved. */
+async function expectOpen(order: Order, process: Process) {
   const result = await process.run();
-  expect(result, JSON.stringify(result)).toEqual({
-    ...TERM_PASSED,
-    safeToRetryDelivery: permit === "unused",
-    ...(permit === "used" ? { consumedPaymentAuthorization: order.claim.authorization } : {}),
-    ...(delivery ? { recovery: { action: "reconcile-delivery", reconciliationId: DELIVERY_ID } } : {}),
+  expect(result, JSON.stringify(result)).toEqual({ ...TERM_PASSED, safeToRetryDelivery: true });
+  expect(order.made()).toEqual(NOTHING_MADE);
+  expect(await order.permit()).toEqual({ status: "available", claim: order.claim });
+  expect(await process.status()).toEqual({ status: "missing" });
+}
+
+/** The order ends in one signed failure, and each later run gives the same answer. */
+async function expectEnded(order: Order, process: Process, reason: string, observedAt: number, delivery: 0 | 1 = 0) {
+  const result = await process.run();
+  expect(result, JSON.stringify(result)).toMatchObject({
+    decision: "failed",
+    errorClass: "permanent",
+    evidence: { outcome: "failure", phase: "deliver-entitlement", reason, observedAt },
+    bundleContribution: { phaseSummary: { outcome: "fail", errorClass: "permanent" } },
+    consumedPaymentAuthorization: order.claim.authorization,
   });
-  expect(order.made()).toEqual({ ...NOTHING_MADE, delivery });
-  if (permit === "unused") {
-    expect(await order.permit()).toEqual({ status: "available", claim: order.claim });
-    expect(await process.status()).toEqual({ status: "missing" });
-    return;
-  }
+  expect(result).not.toHaveProperty("evidence.deliverableContentHash");
+  expect(await process.run()).toEqual(result);
+  expect(await (await order.start()).run()).toEqual(result);
+  expect(order.made()).toEqual({ ...ALL_MADE, delivery });
+  expect(await process.status()).toMatchObject({ status: "ok", evidence: "outcome" });
+  return result;
+}
+
+/** The order waits with its permit used, because nothing proves what became of the delivery. */
+async function expectUndecided(order: Order, process: Process, code: string) {
+  const result = await process.run();
+  expect(result, JSON.stringify(result)).toMatchObject({ decision: "indeterminate", code, safeToRetryDelivery: false });
+  expect(order.made()).toEqual({ ...NOTHING_MADE, delivery: order.made().delivery });
   expect(await order.permit()).toMatchObject({
     status: "already-consumed", claim: order.claim, handoff: { candidate: { status: "prepared" } },
   });
-  const status = await process.status();
-  expect(status).toMatchObject({ status: "ok", delivery: delivery ? "outcome" : "not-started", evidence: "not-started" });
-  expect(status).not.toHaveProperty("lease");
+  expect(await process.status()).not.toHaveProperty("lease");
   const loaded = await process.store.load(order.claim.jobId);
   if (loaded.status !== "ok") throw new Error(`session is ${loaded.status}`);
   expect(loaded.record.receipts.map((receipt) => receipt.kind)).toEqual(["agreement", "settlement"]);
@@ -249,19 +287,19 @@ describe.concurrent("a paid order whose access term ended while it waited", () =
     expect(late).toMatchObject("signerOverwrites" in fault ? TERM_PASSED : { decision: "indeterminate", code });
 
     Object.assign(order.host, repair);
-    await expectOpen(order, waiting, "unused");
-    await expectOpen(order, waiting, "unused");
+    await expectOpen(order, waiting);
+    await expectOpen(order, waiting);
     const restarted = await order.start();
-    await expectOpen(order, restarted, "unused");
+    await expectOpen(order, restarted);
     order.host.now += 1_000 * HOUR;
-    await expectOpen(order, restarted, "unused");
+    await expectOpen(order, restarted);
     expect(await order.files()).toEqual(saved);
     // Each try asked the preparer once. It handed in the entitlement that it keeps.
     expect(order.calls.get("prepareDelivery")).toBe(6);
     await expectFreshOneCompletes(order);
   }, WAIT);
 
-  test("stays open with its permit used and nothing sent when the verifier overwrites its bytes", async () => {
+  test("ends as failed with its permit used and nothing sent, once the verifier reads again", async () => {
     const order = await paidOrder();
     order.host.endsAfterPermit = true;
     expect(await (await order.start()).run()).toMatchObject({ decision: "indeterminate", code: "payment-permit-store-unavailable" });
@@ -270,58 +308,94 @@ describe.concurrent("a paid order whose access term ended while it waited", () =
     expect(await waiting.run()).toMatchObject({ decision: "indeterminate", code: "delivery-preparation-indeterminate" });
 
     Object.assign(order.host, { now: END + HOUR, verifier: "reads" });
-    await expectOpen(order, waiting, "used");
-    await expectOpen(order, waiting, "used");
-    const restarted = await order.start();
-    await expectOpen(order, restarted, "used");
+    const ended = await expectEnded(order, waiting, UNSENT, END);
     // The permit is bound to the entitlement that was kept with it, so the preparer isn't asked again.
     order.host.grant = grant(order.host.now);
-    await expectOpen(order, restarted, "used");
+    order.arrive();
+    expect(await (await order.start()).run()).toEqual(ended);
     expect(order.calls.get("prepareDelivery")).toBe(1);
+  }, WAIT);
+
+  /** An order whose permit is used, with nothing sent, once its term is over. */
+  async function usedAndOver(fault: Partial<Order["host"]> = { endsAfterPermit: true }) {
+    const order = await paidOrder();
+    Object.assign(order.host, fault);
+    await (await order.start()).run();
+    Object.assign(order.host, { endsAfterPermit: false, endsBeforeSending: false, now: END });
+    return order;
+  }
+
+  test.each<[string, () => unknown]>([
+    ["doesn't know", () => ({ status: "indeterminate", reason: "the node is down" })],
+    ["still waits", () => ({ status: "pending", reason: "not included yet" })],
+    ["fails", () => { throw new Error("no connection"); }],
+    ["gives no answer", () => undefined],
+    ["gives a proof without a reason", () => ({ status: "absent" })],
+  ])("stays open with its permit used while the reconciler %s", async (_what, reconciler) => {
+    const order = await usedAndOver();
+    order.host.reconciler = reconciler;
+    const process = await order.start();
+    await expectUndecided(order, process, "delivery-reconciliation-pending");
+    await expectUndecided(order, process, "delivery-reconciliation-pending");
+    order.host.reconciler = undefined;
+    await expectEnded(order, await order.start(), UNSENT, END);
+  }, WAIT);
+
+  test.each<[string, unknown, boolean]>([
+    ["was accepted", { status: "accepted", reconciliationId: DELIVERY_ID }, false],
+    ["can't be read", { status: "indeterminate", reason: "the node is down" }, false],
+    ["was never made", { status: "absent", reason: "nothing under this key" }, true],
+  ])("asks for a submission that was begun: it %s", async (_what, submission, ends) => {
+    const order = await usedAndOver({ endsBeforeSending: true });
+    expect(await (await order.start()).status()).toMatchObject({ delivery: "intent" });
+    order.calls.set("submitDelivery", 0);
+    order.host.submission = submission;
+    const process = await order.start();
+    if (ends) await expectEnded(order, process, UNSENT, END);
+    else await expectUndecided(order, process, "delivery-reconciliation-pending");
+    expect(order.calls.get("submitDelivery")).toBe(0);
   }, WAIT);
 
   test("keeps the permit unused when the verifier answers only after the term is over", async () => {
     const order = await paidOrder();
     order.host.verifiedAt = END;
     const process = await order.start();
-    await expectOpen(order, process, "unused");
+    await expectOpen(order, process);
     expect(order.calls.get("auditSourceCommitmentSigner.sign")).toBe(1);
     order.host.verifiedAt = undefined;
-    await expectOpen(order, await order.start(), "unused");
+    await expectOpen(order, await order.start());
     await expectFreshOneCompletes(order);
   }, WAIT);
 
   describe.each([
     ["one millisecond before the end", END - 1, false],
     ["at the end", END, true],
-  ] as const)("%s", (_at, now, open) => {
-    test(open ? "it waits with its permit unused" : "it is prepared, sent and completed", async () => {
+  ] as const)("%s", (_at, now, over) => {
+    test(over ? "it waits with its permit unused" : "it is prepared, sent and completed", async () => {
       const order = await paidOrder();
       order.host.now = now;
       const process = await order.start();
-      if (!open) return expectCompleted(order, process);
-      await expectOpen(order, process, "unused");
-      return expectOpen(order, await order.start(), "unused");
+      if (!over) return expectCompleted(order, process);
+      await expectOpen(order, process);
+      return expectOpen(order, await order.start());
     }, WAIT);
 
-    test(open ? "it waits with its permit used and sends nothing" : "it is sent and completed with its permit used", async () => {
+    test(over ? "it ends as failed with its permit used and sends nothing" : "it is sent and completed with its permit used", async () => {
       const order = await paidOrder();
       order.host.endsAfterPermit = true;
       await (await order.start()).run();
       Object.assign(order.host, { endsAfterPermit: false, now });
       const process = await order.start();
-      if (!open) return expectCompleted(order, process);
-      await expectOpen(order, process, "used");
-      return expectOpen(order, await order.start(), "used");
+      if (!over) return expectCompleted(order, process);
+      return void await expectEnded(order, process, UNSENT, END);
     }, WAIT);
 
-    test(open ? "an arriving delivery doesn't count as delivered" : "an arriving delivery counts as delivered", async () => {
+    test(over ? "an arriving delivery is recorded as late and ends the order as failed" : "an arriving delivery counts as delivered", async () => {
       const order = await paidOrder();
       Object.assign(order.host, { now: END - 2, arrivesAt: now });
       const process = await order.start();
-      if (!open) return expectCompleted(order, process);
-      await expectOpen(order, process, "used", 1);
-      return expectOpen(order, await order.start(), "used", 1);
+      if (!over) return expectCompleted(order, process);
+      return void await expectEnded(order, process, late(order.host.grant), END, 1);
     }, WAIT);
   });
 
@@ -337,20 +411,20 @@ describe.concurrent("a paid order whose access term ended while it waited", () =
     const order = await paidOrder();
     order.host.now = END;
     const unused = await order.start();
-    for (let run = 0; run < 3; run += 1) await expectOpen(order, unused, "unused");
+    for (let run = 0; run < 3; run += 1) await expectOpen(order, unused);
     Object.assign(order.host, { now: NOW, endsAfterPermit: true });
     await (await order.start()).run();
     Object.assign(order.host, { now: END, endsAfterPermit: false });
-    const used = await order.start();
-    for (let run = 0; run < 3; run += 1) await expectOpen(order, used, "used");
+    await expectEnded(order, await order.start(), UNSENT, END);
 
     // The host hands in no function that refunds or renews, and the preparer is asked once for each try with an unused permit.
     expect([...order.calls.keys()].filter((name) => /refund|renew|return/iu.test(name))).toEqual([]);
     expect(order.calls.get("prepareDelivery")).toBe(4);
     expect([...order.calls].filter(([, count]) => count > 0).map(([name]) => name).sort()).toEqual([
-      "auditSourceCommitmentSigner.sign", "leaseNowMs", "nowMs", "prepareDelivery",
-      "receiptStore.consumePermit", "receiptStore.inspectPermit", "reconcileDelivery", "resolveAgreement",
-      "resolveAuditSource", "resolveListing", "verifyAuditSourceCommitmentSignature", "verifyEntitlementSignature",
+      "anchorEvidence", "auditSourceCommitmentSigner.sign", "evidenceSigner.sign", "leaseNowMs", "nowMs",
+      "prepareDelivery", "publishFinalSessionReceipt", "receiptStore.consumePermit", "receiptStore.inspectPermit",
+      "reconcileDelivery", "resolveAgreement", "resolveAuditSource", "resolveEvidence", "resolveListing",
+      "verifyAnchorReceipt", "verifyAuditSourceCommitmentSignature", "verifyEntitlementSignature", "verifyEvidenceSignature",
     ]);
     expect(order.calls.get("auditSourceCommitmentSigner.sign")).toBe(1);
     expect(order.calls.get("receiptStore.consumePermit")).toBe(1);
@@ -400,14 +474,50 @@ describe("an ended access term without a payment that is proven", () => {
     expect(order.calls.get("prepareDelivery")).toBe(0);
     expect(await order.files()).toEqual(saved);
     order.host.permitsReadable = true;
-    await expectOpen(order, await order.start(), "unused");
+    await expectOpen(order, await order.start());
+  }, WAIT);
+});
+
+describe.concurrent("an order whose process is killed after each saved step", () => {
+  const child = "test/fixtures/access-term-child";
+  test.each([
+    ["its permit is used and nothing was begun", "permit", UNSENT, 0],
+    ["a submission was begun and never made", "seller:delivery:2:intent", UNSENT, 0],
+    ["the entitlement arrives at its end", "late", late(defaultArtifact(SPEC)), 1],
+  ] as const)("ends once with the same signed failure when %s", async (_when, ends, reason, delivery) => {
+    const dir = mkdtempSync(join(tmpdir(), "dacs-access-term-kill-"));
+    directories.push(dir);
+    buildTestChild(join(dir, "built"), child);
+    const run = () => new Promise<{ killed: boolean; stdout: string; stderr: string }>((resolve) => {
+      execFile(process.execPath, [join(dir, "built", `${child}.js`), dir, ends], (error, stdout, stderr) =>
+        resolve({ killed: error?.signal === "SIGKILL", stdout, stderr }));
+    });
+    let kills = 0;
+    let next = await run();
+    for (; next.killed && kills < 40; kills += 1) next = await run();
+    expect(next.stdout, next.stderr).not.toBe("");
+    const result = JSON.parse(next.stdout) as unknown;
+    expect(result, next.stdout).toMatchObject({ decision: "failed", evidence: { outcome: "failure", reason, observedAt: END } });
+    expect(JSON.parse((await run()).stdout)).toEqual(result);
+
+    const lines = (name: string) => readFileSync(join(dir, name), "utf8").trim().split("\n");
+    expect(kills).toBe(lines("steps").length);
+    expect(lines("steps")).toEqual(expect.arrayContaining([
+      "permit", "seller:delivery-reconciliation:2:intent", "seller:delivery-reconciliation:2:outcome",
+      "seller:evidence-publication:2:intent", "seller:terminal-failure-source:2:outcome",
+      "seller:evidence-publication:2:outcome", "seller:final-receipt:2:outcome", "seller:result:2:outcome",
+    ]));
+    expect(lines("calls").sort()).toEqual([
+      ...Array.from({ length: delivery }, () => "delivery"), "evidence", "evidenceSigner", "final",
+    ]);
   }, WAIT);
 });
 
 describe("runFulfilmentCore with a used permit and nothing sent", () => {
   test.each<[string, () => number, number, object]>([
     ["one millisecond before the end", () => END - 1, 1, { decision: "completed" }],
-    ["at the end", () => END, 0, { ...TERM_PASSED, safeToRetryDelivery: false }],
+    ["at the end", () => END, 0, { decision: "failed", evidence: { outcome: "failure", reason: UNSENT, observedAt: END } }],
+    ["long after the end", () => END + HOUR, 0, { decision: "failed", evidence: { outcome: "failure", reason: UNSENT, observedAt: END } }],
     ["that throws", () => { throw new Error("no clock"); }, 0, { decision: "indeterminate", code: "clock-failed" }],
     ["that gives no time", () => Number.NaN, 0, { decision: "indeterminate", code: "clock-invalid" }],
   ])("asks a clock %s right before the sending", async (_clock, nowMs, sends, answer) => {
