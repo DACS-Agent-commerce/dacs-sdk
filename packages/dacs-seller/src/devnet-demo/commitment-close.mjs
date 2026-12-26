@@ -10,7 +10,7 @@ import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { commitmentSweep } from './commitment-sweep.mjs';
 import { closedCommitmentProof } from './never-signed-line.mjs';
 import { isProvenOnChainFailure, isReleasedRow } from './wallet-lane-hold.mjs';
-import { operationOf } from './retained-create-recovery.mjs';
+import { operationOf, replacementIdOf } from './retained-create-recovery.mjs';
 
 const closers = new WeakMap();
 const KIND = 'FinalityCommitmentRecord';
@@ -117,8 +117,11 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       return locked(key, async () => {
         turn.check();
         requireOwnership();
-        if (!isDeepStrictEqual(row, await journal.get(key)) || !isDeepStrictEqual(kept, await retained(key, row))
-          || (status && (await withheldReopen.eligibility(scope)).status !== status)) invalid();
+        if (!isDeepStrictEqual(row, await journal.get(key)) || !isDeepStrictEqual(kept, await retained(key, row))) {
+          if (!status) return;
+          invalid();
+        }
+        if (status && (await withheldReopen.eligibility(scope)).status !== status) invalid();
         turn.check();
         return work();
       });
@@ -156,7 +159,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         if (!isDeepStrictEqual(row, await journal.get(key)) || commitmentWindow(journal, artifact).remaining() > 0) return;
         requireOwnership();
         turn.check();
-        turn.end(row);
+        turn.end(row, conflictsWith(tx.hash));
       });
     }
     if (row.commitmentClose?.resolved) return;
@@ -195,8 +198,27 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   }
 
   const ended = new Map();
+  // An inclusion or replacement can be saved separately from the artifact.
+  // Check all cached decisions against one snapshot before taking any locks.
+  const included = new Set(), operations = new Set();
+  const conflictsWith = hash => () => included.has(hash) || operations.has(replacementIdOf(hash));
+  async function entries() {
+    included.clear();
+    operations.clear();
+    if (ended.size) {
+      try {
+        for (const [key, record] of await source.entries()) {
+          if (record?.stage === 'observed') included.add(record.hash);
+          if (key.startsWith('eb/') && record?.lane === lane) operations.add(record.operationId);
+        }
+      } catch { /* The locked review still checks the retained transaction. */ }
+    }
+    const rows = await journal.entries();
+    for (const [key, row] of rows) if (key.startsWith('demo/wallet/') && row?.included) included.add(row.hash);
+    return rows;
+  }
   let unpaid;
-  const sweep = commitmentSweep(journal, async (key, row, turn) => {
+  const sweep = commitmentSweep({ entries }, async (key, row, turn) => {
     requireOwnership();
     if (row.stage === 'verified') {
       await unpaid?.check({ key, row, artifacts: journal, chain, pins }, turn);

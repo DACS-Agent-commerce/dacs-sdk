@@ -241,3 +241,61 @@ test('sixty slow resolved rows leave an open order its read in every pass', asyn
   await sweep();
   assert.deepEqual([reads, ended.size], [3, 60]);
 });
+
+test('a replacement waits for its own proof when the wallet lock is busy', async () => {
+  const rows = [order(1, 'expired')], ended = new Map(), row = rows[0][1];
+  row.commitmentClose = { proven: true };
+  const sweep = commitmentSweep({ entries: () => structuredClone(rows) }, async () => {
+    throw new Error('TEST busy lock');
+  }, ended);
+  await sweep(true);
+  assert.ok(ended.has(1));
+  Object.assign(row, { stage: 'issued', supersedes: { hash: 'a'.repeat(64) } });
+  delete row.commitmentClose;
+  await sweep();
+  assert.equal(ended.size, 0);
+});
+
+test('the snapshot withdraws verified and missing rows before a review waits or stops', async () => {
+  const rows = [resolvedOrder(1), resolvedOrder(2), resolvedOrder(3)], ended = new Map();
+  const waiting = Promise.withResolvers(), resume = Promise.withResolvers(), stop = new AbortController();
+  const sweep = commitmentSweep({ entries: () => structuredClone(rows) }, async (name, row, turn) => {
+    if (name === key(4)) {
+      waiting.resolve([...ended.keys()]);
+      await resume.promise;
+      turn.check();
+    }
+    turn.end(row);
+  }, ended);
+  await sweep(true);
+  assert.deepEqual([...ended.keys()], [1, 2, 3]);
+  rows.pop();
+  rows[1][1].stage = 'verified';
+  rows.unshift(resolvedOrder(4));
+  const pass = sweep(false, stop.signal);
+  const seen = await waiting.promise;
+  stop.abort();
+  resume.resolve();
+  await pass;
+  assert.deepEqual(seen, [1]);
+  assert.deepEqual([...ended.keys()], [1]);
+});
+
+test('reviews of signed orders rotate within their share while the next order gets a read', async t => {
+  const advance = clock(t), ended = new Map(), visits = [];
+  const rows = [resolvedOrder(1), resolvedOrder(2), order(3)];
+  const sweep = commitmentSweep({ entries: () => structuredClone(rows) }, async (name, row, turn) => {
+    visits.push(name);
+    if (name === key(3)) {
+      await turn.read(async () => turn.progress());
+      return;
+    }
+    advance(15_000);
+    turn.end(row, () => false);
+  }, ended);
+  await sweep();
+  await sweep();
+  await sweep();
+  assert.deepEqual(visits, [key(1), key(3), key(2), key(3), key(1), key(3)]);
+  assert.deepEqual([...ended.keys()], [1, 2]);
+});

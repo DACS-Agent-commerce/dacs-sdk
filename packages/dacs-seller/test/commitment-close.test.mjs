@@ -598,3 +598,35 @@ for (const target of ['transfer', 'lane']) for (const stage of ['observed', 'fai
     assert.equal(s.ended(), undefined);
   });
 }
+
+test('inclusion of the retained transaction withdraws a saved approval end through restart', async () => {
+  const s = shop(), { key, transfer, intent } = s.first, sweep = s.open();
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  assert.equal(s.artifacts.get(key).commitmentClose.neverRuns, true);
+  for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
+  await sweep();
+  assert.equal(s.ended(), undefined);
+  await s.open()();
+  assert.equal(s.ended(), undefined);
+  assert.equal(s.released(), false);
+});
+
+test('a busy review preserves a confirmed end until the wallet records inclusion', async () => {
+  const s = shop(), sweep = s.open();
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  const hash = s.first.intent.input.artifact.agreementHash;
+  assert.equal(s.ended(), hash);
+  const locks = s.node.locks;
+  s.node.onLock = () => { throw new Error('TEST busy wallet'); };
+  await sweep();
+  assert.equal(s.node.locks, locks + 1);
+  assert.equal(s.ended(), hash);
+  s.artifacts.get(wallet).included = true;
+  await sweep();
+  assert.equal(s.ended(), undefined);
+});

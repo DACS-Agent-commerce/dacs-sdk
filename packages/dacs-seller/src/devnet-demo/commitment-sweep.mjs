@@ -10,7 +10,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
   // The row on which an order's end was last confirmed. The host reads `ended` during a pass too, so a decision
   // changes only when its own row did, or when a full look no longer confirms it.
   const confirmed = new Map();
-  let next = 0, running;
+  let next = 0, reviewNext = 0, running;
 
   async function run(startup, stop) {
     const limit = performance.now() + TURN_MS;
@@ -34,9 +34,10 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
     const look = async (key, row, turn) => {
       const { jobId, agreementHash } = row.input.artifact ?? {};
       let ends = false;
-      await visit(key, row, { signal, check, ...turn, end(current) {
+      await visit(key, row, { signal, check, ...turn, end(current, contradicted) {
+        check();
         ends = true;
-        confirmed.set(key, structuredClone(current));
+        confirmed.set(key, { row: structuredClone(current), contradicted });
         ended?.set(jobId, agreementHash);
       } });
       if (!ends) withdraw(key, jobId);
@@ -44,8 +45,9 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
     };
     try {
       const rows = await journal.entries();
-      // Restore local decisions before the first potentially slow read.
-      const pending = [], jobs = new Set(), keys = new Set();
+      // Reconcile the entire snapshot before any lock wait. An expired row is
+      // its own proof, so replacing it also withdraws the restored decision.
+      const pending = [], reviews = [], jobs = new Set(), keys = new Set();
       for (let position = 0; position < rows.length; position++) {
         if (position % 128 === 0) check();
         const [key, row] = rows[position];
@@ -53,41 +55,50 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         const { jobId, agreementHash } = row.input.artifact ?? {};
         jobs.add(jobId);
         keys.add(key);
-        const kept = confirmed.get(key);
-        if (kept && !isDeepStrictEqual(kept, row)) withdraw(key, jobId);
         const resolved = row.stage !== 'verified' && row.commitmentClose?.resolved;
         if (row.stage === 'expired' || (resolved && (row.commitmentClose.observed || !(row.commitmentClose.neverRuns || row.commitmentClose.numberUsedBy)))) {
           retries.delete(key);
           confirmed.delete(key);
           if (row.stage === 'expired' && row.commitmentClose?.proven && !row.commitmentClose.resolved) {
-            if (jobId !== undefined) ended.set(jobId, agreementHash);
+            if (jobId !== undefined) ended?.set(jobId, agreementHash);
           } else withdraw(key, jobId);
           continue;
         }
-        if (row.stage === 'verified') withdraw(key, jobId);
-        else if (confirmed.has(key)) continue;
-        if (resolved) {
-          const retry = retries.get(key);
-          if (retry?.after > retryNow() || performance.now() >= reviewLimit) continue;
-          check();
-          let ends = false;
-          try { ends = await look(key, row); }
-          catch { /* A busy lock or an unreadable record is looked at again later. */ }
-          if (ends) retries.delete(key);
-          else if (!signal.aborted) delayed(key, retry);
-          continue;
-        }
-        if (row.stage === 'verified' ? row.unpaidClose?.digest : row.commitmentClose?.proven) {
+        // A signed transaction has evidence in the transport journal too.
+        // Keep its decision visible during review, including a busy lock.
+        const kept = confirmed.get(key);
+        if (row.stage === 'verified' || !kept || !isDeepStrictEqual(kept.row, row) || kept.contradicted?.()) withdraw(key, jobId);
+        else if (!kept.contradicted) continue;
+        if (resolved || confirmed.has(key)) {
+          reviews.push({ position, key, row });
+        } else if (row.stage === 'verified' ? row.unpaidClose?.digest : row.commitmentClose?.proven) {
           retries.delete(key);
-          if (!startup || row.stage === 'verified') {
-            check();
-            try { await look(key, row); }
-            catch { /* Restore only complete, authenticated decisions. */ }
-          }
+          if (!startup || row.stage === 'verified') reviews.push({ position, key, row });
         } else if (!startup) pending.push({ position, key, row });
       }
       for (const jobId of ended?.keys() ?? []) if (!jobs.has(jobId)) ended.delete(jobId);
       for (const key of confirmed.keys()) if (!keys.has(key)) confirmed.delete(key);
+
+      const first = Math.max(0, reviews.findIndex(item => item.position >= reviewNext));
+      for (let i = 0; i < reviews.length && performance.now() < reviewLimit; i++) {
+        check();
+        const { position, key, row } = reviews[(first + i) % reviews.length];
+        reviewNext = position + 1;
+        const retry = retries.get(key);
+        if (retry?.after > retryNow()) continue;
+        let ends = false;
+        try { ends = await look(key, row); }
+        catch { /* A busy lock or an unreadable record is looked at again later. */ }
+        if (ends) retries.delete(key);
+        else if (row.stage !== 'verified' && row.commitmentClose?.resolved && !confirmed.has(key) && !signal.aborted) delayed(key, retry);
+      }
+      // Publish restored decisions in journal order, independent of the review cursor.
+      for (const jobId of jobs) {
+        if (!ended?.has(jobId)) continue;
+        const hash = ended.get(jobId);
+        ended.delete(jobId);
+        ended.set(jobId, hash);
+      }
       let orders = 0;
       const start = Math.max(0, pending.findIndex(item => item.position >= next));
       for (let i = 0; i < pending.length && orders < ORDERS; i++) {
