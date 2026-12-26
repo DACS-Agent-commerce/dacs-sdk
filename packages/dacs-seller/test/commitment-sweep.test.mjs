@@ -226,6 +226,22 @@ test('a failed look keeps the end that was confirmed before and is not confirmed
   assert.deepEqual([looks, ended.size], [2, 1]);
 });
 
+test('an order resolved outside the sweep is reviewed in the next pass, whatever its last node read waits for', async () => {
+  const rows = [order(1, 'issued')], ended = new Map(), row = rows[0][1];
+  let looks = 0;
+  const sweep = commitmentSweep({ entries: () => structuredClone(rows) }, async (name, current, turn) => {
+    looks++;
+    if (current.commitmentClose?.resolved) turn.end(current);
+    else await turn.read(async () => {});
+  }, ended, () => 0);
+  await sweep();
+  await sweep();
+  assert.deepEqual([looks, ended.size], [1, 0]);
+  row.commitmentClose = { resolved: true, neverRuns: true };
+  await sweep();
+  assert.deepEqual([looks, ended.size], [2, 1]);
+});
+
 test('sixty slow resolved rows leave an open order its read in every pass', async t => {
   const advance = clock(t), rows = [...Array.from({ length: 60 }, (_, n) => resolvedOrder(n + 1)), order(100, 'issued')], ended = new Map();
   let reads = 0;

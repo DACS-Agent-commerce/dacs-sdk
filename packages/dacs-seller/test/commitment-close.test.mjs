@@ -654,6 +654,45 @@ for (const included of [true, false]) test(`unreadable wallet records withdraw a
   assert.equal(s.ended(), included ? undefined : hash);
 });
 
+for (const included of [false, true]) test(`a write of the same wallet during a review changes no decision by itself (included=${included})`, async () => {
+  let time = 0;
+  const s = shop(), { transfer, intent } = s.first, sweep = s.open(() => time), hash = intent.input.artifact.agreementHash;
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  assert.equal(s.ended(), hash);
+  const next = order('01J8N4YV7YVYQ4DB7M8T000002', kind, 2);
+  s.node.onLock = () => {
+    s.source.set(lane, { hash: next.hash, signedTransaction: next.tx, nonce: 2, stage: 'broadcast-started' });
+    if (included) s.source.set(transfer, { ...s.source.get(transfer), stage: 'observed' });
+  };
+  await sweep();
+  assert.equal(s.ended(), included ? undefined : hash);
+  s.node.onLock = undefined;
+  await sweep();
+  assert.equal(s.ended(), included ? undefined : hash);
+});
+
+for (const [name, change] of Object.entries({
+  'an inclusion in the transport records': (s) => { for (const at of [s.first.transfer, lane]) s.source.set(at, { ...s.source.get(at), stage: 'observed' }); },
+  'an inclusion in the wallet row': (s) => { s.artifacts.get(wallet).included = true; },
+  'a signed replacement': (s) => {
+    const [at, record] = order(s.first.intent.input.artifact.jobId, kind, 2).entry('signed');
+    s.source.set(at, { ...record, operationId: 'demo/replacement/' + s.first.hash });
+  },
+})) test(`${name} withdraws a confirmed end while every review fails`, async () => {
+  const s = shop(), sweep = s.open();
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  s.node.onLock = () => { throw new Error('TEST busy wallet'); };
+  await sweep();
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+  change(s);
+  await sweep();
+  assert.equal(s.ended(), undefined);
+});
+
 test('the saved approval end survives readback of another write at the same number and startup', async () => {
   const s = shop(), { key, transfer, intent, tx } = s.first, sweep = s.open();
   await sweep();

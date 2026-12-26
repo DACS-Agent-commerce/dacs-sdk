@@ -117,8 +117,11 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       return locked(key, async () => {
         turn.check();
         requireOwnership();
-        if (!isDeepStrictEqual(row, await journal.get(key)) || !isDeepStrictEqual(kept, await retained(key, row))) {
-          if (!status) return;
+        const again = isDeepStrictEqual(row, await journal.get(key)) ? await retained(key, row) : null;
+        if (!isDeepStrictEqual(kept, again)) {
+          // Another write of this wallet may have moved its lane row while this look waited. A proof that still stands makes the
+          // look a failed one, which changes no decision. Without it the look ends here and confirms nothing.
+          if (!status && (!again || again.observed || !(again.neverRuns || again.numberUsedBy))) return;
           invalid();
         }
         if (status && (await withheldReopen.eligibility(scope)).status !== status) invalid();

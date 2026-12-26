@@ -15,7 +15,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
 
   async function run(startup, stop) {
     const limit = performance.now() + TURN_MS;
-    // No review starts after half of the turn. Open orders get the rest.
+    // At startup reviews have the whole turn. Later none starts after half of it, and open orders get the rest.
     const reviewLimit = startup ? limit : limit - TURN_MS / 2;
     const deadline = new AbortController();
     const signal = stop ? AbortSignal.any([stop, deadline.signal]) : deadline.signal;
@@ -27,9 +27,9 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
       return remaining;
     };
     const withdraw = (key, jobId) => { confirmed.delete(key); ended?.delete(jobId); };
-    const delayed = (key, retry) => {
+    const delayed = (key, retry, review = false) => {
       const delay = Math.min(MAX_RETRY_MS, retry ? 2 * retry.delay : FIRST_RETRY_MS);
-      retries.set(key, { delay, after: retryNow() + delay });
+      retries.set(key, { delay, after: retryNow() + delay, review });
     };
     // Visit one order. A look that finishes without confirming its end withdraws it, a failed one changes nothing.
     const look = async (key, row, turn) => {
@@ -65,6 +65,8 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
           } else withdraw(key, jobId);
           continue;
         }
+        // The delay of earlier node reads does not hold back the first review of a resolved row.
+        if (resolved && retries.get(key)?.review === false) retries.delete(key);
         // A signed transaction has evidence in the transport journal too.
         // Keep its decision visible during review, including a busy lock.
         const kept = confirmed.get(key);
@@ -91,7 +93,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         try { ends = await look(key, row); }
         catch { /* A busy lock or an unreadable record is looked at again later. */ }
         if (ends) retries.delete(key);
-        else if (row.stage !== 'verified' && row.commitmentClose?.resolved && !confirmed.has(key) && !signal.aborted) delayed(key, retry);
+        else if (row.stage !== 'verified' && row.commitmentClose?.resolved && !confirmed.has(key) && !signal.aborted) delayed(key, retry, true);
       }
       // Publish restored decisions in journal order, independent of the review cursor.
       for (const jobId of jobs) {
