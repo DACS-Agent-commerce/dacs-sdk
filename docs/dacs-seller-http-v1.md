@@ -653,13 +653,12 @@ with the CREATE it kept before the one broadcast of those kept bytes.
 The resume is a new payment command with its own request ID, nonce and
 expiry, and the original command's payment body.
 
-- A resume during the first attempt's active lease, while another resume
-  holds the claim, or with a different CREATE, route or body is refused
-  `session_scope_refused` (403) with nothing dispatched. The retained claim
-  and journal must match. An unscoped payment command sent while the
-  first one still runs is answered that the payment is in progress (200,
-  `held` with `payment_in_progress`); it is a plain answer, never a
-  suspension, and no later resume can name it.
+- A different CREATE, route or payment body gets 403 `session_scope_refused`.
+  A matching request for an unanswered payment during the first attempt's
+  lease or while another resume can still act gets unsigned 503
+  `operation_uncertain`. Neither response dispatches a payment. An unscoped
+  payment command while the first one runs gets 200 `held` with
+  `payment_in_progress`. This answer cannot serve as a suspension.
 - It can be sent while the delegated capability is live (at most 10 minutes
   after bootstrap). After that the capability gate refuses an explicit
   resume (`seller_session_capability_expired`). A late payment report
@@ -678,23 +677,15 @@ expiry, and the original command's payment body.
 - A call under a stored request ID whose pointer is absent, different or
   newly added is refused `explicit_resume_mismatch` (409). The suspended
   command's own ID replays its signed 503 with or without a pointer.
-- If the seller stops after claiming a pending payment but before the
-  resume reaches the wire, retry that resume with the same ID while its
-  request is valid. Once it expires, the original row stays held and a
-  new resume ID alone gets 403. Send a new delegated payment command
-  with the same body and **no pointer**. This reports the existing
-  transfer and gives the seller a fresh payment attempt. Once it ends,
-  read fresh signed state and use the payments hint, if present, with
-  another new request ID while the capability is live.
-- If a resume reached the wire before the seller stopped, repeating its
-  request ID presents the same signed request. The wire refuses a replay
-  (`peer_request_replayed`, 409) or an expired request (`peer_expired`, 408).
-  After the open attempt's five-minute lease ends, a matching pending
-  request and proof that the CREATE is unsent allow a new resume using
-  the signed hint. If a replay was saved, a new payment command without
-  a pointer can recover the attempt first. With either key the seller
-  reuses the signed CREATE. Once broadcast may have begun, the seller
-  only reads it back.
+- Retry a resume under its saved ID. Within each explicit buyer action,
+  an unanswered lookup and an unsigned 408 `peer_expired` on the scoped
+  request allow at most one linked request with the same payload and scope.
+  The seller checks the retained claim and unsent CREATE independently.
+- If the holder expired before reaching the wire, or completed with a
+  refusal, the seller may transfer the unanswered report to a matching
+  resume. It checks the last wire request and its lease while claiming
+  the row. A live attempt keeps its claim. Once broadcast may have
+  begun, the seller only reads the CREATE back.
 
 ### Looking up a delegated payment
 
@@ -708,8 +699,12 @@ command still applies. Its signed answer is one of:
 - the stored refusal of this command;
 - 200 `held` with `payment_in_progress` while the payment runs.
 
-A lookup accepts no payment, signs and sends no transaction and writes nothing.
-The answer is signed again for the archived request, so the buyer can verify it
+After an attempt ends without a result or its lease elapses, the seller
+checks the retained delivery under the job lock. A `prepared` or `withheld`
+CREATE gives an unsigned 503 `seller_stopped` with an
+`explicit_resume_required` message prefix. A lookup changes no command,
+accepts no payment and sends no transaction. A signed answer uses the
+archived request, so the buyer can verify it
 although that request has expired. A command the seller has no record of is
 refused unsigned: 503 `operation_uncertain`, or 408 `seller_session_expired`
 after the session. A lookup on another route or beside a resume pointer is
