@@ -118,7 +118,7 @@ export function attachIdentityPresentation({ bundle, bundleHash }, walletSignatu
   if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
     signedBytes: input.value.bytes,
-    signature: { algorithm: 'ed25519', signer: signed.presentedBy, value },
+    signature: { algorithm: 'ed25519', signer: input.value.record.presentedBy, value },
   });
   if (!ok) throw new Error('identity presentation signature does not verify for the agent wallet');
   return signed;

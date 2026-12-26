@@ -59,8 +59,9 @@ export function evaluateCompletionReadiness(operation, protocolView) {
   let buyer = null;
   try { buyer = claimForAddress(t.buyer?.wallet); } catch {}
   const seller = t.seller?.claim;
-  const a = p.agreement, artifact = a?.artifact;
-  const agreementInput = signingBytesFor(artifact, 'PayeeBoundAgreementDocument', isPayeeBoundAgreementDocument);
+  const a = p.agreement;
+  const agreementInput = signingBytesFor(a?.artifact, 'PayeeBoundAgreementDocument', isPayeeBoundAgreementDocument);
+  const artifact = agreementInput.ok ? agreementInput.value.record : a?.artifact;
   const agreementHash = agreementInput.ok ? agreementInput.value.recordHash : hash(artifact);
   const native = t.protocol?.transportBinding?.source === 'devnet-agreement-transport/v1';
   const view = protocolView;

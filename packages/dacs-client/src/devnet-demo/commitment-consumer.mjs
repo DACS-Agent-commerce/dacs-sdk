@@ -1,4 +1,4 @@
-import { CounterpartyError, DacsError, canonicalize, faultCategory, isReadableFinalityCommitmentRecord, NotImplementedError, UnsupportedCapabilityError, contentHash } from '@kynesyslabs/dacs';
+import { CounterpartyError, DacsError, faultCategory, isReadableFinalityCommitmentRecord, NotImplementedError, UnsupportedCapabilityError, contentHash } from '@kynesyslabs/dacs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { commitmentVerifier, listingPin } from '../dacs/purchase-protocol.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from '../dacs/seller-sr2-agreement-consumer.mjs';
@@ -43,9 +43,10 @@ export function commitmentContradicted(error,{receiptContradicted=false,recordCo
 // own Listing pin) is no contradiction.
 export function commitmentRecordContradicts(record,{agreement,listing,session}) {
   try{
-    canonicalize(record); record=structuredClone(record);
     const input=signingBytesFor(record,'FinalityCommitmentRecord',isReadableFinalityCommitmentRecord);
-    if(!input.ok||record.signature.algorithm!=='ed25519'||record.signature.signer!==session.orchestrator)return false;
+    if(!input.ok)return false;
+    record=input.value.record;
+    if(record.signature.algorithm!=='ed25519'||record.signature.signer!==session.orchestrator)return false;
     if(commitmentVerifier({signer:record.signature.signer,algorithm:'ed25519',value:record.signature.value,signedBytes:input.value.bytes})!=='valid')return false;
     const pin=listingPin(listing),samePin=(ref)=>ref?.listingId===pin.listingId&&ref.version===pin.version&&ref.contentHash===pin.contentHash;
     const parties=['buyer','seller'].map((role)=>agreement.parties.find((p)=>p.role===role)?.primaryClaim);

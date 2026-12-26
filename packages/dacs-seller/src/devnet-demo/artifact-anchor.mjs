@@ -98,21 +98,20 @@ const released=(answer)=>answer?.disposition==='failed' && answer.resolved===tru
 // orchestrator mode the writer signs both records, so only the writer is
 // accepted as signer. The anchor's own mode is passed, never a caller's.
 function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
-  try { canonicalize(value); value = structuredClone(value); } catch { return false; }
-  if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
-  const signed=(passes,signer)=>{
+  const signed=(passes,signer,check)=>{
     const input=signingBytesFor(value,kind,passes);
-    return input.ok && sameCanonicalClaimIdentity(value.signature.signer,signer)
-      && verifyComponent({signedBytes:input.value.bytes,signature:value.signature});
+    if(!input.ok) return false;
+    const record=input.value.record;
+    return isCanonicalJobId(record.jobId) && (!check||check(record)) && sameCanonicalClaimIdentity(record.signature.signer,signer)
+      && verifyComponent({signedBytes:input.value.bytes,signature:record.signature});
   };
   if(kind==='Listing') return signedListingValid(value,writer);
-  if(kind==='CompositeVerificationRecord') return isCompositeVerificationRecord(value)
-    && (vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(value.evaluatedParty,writer)
-      ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer))
-    && signed(isCompositeVerificationRecord,expectedSigner);
+  if(kind==='CompositeVerificationRecord') return signed(isCompositeVerificationRecord,expectedSigner,(record)=>
+    vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(record.evaluatedParty,writer)
+      ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer));
   if(kind==='FinalityCommitmentRecord') return signed(isFinalityCommitmentRecord,expectedSigner);
-  if(kind==='SettlementEvidence')return isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
-  return kind==='Deliverable' && isDevnetPurchasedReport(value,{producer:writer});
+  if(kind==='SettlementEvidence')return isCanonicalJobId(value?.jobId) && isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
+  return kind==='Deliverable' && isCanonicalJobId(value?.jobId) && isDevnetPurchasedReport(value,{producer:writer});
 }
 // One successfully read snapshot supplies unsignedness, projection identity and
 // nonce reservations. Index historical evidence once, never inside a row loop.

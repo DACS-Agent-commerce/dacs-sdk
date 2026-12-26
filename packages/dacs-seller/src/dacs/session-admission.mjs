@@ -129,9 +129,9 @@ export function sellerBundleProblem(bundle, listingIdentity, vetMode) {
 // DACS-1 BP-4 for a per-claim presentation: whether the presenter signed the
 // bundle's hash. Never throws on a bundle that has no such presentation.
 export function identityPresentationValid(bundle, bundleHash) {
-  try { canonicalize(bundle); bundle = structuredClone(bundle); } catch { return false; }
   const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
   if (!input.ok || input.value.recordHash !== bundleHash) return false;
+  bundle = input.value.record;
   const isPresenter = claimIdentityMatcher(bundle.presentedBy);
   const proof = bundle?.presentation?.kind === 'per-claim' && Array.isArray(bundle.presentation.signatures)
     && bundle.presentation.signatures.find((entry) => isPresenter(entry?.ref));
@@ -513,12 +513,12 @@ const operatorRecipeJobs = new WeakSet();
 // later records must use that same authority. String pins cannot establish
 // durable snapshot authority. Recovered snapshots match by authenticated hash.
 export async function vetRecordProblem(record, { ref, jobId, role, party, bundleHash, verifier, vetMode, invocation, now, evidence, presence, sessionSnapshot, sessionRegistryPins }) {
-  try { canonicalize(record); record = structuredClone(record); } catch { return 'the Vet reference names no CompositeVerificationRecord'; }
-  if (!isCompositeVerificationRecord(record)) return 'the Vet reference names no CompositeVerificationRecord';
+  const input = signingBytesFor(record, 'CompositeVerificationRecord', isCompositeVerificationRecord);
+  if (!input.ok) return 'the Vet reference names no CompositeVerificationRecord';
+  record = input.value.record;
   if (contentHash(record) !== ref?.contentHash) return 'the Vet record does not hash to its reference';
   if (record.jobId !== jobId || record.evaluatedParty !== party || record.bundleHash !== bundleHash) return 'the Vet record evaluates another job, party or bundle';
-  const input = signingBytesFor(record, 'CompositeVerificationRecord', isCompositeVerificationRecord);
-  if (!input.ok || !sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
+  if (!sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
       || !verifyComponent({ signedBytes: input.value.bytes, signature: record.signature })) {
     return isOrchestratorVetMode(vetMode) && role === 'seller' ? 'the Vet record is not signed by the seller as orchestrator verifier' : 'the Vet record is not signed by its counterparty verifier';
   }

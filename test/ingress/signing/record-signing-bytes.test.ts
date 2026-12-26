@@ -177,7 +177,12 @@ describe("signing bytes of a whole record", () => {
       expect(text(input.bytes)).toBe(domain + input.recordHash);
       const draft = draftOf(type);
       const withPlaceholder = (record: unknown): boolean => passes({ ...(record as Json), [signedIn]: placeholders(type) });
-      expect(signingBytesFor(draft, type, withPlaceholder)).toStrictEqual({ ok: true, value: input });
+      const draftInput = given(signingBytesFor(draft, type, withPlaceholder));
+      expect({ pair: draftInput.pair, recordHash: draftInput.recordHash, bytes: draftInput.bytes })
+        .toStrictEqual({ pair: input.pair, recordHash: input.recordHash, bytes: input.bytes });
+      expect(draftInput.record).toStrictEqual(draft);
+      expect(input.record).toStrictEqual(recordOf(type));
+      expect(Object.isFrozen(input.record)).toBe(true);
       expect(signingBytesFor(draft, type, passes)).toStrictEqual(INVALID);
     });
 
@@ -260,7 +265,12 @@ describe("signing bytes of a whole record", () => {
 
   it("the check decides what counts as signed: a draft check refuses a signed Listing, a strict check an unknown member", () => {
     const listing = recordOf("Listing");
-    expect(signingBytesFor(draftOf("Listing"), "Listing", isListingDraft)).toStrictEqual(signingBytesFor(listing, "Listing", isListing));
+    const draftInput = given(signingBytesFor(draftOf("Listing"), "Listing", isListingDraft));
+    const signedInput = given(signingBytesFor(listing, "Listing", isListing));
+    expect({ pair: draftInput.pair, recordHash: draftInput.recordHash, bytes: draftInput.bytes })
+      .toStrictEqual({ pair: signedInput.pair, recordHash: signedInput.recordHash, bytes: signedInput.bytes });
+    expect(draftInput.record).toStrictEqual(draftOf("Listing"));
+    expect(signedInput.record).toStrictEqual(listing);
     expect(signingBytesFor(listing, "Listing", isListingDraft)).toStrictEqual(INVALID);
     const commitment = recordOf("FinalityCommitmentRecord");
     expect(signingBytesFor(commitment, "FinalityCommitmentRecord", isFinalityCommitmentRecord).ok).toBe(true);

@@ -2,6 +2,7 @@
 import { canonicalize } from "../../../canonical/jcs.js";
 import { snapshotCanonicalJsonRead } from "../../../canonical/snapshot.js";
 import { DacsError } from "../../../errors.js";
+import { deepFreeze } from "../../../internal/deepFreeze.js";
 import { capture, refusal } from "../bytes/capture.js";
 import type { Result } from "../contract/types.js";
 import { SIGNING_PAIRS, signingBytes, type SigningInput, type SigningPair } from "./signing-bytes.js";
@@ -9,8 +10,13 @@ import { SIGNING_PAIRS, signingBytes, type SigningInput, type SigningPair } from
 /** Stands in for the signature while a record that is not signed yet goes through its own check: 64 zero bytes. */
 export const PLACEHOLDER_SIGNATURE_VALUE = "A".repeat(86);
 
+export interface SigningRecordInput extends SigningInput {
+  /** The captured record that `bytes` and `recordHash` cover, frozen at every level. */
+  readonly record: unknown;
+}
+
 /**
- * The bytes that a signature of this record covers, for a caller that holds the record and not its text.
+ * The bytes that a signature of this record covers, and the frozen captured `record`, for a caller that holds the record and not its text.
  * `passes` is the check that this caller requires of the record. The record is read before it is asked: it gets a copy,
  * spelled as the record was given, and what it does to the copy reaches neither the record nor the bytes. Only the
  * answer `true` lets the record through; an error it throws goes to the caller.
@@ -20,7 +26,7 @@ export function signingBytesFor(
   record: unknown,
   recordType: SigningPair["recordType"],
   passes: (record: unknown) => boolean,
-): Result<SigningInput> {
+): Result<SigningRecordInput> {
   const pair = SIGNING_PAIRS.find((row) => row.recordType === recordType);
   if (pair === undefined) return refusal("SIGNING-PAIR-NOT-LISTED");
   let copy: unknown;
@@ -39,5 +45,7 @@ export function signingBytesFor(
   }
   if (passes(copy) !== true) return refusal("SIGNING-RECORD-INVALID");
   const captured = capture(new TextEncoder().encode(text));
-  return captured.ok ? signingBytes(captured.value, pair.domain, recordType) : captured;
+  if (!captured.ok) return captured;
+  const result = signingBytes(captured.value, pair.domain, recordType);
+  return result.ok ? deepFreeze({ ok: true, value: { ...result.value, record: captured.value.value } }) : result;
 }

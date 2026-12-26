@@ -93,9 +93,10 @@ async function admittedUnlessStopped(admission, stopped) {
 /** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
 export function bundleAuthentic(bundle) {
   try {
-    canonicalize(bundle); bundle = structuredClone(bundle);
     const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
-    if (!input.ok || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
+    if (!input.ok) return false;
+    bundle = input.value.record;
+    if (bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
     return Boolean(proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({ signedBytes: input.value.bytes,
       signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature } }));

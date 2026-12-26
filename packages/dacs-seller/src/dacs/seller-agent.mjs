@@ -877,12 +877,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   };
 
   function authenticateBuyerBundle(bundle) {
-    try { canonicalize(bundle); bundle = structuredClone(bundle); } catch { throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative'); }
-    if (!isIdentityBundle(bundle)) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
+    const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
+    if (!input.ok) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
+    bundle = input.value.record;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
     // CORE SIG-6: exactly the canonical unpadded Base64URL of 64 bytes.
-    const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
-    const ok = input.ok && proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({
+    const ok = proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({
       signedBytes: input.value.bytes,
       signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
     });
