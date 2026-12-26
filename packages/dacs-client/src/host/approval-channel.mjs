@@ -113,9 +113,10 @@ function createApprovalChannel({ stopped, answer }) {
  * `attach` throws TypeError(approval_start_invalid) for a `start` that is not a function, and OperationError(approval_channel_closed),
  * (writes_stopped) or (approval_child_attached) while a child is attached; the launcher throws the same codes, TypeError(approval_start_invalid)
  * without four stdio slots, or `start`'s own error, and a failed launch frees the channel. `close()` refuses waiting requests, closes every
- * socket and resolves once they are closed; it neither waits for an answer nor ends a child. Answers that a child has not read one second
- * after `close()` can be dropped, and the child then reads them as refused. Throws TypeError(approval_channel_invalid)
- * unless `stopped` is a synchronous function and `answer`, when given, a function.
+ * socket and resolves once they are closed. It neither waits for an answer nor ends a child. Even after `close()` resolves, the child
+ * can read an answer the host already sent as given. One second after `close()`, the host destroys any socket still holding unsent
+ * answers. The child treats those as refusals. Throws TypeError(approval_channel_invalid) unless `stopped` is a synchronous function
+ * and `answer`, when given, a function.
  */
 export function openHostApprovalChannel({ stopped, answer } = {}) {
   if (typeof stopped !== 'function' || nonSynchronous(stopped) || (answer !== undefined && typeof answer !== 'function')) throw new TypeError('approval_channel_invalid');

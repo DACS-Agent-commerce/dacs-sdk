@@ -33,6 +33,15 @@ function serve(handle, cleanup = async () => {}) {
   });
 }
 
+// Pause the socket that wrote this request before the event loop can deliver any answer.
+function askPaused(step, request) {
+  const write = mock.method(Socket.prototype, 'write', { times: 1 });
+  const answer = step.approval(request);
+  const socket = write.mock.calls[0].this;
+  socket.pause();
+  return { answer, resume: () => socket.resume() };
+}
+
 async function stepChild() {
   const state = { stopped: false };
   let step;
@@ -58,19 +67,33 @@ async function rawChild() {
 
 async function paidCreateChild() {
   const cleanups = [], t = { after: fn => cleanups.push(fn), mock };
-  const w = await keystoreWorld(t, keystoreDir(t).file()), counts = await buildCountingSigns(t, w), create = await agreementRequest(w, { complete: true });
-  const step = openChildApprovalStep({ fd: 4, stopped: () => false }), previews = [], authorized = { count: 0 };
+  let stop = false, paused;
+  const stopped = () => stop;
+  const w = await keystoreWorld(t, keystoreDir(t).file(), { stopped }), counts = await buildCountingSigns(t, w), create = await agreementRequest(w, { complete: true });
+  const step = openChildApprovalStep({ fd: 4, stopped }), previews = [], authorized = { count: 0 };
   // Forwarding spies: they see the real preview and authorization and change nothing.
   const view = { preparePaidWrite: async (...args) => { const preview = await w.session.wallet.preparePaidWrite(...args); previews.push(preview); return preview; },
     authorizePaidWrite: (...args) => { authorized.count++; return w.session.wallet.authorizePaidWrite(...args); } };
-  const authorizePaidSend = createPaidSendAuthorizer({ approval: step.approval, stopped: () => false });
   const signedBefore = counts.inSign, journalBefore = JSON.stringify(await w.journal.entries());
   const marks = async () => ({ authorized: authorized.count, signed: counts.inSign - signedBefore, effects: effectsOf(w), broadcasts: w.node.broadcasts.length,
     journalUnchanged: JSON.stringify(await w.journal.entries()) === journalBefore });
   serve(async ({ op }) => {
     if (op === 'marks') return marks();
+    if (op === 'stop' || op === 'expire') {
+      if (op === 'stop') stop = true;
+      else w.clock.advance(previews[0].expiresAt - w.clock.now());
+      paused.resume();
+      return {};
+    }
+    const approval = op === 'pause' ? content => {
+      paused = askPaused(step, content);
+      return paused.answer;
+    } : step.approval;
+    const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
     let permit;
-    try { permit = await authorizePaidSend(view, create, FEE); } catch (error) { return { declined: error.code, ...(await marks()) }; }
+    try { permit = await authorizePaidSend(view, create, FEE); } catch (error) {
+      return { answer: await paused?.answer, declined: error.code, ...(await marks()) };
+    }
     const beforeSend = await marks(), sent = await inPlainPass(w, () => w.session.wallet.request(create, { paidApproval: permit }));
     return { content: canonicalize(previews[0].content), storageBytes: previews[0].content.content.storageBytes, beforeSend, success: sent.success, ...(await marks()) };
   }, async () => { for (const cleanup of cleanups.reverse()) await cleanup(); });
@@ -392,6 +415,38 @@ else {
     const later = await openHostApprovalChannel({ stopped: () => false, answer: () => true });
     t.after(() => later.close());
     assert.equal((await launch(t, later).ask({ method: 'sign' })).result, true);
+  });
+
+  test('a paid child reads a sent approval after close and signs nothing on stop or expiry', async t => {
+    for (const [op, declined, authorized] of [['stop', 'writes_stopped', 0], ['expire', 'paid_approval_expired', 1]]) {
+      let stopped = false;
+      const queue = answerQueue(), { channel } = await scripted(t, { stopped: () => stopped, answer: queue.answer });
+      const child = launch(t, channel, 'paid-create'), paid = child.call({ op: 'pause' });
+      (await queue.next()).resolve(true);
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(child.child.stdio[4].bytesWritten > 0, 'the host wrote the answer before close');
+      stopped = op === 'stop';
+      await channel.close();
+      await child.call({ op });
+      assert.deepEqual(await paid, { tag: 'call-1', answer: true, declined, authorized, signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+      await child.exit();
+    }
+  });
+
+  test('the child accepts a delivered approval and refuses an unsent approval at close', async t => {
+    const { channel } = await scripted(t, { answer: () => true });
+    const driver = launch(t, channel), socket = driver.child.stdio[4];
+    assert.equal((await driver.ask({ n: 1 })).result, true);
+    // Keep the second write pending until the host destroys the socket.
+    const held = Promise.withResolvers();
+    t.mock.method(socket, '_write', chunk => { held.resolve(chunk.toString()); });
+    const pending = driver.ask({ n: 2 });
+    assert.equal(await held.promise, answerFrame(2, true));
+    assert.ok(socket.writableLength > 0);
+    await channel.close();
+    assert.equal(socket.destroyed, true);
+    assert.equal((await pending).result, false);
+    await driver.exit();
   });
 
   test('closing the host channel destroys the socket after a short timeout when a child stops reading', async t => {
