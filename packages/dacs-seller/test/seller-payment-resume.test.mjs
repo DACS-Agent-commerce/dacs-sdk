@@ -16,6 +16,7 @@ import { createDeliverableWalletJournal } from '../src/index.mjs';
 import { createPaymentCreateMarkers } from '../src/dacs/payment-create-markers.mjs';
 import { createSignedCreateJournal } from '../src/dacs/payment-evidence-wallet-journal.mjs';
 import { withDelegatedPaymentCreate, withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
+import { OutboundError } from '../src/util/http.mjs';
 import { deliverableInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
@@ -898,6 +899,68 @@ test('waiting, busy, locked, and unreadable domain errors before sending keep th
     await runMarked(code);
   }
   await runMarked('SQLITE_BUSYISH', { expected: 'withheld' });
+});
+
+test('pre-send read and lock failures stay prepared, including inside approval_required', async (t) => {
+  const runSendError = async (error, { abortDuringAsk = false, expected } = {}) => {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+    w.rewriteMarker(input.logicalAddress, 'prepared');
+    const db = new DatabaseSync(w.path);
+    t.after(() => db.close());
+    const store = createPaymentCreateMarkers({ db, table: 'deliverable_creates', journalId: journal.journalId });
+    const marker = w.marker(input.logicalAddress);
+    const stop = new AbortController();
+    const send = store.markedSend({
+      activeRig: () => false, network: { assertWrite() {} }, assertLiveRow() {},
+      locked: async (run) => run(),
+      authorizationOf: (permit) => () => { permit(); return true; },
+      approvalWait: stop.signal,
+      keptUnsent: (txHash, cause) => Object.assign(new Error('kept unsent', { cause }), { code: 'operator_closing', txHash }),
+      approvesAhead: true,
+      approveSendAhead: async () => { if (abortDuringAsk) stop.abort(); throw error; },
+      readSignatureDomain: async () => null, readTimeoutMs: 200,
+      withDeadline: (run) => run(new AbortController().signal),
+      broadcast: async () => { throw new Error('must not broadcast'); },
+    });
+    const expectedCode = abortDuringAsk ? 'operator_closing' : error.code;
+    await assert.rejects(send({ signedTransaction: '{}', txHash: marker.hash }, allow, input, undefined, marker), (caught) => {
+      if (expectedCode !== undefined) assert.equal(caught?.code, expectedCode);
+      else assert.equal(caught, error);
+      return true;
+    });
+    assert.equal(w.marker(input.logicalAddress).disposition, expected, String(error?.code ?? error?.kind));
+  };
+  const retryable = [
+    Object.assign(new Error('TEST journal busy'), { code: 'journal-busy' }),
+    Object.assign(new Error('TEST authority timeout'), { code: 'tp1_authority_timeout' }),
+    Object.assign(new Error('TEST upstream unavailable'), { code: 'upstream_unavailable' }),
+    new OutboundError('timeout', 'TEST outbound timeout'),
+    new OutboundError('unavailable', 'TEST outbound unavailable'),
+  ];
+  for (const error of retryable) {
+    await runSendError(error, { expected: 'prepared' });
+    await runSendError(Object.assign(new Error('TEST wrapped', { cause: error }), { code: 'approval_required' }), { expected: 'prepared' });
+  }
+  await runSendError(Object.assign(new Error('TEST wrapped', { cause: Object.assign(new Error('TEST busy'), { code: 'journal-busy' }) }), { code: 'approval_required' }), { abortDuringAsk: true, expected: 'prepared' });
+  await runSendError(Object.assign(new Error('TEST wrapped closing', { cause: Object.assign(new Error('TEST closing'), { code: 'operator_closing' }) }), { code: 'approval_required' }), { expected: 'prepared' });
+  const withheld = [
+    new OutboundError('invalid', 'TEST outbound invalid'),
+    new OutboundError('not-found', 'TEST outbound not found'),
+    Object.assign(new Error('TEST fake kind'), { kind: 'timeout' }),
+    Object.assign(new Error('TEST network'), { code: 'network_profile_mismatch' }),
+    Object.assign(new Error('TEST transport'), { code: 'transport_mismatch' }),
+    Object.assign(new Error('TEST reply'), { code: 'node_reply_invalid' }),
+    Object.assign(new Error('TEST executed'), { code: 'transaction_already_executed' }),
+    Object.assign(new Error('TEST missing approval'), { code: 'approval_required' }),
+    Object.assign(new Error('TEST closed approval', { cause: new Error('the approval is no longer open') }), { code: 'approval_required' }),
+    Object.assign(new Error('TEST mismatch', { cause: Object.assign(new Error('TEST mismatch'), { code: 'approval_mismatch' }) }), { code: 'approval_required' }),
+    Object.assign(new Error('TEST network', { cause: Object.assign(new Error('TEST network'), { code: 'network_profile_mismatch' }) }), { code: 'approval_required' }),
+    Object.assign(new Error('TEST invalid outbound', { cause: new OutboundError('invalid', 'TEST invalid') }), { code: 'approval_required' }),
+  ];
+  for (const error of withheld) await runSendError(error, { expected: 'withheld' });
+  await runSendError(Object.assign(new Error('TEST mismatch', { cause: Object.assign(new Error('TEST mismatch'), { code: 'approval_mismatch' }) }), { code: 'approval_required' }), { abortDuringAsk: true, expected: 'withheld' });
 });
 
 test('delegated submit and resume only read back a live CREATE without its marker', async (t) => {

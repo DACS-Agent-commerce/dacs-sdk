@@ -5,23 +5,38 @@ import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmis
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
 const RESUMABLE = new Set(['prepared', 'withheld']); // A CREATE in these dispositions provably never reached a broadcast.
-// Lock wait, busy commit or unreadable domain before `sending`: leave `prepared`.
-// `operator_closing` leaves `prepared` only when its cause chain ends at an absent cause, an abort, or one of those waits; any other cause writes `withheld`.
-const WAIT_INTERRUPTED = new Set(['wallet_broadcast_timeout', 'wallet_journal_busy', 'wallet_signature_domain_unreadable']);
+// Lock wait, busy commit, unreadable domain, or failed/timed-out read before `sending`: leave `prepared`.
+// `operator_closing` leaves `prepared` only when its cause chain ends at an absent cause, an abort, or one of those waits.
+// `approval_required` leaves `prepared` only when its cause chain ends at one of those waits or a closing stop; any other cause writes `withheld`.
+const WAIT_INTERRUPTED = new Set([
+  'wallet_broadcast_timeout',
+  'wallet_journal_busy',
+  'wallet_signature_domain_unreadable',
+  'journal-busy',
+  'tp1_authority_timeout',
+  'upstream_unavailable',
+]);
 const isSqliteBusyOrLocked = (code) => typeof code === 'string' && (code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_') || code === 'SQLITE_LOCKED' || code.startsWith('SQLITE_LOCKED_'));
 const isAbortError = (error) => error?.name === 'AbortError' || error?.code === 'ABORT_ERR';
+const isOutboundRetryable = (error) => (error?.name === 'OutboundError' || error?.constructor?.name === 'OutboundError')
+  && (error.kind === 'timeout' || error.kind === 'unavailable');
+const isReadOrLockFailure = (error) => WAIT_INTERRUPTED.has(error?.code) || isSqliteBusyOrLocked(error?.code) || isOutboundRetryable(error);
 const isWaitInterrupted = (error) => {
   const seen = new Set();
   let inClosing = false;
   for (let current = error; current && typeof current === 'object' && !seen.has(current); current = current.cause) {
     seen.add(current);
-    if (WAIT_INTERRUPTED.has(current.code) || isSqliteBusyOrLocked(current.code)) return true;
+    if (isReadOrLockFailure(current)) return true;
     if (current.code === 'operator_closing') {
       inClosing = true;
       if (current.cause === undefined || current.cause === null) return true;
       continue;
     }
     if (inClosing && isAbortError(current)) return true;
+    if (current.code === 'approval_required') {
+      if (current.cause === undefined || current.cause === null) return false;
+      continue;
+    }
     return false;
   }
   return false;
