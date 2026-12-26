@@ -2832,20 +2832,19 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
   }
 
-  // A delegated purchase whose payment is not handed out yet goes on over another connection only with everything else as it was approved.
+  // A delegated purchase needs the approved values on a new connection through the one-time wallet guard.
   function requireApprovedValues(operation) {
-    if (!['awaiting_approval', 'approved'].includes(operation.status) || !operation.terms.protocol?.sellerTransport?.delegation) return;
+    const guard = operation.status === 'payment_handoff' && !operation.state?.protocol?.nativePaymentLaneIssued;
+    if ((!guard && !['awaiting_approval', 'approved'].includes(operation.status)) || !operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
+    if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. Restore the approved values to continue.`);
     throw new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');
   }
 
-  // Fresh independent readback, required before approval and before handoff.
-  // By default the Agreement and commitment are re-read from the chain. Only
-  // the pre-approval gate passes reuseVerified, accepting proofs this purchase
-  // verified within the short TTL; the handoff gate reads fresh. With the
-  // purchase readback cache on, its Agreement hit re-reads the current program
-  // state only, reusing this purchase's authenticated transaction/block proof.
+  // Read the Agreement and commitment from the chain before approval, handoff and guard. Only approval can
+  // reuse proofs verified within the short TTL. A purchase readback cache hit for the Agreement reuses the
+  // authenticated transaction and block proof and reads the current program state again.
   async function recheckCommitment(operation, { reuseVerified = false } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
@@ -3506,6 +3505,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         const current = ops.get(operation.accountId, operation.id);
         if (current.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+        requireApprovedValues(current);
         // The fee is read now, so the debit the wallet is about to sign is held within the receipt and the host's ceiling.
         const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         assertWithinFeeCeiling(feeCeilingOs, retainedCreateChargeOs(current) + fee);
