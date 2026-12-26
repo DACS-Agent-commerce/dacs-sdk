@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { mock, test } from 'node:test';
 import { installPaidWorldSeams } from './paid-world-seams.mjs';
 
-test('a paid purchase signs its evidence, audit source and transport messages', async (t) => {
+test('stays the same: a paid purchase signs its evidence, audit source and transport messages', async (t) => {
   const kinds = new Set();
   const sign = crypto.sign;
   let world;

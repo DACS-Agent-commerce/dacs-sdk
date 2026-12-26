@@ -163,12 +163,11 @@ number plus 100, so a message that crosses it has a lower number and is still
 saved. If no number is left, nothing is sent, the result carries a sentence
 without a code, and the talk ends by its time.
 
-The time limit needs no message. `getStatus()`, `receive()`, `resumeOutbox()` and
-every request end and save a talk whose time is over before they do anything
+The time limit needs no message. `open()` for a saved talk, `getStatus()`,
+`receive()`, `resumeOutbox()` and every request end and save a talk whose time is over before they do anything
 else. The SDK starts no timer. To end idle talks, have the host call
 `sweepOverdueRfqTalks(storeOptions, nowMs)` for each local filesystem store.
-Run it at startup and periodically. This internal function returns the number
-of endings it saved (`ended`) and the number of records it could not process
+Run it at startup and periodically. It returns the number of endings it saved (`ended`) and the number of records it could not process
 (`unreadable`). It skips damaged records and can run again after an interruption.
 
 Each side uses its own clock. For an incoming turn, the time starts when the
@@ -259,7 +258,8 @@ price. For the buyer's Agreement proposal the client goes in this order:
 2. It checks the buyer's signature.
 3. It saves the proposal as `agreementProposal`, with `arrivedAt`, the time of its
    first arrival by the seller's clock. A repeat, a restart or a clock that is set
-   back doesn't change it.
+   back doesn't change it. A proposal whose signature couldn't be checked isn't
+   saved: the arrival that counts is the first one with a confirmed signature.
 4. It asks `mayCosign`. Without this function, or with any answer but `true`,
    nothing is signed or sent. The result is `indeterminate` with the code
    `negotiation.seller_deciding`. To ask again, pass the saved
@@ -281,6 +281,9 @@ A negotiation has one Agreement: another proposal gets
 `negotiation.talk_accepted`. Each side reads the talk and its time again after
 its signature. If the talk has ended meanwhile, the signature is neither saved
 nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
+With both signatures saved, a refused packet ends nothing either: it stays
+`indeterminate`, and `resumeOutbox()` asks again. The seller's signature also
+confirms the buyer's proposal, which is then not sent again.
 
 `generatedAt` comes from the buyer's clock. The buyer's side makes it at or after
 the time it saved the accept. The seller may save the accept later, by its own

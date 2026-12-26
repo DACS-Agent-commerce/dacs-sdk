@@ -45,7 +45,7 @@ async function replay() {
 
 const { rows, messages, octets, writes, answer, replay: repeated } = await replay();
 
-test('the signer receives the exact evidence and write bytes across restarts', () => {
+test('stays the same: the signer receives the exact evidence and write bytes across restarts', () => {
   const expected = [];
   for (const address of [answer.evidenceAddress, answer.deliverableAddress, answer.deliveryEvidenceAddress]) {
     const scope = { ...rows.get(address).artifact };
@@ -58,7 +58,7 @@ test('the signer receives the exact evidence and write bytes across restarts', (
   assert.deepEqual(octets, expected.map(message => [...Buffer.from(message, 'utf8')]));
 });
 
-test('the seller signs payment and delivery evidence for a delivered order', () => {
+test('stays the same: the seller signs payment and delivery evidence for a delivered order', () => {
   assert.equal(answer.status, 'delivered');
   for (const address of [answer.evidenceAddress, answer.deliveryEvidenceAddress]) {
     const { artifact } = rows.get(address);
@@ -68,20 +68,20 @@ test('the seller signs payment and delivery evidence for a delivered order', () 
   }
 });
 
-test('each of the three record writes carries a seller authorization', () => {
+test('stays the same: each of the three record writes carries a seller authorization', () => {
   assert.deepEqual(writes, [answer.evidenceAddress, answer.deliverableAddress, answer.deliveryEvidenceAddress]);
   for (const logicalAddress of writes) {
     assert.equal(verifyFixtureRecord(rows.get(logicalAddress), { logicalAddress, expectedWriter: seller.claim }), 'valid');
   }
 });
 
-test('restarting at each saved step returns the same delivery without another signature', () => {
+test('stays the same: restarting at each saved step returns the same delivery without another signature', () => {
   assert.deepEqual(repeated, answer);
   assert.equal(new Set(messages).size, messages.length);
   assert.equal(messages.filter(message => message.startsWith('dacs-evidence:v1:')).length, 2);
 });
 
-test('the evidence storage transaction verifies over its transaction hash', () => {
+test('stays the same: the evidence storage transaction verifies over its transaction hash', () => {
   const logicalAddress = answer.evidenceAddress, programName = logicalToStorageProgramName(logicalAddress);
   const storageAddress = deriveStorageAddress(seller.address, programName, 1);
   const tx = buildStorageProgramCreatePayload({ from: seller.address, storageAddress, programName, logicalAddress,
@@ -91,7 +91,7 @@ test('the evidence storage transaction verifies over its transaction hash', () =
   assert.equal(verifyTransactionSignature({ address: seller.address, hash, signature, domain: BARE_HASH_DOMAIN }), true);
 });
 
-test('only the two evidence signatures use a record domain after payment', () => {
+test('stays the same: only the two evidence signatures use a record domain after payment', () => {
   const evidence = address => 'dacs-evidence:v1:' + contentHash(rows.get(address).artifact);
   const write = address => 'dacs-chatgpt-plugin/fixture-sr2-write/v1:' + address + ':' + contentHash(rows.get(address).artifact);
   assert.deepEqual(messages, [evidence(writes[0]), write(writes[0]), write(writes[1]), evidence(writes[2]), write(writes[2])]);

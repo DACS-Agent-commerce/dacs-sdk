@@ -7,7 +7,7 @@ import {
 } from "../../src/negotiate/index.js";
 import { endingClass } from "../../src/negotiate/durableRfqLifecycle.js";
 import { approvalOf } from "../support/negotiationApproval.js";
-import { answer, directTalk, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
+import { agreedTalk, answer, directTalk, packetOf, start, status, talk, type Side } from "../support/negotiationConnection.js";
 import { JOB_ID, NOW, buyer, listing, openInput, proposal, seller } from "../support/negotiationTalk.js";
 
 const MINUTE = 60_000;
@@ -206,6 +206,47 @@ describe("a buyer who has signed the Agreement", () => {
       await buysAnew(opened);
     },
   );
+});
+
+describe("an Agreement with both signatures", () => {
+  const refusing = () => {
+    const publish = vi.fn(async () => ({ disposition: "rejected" as const, reason: "the other side refused it" }));
+    return { publish, reconcile: publish };
+  };
+
+  test("confirms the buyer's proposal, whose receipt nobody asks for again", async () => {
+    const { buyer: ours, seller: theirs, fates } = await agreedTalk();
+    fates.buyer.push("answer lost");
+    expect(await start(ours)).toBe("indeterminate: The transport could not confirm delivery.");
+    expect(await answer(theirs.deliver())).toBe("ready");
+    expect(await answer(ours.deliver())).toBe("ready");
+    const signed = await ours.record();
+    expect(signed.agreement?.finalized?.signatures).toHaveLength(2);
+    expect(signed.outbox.at(-1)).toMatchObject({ packet: { kind: "agreement-proposal" }, state: "acknowledged" });
+    expect(signed.outbox.at(-1)?.reason).toBeUndefined();
+    const transport = refusing();
+    const restarted = createDurableRfqLifecycleClient({ ...ours.options, transport });
+    expect(await restarted.resumeOutbox(JOB_ID)).toEqual({ status: "ready", record: signed });
+    expect(transport.publish).toHaveBeenCalledTimes(0);
+  });
+
+  test("has no failure when the seller's packet is refused, and the packet goes out again", async () => {
+    const { buyer: ours, seller: theirs, fates } = await agreedTalk();
+    expect(await start(ours)).toBe("ready");
+    fates.seller.push("refused");
+    const unconfirmed = "indeterminate: The transport could not confirm delivery.";
+    expect(await answer(theirs.deliver())).toBe(unconfirmed);
+    const restarted = createDurableRfqLifecycleClient({ ...theirs.options, transport: refusing() });
+    expect(await answer(restarted.resumeOutbox(JOB_ID))).toBe(unconfirmed);
+    const signed = await theirs.record();
+    expect(signed.agreement?.finalized?.signatures).toHaveLength(2);
+    expect(signed.outbox.at(-1)?.state).toBe("indeterminate");
+    expect(signed.failure).toBeUndefined();
+    expect(await answer(theirs.client.resumeOutbox(JOB_ID))).toBe("ready");
+    expect(await answer(ours.deliver())).toBe("ready");
+    expect((await ours.record()).agreement?.finalized).toEqual(signed.agreement?.finalized);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("the class of an ending", () => {

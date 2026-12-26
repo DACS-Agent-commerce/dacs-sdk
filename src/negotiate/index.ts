@@ -110,6 +110,7 @@ export {
 } from "./durableRfqLifecycle.js";
 export {
   createFsDurableRfqLifecycleStore,
+  sweepOverdueRfqTalks,
   type FsDurableRfqLifecycleStoreOptions,
 } from "./durableRfqLifecycleStoreFs.js";
 export {

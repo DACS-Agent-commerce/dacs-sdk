@@ -12,8 +12,9 @@ import { type DomainSeparator, isCompositeSeparator, isRegisteredSeparator, sign
 
 export {
   SIGNATURE_DOMAIN_SEPARATORS, COMPOSITE_DOMAIN_SEPARATORS, type DomainSeparator, type CompositeDomainSeparator,
-  isRegisteredSeparator, isCompositeSeparator, signedBytes,
+  isRegisteredSeparator, isCompositeSeparator,
 } from "./signedBytes.js";
+export { signedBuffer as signedBytes } from "./signedBuffer.js";
 
 /**
  * SIG-4: an artifact kind not in the closed §B.7 registry signs under a

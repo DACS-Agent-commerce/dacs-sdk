@@ -40,7 +40,7 @@ function sameBytes(kind, record) {
   assert.equal(input.ok, true, kind);
   assert.equal(input.value.recordHash, hash);
   assert.deepEqual(input.value.bytes, new TextEncoder().encode(label + hash));
-  assert.deepEqual(input.value.bytes, signedBytes(label, hash));
+  assert.deepEqual(Buffer.from(input.value.bytes), signedBytes(label, hash));
   return input.value.bytes;
 }
 

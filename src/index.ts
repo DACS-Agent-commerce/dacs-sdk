@@ -147,6 +147,7 @@ export {
 } from "./negotiate/durableRfqLifecycle.js";
 export {
   createFsDurableRfqLifecycleStore,
+  sweepOverdueRfqTalks,
   type FsDurableRfqLifecycleStoreOptions,
 } from "./negotiate/durableRfqLifecycleStoreFs.js";
 export {

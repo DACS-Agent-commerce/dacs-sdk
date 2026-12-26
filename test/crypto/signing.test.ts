@@ -300,6 +300,7 @@ describe("signing and key errors", () => {
   it("signedBytes gives the label and then the hash", () => {
     expect(Buffer.from(signedBytes("dacs-rating:v1:", goodHex)).toString("utf8")).toBe(`dacs-rating:v1:${goodHex}`);
     expect(signedBytes("", "")).toHaveLength(0);
+    expect(signedBytes("dacs-rating:v1:", goodHex)).toStrictEqual(Buffer.from(`dacs-rating:v1:${goodHex}`, "utf8"));
   });
 
   it.each([

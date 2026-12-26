@@ -138,6 +138,17 @@ describe("opening a negotiation", () => {
     expect(again).toEqual({ status: "duplicate", record: first.record });
   });
 
+  test("opening again ends and saves a talk whose time is over", async () => {
+    const store = createInMemoryDurableRfqLifecycleStore();
+    expect((await client(store).open(openInput())).status).toBe("ready");
+    const later = client(store, () => NOW + 900_001);
+    const again = await later.open(openInput());
+    expect(again).toMatchObject({ status: "duplicate", record: { revision: 1, session: { status: "timed-out" } } });
+    expect(await store.load("buyer", again.status === "duplicate" ? again.record.jobId : "")).toEqual({
+      status: "ok", record: again.status === "duplicate" && again.record,
+    });
+  });
+
   test.each([
     ["another fresh value of the buyer", { buyerNonce: "3".repeat(64) }],
     ["another fresh value of the seller", { sellerNonce: "3".repeat(64) }],

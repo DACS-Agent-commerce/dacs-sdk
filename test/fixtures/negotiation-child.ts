@@ -63,6 +63,7 @@ const own = signer(work.claim, work.seed);
 const answerTo = (packet: RfqLifecyclePacket<NegotiationSignature>) => {
   const stop = packet.kind === "turn" && Buffer.from(packet.message, "base64url").includes('"type":"abort"');
   if (stop && work.stopRefused) return { disposition: "rejected" as const, reason: "a price was agreed" };
+  if (packet.kind !== "turn" && work.agreementAnswer) return { disposition: work.agreementAnswer, reason: "no receipt" };
   return work.silent
     ? { disposition: "indeterminate" as const, reason: "no answer" }
     : { disposition: "acknowledged" as const };

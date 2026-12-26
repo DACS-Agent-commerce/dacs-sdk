@@ -39,7 +39,7 @@ function observeVerification(t, read = bytes => Buffer.from(bytes).toString('utf
   return messages;
 }
 
-test('the evidence reader refuses repeated member names in Vet and evidence replies', async () => {
+test('stays the same: the evidence reader refuses repeated member names in Vet and evidence replies', async () => {
   assert.ok(isCompositeVerificationRecord(vet));
   assert.ok(isSettlementEvidence(delivery));
   for (const record of [vet, delivery]) {
@@ -50,7 +50,7 @@ test('the evidence reader refuses repeated member names in Vet and evidence repl
   }
 });
 
-test('delivery checks only evidence for the named writer and address', (t) => {
+test('stays the same: delivery checks only evidence for the named writer and address', (t) => {
   const messages = observeVerification(t);
   const marker = { listingId: listing.listingId, listingVersion: 1, listingContentHash: contentHash(listing), revokedAt: 1, signature };
   for (const record of [listing, marker, listing.seller.identity, vet, JSON.parse(DEM_RAIL_RECORD.text).rail, agreement, commitment]) {

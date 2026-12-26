@@ -1928,12 +1928,17 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           record: loaded.record,
         };
       }
-      const result = reported.disposition !== "acknowledged" &&
-        (reported.reason === DELIVERY_REFUSED || reported.reason === DELIVERY_UNCONFIRMED)
-        ? { ...reported, reason: outcome(loaded.record, reported.reason) }
-        : reported;
-      const observedAt = loaded.now;
       const own = ownMessage(loaded.record, index);
+      // With both signatures saved a refused packet ends nothing: what became of it is asked again later.
+      const settled = own === null && loaded.record.agreement?.finalized !== undefined;
+      const answered = settled && reported.disposition === "rejected"
+        ? { disposition: "indeterminate" as const, reason: DELIVERY_UNCONFIRMED }
+        : reported;
+      const result = answered.disposition !== "acknowledged" &&
+        (answered.reason === DELIVERY_REFUSED || answered.reason === DELIVERY_UNCONFIRMED)
+        ? { ...answered, reason: outcome(loaded.record, answered.reason) }
+        : answered;
+      const observedAt = loaded.now;
       const code = own === null
         ? null
         : turnRefusal(loaded.record.session, own.message, loaded.record.agreement !== undefined);
@@ -2465,10 +2470,17 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         record,
       };
     }
+    // The seller's valid signature over this plan shows that the proposal arrived.
+    const outbox = record.outbox.map((entry) => {
+      if (entry.packet.kind !== "agreement-proposal" || entry.state === "acknowledged") return entry;
+      const { reason: _reason, ...arrived } = entry;
+      return { ...arrived, state: "acknowledged" as const, updatedAt: receivedAt };
+    });
     return write(
       record,
       nextRecord(record, receivedAt, {
         inboxPacketIds: [...record.inboxPacketIds, packet.packetId],
+        outbox,
         agreement: {
           plan: record.agreement.plan,
           contributions: [
@@ -2565,7 +2577,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
             reason: "RFQ lifecycle store returned a different job authority",
           };
         }
-        return { status: created.status === "created" ? "ready" : "duplicate", record: created.record };
+        if (created.status === "created") return { status: "ready", record: created.record };
+        const saved = await current(record.jobId);
+        return saved.status === "ok" ? { status: "duplicate", record: saved.record } : loadFailure(saved);
       }
       if (created.status === "unsupported") {
         return {

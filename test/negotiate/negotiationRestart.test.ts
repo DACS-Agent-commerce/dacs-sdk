@@ -8,9 +8,9 @@ import { promisify } from "node:util";
 import { afterAll, beforeAll, expect, test } from "vitest";
 
 import {
-  createDurableRfqLifecycleClient, createFsDurableRfqLifecycleStore, negotiationChannelId, type NegotiationSignature,
+  createDurableRfqLifecycleClient, createFsDurableRfqLifecycleStore, negotiationChannelId, sweepOverdueRfqTalks,
+  type NegotiationSignature,
 } from "../../src/negotiate/index.js";
-import { sweepOverdueRfqTalks } from "../../src/negotiate/durableRfqLifecycleStoreFs.js";
 import {
   buildNegotiationChild, linesOf, runNegotiationChild,
   type ChildAnswer, type ChildMove, type ChildWork,
@@ -221,6 +221,32 @@ test("a seller's refused stop ends its talk, whatever step it is killed after", 
     expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "103"]);
     expect(sent, kill).toHaveLength(2);
   }
+}, PROCESS_TIMEOUT_MS);
+
+test("a refused packet ends no Agreement with both signatures, whatever step the seller is killed after", async () => {
+  const work = { ...sides.seller, moves: sides.seller.moves.slice(0, 4), input, now: NOW, agreementAnswer: "rejected" as const };
+  const { whole, runs } = await killedAfterEach("refused", work, {}, "save proposal");
+  for (const { kill, answer, signed, sent } of [{ kill: "whole", answer: whole, signed: [], sent: [] }, ...runs]) {
+    expect(answer, kill).toMatchObject({ status: "accepted", signatures: 2 });
+    expect(answer, kill).not.toHaveProperty("failureReason");
+    if (kill === "whole") continue;
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
+    expect(sent, kill).toHaveLength(2);
+  }
+  expect(runs).toHaveLength(5);
+}, PROCESS_TIMEOUT_MS);
+
+test("a buyer killed after saving the seller's signature asks for no receipt of its proposal", async () => {
+  const work = { ...sides.buyer, input, now: NOW, agreementAnswer: "indeterminate" as const };
+  const whole = await runNegotiationChild(built, { ...work, dir: await folder("receipt") });
+  const dir = await folder("receipt-killed");
+  const stopAfter = whole.answer!.steps.length;
+  expect(await runNegotiationChild(built, { ...work, dir, stopAfter })).toEqual({ signal: "SIGKILL" });
+  const { answer } = await runNegotiationChild(built, { ...work, dir, moves: [], agreementAnswer: "rejected" });
+  expect(answer).toMatchObject({ steps: [], status: "accepted", signatures: 2 });
+  expect(answer).not.toHaveProperty("failureReason");
+  expect(await linesOf(dir, "signed")).toHaveLength(3);
+  expect(await linesOf(dir, "sent")).toHaveLength(3);
 }, PROCESS_TIMEOUT_MS);
 
 test("a draft that was saved before a kill is signed only while the host's rules allow it", async () => {

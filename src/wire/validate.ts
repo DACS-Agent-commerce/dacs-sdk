@@ -263,6 +263,8 @@ export function isAdmittedValue(value: unknown): boolean {
  * deep nesting without writing canonical text. CF-1 NFC-normalizes values
  * (never member names) later, when canonicalizing the admitted value for
  * hashing or verification. Whitespace and member order need not be canonical.
+ * `maxBytes` is a whole number from 1 to 1,048,576 (1 MiB); any other value
+ * throws a `TypeError`, whatever the input is.
  */
 export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string, status = 400): unknown {
   if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > DEFAULT_RAW_JSON_MAX_BYTES) {
