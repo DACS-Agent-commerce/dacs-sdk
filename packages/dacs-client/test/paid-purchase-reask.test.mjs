@@ -58,12 +58,15 @@ async function checkPastTheLease(b, p) {
   for (let tries = 0; !over && saved() < savedBefore + 2 && tries < 2_400; tries += 1) await new Promise((resolve) => { setTimeout(resolve, 25); });
   assert.deepEqual(asked().slice(0, 2), ['200 held', '200 held'], 'two answers within a minute that the payment is in progress, while the seller holds its lease');
   assert.deepEqual([over, protocolOf(b, p).stage], [false, 'payment-observed'], 'the call is still asking and nothing is delivered before the lease ends');
+  assert.deepEqual([entriesOn(b, p, PAYMENTS).length, withoutLookups(b).length], [2, 2], 'two payment entries and two unmarked sends before the lease ends');
   b.advanceBoth(PAST_THE_LEASE_MS);
   await check;
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'native-payment-evidence-held'], 'the payment stands and its order is open');
+  assert.deepEqual([entriesOn(b, p, PAYMENTS).length, withoutLookups(b).length], [2, 2], 'no third payment entry or unmarked send before the gap after the lease');
   b.advanceBoth(REASK_GAP_MS);
   await p.call('protocolRecheck');
   assert.equal(protocolOf(b, p).stage, 'delivered');
+  assert.deepEqual([entriesOn(b, p, PAYMENTS).length, withoutLookups(b).length], [3, 3], 'the third payment entry and unmarked send run after the lease and gap');
 }
 /**
  * The payment commands the front received that are no lookups, in order. Asserts that there are lookups, and that each is marked as one and
@@ -98,6 +101,7 @@ function assertAskedAgain(b, p, route, { resent = false, lookedUp = false } = {}
     assert.deepEqual(headers, [undefined, ...(resent ? ['1'] : []), ...laterSent.map(() => undefined)]);
   }
   const ids = [firstSent, ...laterSent].map((text) => JSON.parse(text).requestId);
+  assert.deepEqual(ids, [firstId, ...later.map(([requestId]) => requestId)], 'each unmarked command matches one saved entry');
   assert.equal(new Set(ids).size, ids.length, 'no command was sent twice');
 }
 
