@@ -527,7 +527,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // command: the capability, the wallet delegation and the scope of this job, and the exact body stored under this request ID. The
   // answer is read from what the seller stored: the payment's final outcome, whichever command brought it, after its sources read
   // back the same; else that the payment is in progress. It accepts, reserves and dispatches nothing, signs no transaction and
-  // writes no row and no table: a store that never had a command has none stored. It resolves as `command` does, with a null
+  // writes no command row or table: a store that never had a command has none stored. It resolves as `command` does, with a null
   // `peerHeader` when the mount has to sign the answer.
   const readPayment = async ({ body: sent, wire, agent }) => {
     const { capability, requestId, bodyHash, scope, delegation, body } = sent;
@@ -564,7 +564,16 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       const time = now(), running = operation.state === 'pending' && operation.leaseUntil > time &&
         (own !== null || operation.requestHash === wireRequestHash(JSON.parse(row.envelope).payload));
       const ended = operation.state === 'ended' || (operation.state === 'pending' && operation.leaseUntil <= time);
-      if (ended && agent.paymentWithheldNeverInvoked?.(row.jobId) === true) throw resumeRequired();
+      if (ended) {
+        const stillEnded = () => {
+          hostLease.assertCurrent();
+          const latest = inspectWireOperation(wire.journal, { seller: gate.scope.seller, jobId: row.jobId, path: row.route });
+          return latest.state === 'ended' || (latest.state === 'pending' && latest.leaseUntil <= now());
+        };
+        let unsent;
+        try { unsent = await agent.paymentWithheldNeverInvoked?.(row.jobId, stillEnded); } catch { uncertain(); }
+        if (unsent === true) throw resumeRequired();
+      }
       answer = running || agent.retainsPaymentWork(row.jobId) ? PAYMENT_IN_PROGRESS : nothingStored();
     }
     await creditHeld(agent, row.jobId);

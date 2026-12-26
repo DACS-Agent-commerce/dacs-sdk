@@ -285,3 +285,16 @@ test('a saved scope refusal on a resume permits late reporting of its pending pa
   assert.equal(paymentHeaders(b).filter(h => h[scopeHeader]).length, 1);
   await checkDelivery(order);
 });
+
+test('a prepared delivery keeps its suspension id across lookup and restart until the buyer resumes', async (t) => {
+  const order = await declinedResume(t), { b, p, id, first, act, view } = order;
+  b.markKilledBeforeSend(p.jobId);
+  b.advanceBoth(REASK_GAP_MS);
+  await act(id);
+  b.restart();
+  assert.deepEqual([lookups(b)[2], view().sellerSuspension?.id, entriesOn(b, p)[1][1].answer, writes(b)], [true, id, undefined, []]);
+  b.advanceBoth(30_001);
+  await act(id);
+  assert.equal(entriesOn(b, p)[2][1].retryOf, first);
+  await checkDelivery(order);
+});

@@ -2831,8 +2831,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     return query === null ? null : deliverableJournal.readWithheldCreateScope(query);
   }
-  // Count a prepared CREATE only under the job lock or for the resulting explicit resume answer.
+  // A lookup checks the wire lease inside the job lock before counting a prepared CREATE.
   function paymentWithheldNeverInvoked(jobId, includePrepared = false) {
+    if (typeof includePrepared === 'function') return durable?.withJob(jobId, () => includePrepared() && paymentWithheldNeverInvoked(jobId, true));
     const query = retainedCreateQuery(jobId);
     if (query === null || query.expectedJournalId !== deliverableJournal.journalId) return false;
     try { const marker = deliverableJournal.withheldMarkerOf(query); return marker === 'withheld' || (includePrepared && marker === 'prepared'); } catch { return false; }

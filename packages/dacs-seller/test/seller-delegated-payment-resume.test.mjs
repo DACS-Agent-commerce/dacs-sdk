@@ -1581,3 +1581,12 @@ async function interruptPayment(w, { checkpoint, signDuringBroadcast = false } =
 test('a delegated HTTP payment waits for another signature to fail and recovers its CREATE', async (t) => {
   await interruptPayment(await ownKeyPaymentWorld(t));
 });
+
+test('a lookup after the wire lease returns an unsigned stop for the retained prepared CREATE', async (t) => {
+  const { w, s, body, requestId } = await stoppedAtFirstApproval(t);
+  const original = rowOf(w, requestId), before = wireAttempts(w, s.jobId);
+  const answer = await w.command(s, { route: PAYMENTS, requestId, payload: body, headers: { [REPLAY_ONLY_HEADER]: '1' } });
+  assert.deepEqual([answer.status, refusalOf(answer), answer.peerHeader, answer.derivedHeader], [503, 'seller_stopped', null, null]);
+  assert.match(answer.json.message, /^explicit_resume_required:/);
+  assert.deepEqual([rowOf(w, requestId), wireAttempts(w, s.jobId), w.wallet.record.broadcast], [original, before, 0]);
+});
