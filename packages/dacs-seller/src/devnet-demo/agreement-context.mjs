@@ -1,7 +1,7 @@
 import { isProvenUnsignedAbsence, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
 import { withNativeObservationEvidence } from '../dacs/native-observation-evidence.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
-import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, identityPresentationInput, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
 import { compositeVerificationAddress, contentHash, createInMemoryFencedSessionStore, identityBundleHash, partyVetCore, verifyCompositeVerificationRecord, vetPhaseFailureClass, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -49,7 +49,7 @@ const SIGNING_STEP='composite';
 // How often a takeover re-reads and re-classifies a step whose evidence moved while it awaited authorization.
 const RECONCILE_ATTEMPTS=3;
 const PRESENTATION_LOOKUP_MAX_BYTES=4096, PRESENTATION_LOOKUP_TIMEOUT_MS=10000;
-const presentationBytes=bundle=>Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(bundle)}`).toString('hex');
+const presentationBytes=bundle=>Buffer.from(identityPresentationInput(bundle).bytes).toString('hex');
 const presentationUnknown=(message,cause)=>fail('seller_presentation_indeterminate',message,cause);
 // A job with anchor intents but no party Vet state: its Vets were started by
 // an earlier server version (or its state was deleted after its purchase
