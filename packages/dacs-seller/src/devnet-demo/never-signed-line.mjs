@@ -261,7 +261,9 @@ export function createNeverSignedProof({ journal, pins, address, stateLock, chai
       const rows = await journal.entries(), { nonce } = line.request.content;
       if (line.walletAsked) beside = openBeside({ line, rows: ledgerRows, evidenceSigned: signedByEvidenceSigner(rows, { address, nonce }), address });
       const records = await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId });
-      own = records.length > 0 && !(line.walletAsked && onlyConfirmed(records, line));
+      // A retained commitment has a known hash and its own close under the wallet lock.
+      const commitment = line.request.content.artifactKind === 'FinalityCommitmentRecord';
+      own = records.length > 0 && (commitment || !(line.walletAsked && onlyConfirmed(records, line)));
       signedBlocks = signedAtNumber(rows, { lane, address, nonce });
     } catch { return 'history-unreadable'; }
     // A signature that was sent is the readback's to decide, by its own bytes. Another operation's signature at the number may still run, so

@@ -17,6 +17,13 @@ import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
 
 /** The domain every local journal-integrity signature starts with. */
+// The transport store's job reader identifies this open host. Only its wallet's
+// completed proof can end a pending early commitment without an inclusion.
+const commitmentExpiry = new WeakMap();
+export function bindCommitmentExpiry(jobSlotReleased, ended) {
+  commitmentExpiry.set(jobSlotReleased, ended);
+}
+
 export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-state:v1:';
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
@@ -532,7 +539,9 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return transaction(() => {
           fence(jobId);
           const prior = effect(id);
-          if (prior?.pending && prior.jobId !== jobId) fail('seller_signature_buyer_unresolved');
+          if (prior?.pending && prior.jobId !== jobId && commitmentExpiry.get(jobSlotReleased)?.(prior.jobId) !== true) {
+            fail('seller_signature_buyer_unresolved');
+          }
           putEffect(id, { kind: 'signature-buyer', pending: true, jobId });
         });
       },

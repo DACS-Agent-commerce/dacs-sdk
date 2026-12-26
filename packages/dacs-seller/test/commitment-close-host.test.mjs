@@ -1,3 +1,4 @@
+import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readHeldWrite } from '../src/cli/held-write-report.mjs';
@@ -7,13 +8,14 @@ import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 for (const restart of [false, true]) {
   test(`one seller completes another order after the commitment window proof${restart ? ' across a restart' : ''}`, { timeout: 300_000 }, async (t) => {
+    if (restart) withCommitmentOnSignature(t);
     let artifacts, asks = 0;
     const r = await resumeHostWorld(t, {
       operator: async () => { asks += 1; return true; },
       afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
     });
     const first = resumeJob(601), second = resumeJob(602);
-    const kept = await assertWithheld(r, first, await r.commit(first, { withhold: true }));
+    const kept = await assertWithheld(r, first, await r.commit(first, { withhold: true, onSignature: restart }));
     const { deadline } = r.world.driver.state(first).agreement.terms;
     const initial = asks;
     r.clock.advance(deadline - 60_000 - r.clock.now() + 1);
@@ -42,7 +44,7 @@ for (const restart of [false, true]) {
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'free');
       assert.equal(asks, initial);
     } finally { remove(); }
-    const completed = await r.commit(second);
+    const completed = await r.commit(second, { onSignature: restart });
     assert.equal(completed.status, 200, JSON.stringify(completed.body));
     assert.equal(r.broadcasts(second).length, 1);
     assert.deepEqual(r.broadcasts(first), []);
