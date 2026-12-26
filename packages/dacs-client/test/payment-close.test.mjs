@@ -973,8 +973,9 @@ test('a failed transaction reported on another purchase ends nothing there, also
     await held('first');
     await w.restart();
     await held('after a restart');
-    w.node.set(p, { hash: 'd4'.repeat(32) });
-    assert.equal((await w.reportPortal(p, 'd4'.repeat(32))).verification.outcome, 'verified', name);
+    const { hash } = w.signedTransfer(p);
+    w.node.set(p, { hash });
+    assert.equal((await w.reportPortal(p, hash)).verification.outcome, 'verified', name);
     assert.deepEqual([w.operation(p).status, w.operation(failed).status], ['settled_verified', 'cancelled'], name);
   }
 });

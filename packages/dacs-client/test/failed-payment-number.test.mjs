@@ -42,15 +42,15 @@ for (const nonce of [4, 5, 6]) {
   });
 
   test(`failed payment cancellation reads buyer nonce ${nonce} against a handoff at 5`, async t => {
-    const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-cancel-number', { createNonce: 5 });
+    const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-cancel-number', { createNonce: 5 }), { hash } = w.signedTransfer(p);
     assert.equal(w.coordinates.get(p.operationId).nonceFence, 5);
-    await w.sendRecorded(p, { hash: HASH });
-    w.node.set(p, { hash: HASH, mode: 'failed' });
-    assert.equal((await w.reportPortal(p, HASH)).verification.outcome, 'execution_failed');
+    await w.sendRecorded(p, { hash });
+    w.node.set(p, { hash, mode: 'failed' });
+    assert.equal((await w.reportPortal(p, hash)).verification.outcome, 'execution_failed');
     w.chainNonce = nonce;
     // Inclusion alone does not establish that the failure used the number.
     if (nonce === 6) w.native.statusAnswer = { state: 'included', blockNumber: PAID_BLOCK };
-    const transfer = () => w.durable.get(`devnet/native-transfer/${HASH}`), sent = await transfer();
+    const transfer = () => w.durable.get(`devnet/native-transfer/${hash}`), sent = await transfer();
     const result = await cancel(w, p);
     assert.equal(result.cancelled, nonce === 5);
     assert.equal(w.operation(p).status, nonce === 5 ? 'cancelled' : 'payment_uncertain');
@@ -70,12 +70,14 @@ for (const nonce of [4, 5, 6]) {
   });
 }
 
-// A payment that the wallet sent and the node reports as failed. Its number is the one after the number saved at the handoff.
-async function failedPayment(t, key = 'TEST-failed', options = {}) {
+// A payment that the wallet sent and the node reports as failed. Its number is the one after the number saved at the handoff. Its hash is
+// HASH, or with `trueHash` the one of its signed content: a transfer that the node lists as included is read only under that one.
+async function failedPayment(t, key = 'TEST-failed', { trueHash = false, ...options } = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, ...options }), p = await w.handOff(key, { createNonce: 1 });
-  await w.sendRecorded(p, { hash: HASH });
-  w.node.set(p, { hash: HASH, mode: 'failed' });
-  assert.equal((await w.reportPortal(p, HASH)).verification.outcome, 'execution_failed');
+  const hash = trueHash ? w.signedTransfer(p).hash : HASH;
+  await w.sendRecorded(p, { hash });
+  w.node.set(p, { hash, mode: 'failed' });
+  assert.equal((await w.reportPortal(p, hash)).verification.outcome, 'execution_failed');
   return { w, p, number: w.coordinates.get(p.operationId).expectedNonce };
 }
 async function ends(w, p, why) {
@@ -195,7 +197,7 @@ test('a failed payment whose number is unchanged ends as before, and one whose s
   const behind = await failedPayment(t);
   Object.assign(behind.w, { sourceNonce: behind.number, chainNonce: behind.number - 1 });
   await ends(behind.w, behind.p, 'the other node is behind');
-  const included = await failedPayment(t);
+  const included = await failedPayment(t, undefined, { trueHash: true });
   included.w.native.statusAnswer = { state: 'included', blockNumber: PAID_BLOCK };
   await held(included.w, included.p, 'included');
 });
