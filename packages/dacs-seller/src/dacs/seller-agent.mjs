@@ -69,6 +69,8 @@ export class SellerAgentError extends Error {
   }
 }
 
+class OpenCommitmentError extends SellerAgentError {}
+
 // What the native profile reads and writes instead of a fixture substrate.
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
 const NATIVE_PROFILE_FIXTURE = Object.freeze({ read: fixtureDisabled, write: fixtureDisabled });
@@ -84,15 +86,9 @@ const PLACEHOLDER_AGREEMENT_SIGNATURE = Buffer.alloc(64, 0).toString('base64url'
 // effect in the journal, so a request refused while the operator's
 // configuration was incomplete runs once it is complete. A new gate goes here.
 export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required', 'session_admission_required', 'settlement_profile_unavailable', 'rail_unavailable', 'native_evidence_required', 'bundle_finalization_unavailable']);
-// These seller-agent errors occur before an external effect. Any other error
-// may follow an effect and stays uncertain; in particular, commitment_failed
-// is deliberately absent: a write may have happened. A session the seller's
-// admission did not admit (or could not answer for) kept nothing either.
-// A payment claim other than the one whose work the agent retains
-// (seller_native_evidence_conflict) is refused before anything of it runs, and
-// so is a payment whose transaction hash is not 64 hexadecimal digits (payment_tx_hash_invalid).
-// The recording margin stops fresh commitment signatures and submissions. A late refusal can follow a session save
-// or a record signature. Only proven unsigned CREATE work can be cleared on that refusal.
+// These refusals precede an effect. An OpenCommitmentError carries the same
+// deadline code for the caller while publication still needs readback.
+// A commitment_failed result can also follow a write and stays uncertain.
 export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', 'deliverable_unavailable', ...SELLER_PRE_EFFECT_REFUSALS]);
 /** Synchronous signing-time guard requiring that the deliverable check passed for the exact target hash in this call. */
 export function assertDeliverableChecked(checkedHash, expectedHash) {
@@ -138,9 +134,11 @@ export function transportOutcome(path, result = {}, { retained = true, recoverin
   }
   const failed = Object.hasOwn(result, 'error');
   const payment = path === '/dacs/v1/payments', proposal = path === '/dacs/v1/agreements/proposals', bundle = BUNDLE_PATHS.has(path);
-  const refusal = error instanceof SellerAgentError && NO_EFFECT_CODES.has(error.code);
+  const openCommitment = error instanceof OpenCommitmentError;
+  const refusal = !openCommitment && error instanceof SellerAgentError && NO_EFFECT_CODES.has(error.code);
   const rejected = refusal || ((proposal || answer?.code !== 'party_vet_non_pass') && (answer?.status === 'rejected' || answer?.disposition === 'rejected' || (payment && answer?.status === 'indeterminate')));
-  if (held !== undefined || (failed && !refusal) || (proposal && rejected && retained)) return { disposition: 'indeterminate', reason: String(held ?? error?.code ?? answer?.reason ?? 'operation_uncertain').slice(0, 240), status: 503, value: UNCERTAIN, settle: !recovering, retry: false, noEffect: false,
+  if (held !== undefined || (failed && !refusal) || (proposal && rejected && retained)) return { disposition: 'indeterminate', reason: String(held ?? error?.code ?? answer?.reason ?? 'operation_uncertain').slice(0, 240), status: 503,
+    value: openCommitment ? { ...UNCERTAIN, message: error.message } : UNCERTAIN, settle: !recovering, retry: false, noEffect: false,
     ...(failed || cause !== undefined ? { cause, causeCode: readFailureCode(cause) } : {}) };
   const noEffect = rejected && !resumed && !retained;
   const final = isFinalPaymentAnswer(answer);
@@ -1537,6 +1535,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           delete cleared.commitmentPublishAsked;
           persist(cleared, publicationProof);
           sessions.set(jobId, cleared);
+        } else if (session.commitmentPublishAsked) {
+          throw new OpenCommitmentError(commitmentRefusal.code, 'The commitment outcome is unknown. Request authenticated readback for the same job before paying.', commitmentRefusal.status);
         }
       }
       if (commitmentRefusal) throw commitmentRefusal;

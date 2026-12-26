@@ -86,3 +86,30 @@ test('a first commitment refused after the deadline is answered as a definite 40
     assert.deepEqual({ status: outcome.status, disposition: outcome.disposition, error: outcome.value.error }, { status: 409, disposition: 'no-effect', error: 'agreement_deadline_passed' }, path);
   }
 });
+
+test('a late commitment with unavailable readback keeps the attempt open for the same job', async (t) => {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare();
+  let asked = 0, reads = 0, outcome;
+  f.native.readRetained = async () => {
+    if (!asked) return provenUnsignedAbsence('no CREATE intent');
+    reads++;
+    throw new Error('TEST read unavailable');
+  };
+  f.native.publish = async (input) => {
+    asked++;
+    f.advance(untilDeadline(agreement) - 60_000);
+    input.authorizeSigning();
+    assert.fail('the margin excludes this signature');
+  };
+  const transport = { path: DACS_SELLER_HTTP_PATHS.commitments, check() {}, settle(value) { outcome = value; } };
+  await assert.rejects(agent.commit({ jobId: JOB }, { transport }), { code: 'agreement_deadline_passed' });
+  assert.equal(asked, 1);
+  assert.equal(reads, 1);
+  assert.equal(f.local.writes.length, 0);
+  assert.equal(agent.retainsCommitmentWork(JOB), true);
+  assert.equal(outcome.disposition, 'indeterminate');
+  assert.equal(outcome.status, 503);
+  assert.equal(outcome.noEffect, false);
+  assert.equal(outcome.value.error, 'operation_uncertain');
+  assert.match(outcome.value.message, /readback for the same job before paying/);
+});
