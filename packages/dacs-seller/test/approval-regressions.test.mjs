@@ -590,8 +590,8 @@ for(const [label,limits,expected] of [
  ['hourly DEM limit',{maxWritesPerHour:2,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-dem-limit']])
  test(`a commitment at the ${label} is deferred with operator_closing and approved once the hour clears`,async t=>{
   let currentNow=T0,prompts=0;
-  const f=await fixture(t,purchase);await spentWrites(f,1);
-  const commitment=requestFor({artifactKind:'FinalityCommitmentRecord',job:JOBS[1],nonce:2});
+  const f=await fixture(t,()=>({...unpaid(),prePaymentOpen:true})),first=requestFor({artifactKind:'FinalityCommitmentRecord'}),commitment=requestFor({artifactKind:'FinalityCommitmentRecord',job:JOBS[1],nonce:2});
+  assert.equal(await f.p.prepare(first),true);await f.p.settle(first,'spent');
   const p=createExactOperatorApproval({...f.settings,now:()=>currentNow,sellerApproval:{mode:'policy',...limits},
    policy:policyInputs(jobId=>jobId===JOBS[1]?{...unpaid(),jobId:JOBS[1],paymentObserved:false,paymentTxRef:null,prePaymentOpen:true}:purchase())});
   const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});

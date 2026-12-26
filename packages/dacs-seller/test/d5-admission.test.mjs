@@ -170,10 +170,13 @@ for(const change of [{jobId:JOBS[1]},{phase:'pay-dem'},{phaseIndex:-1},{listing:
  const rows=parsePolicyLedger(await readFile(evidencePath,'utf8')).rows;
  assert.equal(JSON.parse((await readFile(evidencePath,'utf8')).trim().split('\n').at(-1)).policyReason,'delivery-binding');assert.equal(rows.some(row=>row.signAuthorized),false);
 });
-test('L7 a sign-authorized preparation already holds budget against another context admission',async t=>{
+test('L7 a prepared payment holds paid capacity while context admission uses the before-payment limit',async t=>{
  const {p,evidencePath}=await policy(t,{resolvePurchase:purchase,limits:{maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}}),r=requestFor({artifactKind:'SettlementEvidence',phase:'pay-dem'});assert.equal(await p.prepare(r),true);
- const before=await readFile(evidencePath,'utf8'),a=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
- assert.equal(await a.reserve({jobId:JOBS[1],effect:'b'.repeat(64),writes:2,hold:'blocked'}),'hourly-write-limit');assert.equal(await readFile(evidencePath,'utf8'),before);
+ const a=createSellerContextAdmission({evidencePath,sellerApproval:{mode:'policy',maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'},now:()=>T0});
+ assert.equal(await a.reserve({jobId:JOBS[1],effect:'b'.repeat(64),writes:2,hold:'first'}),null);
+ const before=await readFile(evidencePath,'utf8'),rows=withContextHolds(parsePolicyLedger(before).rows);
+ assert.equal(heldPolicyBudget(rows,T0,'after').writes,1);
+ assert.equal(await a.reserve({jobId:JOBS[2],effect:'c'.repeat(64),writes:2,hold:'blocked'}),'hourly-write-limit');assert.equal(await readFile(evidencePath,'utf8'),before);
 });
 test('L8 context refusal ledger lines must retain their exact key and integer-time shape',()=>{
  const row={format:'dacs-node2-seller-context-admission/v1',event:'refused',jobId:JOBS[0],buyer,reason:'limit',recordedAt:T0};assert.equal(parsePolicyLedger(JSON.stringify(row)).rows.length,0);

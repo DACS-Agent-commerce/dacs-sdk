@@ -6,7 +6,7 @@ import { constants, open } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isCanonicalJobId } from '@kynesyslabs/dacs';
 import { publishFileExclusive, syncDirectory } from '../devnet-demo/durable-file.mjs';
-import { parsePolicyLedger } from '../devnet-demo/operator-approval.mjs';
+import { heldPolicyBudget, parsePolicyLedger, withContextHolds } from '../devnet-demo/operator-approval.mjs';
 import { SELLER_STATE_LOCK_FILE, sellerStateHolderState } from '../devnet-demo/seller-state-lock.mjs';
 import { OperationError } from '../operations.mjs';
 import { createPrivateDirectory, isPrivateDirectory } from '../private-directory.mjs';
@@ -98,21 +98,27 @@ async function readLedger(path) {
 // The held attempts not yet finished: open attempts and sign-authorized held reservations, one entry per attempt.
 async function heldSection(dataDirectory) {
   const read = await readLedger(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
-  if (read.state === 'missing') return okSection([]);
-  if (read.state !== 'ok') return read;
+  if (read.state === 'missing') return { held: okSection([]), hourly: null };
+  if (read.state !== 'ok') return { held: read, hourly: null };
   let rows;
-  try { ({ rows } = parsePolicyLedger(read.text)); } catch { return { state: 'unreadable', cause: 'seller_policy_ledger_unreadable' }; }
+  try { ({ rows } = parsePolicyLedger(read.text)); }
+  catch { return { held: { state: 'unreadable', cause: 'seller_policy_ledger_unreadable' }, hourly: null }; }
   const held = new Map();
   for (const row of rows) {
     if (row.held !== true || row.decision !== 'approved' || row.outcome !== null || (row.openAttempt === true && held.has(row.attemptId))) continue;
     held.set(row.attemptId, { attemptId: row.attemptId, approvalHash: row.approvalHash, jobId: row.jobId, artifactKind: row.artifactKind, totalOs: row.totalOs, recordedAt: row.recordedAt });
   }
-  return okSection([...held.values()]);
+  const ledger = withContextHolds(rows), at = Date.now();
+  const usage = phase => {
+    const { writes, totalOs } = heldPolicyBudget(ledger, at, phase);
+    return { writes, totalOs: totalOs.toString() };
+  };
+  return { held: okSection([...held.values()]), hourly: { before: usage('before'), after: usage('after') } };
 }
 
 async function list(dataDirectory, paths, stdout) {
-  const [host, asks, held] = await Promise.all([hostState(dataDirectory), asksSection(paths.pending), heldSection(dataDirectory)]);
-  stdout.write(`${JSON.stringify({ format: REPORT_FORMAT, host, complete: asks.state === 'ok' && held.state === 'ok', asks, held })}\n`);
+  const [host, asks, { held, hourly }] = await Promise.all([hostState(dataDirectory), asksSection(paths.pending), heldSection(dataDirectory)]);
+  stdout.write(`${JSON.stringify({ format: REPORT_FORMAT, host, complete: asks.state === 'ok' && held.state === 'ok', asks, held, hourly })}\n`);
 }
 
 // The one open ask `operand` (an approvalId or an approval hash) names, else a refusal.
@@ -160,10 +166,10 @@ async function requestAbort(dataDirectory, paths, jobId, stdout) {
 
 /**
  * Runs `approvals <operands>` over the canonical `dataDirectory`, writing one JSON line to `stdout`:
- * - `list` prints `{ format: 'dacs-seller-approvals/v1', host, complete, asks, held }`: `host` is the state lock's holder state
+ * - `list` prints `{ format: 'dacs-seller-approvals/v1', host, complete, asks, held, hourly }`: `host` is the state lock's holder state
  *   (`absent`, `held`, `exited`, `doubt`, or `incomplete`/`unreadable` for a lock it could not read); `asks` and `held` are each
  *   `{ state: 'ok', entries }`, `{ state: 'incomplete', cause: 'report_limit_exceeded' }` or `{ state: 'unreadable', cause }`, and
- *   `complete` is true only when both are `ok`;
+ *   `complete` is true only when both are `ok`. `hourly` shows writes and totalOs before and after payment, or null without a readable ledger.
  * - `approve|decline <approvalId|approvalHash>` publishes the decision of the one open ask it names and prints it, only while a
  *   running host holds the state lock;
  * - `abort <jobId>` publishes the request that the host compensate that job's context admission and prints `{ jobId, requested:

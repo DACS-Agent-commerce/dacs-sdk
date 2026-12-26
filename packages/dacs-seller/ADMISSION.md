@@ -112,14 +112,15 @@ unknown-job state reads insert no rows. Expired completed and no-effect nonces c
 effect answer remains durable. Pending and uncertain effects require reconciliation and cannot expire into permission to
 repeat work.
 
-Policy defaults are
-six writes per job, 24 writes and 1,200 DEM per hour, and 50 DEM per write. The 50 DEM
-is a ceiling on one write's whole debit, not the debit a write is expected to cost.
-A context start holds two writes at that ceiling, or 100 DEM. The default policy
-reserves three writes and 150 DEM for paid orders, so ten starts fit in an hour.
-A Vet that uses a held slot counts once against the full hourly limits.
-Unresolved writes count beyond the hour until completed. Configuration may lower or raise
-the PR-defined configurable limits; it cannot disable their validation.
+On the testnet the policy allows six writes per job and up to 50 DEM per write.
+Each rolling hour allows 24 writes and 1,200 DEM before payment and another
+24 writes and 1,200 DEM after payment by default. Ten new orders can occupy
+start places. Each start holds two writes at the fee cap, or 100 DEM. A Vet
+uses a held slot once. A spent commitment frees the start place while its
+writes still count. Unresolved writes count until completed, spent writes for
+an hour after completion, and released writes cease to count. An approval
+without an artifact kind counts in both phases. The seller README describes
+how each configured hourly ceiling applies.
 
 Every context request, a retry of an accepted presentation included, needs a canonical body scope job matching the authenticated envelope before hashing, journal access or admission. context-route-wire.test.mjs covers a payload job that is not canonical and a scope job that is not canonical, missing or another job's; d5-challenge-retention.test.mjs T21 and d5-limits-before-effects.test.mjs cover malformed job ids before any store, policy, Vet or readback call.
 

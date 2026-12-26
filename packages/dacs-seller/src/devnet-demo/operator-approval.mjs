@@ -38,21 +38,12 @@ function decisionWindow(clock,start,recordExpiry){
     return this.ended;
   }};
 }
-// Writes kept in the rolling hourly budget for one paid order's post-payment
-// writes: payment evidence, Deliverable and delivery evidence.
-const AFTER_PAYMENT_RESERVE_WRITES=3;
-// Policy-mode limits, all configurable. maxWriteTotalOs caps one write's
-// complete debit at 50 DEM, the wallet journals' per-write ceiling. It is a
-// ceiling, not the expected debit. Count the larger of the request's declared
-// debit and the confirmed sender removals.
-// The hourly limits are a budget across all jobs in a rolling hour: 24
-// policy-approved writes and 1,200 DEM, which is 24 writes at the 50 DEM cap.
-// When the hourly limit fits a full purchase (6 writes / 300 DEM at the cap),
-// pre-payment writes and context holds leave 3 writes (150 DEM at the cap) for
-// post-payment writes, so each context start holds two writes (100 DEM) and ten
-// starts fit before payment. Post-payment writes use the full hourly limit.
-// Outstanding attempts hold their full debit; completed attempts count for an
-// hour after completion.
+// Each payment phase has a rolling hour across all jobs. The fee cap covers
+// the larger of the declared debit and confirmed sender removals.
+const CONTEXT_START_PLACES=10;
+// Explicit hourly settings keep their admission ceilings before payment.
+// Remember the effective ceilings when the CLI passes validated settings to the policy.
+const beforeLimits=new WeakMap();
 export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const count=(value)=>Number.isSafeInteger(value)&&value>=0;
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
@@ -82,16 +73,22 @@ const notNow=(kind,reason)=>HOURLY_LIMITS.has(reason)||(paymentPhase(kind)==='af
 // its limits, each defaulting as above. purchaseSource is validated on its own
 // and is not part of the settings.
 export function sellerApprovalSettings(value){
-  if(value===undefined)return Object.freeze({mode:'policy',...SELLER_POLICY_DEFAULTS});
+  if(value===undefined)value={mode:'policy'};
+  if(beforeLimits.has(value))return value;
   if(value&&typeof value==='object'&&!Array.isArray(value)&&Object.hasOwn(value,'purchaseSource')){const{purchaseSource,...rest}=value;sellerPurchaseSource(purchaseSource);value=rest;}
   if(!value||typeof value!=='object'||Array.isArray(value)||!['manual','policy'].includes(value.mode)||(value.mode==='manual'&&!exact(value,['mode'])))throw new TypeError('sellerApproval must name exact manual or policy mode');
   if(value.mode==='manual')return Object.freeze({mode:'manual'});
   if(Object.keys(value).some(key=>key!=='mode'&&!Object.hasOwn(SELLER_POLICY_DEFAULTS,key)))throw new TypeError('sellerApproval policy accepts only maxWriteTotalOs, maxWritesPerHour and maxTotalOsPerHour');
-  const limits={...SELLER_POLICY_DEFAULTS,...value};
+  const limits={mode:'policy',...SELLER_POLICY_DEFAULTS,...value};
   if(typeof limits.maxWriteTotalOs!=='string'||!POSITIVE_OS.test(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxWriteTotalOs must be a positive canonical OS string');
   if(!Number.isSafeInteger(limits.maxWritesPerHour)||limits.maxWritesPerHour<1||limits.maxWritesPerHour>1000)throw new TypeError('sellerApproval.maxWritesPerHour must be an integer from 1 to 1000');
   if(typeof limits.maxTotalOsPerHour!=='string'||!POSITIVE_OS.test(limits.maxTotalOsPerHour)||BigInt(limits.maxTotalOsPerHour)<BigInt(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxTotalOsPerHour must be a positive canonical OS string of at least maxWriteTotalOs');
-  return Object.freeze({mode:'policy',...limits});
+  const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
+  beforeLimits.set(limits,{
+    maxWritesPerHour:Object.hasOwn(value,'maxWritesPerHour')&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
+    maxTotalOsPerHour:Object.hasOwn(value,'maxTotalOsPerHour')&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
+  });
+  return Object.freeze(limits);
 }
 
 // A held write is one attempt with one durable attemptId: its hold line (a
@@ -341,27 +338,24 @@ function contextHoldRows(ledger,converting=null){
   }
   return {rows,converted};
 }
-// The rows the policy limits count: `ledger` (parsed) plus each open context
-// hold's unconverted writes. budgetRefusal, context admission and the operator
-// health report all count these, so they cannot drift. Exported read-only for
-// the health report.
+// Include unconverted slots for admission, approval and the operator report.
 export function withContextHolds(ledger,converting=null){
   return contextHoldRows(ledger,converting).rows;
 }
 
-// The policy approvals both hourly limits hold at `at`: an approval without a
-// completion stays held (parsePolicyLedger lists an open held attempt as
-// one), a spent one for an hour after completion, a released one not at all.
-// Exported read-only for the operator health report.
-export function heldPolicyBudget(ledger,at){
-  const held=ledger.filter(row=>row.policy&&row.decision==='approved'&&row.outcome!=='released'&&(row.outcome===null||row.completedAt>at-SELLER_POLICY_WINDOW_MS));
+// Open approvals stay held, spent ones count for an hour, and released ones
+// leave immediately. A missing kind counts once in each phase.
+function hourlyRows(ledger,at,phase){
+  return ledger.filter(row=>row.policy&&row.decision==='approved'&&row.outcome!=='released'
+    &&(row.outcome===null||row.completedAt>at-SELLER_POLICY_WINDOW_MS)
+    &&(phase===undefined||(row.contextSlot?phase==='before':!row.artifactKind||paymentPhase(row.artifactKind)===phase)));
+}
+export function heldPolicyBudget(ledger,at,phase){
+  const held=hourlyRows(ledger,at,phase);
   return {writes:held.length,totalOs:held.reduce((sum,row)=>sum+BigInt(row.totalOs),0n)};
 }
 
-// Whether `writes` more writes of jobId, `totalOs` in total, fit the limits on
-// a parsed ledger snapshot: null when they do, else the limit they exceed
-// ('job-write-limit', 'hourly-write-limit' or 'hourly-dem-limit'). waived: the
-// one limit a manual yes waives; every other limit is still checked.
+// A manual yes waives one limit. All other job and phase limits apply.
 function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,waived=null}){
   const{rows:ledger,attempts}=snapshot;
   // A released attempt counts towards neither limit, nor does the operator's answer to a retained waiver, the manual
@@ -374,15 +368,19 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   const manualLines=new Set(live.filter(row=>!row.policy&&!row.attemptId).map(row=>row.approvalHash));
   const jobRows=live.filter(row=>row.jobId===jobId&&!(row.held&&!row.attemptId&&manualLines.has(row.approvalHash)));
   if(waived!=='job-write-limit'&&jobRows.filter(row=>!row.attemptId).length+new Set(jobRows.map(row=>row.attemptId).filter(Boolean)).size+writes>SELLER_POLICY_MAX_WRITES)return 'job-write-limit';
-  // Old approvals lack completion proof and remain held, as do unknown outcomes.
-  const recent=heldPolicyBudget(live,at);
-  // A Vet replacing a counted slot uses the full limits, including its actual debit.
-  const reserve=!converted&&(converting===null||paymentPhase(converting.artifactKind)==='before');
-  const reserveWrites=reserve&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?AFTER_PAYMENT_RESERVE_WRITES:0;
-  const reserveOs=reserve&&BigInt(limits.maxTotalOsPerHour)>=BigInt(limits.maxWriteTotalOs)*BigInt(SELLER_POLICY_MAX_WRITES)
-    ?BigInt(limits.maxWriteTotalOs)*BigInt(AFTER_PAYMENT_RESERVE_WRITES):0n;
-  if(waived!=='hourly-write-limit'&&recent.writes+writes>limits.maxWritesPerHour-reserveWrites)return 'hourly-write-limit';
-  if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(limits.maxTotalOsPerHour)-reserveOs)return 'hourly-dem-limit';
+  const phase=converting===null?'before':paymentPhase(converting.artifactKind);
+  const recent=heldPolicyBudget(live,at,phase);
+  // A converted Vet replaces a counted slot at its actual debit.
+  const {maxWritesPerHour,maxTotalOsPerHour}=phase==='before'&&!converted?beforeLimits.get(limits):limits;
+  if(waived!=='hourly-write-limit'&&recent.writes+writes>maxWritesPerHour)return 'hourly-write-limit';
+  if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(maxTotalOsPerHour))return 'hourly-dem-limit';
+  if(converting===null&&writes===2){
+    // A spent commitment frees a start place. All writes still count, including any outstanding slots.
+    const before=hourlyRows(live,at,'before');
+    const committed=new Set(before.filter(row=>row.artifactKind==='FinalityCommitmentRecord'&&row.outcome==='spent').map(row=>row.jobId));
+    const starts=new Set(before.filter(row=>row.contextSlot||(row.artifactKind==='CompositeVerificationRecord'&&!committed.has(row.jobId))).map(row=>row.jobId));
+    if(starts.size>=CONTEXT_START_PLACES)return 'hourly-write-limit';
+  }
   return null;
 }
 
@@ -1265,12 +1263,9 @@ function freezeRequest(value){
   }
 }
 
-// Admission of a context step's Vet writes to the policy budgets, on the same
-// evidence file as the approvals. No production code calls it yet.
-// reserve: in policy mode, under the policy lock, all of the step's writes at
-// the write fee cap must fit the job and hourly limits together with every
-// outstanding reservation; then one synced hold line reserves them, tied to
-// the context effect. Each Vet write that starts on a later ledger line
+// Under the policy lock, a context step reserves all its Vet writes at the
+// fee cap against the job and before-payment limits in one synced hold line.
+// Each Vet write that starts on a later ledger line
 // converts one held write (contextHoldRows), so the step's second write is
 // never refused for a budget its first one used, and a write that started
 // before the hold never uses the hold's capacity. Manual mode reserves
