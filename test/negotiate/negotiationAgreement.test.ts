@@ -13,7 +13,7 @@ import { GENERATED_AT_SKEW_MS } from "../../src/negotiate/rfqAgreement.js";
 import { agreementOf, agreementPacketOf, approvalOf } from "../support/negotiationApproval.js";
 import { agreedTalk, answer, packetOf, proposalOf, start, status, talk, type Side } from "../support/negotiationConnection.js";
 import {
-  JOB_ID, NOTHING_HAPPENED, NOW,
+  JOB_ID, NOW,
   agreementSigner, buyer, openInput, proposal, seller,
 } from "../support/negotiationTalk.js";
 
@@ -171,7 +171,7 @@ describe("the seller's signature on the Agreement", () => {
       expect(await theirs.client.receive(packet)).toEqual({
         status: "indeterminate",
         code: "negotiation.seller_deciding",
-        sentence: `The seller hasn't decided yet. ${NOTHING_HAPPENED}`,
+        sentence: "The seller hasn't decided yet.",
         reason: "the Agreement waits for the seller's own approval",
         record: kept,
       });

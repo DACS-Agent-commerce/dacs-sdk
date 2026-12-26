@@ -16,7 +16,7 @@ import {
   type NegotiationSeed,
 } from "../../src/negotiate/index.js";
 import {
-  BUYER_NONCE, JOB_ID, NOTHING_HAPPENED, NOW, SELLER_NONCE,
+  BUYER_NONCE, JOB_ID, NOW, SELLER_NONCE,
   agreementSigner, buyer, listing, openInput, party, seller, vetted,
 } from "../support/negotiationTalk.js";
 
@@ -95,7 +95,7 @@ describe("opening a negotiation", () => {
     await expect(open(parameters)).resolves.toEqual({
       decision: "fail",
       code: "negotiation.talk_limits",
-      sentence: `This Listing uses a number of turns, a time limit or a channel this app doesn't support. ${NOTHING_HAPPENED}`,
+      sentence: "This Listing uses a number of turns, a time limit or a channel this app doesn't support.",
       reason: "negotiation refused: negotiation.talk_limits",
     });
     await expect(client().open(openInput(listing(parameters)))).resolves.toMatchObject({
@@ -150,7 +150,7 @@ describe("opening a negotiation", () => {
     expect(again).toMatchObject({
       status: "conflict",
       code: "negotiation.talk_exists",
-      sentence: `This purchase already has a negotiation. Start a new purchase to negotiate again. ${NOTHING_HAPPENED}`,
+      sentence: "This purchase already has a negotiation. Start a new purchase to negotiate again.",
     });
     expect(await store.load("buyer", JOB_ID)).toEqual({ status: "ok", record: first.record });
   });

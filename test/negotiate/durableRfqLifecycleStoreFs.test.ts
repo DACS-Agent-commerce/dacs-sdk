@@ -587,7 +587,7 @@ describe("keyed durable RFQ filesystem store", () => {
     ).resolves.toEqual({
       status: "indeterminate",
       code: "negotiation.not_saved",
-      sentence: "The negotiation couldn't be saved, so the message wasn't accepted. Nothing was bought or paid.",
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted.",
       reason: "RFQ filesystem create failed",
     });
     await expect(readFile(path, "utf8")).resolves.toBe(JSON.stringify(owner));

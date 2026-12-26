@@ -34,7 +34,6 @@ const members: Members = [buyer.member, seller.member];
 
 const CHANNEL = "39564c14195aa7a696fd18b95ab899589fa1a52d919ec76dc07f0001b315fc95";
 const OTHER_CHANNEL = "0".repeat(64);
-const NOTHING_HAPPENED = "Nothing was bought or paid.";
 
 const outer = (sequence: number, sender = buyer.claim): Json => ({
   canonicalChannelMessageVersion: "1",
@@ -447,6 +446,6 @@ describe("what the user reads", () => {
     ["type", "error", "The other side sent a kind of message this app doesn't support.", NEIGHBOURS[10]![2]],
     ["body", "error", "The other side sent an offer or answer with contents this app doesn't accept.", () => read(signed(offer("9.0")))],
   ])("message_%s is %s with its own sentence", (code, decision, sentence, run) => {
-    expect(run()).toEqual({ decision, code: `negotiation.message_${code}`, sentence: `${sentence} ${NOTHING_HAPPENED}` });
+    expect(run()).toEqual({ decision, code: `negotiation.message_${code}`, sentence });
   });
 });

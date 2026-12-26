@@ -245,7 +245,7 @@ describe("durable two-agent RFQ lifecycle", () => {
     await expect(client.open(openInput())).resolves.toEqual({
       status: "indeterminate",
       code: "negotiation.not_saved",
-      sentence: "The negotiation couldn't be saved, so the message wasn't accepted. Nothing was bought or paid.",
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted.",
       reason: "RFQ lifecycle store create failed",
     });
     await expect(

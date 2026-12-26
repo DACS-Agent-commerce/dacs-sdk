@@ -331,7 +331,7 @@ describe("two sides with saved records", () => {
     await expect(sides.seller.client.receive(packet)).resolves.toEqual({
       status: "indeterminate",
       code: "negotiation.not_saved",
-      sentence: `The negotiation couldn't be saved, so the message wasn't accepted. ${NOTHING_HAPPENED}`,
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted.",
       reason: "no space left",
     });
     expect(await sides.seller.record()).toEqual(before);
@@ -344,7 +344,7 @@ describe("two sides with saved records", () => {
     await expect(ours.client.sendAccept("01KD9Q0V3M0000000000000002")).resolves.toMatchObject({
       status: "rejected",
       code: "negotiation.talk_unknown",
-      sentence: `This negotiation wasn't found here. ${NOTHING_HAPPENED}`,
+      sentence: "This negotiation wasn't found here.",
     });
   });
 });

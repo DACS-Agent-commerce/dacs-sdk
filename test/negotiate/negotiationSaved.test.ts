@@ -419,7 +419,7 @@ describe("packet size on receipt", () => {
         expect(copy).not.toHaveBeenCalled();
         expect(result).toMatchObject({
           status: "rejected", code: "negotiation.message_too_large",
-          sentence: `The other side sent a message that is too long. It was ignored. ${NOTHING_HAPPENED}`,
+          sentence: "The other side sent a message that is too long. It was ignored.",
         });
       }
     } finally {

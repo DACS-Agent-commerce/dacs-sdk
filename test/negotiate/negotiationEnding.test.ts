@@ -8,13 +8,13 @@ import {
 import { endingClass } from "../../src/negotiate/durableRfqLifecycle.js";
 import { approvalOf } from "../support/negotiationApproval.js";
 import { answer, packetOf, status, talk, type Side } from "../support/negotiationConnection.js";
-import { JOB_ID, NOTHING_HAPPENED, NOW, buyer, listing, openInput, proposal, seller } from "../support/negotiationTalk.js";
+import { JOB_ID, NOW, buyer, listing, openInput, proposal, seller } from "../support/negotiationTalk.js";
 
 const MINUTE = 60_000;
 /** The talk's 900 seconds from the accept, and the 30 seconds of the buyer's last read. */
 const LIMIT = NOW + 930_000;
-const REFUSED = "The transport reported that delivery was refused. Nothing was bought or paid.";
-const NO_ANSWER = `No answer in time. ${NOTHING_HAPPENED}`;
+const REFUSED = "The transport reported that delivery was refused.";
+const NO_ANSWER = "No answer in time.";
 
 describe("a buyer who has signed the Agreement", () => {
   /** Without a way, no packet of the buyer reaches the seller. "kept" is confirmed and never answered. */
@@ -105,7 +105,7 @@ describe("a buyer who has signed the Agreement", () => {
   test("asks again while the seller decides, and gets the seller's yes", async () => {
     const opened = await signed("answered");
     const { buyer: ours, started, now } = opened;
-    expect(started).toMatchObject({ status: "indeterminate", reason: "The transport could not confirm delivery. Nothing was bought or paid." });
+    expect(started).toMatchObject({ status: "indeterminate", reason: "The transport could not confirm delivery." });
     opened.clock(NOW + 14 * MINUTE);
     expect((await ours.client.resumeOutbox(JOB_ID)).status).toBe("indeterminate");
     expect((await ours.record()).failure).toBeUndefined();
@@ -123,7 +123,7 @@ describe("a buyer who has signed the Agreement", () => {
   test("keeps local delivery sentences through reconciliation and restart", async () => {
     const opened = await signed("none");
     const { buyer: ours, started, now } = opened;
-    const pending = `The transport could not confirm delivery. ${NOTHING_HAPPENED}`;
+    const pending = "The transport could not confirm delivery.";
     expect(started).toMatchObject({ status: "indeterminate", reason: pending });
     expect((await ours.record()).outbox.at(-1)?.reason).toBe(pending);
     now.way = "refused";
