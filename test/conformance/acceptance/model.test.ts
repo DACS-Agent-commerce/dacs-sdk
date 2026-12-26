@@ -310,30 +310,84 @@ describe("acceptance model", () => {
       { ...at("= prepared", "= start", "= buyer known", "the seller reads the credentials", "the seller saves the reading"), other: "read" });
   });
 
-  it("keeps at most one payment and one saved reading after a stop at any step of a good purchase", () => {
-    const whole = spread(parts, ["= whole"]);
-    for (const [i, line] of whole.entries()) {
-      let { state } = play([...whole.slice(0, i + 1), "1 stops", "1 starts again"]);
-      const goOn = (step: string): boolean => {
-        try {
-          state = play([step], state).state;
-          return true;
-        } catch {
-          return false;
-        }
-      };
-      if (line === "1 reads the credentials") {
-        goOn("1 reads the credentials");
-        whole.slice(i + 1).every(goOn);
-      } else {
-        whole.slice(i + 1).every(goOn);
+  it("checks the own list again after restarting a prepared purchase", () => {
+    const { state, seen } = play(spread(parts, [
+      "= prepared", "1 stops", "the buyer's own list cannot be read", "1 starts again",
+      "no: show Start", "no: close", "the seller is on the own list again", "= no second prepare",
+      "= start", "= checks", "= agree", "= all of Pay",
+    ]));
+    expect([end(state), state.calls, state.payments, tally(seen, "prompt", "buyer")]).toEqual(["bought", 1, 1, 6]);
+  });
+
+  it.each([
+    { saved: false, calls: 2 },
+    { saved: true, calls: 1 },
+  ])("lets the second process finish a reading after restart with saved = $saved", ({ saved, calls }) => {
+    const { state, seen } = play(spread(parts, [
+      "= prepared", "= start", "= seller passes", "= seller known", "1 reads the credentials",
+      ...(saved ? ["1 saves the reading"] : []), "= restart", "no: 1 saves the reading", "no: close",
+      ...(saved ? [] : ["2 reads the credentials", "no: 1 reads the credentials", "2 saves the reading"]),
+      "= no second read", "2 finds: pass", "no: 1 finds: pass", "no: 2 finds: pass",
+      "ask the wallet to sign the check", "the wallet answers", "write the buyer's check",
+      "the buyer's check is proven", "= agree", "= all of Pay",
+    ]));
+    expect([end(state), state.reading, state.calls, state.payments]).toEqual(["bought", "saved", calls, 1]);
+    const events = ["credential call", "credential question", "vet record"] as const;
+    expect(events.map((event) => tally(seen, event, "buyer"))).toEqual([calls, 0, 1]);
+  });
+
+  it("closes an interrupted check when the seller's answer was not saved", () => {
+    const { state, seen } = play(spread(parts, [
+      "= prepared", "= start", "= seller passes", "= seller known", "= restart",
+      "no: the seller answers to 1", "no: the seller answers to 2", "= no second read", "close",
+    ]));
+    expect([end(state), state.why, state.calls, state.payments]).toEqual(["closed", "the check was interrupted", 0, 0]);
+    expect(tally(seen, "vet record", "buyer")).toBe(0);
+  });
+
+  it("holds the hand-out across restart without a wallet request from either process", () => {
+    const { state, seen } = play(spread(parts, [
+      "1 hands the payment out", "= restart", "= no second payment", "no: 2 asks the wallet to pay",
+      "no: the wallet signs and sends the payment", "2 reads the payment back",
+    ]), at("= to Pay", "= approve Pay"));
+    expect([end(state), state.calls, state.payments, seen]).toEqual(["held", 1, 0, []]);
+  });
+
+  it("looks up each pending write after restart without sending it again", () => {
+    for (const [write, restart, proof] of [
+      ["write the seller's check", ["the seller stops", "the seller starts again"], "the seller's check is proven"],
+      ["write the buyer's check", ["= restart"], "the buyer's check is proven"],
+      ["write the Agreement", ["= restart"], "the Agreement is proven"],
+    ] as const) {
+      const whole = spread(parts, ["= whole"]);
+      const atWrite = whole.indexOf(write);
+      const { state, seen } = play([
+        ...whole.slice(0, atWrite + 1), ...spread(parts, restart), "no: " + write, proof, "no: " + proof,
+        ...whole.slice(atWrite + 2),
+      ]);
+      expect([end(state), state.calls, state.payments], write).toEqual(["bought", 1, 1]);
+      for (const event of ["write", "committed write"] as const) {
+        expect([tally(seen, event, "buyer"), tally(seen, event, "seller")], write).toEqual([2, 1]);
       }
-      if (end(state) === "open") goOn("close");
-      const want = line === "the seller answers to 1" ? ["closed", 0, 0]
-        : line === "1 reads the credentials" ? ["bought", 2, 1]
-          : line === "1 hands the payment out" ? ["held", 1, 0]
-            : ["bought", 1, 1];
-      expect([end(state), state.calls, state.payments], line).toEqual(want);
+    }
+  });
+
+  it("resumes each step of a direct or delegated purchase with the expected calls and payments", () => {
+    for (const course of jobsOf("first-purchase-one-node")[0]!.courses) {
+      const whole = spread(parts, course);
+      for (const [i, line] of whole.entries()) {
+        const interrupted = line === "the seller answers to 1";
+        const reading = line === "1 reads the credentials";
+        const held = line === "1 hands the payment out";
+        const later = whole.slice(i + 1);
+        const resume = interrupted ? ["no: 1 reads the credentials", "close"]
+          : held ? ["no: 1 asks the wallet to pay", "no: close"]
+            : reading ? [line, ...later] : later;
+        const { state, seen } = play([...whole.slice(0, i + 1), "1 stops", "1 starts again", ...resume]);
+        const want = interrupted ? ["closed", 0, 0] : held ? ["held", 1, 0] : ["bought", reading ? 2 : 1, 1];
+        expect([end(state), state.calls, state.payments], line).toEqual(want);
+        expect([end(state), tally(seen, "credential call", "buyer"), tally(seen, "payment", "buyer")], line).toEqual(want);
+      }
     }
   });
 
