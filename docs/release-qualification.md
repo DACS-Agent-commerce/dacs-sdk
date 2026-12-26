@@ -5,7 +5,8 @@ the qualification scripts write.
 
 ## The evidence directory
 
-- Use one evidence directory per release candidate.
+- Use a separate evidence directory for each release candidate and each purchase. Keep the same
+  directory for every attempt at that purchase, including readbacks.
 - The scripts create `index/` and `manifests/` inside it. `index/` holds one small file per result id. It
   records which content hash that id was qualified with.
 - Never edit a result or an index entry in place. A result whose content changed under an existing id is
@@ -326,22 +327,25 @@ What the fixture run does not show:
   signatures of one wallet, each write within the fee ceiling. `manual` prints every request and accepts it only when the operator
   types its `requestSha256`. In policy mode nobody reviews the purchase ID. The producer compares the result's `jobId`
   with the ID in the automatically accepted Agreement creation request.
-- If an Agreement creation was approved but never sent, qualification needs a new purchase. A second approval
-  for the same `jobId` is refused because the records cannot distinguish an unused approval from two creations.
+- If an Agreement creation was approved but never sent, qualification needs a new purchase in a new evidence
+  directory. Preserve the original directory. A second creation approval is refused even for the same `jobId`
+  because the records cannot distinguish an unused approval from two creations.
 - Keep `<evidence>/approvals/<run-id>/decision-1.json` and all following numbered decisions for each run, together
   with the records under `<evidence>/runs/<run-id>/`. The producer reads the canonical files in sequence, up to 24
   decisions per run. Use the same evidence directory and purchase store throughout a retry.
-- The producer requires exactly one accepted Agreement creation across the purchase. It checks up to 256 run
+- The producer requires exactly one accepted Agreement creation and one accepted payment across the purchase.
+  A second payment approval is refused even if the digests match. The producer checks up to 256 run
   entries, the source commit, five archives, nine graphs, plugin revisions,
   node record and evidence digests, wallet address and all recorded seller, origin, driver and purchase fields.
   A failed run may have null fields. If the run stopped before writing a result, keep its
   `empty-directory-install.json` with the matching run ID and frozen bindings. A refusal with a reason counts
   as no approval in an earlier run. A refusal in the passing run stops production.
-- Before payment approval a run may have no decisions and no paid writes, for example during a commitment wait.
-  After approval the client may fail again while the payment is unresolved. The passing readback must report
-  both writes. Each recorded digest must match it. Once reported, both writes must appear on each readback
-  without decisions. The records contain no store path or count of requests.
-- Each payment approval needs a separate matching pair of recorded digests if more than one approval appears.
+- An earlier attempt can report neither paid write, even after payment approval or a complete readback.
+  A fee readback can report both writes first. The passing run must report both digests. A partial pair
+  or a differing digest is refused. The records contain no store path or count of requests.
+- Only the passing run and strictly earlier timestamped runs can supply decisions. The producer checks
+  up to 257 entries under `approvals/` and refuses any other populated folder by name. The runner creates
+  a run's approvals folder on the first request, so a run without requests can have no folder.
   A history error identifies the run and the missing or conflicting evidence. Keep the original records intact.
 - When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
   record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
