@@ -10,7 +10,7 @@ import { isTp1AuthorityLabel } from '../dacs/tp1-authority-label.mjs';
 import { assertPurchaseActionsAdmitted } from '../dacs/action-admission.mjs';
 import { authorityLabel, isTp1AuthorityToken, registerTp1Token, tp1AdmissionOf } from '../dacs/tp1-authority-token.mjs';
 import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, notAdmittedError, purchaseActionsAdmitted } from '../public-admission.mjs';
-import { approvalDate } from '../dacs/protocol-purchases.mjs';
+import { approvalDate } from '../dacs/approval-answer.mjs';
 import { assertNotStoppedNow } from './approval-hold.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 import { claimForAddress, normalizeDemosAddress } from '../signatures.mjs';

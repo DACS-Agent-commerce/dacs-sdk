@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
+import { NOT_AUTHORIZED, approvalDate } from './approval-answer.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
 import { CLOSE_REQUIRED, decideWalletRelease, findIssuedNativeTransfer, observeTransferReadOnly, payerWriteUnread, paymentToClose, readIssuedArtifacts, readIssuedWallet } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
@@ -490,7 +491,6 @@ const digestString = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const amountOs = value => typeof value === 'string' && OS_INTEGER.test(value);
 const validPair = pair => isRecord(pair?.payload) && nonempty(pair.signature);
-const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 const approvalError = (code, cause) => new OperationError(code, NOT_AUTHORIZED, undefined, { cause });
 // The approval check's refusal `error` as the buyer reads it: of a paid purchase it says that it is paid and why it is held.
 const approvalRefusal = ({ status }, error) => (status === 'settled_verified' && error?.message === NOT_AUTHORIZED
@@ -507,13 +507,6 @@ function readApproval(read, id, fields) {
   if (exactKeys(answer, ['current', 'code']) && answer.current === false && CLOSED_APPROVAL.has(answer.code)) throw approvalError(answer.code);
   if (!exactKeys(answer, fields) || answer.current !== true) throw unreadable(answer);
   return answer;
-}
-
-/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
-export function approvalDate(value) {
-  const ms = Date.parse(value);
-  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) throw unreadable(value);
-  return ms;
 }
 
 /**
