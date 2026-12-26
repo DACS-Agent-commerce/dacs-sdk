@@ -113,3 +113,33 @@ test('a buyer whose seller answered the commitment with no result asks again and
   assertAskedAgain(b, p, COMMITMENTS, { resent: true });
   assert.equal(b.native.createsAt(finalityCommitmentAddress(p.jobId)), 1, 'one commitment was written');
 });
+
+test('a paid buyer can explicitly resume one pending payment from signed Agreement state', async (t) => {
+  const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
+  b.approval.script.push('refuse');
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const [[requestId, report]] = entriesOn(b, p), scope = await b.withheldScope(p.jobId);
+  assert.deepEqual([sellerAnswers(b, PAYMENTS), report.stage, protocolOf(b, p).sellerSuspension], [['503 operation_uncertain'], 'pending', undefined]);
+  const view = () => protocolView(b.stored(p.id), { now: b.now });
+  assert.equal(view().resumeSuspensionId, requestId);
+  const state = DACS_SELLER_HTTP_PATHS.state, reads = b.commandSends(state).length;
+  const act = (resumeSuspensionId) => p.call('protocolRecheck', { resumeSuspensionId });
+  await act('unrelated');
+  assert.deepEqual([b.commandSends(state).length, paymentHeaders(b).length], [reads, 1]);
+  b.gate(state, 'unsigned-refusal');
+  await assert.rejects(act(requestId), { code: 'seller_command_answer_invalid' });
+  assert.deepEqual([view().resumeSuspensionId, paymentHeaders(b).length], [requestId, 1]);
+  await act(requestId);
+  const [, [resumeId, resumed]] = entriesOn(b, p);
+  assert.notEqual(resumeId, requestId);
+  assert.deepEqual([resumed.resumeOf, resumed.explicitResumeScope, savedCommandBody(resumed).body], [requestId, scope, savedCommandBody(report).body]);
+  assert.equal(b.commandSends(state).length, reads + 2);
+  assert.equal(view().resumeSuspensionId, undefined);
+  await b.restart();
+  await act(requestId);
+  assert.equal(paymentHeaders(b).length, 2);
+  assert.equal(paymentHeaders(b).filter((h) => h['x-dacs-explicit-resume-scope']).length, 1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+});

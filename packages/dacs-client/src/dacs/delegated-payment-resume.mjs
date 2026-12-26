@@ -1,9 +1,7 @@
-// The buyer's side of a delegated payment the seller withheld before broadcast (protocol-purchases.mjs, the delegated command
-// adapter). The seller answers the payment command with a signed 503 `seller_stopped` whose cause is `explicit_resume_required`;
-// the buyer keeps that answer on the payment's handoff entry and suspends the purchase. Each explicit buyer act naming the
-// suspension sends one resume entry: a new payment command with the same inner body and the seller's retained-CREATE scope.
-// Its entry keeps `resumeOf` (the withheld entry's request ID), `explicitResumeScope`, `resumeSuspension` (the suspension the act
-// cleared), `retryOf` after a resume the seller refused before broadcast, and while an act sends it, `inFlight: {act, until}`.
+// A delegated payment can resume from a signed refusal or a signed state hint for a pending report.
+// Each explicit buyer act admits at most one payment command with the original payload and retained-CREATE scope.
+// Its entry keeps `resumeOf` (the payment request ID), `explicitResumeScope`, `resumeSuspension` (the suspension to
+// restore), `retryOf` after a refusal before broadcast, and while an act sends it, `inFlight: {act, until}`.
 // The resume entries of one withheld entry form a chain; its head is the one no other entry names in `retryOf`.
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -16,9 +14,12 @@ import { EXPLICIT_RESUME_REQUIRED } from './seller-http.mjs';
 const OUTCOME_READ_TIMEOUT_MS = 10000;
 const PAYMENTS = DACS_SELLER_HTTP_PATHS.payments;
 
-/** The payment handoff entry `[requestId, entry]` whose saved answer is the seller's withheld-payment refusal, or undefined. */
-export const withheldEntry = (p) => (p?.sessionBegin && p.delegatedCommandHandoffs
-  ? routeEntries(p, PAYMENTS).find(([, entry]) => !entry.resumeOf && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) : undefined);
+/** The original payment named by a signed refusal or by a resume admitted from signed state. */
+export function withheldEntry(p) {
+  if (!p?.sessionBegin || !p.delegatedCommandHandoffs) return;
+  const entries = routeEntries(p, PAYMENTS), resumed = new Set(entries.map(([, entry]) => entry.resumeOf));
+  return entries.find(([id, entry]) => !entry.resumeOf && (entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED || resumed.has(id)));
+}
 
 /** The head `[requestId, entry]` of the resume chain of protocol state `p`'s withheld payment, or undefined when it has none. */
 export function resumeHead(p) {
