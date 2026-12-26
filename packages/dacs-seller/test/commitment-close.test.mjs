@@ -318,6 +318,19 @@ test('readback proving a different transaction used the number ends the close wi
   assert.equal(s.node.calls.length, calls);
 });
 
+test('the withheld list omits a closed commitment while proof is pending', async () => {
+  const { withheldCreatesOf } = await import('../src/devnet-demo/retained-resume.mjs');
+  const s = shop(), { tx, hash, intent } = s.first;
+  const { jobId } = intent.input.artifact;
+  const anchor = { pins, owner: address, journal: { entries: async () => [...s.artifacts] },
+    createBinding: () => ({ jobId }), retainedHash: async () => hash, publicProjection: async () => tx,
+    projectionAuthentic: () => true, withheldReopen: { eligibility: async () => ({ status: 'never-transmitted' }) } };
+  assert.equal((await withheldCreatesOf(anchor, { jobId })).length, 1);
+  await s.open()();
+  assert.equal(s.held().state, 'held');
+  assert.deepEqual(await withheldCreatesOf(anchor, { jobId }), []);
+});
+
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
   const s = shop(5, true), sweep = s.open();
   await sweep();

@@ -300,13 +300,13 @@ export async function retainedApprovalIncluded(anchor, request) {
   return includedProof({ writeProof: await anchor.observeSource(hash, projection) }, hash) !== undefined;
 }
 
-/** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's unverified retained CREATEs (by their
+/** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's open, unverified retained CREATEs (by their
  * signed binding) with one authenticated projection and a 'never-transmitted' history, each frozen `{ logicalAddress, artifactKind,
  * operationId, lane, hash }`. No lock, no write; rejects with the journal's or the eligibility read's own error. */
 export async function withheldCreatesOf(anchor, { jobId }) {
   const found = [];
   for (const [key, row] of await anchor.journal.entries()) {
-    if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
+    if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || row?.commitmentClose || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
     const hash = await anchor.retainedHash(row.input, row), projection = hash ? await anchor.publicProjection(hash) : null;
     if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) continue;
     const scope = { operationId: operationOf(key, row.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
