@@ -793,7 +793,7 @@ test('a commit error after sending is saved leaves the CREATE readback only, and
 });
 
 test('an approval or authorization refusal during a stop writes withheld', async (t) => {
-  for (const code of ['user_rejected', 'wallet_not_authorized', 'approval_required', 'approval_refused']) {
+  for (const code of ['user_rejected', 'wallet_not_authorized', 'approval_required', 'approval_refused', 'approval_mismatch', 'context_authorization_required', 'session_scope_refused']) {
     const w = approvingWallet(t), input = w.input(), stop = new AbortController();
     const journal = w.open({
       approvalSignal: stop.signal,
@@ -803,7 +803,11 @@ test('an approval or authorization refusal during a stop writes withheld', async
       },
     });
     t.after(() => journal.close());
-    await assert.rejects(delegated(journal, input), { code: 'operator_closing', cause: { code } });
+    await assert.rejects(delegated(journal, input), (error) => {
+      assert.equal(error?.code, 'operator_closing');
+      assert.equal(error?.cause?.code, code);
+      return true;
+    });
     assert.equal(w.marker(input.logicalAddress).disposition, 'withheld');
     assert.equal(journal.withheldMarkerOf(input), 'withheld');
     assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
