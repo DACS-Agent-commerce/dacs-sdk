@@ -114,7 +114,8 @@ test('a paid buyer whose seller cannot read the finished order\'s commitment aga
   while (b.relayed(PAYMENTS).length === 0) await new Promise((resolve) => { setTimeout(resolve, 25); });
   assert.equal(restoreNode(), true, 'the chosen read failed');
   assert.deepEqual(sellerAnswers(b, PAYMENTS), ['200 held'], 'the seller signed that the payment is in progress');
-  b.advanceBoth(PAST_THE_LEASE_MS);
+  // The lease ends on the clock both sides read, while the call's own time to wait for its answer has not run out.
+  b.native.setClock(b.now() + PAST_THE_LEASE_MS);
   await report;
   assertReceiptHeld(b, p);
   assertAskedAgain(b, p, PAYMENTS, { resent: true });
