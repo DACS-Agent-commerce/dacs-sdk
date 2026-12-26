@@ -2,6 +2,7 @@ import { withCommitmentOnSignature } from './helpers/signature-commitment-host.m
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readHeldWrite } from '../src/cli/held-write-report.mjs';
+import { commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
 import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { deliverableAddress } from '../src/dacs/purchase-protocol.mjs';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
@@ -104,6 +105,13 @@ for (const outcome of ['delivery', 'restart', 'late']) {
         const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress, artifactKind });
         assert.equal(read.status, 'present');
         assert.ok(read.receipt.blockRef.timestamp > deadline);
+        r.node.head = closing + 17;
+        await sweepCommitments(artifacts);
+        const retained = await artifacts.get(commitmentKey(kept.content));
+        assert.equal(retained.stage, 'verified');
+        assert.equal(retained.commitmentClose.hash, kept.hash);
+        assert.notEqual(retained.commitmentClose.proven, true);
+        assert.deepEqual(retained.receipt, read.receipt);
         const retry = await r.commit(first);
         assert.equal(retry.body.error, 'operation_uncertain');
         assert.equal(r.confirms(first).length, confirms);
