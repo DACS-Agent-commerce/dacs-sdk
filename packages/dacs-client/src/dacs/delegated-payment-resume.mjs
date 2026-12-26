@@ -1,7 +1,7 @@
 // A delegated payment can resume from a signed refusal or a signed state hint for a pending report.
 // Each explicit buyer act admits at most one payment command with the original payload and retained-CREATE scope.
 // Its entry keeps `resumeOf` (the payment request ID), `explicitResumeScope`, `resumeSuspension` (the suspension to
-// restore), `retryOf` after a refusal before broadcast, and while an act sends it, `inFlight: {act, until}`.
+// restore), `retryOf` on each linked request, and while an act sends it, `inFlight: {act, until}`.
 // The resume entries of one withheld entry form a chain; its head is the one no other entry names in `retryOf`.
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -34,12 +34,12 @@ export const unanswered = (entry) => entry.stage === 'pending' && entry.answer =
 
 /**
  * Whether a recheck of suspended purchase `row` at time `now` reads its sent resume back from the chain: the stored suspension is
- * the withheld payment's, and the chain head standing for it is unanswered, not yet read back as included and not being sent.
+ * the withheld payment's, and the chain head standing for it is unanswered, not being sent and awaits readback or a late report.
  */
 export function resumeReadbackDue(row, now) {
   const p = row?.state?.protocol, suspension = p?.sellerSuspension, [, head] = resumeHead(p) ?? [];
-  return suspension?.cause === EXPLICIT_RESUME_REQUIRED && head?.resumeSuspension.id === suspension.id && unanswered(head) && head.resumeReadback === undefined
-    && !sendingAt(head, now);
+  return suspension?.cause === EXPLICIT_RESUME_REQUIRED && head?.resumeSuspension.id === suspension.id && unanswered(head) && !head.lateReported
+    && (head.resumeReadback === undefined || unanswered(p.delegatedCommandHandoffs[head.resumeOf])) && !sendingAt(head, now);
 }
 
 /**
@@ -50,7 +50,7 @@ export function resumeReadbackDue(row, now) {
  */
 export function suspensionToRestore(row, now) {
   const p = row.state.protocol, [, head] = resumeHead(p) ?? [];
-  const standsFor = head && (head.refusedUnsent || (unanswered(head) && head.resumeReadback !== 'included'));
+  const standsFor = head && !head.lateReported && (head.refusedUnsent || (unanswered(head) && head.resumeReadback !== 'included'));
   return !p.sellerSuspension && standsFor && !sendingAt(head, now) ? head.resumeSuspension : null;
 }
 

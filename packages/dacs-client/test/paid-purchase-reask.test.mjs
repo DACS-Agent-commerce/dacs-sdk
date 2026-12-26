@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, paymentHeaders, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
-const { REASK_GAP_MS, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { REASK_GAP_MS, delegatedCommandBody, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 
 const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 /** Longer than the seller's work lease: work that a failed claim left open is free again. */
@@ -142,4 +142,131 @@ test('a paid buyer can explicitly resume one pending payment from signed Agreeme
   assert.equal(paymentHeaders(b).filter((h) => h['x-dacs-explicit-resume-scope']).length, 1);
   await p.call('protocolRecheck');
   assertReceiptHeld(b, p);
+});
+
+const { protocolView: paidView } = await import('../src/dacs/protocol-purchases.mjs');
+const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
+const scopeHeader = 'x-dacs-explicit-resume-scope';
+const lookups = (b) => paymentHeaders(b).map((headers) => headers['x-dacs-replay-only'] === '1');
+const writes = (b) => b.native.node.applied.filter(({ artifactKind }) => artifactKind === 'Deliverable').map(({ hash }) => hash);
+
+async function pendingReport(t) {
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true, ownClocks: true }), p = await approvedPaidPurchase(b);
+  b.approval.script.push('refuse');
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const view = () => paidView(b.stored(p.id), { now: b.now }), report = view().resumeSuspensionId;
+  assert.equal(report, entriesOn(b, p)[0][0]);
+  const act = (resumeSuspensionId) => p.call('protocolRecheck', { resumeSuspensionId });
+  return { b, p, view, report, act, signatures: b.signatures(), scope: await b.withheldScope(p.jobId) };
+}
+
+async function declinedResume(t) {
+  const order = await pendingReport(t), { b, p, act, report } = order;
+  b.approval.script.push('refuse');
+  await act(report);
+  const [, [first, entry]] = entriesOn(b, p);
+  assert.deepEqual([sellerAnswers(b, PAYMENTS), entry.unresolved, entry.answer, writes(b)], [['503 operation_uncertain', '503 operation_uncertain'], true, undefined, []]);
+  return { ...order, first, id: entry.resumeSuspension.id };
+}
+
+async function checkDelivery({ b, p, scope, signatures }) {
+  await p.call('protocolRecheck');
+  const { delivery, nativeEvidence, sellerSuspension } = protocolOf(b, p);
+  assert.deepEqual([nativeEvidence.nativeReadback, delivery.status, sellerSuspension], ['present', 'delivery-ready', undefined]);
+  assert.deepEqual([writes(b), b.host.counts.buyerTransfers, b.signatures()], [[scope.hash], 1, signatures]);
+}
+
+for (const restart of ['buyer', 'seller']) {
+  test(`an explicit act links one resume to the expired request after the ${restart} restarts`, async (t) => {
+    const order = await declinedResume(t), { b, p, act, first, report, scope, id, view } = order;
+    b.advanceBoth(30_001);
+    if (restart === 'buyer') b.restart();
+    else await b.host.restart();
+    await p.call('protocolRecheck');
+    assert.deepEqual([paymentHeaders(b).length, writes(b), view().sellerSuspension.id], [2, [], id]);
+    await act(id);
+    const [, [, prior], [next, entry]] = entriesOn(b, p);
+    assert.notEqual(next, first);
+    assert.deepEqual([entry.retryOf, entry.resumeOf, entry.explicitResumeScope, savedCommandBody(entry).body], [first, report, scope, savedCommandBody(prior).body]);
+    assert.deepEqual(lookups(b), [false, false, true, false, false]);
+    assert.equal(sellerAnswers(b, PAYMENTS)[3], '408 peer_expired');
+    assert.deepEqual([prior.unresolved, prior.refusedUnsent, view().sellerSuspension], [true, undefined, undefined]);
+    await checkDelivery(order);
+  });
+}
+
+test('the seller decides expiry while the buyer clock runs ahead and only a matching expiry permits a linked resume', async (t) => {
+  const order = await declinedResume(t), { b, p, id, act, first } = order;
+  b.advanceBoth(31_000);
+  b.setSellerBehind(25_000);
+  await act(id);
+  assert.deepEqual([entriesOn(b, p).length, lookups(b)[2], writes(b)], [2, true, []]);
+  b.setSellerBehind(0);
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, (lookup) => {
+    b.changeNext(PAYMENTS, (answer) => ({ ...answer, body: Buffer.from('{"error":"seller_session_expired","message":"seller_session_expired"}') }));
+    return lookup;
+  });
+  await act(id);
+  assert.deepEqual([entriesOn(b, p).length, writes(b)], [2, []]);
+  b.advanceBoth(REASK_GAP_MS);
+  await act(id);
+  assert.equal(entriesOn(b, p)[2][1].retryOf, first);
+  await checkDelivery(order);
+});
+
+test('a delayed answer belongs only to its own act and concurrent acts admit one successor', async (t) => {
+  const order = await pendingReport(t), { b, p, act, report, view } = order;
+  assert.match(view().next, /resumeSuspensionId/);
+  const arrived = Promise.withResolvers(), release = Promise.withResolvers();
+  b.approval.script.push('refuse');
+  b.changeNext(PAYMENTS, async (answer) => { arrived.resolve(); await release.promise; return answer; });
+  const old = act(report);
+  try {
+    await arrived.promise;
+    b.advanceBoth(40_001);
+    await p.call('protocolRecheck');
+    const { id } = view().sellerSuspension, second = b.secondService();
+    assert.match(view().next, /sellerSuspension.id/);
+    const rival = second.service.protocolRecheck({ operationId: p.id, token: p.token, resumeSuspensionId: id });
+    await Promise.all([rival, act(id)]);
+    assert.equal(entriesOn(b, p).length, 3);
+  } finally { release.resolve(); await old; }
+  const [, [first], [, head]] = entriesOn(b, p);
+  assert.deepEqual([head.retryOf, head.stage, view().sellerSuspension], [first, 'answered', undefined]);
+  await checkDelivery(order);
+});
+
+test('the seller admits one delivery across overlapping resumes and a late report', async (t) => {
+  const order = await pendingReport(t), { b, p, act, report, scope } = order;
+  const reached = Promise.withResolvers(), release = Promise.withResolvers();
+  b.approval.script.push(async () => { reached.resolve(); await release.promise; });
+  const first = act(report);
+  try {
+    await reached.promise;
+    const state = protocolOf(b, p), payload = savedCommandBody(entriesOn(b, p)[1][1]).body.payload;
+    const body = delegatedCommandBody(state, 'TEST-competing-resume', PAYMENTS, payload);
+    const send = fetchAsHost({ authority: new URL(b.native.listing.seller.publicEndpoint).host });
+    const answer = await send(b.native.host().url + DACS_SELLER_SESSION_PATHS.commands, { method: 'POST', body: canonicalize(body),
+      headers: { 'content-type': 'application/json', [scopeHeader]: Buffer.from(canonicalize(scope)).toString('base64url') } });
+    assert.deepEqual([answer.status, (await answer.json()).error, writes(b)], [403, 'session_scope_refused', []]);
+    b.advanceBoth(state.sessionCommandCapability.expiresAt - b.now() + 1);
+    await p.call('protocolRecheck');
+    assert.ok(lookups(b).includes(true));
+    assert.equal(paymentHeaders(b).at(-1)[scopeHeader], undefined);
+  } finally { release.resolve(); await first; }
+  assert.ok(writes(b).length <= 1);
+  assert.equal(b.host.counts.buyerTransfers, 1);
+});
+
+test('an unanswered resume from a pending report permits a late report for the prepared delivery', async (t) => {
+  const order = await declinedResume(t), { b, p, view } = order;
+  b.markKilledBeforeSend(p.jobId);
+  b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() + 1);
+  b.restart();
+  assert.match(view().next, /late report/);
+  await p.call('protocolRecheck');
+  assert.ok(lookups(b).includes(true));
+  assert.deepEqual([lookups(b).at(-1), paymentHeaders(b).filter((h) => h[scopeHeader]).length], [false, 1]);
+  await checkDelivery(order);
 });

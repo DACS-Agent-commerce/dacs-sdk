@@ -122,6 +122,16 @@ function withheldAnswer(bytes) {
   return sameNames(answer, WITHHELD_ANSWER_MEMBERS) && answer.error === 'seller_stopped' && typeof answer.message === 'string' && answer.cause === EXPLICIT_RESUME_REQUIRED;
 }
 
+// The seller derives the signed request and keeps its expiry. Only its specific response to that
+// same scoped command can indicate expiry. An unsigned response grants no authority to broadcast.
+function expiredPeerRequest({ status, body }) {
+  if (status !== 408) return false;
+  try {
+    const value = JSON.parse(STRICT_UTF8.decode(body));
+    return value?.error === 'peer_expired' && value.message === 'peer_expired' && Object.keys(value).length === 2;
+  } catch { return false; }
+}
+
 // True when the unsigned session or command answer has the form of the seller's undecided one: 503 with exactly its code and at most a message. It proves nothing.
 function undecidedForm({ status, body }) {
   let value;
@@ -283,7 +293,8 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') {
       if (!replayOnly) markUndecided(sent);
-      throw commandRefused({ unsignedStatus: answer.status, ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
+      throw commandRefused({ unsignedStatus: answer.status, ...(explicitResumeScope && expiredPeerRequest(answer) ? { peerExpired: true } : {}),
+        ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
     }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;
