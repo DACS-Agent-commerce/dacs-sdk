@@ -72,6 +72,8 @@ export interface ChildAnswer {
   refusal?: { code: string; sentence: string; reason: string };
   terminalReason?: string;
   failureReason?: string;
+  /** First arrival time saved for the Agreement proposal, when present. */
+  arrivedAt?: number;
   numbers: number[];
 }
 
