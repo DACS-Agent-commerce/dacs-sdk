@@ -222,7 +222,7 @@ export function createSelectionBinder({ selection }) {
  * account with that id and `[]` otherwise; `participantImplementations` is `sellerEnrollment`. Nothing here writes.
  */
 export function createKeystoreReaders({ selection, purchaseDb, sellerEnrollment }) {
-  const byJob = purchaseDb.prepare("SELECT id, account_id, status, terms, state FROM operations WHERE kind = 'purchase' AND job_id = ?");
+  const byJob = purchaseDb.prepare("SELECT id, account_id, status, terms, state, expires_at FROM operations WHERE kind = 'purchase' AND job_id = ?");
   const account = purchaseDb.prepare('SELECT auth_issuer, auth_subject FROM accounts WHERE id = ?');
   const isRegistered = (seller) => {
     try { selection.sellerEndpoint(seller); return true; } catch { return false; }
@@ -232,7 +232,7 @@ export function createKeystoreReaders({ selection, purchaseDb, sellerEnrollment 
     purchases: Object.freeze({
       findByJobId(jobId) {
         const row = byJob.get(jobId);
-        return row ? { id: row.id, accountId: row.account_id, status: row.status, terms: JSON.parse(row.terms), state: JSON.parse(row.state) } : null;
+        return row ? { id: row.id, accountId: row.account_id, status: row.status, terms: JSON.parse(row.terms), state: JSON.parse(row.state), expiresAt: row.expires_at } : null;
       },
     }),
     accounts: Object.freeze({
