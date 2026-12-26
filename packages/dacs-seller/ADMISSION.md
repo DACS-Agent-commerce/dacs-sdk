@@ -68,22 +68,24 @@ a job place and 17 free budget units per enabled purchase route.
 The host reports `seller_not_ready` (503) when the allocation cannot fit. A reservation at the store's
 record limit returns `peer_store_capacity` (503).
 
-After retirement removes the active purchase tuple, a completed retry must match the operation binding retained in
-the wire journal. A held job without that completed binding still requires its purchase tuple.
+If retirement removes the purchase profile, only a completed operation with the same wire binding can replay
+without it.
 
 A job belongs to its retained buyer, seller and Listing pin even after its job row leaves. Another party gets
 peer_job_conflict (409). The reservation coordinator refuses a request for a job whose DACS-5 session is terminal with
 context_session_terminal (409) before any accounting, unless the request replays an operation that completed under its
-binding, finishes a recorded payment or reports a direct payment for a retained, verified commitment. The direct report
-may start a payments operation or retry one under the same binding. The wire verifies the commitment and Agreement,
+binding, finishes a recorded payment or reports a payment for a retained, verified commitment. A direct or delegated
+report may start a payments operation or retry one under the same binding. The wire verifies the commitment and Agreement,
 and the seller checks inclusion before the deadline and accepts only one payment. The first purchase fixes its Agreement.
 A context step carries a scope hash and checks
-only the parties and pin. A closed owner refuses fresh work with context_job_closed (409). A definite no-effect end
+only the parties and pin. A closed owner refuses a new order with context_job_closed (409). A definite no-effect end
 releases the provisional Agreement only when no effect, slot, transaction or context admission retains the job. The
 owner remains open for that buyer's corrected proposal. Retrying the refused proposal with its original nonce
 returns its saved answer even after a corrected proposal succeeds. Both context admission paths refuse retired jobs with
 context_job_closed (409), including after a restart with unknown session state. Retained completed requests can still replay.
-Every route refuses new or recoverable work on a retired job before writing a reservation or charging purchase capacity.
+A retired order can still take its own verified payment if its closed owner, Agreement binding and purchase profile
+remain and the job has no active place. The report uses a nonce and reservation capacity without reopening the job.
+No other operation can start or recover on a retired job.
 
 A mutating route takes one effect per job on its one reserve path. The reservation coordinator reserves one request of an
 operation (one per seller, job and route) at a time, and the wire journal keeps the binding (profile, buyer and Agreement

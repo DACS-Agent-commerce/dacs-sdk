@@ -267,7 +267,9 @@ systemd stops restarting it and marks the unit failed; once the cause is fixed, 
 
 The optional synchronous `contextSessionState({ jobId })` capability returns a DACS-5 state name or `null` (unknown).
 A terminal state releases unspent units and closes the job to new work. The order still counts toward `maxJobs` until
-its retention windows pass, its attempts finish and the seller has proof of delivery or proof it can never be paid.
+its retention windows pass, its work finishes and the seller can prove delivery or prove that it was unpaid and
+can no longer be paid. A commitment can still have a payment that was included in time. Keep the order even
+when the deadline has passed and no payment has been reported.
 A completed payment answer or the seller's verified delivery record proves delivery. When the seller publishes delivery
 evidence, its own record must include the receipt. This covers late reports and orders from earlier versions.
 A missing order record beside an answered purchase step in either journal, a pending commitment signature or an
@@ -336,9 +338,12 @@ pending, so no later transaction or request passes it. A closure answers termina
 after a restart whatever the port then says; an unknown, nonterminal or
 asynchronous answer creates none. The coordinator refuses fresh work on a closed job with
 `context_session_terminal` (409) before accounting. A completed operation under the same binding replays its answer.
-A retry can finish an already recorded payment. On the direct route the buyer can also report a payment for the
-job's retained, verified commitment and Agreement, including after a restart. An earlier attempt must have the same
-binding. The seller still checks that the transfer was included before the deadline and accepts only one payment.
+A retry can finish a recorded payment. A buyer can also submit a direct or delegated payment report for the
+order's retained, verified commitment and Agreement. An earlier attempt must have the same binding. The seller
+checks the parties, Listing pin, payer and inclusion before the deadline and accepts only one payment.
+An order retired by an earlier version can take this report after restart if the closed owner, Agreement binding
+and purchase profile remain and the job has no active place. The report uses reservation capacity without
+reopening the job or taking another place. A completed payment only replays.
 The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
 Completed operations skip the gates. First payment reports and retries still pass through them. The host registers a gate that refuses a request with a fresh
 nonce under the binding of an operation whose unfinished attempt is still inside
