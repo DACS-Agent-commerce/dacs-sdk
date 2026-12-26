@@ -477,6 +477,8 @@ export const WEIGHTS = {
     "testnet-buy-buyer.test.mjs": 5,
     "testnet-buy-cli.test.mjs": 2,
     "testnet-buy-command.test.mjs": 13,
+    // No complete hosted run yet: the usual 30 s.
+    "testnet-buy-delivery-look.test.mjs": 30,
     "testnet-buy-guards.test.mjs": 1,
     "testnet-buy-network-profile.test.mjs": 5,
     // The run was cancelled here. Estimates until a complete run is available: allow 22 s per
