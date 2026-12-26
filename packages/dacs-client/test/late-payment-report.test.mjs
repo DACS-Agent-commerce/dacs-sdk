@@ -5,9 +5,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 
-const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, payloadOf, placeOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
+const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, PAYMENTS, payloadOf, placeOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
   traceOf } = await import('./helpers/paid-access-world.mjs');
-const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
+const { assertReceiptHeld, entriesOn, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
+const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
+const { REASK_GAP_MS, refusedWithoutResult } = await import('../src/dacs/delegated-commands.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
 
 const OTHER = `0x${'ee'.repeat(32)}`;
@@ -201,3 +203,46 @@ test('a late delivery with its evidence frees the ended order’s place for anot
   assert.notEqual((await w.purchaseAgain()).jobId, p.jobId);
   assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
 });
+
+for (const [error, offset] of [['context_session_terminal', 1], ['context_job_closed', -1]]) {
+  test(`a saved payment 409 ${error} permits one ask after the gap and a late report one millisecond ${offset > 0 ? 'after' : 'before'} approval ends`, async (t) => {
+    const { b, p, minute, ended, cleanUp } = await committedPurchase(t, { ownReader: true, world: { paidHost: { stampedAt: (_kind, now) => now } } });
+    minute(7);
+    await b.handOff(p);
+    minute(8);
+    const txHash = b.buyerPays(p), signatures = b.signatures(), answers = [];
+    const refuse = resignedAnswer(b, () => ({ error, message: error }), 409);
+    const store = async (answer) => { const signed = await refuse(answer); answers.push(signed); return signed; };
+    // The buyer verifies the transfer. Only the seller's in-flight report sees an inconclusive read.
+    b.native.node.script.transferRead = (hash, record) => (hash === txHash && b.commandSends(PAYMENTS).length > answers.length ? null : record);
+    b.changeNext(PAYMENTS, store);
+    await p.call('reportWalletResult', { txHash });
+    const [[first, { refusal }]] = entriesOn(b, p);
+    assert.deepEqual(refusal, { status: 409, error, message: error });
+    assert.equal(refusedWithoutResult('/dacs/v1/commitments', refusal), false);
+    assert.equal(refusedWithoutResult(PAYMENTS, { ...refusal, status: 403 }), false);
+    await b.restart();
+    b.advanceBoth(REASK_GAP_MS - 1);
+    await p.call('protocolRecheck');
+    assert.equal(paymentHeaders(b).length, 1);
+    b.advanceBoth(1);
+    b.changeNext(PAYMENTS, store);
+    await p.call('protocolRecheck');
+    assert.equal(paymentHeaders(b).length, 2);
+    assert.equal(entriesOn(b, p)[1][1].reaskOf, first);
+    assert.equal(effectsOf(b, p).evidenceSigned, 0);
+    b.native.node.script.transferRead = null;
+    minute(9);
+    ended.add(p.jobId);
+    await cleanUp();
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
+    await b.restart();
+    b.advanceBoth(protocolOf(b, p).sessionDelegation.payload.expiresAt + offset - b.now());
+    b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => answers[0]); return answers[1]; });
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assert.deepEqual(paymentHeaders(b).slice(2, 5).map((headers) => headers['x-dacs-replay-only']), ['1', '1', undefined]);
+    assert.equal(entriesOn(b, p).length, 2);
+    assert.equal(b.signatures(), signatures);
+  });
+}

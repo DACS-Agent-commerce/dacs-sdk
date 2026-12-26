@@ -380,8 +380,8 @@ export function wireAuthenticator(wire, agent) {
     open: async (input) => {
       let opened = null;
       const { checked, body, readbackOnly, recheck, retainedWork, delegation } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; input.onOpened(request); } });
-      // The wire verified the Agreement and commitment. Check that the direct order still has both under the operation mutex.
-      const retainsCommitment = opened.path === DACS_SELLER_HTTP_PATHS.payments && delegation === null && !wire.requireDelegation
+      // The wire verified the Agreement and commitment. Check that the order still has both under the operation mutex.
+      const retainsCommitment = opened.path === DACS_SELLER_HTTP_PATHS.payments
         ? () => agent.continuationEvidenceOf(opened.jobId) !== null : undefined;
       admitted.set(opened, { checked, retainedWork, retainsCommitment });
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };

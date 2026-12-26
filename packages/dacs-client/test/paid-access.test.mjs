@@ -232,3 +232,24 @@ test('a payment starts with seven minutes left before the end, and with one mill
   await b.handOff(later);
   assert.deepEqual([b.stored(later.id).status, b.commandSends(PAYMENTS).length], ['payment_handoff', 0]);
 });
+
+for (const [name, restart] of Object.entries(RESTARTS)) {
+  test(`a paid order closed at minute 9 delivers once at minute 10, ${name}`, async (t) => {
+    // Start the ten-minute challenge a second into the purchase so the report uses the live capability.
+    const w = await paidReportLost(t, { approved: 7, paid: 8, ownReader: true, beginAfterMs: 1000 });
+    const { b, p } = w;
+    w.minute(9);
+    w.ended.add(p.jobId);
+    await w.cleanUp();
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
+    await restart(b);
+    w.minute(10);
+    assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
+    const signed = b.host.counts.delegatedSignatures;
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assert.ok(b.host.counts.delegatedSignatures > signed);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+  });
+}

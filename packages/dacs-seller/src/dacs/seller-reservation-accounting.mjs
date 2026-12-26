@@ -210,7 +210,7 @@ function createKeyedMutex() {
  * Compose the reservation coordinator over the accounting, the purchase capacity and `inspectOperation(payload)`, the
  * synchronous read-only wire inspection of the payload's operation. `admissionTransaction`, when given, validates the job lease the
  * context route borrows. `retainsUnfinishedWork({ jobId, path })` is the agent's synchronous read of the work a retry on that route
- * must still finish. The direct wire also supplies checked.retainsCommitment for a verified payment report.
+ * must still finish. The wire also supplies checked.retainsCommitment for a verified payment report.
  * Returns an object with reserveCoordinated and addPreAccountingGate; throws a TypeError when a port is missing or
  * unusable. The capacity supplies the terminal check (`terminalSession`) and the pending-observation barrier it forwards from the store.
  */
@@ -263,7 +263,7 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
       throw new SellerTransportError(answer.code, answer.status);
     }
   }
-  // A recorded payment retry can finish without observing a closure. A direct report on a closed job still needs
+  // A recorded payment retry can finish without observing a closure. A payment report on a closed job still needs
   // its verified commitment, and an existing attempt must belong to this binding. Both meet every pre-accounting gate.
   function refuseBeforeAccounting({ payload, route, checked }, inspection) {
     const payment = payload.path === PAYMENT_PATH;
@@ -324,7 +324,7 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
      * `ownership.jobLease` its caller holds instead, validated against the job and never released here.
      * After the inspection, an operation completed under this request's binding classifies as before and meets neither the terminal
      * check nor a gate. A payment retry whose operation is pending or ended under this request's binding, for a job whose recorded payment
-     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. A direct report
+     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. A payment report
      * with a verified commitment can start or retry its bound payment after closure. Other requests are
      * refused context_session_terminal 409 once the job's closure is durable, or by a gate, before
      * any accounting row, unit or agent call. A failed write of the closure, or of an earlier pending one, is thrown as it is, and so is

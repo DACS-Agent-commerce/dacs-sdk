@@ -31,7 +31,7 @@ export const outcomeOf = async (act) => { try { await act(); return 'answered'; 
  * hold of the payment work right after its chain read. Returns `{ b, p, start, minute(at), cleanUp(), ended, hold(), purchaseAgain() }`: `minute`
  * moves both clocks to that minute, `cleanUp` runs the host's own timer once to its end, and `purchaseAgain` commits one more purchase.
  */
-export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false } = {}) {
+export async function committedPurchase(t, { world = {}, ownReader = false, maxJobs, hold = false, beginAfterMs = 0 } = {}) {
   const ended = new Set(), observation = observationHold(), cleanUps = [], { setInterval } = globalThis;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...rest) => { if (ms === CLEAN_UP_MS) cleanUps.push(callback); return setInterval(callback, ms, ...rest); });
   const paidHost = { deadlineSecAfterCommit: 3600, ...(ownReader || maxJobs !== undefined || hold ? { capabilities: (built) => ({ ...(hold ? observation.capabilities(built) : built),
@@ -44,6 +44,7 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
   const limited = Object.create(b, { purchase: { value: (options) => {
     const p = b.purchase(options), approvalExpiresAt = new Date(b.now() + APPROVAL_MS).toISOString(), terms = { ...b.stored(p.id).terms, approvalExpiresAt };
     b.writeStore('UPDATE operations SET terms = ?, terms_hash = ?, expires_at = ? WHERE id = ?', JSON.stringify(terms), contentHash(terms), approvalExpiresAt, p.id);
+    if (beginAfterMs) b.advanceBoth(beginAfterMs);
     return p;
   } } });
   const purchaseAgain = async () => {

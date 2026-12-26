@@ -1227,7 +1227,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
   // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
-  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
+  // a result (`refusedWithoutResult`) it waits for the gap.
   // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
   // seller is asked once more when its resend gets no usable answer. Once the session has ended, an open payment is looked up and
   // then reported late (`reportLate`).
@@ -1264,11 +1264,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   function sessionEnded(p) {
     return now() >= sellerSessionEnd(p);
   }
-  // The report of a payment after its session has ended. The lookup comes first, and a final answer is used. When the seller has none
-  // (a stored 409 `peer_request_replayed` is none: that request was taken and its work was cut short), or
-  // says that the payment is open or still running, the newest saved command goes out once more with its own ID and bytes, so that the
-  // seller proves the payment on the chain and does what is missing. Only without a saved command is a new one admitted. A lost answer, one
-  // that does not authenticate and a signed refusal are thrown and change nothing; no entry changes either way.
+  // A signed 409 for a replay or a closed payment context gives the lookup no payment result.
+  const lookupWithoutResult = (error) => error?.code === 'peer_request_replayed' || (error?.details?.status === 409
+    && refusedWithoutResult(DACS_SELLER_HTTP_PATHS.payments, { status: 409, error: error.code }));
+  // After expiry look up a final answer first. Otherwise report the same payment with the newest saved ID and bytes.
+  // Only a payment with no saved command needs a new one. A late answer never changes a saved entry.
   async function reportLate(pipe, payload, timeoutMs) {
     const route = DACS_SELLER_HTTP_PATHS.payments, text = canonicalize(payload);
     const newest = () => routeEntries(pipe.holder.get().state.protocol, route).find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
@@ -1276,7 +1276,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       try {
         const found = await readPaymentBack(pipe, payload, timeoutMs);
         if (!paymentOpen(found)) return found;
-      } catch (error) { if (error?.details?.unsignedStatus === undefined && error?.code !== 'peer_request_replayed') throw error; }
+      } catch (error) { if (error?.details?.unsignedStatus === undefined && !lookupWithoutResult(error)) throw error; }
     } else admitCommand(pipe, route, payload);
     const [, entry] = newest(), body = savedCommandBody(entry);
     const sent = await pipe.failures.send(() => pipe.client.command({ body, expected: commandExpectation(pipe.holder.get().state.protocol, body), timeoutMs, late: true }));
@@ -1284,8 +1284,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // The payment's answer after the session has ended: the seller looks up what it stored for a command this buyer sent during the
   // session, newest first, and signs, sends and accepts nothing for it. A command the seller has no record of (its request was lost)
-  // is answered with an unauthenticated refusal, and an older one is looked up instead, as after a stored 409 `peer_request_replayed`,
-  // which is no result. No entry changes.
+  // gets an unsigned refusal. For that or a signed 409 without a result the buyer looks up the next older command.
   async function readPaymentBack({ holder, client, failures }, payload, timeoutMs) {
     const p = holder.get().state.protocol, text = canonicalize(payload);
     let unknown;
@@ -1296,7 +1295,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs, replayOnly: true }));
         return savedAnswer(answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status));
       } catch (error) {
-        if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
+        if (error?.code !== 'seller_command_answer_invalid' && !lookupWithoutResult(error)) throw error;
         unknown = error;
       }
     }

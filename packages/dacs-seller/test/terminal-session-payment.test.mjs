@@ -119,3 +119,28 @@ test('a direct report for a terminal job without a commitment is refused before 
   assert.equal(w.wireState(p).state, 'none');
   assert.deepEqual(delivered(w, p), [0, 0, 0]);
 });
+
+for (const state of ['none', 'ended', 'pending']) {
+  test(`a delegated report on a closed order delivers once with payment operation ${state}`, async (t) => {
+    const { w, terminal } = await terminalWorld(t), p = await w.purchase(), txHash = p.pay();
+    const report = () => p.send(txHash, { delegated: true });
+    if (state !== 'none') {
+      w.node.script.transferRead = (hash, record) => {
+        if (hash !== txHash) return record;
+        if (state === 'pending') w.advance(w.leaseMs + 1);
+        return null;
+      };
+      await report();
+      w.node.script.transferRead = null;
+    }
+    assert.equal(w.wireState(p).state, state);
+    assert.deepEqual(delivered(w, p), [0, 0, 0]);
+    terminal.add(p.jobId);
+    const first = await report();
+    assert.equal(w.closure(p), TERMINAL);
+    assert.deepEqual([first.status, first.body.status], [200, 'payment-evidenced']);
+    const again = await report();
+    assert.deepEqual([again.status, again.body], [200, first.body]);
+    assert.deepEqual([...walletSteps(w), ...delivered(w, p)], [1, 1, 1, 1, 1]);
+  });
+}
