@@ -78,7 +78,7 @@ export const refusedBeforeRegister = (error) => beforeRegister.has(error);
  * With `awaitInclusion` and `authorize`, the readback waits for the sent CREATE as publish's late-write wait does, from now.
  * Resolves what the passive readback (`observe`) resolves. Every refusal before the pass is thrown with its `code`
  * (kit_operation_guard_off, invalid, not-authorized, explicit_resume_mismatch, resume_in_progress, not_resumable, rejected, indeterminate, approval_bytes_mismatch, approval_required (no new approval was given),
- * approval_ask_expired, operation_closed, approval_request_changed, deployment_unqualified, resume_not_eligible with `eligibility`) and sends nothing (approval decisions and recovered completions may be recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
+ * approval_ask_expired, operation_closed, approval_request_changed, agreement_deadline_passed, deployment_unqualified, resume_not_eligible with `eligibility`) and sends nothing (approval decisions and recovered completions may be recorded in the approval ledger); the eligibility read's own rejection, the lock's, the pass's and
  * the reopen's errors pass through unchanged.
  */
 export async function resumeRetainedCreate(anchor, request = {}) {
