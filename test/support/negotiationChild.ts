@@ -13,6 +13,10 @@ const CHILD = "test/fixtures/negotiation-child";
 
 /** Puts the child and all it imports into `dir` as JavaScript, so that each process starts fast. */
 export function buildNegotiationChild(dir: string): void {
+  buildTestChild(dir, CHILD);
+}
+
+export function buildTestChild(dir: string, entry: string): void {
   const build = (path: string) => {
     const target = join(dir, `${path}.js`);
     if (existsSync(target)) return;
@@ -25,7 +29,7 @@ export function buildNegotiationChild(dir: string): void {
       if (fileName.startsWith(".")) build(join(dirname(path), fileName).replace(/\.js$/, ""));
     }
   };
-  build(CHILD);
+  build(entry);
   writeFileSync(join(dir, "package.json"), JSON.stringify({ type: "module" }));
   symlinkSync(join(ROOT, "node_modules"), join(dir, "node_modules"));
 }
