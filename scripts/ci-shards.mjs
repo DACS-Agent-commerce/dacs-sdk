@@ -574,6 +574,7 @@ export const WEIGHTS = {
     "test/node-wallet-rpc-clock.test.mjs": 1,
     "test/node-wallet-seller-parts.test.mjs": 2,
     "test/node-wallet-session.test.mjs": 2,
+    "test/node-wallet-signing-checks.test.mjs": 10,
     "test/node-wallet-source-reads.test.mjs": 1,
     "test/old-domain-sources.test.mjs": 1,
     "test/operator-approval-request-bytes.test.mjs": 1,
