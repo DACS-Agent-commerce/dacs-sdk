@@ -43,7 +43,7 @@ function protocolState() {
   };
 }
 
-function world(t, reopen, nonceSlotProof) {
+function world(t, reopen, nonceSlotProof, maxUnpaidPerWallet = 1) {
   const dir = mkdtempSync(join(tmpdir(), 'open-orders-'));
   const w = { fence: 6, issued: 0 };
   const chain = {
@@ -62,7 +62,7 @@ function world(t, reopen, nonceSlotProof) {
     const service = createPurchaseService({
       db, ops, coordinates, chain, store, feeCeilingOs: '18000000000',
       config: { nonceSlotProof, demAmountEncoding: 'os-string', publicOrigin: 'https://test.invalid',
-        purchaseLimits: { maxUnpaidPerAccount: 2, maxUnpaidPerWallet: 1, maxStartsPerHour: 5 } },
+        purchaseLimits: { maxUnpaidPerAccount: 2, maxUnpaidPerWallet, maxStartsPerHour: 5 } },
       accounts: { listWallets: () => [{ address: wallet }] },
       verifier: { verify: () => ({ transactable: true, checks: [], evidence: { chainMode: domain.mode }, contentHash, payee, price, anchor: {} }) },
       purposes: { APPROVE_PURCHASE: 'TEST-approval' },
@@ -541,7 +541,7 @@ test('review reports an unreadable settlement event when coordinates are absent'
 
 for (const field of ['seller.claim', 'listing.listingId']) {
   test(`an empty ${field} on an account order refuses preparation and review`, async t => {
-    const w = world(t, true);
+    const w = world(t, true, undefined, 2);
     const { operation: { id } } = await w.prepare();
     const old = previous(w, 'TEST-empty', 'settled_verified', { wallet: other });
     w.db.prepare("UPDATE operations SET terms = json_set(terms, ?, '') WHERE id = ?").run(`$.${field}`, old);
