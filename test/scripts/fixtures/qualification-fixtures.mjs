@@ -3,7 +3,7 @@
 // claiming all nine graph identities as the producer computes them. It is written into the evidence file-system model or a
 // real directory. The suite and report builders make the bytes of a one-file test run for the retained test-run files.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import { QUALIFIED_NODE_BUILDS } from "../../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
@@ -45,7 +45,10 @@ export function lockWith(extra) {
 function resultRecord(kind, bindings) {
   const record = { id: `${kind}:run-1`, kind, status: "passed", authority: "production", bindings, evidence: [], cause: null };
   if (TEST_RUN_KINDS.has(kind)) record.testRun = { suiteSha256: digest("sha256", `suite ${kind}`), reportSha256: digest("sha256", `report ${kind}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: digest("sha256", "driver") });
+  if (kind === "two-process-run") {
+    Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: digest("sha256", "driver") });
+    record.evidence = ["agreement-create", "payment"].map(name => ({ name: `paid-write-${name}`, sha256: digest("sha256", name) }));
+  }
   if (kind === "empty-directory-install") record.nodeVersions = ["v20.19.0", "v22.12.0"];
   return record;
 }
@@ -86,7 +89,24 @@ export async function frozenSet({ model, root = "/work" } = {}) {
   const writeResult = (record) => writeFile(join(evidenceDirectory, "results", resultFileName(record.kind)), canonicalBytes(record));
   const records = Object.fromEntries(REQUIRED_QUALIFICATION_RESULTS.map((kind) => [kind, resultRecord(kind, structuredClone(bindings))]));
   Object.values(records).forEach(writeResult);
-  return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile };
+  function stagePurchase(commit, runId, driver, seller, sellerOrigin, jobId) {
+    const policy = JSON.parse(readFileSync(new URL("../../../scripts/release-policy.json", import.meta.url)));
+    const files = { "scripts/qualification-client-driver.mjs": driver, "scripts/release-policy.json": canonicalBytes({ ...policy, seller, sellerOrigin }) };
+    model.fs.readBlob = (revision, path) => {
+      if (revision !== commit || !Object.hasOwn(files, path)) throw new Error("unknown checkout file");
+      return files[path];
+    };
+    function accept(seq, kind, request) {
+      writeFile(join(evidenceDirectory, "approvals", runId, `decision-${seq}.json`), canonicalBytes({ seq, at: 1, mode: "policy", decision: "accept",
+        reason: null, kind, requestSha256: digest("sha256", canonicalBytes(request)), request }));
+    }
+    accept(1, "agreement-create", { method: "sendTransaction", address: "buyer", purpose: "agreement", content: {
+      action: "immutable DACS storage anchor CREATE", artifactKind: "Agreement", jobId, feeCeilingOs: "1",
+    } });
+    accept(2, "payment", { method: "sendTransaction", address: "buyer", purpose: "purchase", content: { action: "native DEM transfer", feeCeilingOs: "1" } });
+  }
+  if (model) stagePurchase(bindings.sourceCommit, "run-1", Buffer.from("driver"), "seller-id", "https://seller.test", "job-1");
+  return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile, stagePurchase };
 }
 
 /** The one required check of the suites `testRunSuite` describes. */

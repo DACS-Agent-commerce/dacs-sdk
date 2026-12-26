@@ -517,6 +517,8 @@ function isolatedCheckout(root: string): Checkout {
   for (const file of ["package.json", "package-lock.json"]) copyFileSync(join(repoRoot, file), join(root, file));
   for (const link of ["dist", "packages", "node_modules"]) symlinkSync(join(repoRoot, link), join(root, link));
   writeFileSync(join(root, ".gitignore"), "/dist\n/packages\n/node_modules\n/package-artifacts/\n");
+  const policyPath = join(root, "scripts/release-policy.json");
+  writeFileSync(policyPath, JSON.stringify({ ...JSON.parse(readFileSync(policyPath, "utf8")), seller: "TEST-seller", sellerOrigin: "https://seller.test" }));
   git(root, "init", "--quiet");
   git(root, "add", "--all");
   git(root, "commit", "--quiet", "--message", "release admission checkout");
@@ -815,7 +817,8 @@ describe("release admission in the gated publish workflow", () => {
     const calls: string[] = [], deadlines: number[] = [], consumed: ({ artifacts: DirectArtifact[] } & ConsumeOptions)[] = [];
     const result = await admitDispatchedRelease({
       env: { ...manifestEnvironment(reviewed), DACS_PUBLISH_JOB_STARTED_AT: startedRecently() }, artifactDir: releaseSet,
-      source: { ...checkout.source, workflowCommit: checkout.head }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
+      source: { ...checkout.source, workflowCommit: checkout.head, seller: "TEST-seller", sellerOrigin: "https://seller.test",
+        driverSha256: sha256Hex(readFileSync(join(checkout.root, "scripts/qualification-client-driver.mjs"))) }, toolchain: MEASURED_TOOLCHAIN, scratch: workspace, log: () => undefined,
       readNodeBuild: async ({ deadlineMs }: { deadlineMs: number }) => { calls.push("node"); deadlines.push(deadlineMs); return expectedNode; },
       consume: async (artifacts: DirectArtifact[], scratchPath: string, log: unknown, options: ConsumeOptions) => {
         calls.push("consume");
