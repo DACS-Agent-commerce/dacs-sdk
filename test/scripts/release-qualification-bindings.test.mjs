@@ -61,7 +61,7 @@ for (const [field, value] of Object.entries(other)) {
     approve("run-1", decision("job-1"));
     approve("run-1", requestDecision("payment", 2));
     set.writeResult({ ...record, [field]: value });
-    await refuse(field);
+    await refuse(field === "jobId" ? "two-process-run:run-1 approvals agreement-create jobId" : field);
   });
 
   test(`a passed two-process record requires ${field}`, () => {
