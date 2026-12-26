@@ -380,7 +380,7 @@ for (const restart of [false, true]) for (const signed of [false, true]) {
     minute(31);
     if (signed) {
       for (let i = 0; i < 3; i++) {
-        const other = await purchaseAgain();
+        const other = await purchaseAgain({ earlier: p });
         const { body } = b.sent(COMMANDS).findLast((request) => JSON.parse(request.body.toString()).scope.jobId === other.jobId);
         others.set(other.jobId, body.toString());
       }
