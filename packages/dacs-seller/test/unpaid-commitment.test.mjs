@@ -296,7 +296,7 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
 for (const [label, fault] of [
   ['block', deadline => (message, data) => message === 'getBlockByNumber' && data.blockNumber === MARK
     ? response({ number: MARK, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: deadline, ordered_transactions: [] } }) : undefined],
-  ['node build', () => message => message === 'getNetworkInfo' ? response({ forks: { referenceBlockRoom10: { activated: false } } }) : undefined],
+  ['node build', (_, node) => { node.room10 = false; return () => undefined; }],
 ]) {
   test(`an unpaid mark whose ${label} no longer matches is taken again and proven over a whole new window`, async t => {
     const f = await shop(t), { r } = f, job = resumeJob(203);
@@ -304,9 +304,10 @@ for (const [label, fault] of [
     f.reads();
     let time = performance.now();
     t.mock.method(performance, 'now', () => time);
-    f.override = fault(deadline);
+    f.override = fault(deadline, r.node);
     await f.mark(job);
     f.override = () => undefined;
+    r.node.room10 = true;
     const sweepAt = async head => {
       r.node.head = head;
       time += 900_000;
