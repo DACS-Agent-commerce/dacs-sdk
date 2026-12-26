@@ -52,3 +52,13 @@ test('a pass that took the approval one millisecond before the hour checks it ag
   world.clock.wallMs += 2;
   assert.equal(hold.revision(), null);
 });
+
+test('an invalid clock ends the approval through subsequent valid readings', async t => {
+  const world = await channelWorld(t), { hold, start } = await obtain(world, 'manual');
+  world.clock.wallMs = NaN;
+  assert.equal(hold.revision(), null);
+  world.clock.wallMs = start + 1;
+  assert.equal(hold.revision(), null);
+  await hold.release();
+  assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
+});

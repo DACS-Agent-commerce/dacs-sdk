@@ -33,8 +33,8 @@ const decisions=new WeakMap();
 function decisionWindow(clock,start,recordExpiry){
   const steady=performance.now();
   return {ended:false,recordExpiry,expired(){
-    const at=clock();
-    this.ended ||= at<start||at-start>=SELLER_POLICY_WINDOW_MS||performance.now()-steady>=SELLER_POLICY_WINDOW_MS;
+    let at;try{at=clock();}catch{at=NaN;}
+    this.ended ||= !Number.isSafeInteger(at)||at<start||at-start>=SELLER_POLICY_WINDOW_MS||performance.now()-steady>=SELLER_POLICY_WINDOW_MS;
     return this.ended;
   }};
 }
