@@ -101,6 +101,7 @@ export const WEIGHTS = {
     "cli-approvals.test.mjs": 3.9,
     "cli-backup-allowlist.test.mjs": 0.5,
     "cli-backup.test.mjs": 63.9,
+    "cli-buyers.test.mjs": 5,
     "cli-config-producers.test.mjs": 1.1,
     "cli-config.test.mjs": 1.2,
     "cli-directory-hint-publication.test.mjs": 10.5,
