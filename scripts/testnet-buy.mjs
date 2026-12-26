@@ -15,8 +15,9 @@ import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRu
 import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
-import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, readSellerEnrollment } from './testnet-buy/buyer.mjs';
-import { AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, runPurchase } from './testnet-buy/steps.mjs';
+import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
+import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
+import { TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
 export const RUN_USAGE_EXIT = 2;
@@ -47,6 +48,8 @@ const USAGE_LINES = [
   '',
   'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
   'journal and idempotency key, so it cannot protect against a second payment.',
+  'Re-running buy with the same --state-dir continues its single open purchase from its saved stage without re-signing',
+  'saved signatures or repeating a payment. A new purchase requires a new state directory.',
 ].join('\n');
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
@@ -221,17 +224,86 @@ function stopIfLatched(latch, step) {
   throw Object.assign(new Error('the run stopped before the purchase was prepared'), { code: 'run_stopped', step, stopReason: latch.reason() });
 }
 
-async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow }) {
+async function prepareBuyState(stateDir) {
+  try {
+    await nodeFs.mkdir(stateDir, { mode: 0o700 });
+    return { mode: 'buy', runLock: await acquireRunLock(stateDir) };
+  } catch (cause) {
+    if (cause?.code !== 'EEXIST') {
+      if (cause?.code === 'state_dir_busy' || cause?.code === 'state_dir_invalid') throw cause;
+      throw Object.assign(new Error('the buy state directory could not be created', { cause }), { code: 'state_dir_invalid' });
+    }
+  }
+  let info;
+  try { info = await nodeFs.stat(stateDir); }
+  catch (cause) { throw Object.assign(new Error('the buy state directory cannot be read', { cause }), { code: 'state_dir_invalid' }); }
+  if (!info.isDirectory()) throw Object.assign(new TypeError('the buy state path is not a directory'), { code: 'state_dir_invalid' });
+
+  let runLock = null;
+  if (await hasRunLockFile(stateDir)) runLock = await acquireRunLock(stateDir);
+  if (!(await hasSavedPurchaseDb(stateDir))) {
+    runLock?.release();
+    throw Object.assign(new Error('the buy state directory already exists'), { code: 'state_dir_exists' });
+  }
+  if (runLock === null) runLock = await acquireRunLock(stateDir);
+  return { mode: 'resume', runLock };
+}
+
+async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
-  await openStateRoot('buy', stateDir);
-  const policy = await openPurchasePolicy({ stateDir, mode: 'buy', policy: values.policy });
-  const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
-  stopIfLatched(latch, 'seller-start');
-  const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
+  const { mode, runLock } = await prepareBuyState(stateDir);
   let buyer = null, seller = null;
   try {
-    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
+    let policy;
+    try {
+      policy = await openPurchasePolicy({ stateDir, mode: mode === 'buy' ? 'buy' : 'readback', policy: values.policy });
+    } catch (error) {
+      if (mode === 'resume' && error?.code === 'purchase_policy_invalid') io.stdout.write(`${formatMismatchMessage('policy')}\n`);
+      throw error;
+    }
+    let resumeOp = null, tokenWindowEnd = null;
+    if (mode === 'resume') {
+      const preState = await openBuyerState({ stateDir, mode: 'resume', validatedPolicy: policy, now: wallNow });
+      try {
+        const retained = soleRetainedPurchase(preState);
+        resumeOp = preState.ops.get(retained.accountId, retained.operationId);
+        record.purchaseId = retained.operationId;
+      } finally {
+        preState.close();
+      }
+      try {
+        checkResumeMatch({ operation: resumeOp, selection, buyerAddress: values['buyer-address'], feeCeilingOs: values['fee-ceiling-os'] });
+      } catch (error) {
+        if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field)}\n`);
+        throw error;
+      }
+      const classified = classifySavedPurchase(resumeOp);
+      if (classified.state !== 'open') {
+        io.stdout.write(`${classified.message}\n`);
+        const isEnded = classified.state === 'ended';
+        record.step('prepare', isEnded ? 'refused' : 'unknown', classified.code, classified.status);
+        record.stop = { reason: isEnded ? 'refused' : 'unknown-outcome', code: classified.code, causeCode: classified.status };
+        return;
+      }
+      if (!PAID_STATUSES.has(resumeOp.status) && enrollment.entriesFor(values['seller-claim']).length === 0) {
+        throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled', step: 'seller-start' });
+      }
+      const windowState = computeTokenWindowEnd(resumeOp, { clock, now: wallNow, tokenWindowMs: TOKEN_WINDOW_MS });
+      tokenWindowEnd = windowState.tokenWindowEnd;
+      if (windowState.remainingMs <= 0) {
+        io.stdout.write(`${TOKEN_WINDOW_ELAPSED_MESSAGE}\n`);
+        record.step('readback', 'incomplete', 'token_window_elapsed');
+        latch.stop('unknown-outcome');
+        record.stop = { reason: 'unknown-outcome', code: 'token_window_elapsed' };
+        return;
+      }
+    }
+
+    const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+    stopIfLatched(latch, 'seller-start');
+    const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
+    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
@@ -240,29 +312,58 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     record.step('seller-ready', 'ok');
     stopIfLatched(latch, 'seller-ready');
 
-    const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
-      seller: selection.seller, fresh: true }));
-    if (verified?.transactable !== true) throw Object.assign(new Error('the Listing did not verify'), { code: 'listing_verification_failed', step: 'listing-verify' });
-    if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
-      throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
+    const isPaidResume = mode === 'resume' && PAID_STATUSES.has(resumeOp.status);
+    if (!isPaidResume) {
+      const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
+        seller: selection.seller, fresh: true }));
+      if (verified?.transactable !== true) throw Object.assign(new Error('the Listing did not verify'), { code: 'listing_verification_failed', step: 'listing-verify' });
+      if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
+        throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
+      }
+      if (mode === 'resume') {
+        try {
+          checkResumeListingMatch({ operation: resumeOp, verified });
+        } catch (error) {
+          if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field)}\n`);
+          error.step = 'listing-verify';
+          throw error;
+        }
+      }
+      record.step('listing-verify', 'ok');
+      stopIfLatched(latch, 'listing-verify');
+
+      const fee = await atStep('price-check', () => buyer.readTransactionFees());
+      if (typeof fee !== 'bigint' || fee < GAS_OS) throw Object.assign(new TypeError('the fee view is not a non-negative OS fee'), { code: 'transaction_fee_invalid', step: 'price-check' });
+      await atStep('price-check', () => assertListingWithinLimit(verified, values['fee-ceiling-os'], fee - GAS_OS));
+      record.step('price-check', 'ok');
+      stopIfLatched(latch, 'price-check');
+
+      await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
+      record.step('discovery-verify', 'ok');
+      stopIfLatched(latch, 'discovery-verify');
+    } else {
+      try {
+        const verified = await buyer.verifier.verify({ listingId: selection.listingId, version: selection.version, seller: selection.seller, fresh: true });
+        if (verified?.transactable === true) {
+          checkResumeListingMatch({ operation: resumeOp, verified });
+          await buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin });
+        }
+      } catch {
+        // Paid purchases continue recovery from the wallet journal and chain even if listing verification fails.
+      }
     }
-    record.step('listing-verify', 'ok');
-    stopIfLatched(latch, 'listing-verify');
 
-    const fee = await atStep('price-check', () => buyer.readTransactionFees());
-    if (typeof fee !== 'bigint' || fee < GAS_OS) throw Object.assign(new TypeError('the fee view is not a non-negative OS fee'), { code: 'transaction_fee_invalid', step: 'price-check' });
-    await atStep('price-check', () => assertListingWithinLimit(verified, values['fee-ceiling-os'], fee - GAS_OS));
-    record.step('price-check', 'ok');
-    stopIfLatched(latch, 'price-check');
-
-    await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
-    record.step('discovery-verify', 'ok');
-    stopIfLatched(latch, 'discovery-verify');
-
-    const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
-      publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
     const passiveReadback = createInRunPassiveReadback(buyer);
-    await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+    if (mode === 'resume') {
+      const retained = buyer.soleRetainedOperation();
+      const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
+        publicEndpoint: seller.publicOrigin, idempotencyKey: 'resume', protocol: OFFLINE_AGREEMENT_MODE };
+      await resumePurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock, retained, tokenWindowEnd });
+    } else {
+      const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
+        publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
+      await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+    }
   } finally {
     try {
       if (seller !== null) {
@@ -276,6 +377,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     } catch (cause) { refusalRecord(record, 'seller-stop', { code: 'seller_stop_failed', cause }, latch); }
     try { if (buyer !== null) await buyer.close(); }
     catch (cause) { refusalRecord(record, 'seller-stop', { code: 'buyer_close_failed', cause }, latch); }
+    runLock.release();
   }
 }
 
@@ -349,7 +451,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   try {
     policy = await readPurchasePolicy(values['purchase-policy']);
     enrollment = await readSellerEnrollment({ file: values['seller-enrollment-file'] });
-    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0) {
+    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0 && !(await hasSavedPurchaseDb(values['state-dir']))) {
       throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
     }
   } catch (error) {
@@ -370,7 +472,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   const runValues = { ...values, policy };
   try {
     try {
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {

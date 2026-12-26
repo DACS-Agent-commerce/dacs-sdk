@@ -1,7 +1,7 @@
 // The testnet buy driver's passive readback: one bounded `verifyDeal` then `status` read of the retained purchase through
 // a passive-only purchase service, mapped to the result record's closed readback rows. A stored status alone never
 // reports a payment as verified, and a verified row covers the reported payment only.
-import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
+import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
 
@@ -191,6 +191,77 @@ const sleep = (clock, ms, latch) => new Promise((resolve) => {
   unsubscribe = latch?.subscribe?.(finish);
 });
 
+function recordAnchorHashes(record, operation) {
+  const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
+  if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
+  const tuple = operation?.state?.protocol?.commitment?.anchoredB64;
+  if (tuple) {
+    const commitment = JSON.parse(Buffer.from(tuple, 'base64').toString('utf8'));
+    const hash = commitment?.anchorReceipt?.transactionRef?.value;
+    if (typeof hash === 'string' && CREATE_HASH.test(hash)) record.transaction('agreement-submit', hash);
+  }
+}
+
+// Determines the safe entry point and preloaded signatures for a retained open purchase without re-signing saved items.
+function planResumeEntry(operation) {
+  const status = operation?.status;
+  const p = operation?.state?.protocol ?? {};
+  const stage = p.stage;
+  const bad = (code, message, unknown = false) => ({ error: Object.assign(new Error(message), { code, ...(unknown ? { stage: 'resume-unknown' } : {}) }) });
+  const handoffRefused = (entry) => p.delegatedCommandHandoffs?.[entry?.requestId]?.refusal;
+
+  if (status === 'agreement_pending' && stage === 'identity') {
+    if (!p.sessionBegin?.claim || p.sessionBegin.refusal) {
+      if (p.sessionDelegation || p.buyerBundle || p.planned) return bad('invalid_state', 'missing retained session claim');
+      const savedProof = p.sessionBegin?.body?.buyerProof?.signature;
+      if (typeof savedProof === 'string' && savedProof.length > 0) {
+        return { completed: 'agreementBeginRequest', savedBeginProofSignature: savedProof };
+      }
+      return { completed: 'prepare' };
+    }
+    if (!p.sessionDelegation?.signature) {
+      if (p.identity || p.challenge || p.buyerBundle) return bad('invalid_state', 'missing retained delegation');
+      return { completed: 'agreementBeginAccept' };
+    }
+    if (!p.identity || !p.challenge || p.sessionDelegation.bootstrapRefusal) {
+      return { completed: 'agreementIdentity', savedDelegationSignature: p.sessionDelegation.signature };
+    }
+    if (p.buyerBundle && p.buyerBundle.sessionNonce !== p.challenge.sessionNonce) {
+      return bad('challenge_unverified', 'the saved nonce differs from the signed presentation');
+    }
+    if (p.sessionBegin?.scope && p.sessionBegin?.body?.scope && canonicalize(p.sessionBegin.scope) !== canonicalize(p.sessionBegin.body.scope)) {
+      return bad('invalid_state', 'the seller session scope differs from the signed begin request');
+    }
+    const savedPresentation = p.buyerBundle?.presentation?.signatures?.[0]?.signature;
+    const hasPresentation = typeof savedPresentation === 'string' && savedPresentation.length > 0;
+    if (!hasPresentation && (p.buyerBundle || p.sessionCommandCapability || p.contextChallenge || p.planned)) {
+      return bad('bad_signature', 'missing retained identity presentation');
+    }
+    if (!p.contextChallenge?.answer || p.sessionDelegation.identityRefusal || handoffRefused(p.contextChallenge)) {
+      return { completed: 'agreementDelegation', identityMessage: p.identity?.message ?? null, presentationSignature: hasPresentation ? savedPresentation : null };
+    }
+    if (!p.contextAcceptance?.resolved || handoffRefused(p.contextAcceptance)) {
+      return { completed: 'agreementIdentityAccept', presentationSignature: hasPresentation ? savedPresentation : null };
+    }
+    return { completed: 'agreementContextAccept', presentationSignature: hasPresentation ? savedPresentation : null };
+  }
+  if (status === 'agreement_pending' && (stage === 'agreement-signing' || stage === 'agreement-anchored')) {
+    if (p.signatures?.agreement) return { completed: 'agreementSubmit', waitBeforeCommitCheck: false };
+    if (stage === 'agreement-signing' && p.planned) {
+      const savedPresentation = p.buyerBundle?.presentation?.signatures?.[0]?.signature;
+      if (typeof savedPresentation !== 'string' || !savedPresentation) return bad('bad_signature', 'missing retained identity presentation');
+      return { action: 'replanAgreement', presentationSignature: savedPresentation };
+    }
+    return bad('unexpected_purchase_state', 'the saved Agreement state cannot be resumed', true);
+  }
+  if (status === 'awaiting_approval' && stage === 'seller-committed') return { completed: 'agreementSubmit' };
+  if (status === 'approved' && stage === 'seller-committed') return { action: 'resumeApproved' };
+  if (status === 'payment_handoff' || status === 'payment_uncertain') return { action: 'recoverPayment' };
+  if (status === 'broadcast_reported') return { action: 'recoverReported' };
+  if (status === 'settled_verified') return { completed: 'verify-deal-poll', forcePoll: true };
+  return bad('unexpected_purchase_state', 'the saved purchase state cannot be resumed', true);
+}
+
 /**
  * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
  * `prepare` through the closed `PURCHASE_STEPS` table: the delegated seller session's begin request and accept, Agreement
@@ -204,7 +275,27 @@ const sleep = (clock, ms, latch) => new Promise((resolve) => {
  * true only for an authenticated Deliverable followed by a verified passive payment observation. Throws TypeError for a
  * missing buyer, service, wallet, selection field or clock.
  */
-export async function runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) {
+export function runPurchase(options) {
+  return drivePurchase({ ...options, resumed: null });
+}
+
+/**
+ * resumePurchase({ buyer, passiveReadback, latch, record, selection, clock, retained, tokenWindowEnd }) continues one
+ * already-saved open purchase from its persisted stage without re-signing saved signatures, re-asking approval after
+ * `approved`, or calling the wallet again once payment reached `payment_handoff`. Shares the original 14-minute token
+ * window via `tokenWindowEnd`.
+ */
+export function resumePurchase({ buyer, passiveReadback, latch, record, selection, clock, retained, tokenWindowEnd }) {
+  if (!retained?.operation || typeof retained.operationId !== 'string' || typeof retained.token !== 'string' || retained.accountId !== buyer?.accountId) {
+    throw new TypeError('resumePurchase needs retained { accountId, operationId, token, operation } for the composed buyer');
+  }
+  if (typeof tokenWindowEnd !== 'number' || Number.isNaN(tokenWindowEnd)) {
+    throw new TypeError('resumePurchase needs a numeric tokenWindowEnd');
+  }
+  return drivePurchase({ buyer, passiveReadback, latch, record, selection, clock, resumed: { retained, tokenWindowEnd } });
+}
+
+async function drivePurchase({ buyer, passiveReadback, latch, record, selection, clock, resumed }) {
   if (typeof buyer?.service?.prepare !== 'function' || typeof buyer?.wallet?.request !== 'function' || typeof buyer?.soleRetainedPurchase !== 'function') {
     throw new TypeError('runPurchase needs the composed buyer with a service, wallet and soleRetainedPurchase');
   }
@@ -218,10 +309,13 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
   if (typeof clock?.now !== 'function' || typeof clock?.setTimer !== 'function') throw new TypeError('runPurchase needs the monotonic clock');
   if (record === null || typeof record !== 'object' || typeof record.step !== 'function') throw new TypeError('runPurchase needs the run record');
 
-  const prepareAt = clock.now(), tokenWindowEnd = prepareAt + TOKEN_WINDOW_MS;
+  const startAt = clock.now();
+  const tokenWindowEnd = resumed ? resumed.tokenWindowEnd : startAt + TOKEN_WINDOW_MS;
   let operation = null, completed, token = null, operationId = null;
   let delegationMessage = null, identityMessage = null, agreementRequest = null, handoff = null;
   let beginMessage = null, presentationSignature = null;
+  let savedBeginProofSignature = null, savedDelegationSignature = null;
+  let waitBeforeCommitCheck = true;
   let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
   const attempted = new Set();
@@ -268,6 +362,34 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
     record.step('readback', verified ? 'ok' : 'incomplete');
     return verified;
   };
+  const recoverFromHandoff = async (reportedOnly) => {
+    currentStep = 'payment-report';
+    const answer = await activeCall(() => buyer.service.protocolRecheck({ operationId, token }));
+    operation = answer?.operation ?? operation;
+    const verification = answer?.verification;
+    if (typeof verification?.txHash === 'string' && CREATE_HASH.test(verification.txHash)) {
+      record.transaction('payment-report', verification.txHash);
+    }
+    if (!reportedOnly && ['payment_handoff', 'payment_uncertain'].includes(operation?.status)) {
+      record.step('payment-report', 'unknown', 'payment_recovery_uncertain');
+      stopWith({ code: 'payment_recovery_uncertain', unknown: true });
+      return { done: true };
+    }
+    if (operation?.status === 'settled_verified' && verification?.outcome === 'verified'
+      && ['delivery-ready', 'delivered'].includes(operation?.state?.protocol?.stage)) {
+      stepOf('payment-report');
+      acceptDelivery();
+      return { done: true };
+    }
+    if (operation?.status === 'broadcast_reported' || operation?.status === 'settled_verified') {
+      stepOf('payment-report');
+      completed = 'reportWalletResult';
+      return { done: false, forcePoll: true };
+    }
+    record.step('payment-report', 'unknown', 'unexpected_purchase_state');
+    stopWith({ code: 'unexpected_purchase_state', unknown: true });
+    return { done: true };
+  };
 
   // Nothing is prepared, signed or sent once the run is stopped; a stop before `prepare` has no token and no readback.
   if (latch.stopped()) {
@@ -275,24 +397,103 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
     return record;
   }
 
-  const tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), TOKEN_WINDOW_MS);
+  const remainingWindowMs = Math.max(0, tokenWindowEnd - startAt);
+  if (resumed && clock.now() >= tokenWindowEnd) {
+    record.purchaseId = resumed.retained.operationId;
+    record.step('readback', 'incomplete', 'token_window_elapsed');
+    latch.stop('unknown-outcome');
+    record.stop = { reason: 'unknown-outcome', code: 'token_window_elapsed' };
+    record.success = false;
+    return record;
+  }
+
+  const tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), remainingWindowMs);
   try {
-    let prepared;
-    try {
-      prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
-        seller: selection.seller, idempotencyKey: selection.idempotencyKey, walletAddress: selection.walletAddress, protocol: selection.protocol });
-    } catch (error) { refuseStep('prepare', error); return await finish(); }
-    operation = prepared?.operation;
-    const retained = buyer.soleRetainedPurchase();
-    if (operation?.id === undefined || retained?.operationId !== operation.id || retained?.accountId !== selection.accountId) {
-      refuseStep('prepare', refusalError('retained_purchase_mismatch', 'the retained purchase is not the one just prepared'));
-      return await finish();
+    let forcePoll = false;
+    let resumeAction = null;
+    if (!resumed) {
+      let prepared;
+      try {
+        prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
+          seller: selection.seller, idempotencyKey: selection.idempotencyKey, walletAddress: selection.walletAddress, protocol: selection.protocol });
+      } catch (error) { refuseStep('prepare', error); return await finish(); }
+      operation = prepared?.operation;
+      const retained = buyer.soleRetainedPurchase();
+      if (operation?.id === undefined || retained?.operationId !== operation.id || retained?.accountId !== selection.accountId) {
+        refuseStep('prepare', refusalError('retained_purchase_mismatch', 'the retained purchase is not the one just prepared'));
+        return await finish();
+      }
+      operationId = retained.operationId;
+      token = retained.token;
+      record.purchaseId = operation.id;
+      stepOf('prepare');
+      completed = 'prepare';
+    } else {
+      operation = resumed.retained.operation;
+      operationId = resumed.retained.operationId;
+      token = resumed.retained.token;
+      record.purchaseId = operationId;
+      const entry = planResumeEntry(operation);
+      if (entry.error) { refuseStep('prepare', entry.error); return await finish(); }
+      completed = entry.completed;
+      savedBeginProofSignature = entry.savedBeginProofSignature ?? null;
+      savedDelegationSignature = entry.savedDelegationSignature ?? null;
+      identityMessage = entry.identityMessage ?? null;
+      presentationSignature = entry.presentationSignature ?? null;
+      waitBeforeCommitCheck = entry.waitBeforeCommitCheck ?? true;
+      resumeAction = entry.action ?? null;
+      forcePoll = entry.forcePoll === true;
     }
-    operationId = retained.operationId;
-    token = retained.token;
-    record.purchaseId = operation.id;
-    stepOf('prepare');
-    completed = 'prepare';
+
+    if (resumeAction === 'replanAgreement') {
+      try {
+        currentStep = 'agreement-plan';
+        const answer = await activeCall(() => buyer.service.agreementPlan({ operationId, token, signature: presentationSignature }));
+        operation = answer.operation;
+        agreementRequest = answer.request;
+        stepOf('agreement-plan');
+        completed = 'agreementPlan';
+        resumeAction = null;
+      } catch (error) { refuseStep(currentStep, error); return await finish(); }
+    }
+
+    if (resumeAction === 'resumeApproved') {
+      try {
+        currentStep = 'payment-approval';
+        const answer = await activeCall(() => buyer.service.prepareHandoff({ operationId, token }));
+        if (answer?.refused === 'native_payment_already_issued') {
+          resumeAction = 'recoverPayment';
+        } else if (answer?.payload === undefined || answer.payload === null) {
+          throw refusalError(answer?.refused ?? 'payment_handoff_refused', 'the purchase service returned no payment payload');
+        } else {
+          handoff = answer;
+          operation = answer.operation ?? operation;
+          completed = 'approve';
+          resumeAction = null;
+        }
+      } catch (error) { refuseStep(currentStep, error); return await finish(); }
+    }
+
+    if (resumeAction === 'recoverPayment' || resumeAction === 'recoverReported') {
+      try {
+        const outcome = await recoverFromHandoff(resumeAction === 'recoverReported');
+        if (outcome.done) return await finish();
+        forcePoll = outcome.forcePoll === true;
+      } catch (error) { refuseStep(currentStep, error); return await finish(); }
+    }
+
+    if (forcePoll) {
+      currentStep = 'verify-deal-poll';
+      try {
+        const verified = await poll((answer) => {
+          operation = answer.operation ?? operation;
+          return answer.verification;
+        });
+        if (verified) return await finish();
+        if (latch.stopped()) return await finish();
+        completed = 'verify-deal-poll';
+      } catch (error) { refuseStep(currentStep, error); return await finish(); }
+    }
 
     for (;;) {
       if (latch.stopped()) break;
@@ -322,7 +523,8 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           stepOf('agreement-begin-request'); completed = 'agreementBeginRequest';
         } else if (next === 'agreementBeginAccept') {
           currentStep = 'agreement-begin-accept';
-          const buyerProofSignature = await sign(beginMessage);
+          const buyerProofSignature = savedBeginProofSignature ?? await sign(beginMessage);
+          savedBeginProofSignature = null;
           const answer = await activeCall(() => buyer.service.agreementBeginAccept({ operationId, token, buyerProofSignature }));
           operation = answer.operation;
           stepOf('agreement-begin-accept'); completed = 'agreementBeginAccept';
@@ -334,14 +536,15 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           stepOf('agreement-identity'); completed = 'agreementIdentity';
         } else if (next === 'agreementDelegation') {
           currentStep = 'agreement-delegation';
-          const delegationSignature = await sign(delegationMessage);
+          const delegationSignature = savedDelegationSignature ?? await sign(delegationMessage);
+          savedDelegationSignature = null;
           const answer = await activeCall(() => buyer.service.agreementDelegation({ operationId, token, delegationSignature }));
           operation = answer.operation;
           identityMessage = answer.message;
           stepOf('agreement-delegation'); completed = 'agreementDelegation';
         } else if (next === 'agreementIdentityAccept') {
           currentStep = 'agreement-identity-accept';
-          presentationSignature = await sign(identityMessage);
+          presentationSignature = presentationSignature ?? await sign(identityMessage);
           const answer = await activeCall(() => buyer.service.agreementIdentityAccept({ operationId, token, presentationSignature }));
           operation = answer.operation;
           stepOf('agreement-identity-accept'); completed = 'agreementIdentityAccept';
@@ -365,19 +568,13 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           assertActive();
           const answer = await buyer.service.agreementSubmit({ operationId, token, ...agreementSignatures });
           operation = answer.operation;
-          const createHash = operation?.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
-          if (typeof createHash === 'string' && CREATE_HASH.test(createHash)) record.transaction('agreement-submit', createHash);
-          const tuple = operation?.state?.protocol?.commitment?.anchoredB64;
-          if (tuple) {
-            const commitment = JSON.parse(Buffer.from(tuple, 'base64').toString('utf8'));
-            const hash = commitment.anchorReceipt.transactionRef.value;
-            if (CREATE_HASH.test(hash)) record.transaction('agreement-submit', hash);
-          }
+          recordAnchorHashes(record, operation);
           assertActive();
           stepOf('agreement-submit'); completed = 'agreementSubmit';
         } else if (next === 'agreementCommitPending') {
           currentStep = 'agreement-submit';
-          const advanced = await awaitAgreementCommit({ waitBeforeFirst: true });
+          const advanced = await awaitAgreementCommit({ waitBeforeFirst: waitBeforeCommitCheck });
+          waitBeforeCommitCheck = true;
           if (advanced) continue;
           break;
         } else if (next === 'approval') {
@@ -476,6 +673,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
       } finally { clock.clearTimer(timer); }
       if (answer === DEADLINE || clock.now() >= end) return stopPending();
       operation = answer?.operation ?? operation;
+      recordAnchorHashes(record, operation);
       if (operation?.status !== 'agreement_pending') return true;
     }
   }

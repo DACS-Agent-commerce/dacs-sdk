@@ -38,17 +38,19 @@ const realLimits = await import(limitsUrl);
 const realResult = await import(resultUrl);
 
 // The delegates each test sets. The CLI imports these modules after the mocks are installed.
-const cells = { buyer: null, buyerError: null, seller: null, runPurchase: null, readback: null, readbackOptions: null, writer: realResult.writeResultRecord };
+const cells = { buyer: null, buyerError: null, seller: null, runPurchase: null, resumePurchase: null, buyerState: null, readback: null, readbackOptions: null, writer: realResult.writeResultRecord };
 const policyOpens = { count: 0 };
 
 const refusal = (code, message = code) => Object.assign(new Error(message), { code });
 
 mock.module(buyerUrl, { namedExports: { ...realBuyer,
   async composeTestnetBuyer(options) { if (cells.buyerError) throw cells.buyerError; return cells.buyer(options); },
+  async openBuyerState(options) { if (cells.buyerState) return cells.buyerState(options); return realBuyer.openBuyerState(options); },
+  soleRetainedPurchase: (state) => state?.retained ?? realBuyer.soleRetainedPurchase(state),
   createInRunPassiveReadback: (buyer) => ({ service: buyer.openPassiveService() }),
   async openBuyerReadback(options) { cells.readbackOptions = options; return cells.readback(options); } } });
 mock.module(sellerUrl, { namedExports: { ...realSeller, startSellerProcess: (...args) => cells.seller(...args) } });
-mock.module(stepsUrl, { namedExports: { ...realSteps, runPurchase: (...args) => cells.runPurchase(...args) } });
+mock.module(stepsUrl, { namedExports: { ...realSteps, runPurchase: (...args) => cells.runPurchase(...args), resumePurchase: (...args) => cells.resumePurchase(...args) } });
 mock.module(limitsUrl, { namedExports: { ...realLimits,
   async openPurchasePolicy(options) { policyOpens.count += 1; return realLimits.openPurchasePolicy(options); } } });
 mock.module(resultUrl, { namedExports: { ...realResult, writeResultRecord: (...args) => cells.writer(...args) } });
@@ -626,6 +628,127 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   assert.match(help.written(), /same state directory/);
   assert.match(help.written(), /session-key/);
   assert.match(help.written(), /"delegatedSessions".*"encryptionKeyPath".*seller-session-key\.json/);
+  assert.match(help.written(), /same --state-dir/i);
+});
+
+test('a second `buy` on a state dir with one open purchase resumes it without starting a new purchase, refuses mismatches before any seller/request, reports ended purchases, enforces token window and busy lock', async (t) => {
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const makeState = (operation) => ({
+    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
+    ops: { get: () => operation },
+    close() {},
+  });
+  const seedDir = async (world) => {
+    await mkdir(world.stateDir, { mode: 0o700 });
+    await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+    await writeFile(join(world.stateDir, 'purchases.sqlite'), '');
+  };
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+
+  // Open purchase continues via resumePurchase with mode 'resume'.
+  const openWorld = await setup(t);
+  await seedDir(openWorld);
+  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'agreement-anchored', signatures: { agreement: 's' } } } };
+  cells.buyerState = () => makeState(openOp);
+  let composedMode = null, resumedCalls = 0, runCalls = 0;
+  cells.buyer = (options) => {
+    composedMode = options.mode;
+    return { ...fakeBuyer(), soleRetainedOperation: () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved', operation: openOp }) };
+  };
+  cells.seller = sellerStub;
+  cells.runPurchase = async () => { runCalls += 1; };
+  cells.resumePurchase = async ({ record }) => { resumedCalls += 1; record.success = true; record.stop = { reason: 'none' }; return record; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(openWorld), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(composedMode, 'resume');
+  assert.equal(resumedCalls, 1);
+  assert.equal(runCalls, 0);
+
+  // Mismatch refuses before starting seller or composing buyer, naming the differing field.
+  for (const [override, field] of [
+    [{ 'listing-id': 'other-listing' }, 'listingId'],
+    [{ 'listing-version': '9' }, 'listingVersion'],
+    [{ 'buyer-address': 'OTHER-buyer-address' }, 'buyerAddress'],
+    [{ 'fee-ceiling-os': '100' }, 'price'],
+  ]) {
+    const mismatchWorld = await setup(t);
+    await seedDir(mismatchWorld);
+    cells.buyerState = () => makeState(openOp);
+    let started = 0;
+    cells.buyer = () => { started += 1; return fakeBuyer(); };
+    cells.seller = () => { started += 1; return sellerStub(); };
+    const term = terminal();
+    assert.equal(await runTestnetBuy({ argv: buyArgv(mismatchWorld, override), io: term.io, clock: cliClock() }), 1);
+    assert.equal(started, 0);
+    assert.match(term.written(), new RegExp(field));
+    assert.equal((await readRecord(mismatchWorld.resultPath)).stop.code, 'resume_selector_mismatch');
+  }
+
+  // Policy mismatch refuses before starting seller or composing buyer, naming policy.
+  const policyWorld = await setup(t);
+  await mkdir(policyWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(policyWorld.stateDir, 'purchase-policy.json'), `${canonicalize({ ...POLICY, origin: 'https://other.example.com' })}\n`, { mode: 0o600 });
+  await writeFile(join(policyWorld.stateDir, 'purchases.sqlite'), '');
+  let policyStarted = 0;
+  cells.buyer = () => { policyStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { policyStarted += 1; return sellerStub(); };
+  const policyTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(policyWorld), io: policyTerm.io, clock: cliClock() }), 1);
+  assert.equal(policyStarted, 0);
+  assert.match(policyTerm.written(), /policy/);
+  assert.equal((await readRecord(policyWorld.resultPath)).stop.code, 'purchase_policy_invalid');
+
+  // Ended purchase reports as such without starting seller or composing buyer.
+  for (const [status, stage, code] of [
+    ['settled_verified', 'delivered', 'purchase_already_delivered'],
+    ['cancelled', 'identity', 'purchase_cancelled'],
+    ['expired', 'identity', 'purchase_expired'],
+    ['agreement_rejected', 'agreement-rejected', 'purchase_refused'],
+  ]) {
+    const endedWorld = await setup(t);
+    await seedDir(endedWorld);
+    cells.buyerState = () => makeState({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status, terms: savedTerms, state: { protocol: { stage } } });
+    let started = 0;
+    cells.buyer = () => { started += 1; return fakeBuyer(); };
+    cells.seller = () => { started += 1; return sellerStub(); };
+    const term = terminal();
+    assert.equal(await runTestnetBuy({ argv: buyArgv(endedWorld), io: term.io, clock: cliClock() }), 1);
+    assert.equal(started, 0);
+    assert.equal((await readRecord(endedWorld.resultPath)).stop.code, code);
+    assert.match(term.written(), /new state directory/i);
+  }
+
+  // Elapsed token window refuses without starting seller or calling buyer.
+  const expiredWindowWorld = await setup(t);
+  await seedDir(expiredWindowWorld);
+  cells.buyerState = () => makeState({ ...openOp, terms: { ...savedTerms, preparedAt: new Date(EPOCH - 840_000).toISOString() } });
+  let windowStarted = 0;
+  cells.buyer = () => { windowStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { windowStarted += 1; return sellerStub(); };
+  const windowTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(expiredWindowWorld), io: windowTerm.io, clock: cliClock() }), 1);
+  assert.equal(windowStarted, 0);
+  assert.equal((await readRecord(expiredWindowWorld.resultPath)).stop.code, 'token_window_elapsed');
+  assert.match(windowTerm.written(), /readback/i);
+
+  // Busy directory held by another run refuses state_dir_busy.
+  const busyWorld = await setup(t);
+  await seedDir(busyWorld);
+  const { acquireRunLock } = await import('../../scripts/testnet-buy/resume.mjs');
+  const held = await acquireRunLock(busyWorld.stateDir);
+  t.after(() => held.release());
+  let busyStarted = 0;
+  cells.buyer = () => { busyStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { busyStarted += 1; return sellerStub(); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(busyWorld), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(busyStarted, 0);
+  assert.equal((await readRecord(busyWorld.resultPath)).stop.code, 'state_dir_busy');
 });
 
 test('an `agreement_commit_pending` stop prints the clear continue sentence on stdout and writes the fixed code and action in the result record', async (t) => {

@@ -1,0 +1,196 @@
+// Continuation checks and exclusive run lock for `testnet-buy.mjs buy` on an existing state directory.
+// Uses only Node built-ins; touches no package code.
+import { constants } from 'node:fs';
+import * as nodeFs from 'node:fs/promises';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const LOCK_FILE = 'run.lock.sqlite';
+const DATABASE_FILE = 'purchases.sqlite';
+const POSITIVE_OS = /^[1-9][0-9]*$/;
+const FINAL_DELIVERY_STAGES = new Set(['delivery-ready', 'delivered']);
+const OPEN_STATUSES = new Set([
+  'agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain', 'broadcast_reported',
+]);
+const REFUSED_STATUSES = new Set(['agreement_rejected', 'payment_failed', 'payment_mismatch', 'terms_changed', 'superseded']);
+
+/** TOKEN_WINDOW_ELAPSED_MESSAGE explains what helps once the 14-minute token window has ended. */
+export const TOKEN_WINDOW_ELAPSED_MESSAGE = 'The 14-minute token window has ended; nothing new was signed or sent. Run readback on this same state directory before starting any new purchase in a new state directory.';
+
+const refusal = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
+
+async function isRegularFile(path, fsOps = nodeFs) {
+  try {
+    const info = await fsOps.lstat(path);
+    return info.isFile();
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw refusal('state_dir_invalid', 'the state directory could not be inspected', { cause: error });
+  }
+}
+
+/** hasSavedPurchaseDb(stateDir) returns true when `<stateDir>/purchases.sqlite` is a regular file. */
+export const hasSavedPurchaseDb = (stateDir, fsOps = nodeFs) => isRegularFile(join(stateDir, DATABASE_FILE), fsOps);
+
+/** hasRunLockFile(stateDir) returns true when `<stateDir>/run.lock.sqlite` is a regular file. */
+export const hasRunLockFile = (stateDir, fsOps = nodeFs) => isRegularFile(join(stateDir, LOCK_FILE), fsOps);
+
+function isBusyError(error) {
+  const text = String(error?.message ?? error);
+  return error?.errcode === 5 || /database is locked|SQLITE_BUSY|database table is locked/i.test(text);
+}
+
+/**
+ * acquireRunLock(stateDir) acquires a kernel-released exclusive SQLite lock on `<stateDir>/run.lock.sqlite` with zero
+ * busy timeout. Throws Error `state_dir_busy` when another run holds the lock, or `state_dir_invalid` if the lock file
+ * cannot be opened safely. Returns `{ release() }`, which is idempotent.
+ */
+export async function acquireRunLock(stateDir) {
+  const path = join(stateDir, LOCK_FILE);
+  let handle;
+  try {
+    handle = await nodeFs.open(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+  } catch (cause) {
+    throw refusal('state_dir_invalid', 'the run lock file could not be opened', { cause });
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+  let db, locked = false, released = false;
+  try {
+    db = new DatabaseSync(path);
+    db.exec('PRAGMA busy_timeout = 0');
+    db.exec('BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY);');
+    locked = true;
+  } catch (cause) {
+    db?.close();
+    if (isBusyError(cause)) throw refusal('state_dir_busy', 'another run is using this state directory', { cause });
+    throw refusal('state_dir_invalid', 'the run lock could not be acquired', { cause });
+  }
+  return Object.freeze({
+    release() {
+      if (released) return;
+      released = true;
+      if (locked) {
+        try { db.exec('ROLLBACK'); } catch { /* connection already rolled back */ }
+        locked = false;
+      }
+      try { if (db.isOpen) db.close(); } catch { /* already closed */ }
+    },
+  });
+}
+
+/**
+ * classifySavedPurchase(operation) classifies the retained purchase as `{ state: 'open' }`,
+ * `{ state: 'ended', code, status, message }`, or `{ state: 'unsupported', code, status, message }`.
+ */
+export function classifySavedPurchase(operation) {
+  const status = operation?.status;
+  const stage = operation?.state?.protocol?.stage;
+  if (status === 'settled_verified') {
+    if (FINAL_DELIVERY_STAGES.has(stage)) {
+      return {
+        state: 'ended',
+        code: 'purchase_already_delivered',
+        status: 'delivered',
+        message: 'The saved purchase is already delivered; a new purchase needs a new state directory.',
+      };
+    }
+    return { state: 'open' };
+  }
+  if (status === 'cancelled') {
+    return {
+      state: 'ended',
+      code: 'purchase_cancelled',
+      status: 'cancelled',
+      message: 'The saved purchase was cancelled; a new purchase needs a new state directory.',
+    };
+  }
+  if (status === 'expired') {
+    return {
+      state: 'ended',
+      code: 'purchase_expired',
+      status: 'expired',
+      message: 'The saved purchase expired without payment; a new purchase needs a new state directory.',
+    };
+  }
+  if (REFUSED_STATUSES.has(status)) {
+    return {
+      state: 'ended',
+      code: 'purchase_refused',
+      status,
+      message: `The saved purchase ended (${status}); a new purchase needs a new state directory.`,
+    };
+  }
+  if (OPEN_STATUSES.has(status)) return { state: 'open' };
+  return {
+    state: 'unsupported',
+    code: 'unexpected_purchase_state',
+    status: typeof status === 'string' ? status : 'unknown',
+    message: 'The saved purchase is in a state that this command cannot continue; nothing new was signed or paid.',
+  };
+}
+
+function mismatch(field, message) {
+  return refusal('resume_selector_mismatch', message, { field });
+}
+
+/**
+ * checkResumeMatch({ operation, selection, buyerAddress, feeCeilingOs }) verifies before any network or seller request
+ * that the command line matches the saved purchase on listingId, listingVersion, seller, buyerAddress and that the
+ * fee ceiling covers the saved purchase price. Throws Error `resume_selector_mismatch` with `field` naming the difference.
+ */
+export function checkResumeMatch({ operation, selection, buyerAddress, feeCeilingOs }) {
+  const terms = operation?.terms;
+  if (terms?.listing?.listingId !== selection.listingId) {
+    throw mismatch('listingId', 'the command line listingId differs from the saved purchase');
+  }
+  if (terms?.listing?.version !== selection.version) {
+    throw mismatch('listingVersion', 'the command line listingVersion differs from the saved purchase');
+  }
+  if (terms?.seller?.claim !== selection.seller) {
+    throw mismatch('seller', 'the command line seller differs from the saved purchase');
+  }
+  if (terms?.buyer?.wallet !== buyerAddress) {
+    throw mismatch('buyerAddress', 'the command line buyerAddress differs from the saved purchase');
+  }
+  const savedPrice = terms?.price?.amountOs;
+  if (typeof savedPrice !== 'string' || !POSITIVE_OS.test(savedPrice)) {
+    throw mismatch('price', 'the saved purchase price is missing or malformed');
+  }
+  if (typeof feeCeilingOs === 'string' && POSITIVE_OS.test(feeCeilingOs) && BigInt(feeCeilingOs) < BigInt(savedPrice)) {
+    throw mismatch('price', 'the command line fee ceiling is below the saved purchase price');
+  }
+}
+
+/**
+ * checkResumeListingMatch({ operation, verified }) verifies that the freshly verified Listing matches the saved
+ * purchase's listingId, listingVersion, contentHash, seller claim, payee and price.
+ */
+export function checkResumeListingMatch({ operation, verified }) {
+  const terms = operation?.terms;
+  if (verified?.listingId !== terms?.listing?.listingId) throw mismatch('listingId', 'the verified listingId differs from the saved purchase');
+  if (verified?.version !== terms?.listing?.version) throw mismatch('listingVersion', 'the verified listingVersion differs from the saved purchase');
+  if (verified?.contentHash !== terms?.listing?.contentHash) throw mismatch('listing', 'the verified Listing hash differs from the saved purchase');
+  if (verified?.seller !== terms?.seller?.claim) throw mismatch('seller', 'the verified seller differs from the saved purchase');
+  if (verified?.payee !== terms?.seller?.payee) throw mismatch('seller', 'the verified seller payee differs from the saved purchase');
+  if (verified?.price?.amountOs !== terms?.price?.amountOs) throw mismatch('price', 'the verified Listing price differs from the saved purchase');
+}
+
+/**
+ * computeTokenWindowEnd(operation, { clock, now, tokenWindowMs }) derives the monotonic token window end from the saved
+ * `terms.preparedAt`, using the same rule as readback. Throws Error `buyer_readback_window_invalid` for an invalid clock
+ * or prepare timestamp.
+ */
+export function computeTokenWindowEnd(operation, { clock, now, tokenWindowMs = 840_000 }) {
+  const preparedAt = operation?.terms?.preparedAt;
+  const epoch = now();
+  const preparedMs = typeof preparedAt === 'string' ? Date.parse(preparedAt) : NaN;
+  if (!Number.isSafeInteger(epoch) || epoch < 1 || Number.isNaN(preparedMs) || new Date(preparedMs).toISOString() !== preparedAt || preparedMs > epoch) {
+    throw refusal('buyer_readback_window_invalid', 'the retained purchase has no valid prepare time to bound its token window');
+  }
+  const remainingMs = tokenWindowMs - (epoch - preparedMs);
+  return { remainingMs, tokenWindowEnd: remainingMs <= 0 ? clock.now() : clock.now() + remainingMs };
+}
+
+/** formatMismatchMessage(field) returns one clear sentence naming the differing field. */
+export const formatMismatchMessage = (field) => `The saved purchase differs on: ${field}. Nothing was requested or paid.`;

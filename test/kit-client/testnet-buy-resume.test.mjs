@@ -1,0 +1,348 @@
+// Tests for continuing an open testnet purchase across every saved stage, exclusive run locks,
+// selector/price/policy mismatch refusals, ended purchase classification and the original token window.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
+import { createRunRecord, resumePurchase } from '../../scripts/testnet-buy/steps.mjs';
+import { acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage } from '../../scripts/testnet-buy/resume.mjs';
+
+const ACCOUNT = 'local:TEST-buyer-address';
+const WALLET = 'TEST-buyer-address';
+const RETAINED_ID = 'pur_0123456789ABCDEF';
+const CREATE_HASH = 'cd'.repeat(32);
+const PAY_HASH = 'ab'.repeat(32);
+const LISTING_HASH = 'ef'.repeat(32);
+const SELECTION = Object.freeze({
+  accountId: ACCOUNT, listingId: 'TEST-listing', version: 3, seller: 'did:demos:agent:TEST-seller',
+  publicEndpoint: 'https://seller.example.com', idempotencyKey: 'resume', walletAddress: WALLET,
+  protocol: 'dacs-sr2-wallet-agreement',
+});
+const TERMS = Object.freeze({
+  listing: { listingId: 'TEST-listing', version: 3, contentHash: LISTING_HASH },
+  seller: { claim: 'did:demos:agent:TEST-seller', payee: 'TEST-payee' },
+  buyer: { accountId: ACCOUNT, wallet: WALLET },
+  price: { amountOs: '2500000000' },
+  preparedAt: '2026-11-01T12:00:00.000Z',
+});
+
+const op = (status, protocol, terms = TERMS) => ({
+  id: RETAINED_ID, accountId: ACCOUNT, status, terms, state: { protocol },
+});
+
+function clock({ start = 5_000 } = {}) {
+  let now = start, nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => now,
+    setTimer(fire, ms) {
+      if (ms === 2_000 || ms === 5_000) { now += ms; fire(); return 0; }
+      const key = nextId++;
+      timers.set(key, { at: now + ms, fire });
+      return key;
+    },
+    clearTimer(key) { timers.delete(key); },
+    advance(ms) {
+      now += ms;
+      for (const [key, timer] of [...timers]) if (timer.at <= now) { timers.delete(key); timer.fire(); }
+    },
+  };
+}
+
+function passiveService() {
+  return {
+    calls: [],
+    async verifyDeal(request) {
+      this.calls.push(request);
+      return { verification: { outcome: 'readback_only', authority: 'unqualified_host', observation: { status: 'included' }, termsMatch: true } };
+    },
+    status() { return {}; },
+  };
+}
+
+function makeBuyer() {
+  const calls = [], signs = [], sends = [], handlers = new Map();
+  const track = (name, args) => calls.push({ name, args });
+  const methods = [
+    'prepare', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation',
+    'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'protocolRecheck',
+    'issueApprovalChallenge', 'approve', 'prepareHandoff', 'reportWalletResult', 'verifyDeal',
+  ];
+  const service = {};
+  for (const name of methods) {
+    service[name] = async (...args) => {
+      track(name, args);
+      const fn = handlers.get(name);
+      if (!fn) throw Object.assign(new Error(`unscripted ${name}`), { code: 'test_unscripted' });
+      return fn(...args);
+    };
+  }
+  const wallet = {
+    async request(req, opts) {
+      if (req.method === 'sign') {
+        signs.push(req.params[0]);
+        return { success: true, data: { signature: `SIG-${signs.length}` } };
+      }
+      if (req.method === 'sendTransaction') {
+        sends.push({ req, opts });
+        return { success: true, data: { hash: PAY_HASH } };
+      }
+      return { success: false, error: { code: 'unsupported' } };
+    },
+  };
+  const buyer = {
+    service, wallet, calls, signs, sends, accountId: ACCOUNT, walletAddress: WALLET,
+    soleRetainedPurchase: () => ({ accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved' }),
+    on(name, fn) { handlers.set(name, fn); return buyer; },
+    count: (name) => calls.filter((c) => c.name === name).length,
+  };
+  // Default happy handlers for advancing from any stage to delivery.
+  buyer.on('agreementBeginRequest', () => ({ operation: op('agreement_pending', { stage: 'identity' }), message: 'MSG-begin' }));
+  buyer.on('agreementBeginAccept', () => ({ operation: op('agreement_pending', { stage: 'identity', sessionBegin: { claim: 'claim-1', scope: { a: 1 }, body: { scope: { a: 1 } } } }) }));
+  buyer.on('agreementIdentity', () => ({ operation: op('agreement_pending', { stage: 'identity', sessionBegin: { claim: 'claim-1' } }), delegation: { message: 'MSG-del' } }));
+  buyer.on('agreementDelegation', () => ({ operation: op('agreement_pending', { stage: 'identity', sessionBegin: { claim: 'claim-1' }, sessionDelegation: { signature: 'SAVED-DEL' }, identity: { message: 'MSG-id' }, challenge: { sessionNonce: 'n1' } }), message: 'MSG-id' }));
+  buyer.on('agreementIdentityAccept', () => ({ operation: op('agreement_pending', { stage: 'identity' }) }));
+  buyer.on('agreementContextAccept', () => ({ operation: op('agreement_pending', { stage: 'identity' }) }));
+  buyer.on('agreementPlan', () => ({ operation: op('agreement_pending', { stage: 'agreement-signing', planned: {} }), request: { agreementMessage: 'MSG-agree', anchorMessage: null } }));
+  buyer.on('agreementSubmit', () => ({ operation: op('awaiting_approval', { stage: 'seller-committed', agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } }) }));
+  buyer.on('protocolRecheck', () => ({ operation: op('awaiting_approval', { stage: 'seller-committed', agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } }) }));
+  buyer.on('issueApprovalChallenge', () => ({ challengeId: 'ch-1', message: 'MSG-approve' }));
+  buyer.on('approve', () => ({ operation: op('payment_handoff', { stage: 'seller-committed' }), payload: { content: { amount: '2500000000' } } }));
+  buyer.on('prepareHandoff', () => ({ operation: op('payment_handoff', { stage: 'seller-committed' }), payload: { content: { amount: '2500000000' } } }));
+  buyer.on('reportWalletResult', () => ({ operation: op('broadcast_reported', { stage: 'seller-committed' }) }));
+  buyer.on('verifyDeal', () => ({ operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } }));
+  return buyer;
+}
+
+async function runResume(buyer, operation, { c = clock(), tokenWindowEnd = c.now() + 600_000 } = {}) {
+  const latch = createRunLatch();
+  const record = createRunRecord('2026-11-01T12:01:00.000Z');
+  const passive = passiveService();
+  const retained = { accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved', operation };
+  await resumePurchase({ buyer, passiveReadback: { service: passive }, latch, record, selection: SELECTION, clock: c, retained, tokenWindowEnd });
+  return { record, latch, passive };
+}
+
+test('acquireRunLock refuses a second simultaneous holder with state_dir_busy and allows reacquisition after release', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dacs-lock-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const first = await acquireRunLock(dir);
+  await assert.rejects(() => acquireRunLock(dir), { code: 'state_dir_busy' });
+  first.release();
+  first.release();
+  const second = await acquireRunLock(dir);
+  second.release();
+});
+
+test('classifySavedPurchase distinguishes ended, open and unsupported states', () => {
+  assert.equal(classifySavedPurchase(op('settled_verified', { stage: 'delivered' })).code, 'purchase_already_delivered');
+  assert.equal(classifySavedPurchase(op('settled_verified', { stage: 'delivery-ready' })).code, 'purchase_already_delivered');
+  assert.equal(classifySavedPurchase(op('settled_verified', { stage: 'payment-evidenced' })).state, 'open');
+  assert.equal(classifySavedPurchase(op('cancelled', {})).code, 'purchase_cancelled');
+  assert.equal(classifySavedPurchase(op('expired', {})).code, 'purchase_expired');
+  for (const status of ['agreement_rejected', 'payment_failed', 'payment_mismatch', 'terms_changed', 'superseded']) {
+    assert.equal(classifySavedPurchase(op(status, {})).code, 'purchase_refused');
+  }
+  for (const status of ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain', 'broadcast_reported']) {
+    assert.equal(classifySavedPurchase(op(status, { stage: 'identity' })).state, 'open');
+  }
+  assert.equal(classifySavedPurchase(op('publication_handoff', {})).state, 'unsupported');
+});
+
+test('checkResumeMatch and checkResumeListingMatch refuse naming each differing field', () => {
+  const base = op('agreement_pending', { stage: 'identity' });
+  checkResumeMatch({ operation: base, selection: SELECTION, buyerAddress: WALLET, feeCeilingOs: '5000000000' });
+  const cases = [
+    ['listingId', { selection: { ...SELECTION, listingId: 'other' } }],
+    ['listingVersion', { selection: { ...SELECTION, version: 4 } }],
+    ['seller', { selection: { ...SELECTION, seller: 'did:demos:agent:other' } }],
+    ['buyerAddress', { buyerAddress: 'OTHER-wallet' }],
+    ['price', { feeCeilingOs: '100' }],
+  ];
+  for (const [field, override] of cases) {
+    assert.throws(
+      () => checkResumeMatch({ operation: base, selection: SELECTION, buyerAddress: WALLET, feeCeilingOs: '5000000000', ...override }),
+      (error) => error.code === 'resume_selector_mismatch' && error.field === field && formatMismatchMessage(field).includes(field),
+    );
+  }
+  const verified = { listingId: 'TEST-listing', version: 3, contentHash: LISTING_HASH, seller: SELECTION.seller, payee: 'TEST-payee', price: { amountOs: '2500000000' } };
+  checkResumeListingMatch({ operation: base, verified });
+  assert.throws(() => checkResumeListingMatch({ operation: base, verified: { ...verified, price: { amountOs: '9999999999' } } }), { code: 'resume_selector_mismatch', field: 'price' });
+  assert.throws(() => checkResumeListingMatch({ operation: base, verified: { ...verified, contentHash: '0'.repeat(64) } }), { code: 'resume_selector_mismatch', field: 'listing' });
+});
+
+test('computeTokenWindowEnd keeps the original 14-minute window from terms.preparedAt', () => {
+  const c = clock({ start: 1_000 });
+  const preparedMs = Date.parse(TERMS.preparedAt);
+  const open = computeTokenWindowEnd(op('agreement_pending', {}), { clock: c, now: () => preparedMs + 60_000 });
+  assert.equal(open.remainingMs, 780_000);
+  assert.equal(open.tokenWindowEnd, 781_000);
+  const elapsed = computeTokenWindowEnd(op('agreement_pending', {}), { clock: c, now: () => preparedMs + 840_000 });
+  assert.equal(elapsed.remainingMs, 0);
+  assert.equal(elapsed.tokenWindowEnd, 1_000);
+  assert.throws(() => computeTokenWindowEnd(op('agreement_pending', {}, { ...TERMS, preparedAt: 'bad' }), { clock: c, now: () => preparedMs }), { code: 'buyer_readback_window_invalid' });
+});
+
+test('resume from prepared continues without calling prepare', async () => {
+  const buyer = makeBuyer();
+  const { record } = await runResume(buyer, op('agreement_pending', { stage: 'identity' }));
+  assert.equal(record.success, true);
+  assert.equal(buyer.count('prepare'), 0);
+  assert.equal(buyer.count('agreementBeginRequest'), 1);
+  assert.equal(buyer.count('agreementSubmit'), 1);
+  assert.equal(buyer.sends.length, 1);
+});
+
+test('resume from identity reuses saved begin, delegation and presentation signatures without re-signing', async () => {
+  // Saved begin proof
+  const b1 = makeBuyer();
+  const r1 = await runResume(b1, op('agreement_pending', { stage: 'identity', sessionBegin: { body: { buyerProof: { signature: 'SAVED-BEGIN' } } } }));
+  assert.equal(r1.record.success, true);
+  assert.equal(b1.count('agreementBeginRequest'), 0);
+  assert.equal(b1.count('agreementBeginAccept'), 1);
+  assert.equal(b1.calls.find((c) => c.name === 'agreementBeginAccept').args[0].buyerProofSignature, 'SAVED-BEGIN');
+  assert.equal(b1.signs.includes('MSG-begin'), false);
+
+  // Saved delegation signature with missing identity/challenge
+  const b2 = makeBuyer();
+  const r2 = await runResume(b2, op('agreement_pending', { stage: 'identity', sessionBegin: { claim: 'claim-1' }, sessionDelegation: { signature: 'SAVED-DEL' } }));
+  assert.equal(r2.record.success, true);
+  assert.equal(b2.count('agreementIdentity'), 0);
+  assert.equal(b2.count('agreementDelegation'), 1);
+  assert.equal(b2.calls.find((c) => c.name === 'agreementDelegation').args[0].delegationSignature, 'SAVED-DEL');
+  assert.equal(b2.signs.includes('MSG-del'), false);
+
+  // Saved presentation signature with missing contextChallenge
+  const b3 = makeBuyer();
+  const r3 = await runResume(b3, op('agreement_pending', {
+    stage: 'identity',
+    sessionBegin: { claim: 'claim-1', scope: { a: 1 }, body: { scope: { a: 1 } } },
+    sessionDelegation: { signature: 'SAVED-DEL' },
+    identity: { message: 'MSG-id' },
+    challenge: { sessionNonce: 'n1' },
+    buyerBundle: { sessionNonce: 'n1', presentation: { signatures: [{ signature: 'SAVED-PRES' }] } },
+  }));
+  assert.equal(r3.record.success, true);
+  assert.equal(b3.calls.find((c) => c.name === 'agreementIdentityAccept').args[0].presentationSignature, 'SAVED-PRES');
+  assert.equal(b3.calls.find((c) => c.name === 'agreementPlan').args[0].signature, 'SAVED-PRES');
+  assert.equal(b3.signs.includes('MSG-id'), false);
+});
+
+test('resume with a saved Agreement signature never re-signs or re-submits and rechecks immediately', async () => {
+  for (const stage of ['agreement-signing', 'agreement-anchored']) {
+    const buyer = makeBuyer();
+    const saved = op('agreement_pending', { stage, planned: {}, signatures: { agreement: 'SAVED-AGREE' } });
+    const { record } = await runResume(buyer, saved);
+    assert.equal(record.success, true);
+    assert.equal(buyer.count('prepare'), 0);
+    assert.equal(buyer.count('agreementPlan'), 0);
+    assert.equal(buyer.count('agreementSubmit'), 0);
+    assert.equal(buyer.count('protocolRecheck'), 1);
+    assert.deepEqual(buyer.signs, ['MSG-approve']);
+    assert.equal(buyer.sends.length, 1);
+  }
+});
+
+test('resume from agreement-signing without a saved signature re-plans and signs Agreement once', async () => {
+  const buyer = makeBuyer();
+  const saved = op('agreement_pending', {
+    stage: 'agreement-signing',
+    planned: {},
+    buyerBundle: { sessionNonce: 'n1', presentation: { signatures: [{ signature: 'SAVED-PRES' }] } },
+  });
+  const { record } = await runResume(buyer, saved);
+  assert.equal(record.success, true);
+  assert.equal(buyer.count('agreementPlan'), 1);
+  assert.equal(buyer.count('agreementSubmit'), 1);
+  assert.deepEqual(buyer.signs, ['MSG-agree', 'MSG-approve']);
+});
+
+test('resume from seller-committed asks approval and from approved skips re-approval', async () => {
+  const committed = makeBuyer();
+  const rCommitted = await runResume(committed, op('awaiting_approval', { stage: 'seller-committed' }));
+  assert.equal(rCommitted.record.success, true);
+  assert.equal(committed.count('issueApprovalChallenge'), 1);
+  assert.equal(committed.count('approve'), 1);
+  assert.equal(committed.sends.length, 1);
+
+  const approved = makeBuyer();
+  const rApproved = await runResume(approved, op('approved', { stage: 'seller-committed' }));
+  assert.equal(rApproved.record.success, true);
+  assert.equal(approved.count('issueApprovalChallenge'), 0);
+  assert.equal(approved.count('approve'), 0);
+  assert.equal(approved.count('prepareHandoff'), 1);
+  assert.equal(approved.sends.length, 1);
+
+  const alreadyIssued = makeBuyer();
+  alreadyIssued.on('prepareHandoff', () => ({ operation: op('payment_handoff', { stage: 'seller-committed' }), payload: null, refused: 'native_payment_already_issued' }));
+  alreadyIssued.on('protocolRecheck', () => ({ operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } }));
+  const rIssued = await runResume(alreadyIssued, op('approved', { stage: 'seller-committed' }));
+  assert.equal(rIssued.record.success, true);
+  assert.equal(alreadyIssued.sends.length, 0);
+  assert.equal(alreadyIssued.count('protocolRecheck'), 1);
+});
+
+test('resume from payment_handoff or payment_uncertain never calls the wallet and stops unknown when unproven', async () => {
+  for (const status of ['payment_handoff', 'payment_uncertain']) {
+    // Recovered and delivered via protocolRecheck
+    const recovered = makeBuyer();
+    recovered.on('protocolRecheck', () => ({ operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } }));
+    const rOk = await runResume(recovered, op(status, { stage: 'seller-committed' }));
+    assert.equal(rOk.record.success, true);
+    assert.equal(recovered.sends.length, 0);
+    assert.equal(recovered.signs.length, 0);
+    assert.equal(recovered.count('prepareHandoff'), 0);
+    assert.equal(recovered.count('approve'), 0);
+    assert.equal(recovered.count('protocolRecheck'), 1);
+    assert.deepEqual(rOk.record.transactions, [{ step: 'payment-report', hash: PAY_HASH }]);
+
+    // Still unproven (no_transaction_reported) -> unknown, no payment
+    const unproven = makeBuyer();
+    unproven.on('protocolRecheck', () => ({ operation: op(status, { stage: 'seller-committed' }), verification: { outcome: 'no_transaction_reported' } }));
+    const rUnknown = await runResume(unproven, op(status, { stage: 'seller-committed' }));
+    assert.equal(rUnknown.record.success, false);
+    assert.equal(unproven.sends.length, 0);
+    assert.equal(unproven.signs.length, 0);
+    assert.deepEqual(rUnknown.record.stop, { reason: 'unknown-outcome', code: 'payment_recovery_uncertain' });
+
+    // Throws payment_recovery_uncertain -> unknown, no payment
+    const threw = makeBuyer();
+    threw.on('protocolRecheck', () => { throw Object.assign(new Error('uncertain'), { code: 'payment_recovery_uncertain' }); });
+    const rThrew = await runResume(threw, op(status, { stage: 'seller-committed' }));
+    assert.equal(rThrew.record.success, false);
+    assert.equal(threw.sends.length, 0);
+    assert.deepEqual(rThrew.record.stop, { reason: 'unknown-outcome', code: 'payment_recovery_uncertain' });
+  }
+});
+
+test('resume from broadcast_reported and settled_verified completes delivery without touching the wallet', async () => {
+  const reported = makeBuyer();
+  reported.on('protocolRecheck', () => ({ operation: op('broadcast_reported', { stage: 'payment-observed' }) }));
+  const r1 = await runResume(reported, op('broadcast_reported', { stage: 'seller-committed' }));
+  assert.equal(r1.record.success, true);
+  assert.equal(reported.sends.length, 0);
+  assert.equal(reported.signs.length, 0);
+  assert.equal(reported.count('protocolRecheck'), 1);
+  assert.equal(reported.count('verifyDeal'), 1);
+
+  const settled = makeBuyer();
+  const r2 = await runResume(settled, op('settled_verified', { stage: 'payment-evidenced' }));
+  assert.equal(r2.record.success, true);
+  assert.equal(settled.sends.length, 0);
+  assert.equal(settled.signs.length, 0);
+  assert.equal(settled.count('protocolRecheck'), 0);
+  assert.equal(settled.count('verifyDeal'), 1);
+});
+
+test('resume with an elapsed token window makes zero token-authenticated calls', async () => {
+  const buyer = makeBuyer(), c = clock({ start: 5_000 });
+  const { record, passive } = await runResume(buyer, op('agreement_pending', { stage: 'identity' }), { c, tokenWindowEnd: 5_000 });
+  assert.equal(record.success, false);
+  assert.equal(buyer.calls.length, 0);
+  assert.equal(buyer.signs.length, 0);
+  assert.equal(buyer.sends.length, 0);
+  assert.equal(passive.calls.length, 0);
+  assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'token_window_elapsed' });
+});
