@@ -22,7 +22,7 @@ export function commitmentWindow(journal, artifact) {
       || session.agreementHash !== artifact.agreementHash) throw unavailable();
     return deadline - MARGIN_MS - time;
   };
-  return { remaining, check() { if (remaining() <= 0) throw ended(); return true; } };
+  return { bound: host !== undefined, remaining, check() { if (remaining() <= 0) throw ended(); return true; } };
 }
 
 export function commitmentKey(content) {

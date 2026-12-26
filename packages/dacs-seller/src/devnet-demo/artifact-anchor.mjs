@@ -340,6 +340,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // exception closed-access-resend, below): no caller check applies. A publish
   // with resend: false sends none, and still releases a CREATE whose nonce was used.
   const laneResend={resend:true,release:true,authorizeResend:()=>true};
+  async function requireLaneReadback(label,hash,projection,observed) {
+    if(observed.disposition==='included'||released(observed)) return;
+    const message=`the retained seller ${label} requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed,projection)}`;
+    const pending=observed.disposition==='pending'&&createBinding(projection).artifactKind==='FinalityCommitmentRecord';
+    throw Object.assign(new Error(message),{code:'indeterminate',...(pending?{pendingCommitment:hash}:{})});
+  }
   async function reconcilePriorSourceLane(resend) {
     const pending=blockingSourceRows(await sourceCapability.journal.entries(),await journal.entries(),{owner,includeProvenOnChainFailure:true}).map(([,value])=>value).filter((value)=>!isReleasedRow(value));
     const hashes=new Set(pending.map((value)=>value.hash).filter((value)=>typeof value==='string'&&value.length>0));
@@ -350,7 +356,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       // It adds no transaction signature, approval or nonce; refusing it would
       // fence this lane. The source reports it (operator.mjs logs it).
       const hash=[...hashes][0],projection=await publicProjection(hash),observed=await observeSource(hash,projection,undefined,{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed,projection)}`);
+      await requireLaneReadback('source transaction',hash,projection,observed);
     }
   }
 
@@ -371,7 +377,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
       const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed,projection)}`);
+      await requireLaneReadback('wallet CREATE',value.hash,projection,observed);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);
         if(current?.stage==='broadcast-started'&&current.hash===value.hash&&canonicalize(current.signedTransaction)===canonicalize(value.signedTransaction)) await journal.put(key,{...current,stage:'broadcast-accepted',included:observed.disposition==='included'});

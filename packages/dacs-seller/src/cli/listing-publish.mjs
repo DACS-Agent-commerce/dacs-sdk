@@ -310,7 +310,8 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
 
 /**
  * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
- * `listing: <logical address>` and `version: <listing version>` to `stdout`. When seller.json names a `directoryOrigin`, it then
+ * `listing: <logical address>` and `version: <listing version>` to `stdout`. If another job's commitment is pending, it reports
+ * the held write and returns without publishing. When seller.json names a `directoryOrigin`, a completed publication then
  * posts the unsigned Directory hint, after the lock is released, and writes one JSON line: `{"directoryHint":"registered"}` or
  * `{"directoryHint":"already-registered"}`, `{"code":"directory_hint_failed","cause":...}` or, if the guard was turned off
  * meanwhile, `{"code":"kit_operation_guard_off","entry":"postDirectoryHint"}`; none of them changes the command's result.
@@ -353,6 +354,11 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
   } catch (error) {
+    const pending = error?.cause?.cause?.pendingCommitment;
+    if (error?.code === 'listing_publication_unresolved' && /^[a-f0-9]{64}$/.test(pending)) {
+      stdout.write(`Listing publication pending. The wallet awaits readback of commitment ${pending}. Run the seller to reconcile it, then retry publication.\n`);
+      return;
+    }
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
       stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
     }

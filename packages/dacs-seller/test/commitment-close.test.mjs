@@ -248,6 +248,17 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
   assert.equal(calls, before);
 });
 
+test('a read without a host window leaves a pending commitment with readback', async () => {
+  const { hash, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
+  const journal = { get: async () => null };
+  const recovery = createRetainedCreateRecovery({ journal, signRpc: assert.fail, stopped: assert.fail, now: () => 1 });
+  const pending = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
+  assert.equal(await recovery.resendIfEligible(hash, tx, pending, { resend: true }), false);
+  assert.match(await recovery.waitsFor(hash, pending, tx), /no Agreement window/);
+  bindCommitmentWindow(journal, () => undefined, () => 1);
+  await assert.rejects(recovery.resendIfEligible(hash, tx, pending, { resend: true }), { code: 'not-authorized' });
+});
+
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
   const s = shop(5, true), sweep = s.open();
   await sweep();

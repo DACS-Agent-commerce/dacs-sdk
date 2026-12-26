@@ -134,8 +134,9 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       const create = projection?.content?.data?.[1];
       let noSend = tries.nextAt === null;
       if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
-        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose)
-          || commitmentWindow(journal, create.data).remaining() <= 0;
+        const window = commitmentWindow(journal, create.data);
+        if (!window.bound) return `; write ${hash}; readback only (no Agreement window); last try: ${reason}`;
+        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose) || window.remaining() <= 0;
       }
       return `; write ${hash}; ${noSend ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
     },
@@ -144,7 +145,10 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       // An early read opens no pass, so it records and costs nothing; nor does one of payment evidence that may not go out again.
       if (observed.noFurtherSend === true) return false;
       const create = projection.content.data[1];
-      if (create.metadata?.artifactKind === 'FinalityCommitmentRecord' && commitmentWindow(journal, create.data).remaining() <= 0) return false;
+      if (create.metadata?.artifactKind === 'FinalityCommitmentRecord') {
+        const window = commitmentWindow(journal, create.data);
+        if (!window.bound || window.remaining() <= 0) return false;
+      }
       if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;
       if (!kitOperationAdmitted()) {
