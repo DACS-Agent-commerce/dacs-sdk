@@ -117,7 +117,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || realpathSync(dir) !== dir) fail('seller_state_directory_unsafe');
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
   const pin = clone(listingPin);
-  // Known earlier schemas are upgraded once on open (below). The
+  // A store with only the session tables is upgraded once on open (below). The
   // upgrade is one way: an earlier build refuses the upgraded store as corrupt.
   const effectsSchema = [
     'CREATE TABLE seller_effects (id TEXT PRIMARY KEY, value TEXT NOT NULL)',
@@ -130,9 +130,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     'CREATE TABLE seller_jobs (job TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL)',
     'CREATE TABLE seller_locks (job TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL)',
   ];
-  const settlementIndex = 'CREATE INDEX seller_settlements_job ON seller_settlements (job)';
-  const withoutIndex = [...sessionSchema, ...effectsSchema];
-  const schema = [...withoutIndex, settlementIndex];
+  const schema = [...sessionSchema, ...effectsSchema];
   const path = join(dir, 'seller-state.sqlite');
   try {
     lstatSync(path);
@@ -170,12 +168,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   const db = new DatabaseSync(path);
   const owned = new Map(); // jobId -> { owner, revision } for this store's held locks
   db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
-  // Match each supported schema exactly before applying any upgrade.
+  // The known schema the store has, from one read: 'effects', 'sessions' or null.
   function storedSchema() {
     const stored = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all().map(row => row.sql).sort();
-    if (same(stored, [...schema].sort())) return 'indexed';
-    if (same(stored, [...withoutIndex].sort())) return 'effects';
-    return same(stored, [...sessionSchema].sort()) ? 'sessions' : null;
+    return same(stored, [...schema].sort()) ? 'effects' : same(stored, [...sessionSchema].sort()) ? 'sessions' : null;
   }
   try {
     if (storedSchema() === null) fail('seller_state_corrupt');
@@ -211,11 +207,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     if (!config) fail('seller_state_corrupt');
     verified(config.value, 'context', 'context');
     // Decided again under the write lock: another opener may have upgraded it.
-    if (storedSchema() !== 'indexed') transaction(() => {
+    if (storedSchema() !== 'effects') transaction(() => {
       const found = storedSchema();
-      if (found === null) fail('seller_state_corrupt');
       if (found === 'sessions') db.exec(effectsSchema.join(';'));
-      if (found !== 'indexed') db.exec(settlementIndex);
+      else if (found === null) fail('seller_state_corrupt');
     });
     const fencedStore = await createFsFencedSessionStore({ dir: join(dir, 'sdk-agreements') });
     const receiptStore = await createFsSellerReceiptStore({ dir: join(dir, 'sdk-receipts') });
