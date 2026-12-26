@@ -19,7 +19,7 @@ const signHex = (msg) => sign(null, Buffer.from(msg, 'utf8'), privateKeyFromSeed
 const activeInfo = (chainId = 7) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId });
 const inactiveInfo = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } });
 
-test('seller signatureDomainFromNetworkInfo requires boolean activated flags on both forks and rejects missing signatureDomain', () => {
+test('seller signatureDomainFromNetworkInfo requires an active OS denomination and a boolean signatureDomain flag, and rejects a missing signatureDomain', () => {
   assert.throws(
     () => sigDomain.signatureDomainFromNetworkInfo({ forks: { osDenomination: { activated: true } }, chainId: 7 }),
     { code: 'signature_domain_unreadable' },

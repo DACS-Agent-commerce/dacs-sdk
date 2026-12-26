@@ -180,7 +180,10 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
     async reachGuard(id) {
       const { protocol } = row(id).state, sellerReceipt = { agreementHash: protocol.agreement.hash, reservedMaximumOs: String(PRICE_OS + 3000n) };
       open.ops.transition(id, 'agreement_pending', 'approved', { state: { protocol: { ...protocol, sellerReceipt } }, event: 'TEST-approved' });
-      const offered = await open.protocol.withNativePaymentLane(row(id), () => 'offered');
+      const offered = await open.protocol.withNativePaymentLane(row(id), () => {
+        open.ops.transition(id, 'approved', 'payment_handoff');
+        return 'offered';
+      });
       const guard = await open.protocol.readNativePaymentLane(row(id), walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address }));
       return { offered, guard: guard.stage, issued: row(id).state.protocol.nativePaymentLaneIssued };
     },

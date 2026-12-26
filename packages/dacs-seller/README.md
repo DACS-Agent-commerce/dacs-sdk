@@ -883,7 +883,10 @@ With `commitOnSignature: true` in the factory's result, the host mounts
 commitment CREATE as soon as it holds the buyer's exact signed Agreement
 CREATE, before that CREATE is included. Any buyer the host admits can use the
 route. The agent keeps at most one unresolved early commitment per buyer. With
-the setting off (the default) the route answers an unsigned 404. The setting is
+the setting off (the default) the route answers an unsigned 404. The signature
+is checked in the form the node's network answer names, or as the bare hash when
+the agent has no reader for that answer; an answer that names no form refuses
+with `substrate_unavailable`. The setting is
 not stored, so start one data directory with the same value every time.
 
 The HTTP limiter is global (120 requests/minute, eight concurrent requests)
@@ -1438,7 +1441,9 @@ must send the public `Host`, or it is answered 421.
   `storageAddress` the address the writer, the program name and the nonce
   derive, from the writer's address (`from` and `from_ed25519_address`), with
   the writer's Ed25519 signature as `0x` and lower-case hex, over the message
-  the node's `getNetworkInfo` answer selects: the bare hash while the node's
+  the node's `getNetworkInfo` answer selects. An answer that does not report
+  `forks.osDenomination.activated` as `true` selects none, and the read is
+  undecided. Otherwise it is the bare hash while the node's
   `signatureDomain` fork is inactive, and
   `demos-tx:v1:<chainId>:<hash>` once it is active, where `chainId` is the
   answer's safe nonnegative integer `chainId`; an active fork must also carry a

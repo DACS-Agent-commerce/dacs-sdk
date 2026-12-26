@@ -398,6 +398,40 @@ test('the network check of a payment that was handed out says that it may have b
       ({ code: got, message }) => got === 'network_identity_mismatch' && /; nothing was (prepared, )?signed or sent\. Prepare a new purchase/.test(message), label);
   }
 });
+for (const [status, issued] of [['cancelled', false], ['payment_uncertain', false], ['payment_uncertain', true]]) {
+  test(`the wallet refuses ${issued ? 'a second guard' : 'a guard'} when the handoff changes to ${status} during the read`, async (t) => {
+    const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-guard');
+    const request = { operationId: p.operationId, token: p.token, key: p.key };
+    const readIdentity = w.chain.networkIdentity;
+    w.chain.networkIdentity = async () => {
+      w.chain.networkIdentity = readIdentity;
+      if (issued) await w.service.nativePaymentLane(request);
+      if (status === 'payment_uncertain') await w.claimRow(p);
+      const result = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+      assert.equal(result.operation.status, status);
+      return readIdentity();
+    };
+    await assert.rejects(w.service.nativePaymentLane(request), code(issued ? 'native_payment_already_issued' : 'native_payment_lane_held'));
+    assert.equal(w.operation(p).status, status);
+    assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, issued ? true : undefined);
+    assert.equal(w.history(p).filter(event => event.type === 'protocol_native_wallet_guard_issued').length, issued ? 1 : 0);
+    assert.equal(w.sends(), 0);
+  });
+}
+
+test('a live wallet claim keeps the payment held when the approved values cannot be compared', async (t) => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-claimed-handoff');
+  seedSession(w, p, { bindingDigest: '1'.repeat(64) });
+  await assert.rejects(w.service.nativePaymentLane({ operationId: p.operationId, token: p.token, key: p.key }), {
+    code: 'approval_scope_changed', message: /cancel the purchase.*only when the wallet's records prove that nothing was sent/,
+  });
+  await w.claimRow(p);
+  const result = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+  assert.deepEqual([result.cancelled, w.operation(p).status], [false, 'payment_uncertain']);
+  assert.deepEqual([w.operation(p).state.protocol.nativePaymentLaneIssued, w.sends()], [undefined, 0]);
+  await assert.rejects(w.handOff('TEST-blocked'), code('unresolved_payment'));
+});
+
 test('a cancelled purchase whose payment was handed out is told that it may have been sent', async (t) => {
   const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-cancelled-after-handoff', { createNonce: 1 });
   w.db.prepare("UPDATE operations SET status = 'cancelled' WHERE id = ?").run(p.operationId);

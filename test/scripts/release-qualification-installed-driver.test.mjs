@@ -902,13 +902,15 @@ caseTest("a host stop during the payment report preserves the suspension and nev
   assert.equal(w.checkpoint().payments, 1);
 });
 
-caseTest("after a restart before payment, a payment check refuses expired or malformed saved times before signing and signs when in time", async t => {
+caseTest("after a restart before payment, a payment check refuses changed terms and expired or malformed saved times before signing and signs when in time", async t => {
   const { DatabaseSync } = await import("node:sqlite");
-  // The last read before the wallet is called refuses every end of the approval; the check inside the wallet also reads the approval's snapshot.
+  // The last read before the wallet is called refuses changed terms and every end of the approval; the check inside the wallet also reads the
+  // approval's snapshot.
   // The end of the seller session's own key holds no payment back: that payment is reported late.
   for (const [label, mode, expectedCode, beforeWallet] of [
     ["in-time control after restart", "control", null],
-    ["saved payment time elapsed after restart", "expired", "session_key_expired", true],
+    ["saved payment time changed in the approved terms after restart", "terms-changed", "approval_scope_changed", true],
+    ["approval over on the buyer's clock after restart", "clock", "session_key_expired", true],
     ["saved seller session ended after restart", "session-ended", "session_key_expired", true],
     ["malformed saved time after restart", "malformed", "session_key_expired", true],
     ["approved payment time elapsed after restart", "snapshot-expired", "payment_window_elapsed", false],
@@ -929,7 +931,14 @@ caseTest("after a restart before payment, a payment check refuses expired or mal
             const row = db.prepare("SELECT id, terms, state, expires_at FROM operations WHERE kind = 'purchase'").get();
             const terms = JSON.parse(row.terms), state = JSON.parse(row.state);
             let expiresAt = row.expires_at;
-            if (mode === "expired") {
+            if (mode === "clock") {
+              // Nothing saved changes. The payment is approved in time, and the buyer's own clock passes the end that its approved terms
+              // name while the last read before the wallet is under way.
+              assert.equal(terms.approvalExpiresAt, expiresAt);
+              w.node.buyerClockPassesMs = Date.parse(expiresAt) + 1000;
+              return true;
+            }
+            if (mode === "terms-changed") {
               expiresAt = new Date(Date.now() - 1000).toISOString();
               terms.approvalExpiresAt = expiresAt;
             } else if (mode === "session-ended") {
