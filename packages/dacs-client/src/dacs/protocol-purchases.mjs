@@ -24,6 +24,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 //
 // Only the source-bound native Agreement profile remains. Fixture and
 // complete simulated profiles have no admission or continuation path.
+import { createPaidOrderCheck, serviceVerified } from './open-paid-orders.mjs';
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
 import { NOT_AUTHORIZED, approvalDate } from '../wallet/approval-hold.mjs';
@@ -320,7 +321,6 @@ const buyerCopyReadBack = (p) => p?.bundle?.buyerCopyReadBack === true;
 const shownStage = (p) => (p?.stage === 'completed' && !buyerCopyReadBack(p) ? 'awaiting-countersignature' : p?.stage);
 
 // The stages that say more of a paid purchase than that its delivery is not confirmed: the delivery itself, or a part that was refused.
-const DELIVERY_SHOWN = new Set(['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'bundle-rejected']);
 const PAID_REFUSED = new Set(['claim-rejected', 'evidence-rejected', 'delivery-rejected']);
 // Whether the purchase's payment was withheld by the seller and its capability, the window to resume it, has ended at `time`.
 const suspensionOver = (p, time) => p.sellerSuspension.cause === EXPLICIT_RESUME_REQUIRED && !(p.sessionCommandCapability?.expiresAt > time);
@@ -365,7 +365,7 @@ function waitingForSeller(operation, paid, now) {
 }
 
 export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
-  const p = operation?.state?.protocol, paid = operation?.status === 'settled_verified' && p && !DELIVERY_SHOWN.has(p.stage) && !PAID_REFUSED.has(p.stage);
+  const p = operation?.state?.protocol, paid = operation?.status === 'settled_verified' && p && !serviceVerified(p.stage) && !PAID_REFUSED.has(p.stage);
   if (operation?.status === 'expired' && p?.sessionBegin) return waitingForSeller(operation, false, now) ?? null;
   if (paid && p.sellerSuspension && suspensionOver(p, now())) return paidText(p);
   if (operation?.state?.protocol?.sellerSuspension) return STAGE_HELP[PAYMENT_CAN_LAND_STATUSES.has(operation.status) ? 'suspended-ended' : 'suspended'];
@@ -451,7 +451,7 @@ export function protocolView(operation, deadlineOptions = {}) {
     layers: {
       transfer: operation.status === 'settled_verified' ? 'observed-by-one-rpc-tuple-only' : 'not-observed',
       dacsPurchase: reached('payment-evidenced', 'delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'delivery-rejected', 'bundle-rejected') ? 'payment-evidence-verified' : 'not-evidenced',
-      service: reached('delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'bundle-rejected') ? 'test-report-delivered-and-verified' : operation.status === 'settled_verified' ? 'not-confirmed' : 'not-delivered',
+      service: serviceVerified(stage) ? 'test-report-delivered-and-verified' : operation.status === 'settled_verified' ? 'not-confirmed' : 'not-delivered',
       completedCopies: stage === 'completed' ? 'both-copies-verified' : 'not-exchanged',
       humanAcceptance: 'not-recorded',
     },
@@ -1074,6 +1074,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const hostStop = createHostStop(stopped);
   const assertPurchaseOpen = () => { assertPurchaseActionsAdmitted(); hostStop.assert(); };
   const { transaction } = purchaseStore(store);
+  const paidOrders = createPaidOrderCheck({ db, ops, chain });
   if (deliveryDeadlineWatch !== null) throw new TypeError('deliveryDeadlineWatch is not wired; invoke the separate watch.observe method explicitly');
   if (dacsProtocol?.buyerAccess !== undefined) throw new TypeError('buyerAccess moved to the top-level createProtocolPurchases option');
   if (dacsProtocol?.sellerEndpoint !== undefined) throw new TypeError('sellerEndpoint is no longer accepted');
@@ -2494,6 +2495,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
     assertSellerDeclaration(operation);
     const p = operation.state.protocol;
+    paidOrders.check(operation);
     const t = p.planned.draft.terms;
     return {
       agreementMessage: p.planned.agreementMessage,
@@ -2618,7 +2620,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!walletAvailable) throw unavailable();
       const work = () => walletConfig.journal.withWalletLock(agreementLock(operation.id), () => {
         const current = ops.get(operation.accountId, operation.id);
-        if (nativePayment) nativePayment.unresolved(current);
+        try { if (nativePayment) nativePayment.unresolved(current); }
+        catch (error) { paidOrders.laneRefusal(current, error); }
         return submitAgreementCore(current, { agreementSignature, anchorSignature });
       });
       return nativePayment ? nativePayment.withWorkflow(operation, work) : work();
@@ -2638,6 +2641,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
       assertWithinFeeCeiling(feeCeilingOs, expectedPurchaseChargeOs(fee));
       createFeeCeilingOs = String(BigInt(feeCeilingOs) - BigInt(CREATE_STORAGE_RESERVE_OS) - fee);
+      paidOrders.check(operation);
     }
     let current = operation;
     const p = current.state.protocol;
@@ -2780,7 +2784,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (notIssued) current = createClaim.dropUnissuedIntent(current, error.code);
     };
     // Set when the purchase had closed by the time the host answered and never claimed its CREATE, so nothing was sent. The caller is told that.
-    let closedUnsent = null;
+    let closedUnsent = null, anchorRefusal;
     const told = (cause) => (closedUnsent && cause?.code === 'invalid_state'
       ? new OperationError('invalid_state', closedUnsent.message, { status: closedUnsent.status }, { cause }) : cause);
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
@@ -2810,6 +2814,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           // An approval that is over goes on to the claim's release, which saves the expiry.
           if (!approvalWindowElapsed(current, now) && tooLateForAgreement(current)) return { disposition: 'indeterminate', reason: `${TOO_LATE_FOR_AGREEMENT}; nothing was sent` };
           try { await createClaim.releaseUnusedPlans(writer, operation.id); assertPurchaseOpen(); } catch (error) { return bridgeError(error); }
+          try { paidOrders.check(current); }
+          catch (error) { anchorRefusal = error; throw error; }
           current = save(current, { walletAnchor: expected }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;
@@ -2855,6 +2861,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const progress = await exchangeAgreement({ plan: p.planned.plan, draft: p.planned.draft, buyerClaim: writer, buyerBundle: p.buyerBundle,
       agreementSignature: p.signatures.agreement, seller, anchorAdapter, commitOnSignature, proposalResultGate,
       retainTransportIdentity: (identity) => { current = keepTransportIdentity(current, identity); } });
+    if (anchorRefusal) throw anchorRefusal;
     // A claimed CREATE may be signed or sent until it is saved as read back, as the Agreement or its receipt. Whoever refuses then, the
     // seller, the wallet or a readback, it is read back once more: found on the chain it frees the wallet, and a failed read changes
     // nothing. The outcome stays unknown and the purchase open; only the proof that the CREATE was never signed makes it a refusal.
@@ -3607,7 +3614,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
       if (!nativePayment) throw unavailable(operation);
-      return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => { await nativePayment.assertReady(operation); return work(); }));
+      return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => { await nativePayment.assertReady(operation).catch(error => paidOrders.laneRefusal(operation, error)); return work(); }));
     },
     readNativePaymentLane: (operation, key) => {
     assertPurchaseOpen();
@@ -3622,7 +3629,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         assertWithinFeeCeiling(feeCeilingOs, retainedCreateChargeOs(current) + fee);
         assertSellerReceiptReservation(current, fee);
-        const record = await nativePayment.readLane(current, key);
+        const record = await nativePayment.readLane(current, key).catch(error => paidOrders.laneRefusal(current, error));
+        paidOrders.check(current, await paidOrders.guardNonce(current, coordinates));
         // The last step before the wallet: the approval can end during the reads above.
         assertPurchaseOpen();
         requireApprovedValues(current);

@@ -1,0 +1,547 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
+const { assertSigningStatus } = await import('../src/wallet/approval-hold.mjs');
+const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
+const { createPurchaseOperations } = await import('../src/host/purchase-ops.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { createPurchaseService } = await import('../src/purchases.mjs');
+const { OFFLINE_AGREEMENT_MODE, OFFLINE_AGREEMENT_PROFILE, createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
+const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
+
+const accountId = 'TEST-buyer', wallet = '0x' + 'a'.repeat(64), other = '0x' + 'c'.repeat(64);
+const seller = 'TEST-seller', payee = '0x' + 'b'.repeat(64), listingId = 'TEST-listing';
+const price = { amount: '1', amountOs: '1000000000', currency: 'DEM' };
+const domain = { network: 'testnet', rail: 'demos-native:DEM', chainIdentity: 'd'.repeat(64), mode: 'public-chain-read' };
+const native = { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION };
+const request = { accountId, seller, listingId, version: 2, protocol: OFFLINE_AGREEMENT_MODE, idempotencyKey: 'TEST-new' };
+const txHash = 'f'.repeat(64), contentHash = 'e'.repeat(64);
+const hashOf = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+// Retain the fee record a payment handoff reads. All calls use local data.
+function protocolState() {
+  const debit = { type: 'balance', operation: 'remove', account: wallet, amount: 1 };
+  const content = { from: wallet, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 }, gcr_edits: [debit, debit] };
+  const hash = hashOf(content);
+  const terms = { payoutBindings: [{ payeeAddress: payee }], price, deadline: Date.now() + 600000 };
+  return {
+    stage: 'agreement-signing',
+    planned: { plan: { agreementHash: hash }, agreementMessage: 'TEST-agreement', draft: { terms } },
+    agreement: { hash, signedProjection: { hash, content }, anchorReceipt: { transactionRef: { value: hash } } },
+    commitment: { contentHash, signer: seller },
+  };
+}
+
+function world(t, reopen, nonceSlotProof) {
+  const dir = mkdtempSync(join(tmpdir(), 'open-orders-'));
+  const w = { fence: 6, issued: 0 };
+  const chain = {
+    ...domain, pinnedIdentity: domain.chainIdentity, networkIdentity: () => ({ identity: domain.chainIdentity, mode: domain.mode }),
+    getAddressNonce: () => w.fence, getAddressBalance: () => 100000000000n, getTransactionFees: () => 1n,
+    observeTransfer: hash => ({ status: 'included', txHash: hash, payer: wallet, payee, amountOs: price.amountOs, blockNumber: 8 }),
+    getTransaction: hash => ({ hash, status: 'confirmed', blockNumber: 8, content: { from: wallet, from_ed25519_address: wallet, nonce: 7 } }),
+  };
+  function open() {
+    const db = new DatabaseSync(join(dir, 'orders.sqlite'));
+    db.exec('PRAGMA synchronous = EXTRA');
+    db.exec(PURCHASE_STATE_SCHEMA);
+    const store = createSqlitePurchaseStore(), coordinates = createCoordinateStore({ db });
+    const ops = createPurchaseOperations({ db, store, handoffSecret: 'TEST-local-only-'.repeat(3), handoffTtlMs: 600000 });
+    const protocol = createProtocolPurchases({ db, ops, coordinates, chain, store });
+    const service = createPurchaseService({
+      db, ops, coordinates, chain, store, feeCeilingOs: '18000000000',
+      config: { nonceSlotProof, demAmountEncoding: 'os-string', publicOrigin: 'https://test.invalid',
+        purchaseLimits: { maxUnpaidPerAccount: 2, maxUnpaidPerWallet: 1, maxStartsPerHour: 5 } },
+      accounts: { listWallets: () => [{ address: wallet }] },
+      verifier: { verify: () => ({ transactable: true, checks: [], evidence: { chainMode: domain.mode }, contentHash, payee, price, anchor: {} }) },
+      purposes: { APPROVE_PURCHASE: 'TEST-approval' },
+      challenges: { issue: () => ++w.issued, verifyAndConsume: () => assert.fail('unexpected approval') },
+      protocol: {
+        available: true, supportsMode: () => true, prepareTerms: () => ({ terms: native, state: protocolState() }),
+        planRequest: async operation => ({ operation, request: await protocol.signRequest(operation) }),
+        recheck: operation => operation, recheckCommitment() {}, assertSellerReceiptReservation() {},
+        withNativePaymentLane: (operation, work) => work(), nativePaymentTermsCancelled: () => false,
+      },
+    });
+    Object.assign(w, { db, ops, coordinates, service, protocol, chain });
+  }
+  open();
+  t.after(() => { w.db.close(); rmSync(dir, { recursive: true, force: true }); });
+  for (const id of [accountId, 'TEST-other']) {
+    w.db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run(id, 'TEST', id, new Date().toISOString());
+  }
+  w.restart = () => { if (reopen) { w.db.close(); open(); } };
+  w.prepare = options => w.service.prepare({ ...request, ...options });
+  w.auth = id => ({ operationId: id, token: w.ops.handoffTokenFor(id) });
+  w.ack = (id, ...operationIds) => w.service.acknowledgePaidOrders({ ...w.auth(id), operationIds });
+  w.plan = id => w.service.agreementPlan(w.auth(id));
+  w.handoff = id => w.service.prepareHandoff(w.auth(id));
+  w.get = id => w.ops.get(accountId, id);
+  return w;
+}
+
+function previous(w, key, status = 'settled_verified', options = {}) {
+  const buyer = { accountId: options.accountId ?? accountId, wallet: options.wallet ?? wallet };
+  const terms = { buyer, seller: { claim: options.seller ?? seller, payee }, listing: { listingId: options.listingId ?? listingId, version: 1, contentHash },
+    protocol: options.native === false ? {} : native, domain, network: domain.network, rail: domain.rail, price };
+  const { operation: { id } } = w.ops.createIdempotent({ accountId: buyer.accountId, idempotencyKey: key, request: { key }, kind: 'purchase',
+    status, terms, termsHash: hashOf(terms), state: { protocol: { stage: options.stage ?? 'seller-committed' } }, expiresAt: new Date().toISOString() });
+  if (options.coordinates !== false) {
+    w.coordinates.save({ operationId: id, kind: 'dem-transfer', network: domain.network, from: buyer.wallet, nonceFence: 6, expectedNonce: 7, target: payee, amountOs: price.amountOs, payload: {} });
+    if (status === 'settled_verified') {
+      const hash = hashOf(key);
+      w.coordinates.reportHash(id, hash);
+      w.coordinates.recordObservation(id, { txHash: hash }, true);
+    }
+  }
+  return id;
+}
+
+function cancelled(w, options) {
+  const id = previous(w, options?.key ?? 'TEST-journal', 'payment_handoff', options);
+  w.ops.record(id, 'payment_handoff', { expectedNonce: 7 });
+  w.ops.transition(id, 'payment_handoff', 'cancelled', { data: { nonceFence: 6, reason: 'TEST-journal-close' } });
+  return id;
+}
+
+const warning = (promise, ids, code = 'open_paid_order') => assert.rejects(promise, error => {
+  assert.equal(error.code, code);
+  assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), ids);
+  return true;
+});
+
+for (const reopen of [false, true]) {
+  const mode = reopen ? 'after reopening the store' : 'on the same connection';
+
+  test(`the first purchase needs no acknowledgement and other Listings, sellers and verified deliveries stay separate ${mode}`, async t => {
+    const w = world(t, reopen);
+    previous(w, 'TEST-listing', undefined, { listingId: 'TEST-separate' });
+    previous(w, 'TEST-seller', undefined, { seller: 'TEST-separate' });
+    previous(w, 'TEST-finished', undefined, { stage: 'delivery-ready' });
+    previous(w, 'TEST-unrelated', undefined, { accountId: 'TEST-other', wallet: other });
+    w.restart();
+    const { operation, openPaidOrders } = await w.prepare();
+    assert.deepEqual(openPaidOrders, []);
+    assert.equal((await w.plan(operation.id)).request.agreementMessage, 'TEST-agreement');
+    const { id } = operation;
+    w.ops.transition(id, 'agreement_pending', 'approved');
+    assert.equal((await w.handoff(id)).expectedNonce, 7);
+    assert.equal((await w.handoff(id)).payload, null);
+  });
+
+  test(`a paid earlier version needs a separate token-bound acknowledgement for the exact list ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = previous(w, 'TEST-older');
+    const sameWallet = previous(w, 'TEST-wallet', 'payment_mismatch', { accountId: 'TEST-other' });
+    w.restart();
+    const ids = [older, sameWallet];
+    const { operation: { id }, openPaidOrders } = await w.prepare({ operationIds: ids });
+    assert.deepEqual(openPaidOrders, [
+      { operationId: older, listingId, version: 1, payment: 'paid', paidAt: w.coordinates.get(older).verifiedAt, txHash: hashOf('TEST-older') },
+      { operationId: sameWallet, listingId, version: 1, payment: 'mismatch', paidAt: null, txHash: null },
+    ]);
+    assert.deepEqual((await w.prepare()).openPaidOrders, openPaidOrders);
+    await warning(w.plan(id), ids);
+    await assert.rejects(w.service.acknowledgePaidOrders({ accountId, operationId: id, operationIds: ids }), { code: 'not_found' });
+    for (const wrong of [[], [older], [older, older], [...ids, id]]) await warning(w.ack(id, ...wrong), ids);
+    await w.ack(id, ...ids);
+    w.restart();
+    assert.equal((await w.plan(id)).request.agreementMessage, 'TEST-agreement');
+    const newer = previous(w, 'TEST-newer');
+    w.restart();
+    await warning(w.plan(id), [...ids, newer]);
+    await warning(w.ack(id, ...ids), [...ids, newer]);
+    w.ops.transition(id, 'agreement_pending', 'awaiting_approval');
+    await warning(w.service.issueApprovalChallenge({ ...w.auth(id), address: wallet }), [...ids, newer]);
+    assert.equal(w.issued, 0);
+    await w.ack(id, ...ids, newer);
+    assert.equal(await w.service.issueApprovalChallenge({ ...w.auth(id), address: wallet }), 1);
+    const later = previous(w, 'TEST-later');
+    w.restart();
+    await warning(w.service.approve(w.auth(id)), [...ids, newer, later]);
+  });
+
+  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain']) {
+    test(`${status} holds the same wallet and includes the orders ${mode}`, async t => {
+      const w = world(t, reopen);
+      const older = previous(w, 'TEST-old', status);
+      w.restart();
+      await warning(w.prepare(), [older], 'unresolved_payment');
+      assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+    });
+
+    test(`${status} on another wallet requires a fresh acknowledgement when paid ${mode}`, async t => {
+      const w = world(t, reopen);
+      const older = previous(w, 'TEST-old', status, { wallet: other });
+      w.restart();
+      const { operation: { id }, openPaidOrders } = await w.prepare();
+      assert.equal(openPaidOrders[0].payment, 'unknown');
+      await warning(w.plan(id), [older]);
+      await w.ack(id, older);
+      w.ops.transition(older, status, 'settled_verified', { data: { txHash } });
+      w.restart();
+      await warning(w.plan(id), [older]);
+      assert.equal((await w.prepare()).openPaidOrders[0].payment, 'paid');
+    });
+  }
+
+  test(`a cancelled transfer on another wallet stays visible and can settle after acknowledgement ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = cancelled(w, { wallet: other });
+    w.restart();
+    const { operation: { id }, openPaidOrders } = await w.prepare();
+    assert.equal(openPaidOrders[0].payment, 'unknown');
+    await warning(w.plan(id), [older]);
+    await w.ack(id, older);
+    w.restart();
+    assert.equal((await w.plan(id)).request.agreementMessage, 'TEST-agreement');
+    w.ops.transition(older, 'cancelled', 'settled_verified', { data: { txHash } });
+    w.restart();
+    await warning(w.plan(id), [older]);
+  });
+
+  test(`only a native transfer with a readable matching number gets the exception ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = cancelled(w, { native: false });
+    w.restart();
+    const { operation: { id }, openPaidOrders } = await w.prepare();
+    assert.equal(openPaidOrders[0].payment, 'unknown');
+    await warning(w.plan(id), [older]);
+  });
+
+  test(`a missing coordinate does not clear a recorded handoff ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = cancelled(w);
+    w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(older);
+    w.restart();
+    const { operation: { id }, openPaidOrders } = await w.prepare();
+    assert.equal(openPaidOrders[0].payment, 'unknown');
+    await warning(w.plan(id), [older]);
+  });
+
+  test(`a cancellation before handoff and a checked failed execution need no acknowledgement ${mode}`, async t => {
+    const w = world(t, reopen);
+    const unissued = previous(w, 'TEST-unissued', 'approved', { coordinates: false });
+    assert.equal((await w.service.cancel({ accountId, operationId: unissued })).cancelled, true);
+    const failed = previous(w, 'TEST-failed', 'payment_uncertain');
+    w.coordinates.reportHash(failed, txHash);
+    w.coordinates.recordObservation(failed, { txHash, txStatus: 'failed' }, false);
+    w.ops.record(failed, 'payment_failure_checked', { txHash, nonceFence: 6 });
+    w.ops.transition(failed, 'payment_uncertain', 'cancelled', { data: { txHash, nonceFence: 6 } });
+    w.fence = 7;
+    w.restart();
+    assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  });
+
+  test(`an unreadable number at preparation retains the warning and the nonce refusal ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = cancelled(w);
+    w.fence = null;
+    w.restart();
+    await warning(w.prepare(), [older], 'anchor_nonce_unavailable');
+    assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+  });
+
+  for (const fence of [7, undefined]) {
+    test(`a cancelled transfer at the same number is shown if the handoff number is ${fence === 7 ? 'different' : 'unreadable'} ${mode}`, async t => {
+      const w = world(t, reopen);
+      const older = cancelled(w);
+      const { operation: { id }, openPaidOrders } = await w.prepare();
+      assert.deepEqual(openPaidOrders.map(order => order.operationId), [older]);
+      assert.deepEqual((await w.prepare()).openPaidOrders, openPaidOrders);
+      await warning(w.plan(id), [older]);
+      await w.ack(id, older);
+      assert.equal((await w.plan(id)).request.agreementMessage, 'TEST-agreement');
+      w.ops.transition(id, 'agreement_pending', 'approved');
+      const later = cancelled(w, { key: 'TEST-later' });
+      w.restart();
+      w.fence = fence;
+      await warning(w.handoff(id), [older, later]);
+      assert.equal(w.coordinates.get(id), null);
+      await w.ack(id, older, later);
+      w.restart();
+      if (fence === 7) assert.equal((await w.handoff(id)).expectedNonce, 8);
+      else await assert.rejects(w.handoff(id), { code: 'nonce_readback_unavailable' });
+    });
+  }
+
+  test(`a late payment at the shared number settles only the cancelled order ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = cancelled(w);
+    const { operation: { id } } = await w.prepare();
+    w.ops.transition(id, 'agreement_pending', 'approved');
+    w.restart();
+    assert.equal((await w.handoff(id)).expectedNonce, 7);
+    const result = await w.service.verifyDeal({ accountId, operationId: older, txHash });
+    assert.equal(result.verification.outcome, 'verified');
+    w.restart();
+    const oldOrder = w.service.status(accountId, older), next = w.service.status(accountId, id);
+    assert.equal(oldOrder.operation.status, 'settled_verified');
+    assert.equal(oldOrder.coordinates.reportedTxHash, txHash);
+    assert.equal(next.operation.status, 'superseded');
+    assert.equal(next.coordinates.observation.supersededBy, older);
+    assert.ok(next.next.includes(older));
+    assert.equal(next.coordinates.verifiedAt, null);
+    for (const order of [oldOrder, next]) assert.doesNotMatch(order.next, /nothing was paid/i);
+    assert.equal((await w.prepare()).openPaidOrders[0].payment, 'paid');
+  });
+
+  test(`an unreadable order refuses preparation without saving and leaves reads and cancellation available ${mode}`, async t => {
+    const w = world(t, reopen);
+    const older = previous(w, 'TEST-old');
+    const pending = previous(w, 'TEST-unpaid', 'approved', { coordinates: false, wallet: other });
+    w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(older);
+    w.restart();
+    await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+    assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+    assert.equal(w.service.status(accountId, pending).operation.status, 'approved');
+    assert.equal((await w.service.cancel({ accountId, operationId: pending })).cancelled, true);
+  });
+}
+
+test('an owner cancellation needs evidence of the other transaction at the payment number', async t => {
+  const w = world(t, true, 'account');
+  const earlier = previous(w, 'TEST-owner', 'payment_handoff', { native: false });
+  w.ops.transition(earlier, 'payment_handoff', 'cancelled', { data: { nonceFence: 6, reason: 'cancelled by account owner' } });
+  const proved = previous(w, 'TEST-slot', 'payment_handoff', { native: false });
+  w.fence = 7;
+  w.chain.findTransferAtNonce = () => ({ status: 'found', hash: txHash });
+  w.chain.observeTransfer = hash => ({ status: 'included', txHash: hash, payer: wallet, payee: wallet, amountOs: price.amountOs, blockNumber: 8 });
+  assert.equal((await w.service.cancel({ accountId, operationId: proved })).cancelled, true);
+  w.restart();
+  assert.equal(w.ops.history(proved).at(-1).data.consumedBy, txHash);
+  const { operation, openPaidOrders } = await w.prepare();
+  assert.deepEqual(openPaidOrders.map(order => order.operationId), [earlier]);
+  await warning(w.plan(operation.id), [earlier]);
+});
+
+test('a fixed payment number preserves the exact acknowledgement alongside a paid order', async t => {
+  const w = world(t, true);
+  const paid = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
+  const held = cancelled(w);
+  const { operation: { id } } = await w.prepare();
+  await warning(w.plan(id), [paid, held]);
+  await w.ack(id, paid, held);
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  w.restart();
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+  assert.equal((await w.handoff(id)).payload, null);
+});
+
+for (const status of ['cancelled', 'expired', 'settled_verified', 'payment_handoff', 'payment_uncertain', 'broadcast_reported', 'superseded']) {
+  test(`a ${status} purchase retains its state and history on an acknowledgement request`, async t => {
+    const w = world(t, false);
+    const earlier = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
+    const id = previous(w, 'TEST-current', status);
+    const row = w.get(id), events = w.ops.history(id);
+    await assert.rejects(w.ack(id, earlier), { code: 'invalid_state' });
+    assert.deepEqual(w.get(id), row);
+    assert.deepEqual(w.ops.history(id), events);
+  });
+}
+
+test('review saves elapsed approval expiry and requires a native Agreement', async t => {
+  const w = world(t, true);
+  const earlier = previous(w, 'TEST-paid');
+  const elapsed = previous(w, 'TEST-elapsed', 'awaiting_approval', { coordinates: false });
+  const legacy = previous(w, 'TEST-other', 'approved', { native: false, coordinates: false });
+  const events = w.ops.history(legacy);
+  await assert.rejects(w.ack(elapsed, earlier), { code: 'invalid_state' });
+  await assert.rejects(w.ack(legacy, earlier), { code: 'agreement_required' });
+  w.restart();
+  assert.equal(w.get(elapsed).status, 'expired');
+  assert.equal(w.get(elapsed).state.acknowledgedPaidOrders, undefined);
+  assert.deepEqual(w.ops.history(legacy), events);
+});
+
+for (const conflict of [false, true]) {
+  test(`prepare rechecks the key under the write lock for a concurrent ${conflict ? 'conflict' : 'replay'}`, async t => {
+    const w = world(t, false);
+    const waiting = Promise.withResolvers(), resume = Promise.withResolvers();
+    w.chain.getAddressNonce = () => { waiting.resolve(); return resume.promise; };
+    const second = w.prepare({ version: conflict ? 3 : request.version });
+    await waiting.promise;
+    w.chain.getAddressNonce = () => w.fence;
+    const { operation } = await w.prepare();
+    const blocking = previous(w, 'TEST-blocking', 'payment_handoff');
+    resume.resolve(w.fence);
+    if (conflict) await assert.rejects(second, { code: 'idempotency_conflict' });
+    else {
+      const replay = await second;
+      assert.equal(replay.operation.id, operation.id);
+      assert.equal(replay.created, false);
+      assert.deepEqual(replay, await w.prepare());
+    }
+    await warning(w.plan(operation.id), [blocking], 'unresolved_payment');
+  });
+}
+
+test('a cancellation without a fence uses the recorded purchase history', async t => {
+  const w = world(t, true);
+  const ready = previous(w, 'TEST-ready', 'approved', { coordinates: false });
+  w.ops.transition(ready, 'approved', 'cancelled');
+  const sent = previous(w, 'TEST-sent', 'approved', { coordinates: false });
+  w.ops.transition(sent, 'approved', 'payment_handoff');
+  w.ops.transition(sent, 'payment_handoff', 'cancelled');
+  const unknown = previous(w, 'TEST-no-end', 'cancelled', { coordinates: false });
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [sent, unknown]);
+});
+
+test('a journal cancellation with a reason and fence alone remains visible', async t => {
+  const w = world(t, true);
+  const id = previous(w, 'TEST-source', 'payment_handoff');
+  const reason = 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer';
+  w.ops.transition(id, 'payment_handoff', 'cancelled', { data: { reason, nonceFence: 6 } });
+  w.fence = 7;
+  w.restart();
+  const result = await w.prepare();
+  assert.deepEqual(result.openPaidOrders.map(order => order.operationId), [id]);
+  await warning(w.plan(result.operation.id), [id]);
+});
+
+for (const field of ['buyer', 'listing', 'seller']) {
+  test(`an unreadable ${field} on a matching order refuses review and preparation`, async t => {
+    const w = world(t, true);
+    const { operation: { id } } = await w.prepare();
+    const earlier = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
+    w.db.prepare('UPDATE operations SET terms = json_remove(terms, ?) WHERE id = ?').run(`$.${field}`, earlier);
+    w.restart();
+    await assert.rejects(w.ack(id, earlier), { code: 'open_paid_order_unknown' });
+    await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+    await assert.rejects(w.plan(id), { code: 'open_paid_order_unknown' });
+    assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  });
+}
+
+test('an unreadable order list leaves payment reporting and settlement available', async t => {
+  const w = world(t, true);
+  const { operation: { id } } = await w.prepare();
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+  const earlier = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(earlier);
+  w.restart();
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  assert.equal((await w.handoff(id)).payload, null);
+  const result = await w.service.reportWalletResult({ ...w.auth(id), txHash });
+  assert.equal(result.verification.outcome, 'verified');
+  assert.equal(w.service.status(accountId, id).operation.status, 'settled_verified');
+});
+
+test('an unresolved wallet still names its blocker when the order list cannot be read', async t => {
+  const w = world(t, true);
+  const pending = previous(w, 'TEST-pending', 'payment_handoff');
+  const earlier = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(earlier);
+  w.restart();
+  await assert.rejects(w.prepare(), error => {
+    assert.equal(error.code, 'unresolved_payment');
+    assert.deepEqual(error.details, { operationId: pending, status: 'payment_handoff' });
+    assert.equal(error.cause.code, 'open_paid_order_unknown');
+    return true;
+  });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+test('a payment first reported after approval stays open until the service is verified', async t => {
+  const w = world(t, true);
+  const { operation: { id } } = await w.prepare();
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+  w.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(new Date(Date.now() - 1).toISOString(), id);
+  w.restart();
+  const next = { idempotencyKey: 'TEST-next' };
+  await warning(w.prepare(next), [id], 'unresolved_payment');
+  const result = await w.service.reportWalletResult({ ...w.auth(id), txHash });
+  assert.equal(result.verification.outcome, 'verified');
+  const before = w.ops.history(id);
+  const { openPaidOrders } = await w.prepare(next);
+  assert.deepEqual(openPaidOrders.map(order => [order.operationId, order.payment, order.txHash]), [[id, 'paid', txHash]]);
+  assert.deepEqual(w.ops.history(id), before);
+  const protocol = { ...w.get(id).state.protocol, stage: 'delivery-ready' };
+  w.ops.transition(id, 'settled_verified', 'settled_verified', { state: { protocol } });
+  assert.deepEqual((await w.prepare(next)).openPaidOrders, []);
+});
+
+test('the saved signing status and the open order list use the same handoff independently', async t => {
+  const w = world(t, true);
+  const { operation: { id } } = await w.prepare();
+  const otherOrder = previous(w, 'TEST-other-wallet', 'payment_handoff', { wallet: other });
+  assert.doesNotThrow(() => assertSigningStatus(w.get(id).status, false));
+  assert.doesNotThrow(() => assertSigningStatus(w.get(otherOrder).status, true));
+  await warning(w.plan(id), [otherOrder]);
+  w.ops.transition(otherOrder, 'payment_handoff', 'broadcast_reported');
+  w.restart();
+  assert.throws(() => assertSigningStatus(w.get(otherOrder).status, true), { code: 'approval_scope_changed' });
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => [order.operationId, order.payment]), [[otherOrder, 'unknown']]);
+  await warning(w.plan(id), [otherOrder]);
+});
+
+test('a saved consumer needs the cancelled transfer’s number', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-missing-number', 'payment_handoff');
+  w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { consumedBy: txHash, nonceFence: null } });
+  w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(old);
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => [order.operationId, order.payment]), [[old, 'unknown']]);
+});
+
+test('review reports an unreadable settlement event when coordinates are absent', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-event', 'payment_handoff', { coordinates: false });
+  w.ops.transition(old, 'payment_handoff', 'settled_verified', { data: { txHash } });
+  w.db.prepare("UPDATE operation_events SET data = 'null' WHERE operation_id = ? AND type = 'settled_verified'").run(old);
+  w.restart();
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+for (const field of ['seller.claim', 'listing.listingId']) {
+  test(`an empty ${field} on an account order refuses preparation and review`, async t => {
+    const w = world(t, true);
+    const { operation: { id } } = await w.prepare();
+    const old = previous(w, 'TEST-empty', 'settled_verified', { wallet: other });
+    w.db.prepare("UPDATE operations SET terms = json_set(terms, ?, '') WHERE id = ?").run(`$.${field}`, old);
+    w.restart();
+    await assert.rejects(w.prepare({ idempotencyKey: 'TEST-next' }), { code: 'open_paid_order_unknown' });
+    assert.equal(w.ops.findByKey(accountId, 'purchase', 'TEST-next'), null);
+    await assert.rejects(w.ack(id, old), { code: 'open_paid_order_unknown' });
+    assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  });
+}
+
+test('the anchor nonce refusal keeps its cause when the order list cannot be read', async t => {
+  const w = world(t, false);
+  const old = previous(w, 'TEST-unreadable');
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(old);
+  const cause = new Error('TEST-nonce');
+  w.chain.getAddressNonce = () => { throw cause; };
+  await assert.rejects(w.prepare(), error => {
+    assert.equal(error.code, 'anchor_nonce_unavailable');
+    assert.equal(error.cause, cause);
+    return true;
+  });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+test('review saves expiry for an elapsed purchase without a native Agreement', async t => {
+  const w = world(t, true);
+  const earlier = previous(w, 'TEST-paid');
+  const id = previous(w, 'TEST-elapsed', 'awaiting_approval', { native: false, coordinates: false });
+  await assert.rejects(w.ack(id, earlier), { code: 'agreement_required' });
+  w.restart();
+  assert.equal(w.get(id).status, 'expired');
+  assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  assert.equal(w.ops.history(id).at(-1).type, 'expired');
+});

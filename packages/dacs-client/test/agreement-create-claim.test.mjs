@@ -612,3 +612,123 @@ test('a throwing or non-boolean isStopped callback refuses both claim and releas
     assert.deepEqual([plannedCalls, retireCalls, transitioned], [0, 0, 0]);
   }
 });
+
+function earlierOrder(w, status = 'settled_verified') {
+  const id = w.purchase();
+  w.ops.transition(id, 'agreement_pending', status);
+  return id;
+}
+
+for (const unreadable of [false, true]) {
+  test(`the Agreement anchor returns the ${unreadable ? 'store' : 'order list'} refusal before retaining a CREATE`, async t => {
+    const w = agreementCreateWorld(t), id = w.purchase();
+    const flow = globalThis[Symbol.for('TEST-wallet-protocol-flow')], exchange = flow.exchange;
+    let earlier, caught;
+    flow.exchange = async input => {
+      earlier = earlierOrder(w);
+      if (unreadable) w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(earlier);
+      try { return await exchange(input); }
+      catch (error) {
+        caught = error;
+        return { disposition: 'indeterminate', stage: 'agreement-anchor', reason: 'ambiguous' };
+      }
+    };
+    await assert.rejects(w.submit(id), error => {
+      assert.equal(error, caught);
+      assert.equal(error.code, unreadable ? 'open_paid_order_unknown' : 'open_paid_order');
+      if (!unreadable) assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlier]);
+      return true;
+    });
+    assert.equal(w.row(id).state.protocol.walletAnchor, undefined);
+    assert.deepEqual(spent(w), { questions: 0, requests: 0, broadcasts: 0 });
+  });
+}
+
+const refusesOrders = (promise, id, code = 'open_paid_order') => assert.rejects(promise, error => {
+  assert.equal(error.code, code);
+  assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [id]);
+  return true;
+});
+
+function paymentNumber(w, id, nonceFence) {
+  w.coordinates.save({ operationId: id, kind: 'dem-transfer', network: 'testnet', from: w.buyer.address,
+    nonceFence, expectedNonce: nonceFence + 1, target: w.seller.address, amountOs: '1000000000', payload: {} });
+}
+
+function pendingPayment(w, nonceFence = 6) {
+  const id = earlierOrder(w, 'payment_handoff');
+  paymentNumber(w, id, nonceFence);
+  return id;
+}
+
+test('Agreement submission reviews the current orders before the exchange', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase(), paid = earlierOrder(w);
+  const exchange = t.mock.method(globalThis[Symbol.for('TEST-wallet-protocol-flow')], 'exchange');
+  await refusesOrders(w.submit(id), paid);
+  assert.equal(exchange.mock.callCount(), 0);
+  assert.equal(w.row(id).state.protocol.walletAnchor, undefined);
+  assert.deepEqual(spent(w), { questions: 0, requests: 0, broadcasts: 0 });
+});
+
+test('the native wallet refusal includes the outstanding payment', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase(), pending = pendingPayment(w);
+  await refusesOrders(w.submit(id), pending, 'unresolved_payment');
+  assert.deepEqual(spent(w), { questions: 0, requests: 0, broadcasts: 0 });
+});
+
+test('an order appearing after CREATE holds the one-time wallet guard', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase();
+  await w.submit(id);
+  const paid = earlierOrder(w), before = spent(w);
+  await refusesOrders(w.reachGuard(id), paid);
+  assert.equal(w.row(id).status, 'payment_handoff');
+  assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);
+  assert.deepEqual(spent(w), before);
+});
+
+test('native wallet readiness keeps its refusal when the outstanding order cannot be read', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase(), pending = pendingPayment(w);
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(pending);
+  await assert.rejects(w.submit(id), error => {
+    assert.equal(error.code, 'unresolved_payment');
+    assert.equal(error.cause.code, 'open_paid_order_unknown');
+    return true;
+  });
+  assert.deepEqual(spent(w), { questions: 0, requests: 0, broadcasts: 0 });
+});
+
+test('a retained CREATE uses stage checks and readback with an unreadable order list', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase();
+  await w.submit(id);
+  const saved = w.row(id).state.protocol, before = spent(w);
+  assert.equal(saved.stage, 'agreement-anchored');
+  assert.ok(saved.walletAnchor);
+  const paid = earlierOrder(w);
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(paid);
+  w.reopen();
+  await assert.rejects(w.protocol.submitAgreement(w.row(id), { agreementSignature: saved.signatures.agreement }), { code: 'invalid_state' });
+  await w.submit(id);
+  assert.deepEqual(w.row(id).state.protocol.walletAnchor, saved.walletAnchor);
+  assert.deepEqual(spent(w), before);
+});
+
+for (const read of ['matching', 'different', 'unreadable']) {
+  test(`the wallet guard checks a cancelled payment against a ${read} account number`, async t => {
+    const w = agreementCreateWorld(t), id = w.purchase();
+    await w.submit(id);
+    const before = spent(w), fence = w.node.nonce;
+    const older = pendingPayment(w, fence);
+    w.ops.transition(older, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
+    paymentNumber(w, id, fence);
+    if (read === 'different') w.options.chain.getAddressNonce = () => fence + 1;
+    if (read === 'unreadable') w.options.chain.getAddressNonce = () => { throw new Error('TEST-unreadable'); };
+    if (read === 'matching') {
+      assert.deepEqual(await w.reachGuard(id), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+    } else {
+      await refusesOrders(w.reachGuard(id), older);
+      assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);
+    }
+    assert.equal(w.row(older).status, 'cancelled');
+    assert.deepEqual(spent(w), before);
+  });
+}

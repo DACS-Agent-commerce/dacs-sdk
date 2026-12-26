@@ -17,7 +17,7 @@ const { createOperationStore } = await import('./helpers/purchase-integrity-oper
 // Every public service action is classified. Held actions refuse first; open
 // actions only read, record observations or reach protocol steps through the
 // held protocol recheck.
-const SERVICE_HELD = ['prepare', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'retireUnsentAgreementPlan',
+const SERVICE_HELD = ['prepare', 'acknowledgePaidOrders', 'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'retireUnsentAgreementPlan',
   'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan',
   'agreementSubmit', 'completionRequest', 'completionCountersign', 'settleRetainedAgreement', 'settleRetainedPayment'];
 const SERVICE_OPEN = ['status', 'reportWalletResult', 'verifyDeal', 'cancel', 'portalOperation', 'portalEvidence', 'planRunning', 'protocolRecheck', 'nativePaymentLaneRead', 'verifyDealPassive'];
