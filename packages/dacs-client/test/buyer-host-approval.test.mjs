@@ -59,6 +59,11 @@ async function stepChild() {
   serve(async ({ op, request }) => {
     if (op === 'stop') { state.stopped = true; return {}; }
     if (op === 'close') { step.close(); return {}; }
+    if (op === 'deadline') {
+      const now = performance.now.bind(performance);
+      mock.method(performance, 'now', () => now() + 1000);
+      return {};
+    }
     const cyclic = {};
     cyclic.self = cyclic;
     try { return { result: await step.approval(op === 'ask-cyclic' ? cyclic : request) }; } catch (error) { return { error: error.code }; }
@@ -69,7 +74,7 @@ async function rawChild() {
   const socket = new Socket({ fd: 4, readable: true, writable: true });
   let received = 0;
   createInterface({ input: socket }).on('line', line => process.stdout.write(`${JSON.stringify({ tag: `received-${++received}`, line })}\n`));
-  socket.on('end', () => process.stdout.write(`${JSON.stringify({ tag: 'ended' })}\n`));
+  socket.on('end', () => process.stdout.write(`${JSON.stringify({ tag: 'ended', received })}\n`));
   socket.on('error', () => {});
   serve(({ base64 }) => new Promise(resolve => socket.write(Buffer.from(base64, 'base64'), () => resolve({}))));
 }
@@ -438,6 +443,119 @@ else {
     assert.equal((await launch(t, later).ask({ method: 'sign' })).result, true);
   });
 
+  test('the host checks close and stop when the child takes a yes', async t => {
+    for (const action of ['close', 'stop']) {
+      let stopped = false;
+      const queue = answerQueue(), { channel } = await scripted(t, { stopped: () => stopped, answer: queue.answer });
+      const child = launch(t, channel), pending = child.ask({ n: 1 }), call = await queue.next();
+      const taking = Promise.withResolvers();
+      child.child.stdio[4].prependOnceListener('data', () => {
+        if (action === 'close') channel.close();
+        else stopped = true;
+        taking.resolve();
+      });
+      call.resolve(true);
+      await taking.promise;
+      assert.equal((await pending).result, false, action);
+      await child.exit();
+    }
+  });
+
+  test('the host confirms one matching take per yes and refuses unknown, declined and repeated takes', async t => {
+    const request = { n: 1, method: 'sign' }, take = receipt('approval-take', 1, request);
+    for (const mode of ['unknown', 'declined', 'digest', 'extra', 'repeat', 'reuse', 'pending']) {
+      const { channel, asked } = await scripted(t, { answer: () => mode === 'pending' ? new Promise(() => {}) : mode !== 'declined' });
+      const raw = launch(t, channel, 'raw');
+      await raw.write(requestFrame(1, request));
+      if (mode !== 'pending') assert.equal((await raw.reply('received-1')).line + '\n', answerFrame(1, mode !== 'declined'));
+      if (mode === 'repeat' || mode === 'reuse') {
+        await raw.write(lineOf(take));
+        assert.deepEqual(JSON.parse((await raw.reply('received-2')).line), receipt('approval-confirm', 1, request));
+      }
+      const invalid = { unknown: { ...take, id: 2 }, digest: receipt('approval-take', 1, { ...request, n: 2 }), extra: { ...take, extra: true } };
+      await raw.write(mode === 'reuse' ? requestFrame(1, request) : lineOf(invalid[mode] ?? take));
+      const expected = mode === 'repeat' || mode === 'reuse' ? 2 : 1;
+      const end = await Promise.race([raw.reply('ended'), raw.reply(`received-${expected + 1}`)]);
+      assert.equal(end.received, expected, mode);
+      if (mode === 'pending') assert.equal((await raw.reply('received-1')).line + '\n', answerFrame(1, false));
+      assert.deepEqual(asked(), [request]);
+      await raw.exit();
+    }
+  });
+
+  test('the child requires the matching confirmation while its stop is off', async t => {
+    const request = { n: 1, method: 'sign' }, confirmed = receipt('approval-confirm', 1, request);
+    for (const mode of ['early', 'end', 'stop', 'id', 'digest', 'extra', 'answer', 'deadline']) {
+      const host = rawHost(t), pending = host.ask(request);
+      await host.frame(1);
+      if (mode !== 'early') {
+        host.socket.write(answerFrame(1, true));
+        assert.deepEqual(await host.frame(2), receipt('approval-take', 1, request));
+      }
+      if (mode === 'stop' || mode === 'deadline') await host.call({ op: mode });
+      const wrong = { id: { ...confirmed, id: 2 }, digest: receipt('approval-confirm', 1, { ...request, n: 2 }), extra: { ...confirmed, extra: 1 } };
+      if (mode === 'end') host.socket.end();
+      else host.socket.write(mode === 'answer' ? answerFrame(1, true) : lineOf(wrong[mode] ?? confirmed));
+      assert.equal((await pending).result, false, mode);
+      await host.exit();
+    }
+  });
+
+  test('the child refuses silence after a take and closes the step', { timeout: 10000 }, async t => {
+    const host = rawHost(t), request = { n: 1 }, pending = host.ask(request);
+    await host.frame(1);
+    host.socket.write(answerFrame(1, true));
+    assert.deepEqual(await host.frame(2), receipt('approval-take', 1, request));
+    assert.equal((await pending).result, false);
+    assert.equal((await host.ask(request)).result, false);
+  });
+
+  test('a repeated confirmation refuses the other pending call', async t => {
+    const host = rawHost(t), request = { n: 1 }, first = host.ask(request), second = host.ask(request);
+    await host.frame(2);
+    host.socket.write(answerFrame(1, true) + answerFrame(2, true));
+    assert.deepEqual(await host.frame(3), receipt('approval-take', 1, request));
+    assert.deepEqual(await host.frame(4), receipt('approval-take', 2, request));
+    host.socket.write(lineOf(receipt('approval-confirm', 1, request)).repeat(2));
+    assert.deepEqual([(await first).result, (await second).result], [true, false]);
+  });
+
+  test('a child exit drops its yes and a new child can take concurrent answers in reverse order', async t => {
+    const queue = answerQueue(), { channel } = await scripted(t, { answer: queue.answer });
+    const raw = launch(t, channel, 'raw');
+    await raw.write(requestFrame(1, { n: 0 }));
+    (await queue.next()).resolve(true);
+    assert.equal((await raw.reply('received-1')).line + '\n', answerFrame(1, true));
+    await raw.exit();
+    const next = launch(t, channel, 'raw');
+    await next.write(lineOf(receipt('approval-take', 1, { n: 0 })));
+    assert.equal((await next.reply('ended')).received, 0);
+    await next.exit();
+    const child = launch(t, channel), requests = Array.from({ length: 64 }, (_, n) => ({ n }));
+    const pending = requests.map(request => child.ask(request)), calls = [];
+    for (const request of requests) {
+      const call = await queue.next();
+      assert.deepEqual(call.request, request);
+      calls.push(call);
+    }
+    for (const call of calls.reverse()) call.resolve(call.request.n % 2 === 0);
+    assert.deepEqual((await Promise.all(pending)).map(reply => reply.result), requests.map(request => request.n % 2 === 0));
+    await child.exit();
+  });
+
+  test('an approval peer using the 0.1.0-alpha.2 request type is refused in either direction', { timeout: 10000 }, async t => {
+    const request = { method: 'sign' }, { channel, asked } = await scripted(t, { answer: () => true });
+    const raw = launch(t, channel, 'raw');
+    await raw.write(lineOf({ type: 'approval-request', id: 1, request }));
+    assert.equal((await raw.reply('received-1')).line + '\n', answerFrame(1, false));
+    assert.deepEqual(asked(), []);
+    const host = rawHost(t), pending = host.ask(request), frame = await host.frame(1);
+    // The alpha.2 host answers false for any other request type.
+    assert.notEqual(frame.type, 'approval-request');
+    host.socket.write(answerFrame(frame.id, frame.type === 'approval-request'));
+    assert.equal((await pending).result, false);
+  });
+
   test('a paid child refuses a sent answer at close and signs nothing on resume, stop or expiry', async t => {
     for (const op of ['resume', 'stop', 'expire']) {
       let stopped = false;
@@ -454,6 +572,21 @@ else {
       assert.equal((await child.call({ op: 'puts' })).saved, 0);
       await child.exit();
     }
+  });
+
+  test('a host stop before the take keeps the paid child from authorizing', async t => {
+    let stopped = false;
+    const queue = answerQueue(), { channel } = await scripted(t, { stopped: () => stopped, answer: queue.answer });
+    const child = launch(t, channel, 'paid-create'), paid = child.call({ op: 'pause' });
+    (await queue.next()).resolve(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(child.child.stdio[4].bytesWritten > 0);
+    stopped = true;
+    await child.call({ op: 'resume' });
+    assert.deepEqual(await paid, { tag: 'call-1', answer: false, declined: 'paid_send_declined', authorized: 0,
+      signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+    assert.equal((await child.call({ op: 'puts' })).saved, 0);
+    await child.exit();
   });
 
   test('a paid child checks stop and expiry after a confirmed approval', async t => {
