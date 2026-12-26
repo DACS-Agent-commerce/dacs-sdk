@@ -86,6 +86,65 @@ describe("acceptance model", () => {
     }
   });
 
+  it("counts repeated questions separately and copies of one Vet record once", () => {
+    const seen = [
+      { event: "credential question", by: "buyer", ref: "request" },
+      { event: "vet record", by: "buyer", ref: "record" },
+    ] as const;
+    expect(tally([...seen, ...seen], "credential question", "buyer")).toBe(2);
+    expect(tally([...seen, ...seen], "vet record", "buyer")).toBe(1);
+  });
+
+  it("issues a challenge in every nonce privacy job, including a refusal", () => {
+    for (const { entry, job, course } of every) {
+      if (!entry.case.startsWith("nonce-")) continue;
+      const { seen } = run(job, course);
+      expect(tally(seen, "challenge", "seller"), entry.case).toBe(1);
+    }
+  });
+
+  it("sends the signed check once and counts a commitment only with the evaluator's receipt", () => {
+    for (const id of ["requirements-swapped", "vet-receipt-from-wrong-writer", "right-signer-wrong-writer"]) {
+      for (const job of jobsOf(id)) {
+        for (const course of job.courses) {
+          const { seen } = run(job, course);
+          expect(tally(seen, "write", "seller"), id).toBe(1);
+          expect(tally(seen, "committed write", "seller"), id).toBe(job.job === "with own receipt" ? 1 : 0);
+        }
+      }
+    }
+  });
+
+  it("asks the node during a proof or reply check and reuses a current pass without a question", () => {
+    for (const entry of cases) {
+      for (const job of entry.jobs) {
+        const reply = /^(proof-|node-)/.test(entry.case) && job.job !== "second";
+        const reuse = ["two-node-exit-campaign", "same-seller-node-a-then-node-b", "two-addresses-one-node", "second-job-same-node"]
+          .includes(entry.case) && job.job === "second";
+        if (!reply && !reuse) continue;
+        for (const course of job.courses) {
+          const { seen } = run(job, course);
+          expect(tally(seen, "credential call", "buyer"), entry.case).toBe(1);
+          expect(tally(seen, "credential question", "buyer") > 0, entry.case).toBe(reply);
+        }
+      }
+    }
+  });
+
+  it("finishes the paid purchase and starts nothing new once the seller leaves the list", () => {
+    for (const id of ["seller-off-list-after-payment-served", "seller-off-list-after-payment", "seller-off-list-new-job-with-old-pair"]) {
+      const jobs = jobsOf(id);
+      expect(jobs.map((job) => job.end), id).toEqual(["bought", "not started"]);
+      expect(jobs[1]!.counts, id).toEqual({});
+    }
+  });
+
+  it("checks a listed version against the program's profile", () => {
+    const job = jobsOf("version-not-the-listed-one")[0]!;
+    const { state, seen } = run(job, job.courses[0]!);
+    expect([state.listed, state.wrong, end(state), seen]).toEqual(["yes", "profile", "not started", []]);
+  });
+
   it("gives each side one signed record and one expected write when one check fails or is unclear", () => {
     for (const [id, failingSide] of [["seller-rejects-buyer-in-vet", "seller"], ["buyer-rejects-seller-in-vet", "buyer"]] as const) {
       const job = jobsOf(id)[0]!;

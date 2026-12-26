@@ -488,7 +488,7 @@ export const spread = (parts: Readonly<Record<string, readonly string[]>>, cours
 
 /** How often something was seen. Two copies of one Vet record are one. */
 export const tally = (seen: readonly Seen[], event: Counted, by: Side): number =>
-  new Set(seen.flatMap((e, i) => e.event === event && e.by === by ? [e.ref ?? i] : [])).size;
+  new Set(seen.flatMap((e, i) => e.event === event && e.by === by ? [event === "vet record" ? e.ref ?? i : i] : [])).size;
 
 export type Found = { readonly states: number; readonly broken: string | null; readonly course: readonly string[] };
 /** Goes through every state that any course can reach, stops included. Answers the shortest forbidden course, if any. */
