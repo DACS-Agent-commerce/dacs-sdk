@@ -258,7 +258,8 @@ export async function assertApprovedCreate(anchor, retained, projection) {
   const matches = await approvalsOf(anchor, retained, projection);
   if (matches.length === 0) approvalMismatch('no recorded approval is of exactly this signed CREATE and its fees');
   if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) approvalMismatch('the recorded approvals of this signed CREATE differ');
-  return { request: matches[0].request, approvalHash: matches[0].approvalHash };
+  return { request: matches[0].request, approvalHash: matches[0].approvalHash,
+    ...(matches.some((approval) => approval.neverRuns) ? { neverRuns: true } : {}) };
 }
 
 const approvalMismatch = (message) => refuse('approval_bytes_mismatch', `${message}; nothing was sent`);

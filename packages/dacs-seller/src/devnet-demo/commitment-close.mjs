@@ -8,6 +8,7 @@ import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dac
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { closedCommitmentProof } from './never-signed-line.mjs';
+import { isProvenOnChainFailure, isReleasedRow } from './wallet-lane-hold.mjs';
 import { operationOf } from './retained-create-recovery.mjs';
 
 const closers = new WeakMap();
@@ -43,9 +44,20 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (value?.hash === hash && value.signedTransaction && !isDeepStrictEqual(value.signedTransaction, tx)) invalid();
     }
     const wallets = walletRows.filter(([name, value]) => name.startsWith('demo/wallet/') && value?.hash === hash);
-    if (wallets.some(([, value]) => !['broadcast-started', 'broadcast-accepted'].includes(value.stage) || value.included === true || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
-    const { request } = await authenticate(row, tx, sourceRows, walletRows);
-    return { scope: { operationId, lane, hash }, tx, request, wallets };
+    if (wallets.some(([, value]) => !['broadcast-started', 'broadcast-accepted'].includes(value.stage) || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
+    const { request, neverRuns } = await authenticate(row, tx, sourceRows, walletRows);
+    const transfer = sourceRows.find(([name]) => name === `devnet/native-transfer/${hash}`)?.[1];
+    const current = sourceRows.find(([name]) => name === lane)?.[1];
+    const same = (value) => value?.hash === hash && isDeepStrictEqual(value.signedTransaction, tx);
+    const observed = same(transfer) && transfer.stage === 'observed'
+      && (current?.hash !== hash || (same(current) && current.stage === 'observed'));
+    if (!observed && (wallets.some(([, value]) => value.included === true) || [transfer, current].some((value) => same(value) && value.stage === 'observed'))) return null;
+    // The transport saves its consumed-number proof on the intent before updating the lane.
+    const consumed = same(transfer) && isReleasedRow(transfer) && isProvenOnChainFailure(transfer)
+      && transfer.failure.supersededByHash !== hash && (current?.hash !== hash || isDeepStrictEqual(current, transfer));
+    if (!consumed && [transfer, current].some((value) => same(value) && isReleasedRow(value))) return null;
+    return { scope: { operationId, lane, hash }, tx, request, wallets, neverRuns, observed,
+      numberUsedBy: consumed ? transfer.failure.supersededByHash : null };
   }
 
   // The proof is saved before retiring any reservation. Every step is repeatable.
@@ -76,12 +88,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   async function close(key, prove) {
     requireOwnership();
     let row = await journal.get(key);
-    if (row?.input?.artifactKind !== KIND || ['verified', 'expired'].includes(row.stage)) return;
+    if (row?.input?.artifactKind !== KIND || row.commitmentClose?.resolved || ['verified', 'expired'].includes(row.stage)) return;
     if (!row.commitmentClose && commitmentWindow(journal, row.input.artifact).remaining() > 0) return;
     const kept = await retained(key, row);
     if (!kept) return;
     const { tx, scope } = kept;
-    if (row.commitmentClose?.proven) {
+    if (row.commitmentClose?.proven && !kept.observed && !kept.numberUsedBy) {
       const { closingBlock, nonce, head, needed } = row.commitmentClose;
       const reference = tx.content.reference_block;
       if (nonce !== tx.content.nonce || !Number.isSafeInteger(reference) || reference < 0
@@ -90,8 +102,6 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         || !Number.isSafeInteger(head) || head < needed) invalid();
       return retire(key, row, kept);
     }
-    const { status } = await withheldReopen.eligibility(scope);
-    if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
     const save = async (change) => {
       requireOwnership();
       const last = await journal.get(key);
@@ -100,6 +110,13 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       await journal.put(key, row);
       if (!isDeepStrictEqual(await journal.get(key), row)) invalid();
     };
+    if (kept.observed || kept.neverRuns || kept.numberUsedBy) {
+      const evidence = kept.observed ? { observed: true } : kept.numberUsedBy ? { numberUsedBy: kept.numberUsedBy } : { neverRuns: true };
+      if (row.commitmentClose) await save({ resolved: true, ...evidence });
+      return;
+    }
+    const { status } = await withheldReopen.eligibility(scope);
+    if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
     if (!row.commitmentClose) await save({ hash: tx.hash, nonce: tx.content.nonce, reason: 'waiting for closing block' });
     if (!prove) return;
     const result = await closedCommitmentProof({ chain, pins, address: owner, tx, closingBlock: row.commitmentClose.closingBlock,
@@ -113,7 +130,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   const ended = new Map();
   closers.set(journal, { close, ended, sweep: async () => {
     for (const [key, row] of await journal.entries()) {
-      if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified') continue;
+      if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified' || row.commitmentClose?.resolved) continue;
       const artifact = row.input.artifact;
       if (row.stage === 'expired' && row.commitmentClose?.proven) {
         ended.set(artifact.jobId, artifact.agreementHash);

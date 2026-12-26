@@ -86,7 +86,7 @@ function sourceReasonOf(row, recovery) {
 export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf = (hash) => `demo/recovery/${hash}` }) {
   for (const [key, row] of artifactRows) {
     const close = row?.commitmentClose;
-    if (!key.startsWith('demo/artifact/') || !close || row.stage === 'expired' || row.stage === 'verified') continue;
+    if (!key.startsWith('demo/artifact/') || !close || close.resolved || row.stage === 'expired' || row.stage === 'verified') continue;
     const blocks = Number.isSafeInteger(close.needed) ? ` Needs block ${close.needed}. Current block ${close.head ?? 'unknown'}.` : '';
     return { state: 'held', write: { hash: close.hash, kind: row.input.artifactKind, nonce: close.nonce,
       reason: `Commitment deadline reached. No send. Number held for proof of non-execution. ${close.reason}.${blocks}` } };

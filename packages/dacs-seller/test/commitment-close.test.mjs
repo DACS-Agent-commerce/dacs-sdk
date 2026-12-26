@@ -98,7 +98,7 @@ function shop(stopAt = 0, sent = false) {
     const session = { transport, artifactJournal, address };
     bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => 40_001);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
-      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input }; } });
+      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } });
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
     return () => sweepCommitments(artifactJournal);
   }
@@ -276,6 +276,48 @@ test('an expired replacement keeps the transaction and the hash it supersedes', 
   assert.deepEqual(expired.transaction.content, tx.content);
 });
 
+test('an approval proven never to run stays free when another write uses its number', async () => {
+  const s = shop();
+  s.source.delete(lane);
+  s.source.delete(s.first.transfer);
+  s.artifacts.delete(wallet);
+  s.source.delete(s.first.entry('dispatch-started')[0]);
+  s.source.delete(s.first.entry('dispatch-withheld')[0]);
+  s.source.set(...s.first.entry('confirm-started'));
+  s.node.neverRuns = true;
+  s.node.number = 1;
+  await s.open()();
+  assert.equal(s.held().state, 'free');
+  assert.deepEqual(s.saved, []);
+  assert.deepEqual(s.node.calls, []);
+});
+
+test('readback proving a different transaction used the number ends the close without recycling the number', async () => {
+  const s = shop(0, true), sweep = s.open();
+  await sweep();
+  s.node.number = 1;
+  await sweep();
+  assert.match(s.held().write.reason, /number used/);
+  const other = sha256Hex('other');
+  for (const key of [s.first.transfer, lane]) {
+    const row = s.source.get(key);
+    s.source.set(key, { ...row, stage: 'failed', failure: { supersededByHash: other, blockNumber: 101 } });
+    if (key === s.first.transfer) {
+      await sweep();
+      assert.equal(s.held().state, 'held');
+    }
+  }
+  await sweep();
+  assert.equal(s.held().state, 'free');
+  assert.equal(s.released(), false);
+  assert.equal(s.source.get(lane).failure.supersededByHash, other);
+  const calls = s.node.calls.length;
+  s.source.set(lane, { hash: other, stage: 'broadcast-started', nonce: 2 });
+  await s.open()();
+  assert.equal(s.held().write.hash, other);
+  assert.equal(s.node.calls.length, calls);
+});
+
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
   const s = shop(5, true), sweep = s.open();
   await sweep();
@@ -290,4 +332,15 @@ test('a saved proof must cover all execution and safety blocks before retirement
   await s.open()();
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
+});
+
+test('confirmed readback ends the pending close and preserves the observed transfer', async () => {
+  const s = shop(0, true), sweep = s.open();
+  await sweep();
+  for (const key of [s.first.transfer, lane]) s.source.set(key, { ...s.source.get(key), stage: 'observed' });
+  await sweep();
+  assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'free');
+  assert.equal(s.source.get(lane).stage, 'observed');
+  assert.equal(s.ended(), undefined);
 });
