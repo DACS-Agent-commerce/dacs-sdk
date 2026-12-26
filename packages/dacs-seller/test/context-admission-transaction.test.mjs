@@ -87,7 +87,9 @@ function world(t, config = {}) {
   function reopen() {
     if (!control.killed) store?.close();
     control.killed = false;
+    // No order here gets past its proposal, so the records its seller would keep show no commitment and no payment.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
+      retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true,
       maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: options.wireOperationView, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });

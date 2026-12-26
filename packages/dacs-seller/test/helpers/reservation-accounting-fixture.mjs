@@ -38,7 +38,11 @@ export async function accountingFixture(t, options = {}) {
   const now = () => time;
   // The store reads the wire's own record of an operation, as the host does with its journal.
   // No seller agent runs here, so unless a test says otherwise no ended attempt leaves work behind.
-  const readers = { wireOperationView: target => inspectWireOperation(journal, target), retainsUnfinishedWork: () => false };
+  // What it would say of an order's records: they are complete, and since only a committed order takes a payment request, an order with
+  // one has commitment work. Such an order gives up its place only when its payment is answered.
+  const paymentAsked = jobId => inspectWireOperation(journal, { seller: SELLER.claim, jobId, path: PAYMENTS }).state !== 'none';
+  const readers = { wireOperationView: target => inspectWireOperation(journal, target), retainsUnfinishedWork: () => false,
+    retainsCommitmentWork: paymentAsked, holdsPayment: () => false, retainsOrder: () => true };
   let store = createSellerTransportStore({ path, now, ...readers, ...options });
   const db = new DatabaseSync(path);
   const journal = openWireRequestJournal(journalDir, { clock: now, leaseMs: 300000 });

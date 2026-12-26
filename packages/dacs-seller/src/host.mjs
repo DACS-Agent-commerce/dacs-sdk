@@ -447,10 +447,13 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
+    // The agent's own records of an order, read by the store before an ended order gives its place back.
+    const orderReaders = { retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
+      holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId), retainsOrder: (jobId) => agent.stageOf(jobId) !== null };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
       wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
-      keepsPurchase: (jobId) => agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
+      ...orderReaders, keepsPurchase: orderReaders.retainsCommitmentWork, delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.

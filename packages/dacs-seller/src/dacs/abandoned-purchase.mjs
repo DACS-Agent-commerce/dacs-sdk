@@ -11,10 +11,23 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 export const ABANDONED_PURCHASE_MS = 3_600_000;
 
 const ABANDONED_STATE = 'aborted-by-self';
-const { proposals, commitments, payments } = DACS_SELLER_HTTP_PATHS;
+const { proposals, commitments, commitmentSignature, payments } = DACS_SELLER_HTTP_PATHS;
+// The states of a step that show it stored no answer.
+const NO_ANSWER = new Set(['none', 'ended']);
 
 /** Whether an attempt on a route a later retry could still finish is open. */
 const hasOpenAttempt = (operationState, jobId) => [proposals, commitments, payments].some((path) => operationState({ jobId, path }) === 'pending');
+
+/**
+ * Whether complete records prove that nothing was paid for the job and that nothing can still be: no attempt is open, and both
+ * `retainsCommitmentWork(jobId)` and `holdsPayment(jobId)` answer exactly false. When `retainsOrder(jobId)` does not answer true the
+ * seller's record of the order is missing; that proves something only for a job whose proposal, commitment and payment steps are all
+ * known to have stored no answer. Synchronous and read only; an error of a reader is thrown, and it proves nothing.
+ */
+export function provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder }) {
+  if (hasOpenAttempt(operationState, jobId) || retainsCommitmentWork(jobId) !== false || holdsPayment(jobId) !== false) return false;
+  return retainsOrder(jobId) === true || [proposals, commitments, commitmentSignature, payments].every((path) => NO_ANSWER.has(operationState({ jobId, path })));
+}
 
 /**
  * Builds the synchronous `({ jobId }) => state` reader. `admissionRecord(jobId)` is the job's admission row or null,

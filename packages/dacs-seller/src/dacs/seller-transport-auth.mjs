@@ -6,6 +6,7 @@ import DatabaseSync from 'better-sqlite3';
 import { canonicalize, createFixedPriceAgreementSigningPlan, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProfile, rememberNetwork, wireOperationBinding } from '@kynesyslabs/dacs/wire';
+import { provenUnpaid } from './abandoned-purchase.mjs';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
@@ -193,17 +194,23 @@ export function retainedReservationRead({ nonceWindowMs, nowMs }) {
  * it answers false, so never when it throws or is not given.
  * `keepsPurchase(jobId)` is synchronous and says whether a retired job keeps its purchase details, which its own late payment report
  * still needs; one that throws keeps them. The job gives its place back either way.
+ * `retainsCommitmentWork(jobId)`, `holdsPayment(jobId)` and `retainsOrder(jobId)` are the seller's synchronous readers of its own
+ * records: whether it retains commitment work, retains or recorded a payment, and has a record of the order at all. An ended job gives
+ * its place back only when its payments operation completed or these prove it unpaid (`provenUnpaid`). Without them the store cannot
+ * know that nothing was paid, so by default they prove nothing and only a completed payments operation frees the place.
  * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
-  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false, delegatedKeys = false }) {
+  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false,
+  retainsCommitmentWork = () => true, holdsPayment = () => true, retainsOrder = () => false, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
   if (typeof wireOperationView !== 'function' || typeof retainsUnfinishedWork !== 'function') throw new Error('wire operation and unfinished work readers must be functions');
   if (typeof keepsPurchase !== 'function') throw new Error('the reader of kept purchases must be a function');
+  if (![retainsCommitmentWork, holdsPayment, retainsOrder].every(reader => typeof reader === 'function')) throw new Error('the readers of the order\'s records must be functions');
   if (!uint(maxContextRecords) || maxContextRecords === 0) throw new Error('positive context capacity required');
   if (typeof delegatedKeys !== 'boolean') throw new TypeError('delegatedKeys must be boolean');
   if (![maxNoncesPerBuyerPerWindow, nonceWindowMs].every(n => uint(n) && n > 0)) throw new Error('positive nonce limits required');
@@ -329,12 +336,23 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const readSessionStateWithin = jobId => contextSessionState({ jobId });
-  // Reclamation keeps a row whose session cannot be read; the observer's own failures still propagate.
+  // An order gives up its place only when it is delivered (its payments operation holds its stored answer) or when complete records
+  // prove that nothing was paid and nothing can still be. A reader that throws proves neither.
+  const deliveredOrUnpaid = jobId => {
+    try {
+      const { seller } = get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId);
+      const operationState = target => wireOperationView({ ...target, seller })?.state;
+      return operationState({ jobId, path: PAYMENT }) === 'completed' || provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder });
+    } catch { return false; }
+  };
+  // The one gate of every reclamation: an ended session alone frees nothing. It keeps a row whose session cannot be read; the
+  // observer's own failures still propagate.
   const terminalForReclamation = jobId => {
-    try { return TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId)); } catch (error) {
+    try { if (!TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId))) return false; } catch (error) {
       if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
       return false;
     }
+    return deliveredOrUnpaid(jobId);
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {
