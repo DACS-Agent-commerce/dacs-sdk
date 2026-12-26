@@ -89,7 +89,7 @@ function terminal({ tty = true, passphrase = 'TEST-passphrase' } = {}) {
 }
 
 const verifiedListing = (overrides = {}) => ({ transactable: true, listingId: LISTING_ID, version: LISTING_VERSION, seller: SELLER.claim,
-  contentHash: LISTING_HASH, listing: { seller: { publicEndpoint: PUBLIC_ORIGIN } }, price: { amountOs: PRICE_OS }, ...overrides });
+  payee: 'TEST-payee', contentHash: LISTING_HASH, listing: { seller: { publicEndpoint: PUBLIC_ORIGIN } }, price: { amountOs: PRICE_OS }, ...overrides });
 
 function passiveService() {
   return {
