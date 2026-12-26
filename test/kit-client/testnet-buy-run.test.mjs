@@ -3,6 +3,7 @@
 // to `readbackPurchase`. The scripted buyer records every call; no network, child process or wall clock is used.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { writeResultRecord } from '../../scripts/testnet-buy/result-record.mjs';
 import { soleRetainedPurchase } from '../../scripts/testnet-buy/buyer.mjs';
 import { armRunDeadline, createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
@@ -753,6 +754,70 @@ for (const stage of ['agreement-signing', 'agreement-anchored']) {
     assert.equal(clock.timers.size, 0);
   });
 }
+
+function pendingAgreement(protocol) {
+  return { operation: operation('agreement_pending', protocol.stage, { state: { protocol } }) };
+}
+
+function commitAnswer(refusal) {
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' };
+  const entry = { ...scope, stage: 'answered', revision: 1, route: DACS_SELLER_HTTP_PATHS.commitments, refusal };
+  return pendingAgreement({ stage: 'agreement-anchored', sessionBegin: { scope }, delegatedCommandHandoffs: { commit: entry } });
+}
+
+test('a refused CREATE or a final seller answer stops before the first commitment timer', async () => {
+  const create = (reason) => pendingAgreement({ stage: 'agreement-signing',
+    attempts: [{ step: 'agreement', outcome: 'indeterminate', reason: `agreement-anchor: ${reason}` }] });
+  const end = Date.parse('2026-11-01T12:10:00.000Z');
+  const ended = pendingAgreement({ stage: 'agreement-anchored',
+    sessionCommandCapability: { expiresAt: end }, sessionBegin: { scope: { expiresAt: end },
+      approvalSnapshot: { purchaseId: RETAINED_ID, buyer: ACCOUNT, bindingDigest: CREATE_HASH, approved: null,
+        signedRev: null, originalDeadline: end, currentDeadline: end, expiresAt: end } },
+    attempts: [{ step: 'commitment', at: new Date(end).toISOString() }] });
+  for (const [answer, code] of [
+    [create('the Agreement CREATE was refused and nothing was signed (write-fee-cap)'), 'write-fee-cap'],
+    [create('confirm_rejected'), 'agreement_commit_pending'],
+    [commitAnswer({ status: 408, error: 'seller_session_expired' }), 'commitment_required'],
+    [ended, 'session_key_expired'],
+  ]) {
+    const buyer = happyBuyer(), clock = testClock(), start = clock.now();
+    buyer.on('agreementSubmit', () => answer);
+    const { record } = await drive({ buyer, clock });
+    assert.equal(record.stop.reason, 'refused');
+    assert.equal(record.stop.code, code);
+    assert.equal(clock.now(), start, code);
+    assert.equal(clock.pending(), 0);
+    assert.equal(buyer.count('protocolRecheck'), 0);
+    assert.equal(buyer.count('issueApprovalChallenge'), 0);
+    assert.equal(buyer.requestCount('sendTransaction'), 0);
+  }
+});
+
+test('an expired request can be retried once the gap passes, but an ended session stops the next wait', async () => {
+  const buyer = happyBuyer(), clock = testClock(), start = clock.now();
+  buyer.on('agreementSubmit', () => commitAnswer({ status: 408, error: 'peer_expired' }));
+  buyer.on('protocolRecheck', () => commitAnswer({ status: 408, error: 'seller_session_expired' }));
+  const { record } = await drive({ buyer, clock });
+  assert.deepEqual(record.stop, { reason: 'refused', code: 'commitment_required' });
+  assert.equal(clock.now() - start, COMMIT_WAIT_INTERVAL_MS);
+  assert.equal(clock.pending(), 0);
+  assert.equal(buyer.count('protocolRecheck'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+});
+
+test('a stop during an unanswered commitment recheck releases its timer without another tick', async () => {
+  const buyer = happyBuyer(), latch = createRunLatch();
+  buyer.on('agreementSubmit', () => pendingAgreement({ stage: 'agreement-anchored' }));
+  buyer.on('protocolRecheck', () => {
+    latch.stop('operator-interrupt');
+    return new Promise(() => {});
+  });
+  const { record, clock } = await drive({ buyer, latch });
+  assert.equal(record.stop.reason, 'operator-interrupt');
+  assert.equal(clock.pending(), 0);
+  assert.equal(buyer.count('protocolRecheck'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+});
 
 test('agreementCommitPending waits and rechecks via protocolRecheck without a new submit or signature until seller commits', async () => {
   const buyer = happyBuyer();
