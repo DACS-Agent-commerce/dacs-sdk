@@ -2,6 +2,9 @@
 // a passive-only purchase service, mapped to the result record's closed readback rows. A stored status alone never
 // reports a payment as verified, and a verified row covers the reported payment only.
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { refusedWithoutResult, routeEntries } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
+import { paymentPossibleUntil, sellerSessionEnd } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
 import { HOST_STOP_SUSPENSION_CAUSES, hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
@@ -156,6 +159,30 @@ export function resolveNextStep(operation, completedStep) {
 }
 
 const refusalError = (code, message, options) => Object.assign(new Error(message, options), { code });
+
+// A purchase can stay agreement_pending so the buyer can cancel it even when this run cannot obtain a commitment.
+function commitmentStopCode(operation) {
+  const p = operation.state.protocol;
+  const last = p.attempts?.at(-1);
+  if (p.stage === 'agreement-signing' && last?.step === 'agreement' && last.outcome === 'indeterminate') {
+    // The wallet bridge records the CREATE result in the anchor attempt's reason. A refused confirmation
+    // leaves a signed intent for readback, but no broadcast for the seller to commit against.
+    if (last.reason === 'agreement-anchor: confirm_rejected') return 'agreement_commit_pending';
+    if (last.reason === 'agreement-anchor: write-fee-cap'
+      || (last.reason?.startsWith('agreement-anchor: ') && last.reason.endsWith(' (write-fee-cap)'))) return 'write-fee-cap';
+  }
+  if (p.sessionBegin?.scope) {
+    const route = DACS_SELLER_HTTP_PATHS.commitments;
+    const [latest] = routeEntries(p, route);
+    const refusal = latest?.[1].refusal;
+    if (refusal && !refusedWithoutResult(route, refusal)) return 'commitment_required';
+    // The saved attempt and seller session use epoch time. The run clock is monotonic.
+    const at = Date.parse(last?.at);
+    if (p.sessionCommandCapability && p.sessionBegin.approvalSnapshot && at >= sellerSessionEnd(p)) return 'session_key_expired';
+    if (operation.terms?.approvalExpiresAt && at > paymentPossibleUntil(operation)) return 'payment_time_too_short';
+  }
+  return null;
+}
 
 /**
  * createRunRecord(startedAt) returns the mutable run record `runPurchase` and the command fill:
@@ -671,7 +698,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
 
   // Bounded wait for the seller's commitment via protocolRecheck (may issue the single Agreement CREATE from saved signatures; requests no new signatures or payment).
   async function awaitAgreementCommit({ waitBeforeFirst }) {
-    const stopPending = () => {
+    const stopPending = (code = 'agreement_commit_pending') => {
       if (latch.stopped()) return false;
       if (clock.now() >= tokenWindowEnd) {
         record.step('agreement-submit', 'incomplete', 'token_window_elapsed');
@@ -679,12 +706,11 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
         latch.stop('unknown-outcome');
         return false;
       }
-      record.step('agreement-submit', 'refused', 'agreement_commit_pending');
-      lastCodes = { code: 'agreement_commit_pending', action: CONTINUE_SAME_COMMAND_ACTION };
+      record.step('agreement-submit', 'refused', code);
+      lastCodes = code === 'agreement_commit_pending' ? { code, action: CONTINUE_SAME_COMMAND_ACTION } : { code };
       latch.stop('refused');
       return false;
     };
-    if (typeof buyer.service.protocolRecheck !== 'function') return stopPending();
     const end = Math.min(tokenWindowEnd, clock.now() + COMMIT_WAIT_DEADLINE_MS);
     let attempts = 0;
     let wait = waitBeforeFirst;
@@ -694,7 +720,9 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
         if (pendingResumeSuspensionId === null || hasNonHostSuspension(operation) || commitLiftTried) return stopSuspended();
         wait = false;
       }
-      if (attempts >= COMMIT_WAIT_MAX_ATTEMPTS || clock.now() >= end) return stopPending();
+      const code = commitmentStopCode(operation);
+      if (code) return stopPending(code);
+      if (typeof buyer.service.protocolRecheck !== 'function' || attempts >= COMMIT_WAIT_MAX_ATTEMPTS || clock.now() >= end) return stopPending();
       if (wait) {
         const remaining = end - clock.now();
         if (remaining <= 0) return stopPending();
@@ -709,6 +737,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       let expire;
       const expired = new Promise((resolve) => { expire = resolve; });
       const timer = clock.setTimer(() => expire(DEADLINE), Math.max(0, end - clock.now()));
+      const unsubscribe = latch.subscribe?.(() => expire(DEADLINE));
       let answer;
       try {
         answer = await activeCall(() => Promise.race([
@@ -722,7 +751,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
         if (clock.now() >= tokenWindowEnd) throw refusalError('token_window_elapsed', 'the purchase token window ended');
         if (classifyStepError(error).unknown) continue;
         throw error;
-      } finally { clock.clearTimer(timer); }
+      } finally { unsubscribe?.(); clock.clearTimer(timer); }
       if (answer === DEADLINE || clock.now() >= end) return stopPending();
       operation = answer?.operation ?? operation;
       clearLifted();
