@@ -216,3 +216,14 @@ test('an ended order with an unreadable operation state keeps its place beside a
   w.restart();
   assert.deepEqual(w.retired(), []);
 });
+
+test('an empty binding with no effect, admission or hold gives its place back without observing a session', async (t) => {
+  const reads = [];
+  const f = await accountingFixture(t, { maxJobs: 1, contextSessionState: ({ jobId }) => { reads.push(jobId); return null; } });
+  f.db.prepare('INSERT INTO peer_jobs VALUES (?, ?)').run(JOB, JSON.stringify(f.payload()));
+  const store = sellerStoreInternals(f.store());
+  store.transaction(() => store.retireSlotsWithin(f.now()));
+  assert.deepEqual(reads, []);
+  assert.deepEqual(f.jobRows(), []);
+  assert.equal((await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state, 'new');
+});

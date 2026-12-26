@@ -357,8 +357,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder: () => known });
     } catch { return false; }
   };
-  // The one gate of every reclamation: an ended session alone frees nothing. It keeps a row whose session cannot be read; the
-  // observer's own failures still propagate.
+  // An admitted order or a job with effects needs a terminal session and proof of delivery or nonpayment.
+  // Empty bindings with no effect, admission or hold are reclaimed separately in reclaimableJobs.
   const terminalForReclamation = jobId => {
     try { if (!TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId))) return false; } catch (error) {
       if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
