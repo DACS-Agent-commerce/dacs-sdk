@@ -433,3 +433,15 @@ for (const [name, change] of Object.entries({
   assert.equal(s.ended(), undefined);
   assert.equal(await s.completeNext('Deliverable'), false);
 });
+
+test('a bound window without a matching session reports readback only and refuses recovery', async () => {
+  const { hash, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
+  const journal = { get: async () => null };
+  const recovery = createRetainedCreateRecovery({ journal, signRpc: assert.fail, stopped: assert.fail, now: () => 1 });
+  const pending = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
+  for (const session of [undefined, { agreementHash: 'other', agreement: { terms: { deadline: 100_000 } } }]) {
+    bindCommitmentWindow(journal, () => session, () => 1);
+    assert.match(await recovery.waitsFor(hash, pending, tx), /readback only \(no Agreement window\)/);
+    await assert.rejects(recovery.resendIfEligible(hash, tx, pending, { resend: true }), { code: 'not-authorized' });
+  }
+});

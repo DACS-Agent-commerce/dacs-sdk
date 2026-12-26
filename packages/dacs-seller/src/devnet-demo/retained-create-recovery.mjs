@@ -135,8 +135,11 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       let noSend = tries.nextAt === null;
       if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
         const window = commitmentWindow(journal, create.data);
-        if (!window.bound) return `; write ${hash}; readback only (no Agreement window); last try: ${reason}`;
-        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose) || window.remaining() <= 0;
+        const readOnly = `; write ${hash}; readback only (no Agreement window); last try: ${reason}`;
+        if (!window.bound) return readOnly;
+        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose);
+        try { noSend ||= window.remaining() <= 0; }
+        catch { return readOnly; }
       }
       return `; write ${hash}; ${noSend ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
     },
