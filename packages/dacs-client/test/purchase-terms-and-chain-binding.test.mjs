@@ -203,6 +203,17 @@ for (const [name, change] of [['content', { contentHash: 'd'.repeat(64) }], ['pr
   });
 }
 
+test('after restart the service can accept a payment approval once for a purchase without a delegated session', async (t) => {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.seedCommitted('TEST-payment-approval');
+  const approval = await signedApproval(w, p);
+  await w.restart();
+  const { operation, payload } = await w.service.approve(approval);
+  assert.equal(operation.status, 'payment_handoff');
+  assert.ok(payload);
+  await assert.rejects(w.service.approve(approval), { code: 'invalid_state' });
+  assert.deepEqual([count(w, 'approvals'), ofType(w, p, 'payment_handoff').length], [1, 1]);
+});
+
 test('from the end of the approval window no challenge is issued, a signature given in time approves nothing, and a read shows expired without saving it', async (t) => {
   const w = await retainedLaneWorld(t, standIns);
   const late = await w.seedCommitted('TEST-late', { expiresAt: iso(NOW) }), before = w.rows();
