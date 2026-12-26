@@ -15,13 +15,13 @@ const kind = 'FinalityCommitmentRecord', wallet = 'demo/wallet/first';
 const ok = (response) => ({ result: 200, response, require_reply: false, extra: null });
 const json = (value) => Response.json(value);
 
-function order(jobId, artifactKind = kind) {
+function order(jobId, artifactKind = kind, nonce = 1) {
   const logicalAddress = (artifactKind === kind ? 'dacs3:commit:' : 'dacs4:deliverable:') + jobId, programName = logicalToStorageProgramName(logicalAddress);
   const artifact = { agreementHash: sha256Hex(jobId), jobId };
   const input = { artifact, logicalAddress, artifactKind, writer: claim };
   const metadata = { logicalAddress, artifactKind, artifactBinding: { writer: claim, jobId } };
-  const create = { programName, storageAddress: deriveStorageAddress(address, programName, 1, ''), metadata, data: artifact };
-  const content = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce: 1, data: ['storageProgram', create], reference_block: 99 };
+  const create = { programName, storageAddress: deriveStorageAddress(address, programName, nonce, ''), metadata, data: artifact };
+  const content = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce, data: ['storageProgram', create], reference_block: 99 };
   const hash = sha256Hex(JSON.stringify(content)), tx = { hash, content, signature: { type: 'fixture' } };
   const key = commitmentKey(content);
   const intent = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content }, signedTransaction: tx, hash };
@@ -50,7 +50,10 @@ function shop(stopAt = 0, sent = false) {
   function journal(rows) {
     return {
       get: async (name) => structuredClone(rows.get(name)),
-      entries: async () => structuredClone([...rows]),
+      entries: async () => {
+        if (locked && rows === source) node.onHistory?.();
+        return structuredClone([...rows]);
+      },
       put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
       withWalletLock: async (name, work) => {
         assert.ok(locked);
@@ -109,7 +112,7 @@ function shop(stopAt = 0, sent = false) {
     const session = { transport, artifactJournal, address };
     bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
-      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
+      authenticate: async (row, projection) => { node.onAuthenticate?.(); assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
     return (startup = false) => sweepCommitments(artifactJournal, undefined, startup);
   }
@@ -659,3 +662,86 @@ test('the saved approval end survives readback of another write at the same numb
   assert.equal(s.node.calls.length, calls);
   assert.equal(s.released(), false);
 });
+
+test('inclusion beside a saved non-execution decision needs no wallet lock or further save', async () => {
+  const s = shop(), { key, hash, transfer } = s.first;
+  const close = { hash, resolved: true, neverRuns: true };
+  s.artifacts.get(key).commitmentClose = close;
+  for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
+  let checks = 0;
+  s.node.onAuthenticate = () => { checks++; };
+  await s.open()(true);
+  assert.equal(checks, 1);
+  assert.equal(s.node.locks, 0);
+  assert.deepEqual(s.saved, []);
+  assert.equal(s.ended(), undefined);
+});
+
+test('a saved inclusion takes precedence over a non-execution flag during restore', async () => {
+  const s = shop(), { key, hash } = s.first;
+  s.artifacts.get(key).commitmentClose = { hash, resolved: true, observed: true, neverRuns: true };
+  let checks = 0;
+  s.node.onAuthenticate = () => { checks++; };
+  await s.open()(true);
+  assert.equal(checks, 0);
+  assert.equal(s.ended(), undefined);
+});
+
+test('a signed replacement keeps the order open when the original approval cannot run', async () => {
+  const s = shop(), { intent, hash } = s.first;
+  const replacement = order(intent.input.artifact.jobId, kind, 2);
+  const [name, record] = replacement.entry('signed');
+  s.source.set(name, { ...record, operationId: 'demo/replacement/' + hash });
+  s.node.neverRuns = true;
+  await s.open()();
+  assert.equal(s.node.locks, 1);
+  assert.equal(s.ended(), undefined);
+  assert.deepEqual(s.saved, []);
+});
+
+test('the artifact must still match after the locked replacement history read', async () => {
+  const s = shop(), { key } = s.first, sweep = s.open();
+  await sweep();
+  s.node.neverRuns = true;
+  s.node.onHistory = () => {
+    const row = s.artifacts.get(key);
+    if (row.commitmentClose?.resolved) s.artifacts.set(key, { ...row, stage: 'verified' });
+  };
+  await sweep();
+  assert.equal(s.artifacts.get(key).stage, 'verified');
+  assert.equal(s.ended(), undefined);
+});
+
+test('an approval end waits for the publication window to close under the wallet lock', async () => {
+  const s = shop();
+  s.node.neverRuns = true;
+  s.node.atLock = 39_999;
+  await s.open()();
+  assert.equal(s.node.locks, 1);
+  assert.equal(s.ended(), undefined);
+  s.node.atLock = 40_000;
+  s.node.now = 40_000;
+  await s.open()();
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+});
+
+for (const sent of [false, true]) {
+  test(`the first save of a renewed ${sent ? 17 : 16} block window includes its head and send status`, async () => {
+    const s = shop(4, sent), sweep = s.open();
+    await sweep();
+    assert.equal(s.saved.length, 3);
+    delete s.artifacts.get(s.first.key).commitmentClose.sent;
+    Object.assign(s.node, { head: 117, fork: 'other' });
+    await sweep();
+    assert.equal(s.stopped(), true);
+    const mark = s.artifacts.get(s.first.key).commitmentClose;
+    assert.deepEqual(mark.closingBlock, { number: 117, hash: sha256Hex('117other') });
+    assert.equal(mark.needed, 117 + (sent ? 17 : 16));
+    assert.equal(mark.head, 117);
+    assert.equal(mark.sent, sent);
+    s.node.head = mark.needed - 1;
+    await s.open()();
+    assert.equal(s.released(), false);
+    assert.equal(s.ended(), undefined);
+  });
+}

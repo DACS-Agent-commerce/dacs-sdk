@@ -220,3 +220,17 @@ test('a different account number or a lower head requires another final observat
     assert.equal(saved[0].through, 5);
   }
 });
+
+for (const [remaining, checkpoints] of [
+  [14_999, [2, 3, 4, 5, 6, 7, 8, 9, 10]],
+  [15_000, [5, 9]],
+  [15_001, [5, 9]],
+]) {
+  test(`confirmed buyer history saves every ${remaining < 15_000 ? 'transaction' : 'fourth transaction'} with ${remaining} ms left`, async () => {
+    const { input, saved } = history();
+    input.last = 10;
+    input.unpaid.remaining = () => remaining;
+    assert.equal((await checkUnpaidHistory(input)).proven, true);
+    assert.deepEqual(saved.map(({ through }) => through), checkpoints);
+  });
+}
