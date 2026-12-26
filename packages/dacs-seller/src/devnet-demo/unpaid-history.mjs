@@ -7,7 +7,7 @@ async function paidElsewhere(unpaid, used) {
   return true;
 }
 
-// A checkpoint covers a contiguous prefix of confirmed, non-paying transactions.
+// A checkpoint covers a contiguous prefix of confirmed transactions, none of which can pay this order.
 // Only the final account, commitment and chain checks can complete the proof.
 export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads }) {
   const { progress, ref, payee } = unpaid;

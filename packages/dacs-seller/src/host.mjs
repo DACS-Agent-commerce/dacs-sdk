@@ -678,9 +678,11 @@ export async function startSellerHost(options) {
         .then(() => admission.sweep({ startup: false })).catch(() => {})
         .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
       // Local cleanup runs on every tick, including while a chain read is pending.
-      // Apply any newly proven retirements through the ordinary capacity check.
+      // An order that this pass proved ended gives its units back, and newly proven retirements go through the ordinary capacity check.
       checking ??= Promise.all([sweeping, checkCommitments().then(() => {
-        if (productionPort && !lease.signal.aborted) admission.fitsNewPurchase();
+        if (!productionPort || lease.signal.aborted) return;
+        try { capacity.releaseTerminalAllocations(keepPaidJobOpen); }
+        finally { admission.fitsNewPurchase(); }
       }).catch(() => {})]).finally(() => { checking = null; });
       finishOpenPayments();
       return checking;

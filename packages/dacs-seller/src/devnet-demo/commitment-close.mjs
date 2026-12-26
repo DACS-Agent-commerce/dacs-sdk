@@ -145,7 +145,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     };
     if (kept.observed || kept.neverRuns || kept.numberUsedBy) {
       const evidence = kept.observed ? { observed: true } : kept.numberUsedBy ? { numberUsedBy: kept.numberUsedBy } : { neverRuns: true };
-      if (row.commitmentClose?.resolved && !Object.keys(evidence).every(name => row.commitmentClose[name] === evidence[name])) return;
+      // Either proof of non-execution ends the order, also when the other one was saved. An inclusion never does.
+      if (row.commitmentClose?.resolved && kept.observed !== (row.commitmentClose.observed === true)) return;
       if (!row.commitmentClose && (kept.observed || !turn)) return;
       return recheck(async () => {
         if (row.commitmentClose && !row.commitmentClose.resolved) await save({ resolved: true, ...evidence });
@@ -155,7 +156,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         if (!isDeepStrictEqual(row, await journal.get(key)) || commitmentWindow(journal, artifact).remaining() > 0) return;
         requireOwnership();
         turn.check();
-        ended.set(artifact.jobId, artifact.agreementHash);
+        turn.end(row);
       });
     }
     if (row.commitmentClose?.resolved) return;
@@ -205,7 +206,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (!row.commitmentClose && commitmentWindow(journal, artifact).remaining() > 0) return;
     await close(key, turn, row);
     const after = await journal.get(key);
-    if (after?.stage === 'expired' && after.commitmentClose?.proven) ended.set(artifact.jobId, artifact.agreementHash);
+    if (after?.stage === 'expired' && after.commitmentClose?.proven) turn.end(after);
   }, ended, retryNow);
   closers.set(journal, { close, ended, sweep: async (reader, startup, stop) => {
     unpaid ??= reader;

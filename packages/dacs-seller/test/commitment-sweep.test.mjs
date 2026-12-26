@@ -102,7 +102,7 @@ test('local non-execution evidence needs a current row and a fresh review on res
   rows[1][1].commitmentClose = { resolved: true, numberUsedBy: 'b'.repeat(64) };
   const sweep = commitmentSweep({ entries: () => rows }, async (name, row, turn) => {
     assert.equal(turn.read, undefined);
-    ended.set(row.input.artifact.jobId, name);
+    turn.end(row);
   }, ended);
   await sweep(true);
   assert.deepEqual([...ended.keys()], [1, 2]);
@@ -176,4 +176,68 @@ test('an order whose records cannot be checked waits like one that was read, and
   advance(1);
   await sweep();
   assert.equal(visits.filter(name => name === key(1)).length, 2);
+});
+
+const resolvedOrder = n => {
+  const entry = order(n, 'issued');
+  entry[1].commitmentClose = { resolved: true, neverRuns: true };
+  return entry;
+};
+
+test('an ended order stays readable during the next pass and is reviewed again only when its row changes', async () => {
+  const rows = [resolvedOrder(1), order(2, 'expired')], ended = new Map(), visits = [], seen = [];
+  rows[1][1].commitmentClose = { proven: true };
+  let confirms = true;
+  const sweep = commitmentSweep({ entries: async () => { seen.push([...ended.keys()]); return structuredClone(rows); } }, async (name, row, turn) => {
+    visits.push(name);
+    if (confirms) turn.end(row);
+  }, ended);
+  await sweep();
+  await sweep();
+  assert.deepEqual(seen, [[], [1, 2]]);
+  assert.deepEqual(visits, [key(1)]);
+  confirms = false;
+  rows[0][1].hash = 'c'.repeat(64);
+  await sweep();
+  assert.deepEqual(visits, [key(1), key(1)]);
+  assert.deepEqual([...ended.keys()], [2]);
+  rows[1][1].stage = 'verified';
+  await sweep();
+  assert.equal(ended.size, 0);
+});
+
+test('a failed look keeps the end that was confirmed before and is not confirmed by it', async () => {
+  const rows = [resolvedOrder(1)], ended = new Map();
+  let now = 0, fails = true, looks = 0;
+  const sweep = commitmentSweep({ entries: async () => structuredClone(rows) }, async (name, row, turn) => {
+    looks++;
+    if (fails) throw new Error('TEST busy lock');
+    turn.end(row);
+  }, ended, () => now);
+  await sweep();
+  await sweep();
+  assert.deepEqual([looks, ended.size], [1, 0]);
+  now += 120_000;
+  fails = false;
+  await sweep();
+  assert.deepEqual([looks, ended.size], [2, 1]);
+  fails = true;
+  await sweep();
+  assert.deepEqual([looks, ended.size], [2, 1]);
+});
+
+test('sixty slow resolved rows leave an open order its read in every pass', async t => {
+  const advance = clock(t), rows = [...Array.from({ length: 60 }, (_, n) => resolvedOrder(n + 1)), order(100, 'issued')], ended = new Map();
+  let reads = 0;
+  const sweep = commitmentSweep({ entries: async () => structuredClone(rows) }, async (name, row, turn) => {
+    if (name === key(100)) { await turn.read(async () => { reads++; }); turn.progress(); return; }
+    advance(500);
+    turn.end(row);
+  }, ended);
+  await sweep();
+  assert.deepEqual([reads, ended.size], [1, 30]);
+  await sweep();
+  assert.deepEqual([reads, ended.size], [2, 60]);
+  await sweep();
+  assert.deepEqual([reads, ended.size], [3, 60]);
 });
