@@ -31,6 +31,8 @@ import { openVerifiedEnrollmentReader } from '../../packages/dacs-client/src/hos
 import { networkIdentityRecord } from '../../packages/dacs-client/src/util/network-selection.mjs';
 import { OperationError } from '../../packages/dacs-client/src/client-errors.mjs';
 import { entryFor, signResponse, successEnvelope, unsignedResponse } from '../../packages/dacs-seller/test/helpers/enrollment-signing.mjs';
+import { loadStandaloneHelpers } from '../../packages/dacs-client/test/helpers/sdk-provider-standalone.mjs';
+import * as sellerDomain from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
 import { rigScope } from '../../dist/internal/rig-context.js';
 import { createEphemeralWallet } from '../../packages/dacs-client/test/fixtures/wallet.mjs';
 import { FIXTURE_LISTING, boundTerms, retainedAnswerFixture } from '../../packages/dacs-client/test/helpers/retained-answer-fixture.mjs';
@@ -675,6 +677,25 @@ test('chain reader and node-address-balance accept null and empty string extra o
   }, quiet));
 });
 
+test('client, seller and embedded wallet require the selected chain and activation height together', async t => {
+  const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53575', directory: 'http://127.0.0.1:8785', seller: 'http://127.0.0.1:8775', signatureChainId: 31 });
+  const local = loadStandaloneHelpers(), hash = 'a'.repeat(64);
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
+    const { signatureChainId: id, signatureDomainActivationHeight: height } = profile;
+    const info = activeInfo(id, height), expected = `demos-tx:v1:${id}:${hash}`;
+    assert.equal(transactionSignatureMessage(signatureDomainFromNetworkInfo(info), hash), expected);
+    assert.equal(sellerDomain.transactionSignatureMessage(sellerDomain.signatureDomainFromNetworkInfo(info), hash), expected);
+    assert.equal(local.signatureDomainMessage(local.signatureDomainFromNetworkInfo(info, profile), hash), expected);
+    const inactive = activeInfo(id, height);
+    inactive.forks.signatureDomain.activated = false;
+    for (const other of [inactive, activeInfo(id + 1, height), activeInfo(id, height + 1), activeInfo(id, undefined)]) {
+      assert.throws(() => signatureDomainFromNetworkInfo(other), { code: 'signature_domain_malformed' });
+      assert.throws(() => sellerDomain.signatureDomainFromNetworkInfo(other), { code: 'signature_domain_unreadable' });
+      assert.equal(local.signatureDomainFromNetworkInfo(other, profile), null);
+    }
+  }, quiet));
+});
+
 test('commit-on-signature uses rig transaction domain only inside scope and listing verifier isolates rig evidence and rail', async t => {
   const rig = await makeRigFixture(t, { rpc: 'http://127.0.0.1:53575', directory: 'http://127.0.0.1:8785', seller: 'http://127.0.0.1:8775', signatureChainId: 31 });
   const writer = keyPair();
@@ -716,9 +737,12 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
   const signedBare = { hash, content, signature: { type: 'ed25519', data: bareSig } };
   const signedRig = { hash, content, signature: { type: 'ed25519', data: rigSig } };
 
-  // Outside rig: bare-hash signature accepted, rig-domain signature refused.
-  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim));
-  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
+  // The explicitly selected bare hash accepts only the corresponding signature.
+  for (const options of [undefined, {}, { domain: undefined }, Object.create({ domain: BARE_HASH_DOMAIN })]) {
+    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, options), /buyer has not authorized/);
+  }
+  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }));
+  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }), /buyer has not authorized/);
 
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
     // Inside rig: the node's answer names the form; the rig-domain signature is accepted and the bare-hash one refused.

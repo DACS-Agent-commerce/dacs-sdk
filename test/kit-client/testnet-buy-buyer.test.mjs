@@ -565,6 +565,7 @@ test('the keystore readers are built before any registration, then accept only t
   const before = changes();
   const found = readers.purchases.findByJobId(jobId);
   assert.equal(found.id, operation.id);
+  assert.equal(found.expiresAt, operation.expiresAt);
   assert.deepEqual(found.terms.protocol, { jobId });
   assert.equal(found.terms.buyer.wallet, BUYER.address);
   assert.equal(readers.purchases.findByJobId('TEST-job-unknown'), null);

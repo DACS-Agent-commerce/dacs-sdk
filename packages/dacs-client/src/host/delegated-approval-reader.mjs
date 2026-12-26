@@ -2,7 +2,7 @@
 // only while these answers allow it.
 import { exactKeys } from '../dacs/agreement-context-consumer.mjs';
 import { isRecord } from '../dacs/chain.mjs';
-import { approvalDate } from '../dacs/protocol-purchases.mjs';
+import { approvalDate } from '../dacs/approval-answer.mjs';
 import { deliveryIsFinal } from '../dacs/purchase-protocol.mjs';
 import { sessionDelegationRev } from '../dacs/session-delegation-revision.mjs';
 import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES } from '../purchases.mjs';
