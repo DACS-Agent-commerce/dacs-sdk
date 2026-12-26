@@ -126,8 +126,17 @@ uses one held slot. A spent commitment frees the job's place once its slots
 are used or released. Its writes still count against the hourly limits.
 Unresolved writes count until completed, spent writes for
 an hour after completion, and released writes cease to count. An approval
-without an artifact kind counts in both phases. The seller README describes
-how each configured hourly ceiling applies.
+without an artifact kind counts in both phases.
+
+The default combined limit is 48 writes and 2,400 DEM per rolling hour.
+Setting any of `maxWriteTotalOs`, `maxWritesPerHour` or `maxTotalOsPerHour`
+reduces the limits for new before-payment writes and holds. Subtract three
+writes when the hourly count is at least six and three times the per-write
+cap when the hourly amount covers at least six such writes. Each rule also
+applies to an omitted limit at its default value. A Vet replacing a held
+slot counts once at its actual debit against the full before-payment limits.
+Paid writes use the full after-payment limits. See the
+[seller approval example](README.md#seller-approval).
 
 Every context request, a retry of an accepted presentation included, needs a canonical body scope job matching the authenticated envelope before hashing, journal access or admission. context-route-wire.test.mjs covers a payload job that is not canonical and a scope job that is not canonical, missing or another job's; d5-challenge-retention.test.mjs T21 and d5-limits-before-effects.test.mjs cover malformed job ids before any store, policy, Vet or readback call.
 
