@@ -36,7 +36,7 @@ test('listing publish of a stopped seller takes no room kept for an open order, 
   setJournalLimits({ maxRecords: ORDER_ROWS + LISTING_ROWS });
   const [first, ...rest] = (await w.run()).split('\n');
   assert.match(first, /^listing: dacs1:[^\n]+$/);
-  assert.equal(rest.join('\n'), `version: 1\n${DEFAULT_AGE_REPORT}`);
+  assert.equal(rest.join('\n'), `version: 1\nThis Listing asks buyers for no credential.\n${DEFAULT_AGE_REPORT}`);
   assert.deepEqual([w.signatures.length, w.node.broadcasts.length], [1, 1]);
 });
 

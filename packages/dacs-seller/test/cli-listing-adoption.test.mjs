@@ -41,7 +41,7 @@ test('an adopted Listing keeps its signed CREATE, with which doctor check 11, a 
   const wallet = await sellerWalletWorld(t), w = await adoptionWorld(t, wallet.wallet.sourceCapability.transportBinding);
   const { node, published } = w;
   const adopted = await w.publish();
-  assert.deepEqual(adopted.split('\n').slice(1), ('version: 1\n' + DEFAULT_AGE_REPORT).split('\n'));
+  assert.deepEqual(adopted.split('\n').slice(1), ('version: 1\nThis Listing asks buyers for no credential.\n' + DEFAULT_AGE_REPORT).split('\n'));
   assert.match(adopted, /^listing: .+\n/);
   assert.ok(node.calls.includes(HISTORY), 'the CREATE was found in the history');
   const stage5 = (await readListingPublication(w.dataDirectory, LISTING_ID)).at(-1);

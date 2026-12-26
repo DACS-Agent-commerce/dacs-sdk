@@ -200,7 +200,9 @@ function receiptFeeCeilings(value) {
 export function credentialAgeReport(config) {
   const ages = readAgeSetting(config.credentialAges);
   if (!ages.ok) fail('credentialAges', ages.error, 'credential_age_not_offered');
-  return ageWords(ages.value, false).join('\n') + '\n';
+  const [first, ...rest] = ageWords(ages.value, false);
+  const unset = config.credentialAges === undefined || !Object.hasOwn(config.credentialAges, 'all');
+  return [first, ...(unset ? [`${ages.value.all} days is the default; seller.json sets no age for all checks.`] : []), ...rest].join('\n') + '\n';
 }
 
 function delegatedSessionsConfig(value, dataDirectory) {

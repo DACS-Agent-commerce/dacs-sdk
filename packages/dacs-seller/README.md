@@ -2161,8 +2161,10 @@ before it uses it: the intent (version, terms and times), the identity
 presentation signature, the draft, the Listing signature and, only after an
 authenticated finalized readback of the signed Listing, the published record.
 It asks for manual approval of the Listing CREATE on the TTY, also when
-`sellerApproval.mode` is `policy`. It reports `listing` and `version` only once
-the Listing reads back. SIGINT or SIGTERM stops it before its next signature or
+`sellerApproval.mode` is `policy`. It reports `listing` and `version` only once the Listing reads back, followed
+by a line stating that this Listing asks buyers for no credential when its
+`buyerRequirement.required` list is empty. It then prints the credential check
+age report, naming the 90-day default when `seller.json` sets no `all` age. SIGINT or SIGTERM stops it before its next signature or
 send (`seller_stopped`, detail `listing-command-stopped`; while the wallet checks
 the stop it may be `stop_check_failed` with that refusal as its cause). Such a stop
 suspends no operation: run the command again in a new process to resume from the

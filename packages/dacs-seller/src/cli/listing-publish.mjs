@@ -330,6 +330,12 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
   stdout.write(`${JSON.stringify(stampEvidence(line))}\n`);
 }
 
+function listingPublishReport(published, config) {
+  const required = published.listing.buyerRequirement.required;
+  const buyerLine = Array.isArray(required) && required.length === 0 ? 'This Listing asks buyers for no credential.\n' : '';
+  return `listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n${buyerLine}${credentialAgeReport(config)}`;
+}
+
 /**
  * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
  * `listing: <logical address>` and `version: <listing version>` to `stdout`. When seller.json names a `directoryOrigin`, it then
@@ -384,6 +390,6 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     // A close that throws skips the release: the lock stays until this process exits.
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
   }
-  stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n${credentialAgeReport(config)}`);
+  stdout.write(listingPublishReport(published, config));
   if (config.directoryOrigin !== null) await reportDirectoryHint(stdout, config, claim, published);
 }

@@ -228,7 +228,19 @@ test('status warns about old domain links from the local file', async t => {
 
 test('only the six ages are taken, and 90 days when nobody chose', async t => {
   const dir = directory(t), config = completeConfig(dir), path = join(dir, 'seller.json');
+  const tail = 'A credential that was withdrawn or sold within this time can still show as proven.\n'
+    + "For now this only changes what you see. It can't stop a purchase yet.\n"
+    + 'A change counts for new purchases only.\n';
   assert.equal(credentialAgeReport(config), DEFAULT_AGE_REPORT);
+  assert.equal(credentialAgeReport({ ...config, credentialAges: {} }), DEFAULT_AGE_REPORT);
+  assert.equal(credentialAgeReport({ ...config, credentialAges: { domain: 30 } }),
+    'Accept credential checks up to 90 days old. Shorter is safer; longer means fewer checks.\n'
+    + '90 days is the default; seller.json sets no age for all checks.\n'
+    + 'Web domain: up to 30 days.\n' + tail);
+  assert.equal(credentialAgeReport({ ...config, credentialAges: { all: 90 } }),
+    'Accept credential checks up to 90 days old. Shorter is safer; longer means fewer checks.\n' + tail);
+  assert.equal(credentialAgeReport({ ...config, credentialAges: { all: 30 } }),
+    'Accept credential checks up to 30 days old. Shorter is safer; longer means fewer checks.\n' + tail);
   for (const all of [1, 7, 30, 90, 180, 365]) {
     const parsed = parseSellerConfig(Buffer.from(JSON.stringify({ ...config, credentialAges: { all } })));
     assert.equal(parsed.credentialAges.all, all);

@@ -54,7 +54,7 @@ const identity = identityDouble(world.SELLER_SEED);
 const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
 // The refusal report a bin run writes to stderr: its one JSON line. Node may also warn there about the wallet's node:sqlite import.
 const reportLine = (stderr) => JSON.parse(stderr.split('\n').find((line) => line.startsWith('{')));
-const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n${DEFAULT_AGE_REPORT}`;
+const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\nThis Listing asks buyers for no credential.\n${DEFAULT_AGE_REPORT}`;
 const stagePath = (dataDirectory, name) => join(dataDirectory, 'listing', LISTING_ID, name);
 
 /** A seller data directory and a scripted node that holds its signed version-1 Listing, the node installed as `fetch`. */
@@ -1010,4 +1010,16 @@ test('each represented term changed after a stage-5 publication from local stage
   assert.deepEqual({ status: reported.status, report: JSON.parse(reported.stderr) }, { status: 1, report: { code: 'listing_terms_differ_from_attempt' } });
   assert.deepEqual(attempt.node.calls, []);
   assertSentNothing(attempt);
+});
+
+test('listingPublishReport prints the no-credential line only when the published Listing requires no credential', async (t) => {
+  const { privateModule } = await import('./helpers/private-module.mjs');
+  const { listingPublishReport } = await privateModule(new URL('../src/cli/listing-publish.mjs', import.meta.url), ['listingPublishReport']);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-publish-report-')));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = completeConfig(dir);
+  const empty = { logicalAddress: 'dacs1:empty', listingVersion: 1, listing: { buyerRequirement: { required: [] } } };
+  assert.equal(listingPublishReport(empty, config), report('dacs1:empty', 1));
+  const required = { logicalAddress: 'dacs1:req', listingVersion: 1, listing: { buyerRequirement: { required: [{ scheme: 'domain', verificationRequired: true }] } } };
+  assert.equal(listingPublishReport(required, config), `listing: dacs1:req\nversion: 1\n${DEFAULT_AGE_REPORT}`);
 });

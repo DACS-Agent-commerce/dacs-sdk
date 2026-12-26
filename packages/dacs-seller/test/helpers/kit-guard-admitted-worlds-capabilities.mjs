@@ -119,7 +119,7 @@ async function listingPublishGroup(context) {
     const stdout = world.sink();
     await runListingPublish({ dataDirectory: w.dataDirectory, stdout, identity: w.identity });
     const published = (await readListingPublication(w.dataDirectory, world.LISTING_ID)).at(-1);
-    return { reported: stdout.text === `listing: ${published.logicalAddress}\nversion: 1\n${DEFAULT_AGE_REPORT}`, origin: published.origin, listingVersion: published.listingVersion };
+    return { reported: stdout.text === `listing: ${published.logicalAddress}\nversion: 1\nThis Listing asks buyers for no credential.\n${DEFAULT_AGE_REPORT}`, origin: published.origin, listingVersion: published.listingVersion };
   } });
   return { runListingPublish: runListingPublishEntry, postDirectoryHint: await directoryHintEntry(context) };
 }

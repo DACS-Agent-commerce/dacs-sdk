@@ -313,7 +313,7 @@ function answerConfirmations(w, answer) {
   };
   return seen;
 }
-const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n${DEFAULT_AGE_REPORT}`;
+const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\nThis Listing asks buyers for no credential.\n${DEFAULT_AGE_REPORT}`;
 
 /** Runs the dispatcher in this process: `{ status, stdout, stderr }`. */
 async function dispatch(argv, options = {}) {
@@ -418,7 +418,7 @@ test('the real command\'s passive reader and port receive one sellerNodeConnecti
   const w = await commandWorld(t);
   const sentinel = t.mock.method(globalThis, 'fetch', () => { throw new Error('TEST the global fetch must not be used'); });
   const stdout = await w.run();
-  assert.deepEqual(stdout.split('\n').slice(1), ('version: 1\n' + DEFAULT_AGE_REPORT).split('\n'));
+  assert.deepEqual(stdout.split('\n').slice(1), ('version: 1\nThis Listing asks buyers for no credential.\n' + DEFAULT_AGE_REPORT).split('\n'));
   assert.match(stdout, /^listing: .+\n/);
   assert.equal(sentinel.mock.callCount(), 0);
   assert.equal(w.scans.length, 2, 'both scans used the injected scanner');
@@ -1181,4 +1181,19 @@ test('when a Listing was not sent and the held-write check itself fails, the com
   assert.equal(tripped, 1, 'heldWrite read failed once');
   assert.deepEqual({ code: unresolved.error?.code, detail: unresolved.error?.detail, stdout: unresolved.stdout },
     { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT_UNKNOWN });
+});
+
+test('a seller with credentialAges all set to 30 publishes and reports 30 days without the default line while stating the Listing asks for no credential', async (t) => {
+  const w = await commandWorld(t);
+  writeConfig(w.dataDirectory, { ...w.config, credentialAges: { all: 30 } });
+  const stdout = await w.run();
+  const published = (await storedStages(w))[4];
+  assert.deepEqual(published.listing.buyerRequirement.required, []);
+  const expected = `listing: ${published.logicalAddress}\nversion: 1\n`
+    + 'This Listing asks buyers for no credential.\n'
+    + 'Accept credential checks up to 30 days old. Shorter is safer; longer means fewer checks.\n'
+    + 'A credential that was withdrawn or sold within this time can still show as proven.\n'
+    + "For now this only changes what you see. It can't stop a purchase yet.\n"
+    + 'A change counts for new purchases only.\n';
+  assert.equal(stdout, expected);
 });
