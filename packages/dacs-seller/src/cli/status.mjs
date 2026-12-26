@@ -5,7 +5,7 @@
 // parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { admitRawJson, domainLinkNotices } from '@kynesyslabs/dacs';
+import { domainLinkNotices } from '@kynesyslabs/dacs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
 import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
@@ -14,8 +14,10 @@ import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
 import { readBoundSellerConfig } from './config.mjs';
 import { readHeldWrite } from './held-write-report.mjs';
+import { readListingPublication } from './listing-publication-record.mjs';
 import { STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
+const PUBLISHED_STAGE = 5, DOMAIN = 'domain:';
 const INCOMPLETE = 'incomplete{report_limit_exceeded}';
 // A stored string prints bare only in this form; anything else prints JSON-escaped, so it cannot forge a line or a terminal code.
 const BARE_TEXT = /^[A-Za-z0-9._:/-]{1,128}$/;
@@ -138,21 +140,24 @@ async function walletSection(dataDirectory, now) {
     ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)]])];
 }
 
-export async function domainLinks(dataDirectory, now) {
-  const read = await readBoundedFile(join(dataDirectory, 'domain-links.json'));
-  if (read.state === 'missing') return [];
-  if (read.state !== 'ok') throw new Error('domain links unavailable');
-  const links = admitRawJson(read.bytes);
-  return links.map(({ host, recordedAt }) => {
-    if (recordedAt !== null && (!Number.isSafeInteger(recordedAt) || recordedAt < 0)) throw new TypeError('invalid link time');
+/**
+ * The domain links in the published Listing of seller.json's listingId, from the claims stored with it: `{ host, date, notice }` each.
+ * Empty when nothing is published or the Listing shows no domain. Throws readListingPublication's refusals.
+ */
+export async function domainLinks(dataDirectory, { listing }, now) {
+  const stages = listing?.listingId == null ? [] : await readListingPublication(dataDirectory, listing.listingId);
+  const claims = stages.find(({ stage }) => stage === PUBLISHED_STAGE)?.listing.seller.identity.claims ?? [];
+  return claims.filter(({ ref }) => ref.startsWith(DOMAIN)).map(({ ref, metadata }) => {
+    const host = ref.slice(DOMAIN.length), at = metadata?.demosGcrDomain?.recordedAt;
+    const recordedAt = Number.isSafeInteger(at) && at >= 0 && !Number.isNaN(new Date(at).getTime()) ? at : null;
     const date = recordedAt === null ? 'unknown' : new Date(recordedAt).toISOString().slice(0, 10);
     const [notice] = domainLinkNotices([{ host, recordedAt }], now);
     return { host, date, notice };
   });
 }
 
-async function domainSection(dataDirectory, now) {
-  const links = await domainLinks(dataDirectory, now);
+async function domainSection(dataDirectory, config, now) {
+  const links = await domainLinks(dataDirectory, config, now);
   if (!links.length) return [header('domain-links', 'none')];
   return listSection('domain-links', links.map(({ host, date, notice }) => [host, date, notice].filter(Boolean).join(' ')));
 }
@@ -174,7 +179,7 @@ async function section(name, produce) {
  * is read: seller_config_invalid, seller_config_directory_mismatch and seller_data_directory_unavailable (ENOENT before init).
  */
 export async function runStatus({ dataDirectory, stdout }) {
-  await readBoundSellerConfig(dataDirectory);
+  const config = await readBoundSellerConfig(dataDirectory);
   const now = Date.now();
   const sections = await Promise.all([
     section('guard', () => [header('guard', kitOperationAdmitted() ? 'on' : 'off')]),
@@ -184,7 +189,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
     section('payments-to-check', () => paymentsSection(dataDirectory, now)),
-    section('domain-links', () => domainSection(dataDirectory, now)),
+    section('domain-links', () => domainSection(dataDirectory, config, now)),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

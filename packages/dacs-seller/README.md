@@ -2205,6 +2205,12 @@ account record that can't be read changes nothing for them. To show a newer link
 publish with a new `listingId`. Choosing other credentials in `seller.json` is
 refused like any other changed term.
 
+`dacs-seller status` lists the domain links of the published Listing with their
+dates, from the claims stored with it, and `start` warns about old ones. If the
+stored Listing can't be read, `status` shows `domain-links: unreadable{…}` and
+`start` prints a warning. `none` means that nothing is published or that the
+Listing shows no domain.
+
 It refuses, among others: `listing_terms_differ_from_attempt` (seller.json changed
 during an unfinished attempt, or the attempt was started by an earlier kit version that
 saved no report size, even though seller.json is unchanged; the attempt is kept and

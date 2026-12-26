@@ -94,8 +94,8 @@ async function fixtureSigner() {
 }
 
 // The seller's signed Listing for seller.json's terms, valid around T0.
-function purchaseListing(config, signer) {
-  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
+function purchaseListing(config, signer, claims) {
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, claims, presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: `dacs-seller-listing:${LISTING_ID}:1` });
   const identityBundle = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
   const terms = listingTermsFromConfig(config, signer.claim, 1);
   const draft = buildListingDraft({ ...terms, identityBundle, listingVersion: 1, notBefore: T0 - LISTING_LEAD_MS, notAfter: T0 + LISTING_LIFETIME_MS });
@@ -298,11 +298,12 @@ function answerAsks(world) {
  * The Listing's CREATE records `listingBinding`: by default a binding that shares only the chain tuple with the started session,
  * or, as a seller that published over the same node connection, that session's exact transport binding.
  * `stewardTag` names the rail steward, so that hosts started in two processes pin the same rail; by default each world has its own.
+ * `claims` are the credentials the Listing shows beside the seller's own claim.
  * With `network` (test/kit-client/own-network-world.mjs) the seller runs on that private network without this world's stand-ins: it
  * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null, claims = [] } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -310,7 +311,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const { node } = startCliFixtureNode(t, keepChain ? { stateFile: chainFile } : {});
   const signer = await fixtureSigner();
   network?.install(node);
-  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch }) : purchaseListing(config, signer);
+  const listing = network ? await network.publish({ dataDirectory, identity: fixtureIdentity, fetchImpl: node.fetch }) : purchaseListing(config, signer, claims);
   const listingProgram = network ? null : publishListing(node, listing, signer, listingBinding);
   const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);

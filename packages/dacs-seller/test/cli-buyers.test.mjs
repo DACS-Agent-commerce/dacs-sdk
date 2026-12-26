@@ -20,16 +20,22 @@ redirectImport({ from: publication, target: '/src/cli/listing-publish-effects.mj
   replacement: asModule(`export * from '${new URL('../src/cli/listing-publish-effects.mjs', import.meta.url)}';
     export function openListingPublication() { throw new Error('before signing'); }`) });
 
+// Start reads the links of the published Listing once its host runs; a test may change the stored Listing right before.
+const linksRead = globalThis[Symbol.for('TEST links read')] = { before() {} };
+redirectImport({ from: '/src/cli/start.mjs', target: '/src/cli/status.mjs',
+  replacement: asModule(`import { domainLinks as read } from '${new URL('../src/cli/status.mjs', import.meta.url)}';
+    export const domainLinks = (...given) => { globalThis[Symbol.for('TEST links read')].before(); return read(...given); };`) });
+
 const { runStartOver } = await import('./helpers/cli-start-run.mjs');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
-const { completeConfig, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { adoptedStageFields, completeConfig, publishedCreate, scriptedNode, signedListing, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { DACS_STANDARD_PIN, canonicalize, readAgeSetting } = await import('@kynesyslabs/dacs');
 const { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, expectParticipant } = await import('@kynesyslabs/dacs/ingress/v1');
 const { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } = await import('@kynesyslabs/dacs/wire');
 const { main } = await import('../src/cli/main.mjs');
 const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
-const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
+const { publishListingStage, readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
 const { parseSellerConfig, credentialAgeReport, listingTermsFromConfig } = await import('../src/cli/config.mjs');
 const { createOwnListStore } = await import('../src/dacs/own-list-store.mjs');
 const pin = { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS };
@@ -181,6 +187,8 @@ test('only chosen and proven links stand in the Listing', async t => {
 
 const link = age => ({ host: `d${age}.example.com`, recordedAt: T0 - age * day });
 const links = [75, 76, 90, 91].map(link);
+const claimOf = ({ host, recordedAt }) => ({ ref: 'domain:' + host, metadata: { demosGcrDomain: { hostname: host, recordedAt } } });
+const publishedFile = dir => join(dir, 'listing', 'TEST-listing', '5-published.json');
 function checkNotices(text) {
   assert.equal(text.match(/Your domain link/g)?.length, 3);
   for (const { host, recordedAt } of links.slice(1)) {
@@ -190,9 +198,9 @@ function checkNotices(text) {
 }
 
 test('start warns about old domain links and the list can change while the seller runs', async t => {
-  const world = await purchaseWorld(t, { config: config => ({ ...config, credentialAges: { all: 7 } }) });
+  const claims = links.map(claimOf);
+  const world = await purchaseWorld(t, { claims, config: config => ({ ...config, credentialAges: { all: 7 }, ownCredentials: claims.map(({ ref }) => ref) }) });
   const dir = world.dataDirectory;
-  writeFileSync(join(dir, 'domain-links.json'), JSON.stringify(links));
   const { host, stdout, outcome } = await runStartOver(t, world);
   if (!host) throw (await outcome).error;
   assert.match(stdout.text, /public origin: .+\nwarning: Your domain link for d76/);
@@ -207,22 +215,37 @@ test('start warns about old domain links and the list can change while the selle
   assert.equal((await list(dir)).out, empty);
 });
 
-test('status warns about old domain links from the local file', async t => {
-  const dir = directory(t), file = join(dir, 'domain-links.json');
-  writeFileSync(file, JSON.stringify(links));
+test('start says that the links of its published Listing cannot be read', async t => {
+  const world = await purchaseWorld(t, { claims: links.map(claimOf) });
+  linksRead.before = () => writeFileSync(publishedFile(world.dataDirectory), '{');
+  t.after(() => { linksRead.before = () => {}; });
+  const { host, stdout, outcome } = await runStartOver(t, world);
+  if (!host) throw (await outcome).error;
+  assert.match(stdout.text, /public origin: .+\nwarning: The domain links in your published Listing could not be read, so their age is not known\.\n/);
+  assert.doesNotMatch(stdout.text, /Your domain link/);
+});
+
+test('status warns about old domain links from the published Listing', async t => {
+  const publish = async shown => {
+    const dir = directory(t), { listing } = signedListing(completeConfig(dir), { claims: shown });
+    await publishListingStage(dir, listing.listingId, 5, await adoptedStageFields(scriptedNode(publishedCreate(listing)), listing));
+    return dir;
+  };
+  const [old, fresh, undated, without] = await Promise.all([links.map(claimOf), [claimOf({ ...link(91), recordedAt: T0 })],
+    [{ ref: 'domain:d1.example.com' }, claimOf({ host: 'd2.example.com', recordedAt: 'today' })], []].map(publish));
   t.mock.method(Date, 'now', () => T0);
   let calls = 0;
   t.mock.method(globalThis, 'fetch', () => { calls++; throw new Error('offline'); });
-  const status = async () => (await command(dir, ['status'])).out;
-  const output = await status();
+  const status = async dir => (await command(dir, ['status'])).out;
+  const output = await status(old);
   checkNotices(output);
   assert.ok(output.includes(`d75.example.com ${new Date(links[0].recordedAt).toISOString().slice(0, 10)}\n`));
-  writeFileSync(file, JSON.stringify([{ ...link(91), recordedAt: T0 }]));
-  assert.doesNotMatch(await status(), /Your domain link/);
-  rmSync(file);
-  assert.match(await status(), /domain-links: none/);
-  writeFileSync(file, '{');
-  assert.match(await status(), /domain-links: unreadable\{/);
+  assert.match(await status(fresh), /domain-links: ok\n {2}d91\.example\.com/);
+  assert.doesNotMatch(await status(fresh), /Your domain link/);
+  for (const host of ['d1', 'd2']) assert.match(await status(undated), new RegExp(`${host}\\.example\\.com unknown This program couldn't read when`));
+  for (const dir of [without, directory(t)]) assert.match(await status(dir), /domain-links: none/);
+  writeFileSync(publishedFile(old), '{');
+  assert.match(await status(old), /domain-links: unreadable\{listing_records_disagree\}/);
   assert.equal(calls, 0);
 });
 
