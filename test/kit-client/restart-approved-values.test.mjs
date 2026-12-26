@@ -5,6 +5,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { prepareCompletedPurchase, savedOperation, sendNativePayment, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
 import { webSession } from './host-session.mjs';
+import { createProtocolPurchases } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { CHANGED_VALUES, FEE_LIMITS, askedOf, changedProgram, copyFiles, editSaved, firstProgram, openProgram, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 import { releasedPurchase } from './released-purchase.mjs';
 
@@ -100,11 +101,14 @@ async function handedOut(t, options) {
   return { setup, purchase, handoff };
 }
 
-async function refusesGuard(world, setup, purchase, handoff, code = SCOPE) {
+// The program over its own reader of the relay, which never took a payment.
+const withRelayReader = { protocolFor: (parts) => createProtocolPurchases({ ...parts, dacsProtocol: { ...parts.dacsProtocol, signedLane: () => 'unsigned' } }) };
+
+async function refusesGuard(world, setup, purchase, handoff, code = SCOPE, relayUnread = false) {
   const { operationId, accountId, address } = purchase, key = guardKey(handoff.operation);
   const saved = () => world.ops.get(accountId, operationId), before = saved(), coords = world.coordinates.get(operationId);
   const asked = askedOf(world, setup, purchase);
-  const refusal = { code: SCOPE, message: 'The approved values differ or are missing. This payment was already handed out and may have been sent: do not pay again. The purchase can continue only with the approved values. If they were not saved or the approval has ended, cancel the purchase. This ends the hold only when the wallet\'s records prove that nothing was sent.' };
+  const refusal = { code: SCOPE, message: 'The approved values differ or are missing. This payment was already handed out and may have been sent: do not pay again. The purchase can continue only with the approved values. If they were not saved or the approval has ended, ' + (relayUnread ? 'start this program with the reader of the relay that sends its payments, then ' : '') + 'cancel the purchase. This ends the hold only when the wallet\'s records prove that nothing was sent.' };
   await assert.rejects(world.service.nativePaymentLane({ ...requestOf(purchase), key }), code === SCOPE ? refusal : { code });
   if (code === SCOPE) assert.ok(world.ops.history(operationId).some(({ type, data }) => type === 'commitment_recheck_refused' && data.stage === 'wallet-native-lane-read' && data.reason === SCOPE));
   // Even with the original operation, the protocol checks the row it reads under the wallet locks.
@@ -149,12 +153,12 @@ test('after handoff a restarted program holds the number and issues no guard whi
   await t.test('another buyer', async (t) => {
     const files = copyFiles(setup, 'buyer');
     const world = await openProgram(t, files, { hostSession: parts => webSession({ ...parts, buyer: setup.fixture.sellerClaim }) });
-    await refusesGuard(world, files, purchase, handoff);
+    await refusesGuard(world, files, purchase, handoff, SCOPE, true);
   });
   await t.test('a new session without a journal tie', async (t) => {
     const files = copyFiles(setup, 'untied');
     const world = await openProgram(t, files, { hostSession: parts => webSession({ ...parts, tied: false }) });
-    await refusesGuard(world, files, purchase, handoff);
+    await refusesGuard(world, files, purchase, handoff, SCOPE, true);
   });
   await t.test('no saved digest of terms and limits', async (t) => {
     const files = copyFiles(setup, 'digest');
@@ -169,8 +173,11 @@ test('a session begun without a journal tie gives no wallet guard on a new conne
   const { setup, purchase, handoff } = await handedOut(t, { hostSession: parts => webSession({ ...parts, tied: false }) });
   const world = await openProgram(t, setup);
   assert.equal(snapshotOf(world, purchase).recoveryDigest, null);
-  await refusesGuard(world, setup, purchase, handoff);
-  await cancelAndStartNext(world, purchase);
+  await refusesGuard(world, setup, purchase, handoff, SCOPE, true);
+  // Without a reader of its relay the program cannot show that nothing was sent, so a cancel keeps the hold.
+  const kept = await world.service.cancel({ accountId: purchase.accountId, operationId: purchase.operationId });
+  assert.deepEqual([kept.cancelled, kept.operation.status], [false, 'payment_uncertain']);
+  await cancelAndStartNext(await restart(t, setup, world, withRelayReader), purchase);
 });
 
 test('restoring the approved values gives one guard for the original payload and one payment through delivery', async (t) => {
