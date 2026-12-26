@@ -1,5 +1,6 @@
 // Per-purchase request places and raw-byte code lookup for the seller HTTP handler.
 // Requests carrying a recognized purchase code use their purchase's allowance; all other requests share the general allowance.
+import { isUtf8 } from 'node:buffer';
 import { createHash } from 'node:crypto';
 
 const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
@@ -17,6 +18,7 @@ const STAGE_LIMITS = Object.freeze({
 // Scan literal field names and string values in the bounded body once. Ignore payload data,
 // including quoted field names. The route still admits the JSON and verifies every proof.
 function requestFields(bytes) {
+  if (!isUtf8(bytes)) return null;
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
   const tokens = /"((?:[^"\\]|\\.)*)"([ \t\r\n]*:)?|[{}[\],]|"/g;
   const stack = [], fields = Object.create(null);
@@ -41,14 +43,16 @@ function requestFields(bytes) {
     key = null;
     name = null;
   }
+  if (!fields.scope) return null;
+  try { JSON.parse(text); } catch { return null; }
   return fields;
 }
 
 // The custody tables are initialized lazily by the session store. Read only the indexed
 // projection needed for admission, including the live generation in the same statement.
-export function createJobLook({ db, now, holdsRecordedPayment }, paths) {
+export function createJobLook({ db, now, holdsRecordedPayment = () => false }, paths) {
   let byDigest, byStart;
-  return (rawBody, path) => {
+  return (rawBody, path, canTakeLate = () => true) => {
     const command = path === paths.commands;
     if (!command && path !== paths.bootstrap && path !== paths.identity) return null;
     if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) return null;
@@ -73,7 +77,10 @@ export function createJobLook({ db, now, holdsRecordedPayment }, paths) {
       return { jobId, stage: row.agreementHash === null ? 'open' : 'signed' };
     }
     if (row.agreementHash === null) return null;
-    return { jobId, stage: holdsRecordedPayment(jobId) === true ? 'paid' : 'ended' };
+    // Both late stages draw from the same bucket. An exhausted order needs
+    // only the capability projection, regardless of its payment record.
+    const paid = canTakeLate(jobId) && holdsRecordedPayment(jobId) === true;
+    return { jobId, stage: paid ? 'paid' : 'ended' };
   };
 }
 
@@ -154,10 +161,14 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     return entry;
   };
 
+  const canTakeLate = (jobId) => {
+    const entry = pools.paid.entries.get(jobId);
+    return !entry || (entry.active < entry.atOnce && entry.requests.ready());
+  };
   const known = (rawBody, path) => {
     if (jobOf === null || rawBody === null) return null;
     try {
-      const found = jobOf(rawBody, path);
+      const found = jobOf(rawBody, path, canTakeLate);
       return found && typeof found.jobId === 'string' && typeof found.stage === 'string' && Object.hasOwn(STAGE_LIMITS, found.stage) ? found : null;
     } catch {
       return null;

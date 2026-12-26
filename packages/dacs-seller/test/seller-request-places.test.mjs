@@ -385,3 +385,47 @@ test('the reader keeps new and progressing bodies and evicts a stalled body imme
   assert.equal((await pending[0]).toString(), '12');
   for (const body of await Promise.all([...pending.slice(2), next])) assert.equal(body.toString(), '2');
 });
+
+test('late purchases check their own count before reading a recorded payment', (t) => {
+  const { db } = lookup(t);
+  db.exec("UPDATE seller_delegated_capabilities SET agreementHash = 'signed'");
+  let reads = 0, unavailable = false;
+  const jobOf = createJobLook({ db, now: () => MINUTE, holdsRecordedPayment: () => {
+    reads++;
+    if (unavailable) throw new Error('unavailable');
+    return true;
+  } }, paths);
+  const bytes = raw(command), { places, clock } = harness({ jobOf, maxRequestsPerWindow: 1 });
+  const take = () => places.take(bytes, paths.commands);
+  const held = [take(), take()];
+  assert.ok(held.every(Boolean));
+  assert.equal(take(), null);
+  assert.equal(reads, 2);
+  for (const place of held) place.end();
+  for (let i = 0; i < 10; i++) take().end();
+  unavailable = true;
+  assert.equal(take(), null);
+  assert.equal(reads, 12);
+  clock.ms += 5000;
+  take().end();
+  assert.equal(places.take(null), null);
+  assert.equal(reads, 13);
+});
+
+test('only well-formed UTF-8 JSON reaches the indexed purchase lookup', () => {
+  let reads = 0;
+  const db = { prepare: () => ({ get: () => { reads++; return undefined; } }) };
+  const identify = createJobLook({ db, now: () => 0 }, paths);
+  const prefix = raw(command).subarray(0, -1);
+  for (const tail of [Buffer.from(',}'), Buffer.from([44, 34, 120, 34, 58, 34, 255, 34, 125])]) {
+    assert.equal(identify(Buffer.concat([prefix, tail]), paths.commands), null);
+  }
+  assert.equal(reads, 0);
+});
+
+test('an expired signed order is recognized without a payment reader', (t) => {
+  const { db } = lookup(t);
+  db.exec("UPDATE seller_delegated_capabilities SET agreementHash = 'signed'");
+  const identify = createJobLook({ db, now: () => MINUTE }, paths);
+  assert.deepEqual(identify(raw(command), paths.commands), { jobId, stage: 'ended' });
+});

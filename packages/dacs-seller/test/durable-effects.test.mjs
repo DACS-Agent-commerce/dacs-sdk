@@ -375,3 +375,22 @@ test('losing a job fence during signing releases no signature completion', async
   await assert.rejects(f.store.withJob(JOB, () => f.store.signOnce('TEST-lost-fence', bytes, passSigner)), e => e.code === 'seller_state_fenced');
   assert.equal(f.store.signature('TEST-lost-fence').disposition, 'indeterminate'); db.close(); f.store.close();
 });
+
+test('settlement checks use the job index on new and reopened stores', async (t) => {
+  const f = await durableFixture(t);
+  await f.store.withJob(JOB, () => f.store.bindSettlement('TEST-index', JOB, { phaseIndex: 0 }));
+  f.store.close();
+  const plan = (db) => db.prepare('EXPLAIN QUERY PLAN SELECT 1 FROM seller_settlements WHERE job=?').get(JOB).detail;
+  const db = new DatabaseSync(f.path);
+  try {
+    assert.match(plan(db), /SEARCH .*seller_settlements_job/);
+    db.exec('DROP INDEX seller_settlements_job');
+  } finally { db.close(); }
+  const again = await f.reopen();
+  try {
+    assert.equal(again.settlementBoundTo(JOB), true);
+    assert.equal(again.settlementBoundTo(otherJob), false);
+  } finally { again.close(); }
+  const reopened = new DatabaseSync(f.path, { readonly: true });
+  try { assert.match(plan(reopened), /SEARCH .*seller_settlements_job/); } finally { reopened.close(); }
+});
