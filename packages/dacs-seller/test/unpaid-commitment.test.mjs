@@ -28,7 +28,8 @@ const response = value => jsonResponse(ok(value));
 
 // Add the buyer's actual account sequence to the two-party host fixture. The
 // Agreement reader and the node name the same signed storage transaction.
-async function shop(t, { agreementBlock = 1 } = {}) {
+// The blocks before the commitment's are `earlier` ms older.
+async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
   let artifacts, pins;
   const agreements = new Map(), wallet = [];
   let tick;
@@ -114,7 +115,7 @@ async function shop(t, { agreementBlock = 1 } = {}) {
       const transactions = wallet.filter(tx => tx.blockNumber === number).map(tx => tx.hash);
       if (number === COMMITTED) transactions.push(...r.node.applied.keys());
       return response({ number, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
-        content: { timestamp: Math.floor((number <= COMMITTED ? r.node.blockAt : fixture.markTime) / 1000),
+        content: { timestamp: Math.floor((number > COMMITTED ? fixture.markTime : r.node.blockAt - (number < COMMITTED ? earlier : 0)) / 1000),
           previousHash: number === 1 ? pins.chainIdentity : 'b'.repeat(64), ordered_transactions: transactions } });
     }
     return undefined;
@@ -391,14 +392,16 @@ for (const [label, offset, payment, missing = false] of [
 }
 
 // With commit-on-signature one block can hold the Agreement and its commitment, and a payment with a lower number than the Agreement.
-for (const [label, payment, block, unreadable] of [
+for (const [label, payment, block, unreadable, earlier] of [
   ['a payment in it holds the place', true, COMMITTED, false],
   ['another transfer in it does not', false, COMMITTED, false],
   ['a transfer to the seller in an earlier block does not', true, COMMITTED - 1, false],
+  ['a payment in an earlier block of the same second holds the place', true, COMMITTED - 1, false, 0],
+  ['another transfer in an earlier block of the same second does not', false, COMMITTED - 1, false, 0],
   ['an unreadable number holds the place until it is read', false, COMMITTED, true],
 ]) {
   test(`below an Agreement in the commitment's own block: ${label}`, async t => {
-    const f = await shop(t, { agreementBlock: COMMITTED }), { r } = f, job = resumeJob(213);
+    const f = await shop(t, { agreementBlock: COMMITTED, earlier }), { r } = f, job = resumeJob(213);
     r.node.blockAt = r.clock.now();
     f.transfer(buyer.address, '1', COMMITTED - 1);
     f.transfer(payment ? addressForClaim(r.world.signer.claim) : buyer.address, '1', block);
@@ -415,7 +418,7 @@ for (const [label, payment, block, unreadable] of [
     f.advanceTo(f.admitted(job) + HOUR);
     time += 900_000;
     await f.sweep();
-    const held = payment && block === COMMITTED;
+    const held = payment && (block === COMMITTED || earlier === 0);
     assert.equal(Boolean((await f.proof(job)).digest), !held && !unreadable);
     await f.refresh();
     assert.equal(f.places(), held || unreadable ? 1 : 0);
@@ -454,7 +457,7 @@ test('a timed sweep resumes after the last fully checked buyer number across res
   await f.sweep();
   clock.mock.restore();
   const partial = await f.proof(job);
-  assert.equal(partial.progress.through, 2);
+  assert.deepEqual([partial.progress.through, partial.progress.agreementBlock, partial.progress.below], [2, 1, false]);
   assert.equal(partial.digest, undefined);
   assert.match(lines.at(-1), /timed out: 1\n$/);
   assert.equal(f.places(), 1);

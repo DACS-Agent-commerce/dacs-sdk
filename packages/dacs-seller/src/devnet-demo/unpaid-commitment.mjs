@@ -68,7 +68,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || ref?.kind !== 'storage-program' || !hash(ref.writeTxHash) || !ref.address || ref.address !== agreementAnchor.nativeAddress
       || written?.kind !== 'storage-program' || !hash(tx.txHash) || tx.txHash !== receipt.transactionRef?.value
       || !written.address || written.address !== receipt.nativeAddress
-      || !count(tx.blockNumber) || String(tx.blockNumber) !== receipt.blockRef.height) return null;
+      || !count(tx.blockNumber) || String(tx.blockNumber) !== receipt.blockRef.height || !count(commitment.committedAt)) return null;
     const inspect = path => inspectWireOperation(journal, { jobId, seller, path });
     const answer = inspect(paths.commitments);
     if (answer.state !== 'completed' || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash })
@@ -124,8 +124,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || !count(saved.closingBlock.account) || typeof saved.closingBlock.build !== 'string')) return;
     if (!saved?.digest) {
       const { network, chainIdentity } = pins;
-      const bind = (closingBlock, { first, through, block }) => hashOf({ scope, closingBlock, network, chainIdentity, first, through, block });
-      const progress = saved?.progress;
+      const bind = (closingBlock, { first, through, block, below, agreementBlock }) => hashOf({ scope, closingBlock, network, chainIdentity, first, through, block, below, agreementBlock });
+      // A checkpoint that doesn't name the Agreement's block and whether the lower numbers were read starts again.
+      const kept = saved?.progress, progress = count(kept?.agreementBlock) && typeof kept.below === 'boolean' ? kept : undefined;
       if (progress !== undefined && (!hash(progress?.digest) || progress.digest !== bind(saved.closingBlock, progress))) return;
       const record = (closingBlock, checked) => {
         if (!checked) return save({ closingBlock });

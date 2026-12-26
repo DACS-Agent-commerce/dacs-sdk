@@ -21,6 +21,7 @@ function history() {
     },
     blockAt: async number => ({ number, hash }),
     confirm: async () => true,
+    inTime: async () => false,
     finalized: async () => true,
     reads: { accountNumber: async () => input.last, head: async () => input.head },
     save: async (mark, progress) => {
@@ -94,7 +95,7 @@ test('each interrupted read keeps only the contiguous checked numbers for the ne
     };
     await assert.rejects(checkUnpaidHistory(input), { name: 'TimeoutError' });
     input.unpaid.progress = saved.at(-1);
-    assert.deepEqual(input.unpaid.progress, { first: 1, through: stop - 1, block: { number: 201, hash } });
+    assert.deepEqual(input.unpaid.progress, { first: 1, through: stop - 1, block: { number: 201, hash }, below: false, agreementBlock: 10 });
   }
   input.read = read;
   input.last++;
@@ -206,7 +207,7 @@ test('a transaction outside the agreement and head or a checkpoint outside the m
   }
   for (const number of [199, 217, 201.5]) {
     const { input, seen } = history();
-    input.unpaid.progress = { first: 1, through: 2, block: { number, hash } };
+    input.unpaid.progress = { first: 1, through: 2, block: { number, hash }, below: false, agreementBlock: 10 };
     assert.deepEqual(await checkUnpaidHistory(input), {});
     assert.deepEqual(seen, []);
   }
@@ -235,17 +236,19 @@ for (const [remaining, checkpoints] of [
   });
 }
 
-for (const [label, below, answer, seen] of [
+for (const [label, below, answer, seen, from = 10] of [
   ['a payment to the seller', { 4: ['seller', 10], 3: ['other', 9] }, { historyMissing: false }, [4]],
   ['a payment further down', { 4: ['other', 10], 3: ['seller', 10], 2: ['other', 9] }, { historyMissing: false }, [4, 3]],
   ['only an earlier transfer to the seller', { 4: ['other', 10], 3: ['seller', 9] }, 'proven', [4, 3]],
   ['nothing down to the first number', { 4: ['other', 10], 3: ['other', 10], 2: ['other', 10], 1: ['other', 10] }, 'proven', [4, 3, 2, 1]],
   ['a number that is not shown', { 4: ['other', 10], 3: null }, { historyMissing: true }, [4, 3]],
   ['a later block', { 4: ['other', 11] }, {}, [4]],
+  ['a payment in an earlier block with the commitment\'s time', { 4: ['other', 9], 3: ['seller', 9], 2: ['other', 8] }, { historyMissing: false }, [4, 3], 9],
+  ['nothing in an earlier block with the commitment\'s time', { 4: ['other', 9], 3: ['seller', 8] }, 'proven', [4, 3], 9],
 ]) {
-  test(`lower numbers in the block of both the Agreement and the commitment are checked: ${label}`, async () => {
+  test(`numbers below an Agreement at the commitment's time are checked: ${label}`, async () => {
     const { input, saved } = history(), { read } = input, lower = [];
-    Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, sameBlock: true });
+    Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: async number => number >= from });
     input.read = async nonce => {
       if (nonce > 5) return read(nonce);
       lower.push(nonce);
@@ -260,8 +263,25 @@ for (const [label, below, answer, seen] of [
     lower.length = 0;
     assert.equal((await checkUnpaidHistory({ ...input, unpaid: { ...input.unpaid, progress } })).proven, true);
     assert.deepEqual(lower, []);
-    // Without the shared block nothing below the Agreement is read.
-    assert.equal((await checkUnpaidHistory({ ...input, sameBlock: false })).proven, true);
-    assert.deepEqual(lower, []);
+    // Nothing below an Agreement before the commitment's time is read. A checkpoint from then doesn't count once the node names a later time.
+    saved.length = 0;
+    assert.equal((await checkUnpaidHistory({ ...input, inTime: async () => false })).proven, true);
+    assert.deepEqual([lower, saved[0].below], [[], false]);
+    assert.equal((await checkUnpaidHistory({ ...input, unpaid: { ...input.unpaid, progress: saved[0] } })).proven, true);
+    assert.deepEqual(lower, seen);
+    // One that names another block of the Agreement, or none, starts again as well.
+    for (const agreementBlock of [9, undefined]) {
+      lower.length = 0;
+      assert.equal((await checkUnpaidHistory({ ...input, unpaid: { ...input.unpaid, progress: { ...progress, agreementBlock } } })).proven, true);
+      assert.deepEqual(lower, seen);
+    }
   });
 }
+
+test('a changed build or connection during the lower numbers proves and saves nothing', async () => {
+  const { input, seen, saved } = history();
+  Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: async () => true, confirm: async () => false });
+  input.read = async nonce => { seen.push(nonce); return { content: transfer('other'), blockNumber: 10, blockHash: hash }; };
+  assert.deepEqual(await checkUnpaidHistory(input), {});
+  assert.deepEqual([seen, saved], [[4], []]);
+});

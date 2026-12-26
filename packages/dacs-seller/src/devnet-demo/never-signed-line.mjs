@@ -455,6 +455,8 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
     await bound();
     return true;
   };
-  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, sameBlock: blockNumber === tx.blockNumber, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+  // The payment check compares block times, not block numbers.
+  const inTime = async number => (await closingBlockAt(reads, number, { deadline: 0 })).time >= commitment.committedAt;
+  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, inTime, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
     confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }

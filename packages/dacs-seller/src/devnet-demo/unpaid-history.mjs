@@ -19,9 +19,12 @@ async function paysElsewhere(unpaid, used, normalize) {
 
 // A checkpoint covers a contiguous prefix of confirmed transactions, none of which can pay this order.
 // Only the final account, commitment and chain checks can complete the proof.
-// `sameBlock`: the Agreement (number `first`) and the commitment stand in one block, so a payment in it can have a lower number.
-export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads, sameBlock = false }) {
-  const { progress, ref } = unpaid;
+// `inTime(blockNumber)`: whether that block's time is at or after the commitment's, so that the seller would accept a payment in it.
+// The Agreement (number `first`) can stand in such a block, and then a payment can have a lower number.
+export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads, inTime }) {
+  const { ref } = unpaid, below = await inTime(ref.blockNumber);
+  // A checkpoint counts for the Agreement's block that it names, and not without the lower numbers once they matter.
+  const progress = unpaid.progress?.agreementBlock === ref.blockNumber && (unpaid.progress.below || !below) ? unpaid.progress : undefined;
   let block = { number: closingBlock.number, hash: closingBlock.hash };
   let through = first;
   if (progress !== undefined) {
@@ -30,13 +33,13 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
       || (await blockAt(progress.block.number)).hash !== progress.block.hash) return {};
     through = progress.through;
     block = progress.block;
-  } else if (sameBlock) {
-    // Checked before the first checkpoint is saved, down to the buyer's last transaction in an earlier block.
+  } else if (below) {
+    // Checked before the first checkpoint is saved, down to the buyer's last transaction before the commitment's time.
     for (let nonce = first - 1; nonce >= 1; nonce--) {
       const used = await read(nonce);
       if (!used) return { historyMissing: true };
-      if (used.blockNumber < ref.blockNumber) break;
       if (used.blockNumber > ref.blockNumber) return {};
+      if (used.blockNumber < ref.blockNumber && !await inTime(used.blockNumber)) break;
       if (!await paysElsewhere(unpaid, used, normalize)) return { historyMissing: false };
       if (!await confirm()) return {};
     }
@@ -56,7 +59,7 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
       // Shorten the group as the shared deadline approaches.
       if (through - saved >= 4 || unpaid.remaining?.() < 15_000) {
         saved = through;
-        await save(closingBlock, { first, through, block });
+        await save(closingBlock, { first, through, block, below, agreementBlock: ref.blockNumber });
       }
     }
     if (!await finalized()) {
@@ -67,6 +70,6 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
     checkpoint = false;
     return { proven: true, head, first, last };
   } finally {
-    if (checkpoint && through > saved) await save(closingBlock, { first, through, block });
+    if (checkpoint && through > saved) await save(closingBlock, { first, through, block, below, agreementBlock: ref.blockNumber });
   }
 }
