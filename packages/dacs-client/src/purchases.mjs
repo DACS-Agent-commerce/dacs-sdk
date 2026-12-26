@@ -196,6 +196,7 @@ export function purchaseHelp(status, chainMode) {
 // The next step for a purchase: a DACS purchase's protocol stage explains the
 // statuses the protocol owns; payment statuses keep their own help.
 export function purchaseNext(operation, chainMode) {
+  if (operation?.status === 'cancelled' && operation.state?.protocol?.stage === 'agreement-signing') return 'This purchase was cancelled before payment approval.';
   if (operation?.terms?.protocol && ['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)) {
     const stage = operation.state?.protocol?.stage;
     const view = operation.status === 'settled_verified' && stage === 'committed' ? { state: { protocol: { stage: 'awaiting-claim' } } } : operation;
@@ -1841,7 +1842,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const attached = await attachHashAndVerify(operation, txHash, 'verify_deal', { attachOnly });
       if (attached) return continueProtocol(attached);
     }
-    if (operation.status === 'agreement_pending') return continueProtocol({ operation, verification: { outcome: 'agreement_pending' } });
+    if (operation.status === 'agreement_pending') {
+      const checked = await continueProtocol({ operation, verification: { outcome: 'agreement_pending' } });
+      if (checked.operation.status === 'awaiting_approval' && !coordinates.get(operation.id)) {
+        return { ...checked, verification: { outcome: 'no_transaction_reported' } };
+      }
+      return checked;
+    }
     if (operation.status === 'payment_handoff') {
       const coords = coordinates.get(operation.id);
       // A nonce read from another network proves nothing about this handoff.

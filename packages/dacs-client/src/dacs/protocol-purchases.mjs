@@ -336,6 +336,12 @@ export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
   if (paid) return paidText(p, sellerCannotWrite(p) ? SELLER_CANNOT_WRITE : lastHoldText(p));
   if (shownStage(operation?.state?.protocol) === 'awaiting-countersignature' && operation.state.protocol.bundle?.buyerSignature) return COUNTERSIGNED_HELP;
   if (operation?.state?.protocol?.stage === 'agreement-signing' && operation.state.protocol.walletAnchorClaimed === true) return CLAIMED_CREATE_HELP;
+  if (p?.stage === 'agreement-signing' && p.signatures?.agreement && !p.walletAnchor && p.sessionBegin?.scope &&
+      routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals)[0]?.[1].stage === 'pending') {
+    if (operation.status === 'cancelled') return 'This purchase was cancelled before payment approval.';
+    if (operation.status === 'expired') return 'The approval window expired before payment approval.';
+    if (operation.status === 'agreement_pending') return 'Your Agreement signature is saved, the seller’s answer is still pending and nothing was paid, so use “Re-check DACS steps” or call verify_deal on this purchase.';
+  }
   if(operation.terms?.protocol?.transportBinding?.source==='devnet-agreement-transport/v1'){
     if(operation.state?.protocol?.stage==='payment-observed')return 'One source-pinned RPC reports the approved native DEM tuple. The Agreement and seller commitment CREATEs used the same explicit transport. Finality is not independently established; unknown writes are readback-only and no payment is resent.';
     if(operation.state?.protocol?.stage==='seller-committed')return 'The two-party signed Agreement and seller FinalityCommitmentRecord both verify on the explicit source-pinned transport. Separately approve the exact native DEM debit; one-node inclusion is not independent finality.';
