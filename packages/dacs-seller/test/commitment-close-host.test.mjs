@@ -58,14 +58,15 @@ for (const restart of [false, true]) {
   });
 }
 
-for (const outcome of ['delivery', 'restart', 'late']) {
+for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
   const title = {
     delivery: 'another order gets its delivery after the proof for a commitment with a lost broadcast answer',
     restart: 'a lost commitment stays closed across a restart between its mark and proof',
     late: 'a commitment included after the deadline inside the proof window stays held for readback',
+    parent: 'a lost commitment stays held, and nothing is freed or sent, while a block of the window names another predecessor',
   };
   test(title[outcome], { timeout: 300_000 }, async (t) => {
-    let artifacts;
+    let artifacts, wrongParentAt;
     const r = await resumeHostWorld(t, {
       afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
     });
@@ -81,8 +82,10 @@ for (const outcome of ['delivery', 'restart', 'late']) {
       }
       // Each later block names the one before it, as a node answers.
       if (call?.message === 'getBlockByNumber' && call.data.blockNumber > 1 && call.data.blockNumber <= r.node.head) {
-        return jsonResponse(ok({ number: call.data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
-          content: { timestamp: Math.floor((r.node.blockAt ?? r.clock.now()) / 1000), previousHash: 'b'.repeat(64), ordered_transactions: [] } }));
+        const { blockNumber } = call.data;
+        return jsonResponse(ok({ number: blockNumber, status: 'confirmed', hash: r.node.blockHash(blockNumber), validation_data: { simulated: true },
+          content: { timestamp: Math.floor((r.node.blockAt ?? r.clock.now()) / 1000), ordered_transactions: [],
+            previousHash: blockNumber === wrongParentAt ? 'f'.repeat(64) : r.node.blockHash(blockNumber - 1) } }));
       }
       if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
       if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
@@ -126,6 +129,21 @@ for (const outcome of ['delivery', 'restart', 'late']) {
         assert.equal(retry.body.error, 'operation_uncertain');
         assert.equal(r.confirms(first).length, confirms);
         assert.deepEqual(r.broadcasts(first), [kept]);
+        return;
+      }
+      if (outcome === 'parent') {
+        wrongParentAt = closing + 5;
+        const kept0 = structuredClone(await artifacts.get(commitmentKey(kept.content)));
+        for (const later of [17, 18, 60]) {
+          r.node.head = closing + later;
+          await sweepCommitments(artifacts);
+          assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'held', `at ${later}`);
+          const row = await artifacts.get(commitmentKey(kept.content));
+          assert.deepEqual([row.stage, row.commitmentClose?.proven, row.commitmentClose?.resolved], [kept0.stage, undefined, undefined]);
+        }
+        const refused = await r.commit(second);
+        assert.notEqual(refused.status, 200, 'the next order gets no commitment on the held number');
+        assert.deepEqual([r.broadcasts(first).length, r.broadcasts(second).length, r.confirms(first).length, attempts], [1, 0, confirms, 1]);
         return;
       }
       if (outcome === 'restart') {

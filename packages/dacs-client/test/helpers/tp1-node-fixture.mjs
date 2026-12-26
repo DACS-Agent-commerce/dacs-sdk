@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer, testBlockHash } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { createAuthorityFixture } from '../fixtures/tp1-authority-reader.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 import { recordingApproval } from './payment-evidence-approval-double.mjs';
@@ -32,9 +32,9 @@ export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorde
  * `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain.
  */
 export function scriptedNode(own = null) {
-  // `blockHash(number)` is the hash of a block after the first identity block, and each block names the one before it, as every node does. A world
-  // with blocks of its own replaces it. `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1, blockHash: () => 'b'.repeat(64),
+  // `blockHash(number)` is the hash of a block above zero. Each has its own and names the one before it, as every node does. A world with blocks
+  // of its own replaces it. `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1, blockHash: testBlockHash,
     head: 1, headReads: 0, reportedHeight: 7, afterHeadRead: null, version: '0.9.8', room10: null };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
@@ -42,7 +42,7 @@ export function scriptedNode(own = null) {
   const recordedBlock = number => {
     const answer = recordedAnswer('getBlockByNumber');
     Object.assign(answer.response, { number, hash: node.blockHash(number) });
-    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: number === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1), ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: Number(number) === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1), ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {
