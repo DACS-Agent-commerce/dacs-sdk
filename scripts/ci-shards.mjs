@@ -409,7 +409,7 @@ export const WEIGHTS = {
     "transport-readback.test.mjs": 8.7,
     "transport-reconciliation.test.mjs": 19.9,
     "transport-session-restore.test.mjs": 1.5,
-    "unpaid-commitment.test.mjs": 270,
+    "unpaid-commitment.test.mjs": 355,
     "unpaid-history.test.mjs": 6,
     "unsigned-commitment-save.test.mjs": 3.5,
     "vet-anchor-retry.test.mjs": 2.3,

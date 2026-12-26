@@ -531,6 +531,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   function retireSlotsWithin(time, jobId, plan) {
     if (!db.inTransaction) throw new TypeError('slot retirement needs the store transaction');
     if (!uint(time)) fail('peer_clock_invalid', 503); if (jobId !== undefined) requireJobId(jobId);
+    // A job retired here gives its row back in the same transaction, whatever the caller planned.
+    const retired = new Set();
     for (const { job } of db.prepare(`SELECT job FROM (SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled' AND admittedAt <= ? UNION SELECT jobId AS job FROM kit_job_holds) candidates
       WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`).all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId]))) {
       if (get("SELECT 1 FROM kit_context_admissions WHERE jobId = ? AND (state NOT IN ('settled', 'aborted') OR admittedAt > ?)", job, time - CHALLENGE_RATE_WINDOW_MS) ||
@@ -551,11 +553,13 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           (!terminalForReclamation(job) && !closedUnstartedContext(db, job, CONTEXT))) continue;
       run('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?, 1, 1) ON CONFLICT(job) DO UPDATE SET job_retired = 1, context_retired = 1', job);
       run('UPDATE kit_job_owners SET closed = 1 WHERE job = ?', job);
-      if (!get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) dropPurchase(job);
+      if (get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) retired.add(job);
+      else dropPurchase(job);
     }
     const contexts = (plan?.contexts ?? reclaimableContexts(time, plan?.capacity ? undefined : Number.MAX_SAFE_INTEGER)).filter(row => jobId === undefined || row.job === jobId);
-    const freed = new Set(contexts.filter(row => reservationLedger.jobHeldWithin(row.job) && !get('SELECT 1 FROM peer_jobs WHERE job = ?', row.job)).map(row => row.job));
-    const jobs = (plan?.jobs ?? reclaimableJobs(plan?.capacity ? Math.max(0, reservationLedger.jobCountWithin() - freed.size - maxJobs + 1) : Number.MAX_SAFE_INTEGER, jobId, time, freed)).filter(job => jobId === undefined || job === jobId);
+    const freed = new Set([...retired, ...contexts.filter(row => reservationLedger.jobHeldWithin(row.job) && !get('SELECT 1 FROM peer_jobs WHERE job = ?', row.job)).map(row => row.job)]);
+    const reclaimed = (plan?.jobs ?? reclaimableJobs(plan?.capacity ? Math.max(0, reservationLedger.jobCountWithin() - freed.size - maxJobs + 1) : Number.MAX_SAFE_INTEGER, jobId, time, freed)).filter(job => jobId === undefined || job === jobId);
+    const jobs = [...new Set([...retired, ...reclaimed])];
     for (const job of new Set([...jobs, ...contexts.map(row => row.job)])) {
       const owner = get(`SELECT buyer, seller, pin FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, job);
       const contextRetired = Number(Boolean(contexts.some(row => row.job === job) ||
