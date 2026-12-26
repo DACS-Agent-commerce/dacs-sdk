@@ -1171,7 +1171,7 @@ test('an empty purchase store is refused without modifying the wallet journal wh
     const beforeFiles = (await fs.readdir(dir)).sort();
     await assert.rejects(
       openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
-      (error) => error?.code === expectedCode && /readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+      (error) => error?.code === expectedCode && /check the wallet's payments/i.test(error.message) && !/readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
       name,
     );
     assert.equal(await digest(journalPath), beforeHash, `${name}: journal unchanged`);
@@ -1186,7 +1186,7 @@ test('an empty purchase store is refused without modifying the wallet journal wh
   await fs.symlink('/dev/null', join(linkDir, 'wallet-journal.sqlite'));
   await assert.rejects(
     openBuyerState({ stateDir: linkDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
-    (error) => error?.code === 'wallet_journal_unreadable' && /readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+    (error) => error?.code === 'wallet_journal_unreadable' && /check the wallet's payments/i.test(error.message) && !/readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
   );
 
   // Empty journal (or clean signer-reservation with no active tx, closedBlocks or floor) still allows empty store.

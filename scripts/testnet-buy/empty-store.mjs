@@ -65,14 +65,14 @@ function rowHasTransactionEvidence(key, value) {
 
 const unreadableJournalRefusal = (cause) => refusal(
   'wallet_journal_unreadable',
-  'The wallet journal cannot be read while the purchase database is empty; a payment may already have been sent. Run readback on this same state directory before starting any new purchase.',
+  'The wallet journal cannot be read while the purchase database is empty; a payment may already have been sent. Check the wallet\'s payments before starting any new purchase.',
   cause === undefined ? undefined : { cause },
 );
 
 /**
  * assertWalletJournalAllowsEmptyStore(stateDir, fsOps) reads `<stateDir>/wallet-journal.sqlite` without modifying it
- * and throws `wallet_journal_not_empty` or `wallet_journal_unreadable` (both naming readback and noting a payment may
- * have been sent) unless the journal is absent or cleanly readable with no signed, issued or sent transaction.
+ * and throws `wallet_journal_not_empty` or `wallet_journal_unreadable` (both noting that a payment may
+ * have been sent and naming the wallet's payments) unless the journal is absent or cleanly readable with no signed, issued or sent transaction.
  */
 export async function assertWalletJournalAllowsEmptyStore(stateDir, fsOps = nodeFs) {
   const journalPath = join(stateDir, JOURNAL_FILE);
@@ -101,7 +101,7 @@ export async function assertWalletJournalAllowsEmptyStore(stateDir, fsOps = node
   if (usage.rows.some((row) => row.facts === true)) {
     throw refusal(
       'wallet_journal_not_empty',
-      'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Run readback on this same state directory before starting any new purchase.',
+      'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Check the wallet\'s payments before starting any new purchase.',
     );
   }
 }

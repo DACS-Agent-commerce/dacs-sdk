@@ -27,6 +27,9 @@ export const PURCHASE_SUSPENDED_MESSAGE = 'The saved purchase is suspended and c
 
 const UNPAID_REFUSED_STATUSES = new Set(['agreement_rejected', 'terms_changed']);
 const PAID_ENDED_STATUSES = new Set(['payment_failed', 'payment_mismatch', 'superseded']);
+// A purchase that ended after its payment was handed out can still be paid by it.
+const endedPaymentNote = (status) => PAID_ENDED_STATUSES.has(status)
+  ? ' A payment was handed out for it; check the wallet\'s payments before starting any new purchase.' : '';
 
 /** formatTokenWindowElapsedMessage({ status }) explains that this version can no longer read the purchase after 14 minutes. */
 export function formatTokenWindowElapsedMessage({ status } = {}) {
@@ -160,7 +163,7 @@ export function classifySavedPurchase(operation) {
       state: 'ended',
       code: 'purchase_refused',
       status,
-      message: `The saved purchase ended (${status}); a new purchase needs a new state directory.`,
+      message: `The saved purchase ended (${status}); a new purchase needs a new state directory.${endedPaymentNote(status)}`,
     };
   }
   if (OPEN_STATUSES.has(status)) {
@@ -275,5 +278,5 @@ export function formatMismatchMessage(field, { status, requested = false, window
   if (status === undefined || status === null || (!UNPAID_OPEN_STATUSES.has(status) && status !== 'expired' && !REFUSED_STATUSES.has(status))) {
     return `The saved purchase differs on: ${field}. ${thisStart} Check the wallet's payments before starting any new purchase.`;
   }
-  return `The saved purchase differs on: ${field}. ${thisStart}`;
+  return `The saved purchase differs on: ${field}. ${thisStart}${endedPaymentNote(status)}`;
 }

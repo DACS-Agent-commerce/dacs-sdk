@@ -381,7 +381,9 @@ test('one fresh CLI `buy` creates the state directory once, passes it to the com
 test('an existing `buy` state directory refuses `state_dir_exists`; a missing `readback` state directory refuses `state_dir_missing`; neither reaches a purchase call; each case reads its result record (`state_dir_exists` / `state_dir_missing`), and removing the early result open makes both fail', async (t) => {
   const existing = await setup(t);
   await mkdir(existing.stateDir, { mode: 0o700 });
-  assert.equal(await runTestnetBuy({ argv: buyArgv(existing), io: terminal().io, clock: cliClock() }), 1);
+  const existingTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(existing), io: existingTerm.io, clock: cliClock() }), 1);
+  assert.match(existingTerm.written(), /holds no purchase store\. This start requested and paid nothing\. Use a new state directory;.*check the wallet's payments/);
   const existingRecord = await readRecord(existing.resultPath);
   assert.equal(existingRecord.stop.code, 'state_dir_exists');
   assert.equal(existingRecord.steps.find((row) => row.step === 'seller-start').code, 'state_dir_exists');
@@ -725,6 +727,9 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
     ['cancelled', 'identity', 'purchase_cancelled'],
     ['expired', 'identity', 'purchase_expired'],
     ['agreement_rejected', 'agreement-rejected', 'purchase_refused'],
+    ['superseded', 'identity', 'purchase_refused'],
+    ['payment_failed', 'identity', 'purchase_refused'],
+    ['payment_mismatch', 'identity', 'purchase_refused'],
   ]) {
     const endedWorld = await setup(t);
     await seedDir(endedWorld);
@@ -739,6 +744,7 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
     assert.equal((await readRecord(endedWorld.resultPath)).stop.code, code);
     assert.match(term.written(), /new state directory/i);
     if (code === 'purchase_cancelled') assert.match(term.written(), /transfer sent earlier can still arrive/i);
+    if (code === 'purchase_refused') assert.equal(/A payment was handed out for it; check the wallet's payments/.test(term.written()), status !== 'agreement_rejected', status);
   }
 
   // Elapsed token window refuses without starting seller or calling buyer.
@@ -896,13 +902,13 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   assert.equal(unenrolledStarted, 0);
   assert.equal((await readRecord(emptyUnenrolledWorld.resultPath)).stop.code, 'seller_not_enrolled');
 
-  // Empty store blocked by wallet journal prints the refusal naming readback and payment may have been sent.
+  // Empty store blocked by wallet journal prints that a payment may have been sent and names the wallet's payments.
   const journalBlockedWorld = await setup(t);
   await mkdir(journalBlockedWorld.stateDir, { mode: 0o700 });
   await writeFile(join(journalBlockedWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
   await writeFile(join(journalBlockedWorld.stateDir, 'purchases.sqlite'), '');
   cells.buyerState = () => {
-    throw refusal('wallet_journal_not_empty', 'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Run readback on this same state directory before starting any new purchase.');
+    throw refusal('wallet_journal_not_empty', 'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Check the wallet\'s payments before starting any new purchase.');
   };
   let journalStarted = 0;
   cells.buyer = () => { journalStarted += 1; return fakeBuyer(); };
@@ -911,7 +917,7 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   assert.equal(await runTestnetBuy({ argv: buyArgv(journalBlockedWorld), io: journalTerm.io, clock: cliClock() }), 1);
   assert.equal(journalStarted, 0);
   assert.match(journalTerm.written(), /payment may already have been sent/i);
-  assert.match(journalTerm.written(), /readback/i);
+  assert.match(journalTerm.written(), /check the wallet's payments/i);
   assert.equal((await readRecord(journalBlockedWorld.resultPath)).stop.code, 'wallet_journal_not_empty');
 });
 

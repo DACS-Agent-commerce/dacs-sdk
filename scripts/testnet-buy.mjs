@@ -222,7 +222,7 @@ function stopIfLatched(latch, step) {
   throw Object.assign(new Error('the run stopped before the purchase was prepared'), { code: 'run_stopped', step, stopReason: latch.reason() });
 }
 
-async function prepareBuyState(stateDir) {
+async function prepareBuyState(stateDir, output) {
   try {
     await nodeFs.mkdir(stateDir, { mode: 0o700 });
     return { mode: 'buy', runLock: await acquireRunLock(stateDir) };
@@ -241,6 +241,7 @@ async function prepareBuyState(stateDir) {
   if (await hasRunLockFile(stateDir)) runLock = await acquireRunLock(stateDir);
   if (!(await hasSavedPurchaseDb(stateDir))) {
     runLock?.release();
+    output.write('The state directory exists and holds no purchase store. This start requested and paid nothing. Use a new state directory; if this one holds a wallet journal, check the wallet\'s payments before starting any new purchase.\n');
     throw Object.assign(new Error('the buy state directory already exists'), { code: 'state_dir_exists' });
   }
   if (runLock === null) runLock = await acquireRunLock(stateDir);
@@ -250,7 +251,7 @@ async function prepareBuyState(stateDir) {
 async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
-  const { mode, runLock } = await prepareBuyState(stateDir);
+  const { mode, runLock } = await prepareBuyState(stateDir, io.stdout);
   let buyer = null, seller = null;
   try {
     let policy;

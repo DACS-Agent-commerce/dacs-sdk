@@ -357,6 +357,9 @@ test('formatMismatchMessage scopes statements to the current start and names rea
     assert.match(expired, /can no longer read/i);
     assert.doesNotMatch(expired, /run readback/i);
   }
+  for (const status of ['payment_failed', 'payment_mismatch', 'superseded']) {
+    assert.match(formatMismatchMessage('listingId', { status }), /This start requested and paid nothing\. A payment was handed out for it; check the wallet's payments/);
+  }
   const unpaid = formatMismatchMessage('seller', { status: 'agreement_pending' });
   assert.equal(unpaid, 'The saved purchase differs on: seller. This start requested and paid nothing.');
   const afterListing = formatMismatchMessage('listing', { status: 'agreement_pending', requested: true });
