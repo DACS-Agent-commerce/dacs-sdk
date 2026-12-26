@@ -11,8 +11,8 @@ import { nonSynchronous } from '../util/sqlite-purchase-admission.mjs';
 // wallet's paid-write approval content limit, and the request frame limit leaves room for the envelope with any id.
 const APPROVAL_CONTENT_MAX_BYTES = 262144;
 const APPROVAL_ANSWER_MAX_BYTES = 4096;
-// Match the host's one-second socket drain for this local round trip. The permit clock runs independently.
-const CONFIRMATION_TIMEOUT_MS = 1000;
+// Allow a busy host or child time to confirm a yes. The 15-minute paid approval window still runs from the preview.
+const CONFIRMATION_TIMEOUT_MS = 10_000;
 export const APPROVAL_REQUEST_MAX_BYTES = APPROVAL_CONTENT_MAX_BYTES + 64;
 
 const isSocket = fd => { try { return fstatSync(fd).isSocket(); } catch { return false; } };
@@ -54,7 +54,7 @@ export function createFrameReader(maxFrameBytes, { isLive, onFrame, onOverflow }
 
 /**
  * openChildApprovalStep({fd, stopped}) returns {approval(request), close()} over the connected socket at descriptor `fd`.
- * `approval(request)` resolves true only for the exact answer `true` followed within one second of the take by a confirmation
+ * `approval(request)` resolves true only for the exact answer `true` followed within ten seconds of the take by a confirmation
  * of this id and the SHA-256 of the canonical request, while the child's stop is off. It resolves false without
  * writing while `stopped()` answers anything but false, after `close()`, or once the ids run out; and false when the host answers
  * anything else, sends a malformed or unknown frame or one over 4 KiB, or the socket ends or fails (which ends every waiting call).

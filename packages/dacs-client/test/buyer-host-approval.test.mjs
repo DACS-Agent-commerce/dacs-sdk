@@ -51,17 +51,29 @@ function askPaused(step, request, atConfirmation) {
   return { answer, resume: () => socket.resume() };
 }
 
+// Advance the child's deadline independently of dispatching its timeout callback.
+function confirmationClock() {
+  let time = performance.now();
+  const now = mock.method(performance, 'now', () => time);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  return {
+    advance(ms, runTimers) { time += ms; if (runTimers) mock.timers.tick(ms); },
+    restore() { mock.timers.reset(); now.mock.restore(); },
+  };
+}
+
 async function stepChild() {
   const state = { stopped: false };
-  let step;
+  let step, clock;
   try { step = openChildApprovalStep({ fd: 4, stopped: () => state.stopped }); } catch (error) { return process.stdout.write(`${JSON.stringify({ tag: 'open', error: error.message })}\n`); }
   process.stdout.write(`${JSON.stringify({ tag: 'open', ok: true })}\n`);
-  serve(async ({ op, request }) => {
+  serve(async ({ op, request, ms }) => {
     if (op === 'stop') { state.stopped = true; return {}; }
     if (op === 'close') { step.close(); return {}; }
-    if (op === 'deadline') {
-      const now = performance.now.bind(performance);
-      mock.method(performance, 'now', () => now() + 1000);
+    if (op === 'freeze') { clock = confirmationClock(); return {}; }
+    if (op === 'tick' || op === 'deadline') {
+      clock.advance(ms, op === 'tick');
+      await new Promise(resolve => setImmediate(resolve));
       return {};
     }
     const cyclic = {};
@@ -109,7 +121,13 @@ async function paidCreateChild() {
         paused = { answer: await step.approval(content), resume: hold.resolve };
         process.stdout.write(`${JSON.stringify({ tag: 'answered' })}\n`);
         await hold.promise;
-      } else paused = askPaused(step, content, op === 'pause-confirm');
+      } else if (op === 'pause-confirm') {
+        const clock = confirmationClock();
+        try {
+          paused = askPaused(step, content, true);
+          return await paused.answer;
+        } finally { clock.restore(); }
+      } else paused = askPaused(step, content, false);
       return paused.answer;
     };
     const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
@@ -443,6 +461,29 @@ else {
     assert.equal((await launch(t, later).ask({ method: 'sign' })).result, true);
   });
 
+  test('a busy host confirms one yes and serves a waiting request and a new request', async t => {
+    const queue = answerQueue(), { channel, asked } = await scripted(t, { answer: request => request.n === 3 ? true : queue.answer(request) });
+    const child = launch(t, channel), socket = child.child.stdio[4], write = socket.write, confirmations = [];
+    t.mock.method(socket, 'write', function (chunk, ...args) {
+      const result = write.call(socket, chunk, ...args);
+      const frame = JSON.parse(chunk);
+      // Keep the host in this turn after writing yes while the child can send its take.
+      if (frame.type === 'approval-answer' && frame.id === 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_300);
+      if (frame.type === 'approval-confirm') confirmations.push(frame);
+      return result;
+    });
+    const first = child.ask({ n: 1 }), second = child.ask({ n: 2 });
+    const yes = await queue.next(), waiting = await queue.next();
+    yes.resolve(true);
+    const one = await first;
+    waiting.resolve(true);
+    const two = await second, three = await child.ask({ n: 3 });
+    assert.deepEqual([one.result, two.result, three.result], [true, true, true]);
+    assert.deepEqual(asked(), [{ n: 1 }, { n: 2 }, { n: 3 }]);
+    assert.deepEqual(confirmations, asked().map((request, i) => receipt('approval-confirm', i + 1, request)));
+    await child.exit();
+  });
+
   test('the host checks close and stop when the child takes a yes', async t => {
     for (const action of ['close', 'stop']) {
       let stopped = false;
@@ -483,16 +524,28 @@ else {
     }
   });
 
+  test('a child stopped after its preview closes without taking the answer', async t => {
+    const host = rawHost(t), pending = host.ask({ n: 1 });
+    await host.frame(1);
+    await host.call({ op: 'stop' });
+    const ended = new Promise(resolve => host.socket.once('end', () => resolve('end')));
+    host.socket.write(answerFrame(1, true));
+    assert.equal(await Promise.race([ended, host.frame(2)]), 'end');
+    assert.equal((await pending).result, false);
+  });
+
   test('the child requires the matching confirmation while its stop is off', async t => {
     const request = { n: 1, method: 'sign' }, confirmed = receipt('approval-confirm', 1, request);
     for (const mode of ['early', 'end', 'stop', 'id', 'digest', 'extra', 'answer', 'deadline']) {
       const host = rawHost(t), pending = host.ask(request);
       await host.frame(1);
+      if (mode === 'deadline' || mode === 'stop') await host.call({ op: 'freeze' });
       if (mode !== 'early') {
         host.socket.write(answerFrame(1, true));
         assert.deepEqual(await host.frame(2), receipt('approval-take', 1, request));
       }
-      if (mode === 'stop' || mode === 'deadline') await host.call({ op: mode });
+      if (mode === 'stop') await host.call({ op: 'stop' });
+      if (mode === 'deadline') await host.call({ op: 'deadline', ms: 10_000 });
       const wrong = { id: { ...confirmed, id: 2 }, digest: receipt('approval-confirm', 1, { ...request, n: 2 }), extra: { ...confirmed, extra: 1 } };
       if (mode === 'end') host.socket.end();
       else host.socket.write(mode === 'answer' ? answerFrame(1, true) : lineOf(wrong[mode] ?? confirmed));
@@ -504,8 +557,14 @@ else {
   test('the child refuses silence after a take and closes the step', { timeout: 10000 }, async t => {
     const host = rawHost(t), request = { n: 1 }, pending = host.ask(request);
     await host.frame(1);
+    await host.call({ op: 'freeze' });
     host.socket.write(answerFrame(1, true));
     assert.deepEqual(await host.frame(2), receipt('approval-take', 1, request));
+    let answered = false;
+    pending.then(() => { answered = true; });
+    await host.call({ op: 'tick', ms: 9_999 });
+    assert.equal(answered, false);
+    await host.call({ op: 'tick', ms: 1 });
     assert.equal((await pending).result, false);
     assert.equal((await host.ask(request)).result, false);
   });

@@ -57,7 +57,7 @@ function createApprovalChannel({ stopped, answer }) {
     if (!exactKeys(frame, ['type', 'id', 'requestSha256']) || typeof requestSha256 !== 'string' || scope.pending.get(id) !== requestSha256) return retire(scope);
     if (stopRefuses(gate) || closed || current?.scope !== scope || scope.retired || !scope.socket.writable) return retire(scope);
     scope.pending.delete(id);
-    // A confirmation the host gives before close counts as taken even if the child reads it a moment later.
+    // The child can still accept this confirmation after close if it arrives and the child reads it before its deadline.
     scope.socket.write(`${JSON.stringify({ type: 'approval-confirm', id, requestSha256 })}\n`);
   }
   function admit(scope, frame) {
