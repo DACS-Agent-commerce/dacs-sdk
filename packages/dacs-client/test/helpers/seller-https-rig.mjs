@@ -52,7 +52,7 @@ export const NO_TRANSMIT_GUARDS = Object.freeze({ prepareTransmit: async () => {
  * connector does, a send whose answer has not come by `deadlineMs` fails with its timeout error; an answer that comes
  * later is dropped.
  */
-export const connectorFromFetch = (fetchImpl) => Object.freeze({
+export const connectorFromFetch = (fetchImpl, timers = globalThis) => Object.freeze({
   async send({ origin, path, method, headers, body, deadlineMs }) {
     const answer = (async () => {
       const response = await fetchImpl(`${origin}${path}`, { method, headers, body: new TextDecoder().decode(body) });
@@ -61,10 +61,10 @@ export const connectorFromFetch = (fetchImpl) => Object.freeze({
     if (!Number.isFinite(deadlineMs)) return answer;
     let timer;
     const expired = new Promise((_resolve, reject) => {
-      timer = setTimeout(() => reject(new SellerHttpsConnectorError('response', 'timeout', 'seller https deadline expired')), deadlineMs);
+      timer = timers.setTimeout(() => reject(new SellerHttpsConnectorError('response', 'timeout', 'seller https deadline expired')), deadlineMs);
     });
     try { return await Promise.race([answer, expired]); } finally {
-      clearTimeout(timer);
+      timers.clearTimeout(timer);
       answer.catch(() => {});
     }
   },

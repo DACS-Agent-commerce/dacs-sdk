@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { withSeller } from './seller-stand-in.mjs';
+import { connectorFromFetch } from './seller-https-rig.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
 
 const api = await import('../../src/index.mjs');
@@ -198,7 +199,8 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
     nativeAgreementPayment: source, nativePaymentEvidence: api.createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability: source, now }),
     nativeSellerCommitment: api.createDevnetNativeCommitmentCapability(seller.commitmentOptions), sellerTransport };
   const common = { db, store, ops, coordinates, admission, chain, now, stopped, feeCeilingOs };
-  const protocol = (kind = 'demDeliveryContext', passiveOnly = false) => withSeller(reachHost, () => {
+  const connector = events.replyTimers ? connectorFromFetch(reachHost, events.replyTimers) : reachHost;
+  const protocol = (kind = 'demDeliveryContext', passiveOnly = false) => withSeller(connector, () => {
     const dacsProtocol = { ...options };
     if (kind === 'agreementContext') dacsProtocol.agreementContext = { authority: 'test', resolve: refuse };
     if (kind === 'demDeliveryContext') {
@@ -311,6 +313,7 @@ async function build(options = {}) {
       }
       events.paths.push(path);
       const response = await forward(url.replace(sellerOrigin, host.url), init);
+      if (route === 'commands' && options.onCommandReply) await options.onCommandReply(JSON.parse(init.body).body.route, response.status);
       if (route === 'commands' && JSON.parse(init.body).body.route === DACS_SELLER_HTTP_PATHS.commitments && response.ok) {
         try { events.reach('after'); } catch { /* the answer is lost below */ }
       }
