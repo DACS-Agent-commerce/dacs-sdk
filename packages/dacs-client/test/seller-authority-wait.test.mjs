@@ -132,7 +132,10 @@ for (const route of [routes.proposals, routes.state, routes.commitmentSignature,
     const ask = (requestId) => w.connect().command({ body: { requestId, body: { route, payload: { jobId: 'TEST' } } }, late });
     const first = 'TEST-command', next = [routes.state, routes.bundleBuyerCopy].includes(route) ? 'TEST-new' : first;
     const protocol = w.row().state.protocol;
-    protocol.delegatedCommandHandoffs = { [first]: { route, stage: 'pending', revision: 1 } };
+    const scope = { jobId: 'TEST', buyer: 'TEST-buyer', seller: 'TEST-seller', expiresAt: END };
+    protocol.sessionBegin.scope = scope;
+    const bodyB64 = Buffer.from(canonicalize({ requestId: first, body: { route, payload: { jobId: 'TEST' } } })).toString('base64url');
+    protocol.delegatedCommandHandoffs = { [first]: { route, stage: 'pending', revision: 1, jobId: scope.jobId, buyer: scope.buyer, seller: scope.seller, bodyB64 } };
     await assert.rejects(ask(first), { code: 'seller_command_answer_invalid' });
     w.at(START + 4_999);
     await assert.rejects(ask(next), { code: 'seller_command_answer_invalid' });
@@ -146,8 +149,9 @@ for (const route of [routes.proposals, routes.state, routes.commitmentSignature,
 test('a late report remains paid and open after both the approval and the order deadline', async (t) => {
   const w = purchase(t, { status: 'settled_verified', stage: 'payment-observed' }), deadline = END + 60_000;
   w.row().state.protocol.agreement = { artifact: { terms: { deadline } } };
+  w.row().state.protocol.sessionBegin.scope = { jobId: 'TEST', buyer: 'TEST-buyer', seller: 'TEST-seller', expiresAt: END };
   w.at(END);
-  const body = { requestId: 'TEST-report', body: { route: routes.payments } };
+  const body = { requestId: 'TEST-report', body: { route: routes.payments, payload: { jobId: 'TEST' } } };
   await assert.rejects(w.connect().command({ body, late: true }), { code: 'seller_command_answer_invalid' });
   assert.ok(w.help().includes(new Date(deadline).toISOString()));
   w.at(deadline);
