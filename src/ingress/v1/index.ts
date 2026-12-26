@@ -21,7 +21,7 @@ export {
   type SigningInput,
   type SigningPair,
 } from "./signing/signing-bytes.js";
-export { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "./signing/record-signing-bytes.js";
+export { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "./signing/record-signing-bytes.js";
 export {
   MODULE_NAMES,
   PHASE1_MODULE_VERSIONS,

@@ -16,7 +16,7 @@ export const PLACEHOLDER_SIGNATURE_VALUE = "A".repeat(86);
  * answer `true` lets the record through; an error it throws goes to the caller.
  * A refusal means: neither sign the record nor accept its signature.
  */
-export function recordSigningBytes(
+export function signingBytesFor(
   record: unknown,
   recordType: SigningPair["recordType"],
   passes: (record: unknown) => boolean,

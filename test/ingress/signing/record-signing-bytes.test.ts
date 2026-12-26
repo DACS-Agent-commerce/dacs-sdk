@@ -1,4 +1,4 @@
-// Gives recordSigningBytes one record of every listed type, made and signed by the package's own signers with keys made
+// Gives signingBytesFor one record of every listed type, made and signed by the package's own signers with keys made
 // in memory, and records that it has to refuse.
 import { beforeAll, describe, expect, it } from "vitest";
 import {
@@ -14,7 +14,7 @@ import { ed25519Verify, publicKeyFromRaw } from "../../../src/crypto/ed25519Veri
 import { DacsError } from "../../../src/errors.js";
 import { capture } from "../../../src/ingress/v1/bytes/capture.js";
 import type { Result } from "../../../src/ingress/v1/contract/types.js";
-import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../../../src/ingress/v1/signing/record-signing-bytes.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../../../src/ingress/v1/signing/record-signing-bytes.js";
 import { SIGNING_PAIRS, type SigningInput, type SigningPair } from "../../../src/ingress/v1/signing/signing-bytes.js";
 import { isRailDefinitionWire, isRecipeDescriptor } from "../../../src/registry/resolve.js";
 import { SELLER, SELLER_SEED } from "../../helpers/durableFulfilmentHarness.js";
@@ -104,7 +104,7 @@ describe("signing bytes of a whole record", () => {
     const { domain, passes, signedIn, version, unknownMember } = KINDS[type];
 
     it(`a valid ${type} is signed over the bytes of its existing signer, before and after it is signed`, () => {
-      const input = given(recordSigningBytes(recordOf(type), type, passes));
+      const input = given(signingBytesFor(recordOf(type), type, passes));
       expect(input.pair).toStrictEqual({ recordType: type, domain });
       expect(Object.getPrototypeOf(input.bytes)).toBe(Uint8Array.prototype);
       expect(used[type].bytes.length).toBeGreaterThan(0);
@@ -112,24 +112,24 @@ describe("signing bytes of a whole record", () => {
       expect(text(input.bytes)).toBe(domain + input.recordHash);
       const draft = draftOf(type);
       const withPlaceholder = (record: unknown): boolean => passes({ ...(record as Json), [signedIn]: placeholders(type) });
-      expect(recordSigningBytes(draft, type, withPlaceholder)).toStrictEqual({ ok: true, value: input });
-      expect(recordSigningBytes(draft, type, passes)).toStrictEqual(INVALID);
+      expect(signingBytesFor(draft, type, withPlaceholder)).toStrictEqual({ ok: true, value: input });
+      expect(signingBytesFor(draft, type, passes)).toStrictEqual(INVALID);
     });
 
     it(`a record of another type or version has no signed bytes as ${named(type)}`, () => {
       for (const other of TYPES) {
-        if (other !== type) expect(recordSigningBytes(recordOf(other), type, passes), other).toStrictEqual(INVALID);
+        if (other !== type) expect(signingBytesFor(recordOf(other), type, passes), other).toStrictEqual(INVALID);
       }
       if (version !== undefined) {
         const record = recordOf(type);
         expect(record[version]).toBe("1");
-        expect(recordSigningBytes({ ...record, [version]: "2" }, type, passes)).toStrictEqual(INVALID);
+        expect(signingBytesFor({ ...record, [version]: "2" }, type, passes)).toStrictEqual(INVALID);
       }
     });
 
     it(`a member that the SDK does not know ${unknownMember ? "is in the signed bytes of" : "is refused by the check of"} ${named(type)}`, async () => {
       const draft = { ...draftOf(type), laterMember: { x: [true] } };
-      const result = recordSigningBytes({ ...recordOf(type), laterMember: { x: [true] } }, type, passes);
+      const result = signingBytesFor({ ...recordOf(type), laterMember: { x: [true] } }, type, passes);
       if (!unknownMember) return expect(result).toStrictEqual(INVALID);
       expect(text(given(result).bytes)).toBe(await existingBytes(type, draft));
       expect(used[type].bytes).not.toContain(text(given(result).bytes));
@@ -145,7 +145,7 @@ describe("signing bytes of a whole record", () => {
     it(`a value without a canonical form of its own ${type === "IdentityBundle" ? "gives the existing bytes of" : "is refused in"} ${named(type)}`, async () => {
       for (const value of [-0, undefined]) {
         const changed = { ...draftOf(type), laterMember: value };
-        const result = recordSigningBytes(changed, type, yes);
+        const result = signingBytesFor(changed, type, yes);
         if (type === "IdentityBundle") {
           expect(text(given(result).bytes)).toBe(await existingBytes(type, changed));
         } else {
@@ -160,11 +160,11 @@ describe("signing bytes of a whole record", () => {
       const before = JSON.stringify(draft);
       const filled = { ...draft, [signedIn]: placeholders(type) };
       expect(JSON.stringify(filled)).toContain(PLACEHOLDER_SIGNATURE_VALUE);
-      const result = recordSigningBytes(draft, type, (copy) => passes(Object.assign(copy as Json, { [signedIn]: placeholders(type) })));
+      const result = signingBytesFor(draft, type, (copy) => passes(Object.assign(copy as Json, { [signedIn]: placeholders(type) })));
       const { bytes } = given(result);
       expect(JSON.stringify(result) + text(bytes)).not.toContain(PLACEHOLDER_SIGNATURE_VALUE);
       expect(JSON.stringify(draft)).toBe(before);
-      expect(text(given(recordSigningBytes(filled, type, passes)).bytes)).toBe(text(bytes));
+      expect(text(given(signingBytesFor(filled, type, passes)).bytes)).toBe(text(bytes));
 
       // A private key verifies as its public key.
       const keyOf = (claim: string) =>
@@ -195,12 +195,12 @@ describe("signing bytes of a whole record", () => {
 
   it("the check decides what counts as signed: a draft check refuses a signed Listing, a strict check an unknown member", () => {
     const listing = recordOf("Listing");
-    expect(recordSigningBytes(draftOf("Listing"), "Listing", isListingDraft)).toStrictEqual(recordSigningBytes(listing, "Listing", isListing));
-    expect(recordSigningBytes(listing, "Listing", isListingDraft)).toStrictEqual(INVALID);
+    expect(signingBytesFor(draftOf("Listing"), "Listing", isListingDraft)).toStrictEqual(signingBytesFor(listing, "Listing", isListing));
+    expect(signingBytesFor(listing, "Listing", isListingDraft)).toStrictEqual(INVALID);
     const commitment = recordOf("FinalityCommitmentRecord");
-    expect(recordSigningBytes(commitment, "FinalityCommitmentRecord", isFinalityCommitmentRecord).ok).toBe(true);
+    expect(signingBytesFor(commitment, "FinalityCommitmentRecord", isFinalityCommitmentRecord).ok).toBe(true);
     const later = { ...commitment, laterMember: 1 };
-    expect(recordSigningBytes(later, "FinalityCommitmentRecord", isFinalityCommitmentRecord)).toStrictEqual(INVALID);
+    expect(signingBytesFor(later, "FinalityCommitmentRecord", isFinalityCommitmentRecord)).toStrictEqual(INVALID);
   });
 
   it("a type that is not in the list of signing pairs is refused before the record is looked at", () => {
@@ -208,7 +208,7 @@ describe("signing bytes of a whole record", () => {
     const record = { get entitlementVersion() { looks += 1; return "1"; } };
     const passes = (): boolean => { looks += 1; return true; };
     for (const type of ["EntitlementRecord", "AgreementDocument", "listing", "constructor", "", undefined, ["Listing"]]) {
-      expect(recordSigningBytes(record, type as RecordType, passes), String(type)).toStrictEqual(refused("SIGNING-PAIR-NOT-LISTED"));
+      expect(signingBytesFor(record, type as RecordType, passes), String(type)).toStrictEqual(refused("SIGNING-PAIR-NOT-LISTED"));
     }
     expect(looks).toBe(0);
   });
@@ -219,21 +219,21 @@ describe("signing bytes of a whole record", () => {
 
   it("a record whose text has exactly the size limit gives signed bytes", () => {
     expect(Buffer.byteLength(JSON.stringify(LARGEST))).toBe(1_048_576);
-    expect(recordSigningBytes(LARGEST, "Listing", yes).ok).toBe(true);
+    expect(signingBytesFor(LARGEST, "Listing", yes).ok).toBe(true);
   });
 
   for (const type of ["Listing", "IdentityBundle"] as const) {
     it(`${named(type)} over the size limit gives no signed bytes, and its own check is asked first`, () => {
       expect(Buffer.byteLength(JSON.stringify(TOO_LARGE))).toBe(1_048_577);
-      expect(recordSigningBytes(TOO_LARGE, type, yes)).toStrictEqual(refused("BYTE-LIMIT-EXCEEDED"));
-      expect(recordSigningBytes(TOO_LARGE, type, () => false)).toStrictEqual(INVALID);
+      expect(signingBytesFor(TOO_LARGE, type, yes)).toStrictEqual(refused("BYTE-LIMIT-EXCEEDED"));
+      expect(signingBytesFor(TOO_LARGE, type, () => false)).toStrictEqual(INVALID);
     });
   }
 
   it("a value that is not an object gives no signed bytes, also when the check lets it through", () => {
     for (const type of TYPES) {
       for (const value of [null, undefined, 5, "x", [], () => 1, 1n]) {
-        expect(recordSigningBytes(value, type, yes), `${type} ${typeof value}`).toStrictEqual(INVALID);
+        expect(signingBytesFor(value, type, yes), `${type} ${typeof value}`).toStrictEqual(INVALID);
       }
     }
   });
@@ -244,7 +244,7 @@ describe("the check that the caller brings", () => {
     for (const type of TYPES) {
       const record = Object.freeze({ ...recordOf(type), laterMember: "e\u0301" });
       const seen: unknown[] = [];
-      given(recordSigningBytes(record, type, (copy) => seen.push(copy) === 1));
+      given(signingBytesFor(record, type, (copy) => seen.push(copy) === 1));
       expect(seen, type).toStrictEqual([record]);
       expect(seen[0], type).not.toBe(record);
     }
@@ -254,24 +254,24 @@ describe("the check that the caller brings", () => {
     const composed = { ...recordOf("VerifyResult"), identifier: "\u00e9.example" };
     const decomposed = { ...composed, identifier: "e\u0301.example" };
     expect([isVerifyResult(composed), isVerifyResult(decomposed)]).toEqual([true, false]);
-    expect(recordSigningBytes(composed, "VerifyResult", isVerifyResult).ok).toBe(true);
-    expect(recordSigningBytes(decomposed, "VerifyResult", isVerifyResult)).toStrictEqual(INVALID);
+    expect(signingBytesFor(composed, "VerifyResult", isVerifyResult).ok).toBe(true);
+    expect(signingBytesFor(decomposed, "VerifyResult", isVerifyResult)).toStrictEqual(INVALID);
   });
 
   it("lets a record through only with the answer true", () => {
     const record = recordOf("Listing");
     const answers: unknown[] = [false, undefined, null, 0, 1, "", "true", {}, [], Object(true), Promise.resolve(true)];
     for (const answer of answers) {
-      expect(recordSigningBytes(record, "Listing", () => answer as boolean), String(answer)).toStrictEqual(INVALID);
+      expect(signingBytesFor(record, "Listing", () => answer as boolean), String(answer)).toStrictEqual(INVALID);
     }
-    expect(recordSigningBytes(record, "Listing", yes).ok).toBe(true);
+    expect(signingBytesFor(record, "Listing", yes).ok).toBe(true);
   });
 
   it("may throw, and the caller gets that error and no bytes", () => {
     for (const error of [new TypeError("no parties"), new DacsError("own check"), new DOMException("own check", "DataCloneError")]) {
       let thrown: unknown;
       try {
-        recordSigningBytes(recordOf("Listing"), "Listing", () => { throw error; });
+        signingBytesFor(recordOf("Listing"), "Listing", () => { throw error; });
       } catch (caught) {
         thrown = caught;
       }
@@ -283,7 +283,7 @@ describe("the check that the caller brings", () => {
     for (const type of TYPES) {
       const record = recordOf(type);
       const before = JSON.stringify(record);
-      const result = recordSigningBytes(record, type, (copy) => {
+      const result = signingBytesFor(record, type, (copy) => {
         const own = copy as Json;
         for (const value of Object.values(own)) if (value !== null && typeof value === "object") Object.assign(value, { added: 1 });
         delete own[Object.keys(own)[0]!];
@@ -297,7 +297,7 @@ describe("the check that the caller brings", () => {
   it("changes no bytes when it reaches the record itself", () => {
     for (const type of TYPES) {
       const record = recordOf(type);
-      const result = recordSigningBytes(record, type, () => {
+      const result = signingBytesFor(record, type, () => {
         for (const name of Object.keys(record)) record[name] = "changed";
         return true;
       });
@@ -325,7 +325,7 @@ describe("the check that the caller brings", () => {
         changing({ ...record, n: 0 }),
         { ...record, nested: [changing({ n: 0 })] },
       ]) {
-        expect(recordSigningBytes(odd, type, passes), type).toStrictEqual(INVALID);
+        expect(signingBytesFor(odd, type, passes), type).toStrictEqual(INVALID);
       }
     }
     expect(asked).toBe(0);

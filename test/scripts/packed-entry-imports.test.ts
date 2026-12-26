@@ -50,9 +50,9 @@ const EXPECTED_INGRESS_EXPORTS = [
   "peerCode",
   "peerRefusalText",
   "profileGate",
-  "recordSigningBytes",
   "refusal",
   "signingBytes",
+  "signingBytesFor",
   "stillAdmitted",
 ];
 const FORBIDDEN_INGRESS_EXPORTS = [

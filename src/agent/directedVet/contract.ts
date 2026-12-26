@@ -221,7 +221,7 @@ export function checkedBy(requirement: Readonly<BundleRequirement>): Checked {
   return "requirement";
 }
 
-export function recordRefusal(
+export function refusalFor(
   record: Readonly<CompositeVerificationRecord>,
   evaluation: Evaluation,
 ): RecordRefusal | null {

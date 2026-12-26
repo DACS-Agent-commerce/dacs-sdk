@@ -75,7 +75,7 @@ import {
   peerCode,
   peerRefusalText,
   profileGate,
-  recordSigningBytes,
+  signingBytesFor,
   refusal,
   signingBytes,
   stillAdmitted,
@@ -239,7 +239,7 @@ void ap2Provider;
 const ingressLimit: number = MAX_INPUT_BYTES;
 const ingressPairs: readonly SigningPair[] = SIGNING_PAIRS;
 const ingressPlaceholder: string = PLACEHOLDER_SIGNATURE_VALUE;
-const ingressRecord: Result<SigningInput> = recordSigningBytes({}, "Listing", () => false);
+const ingressRecord: Result<SigningInput> = signingBytesFor({}, "Listing", () => false);
 const ingressCaptureOptions: CaptureOptions = { maxBytes: ingressLimit };
 const ingressCaptured: Result<Captured> = capture(new Uint8Array([123, 125]), ingressCaptureOptions);
 const ingressJobId: Result<string> = checkJobId("job-1");

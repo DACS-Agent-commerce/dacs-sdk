@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { aggregateCompositeVerification } from "../../../src/agent/compositeVerification.js";
 import {
-  checkedBy, recordRefusal, resultKind, resultRule, type Checked, type DirectedResult, type ResultKind,
+  checkedBy, refusalFor, resultKind, resultRule, type Checked, type DirectedResult, type ResultKind,
 } from "../../../src/agent/directedVet/contract.js";
 import type { BundleRequirement, CompositeVerificationRecord } from "../../../src/artifacts/types.js";
 import { contentHash } from "../../../src/canonical/index.js";
@@ -233,7 +233,7 @@ export function reference(run: Run, records: Records, wrong: string | null = nul
     return (good || loneBadSignature) && fits && (record.jobId === session.job || is("job-not-compared"));
   };
   const fault = (record: VetRecord, direction: Direction): Why | null => {
-    const word = recordRefusal(record, evaluations[direction]);
+    const word = refusalFor(record, evaluations[direction]);
     if (
       word !== null &&
       !(word === "record-other-requirement" && is("requirement-not-compared")) &&

@@ -34,7 +34,7 @@ import { partyVetCompositeAddress } from "../partyVetPlan.js";
 import {
   checkedBy,
   readDirectedPair,
-  recordRefusal,
+  refusalFor,
   resultRule,
   type Checked,
   type DirectedPair,
@@ -276,7 +276,7 @@ function decideFetched(
   if (first === undefined) {
     return { for: evaluation, state: "unavailable" };
   }
-  const mismatch = recordRefusal(first.record as unknown as Readonly<CompositeVerificationRecord>, evaluation);
+  const mismatch = refusalFor(first.record as unknown as Readonly<CompositeVerificationRecord>, evaluation);
   if (mismatch !== null) {
     return { for: evaluation, state: "refused", why: mismatch };
   }
