@@ -260,12 +260,21 @@ async function runEntries(fs, directory, id, label, limit) {
   catch (cause) { throw historyMismatch(id, `unreadable ${label} directory`, cause); }
 }
 
+function emptyFolder(path, missing) {
+  return refusal("result_binding_mismatch", `Cannot verify jobId for ${path} (${missing}). ` +
+    "Remove this empty folder only when no qualification command or producer is running and the attempt stopped before its first file here.");
+}
+
 async function readDecisions(fs, root, purchase, run) {
   const directory = join(root, run.id);
   const names = await runEntries(fs, directory, run.id, "approvals/" + run.id, APPROVAL_DECISION_LIMIT);
   if (!names) return;
   purchase.read.add(run.id);
-  if (!names.length) throw approvalMismatch(run.id, "missing decisions in approvals directory");
+  if (!names.length) throw emptyFolder("approvals/" + run.id, "missing decisions in approvals directory");
+  if (names.some(name => name.startsWith(".staging-"))) {
+    throw refusal("result_binding_mismatch", `approvals/${run.id} contains a staging file. ` +
+      "Remove leftover staging files only when no qualification command or producer is running.");
+  }
   if (names.length > APPROVAL_DECISION_LIMIT) throw approvalMismatch(run.id, `too many decisions, limit ${APPROVAL_DECISION_LIMIT}`);
   for (let seq = 1; seq <= names.length; seq++) {
     const file = `decision-${seq}.json`;
@@ -285,7 +294,7 @@ function checkPrevious(previous, kind, runId, record) {
   if (previous.kind !== kind) throw invalid("kind");
   if (previous.id !== kind + ":" + runId) throw invalid("id");
   if (previous.authority !== "production") throw invalid("authority");
-  if (previous.status !== status) throw invalid("status");
+  if (previous.status !== status && !(kind === RUN && previous.status === "passed")) throw invalid("status");
   if (!isPlainObject(previous.bindings)) throw invalid("bindings");
   for (const [field, value] of Object.entries(record.bindings)) {
     if (!Object.hasOwn(previous.bindings, field) || canonicalize(previous.bindings[field]) !== canonicalize(value)) throw invalid(field);
@@ -296,7 +305,7 @@ function checkPrevious(previous, kind, runId, record) {
     if (kind === RUN && previous[field] === null) continue;
     if (previous[field] !== record[field]) throw invalid(field);
   }
-  if (kind === INSTALL) return 0;
+  if (kind === INSTALL) return new Set();
   // Failure before the terminal driver output can leave either or both paid writes unreported.
   const seen = new Set();
   if (!Array.isArray(previous.evidence) || !previous.evidence.every(isPlainObject)) throw invalid("evidence");
@@ -309,7 +318,7 @@ function checkPrevious(previous, kind, runId, record) {
   for (const { name } of record.evidence) {
     if (!seen.has(name) && (kind === PAID_RUN || !PAID_WRITES.includes(name))) throw invalid("missing " + name);
   }
-  return PAID_WRITES.filter(name => seen.has(name)).length;
+  return seen;
 }
 
 async function readRunRecord(fs, directory, id, file) {
@@ -327,6 +336,7 @@ async function readRun(fs, directory, id, earlier, record) {
   if (kinds.length > 1) throw runMismatch(id, "multiple run records, limit 1");
   const kind = kinds[0] ?? INSTALL;
   const file = kind + ".json";
+  if (earlier && !files.length) throw emptyFolder("runs/" + id, "missing run record and " + file);
   if (earlier && !files.includes(file)) throw runMismatch(id, "missing run record and " + file);
   let previous;
   for (const entry of files) {
@@ -341,6 +351,9 @@ async function readRun(fs, directory, id, earlier, record) {
     }
     if (!Array.isArray(candidate.evidence) || !candidate.evidence.every(isPlainObject)) throw runMismatch(id, entry + " evidence");
     const write = candidate.evidence.find(item => PAID_WRITES.includes(item.name));
+    if (write && entry === RUN + ".json" && candidate.status === "passed" && runStamp(id) > runStamp(record.id.slice(RUN.length + 1))) {
+      throw refusal("result_binding_mismatch", `runs/${id} reports ${write.name} in a later pass, so select the latest passing run for this purchase.`);
+    }
     if (write) throw runMismatch(id, entry + " unexpected " + write.name);
   }
   return { kind, previous };
@@ -362,12 +375,9 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     const writes = checkPrevious(previous, kind, name, record);
     await readDecisions(fs, root, purchase, { id: name, earlier });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw approvalMismatch(name, "agreement-create jobId");
-    // A fee readback or the passing run can supply the first pair of paid writes.
-    if (!writes) continue;
-    if (writes !== PAID_WRITES.length) throw runMismatch(name, "incomplete paid writes");
     const approved = run => run && (run.id === name || run.earlier < earlier);
-    if (!approved(purchase.payment)) throw approvalMismatch(name, "missing earlier payment decision");
-    if (!approved(purchase.creation)) throw approvalMismatch(name, "missing earlier agreement-create decision");
+    if (writes.has("paid-write-payment") && !approved(purchase.payment)) throw approvalMismatch(name, "missing earlier payment decision");
+    if (writes.has("paid-write-agreement-create") && !approved(purchase.creation)) throw approvalMismatch(name, "missing earlier agreement-create decision");
   }
 }
 

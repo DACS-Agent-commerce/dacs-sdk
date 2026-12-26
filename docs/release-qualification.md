@@ -6,7 +6,9 @@ the qualification scripts write.
 ## The evidence directory
 
 - Use a separate evidence directory for each release candidate and each purchase. Keep the same
-  directory for every attempt at that purchase, including readbacks.
+  directory for every attempt at that purchase, including readbacks. If more than one attempt passed,
+  select the latest passing run by its UTC timestamp. Keep the earlier passes and their approvals.
+  Runs in the same second cannot establish which came first.
 - The scripts create `index/` and `manifests/` inside it. `index/` holds one small file per result id. It
   records which content hash that id was qualified with.
 - Never edit a result or an index entry in place. A result whose content changed under an existing id is
@@ -41,7 +43,8 @@ other tests may be skipped. An exit code of 0 alone never passes a run.
 
 Before freezing the checkout, set two top-level fields in `scripts/release-policy.json`. Set `seller` to the exact
 `seller` identifier in the signed Listing and `sellerOrigin` to the canonical HTTPS origin without a trailing slash,
-path, query or fragment. Each field is limited to 256 characters. The producer and release admission compare both
+path, query or fragment. Each field is limited to 256 characters. The two-process command checks for both
+fields before installing the candidate or asking for approval. The producer and release admission compare both
 values and the SHA-256 of the committed `scripts/qualification-client-driver.mjs` with the two-process result.
 
 Run `npm run build` first: the scripts read the core package's built output. Run every command from the
@@ -266,11 +269,14 @@ node scripts/node-qualification-record.mjs --evidence-directory <absolute-dir> -
 ## Leftover staging files
 
 A command that dies can leave `.staging-<id>-<n>` files in `index/`, `manifests/`, `graphs/plugin-<name>/`,
-`test-runs/`, `runs/<run-id>/`, or in the evidence directory itself, where the node record command stages
-`node-record.json`. The scripts never read,
-link or remove a staging file that another run created, because it may belong to a producer that is still
-running. Remove leftover `.staging-*` files by hand, and only when no producer or qualification command is
-running.
+`test-runs/`, `runs/<run-id>/`, `approvals/<run-id>/`, or in the evidence directory itself, where the node record command stages
+`node-record.json`. A staging file among the numbered decisions stops manifest production. Wait until no
+producer or qualification command is running, then remove only leftover `.staging-*` files by hand.
+
+An interrupted attempt may leave an empty `runs/<run-id>/` or `approvals/<run-id>/` folder. Once all commands
+have stopped, confirm the attempt ended before publishing its first file in that folder. Check for hidden
+entries and use `rmdir` only on the confirmed empty folder. Keep every decision, install and result record.
+An empty folder alone tells you nothing about whether a write happened.
 
 ## The fixture run
 
@@ -340,9 +346,10 @@ What the fixture run does not show:
   A failed run may have null fields. If the run stopped before writing a result, keep its
   `empty-directory-install.json` with the matching run ID and frozen bindings. A refusal with a reason counts
   as no approval in an earlier run. A refusal in the passing run stops production.
-- An earlier attempt can report neither paid write, even after payment approval or a complete readback.
-  A fee readback can report both writes first. The passing run must report both digests. A partial pair
-  or a differing digest is refused. The records contain no store path or count of requests.
+- An interrupted attempt can report neither paid write, either one or both. Each reported write needs
+  its own approval in that attempt or a strictly earlier one. A fee readback can report both writes first.
+  The selected pass and any paid-fee-unreadable record must include both digests. Every reported digest
+  must match the selected pass. The records contain no store path or count of requests.
 - Only the passing run and strictly earlier timestamped runs can supply decisions. The producer checks
   up to 257 entries under `approvals/` and refuses any other populated folder by name. The runner creates
   a run's approvals folder on the first request, so a run without requests can have no folder.

@@ -123,6 +123,13 @@ test("policy permits optional seller fields and checks the seller and HTTPS orig
   }
 });
 
+const firstDecision = "approvals/run-1 decision-1\\.json";
+const creationErrors = {
+  refused: "decision or reason",
+  "wrong digest": "invalid request or decision metadata",
+  "other action": "agreement-create request or jobId",
+};
+
 for (const problem of ["absent", "refused", "other run", "two approvals", "wrong digest", "other action"]) {
   test(`the producer requires one accepted agreement-create decision for this run (${problem})`, async () => {
     const { approve, refuse } = await setup(), approval = decision("job-1");
@@ -134,7 +141,10 @@ for (const problem of ["absent", "refused", "other run", "two approvals", "wrong
       approval.requestSha256 = sha256Hex(canonicalize(approval.request));
     }
     if (problem !== "absent") approve(problem === "other run" ? "run-2" : "run-1", approval);
-    await refuse("jobId");
+    if (Object.hasOwn(creationErrors, problem)) {
+      approve("run-1", requestDecision("payment", 2));
+      await refuse(firstDecision + " " + creationErrors[problem]);
+    } else await refuse("jobId");
   });
 }
 
@@ -306,11 +316,11 @@ test("a client timeout without writes can follow a fee readback", async () => {
   assert.equal((await produce()).outcome, "created");
 });
 
-test("a signature cannot complete a partial paid readback", async () => {
-  const { log, stage, refuse } = await history("pay", "wait again", "pass");
+test("a signed readback can report one previously approved write", async () => {
+  const { log, stage, produce } = await history("pay", "wait again", "pass");
   log(1, "sign");
   stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
-  await refuse(runId(1) + ".*incomplete paid writes");
+  assert.equal((await produce()).outcome, "created");
 });
 
 test("a passing run needs both paid writes even without a runs directory", async () => {
@@ -320,11 +330,29 @@ test("a passing run needs both paid writes even without a runs directory", async
   await refuse(runId(0) + ".*paid-write-payment");
 });
 
-test("a readback after payment approval must report both writes together", async () => {
-  const { stage, refuse } = await history("unresolved payment", "unresolved again", "pass");
+test("a readback after payment approval can report creation alone", async () => {
+  const { stage, produce } = await history("unresolved payment", "unresolved again", "pass");
   stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
-  await refuse("jobId");
+  assert.equal((await produce()).outcome, "created");
 });
+
+for (const [write, approval, otherApproval] of [[paid[0], "create", "payment"], [paid[1], "payment", "create"]]) {
+  test(`an earlier ${write.name} needs only its own approval by that attempt`, async () => {
+    const { log, stage, produce } = await retrySet(1);
+    stage(0, "waiting", previous => { previous.evidence.push(write); });
+    log(0, approval);
+    log(1, otherApproval);
+    assert.equal((await produce()).outcome, "created");
+  });
+
+  test(`a later approval cannot authorize an earlier ${write.name}`, async () => {
+    const { log, stage, refuse } = await retrySet(1);
+    stage(0, "waiting", previous => { previous.evidence.push(write); });
+    log(0, otherApproval);
+    log(1, approval);
+    await refuse("approvals/" + runId(0) + " missing earlier " + write.name.slice("paid-write-".length) + " decision");
+  });
+}
 
 test("a passing readback needs the payment digest for an unresolved payment", async () => {
   const { set, record, refuse } = await history("unresolved payment", "unresolved again", "pass");
@@ -405,23 +433,31 @@ for (const field of ["sourceCommit", "archives", "graphs", "pluginRevisions", "n
   });
 }
 
-for (const [field, value] of [["decision", "refuse"], ["reason", "operator_declined"], ["method", "sign"], ["artifactKind", "Listing"], ["seq", 2]]) {
+for (const [field, value, reason] of [
+  ["decision", "refuse", " decision or reason"],
+  ["reason", "operator_declined", " decision or reason"],
+  ["method", "sign", " sendTransaction request"],
+  ["artifactKind", "Listing", " agreement-create request or jobId"],
+  ["seq", 2, "\\) does not match"],
+]) {
   test(`an accepted Agreement requires the logged ${field}`, async () => {
-    const { write, refuse } = await setup();
+    const { write, approve, refuse } = await setup();
     const entry = decision("job-1");
     if (field === "method") entry.request.method = value;
     else if (field === "artifactKind") entry.request.content.artifactKind = value;
     else entry[field] = value;
     entry.requestSha256 = sha256Hex(canonicalize(entry.request));
     write("approvals/run-1/decision-1.json", entry);
-    await refuse("jobId");
+    approve("run-1", requestDecision("payment", 2));
+    await refuse(firstDecision + reason);
   });
 }
 
 test("decisions require canonical bytes", async () => {
-  const { set, refuse } = await setup();
+  const { set, approve, refuse } = await setup();
   set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"), Buffer.concat([bytes(decision("job-1")), Buffer.from("\n")]));
-  await refuse("jobId");
+  approve("run-1", requestDecision("payment", 2));
+  await refuse(firstDecision + "\\) does not match");
 });
 
 for (const [field, value] of [["authority", "fixture"], ["id", unreadable + ":" + runId(2)], ["status", "failed"]]) {
@@ -640,6 +676,22 @@ test("a run with no record identifies the required install file", async () => {
   await set.fs.unlink(join(set.evidenceDirectory, "runs", runId(0), install + ".json"));
   await refuse(runId(0) + ".*empty-directory-install.json");
 });
+
+test("a staging file in the approvals folder identifies the run and the cleanup step", async () => {
+  const { set, refuse } = await history("pay", "pass");
+  set.writeFile(join(set.evidenceDirectory, "approvals", runId(0), ".staging-run-1"), Buffer.from("partial"));
+  await refuse("approvals/" + runId(0) + ".*Remove leftover staging files only when no qualification command or producer is running");
+});
+
+for (const folder of ["runs", "approvals"]) {
+  test(`an empty ${folder} folder identifies the interrupted attempt and when removal is safe`, async () => {
+    const { set, refuse } = await history("stop before requests", "wait", "finish");
+    const directory = join(set.evidenceDirectory, folder, runId(0));
+    if (folder === "runs") await set.fs.unlink(join(directory, install + ".json"));
+    else await set.fs.mkdir(directory);
+    await refuse(folder + "/" + runId(0) + ".*Remove this empty folder only when no qualification command or producer is running");
+  });
+}
 
 test("a missing numbered decision identifies its run and file", async () => {
   const { set, refuse } = await history("pay", "pass");

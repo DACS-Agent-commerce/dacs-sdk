@@ -1112,6 +1112,8 @@ async function twoProcessSetup(t, checkout = false) {
     archivePorts.loadPolicy = loadPolicy;
     provenance.source.lockfileSha256 = sha256Hex(await readFile(join(REPOSITORY, "package-lock.json")));
   }
+  const readPolicy = archivePorts.loadPolicy;
+  archivePorts.loadPolicy = async root => ({ ...await readPolicy(root), seller: listing.seller, sellerOrigin });
   const model = createEvidenceFsModel(), set = await frozenSet({ model });
   // Make both consumer locks and both plugin locks refer to the archives actually packed.
   set.writeFile(PROVENANCE, Buffer.from(JSON.stringify(provenance)));
@@ -1198,6 +1200,29 @@ async function checkRecordRoundTrip(setup, record, required) {
     delete copy[key];
     assert.throws(() => validate(copy), key);
   }
+}
+
+for (const missing of ["seller", "sellerOrigin"]) {
+  test(`two-process requires ${missing} in the frozen policy before requesting approval or starting a purchase`, async t => {
+    const { afterStep, calls, closed, context, options, ports, run } = await twoProcessSetup(t);
+    afterStep.load = candidate => {
+      const policy = { ...candidate.policy };
+      delete policy[missing];
+      return { ...candidate, policy };
+    };
+    options["approval-source"] = "manual";
+    context.stderr = capture();
+    ports.readOperatorLine = assert.fail;
+    ports.driverStart = assert.fail;
+    await assert.rejects(run(), {
+      code: "policy_invalid",
+      message: "Set seller and sellerOrigin in scripts/release-policy.json before freezing the checkout.",
+    });
+    assert.deepEqual(calls.map(call => call.name), ["load"]);
+    assert.deepEqual(context.stderr.chunks, []);
+    assert.deepEqual(closed, ["channel", 7]);
+    assert.equal(existsSync(options.evidence), false);
+  });
 }
 
 test("a node record whose commit or qualified operations differ from the fresh observation stops the run before any purchase starts", async t => {
