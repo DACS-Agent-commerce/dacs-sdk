@@ -21,10 +21,11 @@ const STAGE_LIMITS = Object.freeze({
 // including quoted field names. The route still admits the JSON and verifies every proof.
 function requestFields(bytes) {
   const text = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('utf8');
-  const tokens = /"((?:[^"\\]|\\.)*)"([ \t\r\n]*:)?|[{}[\],]/g;
+  const tokens = /"((?:[^"\\]|\\.)*)"([ \t\r\n]*:)?|[{}[\],]|"/g;
   const stack = [], fields = Object.create(null);
   let key = null, name = null;
   for (const [token, string, colon] of text.matchAll(tokens)) {
+    if (token === '"') return null;
     if (colon) {
       key = string;
       if (stack.length === 1 && (key === 'claim' || key === 'capability')) name = key;

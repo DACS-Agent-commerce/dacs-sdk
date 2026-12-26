@@ -262,3 +262,17 @@ test('one indexed lookup precedes admission and an unavailable lookup uses the g
   first.end();
   assert.equal(places.take(null), null);
 });
+
+test('the first unmatched quote ends the scan of a 64 KiB body', (t) => {
+  const bytes = Buffer.from('\\"'.repeat(32 * 1024));
+  const tokens = [], matchAll = String.prototype.matchAll;
+  t.mock.method(String.prototype, 'matchAll', function* (pattern) {
+    for (const match of matchAll.call(this, pattern)) {
+      tokens.push(match[0]);
+      yield match;
+    }
+  });
+  const { open } = lookup(t);
+  assert.equal(open()(bytes, paths.commands), null);
+  assert.deepEqual(tokens, ['"']);
+});
