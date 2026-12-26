@@ -14,6 +14,7 @@ const { openDurableWalletJournal } = await import('../../../dacs-client/src/wall
 const { createPurchaseCapacity } = await import('../../src/dacs/seller-purchase-capacity.mjs');
 const { createSellerTransportStore, sellerStoreInternals } = await import('../../src/dacs/seller-transport-auth.mjs');
 const { buyer } = await import('./protocol-fixture.mjs');
+const { bindCommitmentWindow } = await import('../../src/devnet-demo/commitment-window.mjs');
 
 const PIN = Object.freeze({ listingId: 'TEST-room-listing', version: 1, contentHash: 'c'.repeat(64) });
 const callOf = (row) => row.body?.params?.[0];
@@ -38,7 +39,13 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
   setJournalLimits(current);
   t.after(() => setJournalLimits());
   const signatures = await spyTransactionSignatures(t.mock), records = new Map();
-  const world = await roomWorld(t, options);
+  const world = await roomWorld(t, options), { finalize } = world;
+  // As the host does at each start: every order's commitment is sent only for its own Agreement (jobRecords).
+  world.finalize = async (...args) => {
+    const finalized = await finalize(...args);
+    bindCommitmentWindow(finalized.session.artifactJournal, () => ({ agreementHash: 'a'.repeat(64), agreement: { terms: { deadline: T0 + 86_400_000 } } }), () => T0);
+    return finalized;
+  };
   await world.finalize();
   const directory = join(world.directory, 'transport');
   mkdirSync(directory, { mode: 0o700 });

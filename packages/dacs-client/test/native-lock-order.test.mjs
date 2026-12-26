@@ -51,7 +51,9 @@ test('a real child killed at broadcast-started, and separately after recovery co
     assert.equal(crashed.signal, 'SIGKILL');
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
     const left = journal.inspectLocks();
-    assert.deepEqual(left.map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [world.reservationKey, 'exited']]);
+    // The commitment's own send lock is taken around the request, so the killed process left it too.
+    const sendKey = `devnet/commitment-send/${leased.hash}`;
+    assert.deepEqual(left.map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [world.reservationKey, 'exited'], [sendKey, 'exited']]);
     const lane = await journal.get(world.laneKey);
     assert.equal(lane.stage, 'broadcast-started');
     assert.equal(lane.hash, leased.hash);
@@ -93,7 +95,7 @@ function countingLanes(journal, events) {
     const id = JSON.stringify([operation.getStore() ?? null, key]);
     if (held.get(id) > 0) reacquired.push(id);
     held.set(id, (held.get(id) ?? 0) + 1);
-    events.push({ op: operation.getStore(), kind: 'lane', key });
+    events.push({ op: operation.getStore(), kind: key.startsWith('devnet/commitment-send/') ? 'send' : 'lane', key });
     return Promise.resolve().then(work).finally(() => held.set(id, held.get(id) - 1));
   };
   return { reacquired, get: (key) => journal.get(key), put: (key, value) => journal.put(key, value), entries: () => journal.entries(),
@@ -154,7 +156,7 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   assert.deepEqual(recovery.other, { disposition: 'pending', hash: recovery.retained.hash, noResend: true, reason: 'sent_again' });
   assert.deepEqual(recovery.c.world.sent.broadcasts, [recovery.retained.hash], 'the one broadcast is the resend');
   assert.deepEqual(recovery.lanes.reacquired, []);
-  assert.deepEqual(recovery.events.filter((e) => e.op === 'recovery').map((e) => e.kind), ['fence', 'lane']);
+  assert.deepEqual(recovery.events.filter((e) => e.op === 'recovery').map((e) => e.kind), ['fence', 'lane', 'send', 'send']);
   assert.deepEqual(recovery.c.calls, { confirmTx: 3, broadcastTx: 1 }, 'recovery confirmed, and its resend waited for the lease to end');
   const duringBroadcast = await boundedOverlap(t, { name: 'recovery', arrival: 'broadcast' });
   assert.equal(duringBroadcast.leasedOutcome, 'accepted');

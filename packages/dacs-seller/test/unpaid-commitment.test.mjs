@@ -7,15 +7,17 @@ import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslab
 import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
-import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { agreementTerms, deliverableAddress } from '../src/dacs/purchase-protocol.mjs';
-import { watchUnpaidCommitments } from '../src/devnet-demo/unpaid-commitment.mjs';
-import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
-import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
+
+// Loaded after the worlds, whose purchase switch the product must see.
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
+const { agreementTerms, deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
+const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 
 const HOUR = 3_600_000, MARK = 200;
 const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');

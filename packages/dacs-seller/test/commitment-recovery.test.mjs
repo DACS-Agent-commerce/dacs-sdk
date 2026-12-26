@@ -8,6 +8,7 @@ import {agentSigning}from'./helpers/agent-signing.mjs';
 import {finalizedCommitmentReader} from './helpers/finalized-commitment-reader.mjs';
 import {anchorFixture}from'./helpers/anchor-isolated-fixture.mjs';
 import {releaseUsedNumbers}from'./helpers/transport-tries.mjs';
+import {INACTIVE_FORK_NETWORK_INFO}from'./helpers/network-info.mjs';
 import {readbackFixture}from'./helpers/sr2-readback-fixture.mjs';
 import {seller,buyer,JOB,NOW}from'./helpers/protocol-fixture.mjs';
 import {localAnchor,signAnchorWrite}from'./helpers/local-anchor-fixture.mjs';
@@ -119,6 +120,10 @@ test('a retry that signed no commitment CREATE cannot publish after the Listing 
 // another write of the seller took the nonce (the real publisher, over the injected source).
 const refusedCommitment=async (t,early=false)=>{
  const publisher=await anchorFixture({now:()=>NOW,signRpc:async()=> 'TEST rpc authentication'}),f=await commitmentFixture(t,{early,publisher:publisher.open()}),{agent,agreement}=await f.prepare(),resends=[];
+ // As the host does at a start: the publisher knows the deadline of the job's Agreement, and the node names its signature domain.
+ bindCommitmentWindow(publisher.journal,()=>({agreementHash:core.contentHash(agreement),agreement}),f.config.now);
+ const {readRpc}=publisher.source;
+ publisher.source.readRpc=async(path,body,...rest)=>body?.params?.[0]?.message==='getNetworkInfo'?{result:200,response:INACTIVE_FORK_NETWORK_INFO,require_reply:false,extra:null}:readRpc(path,body,...rest);
  const signCreate=request=>{const signed=structuredClone(request.transaction);signed.hash=core.sha256Hex(JSON.stringify(signed.content));signed.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(signed.hash)).toString('hex')};return signed;};
  publisher.source.observeBinding=async()=>publisher.source.transportBinding;
  publisher.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);};
@@ -385,7 +390,6 @@ for (const early of [false, true]) for (const proof of ['used by another write',
     if (proof === 'unknown') publisher.controls.nonce = 1;
     const { deadline } = agreement.terms;
     f.advance(deadline - NOW - 59_999);
-    bindCommitmentWindow(publisher.journal, () => ({ agreementHash: core.contentHash(agreement), agreement }), f.config.now);
     const agent = await f.open();
     const retry = early ? agent.commitOnSignature(earlyInput(agreement)) : agent.commit({ jobId: JOB });
     await assert.rejects(retry, { code: dead ? 'agreement_deadline_passed' : 'commitment_failed' });

@@ -23,6 +23,7 @@ const { isBoundedCallTimeout } = await import('../src/dacs/bounded-call.mjs');
 const { createSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
 const { REPLY_LIMIT_CODE, SELLER_PROFILE, sessionAdmissionConfig, sessionAdmissionProblem } = await import('../src/dacs/session-admission.mjs');
 const { markerWorld } = await import('./helpers/revocation-marker-world.mjs');
+const { bindCommitmentWindow } = await import('../src/devnet-demo/commitment-window.mjs');
 const { sellerRecordsPurchaseResolver } = await import('../src/devnet-demo/seller-purchase-source.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../src/devnet-demo/operator-approval.mjs');
 const { artifactAuthority, confirmationFor, deliveredHashFor, requestFor, sourceBinding } = await import('./helpers/d5-policy-fixtures.mjs');
@@ -261,6 +262,8 @@ async function commitmentWorld(t) {
   const jobId = fx.agreement.jobId, logicalAddress = `dacs3:commit:${jobId}`;
   const world = await finalizedPort(t, { buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (job) => (job === jobId ? buyer.address : null) }) });
   const { claim, signBytes } = world.signer;
+  // As the host does at a start: the commitment is sent only for the order's own Agreement.
+  bindCommitmentWindow(world.session.artifactJournal, (job) => (job === jobId ? unpaidSession({ commitment: undefined }) : null), () => NOW);
   const record = await signComponentArtifact({ finalityCommitmentVersion: '1', jobId, agreementHash: AGREEMENT_HASH, listingRef: { ...LISTING_PIN }, parties: [buyer.claim, claim],
     pattern: 'fixed-price', createdAt: T0 }, FINALITY_COMMITMENT_SEPARATOR, { signer: claim, algorithm: 'ed25519', sign: signBytes });
   const published = await world.port.artifactAnchor.publish({ logicalAddress, artifact: record, artifactKind: 'FinalityCommitmentRecord', authorize: () => true, operationClass: 'job-create', currentAuthorization: () => true });

@@ -4,12 +4,14 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
-import { readHeldWrite } from '../src/cli/held-write-report.mjs';
-import { commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
-import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
-import { deliverableAddress } from '../src/dacs/purchase-protocol.mjs';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
+
+// Loaded after the worlds, whose purchase switch the product must see.
+const { readHeldWrite } = await import('../src/cli/held-write-report.mjs');
+const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
+const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
 for (const restart of [false, true]) {
   test(`one seller completes another order after the commitment window proof${restart ? ' across a restart' : ''}`, { timeout: 300_000 }, async (t) => {
@@ -84,7 +86,7 @@ for (const outcome of ['delivery', 'restart', 'late']) {
     try {
       assert.equal((await r.commit(first, { resume: true })).body.error, 'operation_uncertain');
       assert.equal(await r.eligibility(first), 'earlier-possible');
-      const { deadline } = r.world.driver.state(first).agreement.terms;
+      const { deadline } = r.job(first).agreement.terms;
       r.clock.advance(deadline - 60_000 - r.clock.now());
       r.node.room10 = true;
       const closing = r.node.head;

@@ -186,8 +186,8 @@ async function assertUnchanged(anchor, request, action, admitted, hold) {
 }
 
 const changed = (cause) => refuse('approval_request_changed', 'the retained CREATE, its approval or its checks changed while the operator answered; nothing was sent', {}, cause);
-// The refusals admittedState throws for the state it reads.
-const GUARD_REFUSALS = new Set(['not_resumable', 'rejected', 'invalid', 'indeterminate', 'explicit_resume_mismatch', 'approval_bytes_mismatch', 'deployment_unqualified', 'resume_not_eligible', 'not-authorized']);
+// The refusals admittedState throws for the state it reads, one for a retained session that is no longer the verified one included.
+const GUARD_REFUSALS = new Set(['not_resumable', 'rejected', 'invalid', 'indeterminate', 'explicit_resume_mismatch', 'approval_bytes_mismatch', 'deployment_unqualified', 'resume_not_eligible', 'not-authorized', 'seller_state_unverified']);
 // Qualification refusals for an evidence read that did not answer: the node's state is unknown, not changed.
 const QUALIFICATION_READ_FAILURES = new Set(['node_build_unavailable', 'node_build_timeout']);
 // The refusal for each detail of an ask that ended undecided.

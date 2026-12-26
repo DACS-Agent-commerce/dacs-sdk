@@ -689,9 +689,11 @@ export async function startSellerHost(options) {
     finishOpenPayments();
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
-      sweeping ??= Promise.resolve().then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
-        .then(() => admission.sweep({ startup: false })).catch(() => {})
-        .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
+      sweeping ??= (async () => {
+        try { capacity.releaseTerminalAllocations(keepPaidJobOpen); } catch { /* the next tick tries again */ }
+        try { await admission.sweep({ startup: false }); } catch { /* the next tick tries again */ }
+        await custody?.sessions.sweep();
+      })().catch(() => {}).finally(() => { sweeping = null; });
       // Local cleanup runs on every tick, including while a chain read is pending.
       // An order that this pass proved ended gives its units back, and newly proven retirements go through the ordinary capacity check.
       checking ??= Promise.all([sweeping, checkCommitments().then(() => {
