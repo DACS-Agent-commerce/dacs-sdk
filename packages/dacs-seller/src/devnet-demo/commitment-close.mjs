@@ -67,8 +67,9 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       });
     }
     requireOwnership();
-    const { input, inputHash, commitmentClose, ...evidence } = row;
-    await journal.put(key, { stage: 'expired', input, inputHash, commitmentClose, expiredCommitment: evidence });
+    const { input, inputHash, transaction, supersedes, commitmentClose, ...evidence } = row;
+    await journal.put(key, { stage: 'expired', input, inputHash, transaction, ...(supersedes ? { supersedes } : {}), commitmentClose,
+      expiredCommitment: { ...evidence, hash, signedTransaction: tx } });
   }
 
   // Also called with the publication locks already held by an explicit resume.

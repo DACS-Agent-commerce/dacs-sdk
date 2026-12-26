@@ -41,7 +41,7 @@ import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dac
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
-import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
+import { artifactRowSuppression, blockingSourceRows, expiredCommitment, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
 import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
@@ -140,6 +140,7 @@ function publicationSnapshot(sourceRows,walletRows) {
     return !addresses.has(address)&&(!row||unsigned)?'unsigned':'signed';
   };
   const live=rows=>rows.filter(([,row])=>{
+    if(row?.stage==='expired'&&expiredCommitment(row)) return false;
     const address=row?.transaction?.content?.data?.[1]?.metadata?.logicalAddress;
     return row?.signedTransaction || row?.hash || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
   });

@@ -259,6 +259,23 @@ test('a read without a host window leaves a pending commitment with readback', a
   await assert.rejects(recovery.resendIfEligible(hash, tx, pending, { resend: true }), { code: 'not-authorized' });
 });
 
+test('an expired replacement keeps the transaction and the hash it supersedes', async () => {
+  const s = shop(), { key, hash, tx } = s.first;
+  const supersedes = { hash: sha256Hex('prior'), transaction: { content: { nonce: 0 } } };
+  const row = s.artifacts.get(key);
+  row.supersedes = supersedes;
+  for (const record of s.source.values()) if (record.operationId === key) record.operationId = 'demo/replacement/' + supersedes.hash;
+  const sweep = s.open();
+  await sweep();
+  s.node.head = 116;
+  await sweep();
+  const expired = s.artifacts.get(key);
+  assert.equal(expired.stage, 'expired');
+  assert.equal(expired.commitmentClose.hash, hash);
+  assert.deepEqual(expired.supersedes, supersedes);
+  assert.deepEqual(expired.transaction.content, tx.content);
+});
+
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
   const s = shop(5, true), sweep = s.open();
   await sweep();
