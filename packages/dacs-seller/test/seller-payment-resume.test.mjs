@@ -772,6 +772,38 @@ test('a commit error after sending is saved leaves the CREATE readback only, and
   assert.equal(u.marker(uInput.logicalAddress).disposition, 'withheld');
 });
 
+test('an approval or authorization refusal during a stop writes withheld', async (t) => {
+  for (const code of ['user_rejected', 'wallet_not_authorized', 'approval_required', 'approval_refused']) {
+    const w = approvingWallet(t), input = w.input(), stop = new AbortController();
+    const journal = w.open({
+      approvalSignal: stop.signal,
+      approveSendAhead: async () => {
+        stop.abort();
+        throw Object.assign(new Error(`TEST ${code}`), { code });
+      },
+    });
+    t.after(() => journal.close());
+    await assert.rejects(delegated(journal, input), { code: 'operator_closing', cause: { code } });
+    assert.equal(w.marker(input.logicalAddress).disposition, 'withheld');
+    assert.equal(journal.withheldMarkerOf(input), 'withheld');
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  }
+  const w = approvingWallet(t), input = w.input(), stop = new AbortController();
+  const journal = w.open({
+    approvalSignal: stop.signal,
+    approveSendAhead: async () => {
+      const leaf = Object.assign(new Error('TEST user_rejected'), { code: 'user_rejected' });
+      const inner = Object.assign(new Error('TEST inner stop', { cause: leaf }), { code: 'operator_closing' });
+      stop.abort(inner);
+      throw inner;
+    },
+  });
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'operator_closing' });
+  assert.equal(w.marker(input.logicalAddress).disposition, 'withheld');
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
 test('delegated submit and resume only read back a live CREATE without its marker', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
