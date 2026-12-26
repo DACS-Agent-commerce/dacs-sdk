@@ -28,7 +28,7 @@ them only from the reviewed, pinned TP-1 testnet composition. It is not
 qualified for mainnet. The standalone host preserves job ownership and refuses
 new jobs before admission at `maxJobs` (default 10,000) with `peer_job_capacity` (503) unless a job can safely retire.
 An ended order keeps its place until the seller can prove delivery or prove that it was unpaid and can no longer be paid.
-A committed order can keep a place indefinitely, even if the buyer never pays. The operator can raise `maxJobs` to admit more orders.
+A committed order keeps its place until then. The operator can raise `maxJobs` to admit more orders.
 Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
 host's own reading of abandoned purchases (described below) supplies.
