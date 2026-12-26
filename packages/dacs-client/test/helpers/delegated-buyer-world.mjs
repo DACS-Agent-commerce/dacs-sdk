@@ -348,10 +348,12 @@ function sendWallet(t, holder, approval, sourceBinding) {
  * `paidHost` is spread into the paid host world's options (`{ commitOnSignature: true }` composes its host with commitment on
  * signature). `configure(dacsProtocol)` is called once with the composed `dacsProtocol`, and its result is the one both protocols get
  * at every open, restarts included. `sessionLifetimeMs` (default `SESSION_LIFETIME_MS`) is how long after the buyer's clock the
- * expiry policy puts each begin scope's expiry.
+ * expiry policy puts each begin scope's expiry. `connectionWaitFactor` lets the real connection wait that many times the client's
+ * deadline, at most five minutes, for tests about something else than that deadline: the real seller needs about 1.5 s of work for a
+ * proposal, which took 11 to 46 s on a busy machine. `deadlines(route)` holds the client's own values either way.
  */
 export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', operatorContext, paid = false, fixtureReceipts = paid, sendControl, chainReadTimeoutMs, paidHost = {},
-  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false } = {}) {
+  configure = (composed) => composed, makeService = (options, factory) => factory(options), sessionLifetimeMs = SESSION_LIFETIME_MS, ownClocks = false, connectionWaitFactor = 1 } = {}) {
   if (sendControl && !paid) throw new TypeError('TEST the send control needs the paid world');
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
@@ -420,7 +422,7 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
   const connector = { send(options) {
     const route = routeOf(options);
     deadlines.push({ route, deadlineMs: options.deadlineMs });
-    return pinned.send({ ...options, beforeTransmit() {
+    return pinned.send({ ...options, deadlineMs: Math.min(options.deadlineMs * connectionWaitFactor, 300_000), beforeTransmit() {
       control.entered++;
       control.beforeTransmit?.(route);
       options.beforeTransmit();

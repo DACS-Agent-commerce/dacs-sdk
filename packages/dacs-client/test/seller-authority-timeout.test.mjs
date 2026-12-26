@@ -45,7 +45,7 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       queueMicrotask(() => { t.mock.timers.tick(10_000); t.mock.timers.reset(); });
       return new Promise(() => {});
     } } });
-  const b = await delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: windowMs,
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, sessionLifetimeMs: windowMs,
     paidHost: { capabilities, deadlineSecAfterCommit: 3_600, nativeOptions: { startAt: Math.ceil(Date.now() / 1000) * 1000 } } });
   const purchase = b.purchase;
   b.purchase = (options) => {

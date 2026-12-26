@@ -44,7 +44,7 @@ const recheckAt = (b, p, ms, route = COMMITMENTS) => {
 
 /** A planned purchase whose Agreement the seller cannot find while the first commitment command runs, so that its own answer is undecided. */
 async function undecidedCommitment(t, options = {}) {
-  const b = await delegatedBuyerWorld(t, { paid: true, ...options }), { p, signature } = await plannedPaidPurchase(b), { agreementReads } = b.native;
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, ...options }), { p, signature } = await plannedPaidPurchase(b), { agreementReads } = b.native;
   agreementReads.hide = (address) => address === fixedPriceAgreementLogicalAddress(p.jobId) && b.commandSends(COMMITMENTS).length > 0 && b.relayed(COMMITMENTS).length === 0;
   await p.call('agreementSubmit', signature);
   agreementReads.hide = null;
@@ -129,7 +129,7 @@ test('a lost answer after an undecided one is asked for again at once, and a sen
 });
 
 test('a payment with an undecided answer is asked about again only after the gap, and nothing is signed, written or paid twice', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8 }), p = await approvedPaidPurchase(b);
   // An unsigned answer in any other form holds nothing back: each recheck asks at once.
   const others = [[{ error: 'seller_stopped', message: 'TEST' }], [undefined, 500], [{ error: 'operation_uncertain', message: 'TEST', result: {} }], [{ error: 'operation_uncertain', message: 1 }]];
   b.changeNext(PAYMENTS, unsigned(...others[0]));
@@ -154,7 +154,7 @@ test('a payment with an undecided answer is asked about again only after the gap
 
 test('a payment whose undecided answer came right before the end of the session is asked about at once after that end', async (t) => {
   const startAt = Math.floor(Date.now() / 1000) * 1000;
-  const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
   const end = sellerSessionEnd(protocolOf(b, p));
   b.advanceBoth(end - 2_000 - b.now());
   b.changeNext(PAYMENTS, unsigned());
@@ -170,7 +170,7 @@ test('a payment whose undecided answer came right before the end of the session 
 });
 
 test('an unsigned payment answer leaves delivery open and only signed state supplies the resume pointer', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, sendControl: true }), p = await approvedPaidPurchase(b);
   b.approval.script.push('refuse');
   const signatures = b.signatures();
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
@@ -209,7 +209,7 @@ test('an unsigned payment answer leaves delivery open and only signed state supp
 const allEffects = (b, p) => ({ ...effectsOf(b, p), identities: b.native.retain().admission.made });
 /** A purchase paid and delivered in a new world, which `prepare(b)` may change before the buyer's first step. */
 async function deliveredPurchase(t, prepare = () => {}) {
-  const b = await delegatedBuyerWorld(t, { paid: true });
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8 });
   prepare(b);
   const p = await approvedPaidPurchase(b);
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
@@ -237,7 +237,7 @@ test('a context command with an undecided answer goes out again after the gap wi
 const CONTEXT_STEP_MS = SELLER_REQUEST_POLICY[CONTEXT].timeoutMs;
 /** A purchase whose next buyer step is the Agreement context; `ask()` makes that step and resolves with the code it rejects with. */
 async function contextStep(t) {
-  const b = await delegatedBuyerWorld(t, { paid: true }), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8 }), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
   const begin = await p.call('agreementBeginRequest', { address: b.address });
   await p.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(begin.message) });
   const identity = await p.call('agreementIdentity', { address: b.address });
