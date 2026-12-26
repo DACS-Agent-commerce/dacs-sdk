@@ -22,6 +22,7 @@ import { createBuyerDirectedVet, directedVetMark, directedVetRows, DIRECTED_VET_
 import { PURCHASE_ADMISSION } from '../src/dacs/purchase-admission-state.mjs';
 import { PURCHASE_STATE_SCHEMA } from '../src/purchase-state-schema.mjs';
 import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 
 const AGENT = 'did:demos:agent:', JOB = '01K0000000000000000000000A', NONCE = 'c1'.repeat(32);
 const NOTHING_ASKED = { requirementVersion: '1', required: [] };
@@ -71,7 +72,7 @@ function purchaseOpen(db, jobId) {
   if (row?.status !== 'agreement_pending') throw new OperationError('invalid_state', 'the purchase is not open');
 }
 function admitted(db, jobId) {
-  if (!db.isTransaction) throw new Error('the own list was read outside a transaction');
+  if (!inTransaction(db)) throw new Error('the own list was read outside a transaction');
   const word = db.prepare('SELECT answer FROM test_own_list WHERE job_id = ?').get(jobId)?.answer ?? 'ADMISSION-MISSING';
   if (word === 'listed') return;
   if (word === 'broken') db.prepare('SELECT answer FROM test_table_that_is_gone').get();
