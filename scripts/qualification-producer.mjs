@@ -238,11 +238,7 @@ function checkDecision(entry, purchase, run) {
       !/^(0|[1-9][0-9]*)$/.test(content.feeCeilingOs)) throw invalid("sendTransaction request");
   if (kind === "payment") {
     if (content.action !== "native DEM transfer") throw invalid("payment action");
-    // Each complete pair has already been compared with the passing result.
-    const previous = purchase.payment;
-    if (previous && (previous.id === run.id || !previous.complete || !run.complete)) {
-      throw invalid(`multiple payment approvals without matching digests, previous in ${previous.id}`);
-    }
+    if (purchase.payment) throw invalid(`multiple payment approvals, previous in ${purchase.payment.id}`);
     purchase.payment = run;
     return;
   }
@@ -340,12 +336,11 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     if (!earlier || earlier >= stamp) continue;
     const { kind, previous } = await readPrevious(fs, join(runs, name), name);
     const writes = checkPrevious(previous, kind, name, record);
-    const complete = writes === PAID_WRITES.length;
-    const logged = await readDecisions(fs, root, purchase, { id: name, earlier, complete });
+    const logged = await readDecisions(fs, root, purchase, { id: name, earlier });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw historyMismatch(name, "agreement-create jobId");
     // A fee readback or the passing run can supply the first pair of paid writes.
     if (!writes) continue;
-    if (!complete) throw historyMismatch(name, "incomplete paid writes");
+    if (writes !== PAID_WRITES.length) throw historyMismatch(name, "incomplete paid writes");
     if (!logged && (!purchase.payment || purchase.payment.earlier >= earlier)) throw historyMismatch(name, "missing earlier payment decision");
   }
 }
@@ -356,8 +351,7 @@ async function approvedJob(fs, evidenceDirectory, record) {
   if (!runId) throw mismatch("jobId");
   if (!await directoryExists(fs, root)) throw historyMismatch(runId, "missing approvals directory");
   await earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase);
-  const complete = PAID_WRITES.every(name => record.evidence.some(item => item.name === name));
-  await readDecisions(fs, root, purchase, { id: runId, complete });
+  await readDecisions(fs, root, purchase, { id: runId });
   if (purchase.jobId === undefined) throw historyMismatch(runId, "missing agreement-create decision");
   return purchase.jobId;
 }

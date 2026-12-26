@@ -465,13 +465,18 @@ for (const [first, second, result] of [
 ]) {
   test(`repeated payment approvals require matching reported digests (${first}, ${second}, ${result})`, async () => {
     const steps = second === "finish" ? [first, second] : [first, second, "pass"];
-    const { log, stage, produce, refuse } = await history(...steps);
+    const { log, stage, refuse } = await history(...steps);
     if (second !== "finish") log(1, "payment");
     if (result === "different") stage(1, "unreadable", previous => { previous.evidence.at(-1).sha256 = sha256Hex("other"); });
-    if (result === "match") assert.equal((await produce()).outcome, "created");
-    else await refuse(runId(1) + ".*payment");
+    await refuse(runId(1) + ".*payment");
   });
 }
+
+test("the passing run refuses a second payment approval with equal digests", async () => {
+  const { log, refuse } = await history("pay", "pass");
+  log(1, "payment");
+  await refuse(runId(1) + ".*multiple payment approvals.*" + runId(0));
+});
 
 test("one report cannot establish equal digests for two approvals in a single run", async () => {
   const { approve, refuse } = await history("pay", "pass");
