@@ -296,7 +296,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request, expected)
       || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
     const result = verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
-    if (late && answer.status === 429) attempt.undecided?.();
+    if (late && answer.status === 429) sent.attempt.undecided?.();
     const finishSuspended = suspendedFinish(route, sent);
     return Object.freeze({ ...result, finish: (mode) => (mode === undefined ? result.finish() : finishSuspended(mode)) });
   }
