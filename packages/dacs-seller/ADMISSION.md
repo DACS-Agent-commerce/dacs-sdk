@@ -115,9 +115,10 @@ repeat work.
 Policy defaults are
 six writes per job, 24 writes and 1,200 DEM per hour, and 50 DEM per write. The 50 DEM
 is a ceiling on one write's whole debit, not the debit a write is expected to cost.
-A context start holds two writes at that ceiling, so each start holds 100 DEM and
-twelve starts fill the hour. Unresolved
-writes count beyond the hour until completed. Configuration may lower or raise
+A context start holds two writes at that ceiling, or 100 DEM. The default policy
+reserves three writes and 150 DEM for paid orders, so ten starts fit in an hour.
+A Vet that uses a held slot counts once against the full hourly limits.
+Unresolved writes count beyond the hour until completed. Configuration may lower or raise
 the PR-defined configurable limits; it cannot disable their validation.
 
 Every context request, a retry of an accepted presentation included, needs a canonical body scope job matching the authenticated envelope before hashing, journal access or admission. context-route-wire.test.mjs covers a payload job that is not canonical and a scope job that is not canonical, missing or another job's; d5-challenge-retention.test.mjs T21 and d5-limits-before-effects.test.mjs cover malformed job ids before any store, policy, Vet or readback call.

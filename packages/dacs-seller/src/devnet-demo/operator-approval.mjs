@@ -309,7 +309,8 @@ function contextLedgerLine(row,rows,malformed,lineNumber){
 // of its job's held writes instead of adding a new one.
 function contextHoldRows(ledger,converting=null){
   const vet=(row,jobId)=>row.decision==='approved'&&row.policy&&row.outcome!=='released'&&row.jobId===jobId&&row.artifactKind==='CompositeVerificationRecord';
-  let taken=converting?.artifactKind!=='CompositeVerificationRecord';
+  const vetJob=converting?.artifactKind==='CompositeVerificationRecord'?converting.jobId:null;
+  let converted=false;
   const holds=ledger.filter(row=>row.contextHold).map(hold=>({hold,remaining:hold.writes,end:hold.released?hold.releasedLine??Infinity:Infinity}));
   const writes=ledger.filter(row=>!row.contextHold&&Number.isSafeInteger(row.originLine)).sort((a,b)=>a.originLine-b.originLine);
   // One write consumes one slot across all holds, including holds retained
@@ -321,20 +322,20 @@ function contextHoldRows(ledger,converting=null){
     }
     if(chosen)chosen.remaining--;
   }
-  const rows=[];
+  const rows=[...ledger];
   for(const{hold,remaining}of holds.filter(slot=>!slot.hold.released)){
     let open=remaining;
-    if(!taken&&converting.jobId===hold.jobId&&open>0){open-=1;taken=true;}
+    if(!converted&&vetJob===hold.jobId&&open>0){open-=1;converted=true;}
     for(let index=0;index<open;index++)rows.push({decision:'approved',policy:true,outcome:null,jobId:hold.jobId,totalOs:hold.totalOs,contextSlot:hold.contextHold});
   }
-  return rows;
+  return {rows,converted};
 }
 // The rows the policy limits count: `ledger` (parsed) plus each open context
 // hold's unconverted writes. budgetRefusal, context admission and the operator
 // health report all count these, so they cannot drift. Exported read-only for
 // the health report.
 export function withContextHolds(ledger,converting=null){
-  return [...ledger,...contextHoldRows(ledger,converting)];
+  return contextHoldRows(ledger,converting).rows;
 }
 
 // The policy approvals both hourly limits hold at `at`: an approval without a
@@ -354,7 +355,8 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   const{rows:ledger,attempts}=snapshot;
   // A released attempt counts towards neither limit, nor does the operator's answer to a retained waiver, the manual
   // line that names its refusal (its write is the retained sign line, counted by its own outcome).
-  const live=withContextHolds(ledger,converting).filter(row=>row.decision==='approved'&&row.outcome!=='released'&&attempts.get(row.attemptId)?.outcome!=='released'&&!row.retainedAnswer);
+  const {rows,converted}=contextHoldRows(ledger,converting);
+  const live=rows.filter(row=>row.decision==='approved'&&row.outcome!=='released'&&attempts.get(row.attemptId)?.outcome!=='released'&&!row.retainedAnswer);
   // An attempt (its hold, manual line and reservation) is one write for the
   // job. Older lines: a held reservation and the manual line for the same
   // bytes are one write.
@@ -363,9 +365,10 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   if(waived!=='job-write-limit'&&jobRows.filter(row=>!row.attemptId).length+new Set(jobRows.map(row=>row.attemptId).filter(Boolean)).size+writes>SELLER_POLICY_MAX_WRITES)return 'job-write-limit';
   // Old approvals lack completion proof and remain held, as do unknown outcomes.
   const recent=heldPolicyBudget(live,at);
-  const beforePayment=converting===null||paymentPhase(converting.artifactKind)==='before';
-  const reserveWrites=beforePayment&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?AFTER_PAYMENT_RESERVE_WRITES:0;
-  const reserveOs=beforePayment&&BigInt(limits.maxTotalOsPerHour)>=BigInt(limits.maxWriteTotalOs)*BigInt(SELLER_POLICY_MAX_WRITES)
+  // A Vet replacing a counted slot uses the full limits, including its actual debit.
+  const reserve=!converted&&(converting===null||paymentPhase(converting.artifactKind)==='before');
+  const reserveWrites=reserve&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?AFTER_PAYMENT_RESERVE_WRITES:0;
+  const reserveOs=reserve&&BigInt(limits.maxTotalOsPerHour)>=BigInt(limits.maxWriteTotalOs)*BigInt(SELLER_POLICY_MAX_WRITES)
     ?BigInt(limits.maxWriteTotalOs)*BigInt(AFTER_PAYMENT_RESERVE_WRITES):0n;
   if(waived!=='hourly-write-limit'&&recent.writes+writes>limits.maxWritesPerHour-reserveWrites)return 'hourly-write-limit';
   if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(limits.maxTotalOsPerHour)-reserveOs)return 'hourly-dem-limit';

@@ -71,6 +71,42 @@ test('ten unrelated starts leave room for one paid order\'s payment evidence, De
   assert.equal((await heldAfterRestart(evidencePath)).writes, 23, 'total stays within 24 writes');
 });
 
+test('a Vet uses its held slot after paid writes take the reserved room', async (t) => {
+  const evidencePath = await ledgerPath(t), job = jobNumber(0);
+  const settings = { evidencePath, now: () => T0, sellerApproval: { mode: 'policy' } };
+  const admission = createSellerContextAdmission(settings);
+  for (let index = 0; index < 9; index++) assert.equal(await startOf(admission, index), null);
+  let paid = false;
+  const purchase = (jobId) => jobId !== job ? null : { ...paidJob(), jobId, ...(!paid && { paymentObserved: false, paymentTxRef: null, prePaymentOpen: true }) };
+  const approver = (limits) => {
+    const policy = createExactOperatorApproval({ ...settings, maxTotalOs: '50000000000', sellerApproval: { mode: 'policy', ...limits }, policy: policyInputs(purchase) });
+    t.after(() => policy.stop());
+    return composeSellerApproval({ mode: 'policy', policy, manual: (request) => request.content.artifactKind === 'CompositeVerificationRecord' });
+  };
+  const approve = approver();
+  const spend = async (request) => {
+    assert.equal(await approve(request), true);
+    assert.equal(await approve.confirm(confirmationFor(request)), true);
+    await approve.settle(request, 'spent');
+  };
+  const write = (artifactKind, nonce, phase) => requestFor({ artifactKind, job, nonce, phase, rpcFeeDem: '47' });
+  await spend(write('FinalityCommitmentRecord', 1));
+  paid = true;
+  await spend(write('SettlementEvidence', 2, 'pay-dem'));
+  await spend(write('Deliverable', 3));
+  await spend(write('SettlementEvidence', 4, 'deliver-storage-program'));
+  const counted = { writes: 22, totalOs: 1100n * DEM };
+  assert.deepEqual(await heldAfterRestart(evidencePath), counted);
+  const vet = (index) => requestFor({ artifactKind: 'CompositeVerificationRecord', job: jobNumber(index), nonce: 5 + index, rpcFeeDem: '47' });
+  const waits = (detail) => ({ code: 'operator_closing', detail });
+  await spend(vet(1));
+  assert.deepEqual(await heldAfterRestart(evidencePath), counted);
+  await assert.rejects(approver({ maxWritesPerHour: 21 })(vet(2)), waits('hourly-write-limit'));
+  await assert.rejects(approver({ maxTotalOsPerHour: '1099999999999' })(vet(2)), waits('hourly-dem-limit'));
+  await assert.rejects(approve(vet(9)), waits('hourly-write-limit'));
+  assert.equal(await startOf(admission, 9), 'hourly-write-limit');
+});
+
 test('ADMISSION.md states the 50 DEM and 1,200 DEM defaults', async () => {
   const text = await readFile(new URL('../ADMISSION.md', import.meta.url), 'utf8');
   const dem = (os) => (BigInt(os) / DEM).toLocaleString('en-US');
