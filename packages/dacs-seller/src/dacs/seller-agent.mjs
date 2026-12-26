@@ -1373,7 +1373,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ? { agreement: candidate, ref: fixtureRef(agreementAddress, session.agreementHash), native: null }
       : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection);
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
-    // A fresh publication needs time for both the signature and its inclusion. Reads and retained sends have no clock gate.
+    // A fresh publication needs time for signing and inclusion. The wallet checks retained sends. Passive reads remain available.
     let commitmentRefusal = null;
     const assertSigningWindow = () => {
       if (agreement.terms.deadline - now() <= COMMITMENT_RECORD_MARGIN_MS) {
