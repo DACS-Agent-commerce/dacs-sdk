@@ -1,0 +1,89 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, mkdirSync, rmdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fork } from 'node:child_process';
+import { once } from 'node:events';
+import { bindCommitmentWindow, commitmentKey, commitmentWindow, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
+
+const artifact = { jobId: 'order', agreementHash: 'agreement' };
+const logicalAddress = 'dacs3:commit:order';
+const create = { data: artifact, metadata: { logicalAddress, artifactKind: 'FinalityCommitmentRecord', artifactBinding: { writer: 'seller' } } };
+const content = { network: 'testnet', chainIdentity: 'chain', data: ['storageProgram', create] };
+const row = { input: { logicalAddress, artifact } };
+const history = { read: async () => [{ state: 'signed', bytes: Buffer.from(JSON.stringify({ content })).toString('base64'), passId: 'p2' }] };
+const record = { state: 'dispatch-started', kind: 'create', passId: 'p2' };
+const session = () => ({ agreementHash: artifact.agreementHash, agreement: { terms: { deadline: 100_000 } } });
+
+function sender(artifacts, now) {
+  const starts = [];
+  bindCommitmentWindow(artifacts, session, now);
+  const gate = guardCommitmentPasses({ appendUnderLock: async (lane, key, value) => starts.push(value.state) }, artifacts, history);
+  const dispatch = (state, beforeSend = () => {}) => gate.run(async () => {
+    await gate.journal.appendUnderLock('lane', 'key', { ...record, state });
+    beforeSend();
+    gate.check();
+    return 'sent';
+  });
+  return { dispatch, starts };
+}
+
+if (process.argv[2] === 'sender') {
+  const path = process.argv[3];
+  const { dispatch, starts } = sender({ get: async (key) => JSON.parse(readFileSync(join(path, key.split('/').at(-1)))) }, () => 39_999);
+  const proceed = once(process, 'message');
+  process.send('ready');
+  await proceed;
+  mkdirSync(join(path, 'wallet.lock'));
+  try {
+    await assert.rejects(dispatch('dispatch-started'), { code: 'agreement_deadline_passed' });
+    process.send(starts);
+  } finally { rmdirSync(join(path, 'wallet.lock')); process.disconnect(); }
+} else {
+  test('the commitment ask and send use the same one millisecond boundary', async () => {
+    const artifacts = { get: async () => row };
+    let now = 39_999;
+    const { dispatch, starts } = sender(artifacts, () => now);
+    const window = commitmentWindow(artifacts, artifact);
+    assert.equal(window.remaining(), 1);
+    assert.equal(await dispatch('dispatch-started'), 'sent');
+    for (now of [40_000, 40_001]) {
+      assert.throws(window.check, { code: 'agreement_deadline_passed' });
+      for (const stage of ['confirm', 'dispatch', 'recovery-confirm', 'recovery-dispatch']) {
+        await assert.rejects(dispatch(stage + '-started'), { code: 'agreement_deadline_passed' });
+      }
+    }
+    assert.deepEqual(starts, ['dispatch-started']);
+    now = 39_999;
+    await assert.rejects(dispatch('recovery-dispatch-started', () => { now += 1; }), { code: 'agreement_deadline_passed' });
+  });
+
+  test('a close under the wallet lock fences a paused sender in another process', async (t) => {
+    const path = mkdtempSync(join(tmpdir(), 'commitment-'));
+    t.after(() => rmSync(path, { recursive: true, force: true }));
+    const entry = join(path, commitmentKey(content).split('/').at(-1));
+    writeFileSync(entry, JSON.stringify(row));
+    const child = fork(new URL(import.meta.url), ['sender', path], { execArgv: [] });
+    const done = once(child, 'exit');
+    t.after(async () => { if (child.exitCode === null) child.kill(); await done; });
+    const message = () => Promise.race([once(child, 'message').then(([value]) => value), done.then(() => assert.fail('sender ended before its reply'))]);
+    assert.equal(await message(), 'ready');
+    mkdirSync(join(path, 'wallet.lock'));
+    writeFileSync(entry, JSON.stringify({ ...row, commitmentClose: { hash: 'retained' } }));
+    rmdirSync(join(path, 'wallet.lock'));
+    const result = message();
+    child.send('resume');
+    assert.deepEqual(await result, []);
+    assert.deepEqual(await done, [0, null]);
+  });
+
+  test('a missing intent, unreadable store or different Agreement authorizes no dispatch', async () => {
+    for (const get of [async () => null, async () => { throw new Error('unreadable'); }, async () => ({ input: { logicalAddress } })]) {
+      const { dispatch, starts } = sender({ get }, () => 1);
+      await assert.rejects(dispatch('dispatch-started'));
+      assert.deepEqual(starts, []);
+    }
+    assert.throws(() => commitmentWindow({}, artifact).check(), { code: 'not-authorized' });
+  });
+}
