@@ -889,18 +889,12 @@ the agent has no reader for that answer; an answer that names no form refuses
 with `substrate_unavailable`. The setting is
 not stored, so start one data directory with the same value every time.
 
-General requests, public status checks included, share 120 requests a minute and eight at once by default (`maxRequestsPerWindow`,
-`rateWindowMs`, `maxConcurrent`). A delegated host gives each purchase its own allowance beside them:
+The HTTP handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
+Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
 
-| Purchase stage | Requests per minute | At once |
-| --- | ---: | ---: |
-| Started, during bootstrap and identity | 10 | 2 |
-| Open or signed, with a current capability | 60 | 3 |
-| Signed, after the capability or delegation has expired | 12 | 2 |
-| Payment recorded, after that expiry, also while its report still runs | 12 | 2 |
-
-The allowances refill evenly over the window. A signed or paid order can still be asked about and delivered while the general places
-are taken. The seller reads its own records for each request, also after a restart. Put the host behind a front end with a per-client limiter.
+On a delegated host, each recognized purchase has its own request allowance. With a signed or paid order,
+a buyer can still report a payment, ask about the order and retrieve its delivery after approval expires.
+The seller checks the purchase and the request, including after a restart.
 
 ## Listener modes
 
@@ -928,7 +922,7 @@ letter case, and with `:443` added when the authority names no port). A missing,
 repeated `content-type`, `content-encoding` or peer header is answered 400 `duplicate_header` before the body is read.
 A reverse proxy must therefore pass the public `Host` through.
 
-In `tls` mode the host has no per-client limiter, and only the limits described above apply. Put a proxy with a per-client limiter in front of the host (proxy mode) for a public deployment.
+In `tls` mode the host has no per-client limiter. For a public deployment, use a front end with a per-client limiter.
 
 ## Readiness
 
@@ -1027,9 +1021,8 @@ answer `application/json` with `cache-control: no-store`, and refuse another met
 - `/status`: 200 `{ ready, causes, listingPin, discovery }`, where `discovery` is the kept document's
   `{ issuedAt, expiresAt }`, or `null` before one is signed.
 
-The health bodies stay under 1 KiB and name no job, buyer, path, key or count. Every public route counts against the
-general limit (120 requests a minute, eight at once), so a monitor should probe no more than once every 10 s. A local probe
-must send the public `Host`, or it is answered 421.
+The health bodies stay under 1 KiB and name no job, buyer, path, key or count. A monitor needs no more than one
+probe every 10 s. A local probe must send the public `Host`, or it is answered 421.
 
 ## What the host does and does not do
 
