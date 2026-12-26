@@ -460,7 +460,7 @@ const changedApproval = () => new OperationError('approval_scope_changed', 'this
 export function approvalRenewalOf(protocol, operation, challengeId) {
   const reader = flightReaders.get(protocol);
   if (reader) return reader.approvalRenewal(operation, challengeId);
-  if (operation.terms.protocol?.sellerTransport?.delegation) throw changedApproval();
+  if (operation.status === 'awaiting_approval' && operation.terms.protocol?.sellerTransport?.delegation) throw changedApproval();
   return null;
 }
 /** What the purchase service's own buyer cancel passes to `cancelNativePayment`; only with it is a payment ever closed. Package-internal. */

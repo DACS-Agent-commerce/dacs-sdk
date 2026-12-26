@@ -23,7 +23,7 @@ registerHooks({ resolve: (specifier, context, next) => (context.parentURL === da
 const { retainedLaneWorld, transferContent, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { compositionWorld, OFFLINE_AGREEMENT_MODE } = await import('./helpers/public-composition-world.mjs');
 const { createLocalPurchaseAccount, createPurchaseChallenges, createSqlitePurchaseStore, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
-const { BLOCKS_PURCHASE, createPurchaseService, purchaseCommitment } = await import('../src/purchases.mjs');
+const { BLOCKS_PURCHASE, PURCHASE_STATUS_HELP, createPurchaseService, purchaseCommitment } = await import('../src/purchases.mjs');
 const { createListingVerifier } = await import('../src/dacs/verification.mjs');
 const { createDemosChainReader } = await import('../src/dacs/chain.mjs');
 
@@ -202,6 +202,29 @@ for (const [name, change] of [['content', { contentHash: 'd'.repeat(64) }], ['pr
     assert.deepEqual([w.sends(), walletBlocked(w)], [0, false]);
   });
 }
+
+test('without the protocol reader, delegated approval checks the purchase status and records expiry', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const wrapped = { ...w.compose({ withStop: false }).protocol };
+  for (const protocol of [null, wrapped]) {
+    const service = w.serviceWith(protocol, { withStop: false });
+    const key = protocol ? 'TEST-wrapped' : 'TEST-absent';
+    const p = await w.seedCommitted(key);
+    w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')) WHERE id = ?`).run(p.operationId);
+    for (const status of Object.keys(PURCHASE_STATUS_HELP)) {
+      w.db.prepare('UPDATE operations SET status = ? WHERE id = ?').run(status, p.operationId);
+      const refusal = status === 'awaiting_approval'
+        ? { code: 'approval_scope_changed', message: 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase' }
+        : { code: 'invalid_state', message: `purchase is ${status}` };
+      await assert.rejects(service.approve(idOf(p)), refusal, `${key} ${status}`);
+      assert.equal(w.operation(p).status, status, key);
+    }
+    w.db.prepare("UPDATE operations SET status = 'awaiting_approval', expires_at = ? WHERE id = ?").run(iso(NOW), p.operationId);
+    await assert.rejects(service.approve(idOf(p)), elapsed, key);
+    assert.equal(w.operation(p).status, 'expired', key);
+  }
+  assert.deepEqual([count(w, 'approvals'), w.sends()], [0, 0]);
+});
 
 test('after restart the service can accept a payment approval once for a purchase without a delegated session', async (t) => {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.seedCommitted('TEST-payment-approval');
