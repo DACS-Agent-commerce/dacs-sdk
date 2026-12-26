@@ -342,7 +342,12 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     try {
       const { seller } = get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId);
       const operationState = target => wireOperationView({ ...target, seller })?.state;
-      return operationState({ jobId, path: PAYMENT }) === 'completed' || provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder });
+      if (operationState({ jobId, path: PAYMENT }) === 'completed') return true;
+      const known = retainsOrder(jobId) === true;
+      // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
+      if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
+        ${admissions() ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = m.job AND a.effect = m.effect)' : ''} LIMIT 1`, jobId)) return false;
+      return provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder: () => known });
     } catch { return false; }
   };
   // The one gate of every reclamation: an ended session alone frees nothing. It keeps a row whose session cannot be read; the

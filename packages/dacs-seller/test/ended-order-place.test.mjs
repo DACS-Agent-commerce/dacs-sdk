@@ -162,3 +162,37 @@ test('the payments route is the one whose answer shows the delivery', async (t) 
   assert.equal(await w.next(), 'new');
   assert.deepEqual(asked, [], `an answered ${PAYMENTS} operation needs no other record`);
 });
+
+async function earlierOrder(t, readers) {
+  const f = await accountingFixture(t, { maxJobs: 1, maxContextRecords: 1, contextSessionState: ({ jobId }) => (jobId === JOB ? 'finalised' : null),
+    retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => false, ...readers });
+  f.db.exec(`CREATE TABLE peer_context_admissions (job TEXT PRIMARY KEY, buyer TEXT NOT NULL, seller TEXT NOT NULL,
+    listing_pin TEXT NOT NULL, scope_hash TEXT NOT NULL, effect TEXT NOT NULL, admitted_at INTEGER NOT NULL)`);
+  const answer = (path) => {
+    const effect = sha256Hex(path);
+    f.db.prepare("INSERT INTO peer_effects VALUES (?, 'earlier', 'complete', 200, '{}')").run(effect);
+    f.db.prepare('INSERT INTO peer_effect_jobs VALUES (?, ?)').run(effect, JOB);
+    return effect;
+  };
+  f.db.prepare('INSERT INTO peer_context_admissions VALUES (?, ?, ?, ?, ?, ?, ?)').run(JOB, BUYER.claim, SELLER.claim, JSON.stringify(PIN), sha256Hex('scope'), answer(CONTEXT), T0);
+  f.setTime(T0 + 2 * HOUR);
+  const cleanup = () => {
+    f.reopen();
+    const store = sellerStoreInternals(f.store());
+    store.transaction(() => store.retireSlotsWithin(f.now()));
+    return f.db.prepare('SELECT job_retired, context_retired FROM kit_slot_retirements WHERE job = ?').get(JOB);
+  };
+  return { answer, cleanup, next: async () => (await f.reserve(await f.admitContext(f.payload({ jobId: JOB2, path: CONTEXT })))).state };
+}
+
+test('an earlier admission with a missing order record keeps both places for any answered purchase step', async (t) => {
+  for (const path of [PROPOSALS, COMMITMENTS, PAYMENTS]) {
+    const w = await earlierOrder(t);
+    w.answer(path);
+    assert.equal(w.cleanup(), undefined, path);
+    await assert.rejects(w.next(), KEPT);
+  }
+  const contextOnly = await earlierOrder(t);
+  assert.deepEqual(contextOnly.cleanup(), { job_retired: 1, context_retired: 1 });
+  assert.equal(await contextOnly.next(), 'new');
+});
