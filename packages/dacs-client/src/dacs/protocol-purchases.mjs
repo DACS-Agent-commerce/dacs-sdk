@@ -904,6 +904,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       const saved = transaction(db, () => {
         const row = reload(), protocol = row.state.protocol, handoffs = protocol.delegatedCommandHandoffs;
         if (!id || protocol.sellerSuspension?.id !== id) throw new StaleProtocolCheck(row);
+        if (!body) hostStop.assert();
         if (mark) return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
         if (!body) return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id });
         const cleared = { ...row, state: { ...row.state, protocol: { ...protocol, sellerSuspension: undefined } } };
@@ -1787,9 +1788,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   // The time a payment needs holds back its approval and its handoff. A payment that was handed out may have been sent, so it is held back
   // only by the end of that approval itself.
-  function requireTimeToPay(operation) {
-    if (operation.status !== 'payment_handoff') return requirePaymentTime(operation, now());
-    if (!operation.terms.protocol?.sellerTransport?.delegation || now() < approvalEnd(operation)) return;
+  function requireTimeToPay(operation, time = now()) {
+    if (operation.status !== 'payment_handoff') return requirePaymentTime(operation, time);
+    if (!operation.terms.protocol?.sellerTransport?.delegation || time < approvalEnd(operation)) return;
     throw new OperationError('session_key_expired', `The seller session has ended, or the wallet's permission for it. T${HANDED_OUT.slice(1)}. Cancelling the purchase ends it only when the wallet's records prove that nothing was sent.`);
   }
   // ---- DACS-1 bootstrap: the wallet delegation, the seller's challenge, then the identity presentation ----
@@ -1822,11 +1823,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!current.state.protocol.sessionDelegation) {
       // A payload another request saved meanwhile is adopted: the host's expiry policy is asked only for one this request can save.
       if (ops.get(current.accountId, current.id)?.state.protocol.sessionDelegation) throw new StaleProtocolCheck(current);
+      assertPurchaseOpen();
       current = save(current, { sessionDelegation: { payload: sessionDelegationPayload(current) } }, { event: 'protocol_seller_session_requested' });
     }
     requireDelegationMargin(current, 'the wallet delegation');
     if (current.state.protocol.delegationMessage === undefined) {
       const delegationMessage = await delegationWalletMessage(current.state.protocol.sessionDelegation.payload);
+      assertPurchaseOpen();
       current = save(current, { delegationMessage }, { event: 'protocol_seller_session_message_saved' });
       requireDelegationMargin(current, 'the wallet delegation');
     }
@@ -1887,6 +1890,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     catch (cause) { throw new OperationError('bad_signature', 'the wallet delegation signature encoding is invalid', undefined, { cause }); }
     const delegation = { payload: saved.payload, signature };
     await withinSellerDeadline(verifySellerSessionDelegation(Buffer.from(JSON.stringify(delegation)), delegationScope(operation)));
+    assertPurchaseOpen();
     // A delegated purchase keeps the challenge scope its begin request saved and sent.
     if (delegated) {
       const { sessionBegin } = operation.state.protocol, snapshot = approvalBaseline(operation.state.protocol);
@@ -2369,6 +2373,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     const bound = boundTermsMismatch(operation, planned.draft);
     if (bound) throw new OperationError('agreement_terms_mismatch', `the derived Agreement differs from the prepared terms (${bound}); nothing was signed`);
+    assertPurchaseOpen();
     const next = save(operation, { stage: 'agreement-signing', buyerBundle, planned: plainJson(planned), ...(context ? { agreementContext: context } : {}) }, { event: 'protocol_agreement_planned', data: { agreementHash: planned.plan.agreementHash } });
     return { operation: next, request: signRequest(next) };
   }
@@ -2535,6 +2540,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       const wallet = current.terms.buyer.wallet;
       if (!verifyDemosSignature({ address: wallet, message: p.planned.agreementMessage, signature: agreementSignature ?? '' })) throw new OperationError('bad_signature', 'the Agreement signature does not verify for the purchase wallet');
+      assertPurchaseOpen();
       current = save(current, { signatures: { agreement: agreementSignature, ...(anchorSignature ? { anchor: anchorSignature } : {}) } }, { event: 'protocol_agreement_signed' });
     }
     requireStage(current, 'agreement-signing', 'agreement-anchored');
@@ -2561,7 +2567,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // identity again writes nothing; another one for this purchase is refused. Throws StaleProtocolCheck when the save loses its race.
   function keepTransportIdentity(operation, identity) {
     const kept = operation.state.protocol.agreementTransportIdentity;
-    if (kept === undefined) return save(operation, { agreementTransportIdentity: plainJson(identity) }, { event: 'protocol_agreement_identity_kept' });
+    if (kept === undefined) {
+      assertPurchaseOpen();
+      return save(operation, { agreementTransportIdentity: plainJson(identity) }, { event: 'protocol_agreement_identity_kept' });
+    }
     if (canonicalize(kept) !== canonicalize(identity)) throw new OperationError('agreement_identity_changed', 'the Agreement exchange named another proposal identity for this purchase; nothing was sent');
     return operation;
   }
@@ -3506,7 +3515,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         assertSellerReceiptReservation(current, fee);
         const record = await nativePayment.readLane(current, key);
         // The last step before the wallet: the approval can end during the reads above.
-        requireTimeToPay(current);
+        assertPurchaseOpen();
+        requireApprovedValues(current);
+        const time = now(), { agreement, sessionBegin } = current.state.protocol, saved = sessionBegin?.approvalSnapshot;
+        requireTimeToPay(current, time);
+        const ends = [approvalEnd(current), agreement.terms?.deadline, agreement.artifact?.terms?.deadline].filter(end => end !== undefined);
+        if (saved) ends.push(saved.originalDeadline, saved.currentDeadline, saved.expiresAt);
+        if (![time, ...ends].every(value => Number.isSafeInteger(value) && value > 0)) throw unreadable();
+        if (time >= Math.min(...ends)) throw new OperationError('payment_window_elapsed', `The payment window has ended. T${HANDED_OUT.slice(1)}.`);
         // Consume before returning the guard. A lost response or an uncertain wallet result never grants another send.
         save(current, { nativePaymentLaneIssued: true }, { event: 'protocol_native_wallet_guard_issued', data: { createHash: record.hash, createNonce: record.nonce } });
         return record;

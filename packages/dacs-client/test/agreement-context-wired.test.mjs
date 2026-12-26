@@ -126,6 +126,22 @@ test('the plan step asks again after a signed unknown context outcome across a r
   assert.equal(world.commandSends(CONTEXT).length, 2);
 });
 
+test('a stop while a context command is in flight keeps its answer for planning without another send', async (t) => {
+  const { world, get, accept, plan } = await resolverWorld(t);
+  const signs = world.signatures();
+  world.changeNext(CONTEXT, (answer) => { world.setStopped(true); return answer; });
+  await accept();
+  const saved = get().state.protocol;
+  assert.ok(entry(saved).answer);
+  assert.ok(saved.contextAcceptance.answer);
+  await assert.rejects(plan(), { code: 'writes_stopped' });
+  assertNothingPlanned(get);
+  world.setStopped(false);
+  assert.ok((await plan()).request);
+  assert.deepEqual(entry(get().state.protocol).answer, entry(saved).answer);
+  assert.deepEqual([world.commandSends(CONTEXT).length, world.signatures() - signs], [1, 0]);
+});
+
 test('a host stop before the context command reaches the caller and sends nothing', async (t) => {
   const { world, get, accept } = await resolverWorld(t);
   const signs = world.signatures();

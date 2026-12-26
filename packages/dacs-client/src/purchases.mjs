@@ -532,6 +532,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const protocolState = (jobId) => ({ ...dacs.state, anchorWrite: buildAnchorWrite({ network: domain.network, from: wallet, nonceFence, jobId }) });
     const createWith = (jobId) => {
       const stored = { ...terms, protocol: { ...dacs.terms, jobId } };
+      assertPurchaseOpen();
       return ops.createIdempotent({
         accountId,
         kind: 'purchase',
@@ -745,7 +746,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       await protocol.recheckCommitment(operation, { reuseVerified: stage === 'pre-approval' });
     } catch (error) {
-      if (admissionRefused(error)) throw error;
+      if (admissionRefused(error) || isHostStopRefusal(error)) throw error;
+      assertPurchaseOpen();
       if (error instanceof OperationError) ops.record(operation.id, 'commitment_recheck_refused', { stage, reason: error.code });
       throw error;
     }
@@ -774,12 +776,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // A payment is handed out once and then only read back: its payload is never returned again, whatever the wallet's nonce says.
   function readbackOnly(operation) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: coordinates.get(operation.id).payloadHash });
     return { operation, payload: null, refused: 'native_payment_already_issued' };
   }
 
   // No payment is handed out now, and the purchase stays approved, so the same step can be asked again.
   function heldHandoff(operation, reason) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_refused', { reason });
     return { operation, payload: null, refused: reason };
   }
@@ -796,6 +800,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
   // Nothing was handed out: the purchase stays as it is. The refusals that only a new purchase gets past have a text for the buyer.
   function refusedToHandOut(operation, { code, message }) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_refused', { reason: code });
     return { operation, payload: null, refused: code, ...(['payment_time_too_short', 'approval_scope_changed'].includes(code) ? { refusal: message } : {}) };
   }
@@ -831,7 +836,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       await protocolGate(operation, 'handoff');
     } catch (error) {
-      if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
+      if (admissionRefused(error) || isHostStopRefusal(error) || !(error instanceof OperationError)) throw error;
       return refusedToHandOut(operation, error);
     }
     // The payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
@@ -860,6 +865,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // are read under this payer's workflow and payment-lane locks, which every
     // cancellation that writes them also holds.
     if (await protocol.nativePaymentTermsCancelled(operation, payload)) {
+      assertPurchaseOpen();
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
@@ -1056,6 +1062,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // the operation (returns the current state instead of throwing).
   function move(operation, toStatus, data) {
     if (operation.status === toStatus) return ops.get(operation.accountId, operation.id);
+    if (toStatus === 'terms_changed') assertPurchaseOpen();
     try {
       return ops.transition(operation.id, operation.status, toStatus, { data });
     } catch (error) {

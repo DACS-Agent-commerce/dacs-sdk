@@ -70,6 +70,20 @@ test('a stop seen when a request starts stores no bytes and counts no attempt, a
   assert.equal(s.fetches.length, 1); assert.equal(s.record(P).attempts, 1);
 });
 
+test('a stop before the resume write keeps the suspension for the same buyer request', async (t) => {
+  const s = await storedWorld(t);
+  let stopped = true;
+  const records = s.records(s.holder, undefined, createHostStop(() => stopped));
+  records.suspend('writes_stopped');
+  const before = s.p.get(), { id } = before.state.protocol.sellerSuspension;
+  assert.throws(() => records.resume(id), isStopRefusal);
+  assert.deepEqual(s.p.get(), before);
+  stopped = false;
+  records.resume(id);
+  assert.equal(s.p.get().state.protocol.sellerSuspension, undefined);
+  assert.equal(s.fetches.length, 0);
+});
+
 test('a stopped delegated purchase reaches the stop guard and sends no command', async (t) => {
   t.mock.restoreAll();
   // The control: the same delegated setup, not stopped, reaches the seller's proposal command.
