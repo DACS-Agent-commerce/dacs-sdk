@@ -61,7 +61,8 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
   const scope = { jobId, buyer: accountId, seller: 'seller', listingPin: {}, contextScopeHash: hash, expiresAt: session };
   const initial = { stage: 'agreement-signing', attempts: [], signatures: { agreement: payload.agreementSignature },
     planned: { plan: { agreementHash: hash }, draft: { terms: { deadline } } },
-    sessionBegin: { scope, approvalSnapshot: { valuesDigest: hash, originalDeadline: approval, currentDeadline: approval } },
+    sessionBegin: { scope, approvalSnapshot: { purchaseId: 'test-purchase', buyer: accountId, bindingDigest: hash, valuesDigest: hash,
+      originalDeadline: approval, currentDeadline: approval, expiresAt: session, signedRev: null, approved: null } },
     sessionCommandCapability: { token: 'test', generation: 1, expiresAt: capability },
     sessionDelegation: { payload: { expiresAt: session }, signature: 'saved-delegation' } };
   const expiresAt = iso(approval);
