@@ -1,6 +1,9 @@
 import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { readHeldWrite } from '../src/cli/held-write-report.mjs';
 import { commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
 import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
@@ -137,3 +140,61 @@ for (const outcome of ['delivery', 'restart', 'late']) {
     } finally { remove(); }
   });
 }
+
+test('the running seller returns the open slots of a lapsed commitment attempt on the tick that proves expiry', async t => {
+  const every = globalThis.setInterval, timers = [];
+  t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+    const timer = every(callback, ms, ...args);
+    if (ms === 60_000) {
+      timers.push(callback);
+      clearInterval(timer);
+    }
+    return timer;
+  });
+  let artifacts;
+  const r = await resumeHostWorld(t, {
+    deadlineSecAfterCommit: 1800,
+    afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
+  });
+  const tick = timers.at(-1), jobId = resumeJob(605);
+  const kept = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
+  const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  t.after(() => db.close());
+  const allocation = () => {
+    const { state, record } = db.prepare('SELECT state, record FROM kit_allocations WHERE jobId = ?').get(jobId);
+    return { state, slots: JSON.parse(record).slots };
+  };
+  const wire = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: PAST_LEASE_MS - 1, clock: r.clock.now });
+  const target = { jobId, seller: r.world.signer.claim, path: paths.commitments };
+  const attempt = inspectWireOperation(wire, target);
+  assert.equal(attempt.state, 'pending');
+  r.clock.advance(3_600_000);
+  assert.ok(attempt.leaseUntil < r.clock.now());
+  const before = allocation();
+  assert.equal(before.state, 'live');
+  assert.equal(before.slots[paths.payments], 'open');
+  r.node.room10 = true;
+  const remove = r.world.addReply(({ body }) => {
+    const call = body?.params?.[0];
+    if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
+    if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
+    return undefined;
+  });
+  try {
+    const key = commitmentKey(kept.content);
+    await tick();
+    const { needed } = (await artifacts.get(key)).commitmentClose;
+    assert.equal(needed, r.node.head + 16);
+    assert.deepEqual(allocation(), before);
+    r.node.head = needed;
+    await tick();
+    assert.equal((await artifacts.get(key)).stage, 'expired');
+    const after = allocation();
+    assert.equal(after.state, 'released');
+    for (const [path, state] of Object.entries(before.slots)) {
+      if (state === 'open') assert.equal(after.slots[path], 'returned');
+    }
+    assert.deepEqual(inspectWireOperation(wire, target), attempt);
+    assert.deepEqual(r.broadcasts(jobId), []);
+  } finally { remove(); }
+});
