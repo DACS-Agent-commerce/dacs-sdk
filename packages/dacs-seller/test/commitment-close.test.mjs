@@ -104,7 +104,7 @@ function shop(stopAt = 0, sent = false) {
     recovery = createRetainedCreateRecovery({ journal: artifactJournal, signRpc: assert.fail, now: () => 40_001, stopped: assert.fail });
     const history = createEffectHistoryReader(transport.journal);
     const withheldReopen = { eligibility: async (scope) => classifyDispatchHistory(await history.readOperation(scope)) };
-    const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); } } };
+    const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); node.afterApproval?.(); } } };
     const session = { transport, artifactJournal, address };
     bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
@@ -478,3 +478,20 @@ test('a change to the commitment during chain readback keeps every reservation',
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
 });
+
+for (const target of ['transfer', 'lane']) for (const stage of ['observed', 'failed']) {
+  test(`retirement preserves a ${target} recorded as ${stage} during approval completion`, async () => {
+    const s = shop(), sweep = s.open();
+    await sweep();
+    s.node.head = 116;
+    const name = target === 'lane' ? lane : s.first.transfer;
+    const current = { ...s.source.get(name), stage };
+    if (stage === 'failed') current.failure = { supersededByHash: sha256Hex('other'), blockNumber: 110 };
+    s.node.afterApproval = () => s.source.set(name, current);
+    await sweep();
+    assert.equal(s.released(), true);
+    assert.deepEqual(s.source.get(name), current);
+    assert.equal(s.artifacts.get(s.first.key).stage, 'issued');
+    assert.equal(s.ended(), undefined);
+  });
+}

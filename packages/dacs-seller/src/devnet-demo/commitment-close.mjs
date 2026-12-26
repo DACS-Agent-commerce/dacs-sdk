@@ -63,14 +63,24 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 
   // The proof is saved before retiring any reservation. Every step is repeatable.
   // Until the last save the original intent still fences nextCreateNonce.
-  async function retire(key, row, { tx, request, wallets }) {
+  async function retire(key, row, { tx, request, wallets, transfer, current: laneRow }) {
     const { hash } = tx;
+    const targets = [[`devnet/native-transfer/${hash}`, transfer], [lane, laneRow]];
+    const read = async ([name, expected]) => {
+      const current = await source.get(name);
+      if (!isDeepStrictEqual(current ?? null, expected ?? null)) invalid();
+      if (current?.hash !== hash) return;
+      if (current.stage === 'observed' || isReleasedRow(current) || !isDeepStrictEqual(current.signedTransaction, tx)) invalid();
+      return current;
+    };
+    for (const target of targets) await read(target);
     requireOwnership();
     await approve.releaseUnsent?.(request, 'never-executed');
-    for (const name of [`devnet/native-transfer/${hash}`, lane]) {
-      const current = await source.get(name);
-      if (current?.hash !== hash) continue;
-      if (!isDeepStrictEqual(current.signedTransaction, tx)) invalid();
+    for (const target of targets) {
+      const [name] = target;
+      const current = await read(target);
+      if (!current) continue;
+      requireOwnership();
       await source.put(name, { stage: 'failed', commitmentClose: row.commitmentClose, expiredCommitment: current });
     }
     for (const [name, wallet] of wallets) {
@@ -79,6 +89,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         await journal.put(name, { stage: 'expired', commitmentClose: row.commitmentClose, expiredCommitment: wallet });
       });
     }
+    if (!isDeepStrictEqual(row, await journal.get(key))) invalid();
     requireOwnership();
     const { input, inputHash, transaction, supersedes, commitmentClose, ...evidence } = row;
     await journal.put(key, { stage: 'expired', input, inputHash, transaction, ...(supersedes ? { supersedes } : {}), commitmentClose,
@@ -112,6 +123,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         return work();
       });
     };
+    if (row.commitmentClose?.proven && !turn) return;
     if (row.commitmentClose?.proven && !kept.observed && !kept.numberUsedBy) {
       const { closingBlock, nonce, head, needed, sent } = row.commitmentClose;
       const reference = tx.content.reference_block;
