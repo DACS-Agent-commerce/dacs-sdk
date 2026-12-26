@@ -429,9 +429,10 @@ export function readBuyerRows(dbPath, jobId, sincePlace) {
     }
 
     requireTable(db, 'identity_challenges');
-    const challengeRows = db
-      .prepare('SELECT state, refusal FROM identity_challenges WHERE job = ? ORDER BY place, rowid')
-      .all(jobId);
+    const byOperation = db.pragma('table_info(identity_challenges)').some(({ name }) => name === 'operation_id');
+    const challengeRows = byOperation
+      ? db.prepare('SELECT state, why AS refusal FROM identity_challenges WHERE operation_id = ? ORDER BY position').all(operation.id)
+      : db.prepare('SELECT state, refusal FROM identity_challenges WHERE job = ? ORDER BY place, rowid').all(jobId);
     const buyerChallenges = challengeRows.map((row) => {
       if (row.state === 'failed') {
         if (!isNonEmptyString(row.refusal)) throw new Error('null or empty refusal on failed identity_challenges row');
