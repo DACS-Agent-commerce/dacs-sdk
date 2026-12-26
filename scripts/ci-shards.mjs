@@ -731,6 +731,7 @@ export const WEIGHTS = {
     "test/client/nonce-slot-cancel.test.ts": 71.3,
     "test/e2e/normativePublicTwoAgent.e2e.test.ts": 25.8,
     "test/integration/funded-run-marker.test.ts": 1.0,
+    "test/integration/node-evidence.test.ts": 35.4,
     "test/negotiate/durableFixedPriceExchange.test.ts": 1.7,
     "test/negotiate/durableRfqLifecycle.test.ts": 2.5,
     "test/negotiate/durableRfqLifecycleStoreFs.test.ts": 1.1,
