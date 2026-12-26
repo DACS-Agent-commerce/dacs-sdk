@@ -28,7 +28,8 @@ them only from the reviewed, pinned TP-1 testnet composition. It is not
 qualified for mainnet. The standalone host preserves job ownership and refuses
 new jobs before admission at `maxJobs` (default 10,000) with `peer_job_capacity` (503) unless a job can safely retire.
 An ended order keeps its place until the seller can prove delivery or prove that it was unpaid and can no longer be paid.
-A committed order keeps its place until then. The operator can raise `maxJobs` to admit more orders.
+Review `maxJobs` together with `maxRecords` (default 10,000) and `maxReservationUnits` (defaults to `maxRecords`).
+Increasing the job limit alone leaves the record and reservation limits unchanged.
 Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
 host's own reading of abandoned purchases (described below) supplies.
@@ -293,15 +294,16 @@ detect downgrade, so older code can open migrated data and ignore required metad
 Rollback requires restoring a coherent pre-upgrade backup.
 
 The host has two separate record limits. `maxRecords` (default 10,000) is the transport store's limit on retained accounting rows, and it also sets the store's challenge and context-record caps. `maxReservationUnits` is the purchase capacity's reservation budget; it defaults to `maxRecords`
-and is set on its own to give the budget a different size. A purchase allocation holds 17 units of that budget for each of the
-context, proposals, commitments and payments routes (68 units, or 85 when
-commitments/signature is enabled), and admission allots one only while the whole
-allotment is free. A successful context completion returns only the context
+and can be set independently. After closure and the retention windows, a committed order with a context, a proposal
+and one commitment route keeps three accounting rows until retirement. Each row uses one unit of the reservation
+budget as well. Count one more for each additional route with a settled charge. Unspent units in open slots also
+count against the budget. A new purchase needs a free job place and 68 free budget units, 17 each for context,
+proposals, commitments and payments. With `commitOnSignature: true`, allow 85 units for the five routes.
+A successful context completion returns only the context
 slot; an aborted start, a failed or non-validated context and a terminal DACS-5
-session return every open slot. Returned units never reduce what has been
-charged, but a charge stops counting against the budget once its request has
-expired and its job has been retired (the job has ended, all its work is finished and its retention windows have
-passed), unless a crash left it still reserving. Charges that no longer count stay in the store,
+session return every open slot. Returning a slot leaves its charges in place. After the request retention window,
+only reservations still in progress and one settled charge per route of each unretired job count.
+Charges that no longer count stay in the store,
 and each admission still scans them; they are never pruned. The host
 composes a reservation coordinator: one
 in-process mutex per operation covers journal inspection, capacity classification,

@@ -1,9 +1,12 @@
 // When an ended order gives up its place: only when it is delivered, or when complete records prove that nothing was paid for it and
 // nothing can still be. Real transport store and wire journal; `records` is what the seller's own records say of the order.
 import test from 'node:test';
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { completeWireEffect } from '@kynesyslabs/dacs/wire';
+import { DEFAULT_SELLER_MAX_JOBS } from '../src/dacs/seller-capacity-defaults.mjs';
+import { createPurchaseCapacity, SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { accountingFixture, BUYER, CONTEXT, JOB, JOB2, PAYMENTS, PIN, PROPOSALS, SELLER, T0 } from './helpers/reservation-accounting-fixture.mjs';
@@ -235,4 +238,33 @@ test('a completed signature step beside a missing order keeps the place until th
   await assert.rejects(w.next(), KEPT);
   known = true;
   assert.equal(await w.next(), 'new');
+});
+
+test('the admission table counts retained routes and the free units for each purchase configuration', async (t) => {
+  const admission = readFileSync(new URL('../ADMISSION.md', import.meta.url), 'utf8');
+  let ended = false;
+  const f = await accountingFixture(t, { leaveCapacityToTest: true, retainsCommitmentWork: () => true,
+    contextSessionState: () => (ended ? 'finalised' : null) });
+  const capacity = (commitOnSignature, maxRecords) => createPurchaseCapacity({ store: f.store(), now: f.now, maxRecords,
+    sessionState: sellerStoreInternals(f.store()).sessionState, commitOnSignature });
+  const initial = capacity(false);
+  assert.deepEqual([DEFAULT_SELLER_MAX_JOBS, sellerStoreInternals(f.store()).limits.maxContextRecords, initial.capacityReport().maxRecords, SLOT_UNITS],
+    [10000, 10000, 10000, 17]);
+  const context = await f.admitContext();
+  sellerStoreInternals(f.store()).transaction(() => initial.allocateWithin(context.payload));
+  for (const step of [context, await f.admit(), await f.admit(f.payload({ path: COMMITMENTS }))]) {
+    completeWireEffect(f.journal, await f.reserve(step), { status: 200, text: '{}' });
+  }
+  ended = true;
+  f.setTime(f.now() + 2 * HOUR);
+  initial.releaseTerminalAllocations();
+  assert.equal(initial.capacityReport().allotted, 0);
+  for (const [enabled, needed] of [[false, 68], [true, 85]]) {
+    for (const free of [needed - 1, needed]) {
+      f.reopen();
+      const { used, allotment, ready } = capacity(enabled, 3 + free).capacityReport();
+      assert.deepEqual([used, allotment, ready], [3, needed, free === needed]);
+      assert.ok(admission.includes(`| \`${enabled}\` | ${used} | ${allotment} |`));
+    }
+  }
 });

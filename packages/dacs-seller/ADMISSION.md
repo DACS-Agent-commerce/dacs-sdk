@@ -45,15 +45,29 @@ body read. Authenticated responses are capped at 512 KiB. Context starts are
 limited to five per buyer and twelve globally per rolling hour; only accepted
 starts count, durably, including after restart. A start exactly one hour old is
 outside that window. New work needs generatedAt within ten minutes inclusive.
-The transport store holds at most 10,000 retained accounting records and, independently, 10,000 jobs. The host supplies
-maxRecords and maxJobs independently. A job counts once across its Agreement row, context admission and accounting
+The host defaults to 10,000 active jobs (`maxJobs`) and 10,000 retained accounting rows (`maxRecords`).
+The reservation budget (`maxReservationUnits`) defaults to `maxRecords`. A job counts once across its Agreement row, context admission and accounting
 reservation hold. Every route reserves through the store's reservation accounting, which applies these counts and the
 per-buyer window. New jobs at the job limit return peer_job_capacity (503) before mutation unless completed work can safely retire.
 The host's durable agent excludes a saved session from this limit only after the transport store records job
 retirement and no transport source still holds its slot. Saved sessions, payment history and retry answers remain
 available after retirement and restart. Without transport retirement proof, a saved session still counts.
 A committed order without a report can occupy a place indefinitely. A payment included before the deadline can
-still be reported after it. An operator can raise `maxJobs` to admit more orders while these places remain occupied.
+still be reported after it. Review all three settings together. Raising `maxJobs` alone leaves both record limits unchanged.
+
+After closure and the retention windows, an order with a context, proposal and one commitment route keeps three
+rows, one per route, until retirement. Each counts against both record limits. Each additional reserved route
+with a settled charge adds one row. Open slots also count against the reservation budget. A new purchase needs
+a job place and 17 free budget units per enabled purchase route.
+
+| `commitOnSignature` | Units kept for the three routes | Free units for a new purchase |
+| --- | ---: | ---: |
+| `false` | 3 | 68 |
+| `true` | 3 | 85 |
+
+The host reports `seller_not_ready` (503) when the allocation cannot fit. A reservation at the store's
+record limit returns `peer_store_capacity` (503).
+
 After retirement removes the active purchase tuple, a completed retry must match the operation binding retained in
 the wire journal. A held job without that completed binding still requires its purchase tuple.
 
