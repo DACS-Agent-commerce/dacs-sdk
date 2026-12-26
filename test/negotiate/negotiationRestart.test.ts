@@ -223,6 +223,21 @@ test("a seller's refused stop ends its talk, whatever step it is killed after", 
   }
 }, PROCESS_TIMEOUT_MS);
 
+test("a draft that was saved before a kill is signed only while the host's rules allow it", async () => {
+  const dir = await folder("draft");
+  const work = { ...sides.buyer, moves: sides.buyer.moves.slice(0, 1), dir, input, now: NOW };
+  // The opening is saved first, and then the draft of the offer of 8.
+  expect(await runNegotiationChild(built, { ...work, stopAfter: 2 })).toEqual({ signal: "SIGKILL" });
+  for (const _again of [1, 2]) {
+    expect((await runNegotiationChild(built, { ...work, moves: [], most: 7.5 })).answer)
+      .toMatchObject({ steps: [], status: "open", drafts: 1, numberGiven: 1, turnCount: 0 });
+  }
+  expect((await runNegotiationChild(built, { ...work, moves: [], most: 8 })).answer)
+    .toMatchObject({ status: "open", drafts: 0, numberGiven: 1, numbers: [1] });
+  expect(await linesOf(dir, "signed")).toHaveLength(1);
+  expect(await linesOf(dir, "sent")).toHaveLength(1);
+}, PROCESS_TIMEOUT_MS);
+
 test.each(["before", "after"])("a buyer interrupted %s saving its signature reaches the time limit", async (when) => {
   const dir = await folder(when);
   const work = { ...sides.buyer, dir, input, now: NOW };

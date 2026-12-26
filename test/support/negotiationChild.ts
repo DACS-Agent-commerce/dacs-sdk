@@ -61,6 +61,8 @@ export interface ChildWork {
   silent?: boolean;
   /** The other side refuses a stop of this side. */
   stopRefused?: boolean;
+  /** The host's price rules now: a message that was saved earlier may name no higher price. */
+  most?: number;
   /** The process kills itself right after this step; the first step is 1. */
   stopAfter?: number;
 }

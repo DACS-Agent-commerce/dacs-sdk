@@ -131,7 +131,11 @@ nothing is opened and the result is `negotiation.not_saved`. The record has
 version 2; a record of another version is refused and stays as it is.
 
 `signChannelMessage` gets the finished message with its hash, the bytes to sign
-and a summary to show. The same checks as for a received message run before it,
+and a summary to show. Its second argument is `{ jobId, resumed }`. `resumed` is
+`true` when `resumeOutbox()` shows a draft that was saved earlier, for example
+before a restart. The price rules may have changed since then, so the signer must
+ask them again and throw if they no longer allow this message. Then nothing is
+signed or sent, and the draft waits until it is asked for again or replaced. The same checks as for a received message run before it,
 and the finished signature counts only if it is right for this side's own key.
 With one turn left, a counter is refused with `negotiation.turn_last`. The record
 holds every accepted message as its exact bytes with its number and hash.

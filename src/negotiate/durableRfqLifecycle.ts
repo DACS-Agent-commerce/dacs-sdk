@@ -239,9 +239,14 @@ export interface DurableRfqLifecycleTransport<TSignature = unknown> {
   ): Promise<RfqLifecycleTransportResult>;
 }
 
-/** Shows and signs one message. The signature counts only if it is right for the author's own key. */
+/**
+ * Shows and signs one message. The signature counts only if it is right for the author's own key.
+ * With `resumed`, `resumeOutbox()` shows a draft that was saved earlier: the signer asks the host's
+ * price rules again and throws if they no longer allow it. Then nothing is signed or sent.
+ */
 export type RfqChannelMessageSigner<TSignature = unknown> = (
   input: Readonly<NegotiationDraft>,
+  context: Readonly<{ jobId: string; resumed: boolean }>,
 ) => Promise<TSignature> | TSignature;
 
 export type DurableRfqLifecycleResult<TSignature = unknown> =
@@ -2051,11 +2056,12 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
    */
   async function signDraft(
     drafted: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+    resumed = false,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
     const draft = buildNegotiationMessage(drafted.draft!);
     let message: RfqMessageBytes<TSignature>;
     try {
-      const signature = await signChannelMessage(draft);
+      const signature = await signChannelMessage(draft, Object.freeze({ jobId: drafted.jobId, resumed }));
       message = Buffer.from(
         attachNegotiationSignature(
           draft.message,
@@ -2672,7 +2678,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       if (record.failure !== undefined) {
         return { status: "rejected", reason: failureReason(record.failure), record };
       }
-      if (record.draft !== undefined) return signDraft(record);
+      if (record.draft !== undefined) return signDraft(record, true);
       const { status } = record.session;
       const { answer, stop } = unconfirmed(record);
       // An ended talk sends nothing more, and a stop makes the message before it needless.

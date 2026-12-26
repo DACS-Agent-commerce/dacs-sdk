@@ -81,7 +81,9 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
       return arrived ? answerTo(packet) : { disposition: "absent" };
     },
   },
-  signChannelMessage({ message, messageHash, signedBytes }) {
+  signChannelMessage({ message, messageHash, signedBytes }, { resumed }) {
+    const price = "price" in message.body ? Number(message.body.price.amount) : 0;
+    if (resumed && price > (work.most ?? Infinity)) throw new Error("above the limit");
     const value = Buffer.from(own.sign(signedBytes)).toString("base64url");
     appendFileSync(file("signed"), `${message.sequence} ${messageHash}\n`);
     step("sign");

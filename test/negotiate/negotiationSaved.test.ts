@@ -194,6 +194,30 @@ describe("a message of this side", () => {
     expect(await ours.record()).toMatchObject({ numberGiven: 2, session: { lastSequence: 2, turnCount: 1 } });
   });
 
+  test("that was saved earlier is signed only after the host's rules are asked again", async () => {
+    const rules = { most: "9" };
+    const asked: unknown[] = [];
+    const { buyer: ours, sent } = await talk();
+    ours.signMessage.mockImplementation((draft, { jobId, resumed }) => {
+      const { price } = draft.message.body as { price: { amount: string } };
+      asked.push([jobId, resumed, price.amount]);
+      if (asked.length === 1) throw new Error("the program stops here");
+      if (resumed && Number(price.amount) > Number(rules.most)) throw new Error("above the limit");
+      return channelSigner(buyer)(draft);
+    });
+    await ours.client.sendOffer(JOB_ID, proposal("9"));
+    const { draft } = await ours.record();
+    rules.most = "8";
+    const restarted = createDurableRfqLifecycleClient(ours.options);
+    expect(await answer(restarted.resumeOutbox(JOB_ID))).toBe("rejected: RFQ channel signing failed");
+    expect(sent.buyer).toHaveLength(0);
+    expect((await ours.record()).draft).toEqual(draft);
+    rules.most = "9";
+    expect(await answer(restarted.resumeOutbox(JOB_ID))).toBe("ready");
+    expect(sent.buyer).toHaveLength(1);
+    expect(asked).toEqual([[JOB_ID, false, "9"], [JOB_ID, true, "9"], [JOB_ID, true, "9"]]);
+  });
+
   test("is not shown again after the end of its time", async () => {
     const { buyer: ours, clock } = await talk();
     ours.signMessage.mockImplementationOnce(() => { throw new Error("not now"); });
