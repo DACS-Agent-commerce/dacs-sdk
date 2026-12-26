@@ -142,8 +142,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-delegated-capabilities.mjs': { effect: {}, pure: ['delegatedCommandRoutes', 'sellerCapabilityStore'] },
   // A session answer is signed only by the read-only role of the wire its caller passes in.
   'src/dacs/seller-session-answer.mjs': { effect: {}, pure: ['completeSessionAnswer', 'signSessionAnswer'] },
-  // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
   'src/dacs/seller-request-places.mjs': { effect: {}, pure: ['createJobLook', 'createRequestPlaces'] },
+  // The session routes write only the session store's rows and sign only through completeSessionAnswer's read-only role.
   'src/dacs/seller-delegated-sessions.mjs': { effect: {}, pure: ['createDelegatedSessionRoutes'] },
   // The command mount is built inside the guarded HTTP handler, from the handler's own wire, agent and routes.
   'src/dacs/seller-delegated-commands.mjs': { effect: {}, pure: ['carryReplayOnly', 'createDelegatedCommands'] },

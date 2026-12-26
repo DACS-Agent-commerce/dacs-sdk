@@ -429,3 +429,53 @@ test('an expired signed order is recognized without a payment reader', (t) => {
   const identify = createJobLook({ db, now: () => MINUTE }, paths);
   assert.deepEqual(identify(raw(command), paths.commands), { jobId, stage: 'ended' });
 });
+
+test('the stored capability job must match all three jobs in the command', (t) => {
+  const { open } = lookup(t);
+  const other = '1'.repeat(26);
+  const bytes = raw({ capability, scope: { jobId: other }, body: { jobId: other }, delegation: { payload: { jobId: other } } });
+  assert.equal(open()(bytes, paths.commands), null);
+});
+
+test('a minted generation no longer identifies a start', (t) => {
+  const { open } = lookup(t);
+  const identify = open(), bytes = raw({ claim, scope: { jobId } });
+  for (const path of [paths.bootstrap, paths.identity]) assert.equal(identify(bytes, path), null);
+});
+
+test('starts share a bound across distinct jobs and refill over the window', () => {
+  const { ask, clock } = harness({ maxRequestsPerWindow: 2 });
+  const start = (id) => ask({ jobId: id, stage: 'started' });
+  assert.ok(start('one'));
+  assert.ok(start('two'));
+  assert.equal(start('three'), false);
+  assert.ok(ask(null));
+  clock.ms = MINUTE / 2;
+  assert.ok(start('three'));
+  assert.equal(start('four'), false);
+});
+
+test('malformed purchase identifiers and stages count as general requests', () => {
+  for (const job of [{ jobId: '', stage: 'signed' }, { jobId: 1, stage: 'paid' }, { jobId, stage: ['paid'] }, { jobId, stage: 'toString' }]) {
+    const { ask } = harness({ maxRequestsPerWindow: 1 });
+    assert.ok(ask(job));
+    assert.equal(ask(null), false);
+  }
+});
+
+test('the unsigned table enforces its hard storage bound even with overflow draws available', (t) => {
+  const { ask } = harness();
+  const marker = 'stored-open-order';
+  assert.ok(ask({ jobId: marker, stage: 'open' }));
+  const size = Object.getOwnPropertyDescriptor(Map.prototype, 'size').get;
+  // Model a full table independently of the overflow bucket and the request clock.
+  const limit = 1024 + 2 * 60 + 16;
+  const reported = t.mock.getter(Map.prototype, 'size', function () {
+    return this.has(marker) ? limit : size.call(this);
+  });
+  try {
+    assert.equal(ask({ jobId, stage: 'open' }), false);
+    assert.ok(ask({ jobId, stage: 'signed' }));
+  } finally { reported.mock.restore(); }
+  assert.ok(ask({ jobId, stage: 'open' }));
+});

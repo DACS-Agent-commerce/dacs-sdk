@@ -152,7 +152,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       pool.entries.set(jobId, entry);
       if (!entry.active) pool.idle.set(jobId, time);
     }
-    const current = pool.entries.get(jobId);
+    const current = pool.entries.get(jobId) ?? (stage === 'open' ? pools.signed.entries.get(jobId) : null);
     if (current) return current;
     if (pool.overflow && pool.entries.size >= capacity + 2 * STAGE_LIMITS[stage].requests + 2 * maxConcurrent) return null;
     const entry = newEntry(stage);
@@ -169,7 +169,8 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     if (jobOf === null || rawBody === null) return null;
     try {
       const found = jobOf(rawBody, path, canTakeLate);
-      return found && typeof found.jobId === 'string' && typeof found.stage === 'string' && Object.hasOwn(STAGE_LIMITS, found.stage) ? found : null;
+      if (!found || typeof found.jobId !== 'string' || !found.jobId) return null;
+      return typeof found.stage === 'string' && Object.hasOwn(STAGE_LIMITS, found.stage) ? found : null;
     } catch {
       return null;
     }

@@ -285,7 +285,8 @@ test('a 4,097-character envelope is peer_envelope_invalid 401, headers over 16 K
 
 test('the 121st request in a window answers 429 and the window resets (controllable clock)', async (t) => {
   const clock = { now: NOW };
-  const world = await admissionWorld(t, { hostChanges: { now: () => clock.now } });
+  t.mock.method(performance, 'now', () => clock.now);
+  const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
   for (let n = 1; n <= WINDOW_REQUESTS; n++) assert.equal((await world.send(requestText({ method: 'GET', target: '/nothing' }))).status, 404, `request ${n}`);
   const limited = await world.send(requestText({ method: 'GET', target: '/nothing' }));
   assert.equal(limited.status, 429);
@@ -325,7 +326,8 @@ test('a ninth concurrent request answers 429 while eight are in flight', async (
 
 test('refused requests count against the window and release their concurrency slot', async (t) => {
   const clock = { now: NOW };
-  const world = await admissionWorld(t, { hostChanges: { now: () => clock.now } });
+  t.mock.method(performance, 'now', () => clock.now);
+  const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
   const refusals = [
     requestText({ method: 'GET', target: PAYMENTS }),
     requestText({ method: 'GET', target: '/nothing', host: 'other.example.invalid' }),
@@ -408,4 +410,20 @@ test('lookup header and read refusals draw once from the general allowance', asy
       assert.deepEqual(await post(handler, '/unknown'), [429, 'seller_rate_limited'], path + ' ' + code);
     }
   }
+});
+
+test('host request windows follow elapsed time across wall clock changes', async (t) => {
+  const { beginWorld } = await import('./helpers/delegated-session-routes-world.mjs');
+  const w = await beginWorld(t, { handlerOptions: (agent, options) => ({ ...options, maxRequestsPerWindow: 1 }) });
+  let elapsed = performance.now();
+  t.mock.method(performance, 'now', () => elapsed);
+  await w.start();
+  const status = async () => (await w.post({}, { path: '/unknown' })).status;
+  assert.equal(await status(), 404);
+  w.clock.time += 3_600_000;
+  assert.equal(await status(), 429);
+  w.clock.time -= 7_200_000;
+  assert.equal(await status(), 429);
+  elapsed += 60_000;
+  assert.equal(await status(), 404);
 });
