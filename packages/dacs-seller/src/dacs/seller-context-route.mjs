@@ -1,6 +1,7 @@
 // Seller-owned Vet and Agreement context over the authenticated transport.
 // Admission reserves two writes. Pre-payment writes still require exact
 // seller approval. This is the kit's only context mode.
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { identityBundleHash, isCanonicalClaimReference, isCanonicalJobId, isIdentityBundle, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, admitPreAgreementRequest, admitWireRequestBody, inspectWireOperation, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { boundedCall } from './bounded-call.mjs';
@@ -92,9 +93,10 @@ async function admittedUnlessStopped(admission, stopped) {
 /** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
 export function bundleAuthentic(bundle) {
   try {
-    if (!isIdentityBundle(bundle) || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
+    const input = recordSigningBytes(bundle, 'IdentityBundle', isIdentityBundle);
+    if (!input.ok || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
-    return Boolean(proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({ signedBytes: Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(bundle)}`, 'utf8'),
+    return Boolean(proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({ signedBytes: input.value.bytes,
       signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature } }));
   } catch { return false; }
 }
