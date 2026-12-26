@@ -17,7 +17,8 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_P
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 
 const { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } = await import('./helpers/commitment-fixture.mjs');
-const { ORCHESTRATOR_MODE, proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
+const { KIT_TP1_VET_MODE } = await import('./helpers/seller-vet-mode.mjs');
+const { proposalForInput } = await import('./helpers/proposal-admission-fixture.mjs');
 const { NOW, buyer, fixtureRecord, seller } = await import('./helpers/protocol-fixture.mjs');
 const { agreementInput, contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
 const { fixtureIdentityBundle } = await import('./fixtures/listings.mjs');
@@ -94,7 +95,7 @@ function countedRoles(counts) {
 
 // A started host over the commitment fixture. `node.intercept` sees each authority read the host makes through its wallet session.
 async function killHost(t) {
-  const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = realpathSync(await mkdtemp(join(tmpdir(), 'TEST-kill-host-')));
   // The host builds its own ledger and directory and fixes its Vet mode; without the early commitment setting that route is unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;

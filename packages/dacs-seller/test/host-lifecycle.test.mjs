@@ -434,7 +434,7 @@ test('a host started with a TP-1 G3 orchestrator DEM context takes a W proposal'
 });
 test('the host refuses a counterparty DEM context with its own vet_mode_mismatch before it opens any state of its own, and releases the lock',async t=>{
  const f=await fixture(t);
- await assert.rejects(f.start({demDeliveryContext:f.capability(undefined)}),{name:'TypeError',code:'vet_mode_mismatch',message:new RegExp(`the seller host runs in the ${EXPECTED_KIT_VET_MODE} Vet mode`)});
+ await assert.rejects(f.start({demDeliveryContext:f.capability(undefined)}),{name:'TypeError',code:'vet_mode_mismatch',message:new RegExp(`the seller host runs in the ${EXPECTED_KIT_VET_MODE.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} Vet mode`)});
  assert.deepEqual(hostOwnEntries(await readdir(f.dataDirectory)),[]);
 });
 test('mode-like environment variables and a request member leave the host in the kit Vet mode',async t=>{

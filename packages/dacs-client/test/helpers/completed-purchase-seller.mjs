@@ -6,7 +6,7 @@ import { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } from '../..
 import { PAID_WRITE_FEE_CEILING_OS } from '../../src/index.mjs';
 import { networkInfo } from './network-info.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
-import { KIT_TP1_VET_MODE } from '../../../dacs-seller/src/host.mjs';
+import { KIT_TP1_VET_MODE } from '../../../dacs-seller/test/helpers/seller-vet-mode.mjs';
 import { agreementInput, listingPin } from '../../../dacs-seller/src/dacs/purchase-protocol.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../../dacs-seller/src/dacs/demos-sr2-adapter.mjs';
 import { createDemDeliveryContext } from '../../../dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
