@@ -36,7 +36,6 @@ export const FULL_CASES = Object.freeze({ "two-process.test.mjs": Object.freeze(
   "connection-change-held": "a payment whose connection changes right after its signature is held and never sent",
   "connection-change-fenced": "a change of the connection waits for the fence of a signed payment, which is sent once, and the restarted buyer completes the purchase",
 }) });
-/** The cases a Node version other than the release's own registers. */
 
 export const refuse = (code, detail) => { throw Object.assign(new Error(code + (detail === undefined ? "" : ": " + detail)), { code, detail }); };
 /** Whether the process `pid` still exists. */
