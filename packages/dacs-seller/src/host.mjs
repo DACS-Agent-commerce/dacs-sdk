@@ -417,7 +417,8 @@ export async function startSellerHost(options) {
     // Stages one to three refuse an unbindable connection after the lock and the factory, before any state of the host's own;
     // the signed routes keep the binding.
     stagesOpening = openSellerStages({ walletSession, participantImplementations, sellerClaim, listingPin: sellerListingPin,
-      retainedJob: (jobId) => admissionRecord(jobId), maxConcurrent: SELLER_HTTP_MAX_SCOPES });
+      retainedJob: (jobId) => admissionRecord(jobId),
+      maxConcurrent: Math.min(Number.MAX_SAFE_INTEGER, SELLER_HTTP_MAX_SCOPES * Math.ceil(maxJobs / DEFAULT_SELLER_MAX_JOBS)) });
     const stages = await startup.step('stages', stagesOpening);
     const { binding } = stages;
     const generation = randomBytes(16).toString('hex');

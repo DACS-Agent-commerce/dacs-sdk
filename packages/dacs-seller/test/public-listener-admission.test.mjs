@@ -361,3 +361,10 @@ test('a request from a non-loopback socket is refused in proxy mode and reaches 
   assert.deepEqual(await answerFor({ mode: 'proxy', expectedHost: LISTING_AUTHORITY }), { status: 403, error: 'loopback_only' });
   assert.deepEqual(await answerFor({ mode: 'tls', expectedHost: LISTING_AUTHORITY }), { status: 421, error: 'host_not_served' });
 });
+
+test('the host has bootstrap scopes for each served request and detached payment', async () => {
+  const { SELLER_HTTP_MAX_SCOPES } = await import('../src/dacs/seller-http.mjs');
+  const { DEFAULT_SELLER_MAX_JOBS } = await import('../src/dacs/seller-capacity-defaults.mjs');
+  const { SELLER_BACKGROUND_PAYMENTS_MAX } = await import('../src/dacs/seller-payment-dispatch.mjs');
+  assert.ok(SELLER_HTTP_MAX_SCOPES >= 8 + 8 + 14 + (3 + 2) * DEFAULT_SELLER_MAX_JOBS + SELLER_BACKGROUND_PAYMENTS_MAX);
+});

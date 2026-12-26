@@ -27,6 +27,7 @@ import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
 import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
+import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { createRequestPlaces } from './seller-request-places.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
@@ -39,8 +40,11 @@ export { sellerFailureAttempt, sellerFailureCause, SellerRefusedError, SellerTls
 const MAX_BODY = 64 * 1024;
 /** How many general requests one handler serves at once unless its `maxConcurrent` says otherwise. */
 export const SELLER_HTTP_MAX_CONCURRENT = 8;
-/** The bound of a host's live bootstrap scopes: one for each request served at once and each payment that goes on after its command's answer. */
-export const SELLER_HTTP_MAX_SCOPES = SELLER_HTTP_MAX_CONCURRENT + SELLER_BACKGROUND_PAYMENTS_MAX;
+// General, start and unsigned requests, plus the active and late requests that can
+// overlap at expiry for each order. A detached payment keeps its own scope.
+const OPEN_REQUESTS = 2 * SELLER_HTTP_MAX_CONCURRENT - Math.floor(SELLER_HTTP_MAX_CONCURRENT / 4);
+export const SELLER_HTTP_MAX_SCOPES = 2 * SELLER_HTTP_MAX_CONCURRENT + OPEN_REQUESTS
+  + (3 + 2) * DEFAULT_SELLER_MAX_JOBS + SELLER_BACKGROUND_PAYMENTS_MAX;
 const MAX_RESPONSE_LIST = 256;
 // A refusal whose string `cause` names what the buyer can act on carries it in its answer's message.
 const CAUSE_ANSWERED_REFUSALS = new Set(['context_challenge_failed', 'seller_stopped', 'seller_source_unavailable']);
