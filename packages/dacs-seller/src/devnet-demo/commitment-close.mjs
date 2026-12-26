@@ -164,9 +164,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const sent = status === 'earlier-possible';
     const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: owner, tx, sent,
       closingBlock: row.commitmentClose.closingBlock,
-      save: closingBlock => {
+      save: (closingBlock, needed) => {
         turn.check();
-        return recheck(async () => { await save({ closingBlock }); turn.progress(); }, status);
+        return recheck(async () => {
+          await save(needed === undefined ? { closingBlock } : { closingBlock, needed, head: closingBlock.number, sent });
+          turn.progress();
+        }, status);
       } }, turn.signal));
     turn.check();
     const change = { sent, reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };

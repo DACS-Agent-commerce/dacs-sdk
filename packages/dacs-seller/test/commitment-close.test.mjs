@@ -474,6 +474,28 @@ test('a bound window without a matching session reports readback only and refuse
   }
 });
 
+for (const sent of [false, true]) {
+  test(`a changed closing block starts a full ${sent ? 17 : 16} block window at the new head`, async () => {
+    const s = shop(0, sent), mark = () => s.artifacts.get(s.first.key).commitmentClose;
+    await s.open()();
+    assert.equal(mark().closingBlock.number, 100);
+    Object.assign(s.node, { head: 117, fork: 'other' });
+    await s.open()();
+    const needed = 117 + (sent ? 17 : 16);
+    assert.deepEqual(mark().closingBlock, { number: 117, hash: sha256Hex('117other') });
+    assert.equal(mark().hash, s.first.hash);
+    assert.equal(mark().needed, needed);
+    s.node.head = needed - 1;
+    await s.open()();
+    assert.equal(s.held().state, 'held');
+    assert.equal(s.released(), false);
+    s.node.head++;
+    await s.open()();
+    assert.equal(s.held().state, 'free');
+    assert.equal(await s.completeNext('Deliverable'), true);
+  });
+}
+
 test('a sent commitment stays held when the successor of the saved head names a different parent', async () => {
   const s = shop(0, true);
   await s.open()();

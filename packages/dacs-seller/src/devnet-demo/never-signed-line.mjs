@@ -340,15 +340,31 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     if (number !== nonce - 1) return wait('account number behind');
     await reads.onKnownBuild(connection);
     if (head < needed) return wait('waiting for confirmed blocks');
+    const restart = async () => {
+      const mark = await closingBlockAt(reads, head);
+      if (await reads.head() < head) return wait('chain observation changed');
+      await bound();
+      await save(mark, mark.number + distance);
+      needed = mark.number + distance;
+      return wait('waiting for confirmed blocks');
+    };
     let start = closingBlock;
     if (sent) {
       const block = await reads.node('getBlockByNumber', { blockNumber: closingBlock.number });
       const entries = block?.content?.ordered_transactions;
-      if (block?.number !== closingBlock.number || block.status !== 'confirmed' || block.hash !== closingBlock.hash
+      if (block?.number !== closingBlock.number || block.status !== 'confirmed' || !BLOCK_HASH.test(block.hash)
         || !Array.isArray(entries) || entries.includes(hash)) return wait('commitment not proven absent, awaiting readback');
+      if (block.hash !== closingBlock.hash) return await restart();
       start = await closingBlockAt(reads, closingBlock.number + 1, { parent: closingBlock });
     }
-    const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock: start, address, pins, signal, reads: reads.fate });
+    let proof;
+    try {
+      proof = await proveNeverExecuted({ hash, nonce, create, closingBlock: start, address, pins, signal, reads: reads.fate });
+    } catch (error) {
+      // For an unsent CREATE the proof itself reads the closing block.
+      if (sent || error?.code !== FATE_UNPROVEN || (await closingBlockAt(reads, start.number)).hash === start.hash) throw error;
+      return await restart();
+    }
     if (proof.numberUsedBy !== null || proof.sameLogicalAddress) return wait('number used, awaiting readback');
 
     // A native miss alone says nothing about another CREATE of the same name.
