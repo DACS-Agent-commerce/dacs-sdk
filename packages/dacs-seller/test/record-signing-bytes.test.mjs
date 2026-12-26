@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   contentHash, createFixedPriceAgreementSigningPlan, encodeAddressSegment, evaluateRailAvailabilitySelection,
   identityBundleHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isIdentityBundle, isListing,
-  isPayeeBoundAgreementDocument, isRailDefinitionWire, isRevocationMarker, isSettlementEvidence, signedBytes,
+  isPayeeBoundAgreementDocument, isRailDefinitionWire, isRevocationMarker, isSettlementEvidence, signComponentArtifact, signedBytes,
 } from '@kynesyslabs/dacs';
 import { capture, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { admitWireRequestBody, WireError } from '@kynesyslabs/dacs/wire';
@@ -15,6 +15,9 @@ import { bundleAuthentic } from '../src/dacs/seller-context-route.mjs';
 import { isNativeDeliveryEvidence } from '../src/dacs/delivery-evidence.mjs';
 import { signedListingValid } from '../src/devnet-demo/listing.mjs';
 import { buyer, seller, NOW } from './helpers/protocol-fixture.mjs';
+import { agentSigning } from './helpers/agent-signing.mjs';
+import { localAnchor } from './helpers/local-anchor-fixture.mjs';
+import { privateModule } from './helpers/private-module.mjs';
 import { doubled, noVerification, signingRecords } from './helpers/signing-records.mjs';
 
 const records = await signingRecords();
@@ -148,6 +151,42 @@ test('only an authentic revocation marker establishes revocation', async t => {
   assert.equal((await problem(marker)).status, 409);
   noVerification(t);
   for (const other of [...others('RevocationMarker'), Buffer.from(doubled(marker))]) assert.equal((await problem(other)).status, 503);
+});
+
+test('payment evidence passes the validated bytes directly to the effect signer', async t => {
+  const { createSellerAgent } = await privateModule(new URL('../src/dacs/seller-agent.mjs', import.meta.url), [], source => source
+    .replace('signEvidence = async (jobId, unsigned)', 'signEvidence = async (jobId, unsigned, sign, recordSigningBytes)')
+    .replace('  return api;', '  return { ...api, signEvidence };'));
+  const now = () => NOW;
+  const agent = await createSellerAgent({ ...agentSigning({ claim: seller.claim, sign: assert.fail }),
+    listing: records.Listing, anchors: localAnchor({ now }), simulatedFixture: true, now });
+  t.after(() => agent.close());
+  const draft = { ...records.SettlementEvidence };
+  delete draft.signature;
+  const result = new Uint8Array(64).fill(37);
+  let validated;
+  function captureInput(...args) {
+    const input = recordSigningBytes(...args);
+    validated = input.value.bytes;
+    return input;
+  }
+  for (let i = 0; i < 1_000; i++) {
+    const unsigned = { ...draft, observedAt: NOW + i };
+    let expected;
+    const artifact = await signComponentArtifact(unsigned, 'dacs-evidence:v1:', {
+      algorithm: 'ed25519', signer: seller.claim, sign(bytes) { expected = bytes; return result; },
+    });
+    const actual = await agent.signEvidence(draft.jobId, unsigned, (bytes, options) => {
+      assert.strictEqual(bytes, validated);
+      assert.deepEqual(bytes, expected);
+      assert.deepEqual(options, { jobId: draft.jobId, resumesAfterStop: true });
+      return result;
+    }, captureInput);
+    assert.deepEqual(actual, artifact);
+  }
+  await assert.rejects(agent.signEvidence(draft.jobId, {}, assert.fail, recordSigningBytes), { code: 'evidence_invalid', status: 500 });
+  const failure = new Error('signing unavailable');
+  await assert.rejects(agent.signEvidence(draft.jobId, draft, () => { throw failure; }, recordSigningBytes), error => error === failure);
 });
 
 test('seeded seller records keep the exact signing bytes', () => {
