@@ -227,3 +227,12 @@ test('an empty binding with no effect, admission or hold gives its place back wi
   assert.deepEqual(f.jobRows(), []);
   assert.equal((await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state, 'new');
 });
+
+test('a completed signature step beside a missing order keeps the place until the seller can verify the order', async (t) => {
+  let known = false;
+  const w = await earlierOrder(t, { retainsOrder: () => known,
+    wireOperationView: ({ path }) => ({ state: path === '/dacs/v1/commitments/signature' ? 'completed' : 'none' }) });
+  await assert.rejects(w.next(), KEPT);
+  known = true;
+  assert.equal(await w.next(), 'new');
+});
