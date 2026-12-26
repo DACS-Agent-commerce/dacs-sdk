@@ -683,8 +683,10 @@ command still applies. Its signed answer is one of:
 - 200 `held` with `payment_in_progress` while the payment runs.
 
 A lookup accepts no payment, signs and sends no transaction and writes nothing.
-The answer is signed again for the archived request, so the buyer can verify it
-although that request has expired. A command the seller has no record of is
+An answer with an unexpired stored signature proof is returned unchanged. If it
+has no stored proof or that proof has expired, the answer is signed again for the
+archived request, so the buyer can verify it although that request has expired.
+A command the seller has no record of is
 refused unsigned: 503 `operation_uncertain`, or 408 `seller_session_expired`
 after the session. A lookup on another route or beside a resume pointer is
 refused `session_scope_refused` (403), any other value of the header 400
