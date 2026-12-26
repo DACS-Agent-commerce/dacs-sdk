@@ -27,7 +27,8 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // call. Not deployed anywhere; tests run it on owned loopback only.
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
-import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
+import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, isCompositeVerificationRecord, isCanonicalBase64Url, isSettlementEvidence, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -879,8 +880,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!isIdentityBundle(bundle)) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
     // CORE SIG-6: exactly the canonical unpadded Base64URL of 64 bytes.
-    const ok = proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({
-      signedBytes: Buffer.from(`dacs-bundle-presentation:v1:${identityBundleHash(bundle)}`, 'utf8'),
+    const input = recordSigningBytes(bundle, 'IdentityBundle', isIdentityBundle);
+    const ok = input.ok && proof && isCanonicalEd25519Signature(proof.signature) && verifyComponent({
+      signedBytes: input.value.bytes,
       signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
     });
     if (!ok) throw new SellerAgentError('buyer_bundle_unauthenticated', 'buyer IdentityBundle presentation does not verify');
@@ -1572,7 +1574,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { ref: fixtureRef(logicalAddress, contentHash(artifact)), receipt };
   }
 
-  const signEvidence = (jobId, unsigned) => signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId, resumesAfterStop: true }) });
+  const signEvidence = async (jobId, unsigned) => {
+    const signature = { algorithm: 'ed25519', signer: claim, value: PLACEHOLDER_SIGNATURE_VALUE };
+    const input = recordSigningBytes(unsigned, 'SettlementEvidence', draft => isSettlementEvidence({ ...draft, signature }));
+    if (!input.ok) throw new SellerAgentError('evidence_invalid', `the settlement evidence cannot be signed (${input.error.code})`, 500);
+    return signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: claim, sign: (bytes) => sign(bytes, { jobId, resumesAfterStop: true }) });
+  };
 
   function sameNativeDeliveryReceipt(left, right) {
     if (!left || !right) return false;
