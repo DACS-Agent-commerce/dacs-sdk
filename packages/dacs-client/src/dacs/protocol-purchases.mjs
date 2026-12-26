@@ -63,6 +63,7 @@ import {
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
+import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -905,9 +906,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       return marks && prior?.attemptId === attemptId && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? write(row, key, { ...prior, undecided: true }) : row;
     }));
   }
-  // A session request is found by its record key, not its path, and is not bound to the purchase stage: the key, the
-  // path and the canonical body hash bind it. A retry sends the stored bytes; a completed ID returns its stored answer as
-  // `replay` and writes nothing. `resumed`, for a buyer's resume, is the protocol patch written with the new record.
+  // Key, path and canonical body bind a retry. Payment lookups keep the original attempt even before its snapshot.
   function startSession(row, path, body, canonical, resumed) {
     const request = sessionRequest(body, canonical), { key } = request;
     const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
@@ -917,7 +916,10 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (stored?.canonical !== text) throw new OperationError('stored_request_mismatch', 'the seller session request differs from the stored one for this request ID');
       text = stored.text;
       const replay = storedSessionReplay(prior, key, path);
-      if (replay) return { row, attempt: { ...attemptFor(path, text, false, () => {}), replay } };
+      if (replay || (protocol.delegatedCommandHandoffs?.[body.requestId]?.answer && paymentLookup(protocol, body.requestId))) {
+        const finish = (kind, snapshot) => { if (kind === SELLER_ANSWER_CLASS.RESULT && !holder.get().state.protocol.sellerRequests[key].answer) finishSession(key, path, prior.attemptId, kind, snapshot); };
+        return { row, attempt: { ...attemptFor(path, text, false, finish), replay } };
+      }
     }
     const bodyB64 = Buffer.from(text).toString('base64url');
     // Context waits inside its own call. Commitments and live payment re-asks also check their remaining window.
@@ -1038,8 +1040,6 @@ const RESUME_HINT_NAMES = ['hash', 'lane', 'operationId', 'path'];
 const withheldResumeRefusal = (reason) => new OperationError('explicit_resume_unavailable', `${reason}; the withheld CREATE stays suspended and nothing was sent`);
 // The shortest seller timeout, for the buyer's own setting and for what is left of it when a payment is asked about again.
 const SELLER_TIMEOUT_MIN_MS = 1000;
-/** The pause before a payment that the seller answered is still running is asked about again. */
-const PAYMENT_PROGRESS_PAUSE_MS = 1000;
 // A resume's deadline: the resume command's own 30 000 ms expiry and 5 000 ms, so a seller refusal made when its send approval
 // outlasts that expiry reaches the buyer on the same call.
 const RESUME_TIMEOUT_MS = 35000;
@@ -1311,8 +1311,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
   // A commitment or payment command with `payload`, selected as the proposal is. It first needs the seller's binding of the Agreement
-  // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
-  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
+  // on the stored row. A running payment is looked up under the saved ID. Other open answers take a new ID; after a signed refusal without
+  // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, payment 429, or commitment 422 `agreement_not_anchored`) it waits for the gap.
   // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
   // seller is asked once more when its resend gets no usable answer. After the seller's undecided answer each of these asks waits for the
   // same gap, unless the session or the approval ends before it. Once the session has ended, an open payment is looked up and
@@ -1337,45 +1337,38 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         sentBefore: (requestId) => mayHaveReachedSeller(p, requestId), admitAgain: askAnew });
     }
     const held = reaskHeldBack(p, reaskOf, now());
-    return held ? savedAnswer(held) : runCommand(pipe, askAnew(), timeoutMs);
+    return held ? savedAnswer(held) : runCommand(pipe, payments && paymentLookup(p, selected) ? selected : askAnew(), timeoutMs);
   }
   // The payment report on `route` of a transfer already on the chain. While the seller answers that the payment is still running, the
   // same payload is asked about again after a pause, all within one seller timeout; a later call goes on from the saved commands.
   async function paymentCommand(pipe, route, payload) {
-    const end = performance.now() + sellerRequestTimeoutMs;
-    for (let timeoutMs = sellerRequestTimeoutMs; ;) {
-      const answer = await effectCommand(pipe, route, payload, timeoutMs);
-      timeoutMs = Math.floor(end - performance.now()) - PAYMENT_PROGRESS_PAUSE_MS;
-      if (answer?.status !== 'held' || answer.reason !== 'payment_in_progress' || timeoutMs < SELLER_TIMEOUT_MIN_MS) return answer;
-      await new Promise((resolve) => { setTimeout(resolve, PAYMENT_PROGRESS_PAUSE_MS); });
-    }
+    const { holder } = pipe;
+    return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS,
+      ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
+      remember: (paymentProgress) => holder.set(save(holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
   }
   // Whether the seller takes no new command under protocol state `p` any more: its capability, or the approval behind it, has ended.
   function sessionEnded(p) {
     return now() >= sellerSessionEnd(p);
   }
-  // The report of a payment after its session has ended. The lookup comes first, and a final answer is used. When the seller has none
-  // (a stored 409 `peer_request_replayed` is none: that request was taken and its work was cut short), or
-  // says that the payment is open or still running, the newest saved command goes out once more with its own ID and bytes, so that the
-  // seller proves the payment on the chain and does what is missing. Only without a saved command is a new one admitted. A lost answer, one
-  // that does not authenticate and a signed refusal are thrown and change nothing; no entry changes either way.
+  // After the session, look up the payment first. A stored replay refusal or rate limit gives no result.
+  // An open report uses the newest saved ID and bytes for the seller's chain check. Only a missing command needs a new ID.
   async function reportLate(pipe, payload, timeoutMs) {
     const route = DACS_SELLER_HTTP_PATHS.payments, text = canonicalize(payload);
     const newest = () => routeEntries(pipe.holder.get().state.protocol, route).find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
-    if (newest()) {
-      try {
-        const found = await readPaymentBack(pipe, payload, timeoutMs);
-        if (!paymentOpen(found)) return found;
-      } catch (error) { if (error?.details?.unsignedStatus === undefined && error?.code !== 'peer_request_replayed') throw error; }
+    const prior = newest();
+    if (prior) {
+      const held = reaskHeldBack(pipe.holder.get().state.protocol, prior[1].reaskOf ?? prior[0], now());
+      if (held) return savedAnswer(held);
+      const found = await readPaymentBack(pipe, payload, timeoutMs);
+      if (found && !paymentOpen(found)) return found;
     } else admitCommand(pipe, route, payload);
     const [, entry] = newest(), body = savedCommandBody(entry);
     const sent = await pipe.failures.send(() => pipe.client.command({ body, expected: commandExpectation(pipe.holder.get().state.protocol, body), timeoutMs, late: true }));
     return savedAnswer(answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status));
   }
-  // The payment's answer after the session has ended: the seller looks up what it stored for a command this buyer sent during the
-  // session, newest first, and signs, sends and accepts nothing for it. A command the seller has no record of (its request was lost)
-  // is answered with an unauthenticated refusal, and an older one is looked up instead, as after a stored 409 `peer_request_replayed`,
-  // which is no result. No entry changes.
+  // Look up this payment newest first, without changing its entries. A missing command, a stored replay refusal
+  // or a signed 429 leaves the search open. An invalid proof still fails the read.
   async function readPaymentBack({ holder, client, failures }, payload, timeoutMs) {
     const p = holder.get().state.protocol, text = canonicalize(payload);
     let unknown;
@@ -1384,13 +1377,15 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (canonicalize(body.body.payload) !== text) continue;
       try {
         const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs, replayOnly: true }));
-        return savedAnswer(answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status));
+        const read = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
+        if (read.refusal?.status !== 429) return savedAnswer(read);
       } catch (error) {
         if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
         unknown = error;
       }
     }
-    throw unknown;
+    if (unknown?.code === 'seller_command_answer_invalid' && unknown.details?.unsignedStatus === undefined) throw unknown;
+    return null;
   }
   // A bundle request or countersignature, asked again under a new request ID when the saved one ran out without a usable answer.
   function bundleCommand(pipe, route, payload) {
@@ -1495,15 +1490,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return requestId;
     });
   }
-  // Reuse every saved answer, including refusals. Only a timed out state read gets one more attempt here, with the same bytes.
+  // Reuse every saved answer, including refusals, except the progress of a running payment. Only a timed out state read gets one more
+  // attempt here, with the same bytes.
+  // A running payment uses the exact saved command. Save its verified handoff before the request snapshot.
+  // A withheld payment suspends the purchase, including when answered from the saved entry.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer) return savedAnswer(entry);
+    if (entry.answer && !paymentLookup(p, requestId)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
-    const body = savedCommandBody(entry), end = performance.now() + sellerRequestTimeoutMs;
-    const send = ms => failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs: ms }));
+    const body = entry.answer ? lookupBody(p, requestId) : savedCommandBody(entry), end = performance.now() + sellerRequestTimeoutMs;
+    const send = ms => failures.send(() => client.command({ body, expected: commandExpectation(p, body), replayOnly: Boolean(entry.answer), timeoutMs: ms }));
     const sent = await send(timeoutMs ?? (sellerWrite ? sellerRequestTimeoutMs : undefined)).catch(error => {
       if (entry.route !== DACS_SELLER_HTTP_PATHS.state || body.body?.route !== entry.route || !(error instanceof SellerHttpsConnectorError) || error.causeCode !== 'timeout') throw error;
       const left = Math.min(approvalEnd(holder.get()), sellerSessionEnd(p)) - now();
@@ -1511,7 +1509,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!(ms >= SELLER_TIMEOUT_MIN_MS)) throw error;
       return send(ms);
     });
-    const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status), saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: {} }));
+    const answered = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
+    if (entry.answer && !answered.refusal && canonicalize(entry.answer) === canonicalize(answered.answer)) return finishAnswer(sent, requestRecords, entry);
+    const saved = saveAnswer(holder, requestId, () => ({ entry: answered, patch: entry.answer ? { paymentProgress: undefined } : {} }));
+    if (entry.answer && saved.refusal?.cause === EXPLICIT_RESUME_REQUIRED) requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, entry.route);
     keepBinding(holder, saved);
     return finishAnswer(sent, requestRecords, saved);
   }
@@ -1559,10 +1560,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (entry.inFlight?.act === act) delete entry.inFlight;
     return { entry, patch: { sellerSuspension: restore ? p.sellerSuspension ?? entry.resumeSuspension : p.sellerSuspension?.id === id ? undefined : p.sellerSuspension } };
   }
-  // Saves `ending(row).entry` on entry `requestId` by revision, with `ending(row).patch`. When another call saved this entry's answer
-  // first, that answer stands: the same one is used and a different one is refused. A resume entry whose save lost to a write that
-  // moved the row while the status stayed and the entry stayed unanswered (a restore or a chain readback) is saved once more over
-  // the reloaded row.
+  // A lookup overtaken while the same progress entry stands is stale. A competing answer must match exactly.
+  // An unanswered resume may retry once over a restore or chain readback that kept the purchase status.
   function saveAnswer(holder, requestId, ending, event = 'protocol_seller_command_answered') {
     const write = (row) => { const { entry, patch } = ending(row); holder.set(saveHandoffEntry(row, requestId, entry, patch, event)); return entry; };
     try { return write(holder.get()); }
@@ -1571,6 +1570,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const saved = stored?.state.protocol.delegatedCommandHandoffs?.[requestId], { entry } = ending(operation);
       if (saved?.resumeSuspension && unanswered(saved) && stored.status === operation.status) return write(stored);
       if (saved?.answer === undefined) throw error;
+      const prior = operation.state.protocol;
+      if (paymentLookup(prior, requestId) && canonicalize(saved) === canonicalize(prior.delegatedCommandHandoffs[requestId])) throw error;
       if (canonicalize([saved.answer, saved.refusal ?? null]) !== canonicalize([entry.answer, entry.refusal ?? null])) throw new OperationError('invalid_state', 'this command already has a different saved answer');
       return saved;
     }
@@ -1749,6 +1750,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       const base = stored.state.protocol;
       const protocol = { ...base, ...patch, ...(attempt ? { attempts: withAttempt(base, attempt) } : {}), revision: held + 1, progressGeneration: progressGenerationOf(stored) + 1 };
+      // Retire the progress snapshot with its handoff. Only a verified result fills the space again.
+      if (event === 'protocol_seller_command_answered' && base.delegatedCommandHandoffs?.[data.requestId]?.answer && paymentLookup(base, data.requestId)) {
+        const key = sessionRequestKey(data.requestId), withheld = protocol.delegatedCommandHandoffs[data.requestId].refusal?.cause === EXPLICIT_RESUME_REQUIRED;
+        protocol.sellerRequests = { ...base.sellerRequests, [key]: { ...base.sellerRequests[key], answer: undefined, lastClass: withheld ? SELLER_ANSWER_CLASS.SUSPENDED : SELLER_ANSWER_CLASS.UNKNOWN } };
+      }
       // The delivery deadline observation is append-only and written only by
       // the deadline watch, so the stored one always stands. A Deliverable
       // verified after an overdue observation records its delivery time once.

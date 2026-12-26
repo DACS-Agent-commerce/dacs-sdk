@@ -120,12 +120,13 @@ const requestRecord = (p, requestId) => p.sellerRequests?.[sessionRequestKey(req
 /**
  * Whether the seller's signed `refusal` of a command on `route` says only that the request got no result: any status of 500 or
  * higher, whatever its code, the 408 `peer_expired` or 409 `peer_request_replayed` of a commitment or a payment (the seller
- * already took that request, so its result is asked for under a new ID), and the 422 `agreement_not_anchored` of a commitment.
+ * already took that request), any payment 429, and the 422 `agreement_not_anchored` of a commitment.
  * The command is then asked again under a new request ID. Any other refusal is final, and a withheld payment (cause
  * `explicit_resume_required`) waits for the buyer's own act.
  */
 export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route) && refusal !== undefined && refusal.cause !== EXPLICIT_RESUME_REQUIRED
-  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || agreementNotAnchored(route, refusal));
+  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || agreementNotAnchored(route, refusal)
+    || (route === DACS_SELLER_HTTP_PATHS.payments && refusal.status === 429));
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,

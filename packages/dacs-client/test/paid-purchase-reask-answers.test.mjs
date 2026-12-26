@@ -6,8 +6,9 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
+const { SellerAgentError } = await import('../../dacs-seller/src/dacs/seller-agent.mjs');
+const { delegatedBuyerWorld, SESSION_LIFETIME_MS } = await import('./helpers/delegated-buyer-world.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, paymentHeaders, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { REASK_GAP_MS, reaskHeldBack, refusedWithoutResult, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -43,8 +44,10 @@ test('a signed 5xx or an expired request of a commitment or payment gives no res
   for (const [status, error] of NO_RESULT) assert.deepEqual([asked(PAYMENTS, status, error), asked(COMMITMENTS, status, error), asked(BUNDLE, status, error)], [true, true, false], error);
   assert.equal(asked(PAYMENTS, 503, 'a code this client does not know'), true);
   for (const [status, error] of [[408, 'peer_delegation_expired'], [409, 'payment_already_recorded'], [403, 'buyer_access_closed'], [429, 'rate_limited'], [404, 'peer_unknown_job']]) {
-    assert.equal(asked(PAYMENTS, status, error), false, error);
+    assert.equal(asked(PAYMENTS, status, error), status === 429, error);
   }
+  assert.deepEqual([PAYMENTS, COMMITMENTS, BUNDLE].map((route) => asked(route, 429, 'peer_buyer_nonce_limit')), [true, false, false]);
+  assert.deepEqual([PAYMENTS, COMMITMENTS].map((route) => asked(route, 422, 'agreement_not_anchored')), [false, true]);
   assert.equal(asked(PAYMENTS, 503, 'seller_stopped', 'explicit_resume_required'), false, 'a withheld payment waits for the buyer');
   assert.equal(refusedWithoutResult(PAYMENTS, undefined), false, 'an answer that refuses nothing');
 });
@@ -97,6 +100,85 @@ test('a paid order stays open through every signed answer without a result, is a
   assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
 });
 
+test('a signed payment 429 keeps the order paid and open until the next report after the gap', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, refusing(b, 429, 'peer_buyer_nonce_limit'));
+  await p.call('protocolRecheck');
+  const [id, limited] = entriesOn(b, p).at(-1), signatures = b.signatures();
+  assert.deepEqual([sends(b), limited.refusal.status, limited.refusal.error], [2, 429, 'peer_buyer_nonce_limit']);
+  assertPaidAndOpen(b, p, 'rate limited');
+  const due = protocolOf(b, p).sellerRequests[sessionRequestKey(id)].sentAt + REASK_GAP_MS;
+  b.restart();
+  b.advanceBoth(due - 1 - b.now());
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 2);
+  assertPaidAndOpen(b, p, 'inside the gap');
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  const [next, report] = entriesOn(b, p).at(-1);
+  assert.equal(sends(b), 3);
+  assert.notEqual(next, id);
+  assert.deepEqual([report.reaskOf, savedCommandBody(report).body.payload], [limited.reaskOf, savedCommandBody(limited).body.payload]);
+  assert.equal(b.signatures(), signatures);
+});
+
+async function rateLimitedClaim(b) {
+  const p = await approvedPaidPurchase(b);
+  b.host.interceptNextBaseCall('submitDelegatedPayment', async () => { throw new SellerAgentError('peer_job_capacity', 'TEST at capacity', 429); });
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  return p;
+}
+
+test('a late report uses the same bytes after the seller replays a signed payment 429', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
+  const [original] = sentOn(b, PAYMENTS), signatures = b.signatures(), saved = entriesOn(b, p);
+  assert.equal(saved[0][1].refusal.status, 429);
+  assertPaidAndOpen(b, p, 'rate limited');
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.deepEqual(b.relayed(PAYMENTS).map(({ host }) => host.status), [429, 429, 200]);
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
+  assert.deepEqual(entriesOn(b, p), saved);
+  assert.equal(b.signatures(), signatures);
+});
+
+for (const second of ['lost', '409 peer_request_replayed']) {
+  test(`a late payment report follows a stored 429 when the next request is ${second}`, async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
+    const [[firstId, first]] = entriesOn(b, p), signatures = b.signatures();
+    assert.equal(first.refusal.status, 429);
+    assertPaidAndOpen(b, p, 'first report');
+    b.advanceBoth(REASK_GAP_MS);
+    const replay = refusing(b, 409, 'peer_request_replayed');
+    if (second === 'lost') b.gate(PAYMENTS, 'lose-request');
+    else b.changeNext(PAYMENTS, replay);
+    await p.call('protocolRecheck');
+    const [nextId, next] = entriesOn(b, p).at(-1);
+    assert.notEqual(nextId, firstId);
+    assert.equal(next.reaskOf, firstId);
+    assert.deepEqual(savedCommandBody(next).body.payload, savedCommandBody(first).body.payload);
+    if (second === 'lost') assert.equal(next.stage, 'pending');
+    else assert.deepEqual([next.refusal.status, next.refusal.error], [409, 'peer_request_replayed']);
+    assertPaidAndOpen(b, p, second);
+    const [one, two] = sentOn(b, PAYMENTS);
+    b.advanceBoth(SESSION_LIFETIME_MS + 1);
+    await b.host.restart();
+    b.restart();
+    if (second !== 'lost') b.changeNext(PAYMENTS, replay);
+    await p.call('protocolRecheck');
+    assertReceiptHeld(b, p);
+    assert.deepEqual(sentOn(b, PAYMENTS), [one, two, two, one, two]);
+    assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, undefined, '1', '1', undefined]);
+    assert.equal(b.relayed(PAYMENTS).at(-2).host.status, 429);
+    assert.equal(entriesOn(b, p).length, 2);
+    assert.equal(b.signatures(), signatures);
+  });
+}
+
 test('a paid order that got no result and then the answer that its payment runs is asked again after the short pause, in the same call', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
   b.changeNext(PAYMENTS, resignedAnswer(b, () => ({ status: 'held', reason: 'payment_in_progress' })));
@@ -106,6 +188,42 @@ test('a paid order that got no result and then the answer that its payment runs 
   assertReceiptHeld(b, p);
   assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
 });
+
+for (const outcome of ['delivered', 'suspended', 'delivered after restart before the snapshot']) {
+  test(`a verified payment lookup keeps the original send time and records the outcome: ${outcome}`, async (t) => {
+    const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+    const crash = outcome.startsWith('delivered after'), suspended = outcome === 'suspended';
+    const progress = { status: 'held', reason: 'payment_in_progress' };
+    b.changeNext(PAYMENTS, resignedAnswer(b, () => progress));
+    b.failWrites(({ event, data }) => event === 'protocol_payment_progress'
+      || (crash && event === 'seller_request_recorded' && data.lastClass === 'result' && sends(b) === 1));
+    await p.call('reportWalletResult', { txHash: b.buyerPays(p) }).catch(() => {});
+    b.failWrites(null);
+    const [[id, entry]] = entriesOn(b, p), record = () => protocolOf(b, p).sellerRequests[sessionRequestKey(id)];
+    const { sentAt, attempts } = record(), signatures = b.signatures();
+    assert.deepEqual(entry.answer.result.answer, progress);
+    assert.equal(record().lastClass, crash ? 'unknown' : 'result');
+    if (!crash) assert.deepEqual(JSON.parse(Buffer.from(record().answer.bodyB64, 'base64url')), entry.answer);
+    b.restart();
+    b.advanceBoth(REASK_GAP_MS);
+    if (suspended) b.changeNext(PAYMENTS, refusing(b, 503, 'seller_stopped', { cause: 'explicit_resume_required' }));
+    await p.call('protocolRecheck');
+    const [[savedId, saved]] = entriesOn(b, p);
+    assert.deepEqual([savedId, record().sentAt, record().attempts, b.signatures()], [id, sentAt, attempts, signatures]);
+    assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1']);
+    if (suspended) {
+      assert.equal(saved.refusal.cause, 'explicit_resume_required');
+      assert.deepEqual([record().lastClass, record().answer], ['suspended', undefined]);
+      assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required');
+      await p.call('protocolRecheck');
+      assert.equal(sends(b), 2);
+    } else {
+      assertReceiptHeld(b, p);
+      assert.equal(record().lastClass, 'result');
+      assert.deepEqual(JSON.parse(Buffer.from(record().answer.bodyB64, 'base64url')), saved.answer);
+    }
+  });
+}
 
 test('a definite refusal, a signed rejection and a withheld payment are not asked again', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true });

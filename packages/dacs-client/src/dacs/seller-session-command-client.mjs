@@ -148,7 +148,7 @@ function undecidedForm({ status, body }) {
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
- * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`; one in
+ * when the ID has a stored answer. Only a verified replacement can update progress. An unsigned answer rejects with `details.unsignedStatus`; one in
  * the seller's undecided form (503 `operation_uncertain`) also calls the attempt's `undecided()`, so the caller can wait before it asks again.
  * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
  * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer
@@ -183,7 +183,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
   // `readback` sends the stored bytes of a payment again for a lookup, and `late` for a late report, also when its ID has a stored
-  // answer, which is left as it is.
+  // answer. Only finish may store a verified lookup after its handoff changes.
   async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false) {
     const attempt = requestRecords.start(path, body);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;

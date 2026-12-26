@@ -7,7 +7,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, paymentHeaders, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { REASK_GAP_MS, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 
 const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
@@ -53,6 +53,10 @@ function assertAskedAgain(b, p, route, { resent = false } = {}) {
   }
   const [firstSent, ...laterSent] = sentOn(b, route);
   if (resent) assert.equal(laterSent.shift(), firstSent, 'the first command goes out once more, byte for byte, before any new one');
+  if (route === PAYMENTS) {
+    const headers = paymentHeaders(b).map((header) => header['x-dacs-replay-only']);
+    assert.deepEqual(headers, [undefined, ...(resent ? ['1'] : []), ...laterSent.map(() => undefined)]);
+  }
   const ids = [firstSent, ...laterSent].map((text) => JSON.parse(text).requestId);
   assert.equal(new Set(ids).size, ids.length, 'no command was sent twice');
 }
@@ -90,7 +94,7 @@ test('a paid buyer whose seller cannot read the finished order\'s commitment aga
   b.advanceBoth(PAST_THE_LEASE_MS);
   await report;
   assertReceiptHeld(b, p);
-  assertAskedAgain(b, p, PAYMENTS);
+  assertAskedAgain(b, p, PAYMENTS, { resent: true });
 });
 
 test('a buyer whose seller answered the commitment with no result asks again and may then pay', async (t) => {

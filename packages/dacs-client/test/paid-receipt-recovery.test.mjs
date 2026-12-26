@@ -8,7 +8,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld, SESSION_LIFETIME_MS } = await import('./helpers/delegated-buyer-world.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
-const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, observationHold, paymentHeaders, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, observationHold, paymentHeaders, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 // Just past the life of a signed request.
@@ -28,8 +28,9 @@ const report = (b, p) => p.call('reportWalletResult', { txHash: b.buyerPays(p) }
 const refusedWith = (b, status, error) => resignedAnswer(b, () => ({ error, message: `TEST ${error}` }), status);
 const idsOf = (sends) => sends.map(({ requestId }) => requestId);
 const textOf = (entry) => canonicalize(savedCommandBody(entry).body.payload);
-/** The buyer's process stops at its next write of a new command, once `gone` holds; `b.restart()` after `b.failWrites(null)` starts it again. */
-const stopAtNextCommand = (b) => b.failWrites(({ event }) => event === 'protocol_seller_command_saved');
+// The buyer stops after saving the answer, before saving the next pause.
+const stopAfterAnswer = (b) => b.failWrites(({ event }) => event === 'protocol_payment_progress');
+const progressTimer = () => new Error().stack.includes('at pollPayment (');
 /** Before any effect of the seller's payment work. */
 const ONLY_PAID = Object.freeze({ transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
 /** An approved purchase whose seller holds the payment from its observation on; `held.release()` lets it finish. */
@@ -63,6 +64,15 @@ function assertReasks(entries, label = '') {
   for (const [, entry] of later) assert.deepEqual([entry.reaskOf, textOf(entry)], [firstId, textOf(first)], `${label} a later request asks for the same payment and names the first`);
 }
 
+function assertLookups(b, entries) {
+  assert.equal(entries.length, 1);
+  const [[requestId, entry]] = entries, bodies = sentOn(b, PAYMENTS);
+  assert.ok(bodies.length >= 2);
+  assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), Array(bodies.length).fill(requestId));
+  assert.deepEqual(bodies, Array(bodies.length).fill(Buffer.from(entry.bodyB64, 'base64url').toString('utf8')));
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, ...Array(bodies.length - 1).fill('1')]);
+}
+
 test('a payment whose request expires while the seller works ends with the receipt at the next recheck', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
   // The evidence is in a block, the Deliverable is not yet, and the request that reported the payment runs out.
@@ -84,29 +94,122 @@ test('a payment that is still running is asked again in the same call until the 
   await call;
   assertReceiptHeld(b, p);
   const entries = entriesOn(b, p);
-  assert.ok(entries.length >= 2);
-  for (const [, entry] of entries.slice(0, -1)) assert.deepEqual(entry.answer.result.answer, IN_PROGRESS);
+  assertLookups(b, entries);
+  for (const { host } of b.relayed(PAYMENTS).slice(0, -1)) assert.deepEqual(JSON.parse(host.body.toString('utf8')).result.answer, IN_PROGRESS);
   assert.equal(entries.at(-1)[1].answer.result.answer.delivery.status, 'delivered');
-  assertReasks(entries);
-  assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), entries.map(([requestId]) => requestId), 'each request was sent once');
   const [first, second] = b.deadlines(PAYMENTS);
   assert.ok(first === PAYMENT_BUDGET_MS && second < PAYMENT_BUDGET_MS, 'both asks share one route budget');
 });
 
+test('a payment lookup after the seller restarts and its lease ends leads to one linked report', async (t) => {
+  const started = Promise.withResolvers(), stopped = Promise.withResolvers();
+  t.after(() => stopped.resolve());
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.host.interceptNextBaseCall('submitDelegatedPayment', async () => {
+    started.resolve();
+    await stopped.promise;
+    return { status: 'indeterminate', reason: 'demos-observation-invalid-result' };
+  });
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    if (ms === 2_000) throw new Error('TEST disconnect after the first lookup');
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
+  const call = report(b, p).catch(() => {});
+  await started.promise;
+  b.advanceBoth(PAYMENT_ANSWER_WAIT_MS);
+  await call;
+  assertLookups(b, entriesOn(b, p));
+  assert.equal(protocolOf(b, p).paymentProgress.lookup, true);
+  const signatures = b.signatures();
+  stopped.resolve();
+  await b.host.restart();
+  b.restart();
+  b.advanceBoth(301_000);
+  assert.equal(b.host.agent().retainsPaymentWork(p.jobId), false);
+  await p.call('protocolRecheck');
+  const { host } = b.relayed(PAYMENTS).at(-1);
+  assert.deepEqual([host.status, JSON.parse(host.body).error, host.headers['x-dacs-seller-peer']], [503, 'operation_uncertain', undefined]);
+  assertLookups(b, entriesOn(b, p));
+  assert.deepEqual(effectsOf(b, p), ONLY_PAID);
+  assert.equal(protocolOf(b, p).stage, 'payment-observed');
+  const { received, pause } = protocolOf(b, p).paymentProgress;
+  assert.equal(received, b.now());
+  assert.ok(pause >= 5_000 && pause <= 8_000);
+  b.restart();
+  b.advanceBoth(pause);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.equal(entriesOn(b, p).length, 2);
+  assertReasks(entriesOn(b, p));
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', '1', undefined]);
+  assert.equal(b.signatures(), signatures);
+});
+
+test('a delivery lookup overtaken by a saved payment pause returns a stale check and a later lookup verifies delivery', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.changeNext(PAYMENTS, resignedAnswer(b, () => IN_PROGRESS));
+  stopAfterAnswer(b);
+  await report(b, p).catch(() => {});
+  b.failWrites(null);
+  const [[requestId, initial]] = entriesOn(b, p), signatures = b.signatures();
+  assert.deepEqual(initial.answer.result.answer, IN_PROGRESS);
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    if (ms === 2_000) throw new Error('TEST stop after saving the lookup pause');
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
+  const held = b.holdNext(PAYMENTS), delivery = p.call('protocolRecheck');
+  await held.reached;
+  try {
+    b.changeNext(PAYMENTS, resignedAnswer(b, () => IN_PROGRESS));
+    await b.secondService().service.protocolRecheck({ operationId: p.id, token: p.token });
+  } finally { held.release(); }
+  const { operation } = await delivery;
+  const { paymentProgress, revision, stage } = protocolOf(b, p);
+  assert.deepEqual([paymentProgress.requestId, paymentProgress.lookup, paymentProgress.pause], [requestId, true, 2_000]);
+  assert.deepEqual(operation.state.protocol.notSaved, { savedRevision: revision, savedStage: stage });
+  const missed = b.events(p.id).filter(({ type }) => type === 'protocol_check_not_saved');
+  assert.equal(missed.at(-1).data.code, 'protocol_check_stale');
+  assert.deepEqual(entriesOn(b, p), [[requestId, initial]]);
+  b.advanceBoth(paymentProgress.pause);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assertLookups(b, entriesOn(b, p));
+  assert.equal(b.signatures(), signatures);
+});
+
 test('a buyer restarted while its payment is still running gets the receipt', async (t) => {
   const { b, p, held, outlast } = await heldPayment(t);
-  b.changeNext(PAYMENTS, (answer) => { stopAtNextCommand(b); return answer; });
+  const pauses = [], timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    pauses.push(ms);
+    if (pauses.length === 3) {
+      b.advanceBoth(1_500);
+      throw new Error('TEST restart during the pause');
+    }
+    if (pauses.length > 3) return timer(callback, ms, ...args);
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
   await Promise.all([outlast(), report(b, p).catch(() => {})]);
+  assert.deepEqual(pauses, [1_000, 2_000, 4_000]);
   assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the buyer stopped while it waited');
-  b.failWrites(null);
   b.restart();
   const recheck = p.call('protocolRecheck');
-  await until(() => b.relayed(PAYMENTS).length === 2, 'the restarted buyer\'s first answer');
+  await until(() => b.relayed(PAYMENTS).length === 4, 'the restarted buyer\'s first answer');
+  assert.equal(pauses[3], 2_500);
   assert.deepEqual(effectsOf(b, p), ONLY_PAID, 'the seller is still working');
   held.release();
   await recheck;
   assertReceiptHeld(b, p);
-  assertReasks(entriesOn(b, p));
+  assert.equal(pauses[4], 8_000);
+  assertLookups(b, entriesOn(b, p));
 });
 
 test('a buyer restarted after its payment request or the answer was lost gets the receipt', async (t) => {
@@ -176,7 +279,7 @@ test('after its session ended a buyer whose latest request was lost looks the on
 test('a session that ends while the payment runs does not keep the buyer from its receipt', async (t) => {
   const { b, p, held, outlast } = await heldPayment(t), txHash = b.buyerPays(p);
   b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() - LAST_MOMENT_MS);
-  b.changeNext(PAYMENTS, (answer) => { stopAtNextCommand(b); return answer; });
+  b.changeNext(PAYMENTS, (answer) => { stopAfterAnswer(b); return answer; });
   await Promise.all([outlast(), p.call('reportWalletResult', { txHash }).catch(() => {})]);
   b.failWrites(null);
   assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the payment was accepted in the session\'s last moment');
@@ -197,7 +300,7 @@ test('a payment made before the Agreement deadline is delivered once after it, a
   const { b, p, held, outlast } = await heldPayment(t, { sessionLifetimeMs: SHORT_SESSION_MS, paidHost: { nativeOptions: { deadlineSecAfterCommit: SHORT_DEADLINE_SEC } } }), { deadline } = b.native.agreementOf(p.jobId).terms;
   b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() - LAST_MOMENT_MS);
   const txHash = b.buyerPays(p);
-  b.changeNext(PAYMENTS, (answer) => { stopAtNextCommand(b); return answer; });
+  b.changeNext(PAYMENTS, (answer) => { stopAfterAnswer(b); return answer; });
   await Promise.all([outlast(), p.call('reportWalletResult', { txHash }).catch(() => {})]);
   b.failWrites(null);
   assert.deepEqual(entriesOn(b, p).map(([, entry]) => entry.answer?.result.answer), [IN_PROGRESS], 'the seller accepted the payment');
@@ -218,26 +321,25 @@ test('a payment made before the Agreement deadline is delivered once after it, a
 
 // Let the caller's monotonic clock spend the budget only on the pauses and the seller's waits. Each command still goes through
 // the delegated buyer, its store, the loopback connector, the seller and both signature checks.
-test('a full payment budget asks a second after each answer with one transfer and only fresh session requests', async (t) => {
-  const { b, p, held, outlast } = await heldPayment(t);
-  // Every ask after the first waits at the seller for the running payment, and the buyer pauses a second before it.
-  const LATER_ASK_MS = PAYMENT_ANSWER_WAIT_MS + 1_000, ASKS = 2 + Math.floor((PAYMENT_BUDGET_MS - 2_000) / LATER_ASK_MS);
+test('a full payment budget spaces progress checks with one transfer', (t) => countedProgress(t, PAYMENT_BUDGET_MS, 33));
+test('five minutes of immediate payment progress answers use one saved command', (t) => countedProgress(t, 300_000, 40));
+
+async function countedProgress(t, budget, asksExpected) {
+  const options = budget === PAYMENT_BUDGET_MS ? {} : { configure: (settings) => ({ ...settings, sellerRequestTimeoutMs: budget }) };
+  const { b, p, held, outlast } = await heldPayment(t, options);
+  const expected = [1_000, 2_000, 4_000, ...Array(asksExpected - 4).fill(8_000)];
   const txHash = b.buyerPays(p), before = b.host.counts.delegatedSignatures, wallet = b.signatures();
   const records = b.records(p.id).length, events = b.events(p.id).length;
   const timer = globalThis.setTimeout, pauses = [];
   let elapsed = 0;
   t.mock.method(performance, 'now', () => elapsed);
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
-    // Advance only the promise resolution in paymentCommand. The connector also uses a 1 s timer at the end.
-    if (ms === 1_000 && new Error().stack.includes('at paymentCommand (')) {
+    // The connector has timers of its own. Advance only the progress pause.
+    if (progressTimer()) {
       pauses.push(ms);
       elapsed += ms;
-      b.advanceBoth(ms);
-      return setImmediate(callback);
-    }
-    if (new Error().stack.includes('at runningPayment (')) {
-      elapsed += PAYMENT_ANSWER_WAIT_MS;
-      b.advanceBoth(PAYMENT_ANSWER_WAIT_MS);
+      // Count five minutes on the buyer's monotonic clock independently of the seller's lease.
+      if (budget === PAYMENT_BUDGET_MS) b.advanceBoth(ms);
       return setImmediate(callback);
     }
     return timer(callback, ms, ...args);
@@ -246,18 +348,20 @@ test('a full payment budget asks a second after each answer with one transfer an
   await outlast();
   await call;
   const entries = entriesOn(b, p), asks = b.commandSends(PAYMENTS);
-  assert.equal(asks.length, ASKS);
-  assert.deepEqual(pauses, Array(ASKS - 1).fill(1_000));
-  assert.deepEqual(b.deadlines(PAYMENTS), Array.from({ length: ASKS }, (_, i) => (i === 0 ? PAYMENT_BUDGET_MS : PAYMENT_BUDGET_MS - 1_000 - LATER_ASK_MS * (i - 1))));
-  assert.deepEqual(idsOf(asks), entries.map(([id]) => id));
-  assertReasks(entries);
+  assert.equal(asks.length, asksExpected);
+  assert.deepEqual(pauses, expected);
+  const deadlines = [budget];
+  for (const ms of expected) deadlines.push(deadlines.at(-1) - ms);
+  assert.deepEqual(b.deadlines(PAYMENTS), deadlines);
+  assertLookups(b, entries);
+  for (const { host } of b.relayed(PAYMENTS)) assert.deepEqual(JSON.parse(host.body.toString('utf8')).result.answer, IN_PROGRESS);
   for (const [, entry] of entries) assert.deepEqual(entry.answer.result.answer, IN_PROGRESS);
-  assert.equal(b.host.counts.delegatedSignatures - before, ASKS);
+  assert.equal(b.host.counts.delegatedSignatures - before, 1);
   assert.equal(b.signatures(), wallet, 'no wallet challenge or Agreement signed again');
   assert.equal(b.approvalSignatures(), 1);
   assert.equal(b.host.createsAt(fixedPriceAgreementLogicalAddress(p.jobId)), 1);
   assert.deepEqual(effectsOf(b, p), ONLY_PAID);
-  assert.equal(b.records(p.id).length - records, ASKS);
+  assert.equal(b.records(p.id).length - records, 1);
   assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, 1);
   const state = b.stored(p.id).state;
   assert.ok(b.events(p.id).length - events <= 6 * asks.length);
@@ -265,12 +369,12 @@ test('a full payment budget asks a second after each answer with one transfer an
   const saved = b.records(p.id).reduce((sum, [, row]) => sum + row.bodyB64.length + row.answer.bodyB64.length
     + Object.values(row.answer.headers).reduce((length, value) => length + value.length, 0), 0);
   const handoffs = Object.values(state.protocol.delegatedCommandHandoffs).reduce((sum, row) => sum + row.bodyB64.length + canonicalize(row.answer).length, 0);
-  // A seller that has no place left for a waiting command answers at once: the limits hold for one ask a second, too.
-  const busiest = PAYMENT_BUDGET_MS / 1_000 / ASKS;
+  // Project storage at the same stress factor of 240 one-second asks per 23 recorded commands.
+  const busiest = PAYMENT_BUDGET_MS / 1_000 / 23;
   assert.ok(saved * busiest < 16 * 1024 * 1024 && handoffs * busiest < 64 * 1024 * 1024 && Buffer.byteLength(JSON.stringify(state)) * busiest < 128 * 1024 * 1024);
-  t.diagnostic(JSON.stringify({ records: records + asks.length, saved, handoffs, stateBytes: Buffer.byteLength(JSON.stringify(state)),
+  t.diagnostic(JSON.stringify({ records: b.records(p.id).length, saved, handoffs, stateBytes: Buffer.byteLength(JSON.stringify(state)),
     history: b.events(p.id).length, addedEvents: b.events(p.id).length - events, journal: b.host.counts.journalRows,
     commands: b.commandSends().length, maxRequest: Math.max(...entries.map(([, entry]) => Buffer.from(entry.bodyB64, 'base64url').length)),
     maxAnswer: Math.max(...entries.map(([, entry]) => Buffer.byteLength(canonicalize(entry.answer)))) }));
   held.release();
-});
+}
