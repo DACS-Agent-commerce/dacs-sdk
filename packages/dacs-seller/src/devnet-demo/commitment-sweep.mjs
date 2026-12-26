@@ -19,6 +19,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
       return remaining;
     };
     try {
+      ended?.clear();
       const rows = await journal.entries();
       // Restore local decisions before the first potentially slow read.
       const pending = [];
@@ -26,7 +27,8 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         if (position % 128 === 0) check();
         const [key, row] = rows[position];
         if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== 'FinalityCommitmentRecord') continue;
-        if (row.stage === 'expired' || (row.stage !== 'verified' && row.commitmentClose?.resolved)) {
+        const resolved = row.stage !== 'verified' && row.commitmentClose?.resolved;
+        if (row.stage === 'expired' || (resolved && (row.commitmentClose.observed || !(row.commitmentClose.neverRuns || row.commitmentClose.numberUsedBy)))) {
           retries.delete(key);
           if (row.stage === 'expired' && row.commitmentClose?.proven && !row.commitmentClose.resolved) {
             const artifact = row.input.artifact;
@@ -34,9 +36,9 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
           }
           continue;
         }
-        if (row.stage === 'verified' ? row.unpaidClose?.digest : row.commitmentClose?.proven) {
+        if (row.stage === 'verified' ? row.unpaidClose?.digest : row.commitmentClose?.proven || resolved) {
           retries.delete(key);
-          if (!startup || row.stage === 'verified') {
+          if (!startup || row.stage === 'verified' || resolved) {
             check();
             try { await visit(key, row, { signal, check }); }
             catch { /* Restore only complete, authenticated decisions. */ }

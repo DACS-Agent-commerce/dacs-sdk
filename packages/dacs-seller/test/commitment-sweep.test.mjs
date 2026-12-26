@@ -96,6 +96,21 @@ test('a resolved inclusion enters unpaid review when the commitment verifies', a
   assert.equal(ended.size, 0);
 });
 
+test('local non-execution evidence needs a current row and a fresh review on restart', async () => {
+  const rows = [order(1, 'issued'), order(2, 'issued')], ended = new Map();
+  rows[0][1].commitmentClose = { resolved: true, neverRuns: true };
+  rows[1][1].commitmentClose = { resolved: true, numberUsedBy: 'b'.repeat(64) };
+  const sweep = commitmentSweep({ entries: () => rows }, async (name, row, turn) => {
+    assert.equal(turn.read, undefined);
+    ended.set(row.input.artifact.jobId, name);
+  }, ended);
+  await sweep(true);
+  assert.deepEqual([...ended.keys()], [1, 2]);
+  rows.pop();
+  await sweep();
+  assert.deepEqual([...ended.keys()], [1]);
+});
+
 test('the retry clock admits another read at two minutes', async () => {
   let now = 0, reads = 0;
   const sweep = commitmentSweep({ entries: () => [order(1)] }, (name, row, turn) =>

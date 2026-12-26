@@ -98,6 +98,7 @@ function shop(stopAt = 0, sent = false) {
       assert.equal(locked, false);
       node.locks++;
       if (node.atLock !== undefined) node.now = node.atLock;
+      node.onLock?.();
       locked = true;
       try { return await work(); } finally { locked = false; }
     } };
@@ -335,6 +336,47 @@ test('readback proving a different transaction used the number ends the close wi
   await s.open()();
   assert.equal(s.held().write.hash, other);
   assert.equal(s.node.calls.length, calls);
+});
+
+for (const end of ['neverRuns', 'numberUsedBy']) {
+  test(`the sweep restores an Agreement ended by ${end} only with its current evidence`, async () => {
+    const s = shop(), { key, transfer, intent } = s.first;
+    const sweep = s.open();
+    await sweep();
+    const calls = s.node.calls.length;
+    if (end === 'neverRuns') s.node.neverRuns = true;
+    else for (const name of [transfer, lane]) {
+      s.source.set(name, { ...s.source.get(name), stage: 'failed',
+        failure: { supersededByHash: sha256Hex('other'), blockNumber: 101 } });
+    }
+    await sweep();
+    assert.equal(s.ended(), intent.input.artifact.agreementHash);
+    assert.equal(s.artifacts.get(key).commitmentClose.resolved, true);
+    const restart = s.open();
+    await restart();
+    assert.equal(s.ended(), intent.input.artifact.agreementHash);
+    assert.equal(s.released(), false);
+    assert.equal(s.node.calls.length, calls);
+    s.node.onLock = () => s.artifacts.set(key, { ...intent, supersedes: { hash: s.first.hash } });
+    await restart();
+    assert.equal(s.ended(), undefined);
+  });
+}
+
+test('a proven approval end reaches the sweep without a prior closing mark', async () => {
+  const s = shop();
+  s.source.delete(lane);
+  s.source.delete(s.first.transfer);
+  s.artifacts.delete(wallet);
+  s.source.delete(s.first.entry('dispatch-started')[0]);
+  s.source.delete(s.first.entry('dispatch-withheld')[0]);
+  s.source.set(...s.first.entry('confirm-started'));
+  s.node.neverRuns = true;
+  await s.open()();
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+  s.node.neverRuns = false;
+  await s.open()();
+  assert.equal(s.ended(), undefined);
 });
 
 test('the withheld list omits a closed commitment while proof is pending', async () => {

@@ -104,7 +104,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     let row = await journal.get(key);
     turn?.check();
     if (snapshot && !isDeepStrictEqual(row, snapshot)) return;
-    if (row?.input?.artifactKind !== KIND || row.commitmentClose?.resolved || ['verified', 'expired'].includes(row.stage)) return;
+    if (row?.input?.artifactKind !== KIND || (!turn && row.commitmentClose?.resolved) || ['verified', 'expired'].includes(row.stage)) return;
     if (!row.commitmentClose && commitmentWindow(journal, row.input.artifact).remaining() > 0) return;
     const kept = await retained(key, row);
     if (!kept) return;
@@ -145,9 +145,20 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     };
     if (kept.observed || kept.neverRuns || kept.numberUsedBy) {
       const evidence = kept.observed ? { observed: true } : kept.numberUsedBy ? { numberUsedBy: kept.numberUsedBy } : { neverRuns: true };
-      if (row.commitmentClose) await recheck(() => save({ resolved: true, ...evidence }));
-      return;
+      if (row.commitmentClose?.resolved && !Object.keys(evidence).every(name => row.commitmentClose[name] === evidence[name])) return;
+      if (!row.commitmentClose && (kept.observed || !turn)) return;
+      return recheck(async () => {
+        if (row.commitmentClose && !row.commitmentClose.resolved) await save({ resolved: true, ...evidence });
+        if (!turn || kept.observed) return;
+        const artifact = row.input.artifact;
+        if (!row.supersedes && (await history.readOperation({ lane, ...operationOf(key, { hash: tx.hash }) })).length) return;
+        if (!isDeepStrictEqual(row, await journal.get(key)) || commitmentWindow(journal, artifact).remaining() > 0) return;
+        requireOwnership();
+        turn.check();
+        ended.set(artifact.jobId, artifact.agreementHash);
+      });
     }
+    if (row.commitmentClose?.resolved) return;
     if (turn && !turn.read) return;
     const { status } = await withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
