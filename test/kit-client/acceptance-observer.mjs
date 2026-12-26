@@ -220,6 +220,20 @@ export function checkNoncePrivacy(artifacts, nonces) {
     }
   };
   scanItems('logs-and-errors', artifacts.logsAndErrors, false);
+  if (artifacts.stores !== undefined) {
+    for (const [check] of Object.values(NONCE_CONTROLS)) {
+      const partial = check === 'public-while-open';
+      if (check !== 'logs-and-errors') scanItems(check, artifacts.logsAndErrors, partial);
+      if (!artifacts.stores?.length) failures.push({ check, surface: 'stores', matchKind: 'not observed' });
+      for (const table of artifacts.stores ?? []) {
+        if (table.status !== 'observed') {
+          failures.push({ check, surface: safeSurface(table.surface), matchKind: table.status });
+          continue;
+        }
+        table.forEachText((text) => scanText(check, table.surface, text, partial));
+      }
+    }
+  }
   for (const req of artifacts.requests ?? []) {
     if (req.unreadable === true) { failures.push({ check: 'request-addresses', surface: safeSurface(req.surface ?? 'request'), matchKind: 'unreadable' }); continue; }
     const name = checkSurface('request-addresses', req.surface ?? 'request', false).out;
@@ -250,6 +264,8 @@ export function classifyNodeRequest({ method, url, body = '', credentialAddresse
     : STORAGE_ADDR.test(text);
   let parsedBody;
   try { parsedBody = body ? JSON.parse(body) : null; } catch { parsedBody = null; }
+  const calls = Array.isArray(parsedBody) ? parsedBody : [parsedBody];
+  if (upper === 'POST' && calls.some((call) => call?.method === 'gcr_routine' && call.params?.[0]?.method === 'getIdentities')) return 'credential-record';
   const rpcCall = parsedBody?.params?.[0]?.message ?? parsedBody?.params?.[0]?.extra ?? parsedBody?.method ?? null;
   if (upper === 'POST' && rpcCall === 'getStorageProof' && asksForCredential(body)) return 'credential-proof';
   if (upper === 'GET' && path.startsWith('/storage-program/') && asksForCredential(path)) return 'credential-record';
