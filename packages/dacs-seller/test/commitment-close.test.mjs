@@ -57,7 +57,7 @@ function shop(stopAt = 0) {
     observeIdentity: async () => pins.chainIdentity,
     fetchImpl: async (url, options) => {
       assert.ok(locked && artifacts.get(key).commitmentClose);
-      if (url.includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
+      if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
       const { message, data } = JSON.parse(options.body).params[0];
       node.calls.push(message);
       if (node.fail === message) throw new Error('unreadable');
