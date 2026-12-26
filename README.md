@@ -122,6 +122,13 @@ and retains compact exact provenance in an SDK-reserved signal inside the
 signed CVR. The signal remains advisory under DACS-2, while failed native
 qualification is a mandatory precondition that prevents all Vet effects.
 
+In the internal presentation contract, a buyer or seller can issue a first
+or replacement challenge only if its deadline is later than the clock reading
+plus uncertainty and no later than the job deadline. A lifetime must exceed
+the uncertainty and fit within the time left on the job. An `already-ended`
+refusal leaves the job open. Neither party records an answer or uses the nonce,
+and the issuer can retry the same request with a suitable lifetime.
+
 The default Vet `ParserSpec` engine supports RFC 9535 JSONPath (including
 filters), CSS selectors, XPath 1.0, and actual RE2 matching. It parses detached
 content only and fails closed on malformed input; see the

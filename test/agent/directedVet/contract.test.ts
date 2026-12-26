@@ -67,7 +67,7 @@ const HANDOFFS: HandoffsFile = JSON.parse(
 ) as HandoffsFile;
 
 const HANDOFFS_DIGEST =
-  "350294f4a48e577ba7a629749af3d429ee423cc99b29f93f0229da2a1c298b7b";
+  "a3e0541b60a859e929d4762f539316b902f52a717780191570268344a2411b1f";
 
 const ALL_KINDS: readonly ResultKind[] = [
   "passed",

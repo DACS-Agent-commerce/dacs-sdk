@@ -1696,6 +1696,60 @@ for (const direction of DIRECTIONS) {
     });
 
     describe("the end of a challenge", () => {
+      function issuedUntil(until: number): SavedChallenge[] {
+        return directionSetup(direction).openHistory().challenges.map(row => ({
+          ...row, challenge: { ...row.challenge, until },
+        }));
+      }
+
+      it.each(["first", "replacement"])("a refused %s challenge leaves the request and nonce free", (kind) => {
+        const s = directionSetup(direction);
+        const store = new ModelStore();
+        const time = { now: 10, uncertainty: 0 };
+        const before: ChallengeHistory = { job: "unpaid", deadline: 100, challenges: kind === "first" ? [] : issuedUntil(9) };
+        store.seed(SESSION.job, before);
+        const ask = s.ask({ request: "req-2", lifetime: -1 });
+        const refused = decideAsk(store.history(SESSION.job), ask, time);
+        expect(refused).toEqual({ refusal: "already-ended", challenge: null, save: null });
+        expect(store.saveAsk(SESSION.job, refused)).toBe(true);
+
+        const message = s.msg({ nonce: ask.nonce });
+        const missing = store.historyForNonce(SESSION.job, ask.nonce);
+        expect(missing).toBeNull();
+        const answer = decideAnswer(missing, message, time);
+        expect(answer).toEqual({ refusal: "no-issued-nonce", changes: [], endsJob: false });
+        expect(store.saveDecision(SESSION.job, answer)).toBe(true);
+        expect(store.history(SESSION.job)).toEqual(before);
+        expect(acceptedChallenge(store.history(SESSION.job))).toBeNull();
+
+        const retry = decideAsk(store.history(SESSION.job), { ...ask, lifetime: 90 }, time);
+        expect(retry.refusal).toBeNull();
+        expect(retry.challenge?.until).toBe(100);
+        expect(store.saveAsk(SESSION.job, retry)).toBe(true);
+        const issued = store.historyForNonce(SESSION.job, ask.nonce);
+        const attempt = decideAnswer(issued, message, time);
+        expect(attempt.refusal).toBeNull();
+        expect(store.saveDecision(SESSION.job, attempt)).toBe(true);
+        const proved = decideCheck(store.history(SESSION.job), { owner: message.owner, outcome: "proved" });
+        expect(store.saveDecision(SESSION.job, proved)).toBe(true);
+        const after = store.history(SESSION.job);
+        expect(after.job).toBe("unpaid");
+        expect(acceptedChallenge(after)?.challenge).toEqual(retry.challenge);
+      });
+
+      it("can issue a challenge with one millisecond left beyond clock uncertainty", () => {
+        const s = directionSetup(direction);
+        const time = { now: 10, uncertainty: 2 };
+        for (const challenges of [[], issuedUntil(8)]) {
+          const history: ChallengeHistory = { job: "unpaid", deadline: 13, challenges };
+          const ask = s.ask({ request: "req-2", lifetime: 2 });
+          expect(decideAsk(history, ask, time).refusal).toBe("already-ended");
+          const decision = decideAsk(history, { ...ask, lifetime: 3 }, time);
+          expect(decision.save?.challenge.until).toBe(13);
+          expect(decideAsk({ ...history, deadline: 12 }, ask, time).refusal).toBe("job-deadline-passed");
+        }
+      });
+
       it("a challenge ends after its lifetime when the job lasts longer", () => {
         const s = directionSetup(direction);
         const res = decideAsk(

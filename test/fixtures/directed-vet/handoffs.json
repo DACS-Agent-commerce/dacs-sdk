@@ -1517,6 +1517,44 @@
       }
     },
     {
+      "name": "a buyer challenge that has already ended refuses no direction",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "refused",
+          "why": "already-ended"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "absent"
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "buyerAboutSeller"
+      }
+    },
+    {
+      "name": "a seller challenge that has already ended refuses no direction",
+      "buyerAsks": "nothing",
+      "pair": {
+        "buyerAboutSeller": {
+          "for": "buyerAboutSeller",
+          "state": "absent"
+        },
+        "sellerAboutBuyer": {
+          "for": "sellerAboutBuyer",
+          "state": "refused",
+          "why": "already-ended"
+        }
+      },
+      "expect": {
+        "refusal": "result-malformed",
+        "direction": "sellerAboutBuyer"
+      }
+    },
+    {
       "name": "a message with the nonce of another job refuses no direction",
       "buyerAsks": "nothing",
       "pair": {

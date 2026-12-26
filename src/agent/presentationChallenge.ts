@@ -110,7 +110,7 @@ export function decideAsk(history: ChallengeHistory, ask: ChallengeAsk, time: Ti
   const [oldest, ...later] = challenges;
   const barred = oldest
     ? replacementRefusal([oldest, ...later], challenge, time, deadline)
-    : isInTime(time, deadline) ? newChallengeRefusal(challenge, deadline) : "job-deadline-passed";
+    : isInTime(time, deadline) ? newChallengeRefusal(challenge, time, deadline) : "job-deadline-passed";
   const known = challenges.find((saved) => saved.request === ask.request);
   if (known && barred !== "already-answered") {
     const live = known === challenges[challenges.length - 1] && isInTime(time, known.challenge.until);
