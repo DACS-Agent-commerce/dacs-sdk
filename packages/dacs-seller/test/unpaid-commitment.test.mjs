@@ -437,38 +437,38 @@ for (const [label, payment, block, unreadable, earlier] of [
   });
 }
 
-for (const [label, stamp] of [['null', null], ['an empty text', ''], ['false', false], ['an empty list', []], ['zero', 0], ['a negative number', -1],
-  ['a number as text', '1793102415'], ['a fraction', 1793102415.5], ['missing', undefined]]) {
-  test(`a payment stays counted while the time of its block is ${label}, and no place is freed until every time can be read`, async t => {
-    const f = await shop(t, { agreementBlock: COMMITTED, earlier: 0 }), { r } = f, job = resumeJob(214);
-    r.node.blockAt = r.clock.now();
-    f.transfer(buyer.address, '1', COMMITTED - 1);
-    await f.begin(job);
-    f.reads();
-    let time = performance.now(), asked = 0;
-    t.mock.method(performance, 'now', () => time);
-    await f.mark(job);
-    f.override = (message, data) => {
-      if (message !== 'getBlockByNumber' || data.blockNumber !== COMMITTED - 1) return undefined;
-      asked++;
-      return response({ number: COMMITTED - 1, status: 'confirmed', hash: r.node.blockHash(COMMITTED - 1), validation_data: { simulated: true },
-        content: { timestamp: stamp, previousHash: f.chainIdentity(), ordered_transactions: f.wallet.filter(tx => tx.blockNumber === COMMITTED - 1).map(tx => tx.hash) } });
-    };
-    r.node.head = MARK + 16;
-    f.advanceTo(f.admitted(job) + HOUR);
+test('a block without a readable time frees no place, whatever stands there, until its time can be read', async t => {
+  const f = await shop(t, { agreementBlock: COMMITTED, earlier: 0 }), { r } = f, job = resumeJob(214);
+  r.node.blockAt = r.clock.now();
+  f.transfer(buyer.address, '1', COMMITTED - 1);
+  await f.begin(job);
+  f.reads();
+  let time = performance.now(), asked = 0, stamp;
+  t.mock.method(performance, 'now', () => time);
+  await f.mark(job);
+  f.override = (message, data) => {
+    if (message !== 'getBlockByNumber' || data.blockNumber !== COMMITTED - 1) return undefined;
+    asked++;
+    return response({ number: COMMITTED - 1, status: 'confirmed', hash: r.node.blockHash(COMMITTED - 1), validation_data: { simulated: true },
+      content: { timestamp: stamp, previousHash: f.chainIdentity(), ordered_transactions: f.wallet.filter(tx => tx.blockNumber === COMMITTED - 1).map(tx => tx.hash) } });
+  };
+  r.node.head = MARK + 16;
+  f.advanceTo(f.admitted(job) + HOUR);
+  for (stamp of [null, '', false, [], 0, -1, '1793102415', 1793102415.5, undefined]) {
+    const before = asked, label = JSON.stringify(stamp) ?? 'missing';
     time += 900_000;
     await f.sweep();
-    assert.ok(asked > 0, 'the block without a readable time was read');
-    assert.equal((await f.proof(job)).digest, undefined);
+    assert.ok(asked > before, `the block was read with the time ${label}`);
+    assert.equal((await f.proof(job)).digest, undefined, label);
     await f.refresh();
-    assert.equal(f.places(), 1);
-    f.override = () => undefined;
-    time += 900_000;
-    await f.sweep();
-    await f.refresh();
-    assert.equal(f.places(), 0);
-  });
-}
+    assert.equal(f.places(), 1, label);
+  }
+  f.override = () => undefined;
+  time += 900_000;
+  await f.sweep();
+  await f.refresh();
+  assert.equal(f.places(), 0);
+});
 
 for (const [label, change, outcome] of [
   ['resumes after the last fully checked buyer number', null, 'resumed'],
