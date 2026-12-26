@@ -17,6 +17,59 @@ const node = (version, forks) => ({ ...networkInfo(), nodeVersion: { version }, 
 const fork = (change) => node('1.0.0-rc.33', { referenceBlockRoom10: FORK, nonceIntegrity: { ...FORK, ...change } });
 const cancel = (w, p) => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
 
+for (const nonce of [4, 5, 6]) {
+  test(`verification reads buyer nonce ${nonce} against a handoff at 5`, async t => {
+    const w = await retainedLaneWorld(t, standIns, { signedLane: () => 'signed', closePayment: () => assert.fail('payment stays held') });
+    const p = await w.handOff('TEST-verify-number', { createNonce: 5 });
+    const coords = w.coordinates.get(p.operationId), history = w.history(p), rows = await w.durable.entries();
+    assert.equal(coords.nonceFence, 5);
+    w.chainNonce = nonce;
+    const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId });
+    assert.equal(operation.status, nonce === 6 ? 'payment_uncertain' : 'payment_handoff');
+    assert.equal(w.operation(p).status, operation.status);
+    assert.deepEqual(w.coordinates.get(p.operationId), coords);
+    assert.deepEqual(await w.durable.entries(), rows);
+    if (nonce === 6) {
+      assert.equal(verification.outcome, 'hash_required');
+      assert.ok(w.history(p).some(({ data }) => data?.usedNonce === 6));
+    } else {
+      assert.deepEqual(w.history(p), history);
+      assert.equal(verification.outcome, nonce === 4 ? 'chain_unavailable' : 'not_broadcast');
+      if (nonce === 4) assert.match(verification.reason, /node is behind.*do not pay again/i);
+      const again = await w.service.prepareHandoff({ operationId: p.operationId, token: p.token });
+      assert.equal(again.payload, null);
+    }
+  });
+
+  test(`failed payment cancellation reads buyer nonce ${nonce} against a handoff at 5`, async t => {
+    const w = await retainedLaneWorld(t, standIns), p = await w.handOff('TEST-cancel-number', { createNonce: 5 });
+    assert.equal(w.coordinates.get(p.operationId).nonceFence, 5);
+    await w.sendRecorded(p, { hash: HASH });
+    w.node.set(p, { hash: HASH, mode: 'failed' });
+    assert.equal((await w.reportPortal(p, HASH)).verification.outcome, 'execution_failed');
+    w.chainNonce = nonce;
+    // Inclusion alone does not establish that the failure used the number.
+    if (nonce === 6) w.native.statusAnswer = { state: 'included', blockNumber: PAID_BLOCK };
+    const transfer = () => w.durable.get(`devnet/native-transfer/${HASH}`), sent = await transfer();
+    const result = await cancel(w, p);
+    assert.equal(result.cancelled, nonce === 5);
+    assert.equal(w.operation(p).status, nonce === 5 ? 'cancelled' : 'payment_uncertain');
+    const refused = w.history(p).filter(({ type }) => type === 'cancel_refused');
+    if (nonce === 5) {
+      assert.equal(refused.length, 0);
+      assert.equal((await transfer()).stage, 'failed');
+    } else {
+      assert.deepEqual(refused.map(({ data }) => data), [{
+        reason: nonce === 4 ? 'cancel refused: node is behind the buyer nonce at handoff' : 'cancel refused: buyer nonce advanced since handoff', nonce,
+      }]);
+      if (nonce === 4) {
+        assert.deepEqual(await transfer(), sent);
+        assert.equal(w.history(p).some(({ data }) => data?.usedNonce !== undefined), false);
+      }
+    }
+  });
+}
+
 // A payment that the wallet sent and the node reports as failed. Its number is the one after the number saved at the handoff.
 async function failedPayment(t, key = 'TEST-failed', options = {}) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, ...options }), p = await w.handOff(key, { createNonce: 1 });

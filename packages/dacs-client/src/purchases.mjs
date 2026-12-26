@@ -1867,11 +1867,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return { operation, verification: { outcome: 'network_identity_mismatch', reason: error.code, mismatches: [error.message] } };
       }
       const nonce = await chain.getAddressNonce(operation.terms.buyer.wallet);
+      if (nonce < coords.nonceFence) return { operation, verification: { outcome: 'chain_unavailable', reason: 'The node is behind the buyer nonce saved at handoff. Check again later and do not pay again.' } };
       if (nonce !== coords.nonceFence) {
         if (closesPayments(protocol) && usesNativeAgreementPayment(operation)) noteUsed(operation, coords, nonce);
-        // A handoff whose transfer the operator's source refuses sent nothing
-        // through it: it stays payment_handoff, and cancelling it decides from
-        // what used its nonce (refusedHandoff).
+        // A transfer refused by the operator's source stays in payment_handoff.
+        // Cancellation checks what used its nonce (refusedHandoff).
         if (usesNativeAgreementPayment(operation) && await protocol?.nativePaymentRefused?.(operation, coords)) {
           return { operation, verification: { outcome: 'not_broadcast', detail: 'the operator\'s source refused this handoff\'s transfer (it has a cancelled payment\'s terms), so it was not sent; the buyer nonce was used by another write. Cancel it (cancel_wallet_handoff).' } };
         }
@@ -2155,7 +2155,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             await assertBoundDomain(checked.operation);
             const nonce = await chain.getAddressNonce(operation.terms.buyer.wallet);
             const refuse = (extra) => {
-              const refused = { reason: 'cancel refused: buyer nonce advanced since handoff', nonce };
+              const refused = { reason: nonce < coords.nonceFence ? 'cancel refused: node is behind the buyer nonce at handoff' : 'cancel refused: buyer nonce advanced since handoff', nonce };
               ops.record(operation.id, 'cancel_refused', refused);
               return { operation: move(checked.operation, 'payment_uncertain', refused), cancelled: false, ...extra };
             };
