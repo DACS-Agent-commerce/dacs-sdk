@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import { Socket } from 'node:net';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementRequest } from './helpers/tp1-node-fixture.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 import { openScriptedApprovalChannel } from './helpers/scripted-approval-channel.mjs';
@@ -17,8 +17,14 @@ const CHILD = fileURLToPath(import.meta.url);
 const FEE = Object.freeze({ feeCeilingOs: '50000000000' });
 const CONTENT_MAX = 262144, REQUEST_FRAME_MAX = 262208, ANSWER_FRAME_MAX = 4096, MAX_ID = Number.MAX_SAFE_INTEGER;
 const bytes = text => Buffer.byteLength(text);
-const requestFrame = (id, request, pad = '') => `{"type":"approval-request",${pad}"id":${id},"request":${canonicalize(request)}}\n`;
+const requestFrame = (id, request, pad = '') => `{"type":"approval-preview",${pad}"id":${id},"request":${canonicalize(request)}}\n`;
 const answerFrame = (id, answer, pad = '') => `{"type":"approval-answer","id":${id},"answer":${JSON.stringify(answer)}}${pad}\n`;
+const receipt = (type, id, request) => ({ type, id, requestSha256: sha256Hex(canonicalize(request)) });
+const lineOf = frame => `${JSON.stringify(frame)}\n`;
+async function confirm(host, n, id, request) {
+  assert.deepEqual(await host.frame(n), receipt('approval-take', id, request));
+  host.socket.write(lineOf(receipt('approval-confirm', id, request)));
+}
 const hasCode = code => error => { assert.equal(error?.code ?? error?.message, code, error?.stack); return true; };
 /** The extra member of each execute call the scripted node saw: its confirmations and broadcasts. */
 const effectsOf = w => w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra);
@@ -33,12 +39,15 @@ function serve(handle, cleanup = async () => {}) {
   });
 }
 
-// Pause the socket that wrote this request before the event loop can deliver any answer.
-function askPaused(step, request) {
+// Pause reads at the request or at the take, before the next reply can arrive.
+function askPaused(step, request, atConfirmation) {
   const write = mock.method(Socket.prototype, 'write', { times: 1 });
   const answer = step.approval(request);
   const socket = write.mock.calls[0].this;
-  socket.pause();
+  if (atConfirmation) {
+    const send = socket.write;
+    mock.method(socket, 'write', function (...args) { socket.pause(); return send.apply(socket, args); }, { times: 1 });
+  } else socket.pause();
   return { answer, resume: () => socket.resume() };
 }
 
@@ -67,35 +76,44 @@ async function rawChild() {
 
 async function paidCreateChild() {
   const cleanups = [], t = { after: fn => cleanups.push(fn), mock };
-  let stop = false, paused;
+  let stop = false, paused, puts = 0;
   const stopped = () => stop;
-  const w = await keystoreWorld(t, keystoreDir(t).file(), { stopped }), counts = await buildCountingSigns(t, w), create = await agreementRequest(w, { complete: true });
+  const journalWrap = journal => ({ ...journal, put(...args) { puts++; return journal.put(...args); } });
+  const w = await keystoreWorld(t, keystoreDir(t).file(), { stopped }, { journalWrap }), counts = await buildCountingSigns(t, w), create = await agreementRequest(w, { complete: true });
   const step = openChildApprovalStep({ fd: 4, stopped }), previews = [], authorized = { count: 0 };
   // Forwarding spies: they see the real preview and authorization and change nothing.
   const view = { preparePaidWrite: async (...args) => { const preview = await w.session.wallet.preparePaidWrite(...args); previews.push(preview); return preview; },
     authorizePaidWrite: (...args) => { authorized.count++; return w.session.wallet.authorizePaidWrite(...args); } };
   const signedBefore = counts.inSign, journalBefore = JSON.stringify(await w.journal.entries());
+  const putsBefore = puts;
   const marks = async () => ({ authorized: authorized.count, signed: counts.inSign - signedBefore, effects: effectsOf(w), broadcasts: w.node.broadcasts.length,
     journalUnchanged: JSON.stringify(await w.journal.entries()) === journalBefore });
   serve(async ({ op }) => {
     if (op === 'marks') return marks();
-    if (op === 'stop' || op === 'expire') {
+    if (op === 'puts') return { saved: puts - putsBefore };
+    if (op === 'stop' || op === 'expire' || op === 'resume') {
       if (op === 'stop') stop = true;
-      else w.clock.advance(previews[0].expiresAt - w.clock.now());
+      else if (op === 'expire') w.clock.advance(previews[0].expiresAt - w.clock.now());
       paused.resume();
       return {};
     }
-    const approval = op === 'pause' ? content => {
-      paused = askPaused(step, content);
+    const approval = async content => {
+      if (op === 'pay') return step.approval(content);
+      if (op === 'hold') {
+        const hold = Promise.withResolvers();
+        paused = { answer: await step.approval(content), resume: hold.resolve };
+        process.stdout.write(`${JSON.stringify({ tag: 'answered' })}\n`);
+        await hold.promise;
+      } else paused = askPaused(step, content, op === 'pause-confirm');
       return paused.answer;
-    } : step.approval;
+    };
     const authorizePaidSend = createPaidSendAuthorizer({ approval, stopped });
     let permit;
     try { permit = await authorizePaidSend(view, create, FEE); } catch (error) {
       return { answer: await paused?.answer, declined: error.code, ...(await marks()) };
     }
     const beforeSend = await marks(), sent = await inPlainPass(w, () => w.session.wallet.request(create, { paidApproval: permit }));
-    return { content: canonicalize(previews[0].content), storageBytes: previews[0].content.content.storageBytes, beforeSend, success: sent.success, ...(await marks()) };
+    return { answer: await paused?.answer, content: canonicalize(previews[0].content), storageBytes: previews[0].content.content.storageBytes, beforeSend, success: sent.success, ...(await marks()) };
   }, async () => { for (const cleanup of cleanups.reverse()) await cleanup(); });
 }
 
@@ -158,8 +176,9 @@ else {
     assert.deepEqual(await host.opened, { tag: 'open', ok: true });
     for (const [n, answer, expected] of [[1, true, true], [2, false, false], [3, 1, false], [4, 'true', false]]) {
       const pending = host.ask({ method: 'sign', n });
-      assert.deepEqual(await host.frame(n), { type: 'approval-request', id: n, request: { method: 'sign', n } });
+      assert.deepEqual(await host.frame(n === 1 ? 1 : n + 1), { type: 'approval-preview', id: n, request: { method: 'sign', n } });
       host.socket.write(answerFrame(n, answer));
+      if (expected) await confirm(host, 2, n, { method: 'sign', n });
       assert.equal((await pending).result, expected, JSON.stringify(answer));
     }
     for (const reply of ['{"type":"approval-answer","id":1', '{"type":"approval-answer","id":1,"answer":true,"extra":1}']) {
@@ -193,6 +212,7 @@ else {
     assert.deepEqual(frames.map(frame => frame.id).sort(), [1, 2]);
     const idOf = n => frames.find(frame => frame.request.n === n).id;
     host.socket.write(answerFrame(idOf('second'), true) + answerFrame(idOf('first'), false));
+    await confirm(host, 3, idOf('second'), { method: 'sign', n: 'second' });
     assert.deepEqual([(await first).result, (await second).result], [false, true]);
     host.socket.write(answerFrame(idOf('first'), true));
     assert.equal((await host.ask({ method: 'sign', n: 'third' })).result, false, 'a late answer for a settled id closes the step');
@@ -238,6 +258,7 @@ else {
       const host = rawHost(t), pending = host.ask({ method: 'sign' });
       await host.frame(1);
       host.socket.write(answerFrame(1, true, ' '.repeat(size - bytes(answerFrame(1, true)))));
+      if (expected) await confirm(host, 2, 1, { method: 'sign' });
       assert.equal((await pending).result, expected, `${size} bytes`);
     }
   });
@@ -417,8 +438,8 @@ else {
     assert.equal((await launch(t, later).ask({ method: 'sign' })).result, true);
   });
 
-  test('a paid child reads a sent approval after close and signs nothing on stop or expiry', async t => {
-    for (const [op, declined, authorized] of [['stop', 'writes_stopped', 0], ['expire', 'paid_approval_expired', 1]]) {
+  test('a paid child refuses a sent answer at close and signs nothing on resume, stop or expiry', async t => {
+    for (const op of ['resume', 'stop', 'expire']) {
       let stopped = false;
       const queue = answerQueue(), { channel } = await scripted(t, { stopped: () => stopped, answer: queue.answer });
       const child = launch(t, channel, 'paid-create'), paid = child.call({ op: 'pause' });
@@ -428,9 +449,47 @@ else {
       stopped = op === 'stop';
       await channel.close();
       await child.call({ op });
-      assert.deepEqual(await paid, { tag: 'call-1', answer: true, declined, authorized, signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+      assert.deepEqual(await paid, { tag: 'call-1', answer: false, declined: 'paid_send_declined', authorized: 0,
+        signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+      assert.equal((await child.call({ op: 'puts' })).saved, 0);
       await child.exit();
     }
+  });
+
+  test('a paid child checks stop and expiry after a confirmed approval', async t => {
+    for (const [op, declined, authorized] of [['stop', 'writes_stopped', 0], ['expire', 'paid_approval_expired', 1]]) {
+      const { channel } = await scripted(t, { answer: () => true });
+      const child = launch(t, channel, 'paid-create'), paid = child.call({ op: 'hold' });
+      await child.reply('answered');
+      await channel.close();
+      await child.call({ op });
+      assert.deepEqual(await paid, { tag: 'call-1', answer: true, declined, authorized, signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+      assert.equal((await child.call({ op: 'puts' })).saved, 0);
+      await child.exit();
+    }
+  });
+
+  test('a paid child reads a confirmation after close and signs once', async t => {
+    const { channel, asked } = await scripted(t, { answer: () => true });
+    const child = launch(t, channel, 'paid-create'), socket = child.child.stdio[4], write = socket.write;
+    const confirmed = Promise.withResolvers();
+    t.mock.method(socket, 'write', function (chunk, ...args) {
+      const result = write.call(socket, chunk, ...args);
+      const frame = JSON.parse(chunk);
+      if (frame.type === 'approval-confirm') confirmed.resolve(frame);
+      return result;
+    });
+    const paid = child.call({ op: 'pause-confirm' });
+    const frame = await confirmed.promise;
+    assert.deepEqual(frame, receipt('approval-confirm', 1, asked()[0]));
+    assert.deepEqual(await child.call({ op: 'marks' }), { tag: 'call-2', authorized: 0, signed: 0, effects: [], broadcasts: 0, journalUnchanged: true });
+    await channel.close();
+    await child.call({ op: 'resume' });
+    const { answer, success, authorized, signed, effects, broadcasts } = await paid;
+    assert.deepEqual({ answer, success, authorized, signed, effects, broadcasts },
+      { answer: true, success: true, authorized: 1, signed: 1, effects: ['confirmTx', 'broadcastTx'], broadcasts: 1 });
+    assert.ok((await child.call({ op: 'puts' })).saved > 0);
+    await child.exit();
   });
 
   test('the child accepts a delivered approval and refuses an unsent approval at close', async t => {
@@ -456,7 +515,7 @@ else {
       "import { Socket } from 'node:net';",
       "const s = new Socket({ fd: 4, readable: false, writable: true });",
       "s.on('error', () => {});",
-      "const frames = Array.from({ length: 2500 }, (_, i) => JSON.stringify({ type: 'approval-request', id: i + 1, request: { method: 'sign' } }) + '\\n').join('');",
+      "const frames = Array.from({ length: 2500 }, (_, i) => JSON.stringify({ type: 'approval-preview', id: i + 1, request: { method: 'sign' } }) + '\\n').join('');",
       "s.write(frames, () => process.stdout.write('sent\\n'));",
       'setInterval(() => {}, 10000);',
     ].join('\n');
