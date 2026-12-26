@@ -716,9 +716,12 @@ test('commit-on-signature uses rig transaction domain only inside scope and list
   const signedBare = { hash, content, signature: { type: 'ed25519', data: bareSig } };
   const signedRig = { hash, content, signature: { type: 'ed25519', data: rigSig } };
 
-  // Outside rig: bare-hash signature accepted, rig-domain signature refused.
-  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim));
-  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim), /buyer has not authorized/);
+  // The explicitly selected bare hash accepts only the corresponding signature.
+  for (const options of [undefined, {}, { domain: undefined }, Object.create({ domain: BARE_HASH_DOMAIN })]) {
+    assert.throws(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, options), /buyer has not authorized/);
+  }
+  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(signedBare, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }));
+  assert.throws(() => verifyAgreementCreateAuthorization(signedRig, agreement, logicalAddress, writerClaim, { domain: BARE_HASH_DOMAIN }), /buyer has not authorized/);
 
   await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async profile => {
     // Inside rig: the node's answer names the form; the rig-domain signature is accepted and the bare-hash one refused.

@@ -1,6 +1,6 @@
 import { canonicalize, contentHash, finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../signatures.mjs';
-import { BARE_HASH_DOMAIN, assertNoCallerSignatureDomain, verifyTransactionSignature } from './transaction-signature-domain.mjs';
+import { assertNoCallerSignatureDomain, verifyTransactionSignature } from './transaction-signature-domain.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 const plainJson = value => JSON.parse(canonicalize(value));
 
@@ -21,7 +21,7 @@ export async function verifySignatureAgreement(agreement, session, verify) {
 // the one `domain` names; inside a rig scope a domain that differs from the profile is refused.
 export function verifyAgreementCreateAuthorization(signed, agreement, logicalAddress, writer, options = {}) {
   assertNoCallerSignatureDomain(options);
-  const { domain = BARE_HASH_DOMAIN } = options;
+  const domain = Object.hasOwn(options, 'domain') ? options.domain : undefined;
   const c = signed?.content, op = c?.data?.[1], owner = addressForClaim(writer);
   const programName = logicalToStorageProgramName(logicalAddress);
   if (!c || !/^[0-9a-f]{64}$/.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
