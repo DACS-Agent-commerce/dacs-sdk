@@ -41,6 +41,24 @@ async function checkUntil(b, p, stage) {
     if (protocolOf(b, p).stage === stage) return;
   }
 }
+/**
+ * One check that is still asking when the seller's lease ends. The shared clock stands still while a call runs, so it is moved past the lease
+ * once the buyer has saved two answers that the payment is in progress, in the pause before it asks again; the same call must then bring the order.
+ */
+async function checkPastTheLease(b, p) {
+  b.advanceBoth(REASK_GAP_MS);
+  const saved = () => entriesOn(b, p, PAYMENTS).filter(([, entry]) => entry.stage === 'answered').length;
+  const before = b.relayed(PAYMENTS).length, savedBefore = saved(), asked = () => sellerAnswers(b, PAYMENTS).slice(before);
+  let over = false;
+  const check = p.call('protocolRecheck').finally(() => { over = true; });
+  check.catch(() => {});
+  for (let tries = 0; !over && saved() < savedBefore + 2 && tries < 2_400; tries += 1) await new Promise((resolve) => { setTimeout(resolve, 25); });
+  assert.deepEqual(asked().slice(0, 2), ['200 held', '200 held'], 'two answers within a minute that the payment is in progress, while the seller holds its lease');
+  assert.deepEqual([over, protocolOf(b, p).stage], [false, 'payment-observed'], 'the call is still asking and nothing is delivered before the lease ends');
+  b.advanceBoth(PAST_THE_LEASE_MS);
+  await check;
+  assert.equal(protocolOf(b, p).stage, 'delivered');
+}
 /** Asserts that every later command on `route` is a new request that names the first and carries its payload byte for byte. */
 function assertAskedAgain(b, p, route) {
   const [[firstId, first], ...later] = entriesOn(b, p, route), payload = canonicalize(savedCommandBody(first).body.payload);
@@ -67,7 +85,7 @@ for (const [name, matches, between] of FAILED_READS) {
     assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'payment-observed'], 'the payment stands and its order is open');
     const signatures = b.signatures();
     await between(b);
-    await checkUntil(b, p, 'delivered');
+    await checkPastTheLease(b, p);
     assertReceiptHeld(b, p, name);
     assertAskedAgain(b, p, PAYMENTS);
     assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
