@@ -2350,10 +2350,26 @@ a stop between the two another order can be approved and signed at the same numb
 
 A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one
 storage write at a time, so a write whose result is not known holds the wallet: the seller's next
-Listing, Vet record, commitment or delivery waits for it. The seller then sends the same signed bytes
-again until the write is on the chain. It makes no new signature, approval or account number for that.
+Listing, Vet record, commitment or delivery waits for it. An automatic retry uses the same signed bytes,
+approval and account number.
 
-There is no timer. A try starts only when something reads that write or needs the wallet: an order's
+A commitment needs more than 60 seconds left before the Agreement deadline for approval, an explicit
+resume or an automatic retry. Without the host's Agreement window the seller only reads the commitment
+back. If it holds the wallet, `dacs-seller listing publish` reports the pending commitment hash and leaves
+the Listing unpublished. Run the seller to reconcile the write, then retry publication.
+
+A commitment given to the node only for confirmation follows the approval proof above until the seller
+records a close. At the cutoff the host closes the retained signed commitment under the wallet lock,
+including when a broadcast may have reached the node. It checks at startup and during admission sweeps.
+The wallet section of seller status gives the hold reason and the required and observed blocks when known.
+
+To reuse the number, the seller must prove that the exact signed transaction did not execute. The confirmed
+closing block must cover its reference block. The seller checks the retained hash, the closing block and
+the next 11 blocks plus five safety blocks, the unused account number, the empty storage address and a
+complete exact-name lookup on the bound connection. It saves the proof before ending reservations.
+Inclusion and a used number go through readback. A restart, elapsed time or a failed read leaves the hold in place.
+
+A resend starts only when something reads that write or needs the wallet: an order's
 next request, the next write, or `dacs-seller listing publish`. The first try may start ten minutes after
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
 Each try asks the node again first. The node must clearly not know the write, the write's account number
@@ -2371,7 +2387,7 @@ prove nothing, and the wallet stays held until this SDK knows the network's chai
 height through 50 blocks above it, a signature over the hash alone cannot be decided from here, so the wallet
 stays held. One that its journal holds under another network or chain identity proves nothing, whatever form
 it is signed in. The seller saves this first; then the wallet is free. The record is signed again once,
-at a new account number and with a new approval: an order's record on the order's next request, a Listing
+at a new account number with a new approval while the write is still permitted. This happens for an order's record on the next request and for a Listing
 only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
 the wallet stays held and `reason` says why; no command skips the proof.
 

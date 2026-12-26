@@ -225,6 +225,7 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
 }
 
 /**
+ * `artifactJournal` holds the commitment intents of this session.
  * Returns `prove(line, ledgerPath, ledgerRows)` for the wallet `address` of a finalized session: `journal` and `pins` are its transport's durable
  * journal and chain, `stateLock` the seller state lock its data directory is run under, and `chain` the reads of its connection,
  * `{ source: { fetchImpl, currentLocal, observeIdentity }, readQualifiedBuild({ signal }) }`; without `chain` a line whose key was asked
@@ -238,7 +239,9 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
  *   number;
  * - `history-unreadable`: the history could not be read whole, or holds a record that cannot be judged.
  * It resolves an object `{ reason, says }` instead of that reason alone where it has a text for the operator, `says`. For a line whose key
- * was asked and whose own signature was at most given to a node to confirm, `{ outcome, reason, says, numberUsed }` ends the line: 'released' as
+ * was asked and whose signature was at most given to a node to confirm, this proof applies until its artifact journal records a
+ * commitment close. A closed commitment uses its retained hash under the wallet lock. For the other lines the proof returns
+ * `{ outcome, reason, says, numberUsed }` when the line ends, 'released' as
  * `never-executed`, or 'spent' when the transaction that used its number is exactly the approved write. `{ reason, says, until,
  * closingBlock }` keeps it open, with the block `until` which the chain must be read and the closing block the ledger must save, if there
  * is one; `reason` is `wallet-asked` (blocks must still pass, the line names no reference block, or something else is open at its number:

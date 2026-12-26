@@ -417,8 +417,8 @@ const withinConfirmationBound=(validity)=>{try{return Buffer.byteLength(JSON.str
  * confirmation that answered true is false, since the write is no longer prepared.
  * approve.approvedCreateRequests lists the recorded approvals of the deciding approvals, when they have them: the manual approval's in
  * manual mode; in policy mode the policy's and the manual approval's (which decides every Listing), so in policy mode a Listing needs a manual
- * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). approve.releaseUnsent(request) releases the open sign lines of exactly that request: the
- * deciding approval's own (policy in policy mode, else manual), when it has it; a manual answer opens no sign line.
+ * approval that records its answers (one that keeps no record is refused approval_refused, reason listing-answer-not-recorded, before it is asked). The deciding approval's
+ * releaseUnsent ends the exact request's open sign lines after proof of withholding or non-execution. Manual answers open no sign line.
  * approve.reconcile(included, proof) forwards policy reconciliation to the deciding policy, with the anchor's inclusion reader and the
  * wallet's never-signed proof.
  * approve.retained = {prepare, open, reopen, confirm, settle, revocationGeneration} is the lifecycle of a payment-evidence SettlementEvidence
