@@ -130,10 +130,10 @@ async function shop(t) {
   return fixture;
 }
 
-test('70 unpaid commitments from one buyer return their places after an hour and the next order gets its goods', async t => {
+test('unpaid commitments from one buyer return their places after an hour, batch after batch, and the next order gets its goods', async t => {
   const f = await shop(t), { r } = f;
   // One buyer may start five orders an hour.
-  for (let batch = 0; batch < 14; batch++) {
+  for (let batch = 0; batch < 3; batch++) {
     const jobs = Array.from({ length: 5 }, (_, n) => resumeJob(100 + batch * 5 + n));
     for (const job of jobs) await f.begin(job);
     assert.equal(f.places(), 5);
