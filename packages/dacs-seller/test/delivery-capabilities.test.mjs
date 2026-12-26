@@ -6,6 +6,7 @@ import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '..
 import { createDevnetDemoDeliveryCapability, hasDevnetDeliveryEvidenceReader, readDevnetDeliveryEvidence, readDevnetPurchasedReport } from '../src/devnet-demo/native-delivery.mjs';
 import { submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { verifyAgreementCreateAuthorization, verifySignatureAgreement, signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
+import { BARE_HASH_DOMAIN } from '../src/dacs/signature-domain.mjs';
 import { contributionVerifier } from '../src/dacs/purchase-protocol.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { isNativeDeliveryEvidence } from '../src/dacs/delivery-evidence.mjs';
@@ -131,14 +132,17 @@ function signedCreate(agreement, change = () => {}) {
 
 test('Agreement CREATE authorization checks hash, signature, exact Agreement and derived destination', async () => {
   const f = await protocolFixture(), valid = signedCreate(f.agreement);
-  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(valid.signed, f.agreement, valid.logicalAddress, buyer.claim));
-  assert.throws(() => verifyAgreementCreateAuthorization({ ...valid.signed, hash: 'a'.repeat(64) }, f.agreement, valid.logicalAddress, buyer.claim));
-  assert.throws(() => verifyAgreementCreateAuthorization({ ...valid.signed, signature: { type: 'ed25519', data: '0x' + '00'.repeat(64) } }, f.agreement, valid.logicalAddress, buyer.claim));
+  assert.doesNotThrow(() => verifyAgreementCreateAuthorization(valid.signed, f.agreement, valid.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }));
+  for (const options of [undefined, {}, { domain: undefined }, Object.create({ domain: BARE_HASH_DOMAIN })]) {
+    assert.throws(() => verifyAgreementCreateAuthorization(valid.signed, f.agreement, valid.logicalAddress, buyer.claim, options), NOT_AUTHORIZED);
+  }
+  assert.throws(() => verifyAgreementCreateAuthorization({ ...valid.signed, hash: 'a'.repeat(64) }, f.agreement, valid.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }));
+  assert.throws(() => verifyAgreementCreateAuthorization({ ...valid.signed, signature: { type: 'ed25519', data: '0x' + '00'.repeat(64) } }, f.agreement, valid.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }));
   const changed = structuredClone(f.agreement); changed.terms.price.amount = '7';
   const another = signedCreate(changed);
-  assert.throws(() => verifyAgreementCreateAuthorization(another.signed, f.agreement, another.logicalAddress, buyer.claim));
+  assert.throws(() => verifyAgreementCreateAuthorization(another.signed, f.agreement, another.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }));
   const misplaced = signedCreate(f.agreement, content => { content.to = 'TEST-wrong'; });
-  assert.throws(() => verifyAgreementCreateAuthorization(misplaced.signed, f.agreement, misplaced.logicalAddress, buyer.claim));
+  assert.throws(() => verifyAgreementCreateAuthorization(misplaced.signed, f.agreement, misplaced.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }));
 });
 
 // Every change is signed by the buyer after it is made, so only the check named in
@@ -173,7 +177,7 @@ for (const [label, change] of [
   ['the metadata is missing', c => { delete c.data[1].metadata; }],
 ]) test(`Agreement CREATE authorization is refused when ${label}`, async () => {
   const f = await protocolFixture(), changed = signedCreate(f.agreement, change);
-  assert.throws(() => verifyAgreementCreateAuthorization(changed.signed, f.agreement, changed.logicalAddress, buyer.claim), NOT_AUTHORIZED);
+  assert.throws(() => verifyAgreementCreateAuthorization(changed.signed, f.agreement, changed.logicalAddress, buyer.claim, { domain: BARE_HASH_DOMAIN }), NOT_AUTHORIZED);
 });
 
 for (const [label, arrange] of [
@@ -187,7 +191,7 @@ for (const [label, arrange] of [
 ]) test(`Agreement CREATE authorization is refused when ${label}`, async () => {
   const f = await protocolFixture(), valid = signedCreate(f.agreement);
   const [signed, writer = buyer.claim, logicalAddress = valid.logicalAddress] = arrange(valid.signed);
-  assert.throws(() => verifyAgreementCreateAuthorization(signed, f.agreement, logicalAddress, writer), NOT_AUTHORIZED);
+  assert.throws(() => verifyAgreementCreateAuthorization(signed, f.agreement, logicalAddress, writer, { domain: BARE_HASH_DOMAIN }), NOT_AUTHORIZED);
 });
 
 test('signature commitment verifies retained contributions and only enables the explicit callback path', async () => {
