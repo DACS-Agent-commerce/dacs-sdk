@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { deliverableAddress } from '../src/dacs/purchase-protocol.mjs';
+import { agreementTerms, deliverableAddress } from '../src/dacs/purchase-protocol.mjs';
+import { watchUnpaidCommitments } from '../src/devnet-demo/unpaid-commitment.mjs';
 import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
-import { buyer } from './helpers/protocol-fixture.mjs';
+import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
 
 const HOUR = 3_600_000, MARK = 200;
 const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');
@@ -68,8 +70,13 @@ async function shop(t) {
     r, wallet, db, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
-    transfer(to) {
-      const content = nativePaymentContent({ from: buyer.address, to, amount: '1', nonce: wallet.length + 1, timestamp: r.clock.now() });
+    review: async (watch, job, turn) => {
+      const [key, row] = await entry(job);
+      const source = { currentLocal: () => ({ connectionId: 'fixture' }), observeIdentity: async () => pins.chainIdentity, fetchImpl: r.node.fetch };
+      await watch.check({ key, row, artifacts, chain: { source }, pins }, turn);
+    },
+    transfer(to, amount = '1') {
+      const content = nativePaymentContent({ from: buyer.address, to, amount, nonce: wallet.length + 1, timestamp: r.clock.now() });
       wallet.push(nodeTransactionAnswer(signedTransaction(content, sign), { blockNumber: MARK - 1 }));
     },
     override: () => undefined,
@@ -523,3 +530,67 @@ test('a new order commits, pays and takes delivery during an unanswered unpaid p
   }
   assert.equal((await f.proof(old)).digest, undefined);
 });
+
+// The host supplies the unpaid order and its confirmed history. Seed the other
+// order's settlement and reserve its answer in the same wire journal.
+for (const [answer, returnsPlace, verifies] of [
+  ['completed at another price', true, true],
+  ['completed at the same price', false, false],
+  ['pending', false, false],
+  ['bound to another buyer', false, false],
+  ['unverifiable', false, true],
+]) {
+  test(`a seller transfer with a payment answer ${answer} ${returnsPlace ? 'returns' : 'holds'} the unpaid place`, async t => {
+    const f = await shop(t), { r, db } = f, job = resumeJob(220), paidJob = resumeJob(221);
+    await f.begin(job);
+    const seller = r.world.signer.claim, profile = r.world.driver.wire.binding.profile;
+    const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+    t.after(() => state.close());
+    const stored = state.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job);
+    const unpaid = { ...JSON.parse(stored.value).payload.body.session, settlementBound: false };
+    const agreement = structuredClone(unpaid.agreement);
+    agreement.jobId = paidJob;
+    if (answer !== 'completed at the same price') agreement.terms.price.amount = '1';
+    const { payee, price } = agreementTerms(agreement);
+    f.transfer(payee, price.amountOs);
+    const { hash: txHash, blockNumber } = f.wallet.at(-1);
+    const paid = { jobId: paidJob, agreement, agreementHash: contentHash(agreement), settlementBound: true,
+      nativeEvidenceWork: { txHash, payerPayingKey: buyer.claim, intake: { settlementIdentity: { blockNumber } } } };
+    const target = { jobId: paidJob, seller, path: paths.payments };
+    db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, paidJob, wireOperationId(target));
+    const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
+    const payer = answer === 'bound to another buyer' ? testWallet(19).claim : buyer.claim;
+    const binding = wireOperationBinding({ profile, buyer: payer, agreementHash: paid.agreementHash });
+    const effect = reserveEffect(journalStore(journal), { ...target, key: sha256Hex(paidJob), binding, requestHash: sha256Hex(txHash) });
+    const outcome = { status: 200, text: JSON.stringify({ status: 'delivered', jobId: paidJob }) };
+    if (answer !== 'pending') completeWireEffect(journal, effect, outcome);
+
+    const claims = [], checked = [];
+    const agent = {
+      durableSessionOf: id => id === job ? unpaid : id === paidJob ? paid : null,
+      holdsRecordedPayment: id => id === paidJob, retainsPaymentWork: id => id === paidJob,
+      retainsPaymentClaim(id, claim) {
+        claims.push([id, claim]);
+        return id === paidJob && claim.txHash === txHash && claim.payerPayingKey === buyer.claim;
+      },
+      async revalidateCompletedAnswer(input) {
+        checked.push(input);
+        if (answer === 'unverifiable') throw new Error('TEST payment source unavailable');
+      },
+    };
+    const admissionRecord = id => JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(id).record);
+    const watch = watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now: r.clock.now, held: () => true });
+    f.reads();
+    await f.mark(job);
+    r.node.head += 16;
+    await f.review(watch, job, { signal: t.signal, check: () => 30_000, read: work => work(), progress() {} });
+    assert.deepEqual(claims, [[paidJob, { txHash, payerPayingKey: buyer.claim }]]);
+    assert.deepEqual(checked, verifies ? [{ jobId: paidJob, path: paths.payments, outcome }] : []);
+    assert.equal(watch.ended(job), returnsPlace);
+    assert.equal(Boolean((await f.proof(job)).digest), returnsPlace);
+    f.advanceTo(f.admitted(job) + HOUR);
+    await f.sweep();
+    await f.refresh();
+    assert.equal(f.places(), returnsPlace ? 0 : 1);
+  });
+}
