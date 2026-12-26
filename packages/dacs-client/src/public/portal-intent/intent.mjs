@@ -27,7 +27,6 @@ const OS_PER_DEM = 1_000_000_000n;
 // Per wallet write: storage fee, SDK gas and node fees together (the wallet fee
 // policy bound of at most 4 DEM in fees per CREATE).
 export const FEE_CEILING_PER_WRITE_OS = 4n * OS_PER_DEM;
-// How far a server timestamp may lie ahead of this browser's clock.
 const DAY_MS = 24 * 60 * 60 * 1000;
 const PAYMENT_PHASE_INDEX = 2;
 
@@ -241,7 +240,8 @@ function boundDelegation(payload, { buyer, seller, listing, job, now, expiresAt 
 // throws when the terms are not coherent enough to state in plain words.
 // view: {id, termsHash, expiresAt, terms}; start: {intent: {id, expiresAt},
 // listing, delegation: {payload} | null, wallet: {plannedNonce}}; wallet: the
-// connected embedded wallet address.
+// connected embedded wallet address. The page supplies now in milliseconds
+// and verify(key, proof, bytes) for the seller's Ed25519 Listing signature.
 export async function buildIntent({ view, start, wallet, now, verify }) {
   const t = view?.terms;
   if (t?.profile !== PURCHASE_PROFILE) refuse('profile', 'this page does not know this kind of purchase');

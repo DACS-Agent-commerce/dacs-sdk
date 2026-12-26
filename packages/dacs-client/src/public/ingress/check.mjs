@@ -6,6 +6,7 @@ import { deepFreeze } from '../../util/deep-freeze.mjs';
 export const PAGE_NETWORK = Object.freeze({ name: 'demos-testnet', chainIdentity: TP1_APPROVED_CHAIN_IDENTITY });
 export const PURCHASE_PROFILE = 'dacs-chatgpt-plugin/fixed-price-dem-purchase/v1';
 export const DEM_RAIL = 'demos-native:DEM';
+// How far a server timestamp may lie ahead of this browser's clock.
 export const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const MAX_PROMPT_LIFETIME_MS = 15 * 60 * 1000;
 const STATEMENT = 'Approve exactly this DEM testnet purchase. Your wallet will ask separately before any transaction is sent.';
@@ -171,6 +172,8 @@ export async function checkPrompt(parts, own) {
   return deepFreeze({ ok: true, value: { text, hash: sha256Hex(text), lines, listing: listed.value.value, expiresAt } });
 }
 
+// The page's own.now must count elapsed time while the dialog is open,
+// even if the browser's wall clock moves back.
 export function approvePrompt(parts, own, show) {
   return async request => {
     if (request?.method !== 'sign') return false;
