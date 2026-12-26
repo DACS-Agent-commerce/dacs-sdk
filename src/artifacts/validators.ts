@@ -55,7 +55,7 @@ import {
   isComponentSignature,
 } from "./signaturePredicates.js";
 import {
-  claimIdentityKey,
+  carriesClaim,
   isCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "../identity/claimReference.js";
@@ -403,12 +403,6 @@ const isPresentation = (v: unknown): boolean => {
     default:
       return false;
   }
-};
-
-/** Whether a claim has the CF-3 identity of `reference`, which is parsed once. */
-const carriesClaim = (claims: readonly unknown[], reference: unknown): boolean => {
-  const wanted = claimIdentityKey(reference);
-  return wanted !== null && claims.some((claim) => isObj(claim) && claimIdentityKey(claim.ref) === wanted);
 };
 
 /** DACS-1 §6.3.2 structural IdentityBundle gate used by Listing validation. */

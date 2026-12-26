@@ -291,6 +291,12 @@ export function claimIdentityKey(value: unknown): string | null {
     : `${parsed.identity.scheme}:${parsed.identity.identifier}`;
 }
 
+/** Whether a claim has the CF-3 identity of `reference`, which is parsed once. */
+export function carriesClaim(claims: ReadonlyArray<{ readonly ref: unknown }>, reference: unknown): boolean {
+  const wanted = claimIdentityKey(reference);
+  return wanted !== null && claims.some((claim) => claimIdentityKey(claim.ref) === wanted);
+}
+
 /** CORE B.1 CF-3 comparison: scheme + identifier only; parameters are advisory. */
 export function sameCanonicalClaimIdentity(left: unknown, right: unknown): boolean {
   const a = parseCanonicalClaimReference(left);
