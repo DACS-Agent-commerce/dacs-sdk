@@ -208,16 +208,16 @@ test('seeded seller records keep the exact signing bytes', () => {
   }
 });
 
-test('attachIdentityPresentation reads presentedBy once from the caller object', (t) => {
-  noVerification(t);
+test('attachIdentityPresentation reads presentedBy once from the caller object', () => {
   const unsigned = buildUnsignedIdentityBundle({ address: buyer.address, presentedAt: NOW, sessionSeed: 'test-copy' });
+  const signature = buyer.signBytes(Buffer.from(unsigned.message)).toString('base64url');
   let reads = 0;
   const bundle = { ...unsigned.bundle };
   Object.defineProperty(bundle, 'presentedBy', {
     enumerable: true,
     get() { return ++reads === 1 ? buyer.claim : seller.claim; },
   });
-  const signed = attachIdentityPresentation({ bundle, bundleHash: unsigned.bundleHash }, records.IdentityBundle.presentation.signatures[0].signature);
+  const signed = attachIdentityPresentation({ bundle, bundleHash: unsigned.bundleHash }, signature);
   assert.equal(reads, 1);
   assert.equal(signed.presentedBy, buyer.claim);
   assert.equal(signed.presentation.signatures[0].ref, buyer.claim);
