@@ -205,66 +205,115 @@ async function directoryExists(fs, path) {
   return true;
 }
 
-function paidHashes(record) {
-  return PAID_WRITES.map(name => {
-    const matches = record.evidence.filter(item => item.name === name);
-    if (matches.length !== 1 || !matches[0].sha256) throw mismatch("jobId");
-    return matches[0].sha256;
-  });
+const RUN = "two-process-run";
+const historyMismatch = field => mismatch(`jobId (${field})`);
+
+function hasKeys(value, keys) {
+  return isPlainObject(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 }
 
-// A separate readback has no approvals. Both transaction digests and all frozen bindings identify its paid run.
-async function paidRunId(fs, evidenceDirectory, runId, record) {
-  const runs = join(evidenceDirectory, "runs"), hashes = paidHashes(record);
-  const stamp = runStamp(runId);
-  if (!stamp || !await directoryExists(fs, runs)) throw mismatch("jobId");
-  const names = await fs.readdir(runs, MAX_RUNS);
-  if (names.length > MAX_RUNS) throw mismatch("jobId");
-  let found;
-  for (const name of names) {
-    const earlier = runStamp(name);
-    if (!earlier || earlier >= stamp) continue;
-    const directory = join(runs, name);
-    if (!await directoryExists(fs, directory)) throw mismatch("jobId");
-    const path = join(directory, PAID_RUN + ".json");
-    try { await fs.lstat(path); }
-    catch (error) { if (error.code === "ENOENT") continue; throw error; }
-    const { record: previous } = parseResultRecord(await readNoFollowEvidence(fs, path, RESULT_RECORD_MAX_BYTES));
-    if (previous.kind !== PAID_RUN || previous.id !== PAID_RUN + ":" + name || previous.authority !== "production" ||
-        previous.status !== "paid-fee-unreadable" || canonicalize(previous.bindings) !== canonicalize(record.bindings) ||
-        !sameList(paidHashes(previous), hashes)) continue;
-    if (found) throw mismatch("jobId");
-    found = name;
+// Check every logged request, including the signatures and payment of a resumed purchase.
+function checkDecision(entry, purchase) {
+  const { request, kind, decision, reason, mode, at } = entry;
+  if (!hasKeys(entry, ["seq", "at", "mode", "decision", "reason", "kind", "requestSha256", "request"]) ||
+      !["manual", "policy"].includes(mode) || !Number.isSafeInteger(at) || !isText(request?.address) ||
+      entry.requestSha256 !== sha256Hex(canonicalize(request))) throw mismatch("jobId");
+  if (decision !== "accept" || reason !== null) throw mismatch("jobId");
+  if (purchase.wallet !== undefined && purchase.wallet !== request.address) throw historyMismatch("address");
+  purchase.wallet = request.address;
+  if (kind === "sign") {
+    if (!hasKeys(request, ["address", "method", "message"]) || request.method !== "sign" || !isText(request.message)) throw mismatch("jobId");
+    return;
   }
-  if (!found) throw mismatch("jobId");
-  return found;
+  const { content } = request;
+  if (!hasKeys(request, ["address", "method", "content", "purpose"]) || request.method !== "sendTransaction" ||
+      !isText(request.purpose) || !isText(content?.feeCeilingOs) ||
+      !/^(0|[1-9][0-9]*)$/.test(content.feeCeilingOs)) throw mismatch("jobId");
+  if (kind === "payment") {
+    if (content.action !== "native DEM transfer") throw mismatch("jobId");
+    return;
+  }
+  if (kind !== "agreement-create" || content.action !== "immutable DACS storage anchor CREATE" ||
+      content.artifactKind !== "Agreement" || !isText(content.jobId) || purchase.jobId !== undefined) throw mismatch("jobId");
+  purchase.jobId = content.jobId;
 }
 
-async function approvedJob(fs, evidenceDirectory, record) {
-  const runId = /^two-process-run:([a-zA-Z0-9-]{1,64})$/.exec(record.id)?.[1];
-  const root = join(evidenceDirectory, "approvals");
-  if (!runId || !await directoryExists(fs, root)) throw mismatch("jobId");
-  let directory = join(root, runId);
-  if (!await directoryExists(fs, directory)) {
-    directory = join(root, await paidRunId(fs, evidenceDirectory, runId, record));
-    if (!await directoryExists(fs, directory)) throw mismatch("jobId");
-  }
+async function readDecisions(fs, directory, purchase) {
+  if (!await directoryExists(fs, directory)) return false;
   const names = await fs.readdir(directory, APPROVAL_DECISION_LIMIT);
-  if (names.length > APPROVAL_DECISION_LIMIT) throw mismatch("jobId");
-  let jobId;
+  if (!names.length || names.length > APPROVAL_DECISION_LIMIT) throw mismatch("jobId");
   for (let seq = 1; seq <= names.length; seq++) {
     const path = join(directory, `decision-${seq}.json`);
     const bytes = await readNoFollowEvidence(fs, path, DECISION_BYTES);
     const entry = admitRawJson(bytes, { maxBytes: DECISION_BYTES });
     if (entry.seq !== seq || !bytes.equals(Buffer.from(canonicalize(entry)))) throw mismatch("jobId");
-    if (entry.kind !== "agreement-create" || entry.decision !== "accept") continue;
-    const { request } = entry, content = request?.content;
-    if (jobId !== undefined || entry.reason !== null || request?.method !== "sendTransaction" ||
-        content?.action !== "immutable DACS storage anchor CREATE" || content.artifactKind !== "Agreement" ||
-        !isText(content.jobId) || entry.requestSha256 !== sha256Hex(canonicalize(request))) throw mismatch("jobId");
-    jobId = content.jobId;
+    checkDecision(entry, purchase);
   }
-  return jobId;
+  return true;
+}
+
+function checkPrevious(previous, kind, runId, record) {
+  if (previous.kind !== kind || previous.id !== kind + ":" + runId || previous.authority !== "production" ||
+      previous.status !== (kind === PAID_RUN ? "paid-fee-unreadable" : "failed")) throw mismatch("jobId");
+  if (!isPlainObject(previous.bindings)) throw historyMismatch("bindings");
+  for (const [field, value] of Object.entries(record.bindings)) {
+    if (!Object.hasOwn(previous.bindings, field) || canonicalize(previous.bindings[field]) !== canonicalize(value)) throw historyMismatch(field);
+  }
+  if (Object.keys(previous.bindings).length !== Object.keys(record.bindings).length) throw historyMismatch("bindings");
+  for (const field of ["seller", "sellerOrigin", "driverSha256", "jobId"]) {
+    if (kind === PAID_RUN && !Object.hasOwn(previous, field)) continue;
+    if (field === "jobId" && previous.jobId === null) continue;
+    if (previous[field] !== record[field]) throw historyMismatch(field);
+  }
+  // Failure before the terminal driver output can leave either or both paid writes unreported.
+  const seen = new Set();
+  for (const { name, sha256 } of previous.evidence) {
+    const expected = record.evidence.find(item => item.name === name);
+    if (!expected || seen.has(name)) throw historyMismatch("evidence");
+    if (expected.sha256 !== sha256) throw historyMismatch(name);
+    seen.add(name);
+  }
+  for (const { name } of record.evidence) {
+    if (!seen.has(name) && (kind === PAID_RUN || !PAID_WRITES.includes(name))) throw historyMismatch(name);
+  }
+  return PAID_WRITES.every(name => seen.has(name));
+}
+
+async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase) {
+  const runs = join(evidenceDirectory, "runs"), stamp = runStamp(runId);
+  if (!stamp || !await directoryExists(fs, runs)) throw mismatch("jobId");
+  for (const name of PAID_WRITES) {
+    if (!record.evidence.some(item => item.name === name)) throw historyMismatch(name);
+  }
+  const names = await fs.readdir(runs, MAX_RUNS);
+  if (names.length > MAX_RUNS) throw mismatch("jobId");
+  let paidAt;
+  for (const name of names.sort()) {
+    const earlier = runStamp(name);
+    if (!earlier || earlier >= stamp) continue;
+    const directory = join(runs, name);
+    if (!await directoryExists(fs, directory)) throw mismatch("jobId");
+    const files = await fs.readdir(directory, MAX_RUNS);
+    const kinds = [PAID_RUN, RUN].filter(kind => files.includes(kind + ".json"));
+    if (files.length > MAX_RUNS || kinds.length !== 1) throw mismatch("jobId");
+    const [kind] = kinds;
+    const bytes = await readNoFollowEvidence(fs, join(directory, kind + ".json"), RESULT_RECORD_MAX_BYTES);
+    const { record: previous } = parseResultRecord(bytes);
+    const complete = checkPrevious(previous, kind, name, record);
+    const logged = await readDecisions(fs, join(root, name), purchase);
+    // Only a readback of both writes already evidenced by an earlier logged run needs no decisions.
+    if (!logged && (!complete || paidAt === undefined || paidAt >= earlier)) throw mismatch("jobId");
+    if (logged && complete && purchase.jobId !== undefined) paidAt ??= earlier;
+  }
+}
+
+async function approvedJob(fs, evidenceDirectory, record) {
+  const runId = /^two-process-run:([a-zA-Z0-9-]{1,64})$/.exec(record.id)?.[1];
+  const root = join(evidenceDirectory, "approvals"), purchase = {};
+  if (!runId || !await directoryExists(fs, root)) throw mismatch("jobId");
+  await readDecisions(fs, join(root, runId), purchase);
+  if (purchase.jobId === undefined) await earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase);
+  return purchase.jobId;
 }
 
 async function checkRun(record, commit, evidenceDirectory, fs) {
