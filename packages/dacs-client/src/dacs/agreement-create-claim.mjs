@@ -31,6 +31,7 @@ export const createReadbackDue = ({ status, state }, withdrawn = false) => (with
  */
 export function createAgreementCreateClaim({ db, ops, transaction, now, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const latest = (operation) => ops.get(operation.accountId, operation.id);
+  const isWithdrawn = (row) => db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(row.id).withdrawn_at !== null;
   const saveStep = (row, patch, event, data) => ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, ...patch, ...nextProgress(row) } }, event, data });
   // The saved claim's data, or null when this CREATE was never claimed. The event is saved with the row's walletAnchorClaimed mark.
   const claimOf = (row) => ops.history(row.id).find((event) => event.type === CREATE_CLAIMED)?.data ?? null;
@@ -60,7 +61,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
         envelopeHash: sha256Hex(canonicalize(intent.artifact)), network: pins.network, chainIdentity: pins.chainIdentity };
       const refusal = stopped() ? 'purchases are stopped'
         : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
-        : db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(row.id).withdrawn_at !== null ? 'the approval was withdrawn'
+        : isWithdrawn(row) ? 'the approval was withdrawn'
         : suspended(row) ? 'the purchase is suspended'
         : checkRefuses(isTooLate, row) ? TOO_LATE_FOR_AGREEMENT
         : !sameProgress(operation, row) ? 'another check saved newer progress' : claimOf(row) ? 'it was claimed before'
@@ -124,13 +125,22 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
   async function readBackClosed(operation, withdrawn = false) {
     let result;
     try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return operation; }
+    return saveReceipt(operation, result, { withdrawn });
+  }
+
+  function saveReceipt(operation, result, { anchor, check, withdrawn = false }) {
     return transaction(db, () => {
+      check?.();
       const row = latest(operation);
-      if (result.status !== 'native-read-visible' || !createReadbackDue(row, withdrawn)) return row;
-      const { nativeAddress, transactionRef } = result.receipt;
-      return saveStep(row, { walletAnchorReceipt: plainJson(result.receipt) }, 'protocol_wallet_anchor_read_back', { planId: claimOf(row).planId, nativeAddress, transactionHash: transactionRef.value });
+      if (result.status !== 'native-read-visible') return row;
+      const { receipt } = result;
+      const receiptOnly = withdrawn || (row.status === 'agreement_pending' && isWithdrawn(row));
+      if (anchor && row.status === 'agreement_pending' && !receiptOnly) return anchor(row);
+      if (!createReadbackDue(row, receiptOnly)) return row;
+      const { nativeAddress, transactionRef } = receipt;
+      return saveStep(row, { walletAnchorReceipt: plainJson(receipt) }, 'protocol_wallet_anchor_read_back', { planId: claimOf(row).planId, nativeAddress, transactionHash: transactionRef.value });
     });
   }
 
-  return { claimOf, soleClaimOf, claim, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed };
+  return { claimOf, soleClaimOf, isWithdrawn, claim, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, saveReceipt };
 }

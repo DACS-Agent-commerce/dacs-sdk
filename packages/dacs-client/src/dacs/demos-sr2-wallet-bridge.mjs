@@ -26,7 +26,7 @@ import { createWalletLaneView, keyCallLane, walletLane, walletLaneKey } from '..
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
-import { BARE_HASH_DOMAIN, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
 import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
@@ -230,6 +230,26 @@ export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCa
     recordNotIssued: (plan, refused, confirmed) => recordNotIssued(plan && requestHash(plan), refused, confirmed) });
 }
 
+// Only a source that retained this Agreement CREATE has a nonce to release for it.
+// An unreadable row is never evidence that the source has no such record.
+async function readBackSource(source, address, hash, kind) {
+  if (kind === 'Agreement') {
+    const { journal } = source, key = nativeWalletLaneKey(source.pins, address);
+    const retained = async () => {
+      const intent = await journal.get(`devnet/native-transfer/${hash}`);
+      const lane = await journal.get(key);
+      if ((intent != null && intent.hash !== hash) || (lane != null && !/^[0-9a-f]{64}$/.test(lane.hash))) fail('journal-error', 'the source CREATE record is inconsistent');
+      return intent != null || lane?.hash === hash;
+    };
+    // The transport takes its connection fence before reacquiring the lane to verify inclusion.
+    const present = typeof journal.withOwnedOrAcquiredLane === 'function'
+      ? await journal.withOwnedOrAcquiredLane(key, retained) : await journal.withWalletLock(key, retained);
+    if (!present) return;
+  }
+  const observed = await source.binding({ phase: 'readback', address, hash });
+  if (observed.disposition !== 'included') fail('indeterminate', 'the retained source CREATE must independently read back before releasing its nonce lane');
+}
+
 // Each `signed` record of this wallet's lane that is not a transfer, from the wallet journal and then the source's own. The bytes are
 // recorded before the node sees them. An unreadable history throws.
 async function* signedCreateRecords({ journal, sourceCapability }, address) {
@@ -260,12 +280,10 @@ function signedCreateChargeMatches({ gcr_edits: edits, transaction_fee: fee }, {
     && typeof feeCeilingOs === 'string' && fees !== null && fees <= BigInt(feeCeilingOs);
 }
 
-/**
- * Reads the one CREATE a purchase claimed back: from its saved `intent` and `claim`, the retained plan, the signed bytes the wallet
- * recorded, and the chain. Returns `{ txHash, nonce }` only for that exact signed CREATE, executed and included, else null, and throws
- * for what it cannot read. It plans, signs, sends and saves nothing.
- */
-export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, { signal, now } = {}) {
+// Keep the evidence private to this read. The passive protocol answer contains only the hash and nonce.
+const claimedCreates = new WeakMap();
+
+async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim) {
   const expected = snapshot(intent), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const plan = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
   if (!plan || !['handoff-issued', 'authorization-issued', 'verified'].includes(plan.stage) || plan.nonce !== claim.nonce || plan.nativeAddress !== claim.nativeAddress
@@ -281,10 +299,78 @@ export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sou
   }
   if (artifacts.size !== 1) return null;
   const [signedProjection] = artifacts.values();
+  return { plan, signedProjection };
+}
+
+/**
+ * Reads the one CREATE a purchase claimed back: from its saved `intent` and `claim`, the retained plan, the signed bytes the wallet
+ * recorded, and the chain. Returns `{ txHash, nonce }` only for that exact signed CREATE, executed and included, else null, and throws
+ * for what it cannot read. It plans, signs, sends and saves nothing.
+ */
+export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, { signal, now } = {}) {
+  const retained = await retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim);
+  if (!retained) return null;
+  const { plan, signedProjection } = retained;
   const reader = createDemosSr2Adapter({ rpcUrl, sourceCapability, signal, now,
-    journal: { ...createInMemoryDemosSr2Journal(), put: async () => { throw new Error('the claimed CREATE reader is read-only'); } } });
+    journal: { ...createInMemoryDemosSr2Journal([plan]), put: async () => { throw new Error('the claimed CREATE reader is read-only'); } } });
   const { status, receipt } = await reader.read(plan.logicalAddress, { expectedWriter: plan.writer, expectedArtifactKind: 'Agreement', signedProjection });
-  return status === 'present' ? { txHash: receipt.transactionRef.value, nonce: plan.nonce } : null;
+  if (status !== 'present') return null;
+  const found = { txHash: receipt.transactionRef.value, nonce: plan.nonce };
+  claimedCreates.set(found, { ...retained, receipt });
+  return found;
+}
+
+async function restoredRecord(network, source, plan, signedTransaction, signal) {
+  const { hash, signature } = signedTransaction;
+  let signatureDomain = BARE_HASH_DOMAIN;
+  if (!verifyDemosSignature({ address: plan.owner, message: hash, signature: signature.data })) {
+    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }, { signal });
+    if (reply?.result !== 200) fail('indeterminate', 'the signature domain is unavailable');
+    signatureDomain = signatureDomainFromNetworkInfo(reply.response);
+  }
+  const approved = sendRequest(network, plan, DEVNET_AGREEMENT_KIND, { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0];
+  return { stage: 'broadcast-started', hash, nonce: plan.nonce, approved, signedTransaction, signatureDomain };
+}
+
+/** Finish a proven Agreement under its wallet lock using only the signed bytes in dispatch history. */
+export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check }) {
+  const { network, journal, rpcUrl, sourceCapability } = config;
+  const { plan, signedProjection, receipt } = claimedCreates.get(found);
+  const { laneKey, adapterJournal, exactPut } = planLane(config);
+  const key = laneKey(plan.owner), hash = signedProjection.hash;
+  return journal.withWalletLock(key, async () => {
+    const retained = await retainedCreate(config, intent, claim);
+    if (!retained || plan.planId !== claim.planId || canonicalize(retained.plan) !== canonicalize(plan)
+      || JSON.stringify(retained.signedProjection) !== JSON.stringify(signedProjection)
+      || (plan.stage === 'verified' && (plan.transactionHash !== hash || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(signedProjection)))) fail('journal-error', 'the claimed CREATE changed during readback');
+    const lane = await journal.get(key);
+    check();
+    const other = lane && lane.hash !== hash && /^[0-9a-f]{64}$/.test(lane.hash) && Number.isSafeInteger(lane.nonce) && lane.nonce >= 0;
+    if (other && plan.stage === 'verified' && lane.nonce > plan.nonce) return receipt;
+    const restore = lane == null || (other && lane.stage === 'broadcast-accepted' && lane.nonce < plan.nonce);
+    const record = restore ? await restoredRecord(network, sourceCapability, plan, signedProjection, signal) : lane;
+    if (record.hash !== hash || record.nonce !== plan.nonce || JSON.stringify(record.signedTransaction) !== JSON.stringify(signedProjection)) {
+      fail('journal-error', 'the wallet lane differs from the included CREATE');
+    }
+    // Stage both plan updates under the wallet lock. Publish them only once all required reads agree.
+    const staged = createInMemoryDemosSr2Journal([plan]);
+    const adapter = createDemosSr2Adapter({ rpcUrl, sourceCapability, signal, now, journal: staged });
+    await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
+    const adopted = staged.get(plan.planId);
+    const anchorReceipt = await adapter.write({ ...intent, transactionHash: hash });
+    const accepted = { ...record, stage: 'broadcast-accepted', anchorReceipt, observation: 'native-read-visible' };
+    check();
+    await readBackSource(sourceCapability, plan.owner, hash, 'Agreement');
+    check();
+    if (restore) await exactPut(key, record);
+    for (const saved of [adopted, staged.get(plan.planId)]) {
+      check();
+      await adapterJournal.put(saved);
+    }
+    check();
+    await exactPut(key, accepted);
+    return anchorReceipt;
+  });
 }
 
 /** The Agreement plans of `writer` that are still prepared in the wallet journal. */
@@ -392,10 +478,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       if (current?.hash !== record.hash || canonicalize(current.signedTransaction) !== canonicalize(record.signedTransaction)) fail('journal-error', 'the wallet lane changed during receipt readback');
       await exactPut(key, { ...current, stage: 'broadcast-accepted', anchorReceipt: receipt, observation: visible });
     });
-    {
-      const observed = await sourceCapability.binding({phase:'readback',address,hash:record.hash});
-      if (observed.disposition !== 'included') fail('indeterminate','the retained source CREATE must independently read back before releasing its nonce lane');
-    }
+    await readBackSource(sourceCapability, address, record.hash, input.artifactKind);
     return result(visible, { plan: { ...plan, stage: 'verified', transactionHash: record.hash }, ...readback });
   }
 

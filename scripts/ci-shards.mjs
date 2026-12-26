@@ -689,6 +689,7 @@ export const WEIGHTS = {
     "test/relay-authorization.test.mjs": 1,
     "test/replayed-command-reask-limits.test.mjs": 40,
     "test/replayed-command-reask.test.mjs": 30,
+    "test/retained-agreement-settle.test.mjs": 30,
     "test/rpc-byte-budget.test.mjs": 1,
     "test/rpc-endpoint.test.mjs": 1,
     "test/runtime-floor.test.mjs": 1,

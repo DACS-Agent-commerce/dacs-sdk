@@ -58,6 +58,7 @@ import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
 import { approvalWindowElapsed, expireElapsed, expiryClock } from './host/purchase-ops.mjs';
+import { settleAgreement, settlementRequest } from './dacs/retained-agreement.mjs';
 import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
 import { purchaseShowsPayment } from './devnet-demo/issued-readback.mjs';
@@ -76,7 +77,6 @@ const MAX_TRANSFER_IDENTIFIER_LENGTH = 66; // 32-byte hex, optionally prefixed w
 const MAX_CHAIN_READ_TIMEOUT_MS = 60000;
 const PASSIVE_STAGES = new Set(['anchor', 'payment']);
 const PASSIVE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'stage', 'signal', 'timeoutMs']);
-const SETTLE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'signal']);
 function errorText(error) {
   let text = 'chain reader failed';
   try {
@@ -532,6 +532,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const protocolState = (jobId) => ({ ...dacs.state, anchorWrite: buildAnchorWrite({ network: domain.network, from: wallet, nonceFence, jobId }) });
     const createWith = (jobId) => {
       const stored = { ...terms, protocol: { ...dacs.terms, jobId } };
+      assertPurchaseOpen();
       return ops.createIdempotent({
         accountId,
         kind: 'purchase',
@@ -745,7 +746,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       await protocol.recheckCommitment(operation, { reuseVerified: stage === 'pre-approval' });
     } catch (error) {
-      if (admissionRefused(error)) throw error;
+      if (admissionRefused(error) || isHostStopRefusal(error)) throw error;
+      assertPurchaseOpen();
       if (error instanceof OperationError) ops.record(operation.id, 'commitment_recheck_refused', { stage, reason: error.code });
       throw error;
     }
@@ -774,12 +776,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // A payment is handed out once and then only read back: its payload is never returned again, whatever the wallet's nonce says.
   function readbackOnly(operation) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_readback_only', { reason: 'native payment delivery already issued', payloadHash: coordinates.get(operation.id).payloadHash });
     return { operation, payload: null, refused: 'native_payment_already_issued' };
   }
 
   // No payment is handed out now, and the purchase stays approved, so the same step can be asked again.
   function heldHandoff(operation, reason) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_refused', { reason });
     return { operation, payload: null, refused: reason };
   }
@@ -796,6 +800,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
   // Nothing was handed out: the purchase stays as it is. The refusals that only a new purchase gets past have a text for the buyer.
   function refusedToHandOut(operation, { code, message }) {
+    assertPurchaseOpen();
     ops.record(operation.id, 'handoff_refused', { reason: code });
     return { operation, payload: null, refused: code, ...(['payment_time_too_short', 'approval_scope_changed'].includes(code) ? { refusal: message } : {}) };
   }
@@ -812,13 +817,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const networkFeeOs = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
     const limit = paymentFeeCeilingOs(operation, feeCeilingOs);
     assertWithinFeeCeiling(limit, networkFeeOs);
-    // Authoritative: always a fresh chain readback, never the preflight's.
-    const { outcome, recheck } = await recheckListing(operation, { fresh: true });
-    if (outcome === 'unanswered') return heldHandoff(operation, 'listing_recheck_unavailable');
-    if (outcome === 'changed') {
-      operation = move(operation, 'terms_changed', { checks: recheck.checks });
-      return { operation, payload: null };
-    }
+    const refuseListing = ({ outcome, recheck }) => outcome === 'unanswered'
+      ? heldHandoff(operation, 'listing_recheck_unavailable')
+      : { operation: move(operation, 'terms_changed', { checks: recheck.checks }), payload: null };
+    const initial = await recheckListing(operation, { fresh: true });
+    if (initial.outcome !== 'same') return refuseListing(initial);
     try {
       await assertBoundDomain(operation);
     } catch (error) {
@@ -833,7 +836,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     try {
       await protocolGate(operation, 'handoff');
     } catch (error) {
-      if (admissionRefused(error) || !(error instanceof OperationError)) throw error;
+      if (admissionRefused(error) || isHostStopRefusal(error) || !(error instanceof OperationError)) throw error;
       return refusedToHandOut(operation, error);
     }
     // The payment opens only on the seller's signed receipt: it covers this Pay's debit and is within the buyer's ceilings and cap.
@@ -862,9 +865,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // are read under this payer's workflow and payment-lane locks, which every
     // cancellation that writes them also holds.
     if (await protocol.nativePaymentTermsCancelled(operation, payload)) {
+      assertPurchaseOpen();
       ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', expectedNonce });
       return { operation, payload: null, refused: 'payment_terms_cancelled', refusal: PAYMENT_TERMS_CANCELLED };
     }
+    const final = await recheckListing(operation, { fresh: true });
+    if (final.outcome !== 'same') return refuseListing(final);
     let issued = false, coords;
     try { coords = transaction(db, () => {
       // A concurrent handoff may have saved first; its coordinates win.
@@ -881,7 +887,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       issued = true;
       // The handoff also binds the seller commitment it was verified against, as saved, for later readback.
       const witness = sellerCommitmentWitness(ops.get(operation.accountId, operation.id).state.protocol.commitment);
-      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
+      ops.transition(operation.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce, payloadHash: saved.payloadHash, recheck: final.recheck.evidence.chainMode, commitment: purchaseCommitment(operation), sellerCommitmentWitness: witness } });
       return saved;
     }); } catch (error) {
       if (error?.code !== 'payment_time_too_short') throw error;
@@ -1056,6 +1062,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // the operation (returns the current state instead of throwing).
   function move(operation, toStatus, data) {
     if (operation.status === toStatus) return ops.get(operation.accountId, operation.id);
+    if (toStatus === 'terms_changed') assertPurchaseOpen();
     try {
       return ops.transition(operation.id, operation.status, toStatus, { data });
     } catch (error) {
@@ -1444,7 +1451,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!found) return null;
     signal.throwIfAborted();
     const { chainIdentity } = await assertBoundDomain(operation, { signal });
-    return { status: 'verified', evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
+    return { status: 'verified', found, evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
   }
 
   // One stage of one purchase from authenticated rows and pinned passive reads under one deadline (`timeoutMs` for this call, or the
@@ -1470,22 +1477,19 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
+  const startSettlement = settlementRequest({ assertPurchaseOpen, assertPassiveRequest, passiveOwner, retainedRows, raceWithDeadline, chainReadTimeoutMs });
+  const settleRetainedAgreement = async (request) => settleAgreement(protocol, startSettlement(request), passiveAnchorRead);
+
   // Settles a native payment that left the wallet before the process stopped, only on the passive read's `verified` for this purchase
   // while its retained proof holds. It signs and sends nothing, asks the seller nothing and does not continue the seller's work. The
   // proven hash is saved first, with every row read again under the payer's lane lock; the settlement's own read then decides. A stop
   // between the two saves leaves the proven hash, and the next call finishes it.
   async function settleRetainedPayment(request) {
-    assertPurchaseOpen();
-    assertPassiveRequest(request, SETTLE_REQUEST_KEYS);
-    const { accountId, operationId, signal } = request;
-    const operation = passiveOwner(accountId, operationId);
+    const { operation, readRows, read, unavailable } = startSettlement(request);
     if (operation.status === 'settled_verified') return verifySettlement(operation);
-    const readRows = () => retainedRows(accountId, operationId), before = readRows();
-    let answer = null;
-    if (before.proof !== null) {
-      try { answer = await raceWithDeadline((options) => passivePaymentRead(operation, options, before.proof), { timeoutMs: chainReadTimeoutMs, signal }); } catch { /* a read that fails, is aborted or runs out of time proves nothing */ }
-    }
-    if (answer?.status !== 'verified') return { operation, verification: { outcome: 'chain_unavailable' } };
+    const { accountId, id: operationId } = operation, before = readRows();
+    const answer = before.proof === null ? null : await read((row, options) => passivePaymentRead(row, options, before.proof));
+    if (answer?.status !== 'verified') return unavailable;
     const { txHash } = answer.evidence;
     const reported = await protocol.withNativePaymentLane(operation, () => transaction(db, () => {
       assertPurchaseOpen();
@@ -2272,7 +2276,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const service = {
-    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
+    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedAgreement, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
     agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, agreementPlan,
     planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };

@@ -22,7 +22,7 @@ test('tests 24-29\'s composition passes from the packed client and core archives
   const { app, run } = installPackedPair(t);
   copyCompositionFiles(app, ['test/public-composition.test.mjs']);
   const output = run(process.execPath, ['--test', '--test-concurrency=1', 'test/public-composition.test.mjs'], app, { DACS_PACKED_COMPOSITION: '1' });
-  assert.match(output, /^# pass 7$/m, 'all seven composition tests ran from the installed package');
+  assert.match(output, /^# pass 10$/m, 'all ten composition tests ran from the installed package');
   assert.match(output, /^# fail 0$/m);
 });
 
