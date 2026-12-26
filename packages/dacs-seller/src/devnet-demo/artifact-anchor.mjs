@@ -197,7 +197,10 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   };
   // A retained intent is authorized by its own signed binding, never the caller's.
   const createBinding=(transaction)=>{const data=transaction?.content?.data?.[1];return{artifactKind:data?.metadata?.artifactKind,jobId:data?.metadata?.artifactBinding?.jobId ?? data?.data?.jobId};};
-  const authorizeRetained=(retained,authorize=authorizeJob)=>{const binding=createBinding(retained?.transaction);authorize(binding.artifactKind,binding.jobId);};
+  const authorizeRetained=(retained,authorize=authorizeJob)=>{
+    if(retained?.stage==='expired'&&retained.commitmentClose?.proven&&retained.input?.artifactKind==='FinalityCommitmentRecord') fail('agreement_deadline_passed','the commitment is closed to transmission');
+    const binding=createBinding(retained?.transaction);authorize(binding.artifactKind,binding.jobId);
+  };
   if(!journal || !['get','put','entries','withWalletLock'].every((key)=>typeof journal[key]==='function')) throw new TypeError('a durable public demo journal is required');
   if(typeof walletFactory!=='function') throw new TypeError('the packaged seller wallet factory is required');
   if(network!==sourceCapability.pins.network) throw new TypeError('demo wallet network differs from the source pin');
@@ -561,10 +564,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(made) return {answer:{status:'indeterminate',reason:`the replacement ${made} was signed and no record says that it was sent; it is not signed again, a person must decide`,noResend:true}};
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
-      // Another application seam (for example native SettlementEvidence)
-      // may have used this same seller/source nonce lane immediately before
-      // delivery. Authenticate and release that exact retained transaction;
-      // only retained accepted storage bytes can qualify for recovery.
+      // Reconcile any earlier write on this lane before preparing the next nonce.
       await reconcilePriorSourceLane(resend);
       await reconcilePriorWalletLane(supersedes?.hash,resend);
       await requireStillReleased(supersedes);

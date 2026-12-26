@@ -59,6 +59,16 @@ test('publication reuses the number of a closed replacement while the wallet sti
   await sweepCommitments(journal);
   assert.equal((await journal.get(key)).stage, 'expired');
   assert.equal((await journal.get(wallet)).hash, original.hash);
+  await assert.rejects(w.open().readRetained(intent.input), { code: 'agreement_deadline_passed' });
   assert.equal((await w.publish(w.open(), next)).status, 'present');
   assert.deepEqual(w.captured.map(({ transaction }) => transaction.content.nonce), [1, 2, 2]);
+});
+
+test('a read of an archived commitment without a transaction reports its Agreement deadline', async () => {
+  const w = await anchorFixture();
+  const input = { artifact: await w.artifact(first), logicalAddress: 'dacs3:commit:' + first, artifactKind: 'FinalityCommitmentRecord', writer: w.seller };
+  const key = 'demo/artifact/' + sha256Hex(JSON.stringify([w.source.pins.network, w.source.pins.chainIdentity, w.seller, input.logicalAddress]));
+  await w.journal.put(key, { input, stage: 'expired', commitmentClose: { proven: true } });
+  await assert.rejects(w.open().readRetained(input), { code: 'agreement_deadline_passed' });
+  assert.equal(w.captured.length, 0);
 });
