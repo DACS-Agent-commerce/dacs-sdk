@@ -266,11 +266,24 @@ for (const field of ['approval', 'deadline', 'session', 'capability']) {
     w.at(3_999);
     waiting(w, START + 4_000);
     w.at(4_000);
-    const { next, protocol } = w.view();
+    const { operation, next, protocol } = w.view();
+    assert.equal(operation.status, field === 'approval' ? 'expired' : 'agreement_pending');
     for (const text of [next, protocol.next]) {
-      assert.match(text, /expired.*ended unpaid/i);
+      if (field === 'approval') {
+        assert.match(text, /expired.*ended unpaid/i);
+      } else {
+        assert.match(text, /order window expired.*can no longer ask the seller for this order/i);
+        assert.match(text, /no payment was signed or sent.*nothing was paid/i);
+        assert.match(text, /cancel the order.*wait.*end automatically/i);
+        assert.ok(text.includes(iso(END)));
+        assert.doesNotMatch(text, /ended unpaid/i);
+      }
       assert.doesNotMatch(text, /ask again|refus|sign the/i);
     }
+    w.at(END - START);
+    const expired = w.view();
+    for (const text of [expired.next, expired.protocol.next]) assert.equal(text, 'The approval window expired. This purchase ended unpaid.');
+    assert.equal(protocolStageHelp(saved, { now: () => END }), 'The order window expired. This purchase ended unpaid.');
     assert.deepEqual(w.row(), saved);
     w.counts(1, 1, 0);
   });

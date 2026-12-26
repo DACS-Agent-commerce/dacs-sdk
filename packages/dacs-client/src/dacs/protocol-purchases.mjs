@@ -330,10 +330,10 @@ const SELLER_CANNOT_WRITE = 'the seller has recorded your payment and keeps the 
 const sellerCannotWrite = ({ nativeEvidence, attempts }) => nativeEvidence?.anchorError?.code === 'deployment_unqualified' && attempts?.at(-1)?.reason === nativeEvidence.reason;
 
 // Until the Agreement is anchored its deadline belongs to the saved draft.
-function proposalEnd(operation) {
+function sellerAskEnd(operation) {
   const p = operation.state.protocol, { scope, approvalSnapshot } = p.sessionBegin;
   return Math.min(Date.parse(operation.expiresAt), approvalSnapshot?.originalDeadline ?? Infinity, approvalSnapshot?.currentDeadline ?? Infinity,
-    p.planned?.draft?.terms?.deadline ?? Infinity, scope.expiresAt, p.sessionCommandCapability?.expiresAt ?? Infinity);
+    p.agreement?.artifact?.terms?.deadline ?? p.planned?.draft?.terms?.deadline ?? Infinity, scope.expiresAt, p.sessionCommandCapability?.expiresAt ?? Infinity);
 }
 
 // A pending ask with the planned hash continues the same proposal wait. An answered entry supersedes the earlier ask.
@@ -354,14 +354,14 @@ function waitingForSeller(operation, paid, now) {
   if (!paid && p.stage === 'agreement-signing' && p.walletAnchorClaimed) return CLAIMED_CREATE_HELP;
   if (proposal && (!['agreement_pending', 'expired'].includes(operation.status) || p.proposalResult || p.agreementBinding || p.agreement || proposal.stage !== 'pending')) return;
   if (operation.status === 'expired') return 'The approval window expired. This purchase ended unpaid.';
-  const approval = Date.parse(operation.expiresAt), deadline = p.agreement?.artifact?.terms?.deadline;
-  const end = paid ? deadline ?? approval : proposal ? proposalEnd(operation) : Math.min(approval, p.sessionBegin.scope.expiresAt, deadline ?? Infinity);
+  const end = paid ? p.agreement?.artifact?.terms?.deadline ?? Date.parse(operation.expiresAt) : sellerAskEnd(operation);
   if (!Number.isSafeInteger(end) || end < 0 || end > 8640000000000000) return;
-  const until = new Date(end).toISOString();
-  if (paid) return paidText(p, now() >= end ? `the deadline ${until} has passed; ask again to check delivery` : `ask again to check delivery before the deadline ${until}`);
-  if (proposal && now() >= end) return 'The order window expired. This purchase ended unpaid.';
-  if (proposal) return `Waiting for the seller. No payment was signed or sent, and nothing was paid. You can ask again until ${until}.`;
-  return `the seller has not confirmed the result; ask again until ${until}`;
+  const until = new Date(end).toISOString(), time = now();
+  if (paid) return paidText(p, time >= end ? `the deadline ${until} has passed; ask again to check delivery` : `ask again to check delivery before the deadline ${until}`);
+  if (!proposal) return `the seller has not confirmed the result; ${time >= end ? 'the request window closed at' : 'ask again until'} ${until}`;
+  if (time >= Date.parse(operation.expiresAt)) return 'The order window expired. This purchase ended unpaid.';
+  if (time >= end) return `The order window expired at ${until}. You can no longer ask the seller for this order. No payment was signed or sent, and nothing was paid. You can cancel the order now or wait for it to end automatically when approval expires at ${operation.expiresAt}.`;
+  return `Waiting for the seller. No payment was signed or sent, and nothing was paid. You can ask again until ${until}.`;
 }
 
 export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {

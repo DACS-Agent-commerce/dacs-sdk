@@ -107,6 +107,13 @@ for (const [status, stage, route] of [['agreement_pending', 'agreement-anchored'
     assert.equal(w.row().state.protocol.sellerRequests['session:TEST-command'].undecided, true);
     assert.match(w.help(), /ask again/i);
     assert.ok(w.help().includes(new Date(END).toISOString()));
+    if (status === 'agreement_pending') {
+      const row = w.row(), expiresAt = END - 1;
+      const protocol = { ...row.state.protocol, sessionCommandCapability: { expiresAt } };
+      const help = (time) => protocolStageHelp({ ...row, state: { protocol } }, { now: () => time });
+      assert.ok(help(expiresAt - 1).includes(`ask again until ${new Date(expiresAt).toISOString()}`));
+      assert.doesNotMatch(help(expiresAt), /ask again|ended unpaid/i);
+    }
     w.at(END);
     if (status === 'settled_verified') assert.match(w.help(), /^paid, delivery not confirmed yet; do not pay again .*ask again/i);
     else {
