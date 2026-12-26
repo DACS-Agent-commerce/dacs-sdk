@@ -68,11 +68,15 @@ export function createPaidOrderCheck({ db, ops, chain }) {
           AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
           AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
         ELSE o.account_id = ? OR coalesce((
-          SELECT max(address = lower(?)) FROM (
-            SELECT lower(trim(w.from_address)) AS address
-            UNION ALL SELECT lower(trim(a.signer_address)) FROM approvals a WHERE a.operation_id = o.id
-            UNION ALL SELECT lower(trim(n.from_address)) FROM wallet_nonce_consumptions n WHERE n.operation_id = o.id
-          ) WHERE length(address) = 66 AND substr(address, 1, 2) = '0x' AND substr(address, 3) NOT GLOB '*[^0-9a-f]*'
+          SELECT max(CASE WHEN typeof(raw) = 'text'
+              AND length(lower(trim(raw))) = 66
+              AND substr(lower(trim(raw)), 1, 2) = '0x'
+              AND substr(lower(trim(raw)), 3) NOT GLOB '*[^0-9a-f]*'
+            THEN lower(trim(raw)) = lower(?) ELSE 1 END) FROM (
+            SELECT w2.from_address AS raw FROM write_coordinates w2 WHERE w2.operation_id = o.id
+            UNION ALL SELECT a.signer_address AS raw FROM approvals a WHERE a.operation_id = o.id
+            UNION ALL SELECT n.from_address AS raw FROM wallet_nonce_consumptions n WHERE n.operation_id = o.id
+          )
         ), 1) END
       ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId, accountId, buyer.wallet));
   }

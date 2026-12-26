@@ -320,7 +320,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     AND status IN (${[...ACTIONABLE].map((status) => `'${status}'`).join(', ')})
     AND NOT (status IN ('awaiting_approval', 'agreement_pending') AND expires_at <= ?)`;
   const unpaidAccount = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND account_id = ?`);
-  const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND CASE WHEN status = 'payment_handoff' AND NOT json_valid(terms) THEN (SELECT from_address FROM write_coordinates WHERE operation_id = operations.id) ELSE json_extract(terms, '$.buyer.wallet') END = ?`);
+  const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases}
+    AND lower(CASE WHEN json_valid(terms) THEN json_extract(terms, '$.buyer.wallet')
+      WHEN (SELECT typeof(from_address) = 'text' AND length(lower(trim(from_address))) = 66
+          AND substr(lower(trim(from_address)), 1, 2) = '0x' AND substr(lower(trim(from_address)), 3) NOT GLOB '*[^0-9a-f]*'
+        FROM write_coordinates WHERE operation_id = operations.id)
+      THEN (SELECT trim(from_address) FROM write_coordinates WHERE operation_id = operations.id)
+      ELSE json_extract(terms, '$.buyer.wallet') END) = lower(?)`);
   // A purchase handed to this wallet whose saved coordinates are gone. Over a host that closes payments it stays held.
   const withoutCoordinates = db.prepare(`SELECT id AS operationId, status FROM operations WHERE kind = 'purchase' AND status IN ('payment_handoff', 'payment_uncertain')
     AND id != ? AND CASE WHEN id NOT IN (SELECT operation_id FROM write_coordinates) AND json_valid(terms) THEN json_extract(terms, '$.buyer.wallet') END = ?`);
