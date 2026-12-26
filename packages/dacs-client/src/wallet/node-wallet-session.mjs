@@ -13,7 +13,7 @@ import { AUTHORITY_READ_DEADLINE_MS, POSITIVE_OS_AMOUNT, admitPublicFactory, not
 import { approvalDate } from '../dacs/protocol-purchases.mjs';
 import { assertNotStoppedNow } from './approval-hold.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
-import { claimForAddress } from '../signatures.mjs';
+import { claimForAddress, normalizeDemosAddress } from '../signatures.mjs';
 import { observeWithDeadline, OutboundError, settleOnAbort } from '../util/http.mjs';
 import { NODE_WALLET_NETWORK, approvedSourcePolicy, checkConstruction, fail, readExpectedPins } from './approved-record-pins.mjs';
 import { claimAnsweredDuring, createAuthorityReader } from './authority-reader.mjs';
@@ -285,7 +285,7 @@ const assertSynchronousCheck = result => {
 const assertFeeWithinCeiling = ({ feeDebitOs }, ceilingOs) => {
   if (BigInt(feeDebitOs) > BigInt(ceilingOs)) throw refuseGate('write-fee-cap', 'the finalized fee is above the ceiling for this write; nothing was signed');
 };
-// The native transfer carries no job id. The buyer's accepted CREATE names the Agreement, also after a restart.
+// The accepted CREATE identifies the native payee across restarts. Check the purchase at each key attempt, including after a CREATE journal write.
 async function paymentAgreement({ journal, pins }, content) {
   const lane = walletLane({ ...pins, address: content.from });
   const record = await journal.get(walletLaneKey(lane));
@@ -294,8 +294,6 @@ async function paymentAgreement({ journal, pins }, content) {
     || !record.signedTransaction.content?.data?.[1]?.metadata?.artifactKind) fail('approval_unreadable');
   return record;
 }
-
-// Read the purchase at each key attempt, including the second check after the CREATE journal write.
 function checkBuyerSignature({ stopped, purchases }, content, observed, clock) {
   assertNotStoppedNow(stopped);
   const payment = content.type === 'native', { retained } = observed;
@@ -303,18 +301,20 @@ function checkBuyerSignature({ stopped, purchases }, content, observed, clock) {
   if (create?.metadata?.artifactKind !== 'Agreement') return;
   const { jobId, terms } = create.data ?? {};
   let row;
-  try { row = purchases.findByJobId(jobId); } catch (cause) { fail('approval_unreadable', cause); }
+  try {
+    if (payment && normalizeDemosAddress(content.to) !== normalizeDemosAddress(terms?.payoutBindings?.[0]?.payeeAddress)) return;
+    row = purchases.findByJobId(jobId);
+  } catch (cause) { fail('approval_unreadable', cause); }
   if (typeof row?.then === 'function') { Promise.resolve(row).catch(() => {}); fail('approval_unreadable'); }
   // A standalone Agreement need not belong to a purchase. Once found, its purchase must stay readable.
   if (row === null && !payment && !observed.purchase) return;
-  const p = row?.state?.protocol, begin = p?.sessionBegin, saved = begin?.approvalSnapshot;
+  const p = row?.state?.protocol, begin = p?.sessionBegin, saved = begin?.approvalSnapshot, session = [];
   if (!p || !jobId || !row.terms?.buyer) fail('approval_unreadable');
   observed.purchase = true;
   if (row.terms.protocol?.jobId !== jobId || row.terms.buyer.wallet !== content.from
     || (payment && p.agreement?.anchorReceipt?.transactionRef?.value !== retained.hash)) fail('approval_scope_changed');
   const ends = [approvalDate(row.terms.approvalExpiresAt), row.expiresAt === undefined ? saved?.currentDeadline : approvalDate(row.expiresAt), terms?.deadline];
   if (payment) ends.push(p.agreement.terms?.deadline, p.agreement.artifact?.terms?.deadline);
-  const session = [];
   if (row.terms.protocol.sellerTransport?.delegation || begin || p.sessionDelegation || p.sessionCommandCapability) {
     ends.push(saved?.originalDeadline, saved?.currentDeadline);
     session.push(begin?.scope?.expiresAt, saved?.expiresAt, p.sessionDelegation?.payload?.expiresAt);
