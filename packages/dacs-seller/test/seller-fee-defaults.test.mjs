@@ -132,3 +132,28 @@ test('a restart between the two-Vet hold and either write keeps the outstanding 
   while (await startOf(admission, admitted + 1) === null) admitted++;
   assert.equal(admitted, 9, 'nine more starts fit beside the first while preserving post-payment room; an unknown write freed nothing');
 });
+
+test('a sign authorization ends a commitment wait so a later full hour records its own notice', async t => {
+  let at = T0;
+  const evidencePath = await ledgerPath(t);
+  const policy = createExactOperatorApproval({ evidencePath, now: () => at, maxTotalOs: '50000000000',
+    sellerApproval: { mode: 'policy', maxWritesPerHour: 1 },
+    policy: policyInputs(jobId => ({ ...paidJob(), jobId, paymentObserved: false, paymentTxRef: null, prePaymentOpen: true })) });
+  t.after(() => policy.stop());
+  const approve = composeSellerApproval({ mode: 'policy', policy, manual: () => assert.fail('no manual approval') });
+  const request = (job, nonce) => requestFor({ artifactKind: 'FinalityCommitmentRecord', job, nonce });
+  const spend = async write => {
+    assert.equal(await approve(write), true);
+    assert.equal(await approve.confirm(confirmationFor(write)), true);
+    await approve.settle(write, 'spent');
+  };
+  const wait = async nonce => assert.rejects(approve(request(JOBS[1], nonce)), { code: 'operator_closing', detail: 'hourly-write-limit' });
+  await spend(request(JOBS[0], 1));
+  await wait(2);
+  await wait(2);
+  at += 3_600_000;
+  await spend(request(JOBS[1], 2));
+  await wait(3);
+  const lines = (await readFile(evidencePath, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.deepEqual(lines.filter(row => row.policyReason === 'hourly-write-limit').map(row => row.recordedAt), [T0, at]);
+});

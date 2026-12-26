@@ -253,9 +253,14 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
   const hasOperationHistory=async(operationId)=>{
     try {
-      const rows=await sourceCapability.journal.entries(),lane=nativeWalletLaneKey(sourceCapability.pins,owner),reader=createEffectHistoryReader({entries:async()=>rows}),lanes=new Set([lane]);
-      for(const[k]of rows)if(k.startsWith('eb/')){const s=k.indexOf('/',3),enc=s>3?k.slice(3,s):'',l=enc?decodeURIComponent(enc):'';if(!l||encodeURIComponent(l)!==enc)throw new TypeError(`invalid history key ${k}`);lanes.add(l);}
-      for(const l of lanes){const recs=await reader.readOperation({lane:l,operationId});for(const r of recs)if(r.state==='signed'){const b=typeof r.bytes==='string'?Buffer.from(r.bytes,'base64'):null;const p=b&&b.toString('base64')===r.bytes&&sha256Hex(b)===r.artifactHash?JSON.parse(b.toString('utf8')):null;if(!p||typeof p!=='object'||Array.isArray(p))throw new TypeError('invalid signed history record');}if(recs.length>0)return true;}
+      const rows=await sourceCapability.journal.entries(),lanes=new Map([[nativeWalletLaneKey(sourceCapability.pins,owner),[]]]);
+      for(const row of rows){
+        const [k]=row;if(!k.startsWith('eb/'))continue;
+        const s=k.indexOf('/',3),enc=s>3?k.slice(3,s):'',lane=enc?decodeURIComponent(enc):'';
+        if(!lane||encodeURIComponent(lane)!==enc)throw new TypeError(`invalid history key ${k}`);
+        if(!lanes.has(lane))lanes.set(lane,[]);lanes.get(lane).push(row);
+      }
+      for(const [lane,batch] of lanes){const recs=await createEffectHistoryReader({entries:async()=>batch}).readOperation({lane,operationId});for(const r of recs)if(r.state==='signed'){const b=typeof r.bytes==='string'?Buffer.from(r.bytes,'base64'):null;const p=b&&b.toString('base64')===r.bytes&&sha256Hex(b)===r.artifactHash?JSON.parse(b.toString('utf8')):null;if(!p||typeof p!=='object'||Array.isArray(p))throw new TypeError('invalid signed history record');}if(recs.length>0)return true;}
       return false;
     } catch(cause) { throw Object.assign(new Error('it is unknown whether this operation has a dispatch history; nothing was signed',{cause}),{code:'indeterminate'}); }
   };

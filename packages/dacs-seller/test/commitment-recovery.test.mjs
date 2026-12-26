@@ -296,10 +296,12 @@ test('fixture read-only commitment without a retained CREATE has zero effects',a
  assert.equal(f.anchors.writes.length,writes);
 });
 
-// The cached branch only replays an anchored commitment. When its readback is refused for a
-// reason that says nothing about the commitment, the buyer gets a retryable 503, never a signed
-// definite refusal. The fixture agent is a private module copy with its own error class, so
-// the replay runs through the real module's agent over the same durable state.
+// The next order's commitment block must be at least as recent as that order's timestamp.
+function nextEarlyOrder(f, agent) {
+  f.local.controls.timestamp = f.config.now();
+  return secondEarlyRequest(f, agent);
+}
+
 const earlyInput = agreement => ({ jobId: JOB, agreement, signedProjection: projection(agreement) });
 const unsignedCommitment = () => provenUnsignedAbsence('no commitment CREATE intent');
 
@@ -317,7 +319,7 @@ for (const restart of [false, true]) test(`an unsigned margin refusal frees the 
   if (restart) agent.close();
   const current = restart ? await f.open() : agent;
   assert.equal(current.retainsCommitmentWork(JOB), false);
-  const next = await secondEarlyRequest(f, current);
+  const next = await nextEarlyOrder(f, current);
   assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
   assert.equal(f.local.writes.length, 1);
 });
@@ -341,7 +343,7 @@ for (const proof of ['unsigned', 'copy', 'unreadable']) test(`a margin refusal i
   assert.equal(entered, true);
   agent.close();
   Object.assign(f.native, { readRetained, publish });
-  const current = await f.open(), next = await secondEarlyRequest(f, current);
+  const current = await f.open(), next = await nextEarlyOrder(f, current);
   assert.equal(current.retainsCommitmentWork(JOB), proof !== 'unsigned');
   if (proof === 'unsigned') assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
   else await assert.rejects(current.commitOnSignature(next), { code: 'seller_signature_buyer_unresolved' });
@@ -363,7 +365,7 @@ test('a stop during the unsigned session save keeps the buyer reservation until 
   await assert.rejects(agent.commitOnSignature(earlyInput(agreement)), /TEST stop during session save/);
   stop = false;
   agent.close();
-  const current = await f.open(), next = await secondEarlyRequest(f, current);
+  const current = await f.open(), next = await nextEarlyOrder(f, current);
   assert.equal(current.retainsCommitmentWork(JOB), true);
   await assert.rejects(current.commitOnSignature(next), { code: 'seller_signature_buyer_unresolved' });
   f.native.readRetained = async () => unsignedCommitment();

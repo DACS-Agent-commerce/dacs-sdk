@@ -3,8 +3,8 @@
 // passed: the seller reads its session as aborted by itself, which gives back the units the purchase still held. A purchase whose
 // proposal was refused, or never made, retains no Agreement and nothing can be paid for it. A payment is accepted only when included
 // before the deadline, so after it a commitment could never be paid and the purchase is closed to new ones. A purchase that retains commitment work or holds a payment, or whose commitment or payment attempt is still pending, is never
-// read as abandoned: a payment included before the deadline is accepted however late its claim arrives. A commitment refused with no
-// effect leaves no such work, so that purchase is read like one with no commitment.
+// read as abandoned. A payment included before the deadline is accepted however late its claim arrives. A refused commitment
+// can retain an attempt. Once the seller saves proof-based cleanup, the usual admission and Agreement clocks apply.
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 /** How long a purchase that retains no commitment work and holds no payment may go past its admission before it reads as abandoned. */

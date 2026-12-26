@@ -91,7 +91,8 @@ export const SELLER_PRE_EFFECT_REFUSALS = Object.freeze(['vet_context_required',
 // A payment claim other than the one whose work the agent retains
 // (seller_native_evidence_conflict) is refused before anything of it runs, and
 // so is a payment whose transaction hash is not 64 hexadecimal digits (payment_tx_hash_invalid).
-// A first commitment inside the recording margin (agreement_deadline_passed) is refused before any write, signature or send.
+// The recording margin stops fresh commitment signatures and submissions. A late refusal can follow a session save
+// or a record signature. Only proven unsigned CREATE work can be cleared on that refusal.
 export const NO_EFFECT_ERRORS = Object.freeze(['peer_job_capacity', 'session_not_admitted', 'context_admission_closed','session_admission_unavailable', 'buyer_access_closed', 'signature_commitment_disabled', 'signature_buyer_not_admitted', 'signature_agreement_invalid', 'signature_connection_unavailable', 'seller_signature_buyer_unresolved', 'unknown_job', 'not_agreed', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'agreement_deadline_passed', 'not_committed', 'payment_already_recorded', 'buyer_bundle_invalid', 'buyer_bundle_unauthenticated', 'self_dealing', 'job_invalid', 'buyer_mismatch', 'seller_mismatch', 'job_taken', 'not_delivered', 'no_bundle_request', 'bundle_invalid', 'no_seller_copy', 'seller_native_evidence_conflict', 'payment_tx_hash_invalid', 'deliverable_unavailable', ...SELLER_PRE_EFFECT_REFUSALS]);
 /** Synchronous signing-time guard requiring that the deliverable check passed for the exact target hash in this call. */
 export function assertDeliverableChecked(checkedHash, expectedHash) {
@@ -1312,8 +1313,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
 
   function releaseFinalizedSignatureCommitment(session, jobId) {
-    // Only this job's finalized commitment, authenticated with both Agreement signatures, frees the slot.
-    // Reservation and session save are separate writes, so no saved marker is needed.
+    // Finalization releases this job's slot even if the reservation preceded its first session save.
+    // An unsigned margin refusal releases it inside the session transaction.
     if (commitOnSignature || session.signatureCommitmentAttempt) durable.releaseSignatureCommitment(session.buyerBundle.presentedBy, jobId);
   }
 

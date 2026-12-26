@@ -1248,8 +1248,12 @@ must send the public `Host`, or it is answered 421.
   request the wallet presents, while no wallet lane or fence is held, so no
   other publication waits for a manual `APPROVE`. In a payment claim the ask
   ends before the claim's attempt does, and the buyer's next claim asks again.
-  The pass uses that approval once, and only for a request with the same bytes;
-  any other request is refused `not-authorized` before it is signed. A fee or
+  A fresh CREATE needs a decision less than one hour old when it is signed.
+  The hour starts at the answer and includes time spent waiting for locks.
+  An expired approval is recorded as `approval-expired`. A retry needs a fresh
+  decision and a commitment must still have more than 60 seconds left.
+  The pass uses the approval once, only for the same request bytes.
+  It refuses any other request as `not-authorized` before signing. A fee or
   fork change between the approval and the pass changes the bytes, so it is
   refused this way and the next publication asks the operator again. Publications of one seller
   wallet are prepared one at a time, but no lock is held while the operator
