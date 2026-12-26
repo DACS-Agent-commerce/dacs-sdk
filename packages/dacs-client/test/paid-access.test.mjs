@@ -33,7 +33,7 @@ for (const [at, restart, ownReader] of [[11, 'with no restart', false], [11, 'af
     if (ownReader) w.ended.add(p.jobId);
     w.minute(at);
     if (at > APPROVAL_MINUTES) await w.cleanUp();
-    if (ownReader) assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: at > 60 ? 1 : 0, details: true }, 'the clean-up ended the order and kept its purchase details');
+    if (ownReader) assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true }, 'the clean-up ended the order and kept its purchase details');
     const signed = b.host.counts.delegatedSignatures;
     await recheck(b, p);
     assertReceiptHeld(b, p);
@@ -206,12 +206,12 @@ test('an order delivered in time and closed by the clean-up is still read back a
 });
 
 for (const ownReader of [false, true]) {
-  test(`at a limit of one job a late report is still delivered, and the next buyer ${ownReader ? 'has the place that the host\'s own reader gave back' : 'is refused while the order keeps its place'}`, async (t) => {
+  test(`at a limit of one job a late report is still delivered, and the next buyer is refused while the order keeps its place${ownReader ? ', even when the host names it ended' : ''}`, async (t) => {
     const w = await paidReportLost(t, { approved: 8, paid: 9, ownReader, maxJobs: 1 }), { b, p } = w;
     if (ownReader) w.ended.add(p.jobId);
     w.minute(ownReader ? 90 : 31);
     await w.cleanUp();
-    assert.equal(await outcomeOf(w.purchaseAgain), ownReader ? 'answered' : 'peer_job_capacity');
+    assert.equal(await outcomeOf(w.purchaseAgain), 'peer_job_capacity');
     await recheck(b, p);
     assertReceiptHeld(b, p);
   });
@@ -232,3 +232,24 @@ test('a payment starts with seven minutes left before the end, and with one mill
   await b.handOff(later);
   assert.deepEqual([b.stored(later.id).status, b.commandSends(PAYMENTS).length], ['payment_handoff', 0]);
 });
+
+for (const [name, restart] of Object.entries(RESTARTS)) {
+  test(`a paid order closed at minute 9 delivers once at minute 10, ${name}`, async (t) => {
+    // Start the ten-minute challenge a second into the purchase so the report uses the live capability.
+    const w = await paidReportLost(t, { approved: 7, paid: 8, ownReader: true, beginAfterMs: 1000 });
+    const { b, p } = w;
+    w.minute(9);
+    w.ended.add(p.jobId);
+    await w.cleanUp();
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
+    await restart(b);
+    w.minute(10);
+    assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
+    const signed = b.host.counts.delegatedSignatures;
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assert.ok(b.host.counts.delegatedSignatures > signed);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+  });
+}
