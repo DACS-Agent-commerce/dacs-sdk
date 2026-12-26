@@ -101,7 +101,8 @@ test('other commands and extra arguments do not add a buyer', async t => {
 
 test('a claim that is no agent identity is refused and not repeated', async t => {
   const dir = directory(t);
-  for (const claim of ['key:f00dfeed', 'domain:example.com', 'web2:domain:example.com', 'f00dfeed', 'DID:' + buyer.slice(4)]) {
+  const raw = 'f00dfeed';
+  for (const claim of ['key:' + raw, 'domain:example.com', 'web2:domain:example.com', raw, 'DID:' + buyer.slice(4)]) {
     for (const action of ['add', 'remove']) {
       const result = await command(dir, ['buyers', action, claim], 'yes\n', true);
       assert.deepEqual(result, { status: 1, out: '', err: '{"code":"buyer_claim_invalid"}\n' });

@@ -84,7 +84,7 @@ test.each([
     "save", "save", "sign", "save", "send", "save", "save",
     "save proposal", "sign", "save", "send", "save",
   ], ["2", "agreement"]],
-] as const)("the %s signs and sends each message and the Agreement once, whichever step it is killed after", async (role, steps, own) => {
+] as const)("the %s resumes after interruption without repeating a saved signature or a confirmed send", async (role, steps, own) => {
   const whole = await runNegotiationChild(built, { ...sides[role], dir: await folder(role), input, now: NOW });
   const end = {
     status: "accepted", agreed: "9", turnCount: 3, numbers: [1, 2, 3], numberGiven: Number(own.at(-2)), drafts: 0,

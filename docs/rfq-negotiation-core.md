@@ -160,15 +160,15 @@ without a code, and the talk ends by its time.
 
 The time limit needs no message. `getStatus()`, `receive()`, `resumeOutbox()` and
 every request end and save a talk whose time is over before they do anything
-else. The SDK starts no timer. At startup and periodically, the host calls
+else. The SDK starts no timer. To end idle talks, have the host call
 `sweepOverdueRfqTalks(storeOptions, nowMs)` for each local filesystem store.
-This internal function returns the number of endings it saved (`ended`) and
-the number of records it could not process (`unreadable`). It skips damaged
-records and can run again after an interruption.
+Run it at startup and periodically. This internal function returns the number
+of endings it saved (`ended`) and the number of records it could not process
+(`unreadable`). It skips damaged records and can run again after an interruption.
 
-Each side uses its own clock. The time starts when the other side's last message was
-saved, and for a message of this side when its receipt was confirmed, or when it
-was first sent as long as no receipt is there. An answer that the buyer's side
+Each side uses its own clock. For an incoming turn, the time starts when the
+message is saved. For an outgoing turn, it starts when the message is queued
+and restarts when receipt is confirmed. An answer that the buyer's side
 finds up to 30 seconds after the limit is on time, so that the host can read once
 more at the limit. The time of a step is never earlier than the last saved time:
 a clock that is set back makes a talk longer by no more than that difference and
@@ -252,9 +252,9 @@ price. For the buyer's Agreement proposal the client goes in this order:
    back doesn't change it.
 4. It asks `mayCosign`. Without this function, or with any answer but `true`,
    nothing is signed or sent. The result is `indeterminate` with the code
-   `negotiation.seller_deciding`. Asking again changes nothing. Hand
-   `record.agreementProposal.packet` to `receive()` once a person has decided; a
-   definite no is `sendAbort()`.
+   `negotiation.seller_deciding`. To ask again, pass the saved
+   `record.agreementProposal.packet` to `receive()`. The first arrival time
+   stays the same. To decline, call `sendAbort()`.
 5. It signs, checks both signatures, saves its contribution and sends it.
 
 A negotiation has one Agreement: another proposal gets
@@ -271,7 +271,7 @@ when the time limit of the talk since the accept is over. The proposal then gets
 `negotiation.turn_late` with the reason, before and after the seller's decision
 and once more after the signature.
 
-The buyer's wait for the seller's signature always ends:
+Each step or sweep checks whether the buyer's wait for the seller's signature is over.
 
 | What happens | The buyer's record |
 | --- | --- |

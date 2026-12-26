@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { baseUnits, canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs/canonical';
-import { capture, MAX_INPUT_BYTES, signingBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { capture, MAX_INPUT_BYTES, PHASE1_PROFILE_REVISION, signingBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { actors, examples, manifest } from '../../../test/ingress/cases/v1/stand-in.mjs';
 import {
   checkResultRows, exampleHash, PHASE1_OFF_SIGNING_CASES, resultRun, RESULT_FILE_VERSION, writeResultFile,
@@ -471,7 +471,7 @@ async function signingExample({ id, input, want }) {
 // The shared prompt describes a purchase. Render its fields with the host's challenge builder.
 function promptExample({ listing: item, prompt: p }) {
   const terms = termsFor(item, false);
-  terms.profile = p.profile === 'PLACEHOLDER-PHASE1-REVISION' ? PURCHASE_PROFILE : p.profile;
+  terms.profile = p.profile === PHASE1_PROFILE_REVISION ? PURCHASE_PROFILE : p.profile;
   terms.network = p.network;
   terms.buyer.wallet = p.wallet;
   terms.listing.listingId = p.listingId;
