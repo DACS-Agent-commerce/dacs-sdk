@@ -258,6 +258,7 @@ async function readDecisions(fs, root, purchase, run) {
   const directory = join(root, run.id);
   const names = await runEntries(fs, directory, run.id, "approvals", APPROVAL_DECISION_LIMIT);
   if (!names) return false;
+  purchase.read.add(run.id);
   if (!names.length) throw historyMismatch(run.id, "missing decisions in approvals directory");
   if (names.length > APPROVAL_DECISION_LIMIT) throw historyMismatch(run.id, "too many decisions");
   let accepted = false;
@@ -347,11 +348,19 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
 
 async function approvedJob(fs, evidenceDirectory, record) {
   const runId = /^two-process-run:([a-zA-Z0-9-]{1,64})$/.exec(record.id)?.[1];
-  const root = join(evidenceDirectory, "approvals"), purchase = {};
+  const root = join(evidenceDirectory, "approvals"), purchase = { read: new Set() };
   if (!runId) throw mismatch("jobId");
   if (!await directoryExists(fs, root)) throw historyMismatch(runId, "missing approvals directory");
   await earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase);
   await readDecisions(fs, root, purchase, { id: runId });
+  const folders = await runEntries(fs, root, runId, "approvals", MAX_RUNS + 1);
+  if (!folders) throw historyMismatch(runId, "missing approvals directory");
+  for (const id of folders) {
+    if (purchase.read.has(id)) continue;
+    const entries = await runEntries(fs, join(root, id), id, "approvals", 0);
+    if (entries?.length !== 0) throw historyMismatch(runId, "unread approvals/" + id);
+  }
+  if (folders.length > MAX_RUNS + 1) throw historyMismatch(runId, `approvals directory exceeds ${MAX_RUNS + 1} entries`);
   if (purchase.jobId === undefined) throw historyMismatch(runId, "missing agreement-create decision");
   return purchase.jobId;
 }

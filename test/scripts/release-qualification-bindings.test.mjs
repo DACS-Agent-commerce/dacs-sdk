@@ -436,6 +436,24 @@ test("a later run cannot supply an earlier Agreement", async () => {
   await refuse("jobId");
 });
 
+for (const [when, id] of [["missing", runId(1)], ["same second", runId(2).replace("12345678", "aaaaaaaa")],
+  ["later", runId(3)], ["unrecognized", "spare"]]) {
+  test(`an unread approval folder identifies its run (${when})`, async () => {
+    const { stage, log, set, write, approve, refuse } = await retrySet(2);
+    stage(0, "unreadable");
+    log(0, "create", "payment");
+    if (when !== "missing") write(`runs/${id}/${install}.json`, { ...set.records[install], id: install + ":" + id });
+    approve(id, decision("job-1"));
+    await refuse("approvals/" + id);
+  });
+}
+
+test("an empty folder outside the purchase supplies no decisions", async () => {
+  const { set, produce } = await history("pay", "pass");
+  await set.fs.mkdir(join(set.evidenceDirectory, "approvals", "spare"));
+  assert.equal((await produce()).outcome, "created");
+});
+
 test("readback accepts 256 run entries and refuses 257", async () => {
   for (const count of [256, 257]) {
     const { stage, log, produce, refuse } = await retrySet(count);
