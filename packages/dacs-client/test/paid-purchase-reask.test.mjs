@@ -13,6 +13,8 @@ const { REASK_GAP_MS, delegatedCommandBody, savedCommandBody } = await import('.
 const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 /** Longer than the seller's work lease: work that a failed claim left open is free again. */
 const PAST_THE_LEASE_MS = 301_000;
+/** One call of the buyer looks a running payment up for at most this long, in real time. A single answer may take longer on a busy machine. */
+const SHORT_CALLS = { configure: (settings) => ({ ...settings, sellerRequestTimeoutMs: 20_000 }), connectionWaitFactor: 8 };
 
 /** The seller's own answers on `route` so far, each its status and its code or result; an undecided one is not signed and has only a code. */
 const sellerAnswers = (b, route) => b.relayed(route).map(({ host }) => {
@@ -42,18 +44,34 @@ async function checkUntil(b, p, stage) {
   }
 }
 /**
- * Asserts that every later command on `route` is a new request that names the first and carries its payload byte for byte. With `resent`
- * the first command itself went out once more, byte for byte, before any new one; no command is sent twice otherwise.
+ * The payment commands the front received that are no lookups, in order. Asserts that there are lookups, and that each is marked as one and
+ * repeats the command right before it byte for byte, which the seller had answered that the payment is in progress.
  */
-function assertAskedAgain(b, p, route, { resent = false } = {}) {
+function withoutLookups(b) {
+  const sent = sentOn(b, PAYMENTS), marks = paymentHeaders(b).map((header) => header['x-dacs-replay-only']);
+  const reasons = b.relayed(PAYMENTS).map(({ host }) => JSON.parse(host.body.toString('utf8')).result?.answer.reason);
+  const commands = sent.filter((text, at) => {
+    if (marks[at] === undefined) return true;
+    assert.deepEqual([marks[at], text, reasons[at - 1]], ['1', sent[at - 1], 'payment_in_progress'], 'a lookup repeats the command of the running payment');
+    return false;
+  });
+  assert.ok(commands.length < sent.length, 'the running payment was looked up');
+  return commands;
+}
+/**
+ * Asserts that every later command on `route` is a new request that names the first and carries its payload byte for byte. With `resent`
+ * the first command itself went out once more, byte for byte, before any new one; no command is sent twice otherwise. With `lookedUp` the
+ * buyer also looked its running payment up in between, which `withoutLookups` checks.
+ */
+function assertAskedAgain(b, p, route, { resent = false, lookedUp = false } = {}) {
   const [[firstId, first], ...later] = entriesOn(b, p, route), payload = canonicalize(savedCommandBody(first).body.payload);
   assert.ok(later.length > 0, 'the seller was asked again');
   for (const [requestId, entry] of later) {
     assert.deepEqual([requestId === firstId, entry.reaskOf, canonicalize(savedCommandBody(entry).body.payload)], [false, firstId, payload]);
   }
-  const [firstSent, ...laterSent] = sentOn(b, route);
+  const [firstSent, ...laterSent] = lookedUp ? withoutLookups(b) : sentOn(b, route);
   if (resent) assert.equal(laterSent.shift(), firstSent, 'the first command goes out once more, byte for byte, before any new one');
-  if (route === PAYMENTS) {
+  if (route === PAYMENTS && !lookedUp) {
     const headers = paymentHeaders(b).map((header) => header['x-dacs-replay-only']);
     assert.deepEqual(headers, [undefined, ...(resent ? ['1'] : []), ...laterSent.map(() => undefined)]);
   }
@@ -74,7 +92,7 @@ const FAILED_READS = [
 ];
 for (const [name, matches, between] of FAILED_READS) {
   test(`a paid buyer receives its order after the seller answered the first claim with no result: ${name}`, async (t) => {
-    const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), restoreNode = failOneRead(b, PAYMENTS, matches);
+    const b = await delegatedBuyerWorld(t, { paid: true, ...SHORT_CALLS }), p = await approvedPaidPurchase(b), restoreNode = failOneRead(b, PAYMENTS, matches);
     await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
     assert.equal(restoreNode(), true, 'the chosen read failed');
     assertUndecidedAnswer(b, p, PAYMENTS, /^503 [a-z_]+$/, {}, name);
@@ -84,7 +102,7 @@ for (const [name, matches, between] of FAILED_READS) {
     await between(b);
     await checkUntil(b, p, 'delivered');
     assertReceiptHeld(b, p, name);
-    assertAskedAgain(b, p, PAYMENTS);
+    assertAskedAgain(b, p, PAYMENTS, { lookedUp: true });
     assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
   });
 }
