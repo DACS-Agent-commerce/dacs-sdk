@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 
-const { answerOf, APPROVAL_MINUTES, ask, askToEnd, assertHeldText, assertLateDelivery, committedPurchase, effectsOf, IN_PROGRESS, MINUTE, ONE_OF_EACH, outcomeOf, paidAndRecorded, paidReportLost, PAYMENTS, placeOf, protocolOf,
+const { answerOf, APPROVAL_MINUTES, COMMANDS, ask, askToEnd, assertHeldText, assertLateDelivery, committedPurchase, effectsOf, IN_PROGRESS, MINUTE, ONE_OF_EACH, outcomeOf, paidAndRecorded, paidReportLost, PAYMENTS, placeOf, protocolOf,
   recheck, REFUSED, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
 const { OFFLINE_AGREEMENT_MODE, PAYMENT_START_MIN_LEFT_MS } = await import('../src/dacs/protocol-purchases.mjs');
@@ -33,7 +33,7 @@ for (const [at, restart, ownReader] of [[11, 'with no restart', false], [11, 'af
     if (ownReader) w.ended.add(p.jobId);
     w.minute(at);
     if (at > APPROVAL_MINUTES) await w.cleanUp();
-    if (ownReader) assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: at > 60 ? 1 : 0, details: true }, 'the clean-up ended the order and kept its purchase details');
+    if (ownReader) assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true }, 'the clean-up ended the order and kept its purchase details');
     const signed = b.host.counts.delegatedSignatures;
     await recheck(b, p);
     assertReceiptHeld(b, p);
@@ -206,12 +206,12 @@ test('an order delivered in time and closed by the clean-up is still read back a
 });
 
 for (const ownReader of [false, true]) {
-  test(`at a limit of one job a late report is still delivered, and the next buyer ${ownReader ? 'has the place that the host\'s own reader gave back' : 'is refused while the order keeps its place'}`, async (t) => {
+  test(`at a limit of one job a late report is still delivered, and the next buyer is refused while the order keeps its place${ownReader ? ', even when the host names it ended' : ''}`, async (t) => {
     const w = await paidReportLost(t, { approved: 8, paid: 9, ownReader, maxJobs: 1 }), { b, p } = w;
     if (ownReader) w.ended.add(p.jobId);
     w.minute(ownReader ? 90 : 31);
     await w.cleanUp();
-    assert.equal(await outcomeOf(w.purchaseAgain), ownReader ? 'answered' : 'peer_job_capacity');
+    assert.equal(await outcomeOf(w.purchaseAgain), 'peer_job_capacity');
     await recheck(b, p);
     assertReceiptHeld(b, p);
   });
@@ -232,3 +232,143 @@ test('a payment starts with seven minutes left before the end, and with one mill
   await b.handOff(later);
   assert.deepEqual([b.stored(later.id).status, b.commandSends(PAYMENTS).length], ['payment_handoff', 0]);
 });
+
+for (const [name, restart] of Object.entries(RESTARTS)) {
+  test(`a paid order closed at minute 9 delivers once at minute 10, ${name}`, async (t) => {
+    // Start the ten-minute challenge a second into the purchase so the report uses the live capability.
+    const w = await paidReportLost(t, { approved: 7, paid: 8, ownReader: true, beginAfterMs: 1000 });
+    const { b, p } = w;
+    w.minute(9);
+    w.ended.add(p.jobId);
+    await w.cleanUp();
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
+    await restart(b);
+    w.minute(10);
+    assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
+    const signed = b.host.counts.delegatedSignatures;
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assert.ok(b.host.counts.delegatedSignatures > signed);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+  });
+}
+
+async function healthOf(b) {
+  const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
+  const get = fetchAsHost({ authority: new URL(b.native.listing.seller.publicEndpoint).host });
+  return () => get(b.native.host().url + '/health');
+}
+
+for (const at of [9, 31]) {
+  test(`a buyer reports at minute ${at} and reads one delivery alongside the full general allowance`, async (t) => {
+    const { b, p, minute } = await paidReportLost(t, { approved: 8, paid: 9 });
+    if (at === 31) {
+      await b.host.restart();
+      minute(at);
+    }
+    const health = await healthOf(b);
+    let status;
+    for (let n = 0; n <= 120 && status !== 429; n++) {
+      ({ status } = await health());
+      assert.ok(status === 200 || status === 429);
+    }
+    assert.equal(status, 429);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    if (at === 31) assertLateDelivery(await askToEnd(b, savedReport(b)));
+    assert.equal((await health()).status, 429);
+  });
+}
+
+test('a recorded payment reaches delivery alongside eight public requests after restart and approval expiry', async (t) => {
+  const { b, p, minute, nodeAnswers } = await paidAndRecorded(t);
+  const seams = globalThis[Symbol.for('TEST-host-seams')], optionsOf = seams.testHandlerOptions;
+  const full = Promise.withResolvers(), resume = Promise.withResolvers();
+  let active = 0;
+  t.mock.method(seams, 'testHandlerOptions', (...args) => {
+    const options = optionsOf(...args), routes = options.publicRoutes;
+    return { ...options, publicRoutes: { ...routes, answer: async (path) => {
+      if (path === '/health' && active < 8) {
+        if (++active === 8) full.resolve();
+        await resume.promise;
+      }
+      return routes.answer(path);
+    } } };
+  });
+  await b.host.restart();
+  minute(31);
+  nodeAnswers();
+  const health = await healthOf(b);
+  const requests = Array.from({ length: 8 }, health);
+  try {
+    await Promise.race([full.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
+    assert.equal((await health()).status, 429);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    assertLateDelivery(await askToEnd(b, savedReport(b)));
+  } finally {
+    resume.resolve();
+    await Promise.all(requests);
+  }
+});
+
+for (const restart of [false, true]) for (const signed of [false, true]) {
+  test(`an in-time payment first reported after approval reaches delivery alongside eight general requests (signed neighbours=${signed}, restart=${restart})`, async (t) => {
+    const full = Promise.withResolvers(), resume = Promise.withResolvers(), others = new Map();
+    let active = 0, holding = false, installed = false;
+    const wait = () => {
+      if (++active === 8 + 3 * others.size) full.resolve();
+      return resume.promise;
+    };
+    const capabilities = (built) => {
+      if (installed) return built;
+      installed = true;
+      const seams = globalThis[Symbol.for('TEST-host-seams')], optionsOf = seams.testHandlerOptions;
+      t.mock.method(seams, 'testHandlerOptions', (...args) => {
+        const options = optionsOf(...args), routes = options.publicRoutes, commands = options.delegatedCommands;
+        return { ...options, publicRoutes: { ...routes, answer: async (path) => {
+          if (holding && path === '/health') await wait();
+          return routes.answer(path);
+        } }, delegatedCommands: { ...commands, command: async (input) => {
+          if (holding && others.has(input.body.scope.jobId)) {
+            assert.equal(options.sessionRoutes.jobOf(input.rawBody, COMMANDS).stage, 'signed');
+            await wait();
+            throw new Error('TEST held command complete');
+          }
+          return commands.command(input);
+        } } };
+      });
+      return built;
+    };
+    const { b, p, minute, purchaseAgain } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { capabilities } } });
+    minute(31);
+    if (signed) {
+      for (let i = 0; i < 3; i++) {
+        const other = await purchaseAgain();
+        const { body } = b.sent(COMMANDS).findLast((request) => JSON.parse(request.body.toString()).scope.jobId === other.jobId);
+        others.set(other.jobId, body.toString());
+      }
+      assert.equal(others.size, 3);
+    }
+    if (restart) await b.host.restart();
+    const health = await healthOf(b);
+    holding = true;
+    const requests = Array.from({ length: 8 }, health);
+    for (const body of others.values()) for (let i = 0; i < 3; i++) requests.push(ask(b, body));
+    try {
+      await Promise.race([full.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
+      holding = false;
+      assert.equal((await health()).status, 429);
+      for (const body of others.values()) assert.equal((await ask(b, body)).status, 429);
+      assert.equal(b.host.agent().holdsRecordedPayment(p.jobId), false);
+      await recheck(b, p);
+      assertReceiptHeld(b, p);
+      assertLateDelivery(await askToEnd(b, savedReport(b)));
+      assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+    } finally {
+      resume.resolve();
+      await Promise.all(requests);
+    }
+  });
+}

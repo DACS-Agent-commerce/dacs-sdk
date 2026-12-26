@@ -285,7 +285,8 @@ test('a 4,097-character envelope is peer_envelope_invalid 401, headers over 16 K
 
 test('the 121st request in a window answers 429 and the window resets (controllable clock)', async (t) => {
   const clock = { now: NOW };
-  const world = await admissionWorld(t, { hostChanges: { now: () => clock.now } });
+  t.mock.method(performance, 'now', () => clock.now);
+  const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
   for (let n = 1; n <= WINDOW_REQUESTS; n++) assert.equal((await world.send(requestText({ method: 'GET', target: '/nothing' }))).status, 404, `request ${n}`);
   const limited = await world.send(requestText({ method: 'GET', target: '/nothing' }));
   assert.equal(limited.status, 429);
@@ -325,7 +326,8 @@ test('a ninth concurrent request answers 429 while eight are in flight', async (
 
 test('refused requests count against the window and release their concurrency slot', async (t) => {
   const clock = { now: NOW };
-  const world = await admissionWorld(t, { hostChanges: { now: () => clock.now } });
+  t.mock.method(performance, 'now', () => clock.now);
+  const world = await admissionWorld(t, { hostChanges: { now: () => NOW } });
   const refusals = [
     requestText({ method: 'GET', target: PAYMENTS }),
     requestText({ method: 'GET', target: '/nothing', host: 'other.example.invalid' }),
@@ -360,4 +362,68 @@ test('a request from a non-loopback socket is refused in proxy mode and reaches 
   };
   assert.deepEqual(await answerFor({ mode: 'proxy', expectedHost: LISTING_AUTHORITY }), { status: 403, error: 'loopback_only' });
   assert.deepEqual(await answerFor({ mode: 'tls', expectedHost: LISTING_AUTHORITY }), { status: 421, error: 'host_not_served' });
+});
+
+test('the host has bootstrap scopes for each served request and detached payment', async () => {
+  const { SELLER_HTTP_MAX_SCOPES } = await import('../src/dacs/seller-http.mjs');
+  const { DEFAULT_SELLER_MAX_JOBS } = await import('../src/dacs/seller-capacity-defaults.mjs');
+  const { SELLER_BACKGROUND_PAYMENTS_MAX } = await import('../src/dacs/seller-payment-dispatch.mjs');
+  assert.ok(SELLER_HTTP_MAX_SCOPES >= 8 + 8 + 14 + (3 + 2) * DEFAULT_SELLER_MAX_JOBS + SELLER_BACKGROUND_PAYMENTS_MAX);
+});
+
+test('lookup header and read refusals draw once from the general allowance', async (t) => {
+  const { beginWorld, BOOTSTRAP_PATH, IDENTITY_PATH } = await import('./helpers/delegated-session-routes-world.mjs');
+  const commands = '/dacs/v1/sessions/commands';
+  let makeHandler;
+  const w = await beginWorld(t, { handlerOptions: (agent, options) => {
+    makeHandler = () => createSellerHttpHandler(agent, { ...options, listener: undefined,
+      now: () => 0, bodyTimeoutMs: 1, maxRequestsPerWindow: 2 });
+    return options;
+  } });
+  await w.start();
+  const post = async (handler, url, fields = {}, action) => {
+    const headers = { 'content-type': 'application/json', ...fields };
+    const req = Object.assign(new PassThrough(), { url, method: 'POST', headers, headersDistinct: distinctHeaders(headers),
+      socket: { remoteAddress: '127.0.0.1', localAddress: '127.0.0.1' } });
+    const res = { writeHead(status) { this.status = status; }, end(text) { this.error = JSON.parse(text).error; } };
+    const pending = handler(req, res);
+    action?.(req);
+    await pending;
+    return [res.status, res.error];
+  };
+  for (const path of [commands, BOOTSTRAP_PATH, IDENTITY_PATH]) {
+    const cases = [
+      [{ 'x-dacs-seller-resume': '!' }, 401, 'explicit_resume_invalid'],
+      [{ 'content-length': '65537' }, 413, 'body_too_large'],
+      [{}, 413, 'body_too_large', (req) => req.end(Buffer.alloc(65537))],
+      [{}, 408, 'body_interrupted', (req) => req.emit('aborted')],
+      [{}, 408, 'body_timeout'],
+    ];
+    if (path === commands) cases.push(
+      [{ 'x-dacs-seller-resume': 'AQ' }, 409, 'explicit_resume_mismatch'],
+      [{ 'x-dacs-explicit-resume-scope': '!' }, 400, 'bad_request'],
+      [{ 'x-dacs-replay-only': '0' }, 400, 'bad_request']);
+    for (const [headers, status, code, action] of cases) {
+      const handler = makeHandler();
+      assert.deepEqual(await post(handler, path, headers, action), [status, code], path);
+      assert.deepEqual(await post(handler, '/unknown'), [404, 'not_found']);
+      assert.deepEqual(await post(handler, '/unknown'), [429, 'seller_rate_limited'], path + ' ' + code);
+    }
+  }
+});
+
+test('host request windows follow elapsed time across wall clock changes', async (t) => {
+  const { beginWorld } = await import('./helpers/delegated-session-routes-world.mjs');
+  const w = await beginWorld(t, { handlerOptions: (agent, options) => ({ ...options, maxRequestsPerWindow: 1 }) });
+  let elapsed = performance.now();
+  t.mock.method(performance, 'now', () => elapsed);
+  await w.start();
+  const status = async () => (await w.post({}, { path: '/unknown' })).status;
+  assert.equal(await status(), 404);
+  w.clock.time += 3_600_000;
+  assert.equal(await status(), 429);
+  w.clock.time -= 7_200_000;
+  assert.equal(await status(), 429);
+  elapsed += 60_000;
+  assert.equal(await status(), 404);
 });

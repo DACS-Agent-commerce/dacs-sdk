@@ -50,9 +50,9 @@ export function createReservationAccounting({ store, now, limits, contextRecords
 
   // The job belongs to the parties and Agreement already holding it; an existing purchase must hold this exact tuple.
   // Returns whether the job has its purchase (job row) already.
-  function checkJobWithin(payload, keepProfile, replay) {
+  function checkJobWithin(payload, keepProfile, allowClosed) {
     if (ledger.jobConflictWithin(payload)) fail('peer_job_conflict', 409);
-    if (!replay && (ledger.jobClosedWithin(payload) ||
+    if (!allowClosed && (ledger.jobClosedWithin(payload) ||
         ledger.jobRetiredWithin(payload.jobId))) fail('context_job_closed', 409);
     const tuple = canonicalize(keepProfile);
     if (canonicalize(payload.profile) !== tuple) fail('tp1_purchase_profile_mismatch', 500);
@@ -89,12 +89,14 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     const at = now();
     if (!uint(at) || !uint(at + RESERVATION_LEASE_MS)) fail('peer_clock_invalid', 503);
     const replay = ledger.retiredReplayWithin(payload, operationId);
-    if (replay) {
+    const retiredPayment = !replay && route === PAYMENT_PATH && ledger.retiredPaymentWithin(payload) && input.checked.retainsCommitment?.() === true;
+    const retired = replay || retiredPayment;
+    if (retired) {
       if (ledger.recordCountWithin(at) >= limits.maxRecords) fail('peer_store_capacity', 503);
       if (ledger.buyerUnitsWithin(payload.buyer, at) >= limits.maxNoncesPerBuyerPerWindow) fail('peer_buyer_nonce_limit', 429);
-      if (get('SELECT key FROM kit_reservations WHERE key = ?', key)) fail('peer_request_replayed', 409);
+      if (replay && get('SELECT key FROM kit_reservations WHERE key = ?', key)) fail('peer_request_replayed', 409);
     } else checkLimitsWithin(payload, contextStart, at);
-    const purchased = checkJobWithin(payload, keepProfile, replay);
+    const purchased = checkJobWithin(payload, keepProfile, retired);
     if (!replay) checkRouteWithin(payload, operationId);
     const capacity = replay ? GENERAL_CAPACITY : capacityWithin(input, at, key);
     // The hold comes first because every reservation row references its job.
@@ -106,7 +108,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     capacity.allocationId, capacity.class, requestHash, at);
     // The context step carries its scope hash in the agreementHash slot, so the job's first purchase request,
     // not the context start, writes its job row and tuple.
-    if (!replay && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at);
+    if (!retired && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at);
     return replay;
   }
 
@@ -146,6 +148,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
      * reservation's own refusal (a string code and an HTTP status), after recording it as refused{code}; any other
      * failure leaves the charged row `reserving`, never refunded.
      * The store decides whether the job and its context record are new; the context route is the context start.
+     * A verified payment for a retired order spends capacity and a nonce without opening a new job.
      * A completed replay on a retired job spends a nonce unit without spending purchase capacity or recreating the purchase.
      * Throws before any row on an absent keepProfile, an unsafe clock, a full store, buyer window, job or context
      * capacity, a job held by other parties, a closed job (context_job_closed), a tuple mismatch, a replayed nonce key,
@@ -210,7 +213,7 @@ function createKeyedMutex() {
  * Compose the reservation coordinator over the accounting, the purchase capacity and `inspectOperation(payload)`, the
  * synchronous read-only wire inspection of the payload's operation. `admissionTransaction`, when given, validates the job lease the
  * context route borrows. `retainsUnfinishedWork({ jobId, path })` is the agent's synchronous read of the work a retry on that route
- * must still finish; without it no job has any, so a terminal session refuses every retry that has not completed.
+ * must still finish. The wire also supplies checked.retainsCommitment for a verified payment report.
  * Returns an object with reserveCoordinated and addPreAccountingGate; throws a TypeError when a port is missing or
  * unusable. The capacity supplies the terminal check (`terminalSession`) and the pending-observation barrier it forwards from the store.
  */
@@ -263,16 +266,17 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
       throw new SellerTransportError(answer.code, answer.status);
     }
   }
-  // A payment retry that must finish a payment the seller already recorded: the wire journal holds this operation open or ended without
-  // an outcome under the request's binding, and the agent's durable job still holds the payment's work. The buyer has paid, so a terminal
-  // session does not stop that payment from being finished; a new operation, another binding or a job with no recorded payment does not qualify.
-  const finishesRecordedPayment = (payload, inspection) => payload.path === PAYMENT_PATH && ['pending', 'ended'].includes(inspection?.state)
-    && inspection.binding === wireOperationBinding(payload) && retainsUnfinishedWork({ jobId: payload.jobId, path: payload.path }) === true;
-  // A terminal session refuses, then each gate may, unless this very operation already completed under the
-  // request's binding, whose source-verified replay stays available. A retry that finishes a recorded payment meets the gates only.
-  function refuseBeforeAccounting({ payload, route }, inspection) {
-    if (inspection?.state === 'completed' && inspection.binding === wireOperationBinding(payload)) return;
-    if (!finishesRecordedPayment(payload, inspection) && capacity.terminalSession(payload.jobId).terminal) fail('context_session_terminal', 409);
+  // A recorded payment retry can finish without observing a closure. A payment report on a closed job still needs
+  // its verified commitment, and an existing attempt must belong to this binding. Both meet every pre-accounting gate.
+  function refuseBeforeAccounting({ payload, route, checked }, inspection) {
+    const payment = payload.path === PAYMENT_PATH;
+    const bound = inspection?.state !== 'none' && inspection?.binding === wireOperationBinding(payload);
+    if (inspection?.state === 'completed' && bound) return;
+    const retry = payment && bound && ['pending', 'ended'].includes(inspection?.state);
+    const recorded = retry && retainsUnfinishedWork({ jobId: payload.jobId, path: payload.path }) === true;
+    if (!recorded && capacity.terminalSession(payload.jobId).terminal) {
+      if (!(retry || (payment && inspection?.state === 'none')) || checked?.retainsCommitment?.() !== true) fail('context_session_terminal', 409);
+    }
     refuseByGates(Object.freeze({ route, jobId: payload.jobId, payload, inspection }));
   }
   async function reserveUnderMutex({ retainedWork, answersCompletedAtCapacity, ...accounted }) {
@@ -323,8 +327,9 @@ export function createReservationCoordinator({ accounting, capacity, inspectOper
      * `ownership.jobLease` its caller holds instead, validated against the job and never released here.
      * After the inspection, an operation completed under this request's binding classifies as before and meets neither the terminal
      * check nor a gate. A payment retry whose operation is pending or ended under this request's binding, for a job whose recorded payment
-     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. Any other request is
-     * refused context_session_terminal 409 once its job's closure is durable, or by a gate, before
+     * work `retainsUnfinishedWork` still reports, meets the gates but not the terminal check, and writes no closure. A payment report
+     * with a verified commitment can start or retry its bound payment after closure. Other requests are
+     * refused context_session_terminal 409 once the job's closure is durable, or by a gate, before
      * any accounting row, unit or agent call. A failed write of the closure, or of an earlier pending one, is thrown as it is, and so is
      * an error from `retainsUnfinishedWork`.
      * Throws seller_effect_pending 503 (the timeout as its cause) after 10,000 ms without the mutex, before inspecting and with no

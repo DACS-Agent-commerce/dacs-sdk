@@ -13,7 +13,7 @@ const ENDPOINT = 'https://seller.invalid', BUYER = 'did:demos:agent:TEST-buyer',
 const { payments: PAYMENTS, commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
 const NOW = 1_800_000_000_000, END = NOW - 60_000, HASH = 'ab'.repeat(32), IN_PROGRESS = { status: 'held', reason: 'payment_in_progress' };
 const DELIVERED = { status: 'payment-evidenced', delivery: { status: 'delivered' } };
-const PAYMENT_LIMITS = { read: 8_000, answer: 10_000, atOnce: 8 };
+const PAYMENT_LIMITS = { read: 8_000, answer: 10_000 };
 const error = (code, status = 503) => new SellerTransportError(code, status);
 const settle = async () => { for (let turn = 0; turn < 40; turn++) await new Promise(setImmediate); };
 
@@ -74,20 +74,16 @@ test('a late report hands the agent four members of the payment and the end the 
   assert.deepEqual([w.seen.released, w.seen.entered, w.seen.left], [['one'], 1, 1], 'units given back; the job\'s parties entered for the signature only');
 });
 
-test('the ninth late report at once is refused and starts nothing, and it runs once one of the eight has ended', async (t) => {
-  const runs = heldRuns(), w = lateHost(t, { run: runs.run }), jobs = Array.from({ length: PAYMENT_LIMITS.atOnce }, (_, n) => `job-${n}`), asked = jobs.map((jobId) => w.ask(reportOf(jobId)));
+test('late reports of many orders run at once, one for each order', async (t) => {
+  const runs = heldRuns(), w = lateHost(t, { run: runs.run }), jobs = Array.from({ length: 20 }, (_, n) => `job-${n}`), asked = jobs.map((jobId) => w.ask(reportOf(jobId)));
   await settle();
-  assert.equal(w.seen.runs.length, PAYMENT_LIMITS.atOnce);
-  assert.equal((await now(w.ask(reportOf('ninth')))).refused, w.gateRefusal);
-  assert.equal(w.seen.runs.length, PAYMENT_LIMITS.atOnce, 'the agent, which reads the chain, was not asked');
-  await runs.finish('job-0');
-  assert.deepEqual(paidOf(await asked[0]), DELIVERED);
-  const ninth = w.ask(reportOf('ninth'));
-  await settle();
-  await runs.finish('ninth');
-  assert.deepEqual(paidOf(await ninth), DELIVERED);
-  for (const jobId of jobs.slice(1)) await runs.finish(jobId);
-  await Promise.all(asked);
+  assert.equal(w.seen.runs.length, jobs.length);
+  const other = reportOf('job-0', (command) => { command.body.payload.txHash = 'cd'.repeat(32); });
+  assert.equal((await now(w.ask(other))).refused, w.gateRefusal);
+  assert.deepEqual(paidOf(await w.ask(reportOf('job-0'))), IN_PROGRESS);
+  assert.equal(w.seen.runs.length, jobs.length, 'the agent, which reads the chain, was asked once for each order');
+  for (const jobId of jobs) await runs.finish(jobId);
+  for (const answer of await Promise.all(asked)) assert.deepEqual(paidOf(answer), DELIVERED);
 });
 
 test('while an order\'s late report runs, the same one is told so without a second run, and one with another payment is refused', async (t) => {

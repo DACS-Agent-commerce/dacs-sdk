@@ -9,7 +9,7 @@ import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { inspectWireOperation, openWireRequestJournal, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_SESSION_PATHS, inspectWireOperation, openWireRequestJournal, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { contextWireWorld } from './context-wire-world.mjs';
 import { countedKeyRoles } from './counted-key-roles.mjs';
 import { durableFixture } from './durable-state-fixture.mjs';
@@ -77,7 +77,8 @@ import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mj
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
-import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
+import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
+import { createSellerTransportStore, sellerStoreInternals, SellerTransportError } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
 import { copyDelegatedKey, openDelegatedCustody, sellerDelegatedKeyInternals, sellerDelegatedKeyProbe, sellerSessionStore } from '../../src/dacs/seller-delegated-keys.mjs';
 import { createDelegatedSessionRoutes } from '../../src/dacs/seller-delegated-sessions.mjs';
@@ -247,6 +248,9 @@ export function capabilityBuilders(t) {
     }],
     ['src/dacs/seller-delegated-keys.mjs#sellerSessionStore', () => sellerSessionStore(delegatedCustody().internals)],
     ['src/dacs/seller-delegated-capabilities.mjs#sellerCapabilityStore', () => sellerCapabilityStore(delegatedCustody().internals)],
+    ['src/dacs/seller-request-places.mjs#createJobLook', () => createJobLook(delegatedCustody().internals, DACS_SELLER_SESSION_PATHS)],
+    ['src/dacs/seller-request-places.mjs#createRequestPlaces', () => createRequestPlaces({ now: () => 0, maxConcurrent: 8,
+      maxRequestsPerWindow: 120, windowMs: 60_000 }, SellerTransportError)],
     ['src/dacs/seller-delegated-sessions.mjs#createDelegatedSessionRoutes', (w) => {
       const custody = delegatedCustody();
       return createDelegatedSessionRoutes({ listing: w.context.listing, wire: w.context.wire, store: sellerSessionStore(custody.internals), internals: custody.internals,

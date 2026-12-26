@@ -9,21 +9,23 @@ import { JOB } from './helpers/protocol-fixture.mjs';
 
 const ADMITTED_AT = 1_000_000;
 const AGREEMENT_DEADLINE = ADMITTED_AT + 2 * ABANDONED_PURCHASE_MS;
-const { proposals, commitments, payments } = DACS_SELLER_HTTP_PATHS;
+const { proposals, commitments, commitmentSignature, payments } = DACS_SELLER_HTTP_PATHS;
 const LONG_AFTER = AGREEMENT_DEADLINE + 100 * ABANDONED_PURCHASE_MS;
 
 /**
  * A reader over a settled row admitted at `ADMITTED_AT`. `states` maps a later route to its journal state (a route not named has no operation),
  * `deadline` is the Agreement's deadline the agent retains (`readDeadline` replaces the read itself), `retainsCommitmentWork` and `holdsPayment` are what the agent answers (neither by
- * default), and `row`, `clock` and `operationState` replace the defaults.
+ * default), `retainsOrder` whether it has a record of the order (it does by default), and `row`, `clock` and `operationState` replace the
+ * defaults.
  */
-function reader({ states = {}, deadline = AGREEMENT_DEADLINE, readDeadline = () => deadline, retainsCommitmentWork = false, holdsPayment = false, row = {}, clock = ADMITTED_AT + ABANDONED_PURCHASE_MS, operationState } = {}) {
+function reader({ states = {}, deadline = AGREEMENT_DEADLINE, readDeadline = () => deadline, retainsCommitmentWork = false, holdsPayment = false, retainsOrder = true, row = {}, clock = ADMITTED_AT + ABANDONED_PURCHASE_MS, operationState } = {}) {
   const reads = [];
   const state = createAbandonedPurchaseState({
     admissionRecord: (jobId) => { reads.push(['row', jobId]); return { jobId, state: 'settled', admittedAt: ADMITTED_AT, ...row }; },
     operationState: operationState ?? (({ path }) => { reads.push(['operation', path]); return states[path] ?? 'none'; }),
     retainsCommitmentWork: (jobId) => (typeof retainsCommitmentWork === 'function' ? retainsCommitmentWork(jobId) : retainsCommitmentWork),
     holdsPayment: (jobId) => (typeof holdsPayment === 'function' ? holdsPayment(jobId) : holdsPayment),
+    retainsOrder: () => retainsOrder,
     agreementDeadline: (jobId) => { reads.push(['deadline', jobId]); return readDeadline(); },
     now: () => clock,
   });
@@ -152,11 +154,46 @@ test('a job with no admission row, or a row that has not settled, reads as unkno
 
 test('a reader that cannot read the row, an operation, the commitment work, the payment or the deadline answers unknown rather than aborted', () => {
   const failing = (changes) => createAbandonedPurchaseState({ admissionRecord: () => ({ state: 'settled', admittedAt: ADMITTED_AT }), operationState: ({ path }) => path === proposals ? 'completed' : 'none',
-    retainsCommitmentWork: () => false, holdsPayment: () => false, agreementDeadline: () => AGREEMENT_DEADLINE, now: () => LONG_AFTER, ...changes });
+    retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true, agreementDeadline: () => AGREEMENT_DEADLINE, now: () => LONG_AFTER, ...changes });
   const fails = () => { throw new Error('TEST the read failed'); };
   assert.equal(failing({})({ jobId: JOB }), 'aborted-by-self', 'control: the same reader with every read answering');
   for (const name of ['admissionRecord', 'operationState', 'retainsCommitmentWork', 'holdsPayment', 'agreementDeadline']) {
     assert.equal(failing({ [name]: fails })({ jobId: JOB }), null, name);
   }
   assert.equal(failing({ operationState: () => 'none', retainsCommitmentWork: fails })({ jobId: JOB }), null, 'a purchase with no proposal still asks what commitment work the seller retains');
+  assert.equal(failing({ retainsOrder: fails })({ jobId: JOB }), null, 'retainsOrder');
+});
+
+test('a purchase whose order record is missing reads as unknown at any age while the journal shows a completed proposal, commitment or payment step', () => {
+  for (const path of [proposals, commitments, commitmentSignature, payments]) {
+    for (const deadline of [null, AGREEMENT_DEADLINE]) {
+      for (const clock of [AGREEMENT_DEADLINE, LONG_AFTER]) {
+        assert.equal(read({ states: { [path]: 'completed' }, retainsOrder: false, deadline, clock }), null, `${path} deadline ${deadline} at ${clock}`);
+      }
+    }
+  }
+});
+
+test('a purchase whose order record is missing and that never had a completed step reads as aborted an hour after its admission', () => {
+  for (const states of [{}, { [proposals]: 'ended' }, { [proposals]: 'ended', [commitments]: 'ended', [commitmentSignature]: 'ended', [payments]: 'ended' }]) {
+    const clock = ADMITTED_AT + ABANDONED_PURCHASE_MS;
+    assert.equal(read({ states, retainsOrder: false, deadline: null, clock: clock - 1 }), null, `${Object.entries(states)}: young`);
+    assert.equal(read({ states, retainsOrder: false, deadline: null, clock }), 'aborted-by-self', `${Object.entries(states)}`);
+  }
+});
+
+test('a pending commitment signature keeps a known order open past its deadline', () => {
+  const states = { [proposals]: 'completed', [commitmentSignature]: 'pending' };
+  assert.equal(read({ states, clock: LONG_AFTER }), null);
+  states[commitmentSignature] = 'ended';
+  assert.equal(read({ states, clock: LONG_AFTER }), 'aborted-by-self');
+});
+
+test('a known order stays open when a purchase operation has no recognised state', () => {
+  for (const route of [proposals, commitments, commitmentSignature, payments]) {
+    for (const state of [undefined, null, 'unknown', '']) {
+      const operationState = ({ path }) => (path === route ? state : 'none');
+      assert.equal(read({ operationState, clock: LONG_AFTER }), null, `${route} ${String(state)}`);
+    }
+  }
 });

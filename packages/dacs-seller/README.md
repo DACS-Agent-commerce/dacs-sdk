@@ -26,8 +26,11 @@ wallet journal's `broadcast` is the operator's own callback, so an
 operator-supplied anchor or broadcast can still reach a real Demos node: take
 them only from the reviewed, pinned TP-1 testnet composition. It is not
 qualified for mainnet. The standalone host preserves job ownership and refuses
-new jobs before admission at `maxJobs` (default 10,000) unless completed work
-can safely retire. Terminal DACS-5 bundle completion is not wired; slot retirement
+new jobs before admission at `maxJobs` (default 10,000) with `peer_job_capacity` (503) unless a job can safely retire.
+An ended order keeps its place until the seller can prove delivery or prove that it was unpaid and can no longer be paid.
+Review `maxJobs` together with `maxRecords` (default 10,000) and `maxReservationUnits` (defaults to `maxRecords`).
+Increasing the job limit alone leaves the record and reservation limits unchanged.
+Terminal DACS-5 bundle completion is not wired; slot retirement
 needs a terminal session state, which the `contextSessionState` capability or the
 host's own reading of abandoned purchases (described below) supplies.
 Native writes refuse unless the serving node's build qualifies (see
@@ -262,12 +265,18 @@ systemd stops restarting it and marks the unit failed; once the cause is fixed, 
 
 ## The seller host
 
-The optional `contextSessionState({ jobId })` host capability is synchronous and
-returns a DACS-5 state name or `null` (unknown). Only a terminal DACS-5 name lets
-the host retire that job's challenge and context slots. Completed answers and
-their admission proofs remain available for retries. A terminal name does not
-retire a job whose payment or commitment a retry must still finish. An unknown name,
-an agent stage name or an unreadable answer keeps them. A throw, Promise or
+The optional synchronous `contextSessionState({ jobId })` capability returns a DACS-5 state name or `null` (unknown).
+A terminal state releases unspent units and closes the job to new work. The order still counts toward `maxJobs` until
+its retention windows pass, its work finishes and the seller can prove delivery or prove that it was unpaid and
+can no longer be paid. A commitment can still have a payment that was included in time. Keep the order even
+when the deadline has passed and no payment has been reported.
+A completed payment answer or the seller's verified delivery record proves delivery. When the seller publishes delivery
+evidence, its own record must include the receipt. This covers late reports and orders from earlier versions.
+If the order record is missing, a completed proposal, commitment, commitment signature or payment in the wire
+journal prevents a finding of nonpayment. So does a legacy effect in `peer_effect_jobs` other than the context
+admission's own effect. A pending commitment signature or an unreadable step keeps the place.
+Completed answers and admission proofs remain available for retries.
+An unknown name, an agent stage name or an unreadable answer keeps the slots. A throw, Promise or
 non-null non-string refuses issuance and new work with `session_admission_unavailable`
 503 and its cause; only explicit `null` means unknown. Promise results are ignored
 and rejections observed. A source
@@ -289,15 +298,16 @@ detect downgrade, so older code can open migrated data and ignore required metad
 Rollback requires restoring a coherent pre-upgrade backup.
 
 The host has two separate record limits. `maxRecords` (default 10,000) is the transport store's limit on retained accounting rows, and it also sets the store's challenge and context-record caps. `maxReservationUnits` is the purchase capacity's reservation budget; it defaults to `maxRecords`
-and is set on its own to give the budget a different size. A purchase allocation holds 17 units of that budget for each of the
-context, proposals, commitments and payments routes (68 units, or 85 when
-commitments/signature is enabled), and admission allots one only while the whole
-allotment is free. A successful context completion returns only the context
+and can be set independently. After closure and the retention windows, a committed order with a context, a proposal
+and one commitment route keeps three accounting rows until retirement. Each row uses one unit of the reservation
+budget as well. Count one more for each additional route with a settled charge. Unspent units in open slots also
+count against the budget. A new purchase needs a free job place and 68 free budget units, 17 each for context,
+proposals, commitments and payments. With `commitOnSignature: true`, allow 85 units for the five routes.
+A successful context completion returns only the context
 slot; an aborted start, a failed or non-validated context and a terminal DACS-5
-session return every open slot. Returned units never reduce what has been
-charged, but a charge stops counting against the budget once its request has
-expired and its job has been retired (the job has ended, all its work is finished and its retention windows have
-passed), unless a crash left it still reserving. Charges that no longer count stay in the store,
+session return every open slot. Returning a slot leaves its charges in place. After the request retention window,
+only reservations still in progress and one settled charge per route of each unretired job count.
+Charges that no longer count stay in the store,
 and each admission still scans them; they are never pruned. The host
 composes a reservation coordinator: one
 in-process mutex per operation covers journal inspection, capacity classification,
@@ -328,16 +338,16 @@ its open slots. It commits with the work that saw it or, when that work is refus
 fails or is rolled back, in a transaction of its own before the answer leaves. A failed write keeps its error and the observation stays
 pending, so no later transaction or request passes it. A closure answers terminal
 after a restart whatever the port then says; an unknown, nonterminal or
-asynchronous answer creates none. The coordinator refuses a request for a closed job
-`context_session_terminal` (409) after inspecting its operation and before any
-accounting, with two exceptions. An operation that already completed under the
-request's binding is answered again. A payment retry under the request's binding
-goes on when the agent still holds a payment it recorded for the job and the
-operation has no stored answer yet, so that payment is finished once. Neither
-writes a closure. After the terminal check, the coordinator runs the synchronous,
-read-only gates registered with `addPreAccountingGate` in registration order.
-Completed operations skip the gates too; a payment retry that finishes a recorded
-payment does not. The host registers a gate that refuses a request with a fresh
+asynchronous answer creates none. The coordinator refuses fresh work on a closed job with
+`context_session_terminal` (409) before accounting. A completed operation under the same binding replays its answer.
+A retry can finish a recorded payment. A buyer can also submit a direct or delegated payment report for the
+order's retained, verified commitment and Agreement. An earlier attempt must have the same binding. The seller
+checks the parties, Listing pin, payer and inclusion before the deadline and accepts only one payment.
+An order retired by an earlier version can take this report after restart if the closed owner, Agreement binding
+and purchase profile remain and the job has no active place. The report uses reservation capacity without
+reopening the job or taking another place. A completed payment only replays.
+The coordinator runs the synchronous, read-only gates registered with `addPreAccountingGate` in registration order.
+Completed operations skip the gates. First payment reports and retries still pass through them. The host registers a gate that refuses a request with a fresh
 nonce under the binding of an operation whose unfinished attempt is still inside
 its lease `seller_effect_pending` (503), so that retry is not charged and its
 nonce is not published. `terminalSession(jobId)`, reached through `sellerStoreInternals(store)`,
@@ -889,9 +899,14 @@ the agent has no reader for that answer; an answer that names no form refuses
 with `substrate_unavailable`. The setting is
 not stored, so start one data directory with the same value every time.
 
-The HTTP limiter is global (120 requests/minute, eight concurrent requests)
-and includes unauthenticated traffic. Put the host behind a front end with a
-per-client limiter so one client cannot exhaust the shared request budget.
+The HTTP handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
+Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
+
+Use a front end with a per-client limiter for a public host.
+
+On a delegated host, each order with a signed Agreement has its own request allowance. After approval expires, its buyer
+can still report a payment, look up the report's answer and retrieve the delivery.
+The seller checks the purchase and the request, including after a restart.
 
 ## Listener modes
 
@@ -919,8 +934,7 @@ letter case, and with `:443` added when the authority names no port). A missing,
 repeated `content-type`, `content-encoding` or peer header is answered 400 `duplicate_header` before the body is read.
 A reverse proxy must therefore pass the public `Host` through.
 
-In `tls` mode the host has no per-client limiter, and the global limiter described above (120 requests a minute, eight at once) is all that
-protects it from one client. Put a proxy with a per-client limiter in front of the host (proxy mode) for a public deployment.
+In `tls` mode the host has no per-client limiter. For a public deployment, use a front end with a per-client limiter.
 
 ## Readiness
 
@@ -1019,9 +1033,8 @@ answer `application/json` with `cache-control: no-store`, and refuse another met
 - `/status`: 200 `{ ready, causes, listingPin, discovery }`, where `discovery` is the kept document's
   `{ issuedAt, expiresAt }`, or `null` before one is signed.
 
-The health bodies stay under 1 KiB and name no job, buyer, path, key or count. Every public route counts against the
-global limit (120 requests a minute, eight at once), so a monitor should probe no more than once every 10 s. A local probe
-must send the public `Host`, or it is answered 421.
+The health bodies stay under 1 KiB and name no job, buyer, path, key or count. A monitor needs no more than one
+probe every 10 s. A local probe must send the public `Host`, or it is answered 421.
 
 ## What the host does and does not do
 
@@ -2626,7 +2639,7 @@ that the buyer's wallet signed; the seller's clock is not asked. It then does on
 the delivery, or the exact bytes of a CREATE that was signed and never sent. A finished order is only read back. No order is delivered twice.
 
 - The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
-  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order and 8 per host.
+  with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order at a time.
 - The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
   `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
 - A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and

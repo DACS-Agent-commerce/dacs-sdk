@@ -6,6 +6,7 @@ import DatabaseSync from 'better-sqlite3';
 import { canonicalize, createFixedPriceAgreementSigningPlan, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProfile, rememberNetwork, wireOperationBinding } from '@kynesyslabs/dacs/wire';
+import { provenUnpaid } from './abandoned-purchase.mjs';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
@@ -193,17 +194,23 @@ export function retainedReservationRead({ nonceWindowMs, nowMs }) {
  * it answers false, so never when it throws or is not given.
  * `keepsPurchase(jobId)` is synchronous and says whether a retired job keeps its purchase details, which its own late payment report
  * still needs; one that throws keeps them. The job gives its place back either way.
+ * `retainsCommitmentWork(jobId)`, `holdsPayment(jobId)` and `retainsOrder(jobId)` are the seller's synchronous readers of its own
+ * records: whether it retains commitment work, retains or recorded a payment, and has a record of the order at all. An ended job gives
+ * its place back on a completed payments operation, the host's verified delivery (`delivered: true` on a payment view with no
+ * open attempt), or proof it was unpaid (`provenUnpaid`). The default readers prove nothing.
  * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
-  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false, delegatedKeys = false }) {
+  maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false,
+  retainsCommitmentWork = () => true, holdsPayment = () => true, retainsOrder = () => false, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
   if (typeof wireOperationView !== 'function' || typeof retainsUnfinishedWork !== 'function') throw new Error('wire operation and unfinished work readers must be functions');
   if (typeof keepsPurchase !== 'function') throw new Error('the reader of kept purchases must be a function');
+  if (![retainsCommitmentWork, holdsPayment, retainsOrder].every(reader => typeof reader === 'function')) throw new Error('the readers of the order\'s records must be functions');
   if (!uint(maxContextRecords) || maxContextRecords === 0) throw new Error('positive context capacity required');
   if (typeof delegatedKeys !== 'boolean') throw new TypeError('delegatedKeys must be boolean');
   if (![maxNoncesPerBuyerPerWindow, nonceWindowMs].every(n => uint(n) && n > 0)) throw new Error('positive nonce limits required');
@@ -329,12 +336,35 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const readSessionStateWithin = jobId => contextSessionState({ jobId });
-  // Reclamation keeps a row whose session cannot be read; the observer's own failures still propagate.
+  // A finished delivery can have its proof in the seller's records alone. It never completes an open wire attempt.
+  const delivered = view => ['none', 'ended'].includes(view?.state) && view.delivered === true;
+  const deliveredOrUnpaid = jobId => {
+    try {
+      const { seller } = get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId);
+      const payment = wireOperationView({ jobId, seller, path: PAYMENT });
+      if (payment?.state === 'completed' || delivered(payment)) return true;
+      const operationState = target => target.path === PAYMENT ? payment?.state : wireOperationView({ ...target, seller })?.state;
+      const known = retainsOrder(jobId) === true;
+      // Without a wire reader the accounting ledger can independently prove completion of every reserved operation.
+      // Require a stored answer for each operation and a known unpaid order. A malformed view is never such proof.
+      if (payment === null && known && [PROPOSAL, PATHS.commitments, PATHS.commitmentSignature].every(path => wireOperationView({ jobId, seller, path }) === null)) {
+        const answers = db.prepare("SELECT MAX(state = 'completed') AS complete FROM kit_reservations WHERE jobId = ? GROUP BY operationId").all(jobId);
+        return answers.length > 0 && answers.every(row => row.complete === 1) && retainsCommitmentWork(jobId) === false && holdsPayment(jobId) === false;
+      }
+      // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
+      if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
+        ${admissions() ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = m.job AND a.effect = m.effect)' : ''} LIMIT 1`, jobId)) return false;
+      return provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder: () => known });
+    } catch { return false; }
+  };
+  // An admitted order or a job with effects needs a terminal session and proof of delivery or nonpayment.
+  // Empty bindings with no effect, admission or hold are reclaimed separately in reclaimableJobs.
   const terminalForReclamation = jobId => {
-    try { return TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId)); } catch (error) {
+    try { if (!TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId))) return false; } catch (error) {
       if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
       return false;
     }
+    return deliveredOrUnpaid(jobId);
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {
@@ -420,6 +450,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     // With no reader, no record or another binding, the request is refused.
     terminalStartWithin: (p, operationId) => (p.path === PROPOSAL || p.path === CONTEXT) && TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(p.jobId)) &&
       !(get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND operationId = ? AND state IN ('new', 'recover', 'completed', 'reserving')", p.jobId, operationId) && wireHoldsWithin(p)),
+    // A retired purchase still owns its payment. Require its closed binding and tuple, and a known wire state.
+    retiredPaymentWithin: p => {
+      if (!reservationLedger.jobRetiredWithin(p.jobId) || reservationLedger.jobHeldWithin(p.jobId) ||
+          !get('SELECT 1 FROM kit_job_owners WHERE job = ? AND closed = 1 AND agreement_hash = ?', p.jobId, p.agreementHash) ||
+          keptProfileText(p.jobId) !== canonicalize(p.profile)) return false;
+      const view = wireOperationView({ seller: p.seller, jobId: p.jobId, path: PAYMENT });
+      return view?.state === 'none' || (['pending', 'ended'].includes(view?.state) && view.binding === wireOperationBinding(p));
+    },
     retiredReplayWithin: (p, operationId) => {
       if (READ_ROUTES.has(p.path) || !get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', p.jobId)) return false;
       // A completed row is durable proof; checked.reserve still verifies the request's binding before replay.
@@ -496,7 +534,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           db.prepare("SELECT route, MIN(state = 'refused') AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route HAVING MAX(state = 'completed') = 0").all(job).some(({ route, refused }) => {
             if (READ_ROUTES.has(route)) return false;
             try {
-              const state = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route })?.state;
+              const view = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route });
+              const state = view?.state;
+              if (route === PAYMENT && state === 'ended' && delivered(view)) return false;
               return !(state === 'completed' || (state === 'ended' && retainsUnfinishedWork({ jobId: job, path: route }) === false) || (state === 'none' && refused));
             } catch { return true; }
           }) ||
