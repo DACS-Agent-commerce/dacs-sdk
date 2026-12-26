@@ -21,7 +21,7 @@ function history() {
     },
     blockAt: async number => ({ number, hash }),
     confirm: async () => true,
-    inTime: async () => false,
+    inTime: () => false,
     finalized: async () => true,
     reads: { accountNumber: async () => input.last, head: async () => input.head },
     save: async (mark, progress) => {
@@ -248,7 +248,7 @@ for (const [label, below, answer, seen, from = 10] of [
 ]) {
   test(`numbers below an Agreement at the commitment's time are checked: ${label}`, async () => {
     const { input, saved } = history(), { read } = input, lower = [];
-    Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: async number => number >= from });
+    Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: ({ blockNumber }) => blockNumber >= from });
     input.read = async nonce => {
       if (nonce > 5) return read(nonce);
       lower.push(nonce);
@@ -265,7 +265,7 @@ for (const [label, below, answer, seen, from = 10] of [
     assert.deepEqual(lower, []);
     // Nothing below an Agreement before the commitment's time is read. A checkpoint from then doesn't count once the node names a later time.
     saved.length = 0;
-    assert.equal((await checkUnpaidHistory({ ...input, inTime: async () => false })).proven, true);
+    assert.equal((await checkUnpaidHistory({ ...input, inTime: () => false })).proven, true);
     assert.deepEqual([lower, saved[0].below], [[], false]);
     assert.equal((await checkUnpaidHistory({ ...input, unpaid: { ...input.unpaid, progress: saved[0] } })).proven, true);
     assert.deepEqual(lower, seen);
@@ -280,7 +280,7 @@ for (const [label, below, answer, seen, from = 10] of [
 
 test('a changed build or connection during the lower numbers proves and saves nothing', async () => {
   const { input, seen, saved } = history();
-  Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: async () => true, confirm: async () => false });
+  Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, inTime: () => true, confirm: async () => false });
   input.read = async nonce => { seen.push(nonce); return { content: transfer('other'), blockNumber: 10, blockHash: hash }; };
   assert.deepEqual(await checkUnpaidHistory(input), {});
   assert.deepEqual([seen, saved], [[4], []]);

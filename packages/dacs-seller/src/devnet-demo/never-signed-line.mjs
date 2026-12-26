@@ -153,14 +153,19 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
 
 const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `${ASKED_ONCE} It ends once the chain proves that nothing signed for it can run: this number is still unused and every block up to ${end} or later is confirmed and read. The chain is at block ${head}, so at least ${end - head} more blocks must pass. ${CHECKED_AGAIN}` });
 
+const blockTime = block => {
+  const stamp = block.content?.timestamp;
+  return stamp < 100_000_000_000 ? stamp * 1000 : stamp;
+};
+
 // Reads the block `head` as the line's closing block, which the ledger saves before anything is counted from it.
 async function closingBlockAt(reads, head, { parent, deadline } = {}) {
   const block = await reads.node('getBlockByNumber', { blockNumber: head });
   if (block?.number !== head || block.status !== 'confirmed' || !BLOCK_HASH.test(block.hash)) throw unproven(`block ${head} cannot be read as confirmed`);
   if (parent && Object.hasOwn(block.content ?? {}, 'previousHash') && block.content.previousHash !== parent.hash) throw unproven('the successor does not follow the closing block');
   if (deadline === undefined) return { number: head, hash: block.hash };
-  const stamp = block.content?.timestamp, time = stamp < 100_000_000_000 ? stamp * 1000 : stamp;
-  if (!Array.isArray(block.content?.ordered_transactions) || !Number.isSafeInteger(stamp) || time < deadline) throw unproven('the deadline is not final');
+  const time = blockTime(block);
+  if (!Array.isArray(block.content?.ordered_transactions) || !Number.isSafeInteger(time) || time < deadline) throw unproven('the deadline is not final');
   return { number: head, hash: block.hash, time };
 }
 
@@ -196,7 +201,7 @@ async function numberUsedBy({ reads, pins, address, nonce, knownHash }) {
   if (body.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address, hash, signature: body.signature.data, domain, blockNumber })) throw unproven('the transaction that used the number is not shown to be signed by this wallet');
   const block = await reads.node('getBlockByNumber', { blockNumber });
   if (!includedInBlock(block, hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
-  return { hash, content, blockNumber, blockHash: block.hash };
+  return { hash, content, blockNumber, blockHash: block.hash, blockTime: blockTime(block) };
 }
 
 async function endUsed({ line, reads, pins, address }) {
@@ -455,8 +460,11 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
     await bound();
     return true;
   };
-  // The payment check compares block times, not block numbers.
-  const inTime = async number => (await closingBlockAt(reads, number, { deadline: 0 })).time >= commitment.committedAt;
-  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, inTime, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+  // The payment check compares block times, not block numbers. The time is from the same read that showed the transaction in its block.
+  const inTime = used => {
+    if (!Number.isSafeInteger(used.blockTime)) throw unproven('the block names no time');
+    return used.blockTime >= commitment.committedAt;
+  };
+  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber, blockTime: agreement.blockTime } }, inTime, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
     confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }

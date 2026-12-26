@@ -84,8 +84,13 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
   const entry = async job => (await artifacts.entries()).find(([key, row]) =>
     key.startsWith('demo/artifact/') && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === job);
   const proof = async job => (await entry(job))[1].unpaidClose;
+  // JSON leaves out a field that is changed to undefined.
+  const changeProgress = async (job, change) => {
+    const [key, row] = await entry(job), { unpaidClose } = row;
+    await artifacts.put(key, JSON.parse(JSON.stringify({ ...row, unpaidClose: { ...unpaidClose, progress: { ...unpaidClose.progress, ...change } } })));
+  };
   const fixture = {
-    r, wallet, db, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
+    r, changeProgress, wallet, db, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
     review: async (watch, job, turn) => {
@@ -431,7 +436,12 @@ for (const [label, payment, block, unreadable, earlier] of [
   });
 }
 
-test('a timed sweep resumes after the last fully checked buyer number across restart', async t => {
+for (const [label, change, outcome] of [
+  ['resumes after the last fully checked buyer number', null, 'resumed'],
+  ['starts again from a checkpoint of an earlier release', { below: undefined, agreementBlock: undefined }, 'restarted'],
+  ['holds the place on a checkpoint whose lower look was changed', { below: true }, 'held'],
+  ['holds the place on a checkpoint whose Agreement block was changed', { agreementBlock: 0 }, 'held'],
+]) test(`a timed sweep ${label} across restart`, async t => {
   const f = await shop(t), { r } = f, job = resumeJob(211);
   await f.begin(job);
   f.transfer(buyer.address);
@@ -463,6 +473,7 @@ test('a timed sweep resumes after the last fully checked buyer number across res
   assert.equal(f.places(), 1);
   await r.restart();
   f.reads();
+  if (change) await f.changeProgress(job, change);
   const seen = [];
   f.override = (message, data) => {
     if (message === 'getTxByHash') seen.push(data.hash);
@@ -470,7 +481,12 @@ test('a timed sweep resumes after the last fully checked buyer number across res
   };
   f.transfer(buyer.address);
   await f.sweep();
-  assert.ok(!seen.includes(f.wallet[1].hash));
+  if (outcome === 'held') {
+    assert.ok(!seen.includes(f.wallet[2].hash));
+    assert.equal((await f.proof(job)).digest, undefined);
+    return assert.equal(f.places(), 1);
+  }
+  assert.equal(seen.includes(f.wallet[1].hash), outcome === 'restarted');
   assert.ok(seen.includes(f.wallet[2].hash));
   assert.ok(seen.includes(f.wallet[3].hash));
   const complete = await f.proof(job);

@@ -19,10 +19,10 @@ async function paysElsewhere(unpaid, used, normalize) {
 
 // A checkpoint covers a contiguous prefix of confirmed transactions, none of which can pay this order.
 // Only the final account, commitment and chain checks can complete the proof.
-// `inTime(blockNumber)`: whether that block's time is at or after the commitment's, so that the seller would accept a payment in it.
+// `inTime({ blockTime })`: whether that block time is at or after the commitment's, so that the seller would accept a payment in the block.
 // The Agreement (number `first`) can stand in such a block, and then a payment can have a lower number.
 export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads, inTime }) {
-  const { ref } = unpaid, below = await inTime(ref.blockNumber);
+  const { ref } = unpaid, below = inTime(ref);
   // A checkpoint counts for the Agreement's block that it names, and not without the lower numbers once they matter.
   const progress = unpaid.progress?.agreementBlock === ref.blockNumber && (unpaid.progress.below || !below) ? unpaid.progress : undefined;
   let block = { number: closingBlock.number, hash: closingBlock.hash };
@@ -39,7 +39,7 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
       const used = await read(nonce);
       if (!used) return { historyMissing: true };
       if (used.blockNumber > ref.blockNumber) return {};
-      if (used.blockNumber < ref.blockNumber && !await inTime(used.blockNumber)) break;
+      if (used.blockNumber < ref.blockNumber && !inTime(used)) break;
       if (!await paysElsewhere(unpaid, used, normalize)) return { historyMissing: false };
       if (!await confirm()) return {};
     }
