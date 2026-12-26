@@ -189,3 +189,13 @@ test('the payment proof reads the other transaction, its block and then the sign
     }
   }
 });
+
+test('a height on the unknown status must reach two blocks past the competing transaction', async (t) => {
+  const { c, tx, node } = await lostCreate(t), before = await rowsOf(c, tx);
+  const status = (checkedThroughBlock) => envelope(404, { state: 'unknown', checkedThroughBlock }, { reason: 'not_found' });
+  node.ownStatus = status(BLOCK + 1);
+  await assert.rejects(prove(c, tx, node.hash), { code: 'readback_unverified' });
+  assert.deepEqual(await rowsOf(c, tx), before);
+  node.ownStatus = status(BLOCK + 2);
+  await assertReleased(c, tx, node.hash);
+});

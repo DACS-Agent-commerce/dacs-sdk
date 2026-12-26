@@ -121,6 +121,21 @@ test('a wallet refusal seen through a keyless purchase source keeps the handoff 
   }
 });
 
+test('the session source reports a pending transfer and keeps its evidence mode after close', async t => {
+  const { w } = await sourceWorld(t), reader = w.session.transport.chainReader();
+  const hash = 'a'.repeat(64);
+  w.node.intercept = row => row.body?.params?.[0]?.message === 'getTransactionStatus'
+    ? new Response(JSON.stringify(ok({ state: 'pending' })), { headers: JSON_TYPE }) : undefined;
+  assert.equal((await reader.observeTransfer(hash)).status, 'pending');
+  assert.equal((await reader.observePurchaseTransfer(hash)).status, 'pending');
+  await assert.rejects(reader.getIdentities(walletOf(w)));
+  assert.equal(w.node.calls.some(row => row.body?.method === 'gcr_routine'), false);
+  assert.deepEqual(posts(w), [0, 0]);
+  assert.equal(reader.evidenceMode, 'public-chain-read');
+  await w.session.close();
+  assert.equal(reader.evidenceMode, 'public-chain-read');
+});
+
 test("the purchase flow's readers accept a keyless purchase source and read every member as the keyed source answers it", async t => {
   const { w, open } = await sourceWorld(t);
   const keyed = w.session.transport, address = walletOf(w), hash = await retainedTransfer(w), payload = w.request.params[0];

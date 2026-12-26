@@ -38,15 +38,16 @@ function signedPayment() {
  */
 async function paidWorld(t, signed, reads = structuredClone(recorded.reads), { laneOnly = false, rowBinding, extraRow, historyOnly = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'reference-block-'));
-  const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  let journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
   t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
   const asked = [];
-  const world = createWorld({ journal, answer: (message, call) => {
+  const start = () => createWorld({ journal, answer: (message, call) => {
     asked.push(message);
     if (message === 'getBlockByNumber') return call.data.blockNumber === reads.getBlockByNumber.number ? reply(reads.getBlockByNumber) : undefined;
     if (reads[message] === null) return { result: 500, response: 'TEST unavailable', require_reply: false, extra: null };
     return reads[message] === undefined ? undefined : reply(reads[message]);
   } });
+  let world = start();
   const payer = signed.content.from, key = `devnet/native-transfer/${signed.hash}`;
   const { binding } = await world.capability.binding({ phase: 'bind', address: payer });
   const heldBinding = { ...binding, ...rowBinding };
@@ -61,7 +62,14 @@ async function paidWorld(t, signed, reads = structuredClone(recorded.reads), { l
       pinVersion: binding.pinVersion, bytes: Buffer.from(text).toString('base64') });
   }
   asked.length = 0;
-  return { reads, asked, sent: world.sent, capability: world.capability, row: () => journal.get(key),
+  return { reads, asked, get sent() { return world.sent; }, get capability() { return world.capability; }, row: () => journal.get(key),
+    async restart() {
+      await world.capability.close();
+      const { path, journalId } = journal;
+      journal.close();
+      journal = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: journalId });
+      world = start();
+    },
     pending: async () => (await world.capability.binding({ phase: 'bind', address: payer })).pending,
     signAnother: () => world.capability.binding({ phase: 'signature', address: payer, binding }),
     readback: () => world.capability.binding({ phase: 'readback', address: payer, hash: signed.hash }) };
@@ -96,6 +104,23 @@ async function staysUnverified(world, name) {
 }
 
 const otherPayment = Object.values(JSON.parse(readFileSync(new URL('../../../test/fixtures/demos-node2-records.json', import.meta.url), 'utf8')).getTxByHash)[0].response;
+
+test('a reopened payment needs its signed reference height beside the recorded content', async (t) => {
+  const signed = signedPayment(), world = await paidWorld(t, signed), body = world.reads.getTxByHash;
+  assert.equal(Object.hasOwn(body.content, 'reference_block'), false);
+  assert.equal(body.attrs.reference_block, signed.content.reference_block);
+  world.reads.getTxByHash = { ...body, attrs: {} };
+  await staysUnverified(world, 'no reference height');
+  await world.restart();
+  await staysUnverified(world, 'no reference height after reopen');
+  world.reads.getTxByHash = { ...body, attrs: { reference_block: signed.content.reference_block + 1 } };
+  await staysUnverified(world, 'another reference height after reopen');
+  world.reads.getTxByHash = body;
+  assert.equal((await world.readback()).disposition, 'included');
+  assert.equal(await world.pending(), null);
+  assert.deepEqual((await world.row()).signedTransaction, signed);
+  assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+});
 
 test('a payment whose reference block is not proved by the answer stays unverified and is read again', async (t) => {
   const signed = signedPayment(), world = await paidWorld(t, signed), served = world.reads.getTxByHash;

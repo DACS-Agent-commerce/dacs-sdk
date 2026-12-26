@@ -199,6 +199,27 @@ test('an attempt that lost its lease signs and sends nothing more, and its succe
   assert.deepEqual(attempts(w), [{ status: null }, { status: 200 }], 'the successor owns the outcome');
 });
 
+test('a lease ending after the payment checkpoint leaves one evidence write and one delivery to the successor', async (t) => {
+  const w = await expiryWorld(t);
+  const saved = () => w.agent().durableSessionOf(w.s.jobId)?.nativeEvidenceWork;
+  let checkpoint;
+  atRead(w, ({ hash }) => hash === w.s.txHash && w.counts.evidenceSignatures === 1, () => {
+    checkpoint = saved();
+    w.advance(PAST_LEASE_MS);
+  });
+  const first = await w.pay('first');
+  assert.notEqual(first.status, 200, first.text);
+  assert.deepEqual([checkpoint.txHash, checkpoint.anchorAttempts], [w.s.txHash, 0]);
+  assert.equal(w.counts.evidenceSignatures, 1, 'the payment evidence is signed');
+  assert.deepEqual(w.effects(), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+  await assertReceipt(w, await w.pay('second'));
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+  await assertReceipt(w, await w.pay('third'));
+  assert.deepEqual(saved().evidence, checkpoint.evidence);
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+  assert.deepEqual(attempts(w), [{ status: null }, { status: 200 }]);
+});
+
 for (const [point, hold] of Object.entries(HOLDS)) {
   test(`a seller that dies ${point} finishes the accepted payment once after its restart`, async (t) => {
     const w = await expiryWorld(t), held = hold(w), first = w.pay('first');

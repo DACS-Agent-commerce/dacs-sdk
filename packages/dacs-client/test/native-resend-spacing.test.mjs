@@ -337,3 +337,12 @@ test('a write at stage failed is never resent and with kept tries answers pendin
     assert.deepEqual(await rowsOf(c.journal, c.world, tx), rows, `${label}: nothing is changed`);
   }
 });
+
+test('the resend gap doubles from ten minutes and stays at one day once it reaches the cap', async (t) => {
+  const c = await boundedCreateWorld(t), tx = await c.world.makeCreate(JOB_IDS[0], 1);
+  for (const [count, minutes] of [[0, 10], [1, 20], [7, 1280], [8, 1440], [9, 1440]]) {
+    await c.world.retain(tx, 'broadcast-accepted', { tries: { count, lastAt: NOW } });
+    assert.deepEqual((await c.world.readback(tx.hash)).tries, { count, nextAt: NOW + minutes * MINUTE });
+  }
+  assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
+});

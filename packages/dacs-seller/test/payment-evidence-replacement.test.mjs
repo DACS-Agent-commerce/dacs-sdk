@@ -417,3 +417,25 @@ test('every qualified node build without referenceBlockRoom10 is matched by the 
   // forks.referenceBlockRoom10 it accepts only commits identified by qualified deployment evidence on the same connection.
   assert.deepEqual(QUALIFIED_NODE_BUILDS.map(({ commit }) => commit), ['e6af8f4023fa4e77f482503dae97f1ca00834bf9']);
 });
+
+test('after the signature switch a proven spend of the first number permits one record at the next number and one delivery', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.spend();
+  s.chain.activationHeight = FIRST_BLOCK + 2;
+  s.chain.head = s.chain.activationHeight;
+  lands(s.chain);
+  s.chain.reply = message => message === 'getTransactionHistory' ? { result: 503, response: null, require_reply: false, extra: null } : undefined;
+  assert.equal(await s.ask(), 'wallet_journal_conflict');
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+
+  s.chain.reply = () => {};
+  await s.ask();
+  await s.ask();
+  assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+  const [first, next] = s.chain.broadcasts;
+  assert.deepEqual([first.content.nonce, next.content.nonce], [1, 2]);
+  assert.equal(first.signature.data, signText(first.hash));
+  assert.equal(next.signature.data, signText(signatureDomainPrefix(1) + next.hash));
+});

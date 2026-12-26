@@ -230,6 +230,23 @@ test('a release that cannot take the wallet lane hides nothing: the purchase sti
   assert.deepEqual(await unused(w, first), { status: 'cancelled', ...RELEASED });
 });
 
+test('a cancelled plan is released once a later submission proves the handoff was never issued', async (t) => {
+  const w = agreementCreateWorld(t), first = await cancelledWithItsPlan(w), second = w.purchase();
+  const plan = await w.planOf(first), saves = countRetirements(w), before = spent(w);
+  const refused = [{ planId: plan.planId, code: 'agreement_handoff_unproven' }];
+  w.rows = (rows) => rows.map(([key, value]) => [key, key === `sr2/adapter/${plan.planId}` ? { ...value, handoffMark: null } : value]);
+  await w.submit(second);
+  assert.deepEqual([w.events(first, REFUSED), saves, spent(w)], [refused, [], before]);
+  w.rows = null;
+  w.reopen();
+  assert.deepEqual(await w.planOf(first), plan);
+  w.host.answer = () => false;
+  await w.submit(second);
+  assert.deepEqual(await unused(w, first), { status: 'cancelled', ...RELEASED });
+  assert.deepEqual([w.events(first, REFUSED), saves], [refused, [plan.planId]]);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [before.requests, before.broadcasts]);
+});
+
 test('a plan whose job belongs to no purchase in this store is never released', async (t) => {
   const w = agreementCreateWorld(t), first = w.purchase(), second = w.purchase();
   w.host.answer = () => false;
@@ -305,7 +322,7 @@ for (const [name, change, code, listed] of [
   ['prepared by a version without the handoff mark', (plan) => Object.fromEntries(Object.entries(plan).filter(([key]) => key !== 'handoffMark')), 'agreement_handoff_unproven', true],
   ['named by a wallet record', null, 'agreement_signed_record_present', true],
 ]) {
-  test(`a closed purchase's plan ${name} keeps the wallet, for the host and for the next purchase${listed ? ', whose refusal is saved once and not tried again' : ''}`, async (t) => {
+  test(`a closed purchase's plan ${name} keeps the wallet, for the host and for the next purchase${listed ? ', whose refusal is saved once across repeated checks' : ''}`, async (t) => {
     const w = agreementCreateWorld(t), first = await cancelledWithItsPlan(w), second = w.purchase(), plan = await w.planOf(first);
     if (change) await w.journal.put(`sr2/adapter/${plan.planId}`, change(plan));
     else await w.journal.put(walletLaneKey(w), { stage: 'broadcast-started', hash: 'a'.repeat(64), nonce: plan.nonce, approved: { logicalAddress: plan.logicalAddress } });

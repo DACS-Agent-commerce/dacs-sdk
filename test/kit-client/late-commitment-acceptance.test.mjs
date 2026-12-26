@@ -231,3 +231,42 @@ for (const [title, offsetMs, ended] of [['as cancelled', 600_000, 'cancelled'], 
     assert.equal(next.created, true, 'wallet can prepare a new purchase');
   });
 }
+
+for (const step of ['issueApprovalChallenge', 'approve']) {
+  test(`a clock step at ${step} after commitment leaves the payment unissued`, async (t) => {
+    const world = await createPaidWorld(t, { seams });
+    stampBlocks(world);
+    const last = 420_000;
+    scheduleCommitClock(world, { beforeCommitMs: last - 1_000, duringCommitMs: last });
+    const buyer = await openWithSeparateLatch(world);
+    const call = buyer.service[step];
+    let input;
+    buyer.service[step] = (request) => {
+      input = request;
+      world.wall.offsetMs = last + 1;
+      return call(request);
+    };
+    const { record } = await world.run();
+    assert.equal(record.steps.find(({ step }) => step === 'payment-approval')?.code, 'payment_time_too_short');
+    const id = world.prepared[0].id, approved = step === 'approve';
+    assert.equal(input.operationId, id);
+    const { operation, coords, approvals } = readTables(world.options.stateDir, id);
+    assert.equal(JSON.parse(operation.state).protocol.commitment.committedAt, T0 + last);
+    assert.equal(operation.status, approved ? 'approved' : 'awaiting_approval');
+    assert.equal(approvals, approved ? 1 : 0);
+    const db = new DatabaseSync(join(world.options.stateDir, 'purchases.sqlite'), { readOnly: true });
+    try {
+      const challenges = db.prepare("SELECT id, consumed_by FROM challenges WHERE json_extract(binding, '$.operation') = ?").all(id);
+      assert.deepEqual(challenges.map(row => [row.id, row.consumed_by]), approved ? [[input.challengeId, id]] : []);
+    } finally { db.close(); }
+    if (approved) {
+      await assert.rejects(call(input), { code: 'invalid_state' });
+      assert.equal(readTables(world.options.stateDir, id).approvals, 1);
+    }
+    assert.equal(coords, undefined);
+    assert.equal(world.nativeSignatures.length, 0);
+    assert.equal(world.node.confirms.filter(isNative).length + world.node.broadcasts.filter(isNative).length, 0);
+    assert.equal(world.node.broadcasts.filter(isCommitment).length, 1);
+    assert.equal((await buyer.service.cancel({ accountId: buyer.accountId, operationId: id })).cancelled, true);
+  });
+}

@@ -491,6 +491,17 @@ test('an operator abort ends an unsigned order on the same host when the manual 
   assert.deepEqual(await started.abortJob(jobId), ABORTED);
 });
 
+test('an answered Vet ask with no saved approval allows the running host to abort the job', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  failLedgerAppend(t, 0);
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'the manual answer has no ledger line');
+  await operator.gone(ask.approvalId);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:sign-authorization-failed']);
+  assert.deepEqual(await started.abortJob(jobId), ABORTED);
+  assert.deepEqual(await started.abortJob(jobId), ABORTED);
+});
+
 test('on the live host, the operator abort of a job after the channel accepted the answer to its pre-payment Vet ask and before its write pass refuses the write: the answer is recorded, the attempt is released and nothing is signed', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
   let aborted = null;
