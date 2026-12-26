@@ -185,7 +185,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   // `readback` sends the stored bytes of a payment again for a lookup, and `late` for a late report, also when its ID has a stored
   // answer. Only finish may store a verified lookup after its handoff changes.
   async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false) {
-    const attempt = requestRecords.start(path, body);
+    const attempt = requestRecords.start(path, body, late, readback);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;
     const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
     if (command && (typeof route !== 'string' || !route)) {
@@ -295,6 +295,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request, expected)
       || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
     const result = verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
+    if (late && answer.status === 429) attempt.undecided?.();
     const finishSuspended = suspendedFinish(route, sent);
     return Object.freeze({ ...result, finish: (mode) => (mode === undefined ? result.finish() : finishSuspended(mode)) });
   }

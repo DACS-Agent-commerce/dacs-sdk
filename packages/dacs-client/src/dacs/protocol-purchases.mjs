@@ -747,7 +747,7 @@ function storedRequestBody(record, path) {
 
 /**
  * Creates the request records of one flow, bound to its `{get(), set(next)}` holder over the purchase row (DC-CW5).
- * `start(path, body)` runs in one transaction: it reloads the row, refuses a purchase that no longer authorizes the
+ * `start(path, body, late, readback)` runs in one transaction: it reloads the row, refuses a purchase that no longer authorizes the
  * request, stores the exact bytes (or finds the stored ones) and counts the attempt by revision compare-and-set, then
  * returns the attempt `{text, stored, continuation, newPurchase, check(), refused(error), finish(answerClass, cause)}` (`stored` is false for reads;
  * `refused(error)` records the suspension for a re-hold or host stop raised before dispatch, while signing or before the first byte;
@@ -905,8 +905,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     });
     holder.set(saved);
   }
-  // The seller's unsigned undecided answer to this attempt: the request stays unanswered, and only the wait before the next ask reads the mark.
-  // A purchase with no digest of its terms and fee limits saved keeps the form it was begun in (begunByAlpha2): no mark, so it asks again at once.
+  // The current attempt stays open for retry and status checks. Purchases without a saved digest keep their original record format.
   function markUndecided(key, attemptId) {
     holder.set(transaction(db, () => {
       const row = reload(), { sellerRequests, sessionBegin } = row.state.protocol, prior = sellerRequests?.[key];
@@ -914,8 +913,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       return marks && prior?.attemptId === attemptId && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? write(row, key, { ...prior, undecided: true }) : row;
     }));
   }
-  // Key, path and canonical body bind a retry. Payment lookups keep the original attempt even before its snapshot.
-  function startSession(row, path, body, canonical, resumed) {
+  // A lookup keeps the original attempt. A late report counts a new attempt with the same stored bytes.
+  function startSession(row, path, body, canonical, resumed, late, readback) {
     const request = sessionRequest(body, canonical), { key } = request;
     const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
     let text = request.text;
@@ -924,7 +923,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (stored?.canonical !== text) throw new OperationError('stored_request_mismatch', 'the seller session request differs from the stored one for this request ID');
       text = stored.text;
       const replay = storedSessionReplay(prior, key, path);
-      if (replay || (protocol.delegatedCommandHandoffs?.[body.requestId]?.answer && paymentLookup(protocol, body.requestId))) {
+      if (!late && (replay || readback)) {
         const finish = (kind, snapshot) => { if (kind === SELLER_ANSWER_CLASS.RESULT && !holder.get().state.protocol.sellerRequests[key].answer) finishSession(key, path, prior.attemptId, kind, snapshot); };
         return { row, attempt: { ...attemptFor(path, text, false, finish), replay } };
       }
@@ -996,11 +995,11 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     /** Reads the host stop for the wire signer and records a suspension when it refuses; throws the stop's OperationError. */
     assertNotStopped: path => suspendOnHold(path, () => readBeginState && path === DACS_SELLER_SESSION_PATHS.begin
       ? checkBegin(holder.get()) : hostStop.assert()),
-    start(path, body) {
+    start(path, body, late = false, readback = false) {
       const result = onRow(path, (row) => {
         if (readBeginState && path === DACS_SELLER_SESSION_PATHS.begin) checkBegin(row);
         const drafted = draft(row, path, body);
-        return drafted.policy.session ? startSession(row, path, body, drafted.canonical) : record(row, path, drafted);
+        return drafted.policy.session ? startSession(row, path, body, drafted.canonical, undefined, late, readback) : record(row, path, drafted);
       });
       holder.set(result.row);
       return result.attempt;
@@ -1042,6 +1041,7 @@ const BINDING_GATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_S
 // The refusal of a commitment or payment command whose Agreement binding the stored row does not confirm.
 const unconfirmedBinding = () => new OperationError('invalid_state', 'the seller has not confirmed the Agreement binding; nothing was sent');
 // The delivery states in which a payment answer points at the Deliverable.
+const lateReports = new Set();
 const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 // The Agreement coordinator's proposal identity and a signed state answer's `resumeHint`, each with exactly these members (sorted).
 const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];
@@ -1324,15 +1324,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (selected && pipe.holder.get().state.protocol.delegatedCommandHandoffs[selected].stage === 'pending') return resendProposal(pipe, selected);
     return runCommand(pipe, selected ?? admitCommand(pipe, route, payload));
   }
-  // Read running payments under the saved ID. A withheld lookup permits one ordinary linked report inside the same budget.
-  // Reuse final answers, space retries without a result and look up open payments before reporting them late.
+  // A withheld lookup permits one linked report in budget. Only one late check per purchase runs here at a time.
   async function effectCommand(pipe, route, payload, timeoutMs) {
-    const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
+    const { id, state: { protocol: p } } = pipe.holder.get(), payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
     pipe.failures.unsent(() => assertStoredBinding(pipe.holder.get()));
     const candidate = payments && !selected ? paymentCandidate(p) : undefined;
     if (candidate) return savedAnswer(candidate);
     const entry = p.delegatedCommandHandoffs?.[selected], unsent = entry !== undefined && entry.stage !== 'answered' && !entry.resumeOf;
-    if (payments && sessionEnded(p) && (selected === null || unsent || answerOpen(p, selected))) return reportLate(pipe, payload, timeoutMs);
+    if (payments && sessionEnded(p) && (selected === null || unsent || answerOpen(p, selected))) {
+      if (lateReports.has(id)) throw stillUndecided();
+      lateReports.add(id);
+      try { return await reportLate(pipe, payload, timeoutMs, selected); } finally { lateReports.delete(id); }
+    }
     const reaskOf = selected === null ? null : p.delegatedCommandHandoffs[selected].reaskOf ?? selected;
     const assertReaskDue = () => { if (reaskWait(pipe.holder.get().state.protocol, reaskOf)) throw stillUndecided(); };
     const askAnew = () => { assertReaskDue(); return admitEffect(pipe, route, payload, { members: { reaskOf } }); };
@@ -1355,34 +1358,31 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return runCommand(pipe, askAnew(), left);
     }
   }
-  // Payment reports and their progress checks share one seller timeout.
   async function paymentCommand(pipe, route, payload) {
     const { holder } = pipe;
     return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS,
       ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
       remember: (paymentProgress) => holder.set(save(holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
   }
-  function sessionEnded(p) {
-    return now() >= sellerSessionEnd(p);
-  }
-  // After the session, look up the payment first. A stored replay refusal or rate limit gives no result.
-  // An open report uses the newest saved ID and bytes for the seller's chain check. Only a missing command needs a new ID.
-  async function reportLate(pipe, payload, timeoutMs) {
-    const route = DACS_SELLER_HTTP_PATHS.payments, text = canonicalize(payload);
-    const newest = () => routeEntries(pipe.holder.get().state.protocol, route).find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
-    const prior = newest();
-    if (prior) {
-      const held = reaskHeldBack(pipe.holder.get().state.protocol, prior[1].reaskOf ?? prior[0], now());
+  const sessionEnded = p => now() >= sellerSessionEnd(p);
+  // Look up open payments first. Reuse the newest matching command for the late report.
+  async function reportLate(pipe, payload, timeoutMs, selected) {
+    const { holder } = pipe, p = holder.get().state.protocol, route = DACS_SELLER_HTTP_PATHS.payments;
+    if (selected !== null) {
+      const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
       if (held) return savedAnswer(held);
+      if (p.sellerRequests?.[sessionRequestKey(selected)]?.sentAt >= sellerSessionEnd(p) && undecidedWait(p, first, now())) throw stillUndecided();
       const found = await readPaymentBack(pipe, payload, timeoutMs);
       if (found && !paymentOpen(found)) return found;
-    } else admitCommand(pipe, route, payload);
-    const [, entry] = newest(), body = savedCommandBody(entry);
-    const sent = await pipe.failures.send(() => pipe.client.command({ body, expected: commandExpectation(pipe.holder.get().state.protocol, body), timeoutMs, late: true }));
-    return savedAnswer(answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status));
+    }
+    const requestId = selected ?? admitCommand(pipe, route, payload);
+    const entry = holder.get().state.protocol.delegatedCommandHandoffs[requestId], body = savedCommandBody(entry);
+    const sent = await pipe.failures.send(() => pipe.client.command({ body, expected: commandExpectation(holder.get().state.protocol, body), timeoutMs, late: true }));
+    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
+    if (answer.refusal?.status === 429) holder.set(save(holder.get(), { paymentProgress: { requestId, received: now(), pause: REASK_GAP_MS, lookup: false } }, { event: 'protocol_payment_progress' }));
+    return savedAnswer(answer);
   }
-  // Look up this payment newest first, without changing its entries. A missing command, a stored replay refusal
-  // or a signed 429 leaves the search open. An invalid proof still fails the read.
+  // Read newest first. Missing commands, replay refusals and signed 429s leave the search open. Invalid proofs fail it.
   async function readPaymentBack({ holder, client, failures }, payload, timeoutMs) {
     const p = holder.get().state.protocol, text = canonicalize(payload);
     let unknown;
