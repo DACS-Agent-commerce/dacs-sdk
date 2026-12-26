@@ -295,8 +295,10 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
 // A known, authenticated CREATE closed to every sender. The caller has persisted
 // the mark before entering here and saves the closing block before the proof.
 // This proof trusts the single node configured by the operator.
-export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, sent, save, unpaid }) {
-  const signal = AbortSignal.timeout(PROOF_DEADLINE_MS);
+export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, sent, save, unpaid }, stop) {
+  const timeout = AbortSignal.timeout(PROOF_DEADLINE_MS);
+  const signal = stop ? AbortSignal.any([timeout, stop]) : timeout;
+  signal.throwIfAborted();
   const reads = chainReads(chain, { pins, address, signal });
   const { hash, content } = tx, { nonce, reference_block: reference } = content;
   const create = content.data[1];
@@ -373,7 +375,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     await bound();
     return { proven: true, head, needed };
   } catch (error) {
-    if (unpaid && (signal.aborted || error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError')) return { timedOut: true };
+    if (unpaid && (timeout.aborted || error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError')) return { timedOut: true };
     if (error?.code !== FATE_UNPROVEN) return wait('chain read failed');
     const detail = error.cause?.message ?? '';
     if (/build|fork|window/.test(detail)) return wait('unknown or changed node version');

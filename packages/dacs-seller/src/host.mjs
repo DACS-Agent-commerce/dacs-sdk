@@ -590,10 +590,11 @@ export async function startSellerHost(options) {
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
       && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
-    const checkCommitments = async () => {
-      if (productionPort) await sweepCommitments(session.artifactJournal, unpaid);
+    const checkCommitments = async (startupPass = false) => {
+      if (productionPort) await sweepCommitments(session.artifactJournal, unpaid, startupPass, lease.signal);
     };
-    await checkCommitments().catch(() => {});
+    // Restore saved decisions locally. The first timed sweep starts the chain reads.
+    await startup.step('commitments', checkCommitments(true).catch(() => {}));
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
@@ -673,9 +674,11 @@ export async function startSellerHost(options) {
     finishOpenPayments();
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
-      sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(checkCommitments).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
+      sweeping ??= checkCommitments().catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
+        .then(() => admission.sweep({ startup: false })).catch(() => {})
         .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
       finishOpenPayments();
+      return sweeping;
     }, SWEEP_INTERVAL_MS).unref();
     ownership.adopt('sweep', () => clearInterval(sweepTimer));
     // The serving window of close(): resolves at once when no dispatched request is active or owes a response, and otherwise at the first

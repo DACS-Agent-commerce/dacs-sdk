@@ -176,6 +176,56 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   assert.equal(f.places(), 0);
 });
 
+for (const stop of [false, true]) {
+  test(`the first timed sweep after listening ${stop ? 'stops with the host' : 'returns a proven unpaid place'}`, async t => {
+    const f = await shop(t), { r } = f, job = resumeJob(212);
+    await f.begin(job);
+    f.reads();
+    await f.mark(job);
+    r.node.head += 16;
+    f.advanceTo(f.admitted(job) + HOUR);
+    const every = globalThis.setInterval, timers = [];
+    t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+      if (ms === 60_000) timers.push(callback);
+      return every(callback, ms, ...args);
+    });
+    let marks = 0;
+    const fetch = r.node.fetch;
+    t.mock.method(r.node, 'fetch', (url, init) => {
+      const call = JSON.parse(init?.body ?? 'null')?.params?.[0];
+      if (call?.message === 'getBlockByNumber' && call.data.blockNumber === MARK) marks++;
+      return fetch(url, init);
+    });
+    await r.restart();
+    assert.equal(marks, 0);
+    assert.equal(f.places(), 1);
+    f.reads();
+    const entered = Promise.withResolvers(), answer = Promise.withResolvers();
+    let attempts = 0;
+    r.world.addReply(({ body, signal }) => {
+      const call = body?.params?.[0];
+      if (call?.message !== 'getAddressNonce' || call.data.address !== buyer.address || ++attempts > 1) return undefined;
+      entered.resolve(signal);
+      signal.addEventListener('abort', () => answer.reject(signal.reason), { once: true });
+      return answer.promise;
+    });
+    const tick = timers.at(-1), running = tick();
+    const signal = await entered.promise;
+    assert.equal(tick(), running);
+    assert.equal(marks, 1);
+    if (stop) {
+      await r.world.stopHost();
+      assert.equal(signal.aborted, true);
+      assert.equal(f.places(), 1);
+    } else {
+      answer.resolve(response(f.wallet.length));
+      await running;
+      assert.ok((await f.proof(job)).digest);
+      assert.equal(f.places(), 0);
+    }
+  });
+}
+
 test('a late or changing node, an unconfirmed block and incomplete wallet history keep the place', async t => {
   const f = await shop(t), { r } = f, job = resumeJob(202);
   const deadline = await f.begin(job);

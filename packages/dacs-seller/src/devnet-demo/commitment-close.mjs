@@ -85,7 +85,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   }
 
   // Also called with the publication locks already held by an explicit resume.
-  async function close(key, prove) {
+  async function close(key, prove, stop) {
     requireOwnership();
     let row = await journal.get(key);
     if (row?.input?.artifactKind !== KIND || row.commitmentClose?.resolved || ['verified', 'expired'].includes(row.stage)) return;
@@ -126,7 +126,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (!prove) return;
     const sent = status === 'earlier-possible';
     const result = await closedCommitmentProof({ chain, pins, address: owner, tx, sent, closingBlock: row.commitmentClose.closingBlock,
-      save: (closingBlock) => save({ closingBlock }) });
+      save: (closingBlock) => save({ closingBlock }) }, stop);
+    if (stop?.aborted) return;
     if (result.proven && (await withheldReopen.eligibility(scope)).status !== status) return;
     const change = { sent, reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
     if (Object.keys(change).some((field) => row.commitmentClose[field] !== change[field])) await save(change);
@@ -135,17 +136,19 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 
   const ended = new Map();
   let unpaid;
-  closers.set(journal, { close, ended, sweep: async reader => {
+  closers.set(journal, { close, ended, sweep: async (reader, startup, stop) => {
     unpaid ??= reader;
     unpaid?.begin();
     for (const [key, row] of await journal.entries()) {
+      if (stop?.aborted) break;
       if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND) continue;
       if (row.stage === 'verified') {
+        if (startup && !row.unpaidClose?.digest) continue;
         if (unpaid) {
           try {
             requireOwnership();
             await journal.withWalletLock(key, async () => {
-              if (isDeepStrictEqual(row, await journal.get(key))) await unpaid.check({ key, row, artifacts: journal, chain, pins });
+              if (isDeepStrictEqual(row, await journal.get(key))) await unpaid.check({ key, row, artifacts: journal, chain, pins }, stop);
             });
           } catch { /* Retry only under the lock with readable records. */ }
         }
@@ -157,9 +160,10 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         ended.set(artifact.jobId, artifact.agreementHash);
         continue;
       }
+      if (startup) continue;
       try {
         if (!row.commitmentClose && commitmentWindow(journal, artifact).remaining() > 0) continue;
-        await transport.withWalletNonceLock({ owner, network, chainIdentity }, () => journal.withWalletLock(key, () => close(key, true)));
+        await transport.withWalletNonceLock({ owner, network, chainIdentity }, () => journal.withWalletLock(key, () => close(key, true, stop)));
         const after = await journal.get(key);
         if (after?.stage === 'expired' && after.commitmentClose?.proven) ended.set(artifact.jobId, artifact.agreementHash);
       } catch { /* A busy lock or unreadable record leaves the write held for the next sweep. */ }
@@ -169,5 +173,5 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 }
 
 export const markClosedCommitment = (journal, key) => closers.get(journal)?.close(key, false);
-export const sweepCommitments = (journal, unpaid) => closers.get(journal)?.sweep(unpaid);
+export const sweepCommitments = (journal, unpaid, startup = false, stop) => closers.get(journal)?.sweep(unpaid, startup, stop);
 export const expiredAgreement = (journal, jobId) => closers.get(journal)?.ended.get(jobId);

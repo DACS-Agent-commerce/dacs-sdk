@@ -58,7 +58,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     return { scope, address, payee, deadline, ref, tx, commitment };
   }
 
-  async function check({ key, row, artifacts, chain, pins }) {
+  async function check({ key, row, artifacts, chain, pins }, stop) {
     const { jobId } = row.input.artifact;
     if (db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId)) {
       missing.delete(jobId);
@@ -103,7 +103,8 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
       const result = await closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } });
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } }, stop);
+      if (stop?.aborted) return;
       if (result.timedOut) timedOut.add(jobId);
       else timedOut.delete(jobId);
       if (result.historyMissing) missing.add(jobId);
