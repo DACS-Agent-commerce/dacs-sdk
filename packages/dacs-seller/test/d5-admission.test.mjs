@@ -121,7 +121,7 @@ test('L5 both pre-payment manual Vets convert their capacity at the exact two-wr
  let prompts=0;const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
  for(const party of [buyer,seller]){const r=requestFor({artifactKind:'CompositeVerificationRecord',party});assert.equal(await a(r),true);assert.equal(await a.confirm(confirmationFor(r)),true);await a.settle(r,'spent');}
  assert.equal(prompts,2);assert.equal(heldPolicyBudget(withContextHolds(parsePolicyLedger(await readFile(evidencePath,'utf8')).rows),T0).writes,2);
- assert.equal(await a(requestFor({artifactKind:'CompositeVerificationRecord',job:JOBS[1]})),false);assert.equal(prompts,2);
+ await assert.rejects(a(requestFor({artifactKind:'CompositeVerificationRecord',job:JOBS[1]})),{code:'operator_closing',detail:'hourly-write-limit'});assert.equal(prompts,2);
 });
 test('L6 one Vet converts only one slot across multiple retained holds of the same job',()=>{
  const hold={contextHold:'a',jobId:JOBS[0],writes:2,totalOs:'4',recordedAt:100,released:false,originLine:1},row={decision:'approved',policy:true,outcome:null,jobId:JOBS[0],artifactKind:'CompositeVerificationRecord',totalOs:'4',recordedAt:101,originLine:3};

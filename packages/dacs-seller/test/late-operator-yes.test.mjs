@@ -96,12 +96,12 @@ test('an operator\'s no to a held delivery is final, also when its wallet number
   assert.deepEqual([pair.signed(), pair.attempts()], [[], [{ outcome: 'released', reason: 'manual-declined' }]]);
 });
 
-test('a yes to a write before payment that comes after a limit was reached stays a final refusal', async (t) => {
+test('a pre-payment Vet waits without signing when the hour fills before the operator answers yes', async (t) => {
   const pair = ledgerPair(t, { limits: { maxWritesPerHour: 2 }, paid: false, answer: async () => {
     for (const nonce of [2, 3]) await writeBy(pair.other, requestFor({ artifactKind: 'CompositeVerificationRecord', job: JOBS[1], nonce }), 'spent');
     return true;
   } });
-  assert.equal(await pair.approve(requestFor({ artifactKind: 'CompositeVerificationRecord', nonce: 1 })), false);
+  await assert.rejects(pair.approve(requestFor({ artifactKind: 'CompositeVerificationRecord', nonce: 1 })), undecided('hourly-write-limit'));
   assert.deepEqual([pair.asked.length, pair.signed()], [1, []]);
 });
 
