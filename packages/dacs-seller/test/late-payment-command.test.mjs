@@ -187,3 +187,30 @@ test('only an ended capability opens the late report, only for a payment, and ne
     t.mock.timers.reset();
   }
 });
+
+test('a late payment under signature review releases no units and signs no session answer', async t => {
+  const w = lateHost(t, { run: async () => ({ status: 'indeterminate', reason: 'demos-hash-only-signature' }) });
+  const result = await w.ask(reportOf('one'));
+  assert.equal(result.refused.code, 'operation_uncertain');
+  assert.deepEqual([w.seen.runs.length, w.seen.released, w.seen.entered, w.seen.left], [1, [], 0, 0]);
+});
+
+test('signature review keeps the late read deadline while the observation hook runs', async t => {
+  let release, check;
+  const held = new Promise(resolve => { release = resolve; });
+  const w = lateHost(t, { run: async ({ claimable }) => {
+    check = () => claimable({ status: 'unavailable', code: 'hash-only-signature' });
+    assert.equal(check(), true);
+    await held;
+    return { status: 'indeterminate', reason: 'demos-hash-only-signature' };
+  } });
+  const asked = w.ask(reportOf('one'));
+  await settle();
+  await w.pass(PAYMENT_LIMITS.read);
+  const result = await now(asked);
+  release();
+  await settle();
+  assert.equal(result.refused, w.gateRefusal);
+  assert.equal(check(), false);
+  assert.deepEqual([w.seen.released, w.seen.entered], [[], 0]);
+});

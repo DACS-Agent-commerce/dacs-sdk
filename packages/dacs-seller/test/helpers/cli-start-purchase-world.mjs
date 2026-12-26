@@ -157,11 +157,13 @@ function transferReads(node) {
   node.blockOf = blockAfterPayments;
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
-    const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
+    const content = { type: 'native', from: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
-      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
-    const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, blockNumber });
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: buyer.address, gcr_edits: [] };
+    const transfer = { content, blockNumber };
+    signHash(buyer, transfer);
+    const txHash = transfer.hash;
+    transfers.set(txHash, transfer);
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };

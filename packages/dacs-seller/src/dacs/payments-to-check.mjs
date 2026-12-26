@@ -1,4 +1,4 @@
-// The payments buyers reported for this seller's orders whose amount the node gives in no readable form, kept so that an operator
+// Included payments whose amount or signature form needs a manual check, kept so that an operator
 // can check each transfer on the chain and settle it with the buyer. The records decide nothing: no payment, delivery or hold
 // reads them. Each order has one file, named by the SHA-256 of its job id, `{ jobId, payments }` with each payment
 // `{ txHash, code, firstSeenAt, lastSeenAt }` in the order first seen. Only the holder of the order's job lock writes it.
@@ -11,7 +11,7 @@ import { initHistory } from './effect-history.mjs';
 
 /** The directory of the records, in the seller's durable directory. */
 export const PAYMENTS_TO_CHECK_DIRECTORY = 'payments-to-check';
-/** The payment intake's reason for an included transfer whose amount cannot be read, and the only code a record holds. */
+/** The payment intake's reason for an included transfer whose amount cannot be read. */
 export const AMOUNT_UNREADABLE = 'demos-amount-unreadable';
 /** The most payments one order's record holds; one reported after that is not kept. */
 export const PAYMENTS_PER_ORDER = 8;
@@ -25,7 +25,7 @@ const recordName = (jobId) => `${createHash('sha256').update(jobId).digest('hex'
 const hasFields = (value, names) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join() === names;
 const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
 const isPayment = (value) => hasFields(value, 'code,firstSeenAt,lastSeenAt,txHash') && typeof value.txHash === 'string' && TX_HASH.test(value.txHash)
-  && value.code === AMOUNT_UNREADABLE && isTime(value.firstSeenAt) && isTime(value.lastSeenAt) && value.firstSeenAt <= value.lastSeenAt;
+  && (value.code === AMOUNT_UNREADABLE || value.code === 'demos-hash-only-signature') && isTime(value.firstSeenAt) && isTime(value.lastSeenAt) && value.firstSeenAt <= value.lastSeenAt;
 
 /** Returns the record `{ jobId, payments }` that `bytes` of the file `name` hold, or null when they are not a valid record of that file's order. */
 export function parsePaymentsToCheck(bytes, name) {
@@ -50,17 +50,18 @@ async function readPayments(path, name) {
 
 /**
  * Keeps in `directory` (created with its first record; its parent must exist) that the payment `txHash` (64 lowercase hex) of order
- * `jobId` was seen at `at` with an unreadable amount. It writes for a payment not kept yet, and for a kept one at most once an
+ * `jobId` was seen at `at` with the intake reason `code`. It writes for a payment not kept yet, and for a kept one at most once an
  * hour, each time in one synced step; past PAYMENTS_PER_ORDER it keeps no further payment. Throws on a filesystem error and on a
  * file that is not a valid record, which it leaves as it is.
  */
-export async function recordPaymentToCheck({ directory, jobId, txHash, at }) {
+export async function recordPaymentToCheck({ directory, jobId, txHash, at, code = AMOUNT_UNREADABLE }) {
+  if (code !== AMOUNT_UNREADABLE && code !== 'demos-hash-only-signature') throw new TypeError('unknown payment review reason');
   const name = recordName(jobId), path = join(directory, name);
   const payments = await readPayments(path, name);
   const kept = payments.find((payment) => payment.txHash === txHash);
   if (kept ? at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return;
-  const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, lastSeenAt: at } : payment))
-    : [...payments, { txHash, code: AMOUNT_UNREADABLE, firstSeenAt: at, lastSeenAt: at }];
+  const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, code, lastSeenAt: at } : payment))
+    : [...payments, { txHash, code, firstSeenAt: at, lastSeenAt: at }];
   await initHistory(directory);
   await replaceFile(path, `${JSON.stringify({ jobId, payments: next })}\n`);
 }

@@ -38,7 +38,7 @@ test('one public reader serves both factories unchanged: the verifier reads the 
   assert.equal(verification.rpcOrigin, chain.rpcOrigin);
   assert.equal(world.state().consumed, 1);
   assert.deepEqual(node.requests, ['getBlockByNumber', `GET /storage-program/${fixture.locator}`, 'getBlockByNumber',
-    'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'getTxByHash'], 'one identity check, then the reads each factory asked for, plus the service\'s own fresh identity read');
+    'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'getNetworkInfo', 'getTxByHash'], 'one identity check, then the reads each factory asked for, plus the service\'s own fresh identity read');
 });
 
 test('a non-native purchase cancelled after its nonce slot is used reads the slot with findTransferAtNonce and settles on the public reader', async (t) => {
@@ -54,7 +54,7 @@ test('a non-native purchase cancelled after its nonce slot is used reads the slo
 });
 
 test('a nonce slot taken by another transfer leaves the purchase open on the public reader', async (t) => {
-  const other = paymentBody('3'.repeat(64), { payee: WALLET });
+  const other = paymentBody({ payee: WALLET });
   const node = fakeNode({ answer: paymentAnswers({ body: other, history: [other] }) });
   const world = purchaseWorld(t, { chain: node.reader(), chainIdentity: TESTNET_IDENTITY, status: 'payment_handoff', reportedTxHash: null });
   const { operation, cancelled, slotTxHash } = await world.cancel();

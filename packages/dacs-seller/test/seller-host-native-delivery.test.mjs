@@ -74,7 +74,7 @@ const identityFor = (party, presentedAt, sessionSeed = 'host-native-delivery') =
 // its `GET /storage-program` omits `createdByTx`/`interactionTxs`, its blocks
 // carry `validation_data: {signatures}`, and its name index shows a program
 // only once its block is applied. Build no live test on these shapes.
-function demosNode(now = () => NOW) {
+function demosNode(now = () => NOW, payer = key(12)) {
   const ID = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
   const blocks = [{ number: 0, status: 'confirmed', hash: ID, content: { timestamp: 0, ordered_transactions: [] }, validation_data: { simulated: true, chainIdentity: ID } }];
   // `nonces`: the last nonce each writer signed; `accountNonces`: the nonce of
@@ -137,7 +137,8 @@ function demosNode(now = () => NOW) {
   const pay = ({ from, to, amountOs }) => {
     const nonce=(nonces.get(from)??0)+1;nonces.set(from,nonce);
     const content = { type: 'native', from, from_ed25519_address: from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: NOW };
-    const tx = { hash: core.sha256Hex(JSON.stringify(content)), content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' } };
+    const hash = core.sha256Hex(JSON.stringify(content));
+    const tx = { hash, content, signature: { type: 'ed25519', data: payer.signWallet(hash) } };
     include(tx);accountNonces.set(from,nonce);
     return tx.hash;
   };
@@ -244,7 +245,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   });
   hostModule.setCutAgent(cutAgent);
   const startHost = hostModule.startSellerHost;
-  const sellerKey = key(17), buyerKey = key(12), now = NOW, steward = railSteward(), node = demosNode(() => clock());
+  const sellerKey = key(17), buyerKey = key(12), now = NOW, steward = railSteward(), node = demosNode(() => clock(), buyerKey);
   // The host's and the buyer client's clock: wall time, never behind the
   // node's latest block (the node stamps its blocks at least 2 s apart, so
   // they can run ahead of wall time). `advance` moves it and the counter that

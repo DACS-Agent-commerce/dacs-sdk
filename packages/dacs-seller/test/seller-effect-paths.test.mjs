@@ -21,7 +21,7 @@ import { recordingApproval } from '../../dacs-client/test/helpers/payment-eviden
 // Static imports are all resolved before any module runs, so a module that reaches the client's admission state must be imported
 // after the world helper above has installed the purchase-admission hook.
 const { anchorFixture, signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
-const { agentFixture, fixtureProposal } = await import('./helpers/seller-agent-isolated-fixture.mjs');
+const { agentFixture, fixtureProposal, firstPayment, secondPayment, thirdPayment } = await import('./helpers/seller-agent-isolated-fixture.mjs');
 const { countedKeyRoles } = await import('./helpers/counted-key-roles.mjs');
 const { proposalWireWorld } = await import('./helpers/proposal-wire-world.mjs');
 const { resumeAllSuspended } = await import('./helpers/effect-boundary-fixture.mjs');
@@ -317,7 +317,7 @@ test('durable and non-durable simulated fixture anchoring awaits the shared auth
 
   const integrityBefore = roles.counts.integrity, buyerWrites = w.anchors.writes.length;
   assert.equal((await w.agent.commit({ jobId: JOBS[0] })).status, 'committed');
-  assert.equal((await pay(JOBS[0], 'a'.repeat(64))).status, 'delivered', 'the durable control anchors');
+  assert.equal((await pay(JOBS[0], firstPayment)).status, 'delivered', 'the durable control anchors');
   // The local anchor accepts a write only when its writer signature verifies over the exact write message.
   const sellerWrites = w.anchors.writes.slice(buyerWrites);
   assert.ok(sellerWrites.length > 0 && sellerWrites.every((address) => w.anchors.rows.get(address)?.receipt.evidence.kind === 'fixture-writer-signature'), 'every anchor write carries a verified signature');
@@ -327,7 +327,7 @@ test('durable and non-durable simulated fixture anchoring awaits the shared auth
   assert.equal((await w.agent.commit({ jobId: JOBS[1] })).status, 'committed');
   const writes = w.anchors.writes.length, authorized = anchorSignatures();
   hook.beforeAnchor = async () => { contestSettlement({ path: join(w.dir, 'seller-state.sqlite'), sign: roles.integritySigner.sign }, JOBS[1]); };
-  const contested = await pay(JOBS[1], 'b'.repeat(64)).catch((error) => ({ status: error.code }));
+  const contested = await pay(JOBS[1], secondPayment).catch((error) => ({ status: error.code }));
   hook.beforeAnchor = null;
   assert.notEqual(contested.status, 'delivered');
   assert.equal(anchorSignatures(), authorized + 1, 'the authorization was signed under its pass');
@@ -337,7 +337,7 @@ test('durable and non-durable simulated fixture anchoring awaits the shared auth
   t.after(() => memory.close());
   const memoryWrites = memory.anchors.writes.length;
   assert.equal((await memory.agent.commit({ jobId: JOBS[0] })).status, 'committed');
-  assert.equal((await memory.agent.submitPayment({ jobId: JOBS[0], txHash: 'c'.repeat(64), payerPayingKey: memory.buyer.claim })).status, 'delivered', 'the non-durable control anchors');
+  assert.equal((await memory.agent.submitPayment({ jobId: JOBS[0], txHash: thirdPayment, payerPayingKey: memory.buyer.claim })).status, 'delivered', 'the non-durable control anchors');
   const added = memory.anchors.writes.slice(memoryWrites);
   assert.ok(added.length > 0 && added.every((address) => memory.anchors.rows.get(address)?.receipt.evidence.kind === 'fixture-writer-signature'), 'every non-durable anchor write carries a verified signature');
 });

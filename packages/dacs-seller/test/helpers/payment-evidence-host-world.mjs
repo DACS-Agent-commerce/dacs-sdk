@@ -15,7 +15,7 @@ import { blockAfterPayments, jsonResponse, keyRecordBytes, privateDataDirectory,
 const { createSellerWalletSession, mnemonicSigner, portOptions } = await import('./seller-wallet-session-world.mjs');
 const { shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');
 const { privateModule, privateModuleUrl } = await import('./private-module.mjs');
-const { confirmedNativeTransferNode } = await import('./confirmed-native-transfer-fixture.mjs');
+const { confirmedNativeTransferNode, confirmedTransfer } = await import('./confirmed-native-transfer-fixture.mjs');
 const { PAYMENT_EVIDENCE_JOURNAL, manualSellerApproval } = await import('./payment-evidence-test-journals.mjs');
 const { assertLiveNodeUsed, liveFromEnvironment, liveNode } = await import('./live-node-forwarder.mjs');
 const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
@@ -188,8 +188,10 @@ function nodeSeams() {
 function transferAnswers(clock) {
   const transfers = new Map(), blocks = new Map();
   const pay = ({ from, to, amountOs }) => {
-    const blockNumber = FIRST_TRANSFER_BLOCK + transfers.size, txHash = `${(transfers.size + 1).toString(16).padStart(2, '0')}${'7e'.repeat(31)}`;
-    const answers = confirmedNativeTransferNode({ txHash, payer: from, payee: to, amountOs, blockNumber, includedAt: clock() });
+    const blockNumber = FIRST_TRANSFER_BLOCK + transfers.size;
+    const transfer = confirmedTransfer({ payee: to, amountOs, blockNumber, includedAt: clock(), nonce: transfers.size + 1 });
+    assert.equal(transfer.payer, from);
+    const { txHash } = transfer, answers = confirmedNativeTransferNode(transfer);
     transfers.set(txHash, answers);
     blocks.set(blockNumber, answers);
     return txHash;

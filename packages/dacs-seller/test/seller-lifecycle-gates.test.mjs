@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, thirdPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {NOW,testWallet} from './helpers/protocol-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
 
@@ -37,7 +37,7 @@ test('recovered seller caller withdraws old delivered credit and completion auth
 
 import * as core from '@kynesyslabs/dacs';
 import * as local from './helpers/local-anchor-fixture.mjs';
-const HASH='a'.repeat(64),jobId=JOBS[0];
+const HASH=firstPayment,jobId=JOBS[0];
 const payment=w=>({jobId,txHash:HASH,payerPayingKey:w.buyer.claim});
 const NO_ST11={code:'bundle_finalization_unavailable',status:503};
 // DACS-5 ST-11 / CORE SR2-9: the seller signs no completed bundle while the
@@ -273,7 +273,7 @@ test('in memory mode a payment that ends unverified or throws frees its job',asy
 test('in memory mode a payment in progress on one job does not hold another job',async()=>{
  const w=await agentFixture({memory:true});try{for(const job of [jobId,JOBS[1]])await w.agent.commit({jobId:job});const gate=gateWrites(w);
   const first=w.agent.submitPayment(payment(w));await gate.reached;
-  assert.equal((await w.agent.submitPayment({jobId:JOBS[1],txHash:'c'.repeat(64),payerPayingKey:w.buyer.claim})).status,'delivered');
+  assert.equal((await w.agent.submitPayment({jobId:JOBS[1],txHash:thirdPayment,payerPayingKey:w.buyer.claim})).status,'delivered');
   gate.open();assert.equal((await first).status,'delivered');
  }finally{w.close();}
 });

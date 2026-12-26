@@ -514,7 +514,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     let answered = false;
     lateRuns.set(jobId, run);
     const work = trackWork(async () => {
-      const answer = await agent.submitLatePayment({ ...input, claimable: () => { clearTimeout(timers[0]); return !run.givenUp; } });
+      const claimable = (observation) => {
+        if (observation?.code !== 'hash-only-signature') clearTimeout(timers[0]);
+        return !run.givenUp;
+      };
+      const answer = await agent.submitLatePayment({ ...input, claimable });
       // The place of a finished order is given back also when its command was already answered; one that fails is left to the next ask.
       if (isFinalPaymentAnswer(answer)) try { releaseUnits(jobId); } catch (error) { logLate(error); }
       return answer;
@@ -529,6 +533,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // A payment command whose capability has ended (`ended`, the gate's refusal): the buyer's late report of a payment it made in time.
   const lateReport = async (ctx, ended) => {
     const { rawBody, body: sent, wire, agent } = ctx, { capability, requestId, bodyHash, scope, delegation, body: { route, payload } } = sent;
+    const undecided = new SellerTransportError('operation_uncertain', 503);
     try {
       const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route, bodyHash, now: now(), lease: hostLease }), { jobId } = gate;
       assertSuppliedScope(sent, gate);
@@ -538,6 +543,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
       if (running === undefined ? lateRuns.size >= SELLER_BACKGROUND_PAYMENTS_MAX : running.givenUp || running.claim !== canonicalize(input)) refuse('late_payment_busy', 408);
       const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
+      // Manual review grants no authority for a new signed answer under an expired capability.
+      if (paid?.status === 'indeterminate' && paid.reason === 'demos-hash-only-signature') throw undecided;
       // The payment row's own afterEffect adds the job's signed CREATEs, as it does for an answer in time.
       const outcome = { status: 200, text: JSON.stringify(paid) }, decorated = await hookRowOf(route)?.afterEffect?.({ jobId, payload }, outcome) ?? outcome;
       if (decorated.status !== 200) refuse('late_payment_withheld', 408);
@@ -550,6 +557,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
           requestBytes: Buffer.from(rawBody), status: 200, bodyBytes: Buffer.from(text, 'utf8'), jobId, buyer: gate.scope.buyer, now }) };
       } finally { parties?.end(); }
     } catch (error) {
+      if (error === undecided) throw error;
       logLate(error);
       throw ended;
     }

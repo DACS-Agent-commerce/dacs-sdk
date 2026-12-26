@@ -152,7 +152,7 @@ function paymentFixture(saved = null) {
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
     const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: buyer.signBytes(Buffer.from(txHash)).toString('hex') }, status: 'confirmed', blockNumber });
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };

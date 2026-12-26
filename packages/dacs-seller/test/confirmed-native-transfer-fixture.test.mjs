@@ -1,9 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FIXTURE_SIGNED_NONCE, confirmedNativeTransferNode, observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
-import { buyer, seller, NOW } from './helpers/protocol-fixture.mjs';
+import { FIXTURE_SIGNED_NONCE, confirmedTransfer, confirmedNativeTransferNode, observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
 
-const transfer = { txHash: 'ab'.repeat(32), payer: buyer.address, payee: seller.address, amountOs: '2500000000', blockNumber: 8, includedAt: NOW + 3000 };
+const transfer = confirmedTransfer();
 
 test('the confirmed transfer fixture serves a transaction whose nonce text reads back as the signed nonce', async () => {
   const { response: transaction } = await confirmedNativeTransferNode(transfer).getTxByHash(transfer.txHash);
@@ -22,6 +21,6 @@ test('the confirmed transfer fixture is read back as an included transfer with t
 });
 
 test('a nonce chosen for the fixture is the nonce the confirmed transaction carries', async () => {
-  const { response: transaction } = await confirmedNativeTransferNode({ ...transfer, nonce: 7 }).getTxByHash(transfer.txHash);
+  const { response: transaction } = await confirmedNativeTransferNode(confirmedTransfer({ nonce: 7 })).getTxByHash();
   assert.equal(transaction.content.nonce, '7');
 });

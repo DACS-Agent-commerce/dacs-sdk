@@ -2431,6 +2431,11 @@ amount is missing or malformed. The seller answers `indeterminate` with reason
 `demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
 paid, rejected or failed. A later request for the same transfer is judged on a new read.
 
+An owner can sign the transaction hash just before the signature domain activates. If a
+confirmed block from activation through 50 blocks later includes that transfer, the seller
+records `demos-hash-only-signature` for the matching accounts. The order stays open for
+manual review. Restarting the seller does not settle it. Keep the receipt and do not pay again.
+
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
 ```text

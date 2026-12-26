@@ -155,7 +155,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   let node = null;
   const realStart = Date.now(), elapsed = () => (ticking ? Date.now() - realStart : 0);
   const clock = () => Math.max(wallClock + elapsed(), stampedAt === null ? node?.latestBlockMs() ?? 0 : 0);
-  node = scriptedDemosNode(clock, { stampedAt, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
+  node = scriptedDemosNode(clock, { buyer: buyerKey, stampedAt, onApply: (entry, bytes) => onEvent('write', { address: entry.logicalAddress, ...(bytes === null ? {} : { bytesHash: core.sha256Hex(bytes) }) }) });
   const advance = (milliseconds) => { wallClock = clock() - elapsed() + milliseconds; advancedMs += milliseconds; };
   const setClock = (milliseconds) => { wallClock = milliseconds - elapsed(); };
   // The wire times an admission with `performance.now`, which moves forward with the world's clock.

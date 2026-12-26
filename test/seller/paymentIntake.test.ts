@@ -29,6 +29,7 @@ import {
   type SellerSupportedRailDefinition,
   type X402TransferObservation,
 } from "../../src/seller/index.js";
+import { getNetworkInfo, payDemSigner } from "../support/payDemSigner.js";
 
 const BUYER_DEMOS = `did:demos:agent:${"aa".repeat(32)}`;
 const SELLER_DEMOS = `did:demos:agent:${"bb".repeat(32)}`;
@@ -138,10 +139,11 @@ function makeContext(
   kind: "pay-dem" | "pay-x402",
   store: SellerReceiptStore = createInMemorySellerReceiptStore(),
   demPrice = "1.25",
+  buyerDemos = BUYER_DEMOS,
 ): Context {
   const isDemos = kind === "pay-dem";
   const buyerBundle = identity(
-    isDemos ? BUYER_DEMOS : BUYER,
+    isDemos ? buyerDemos : BUYER,
     isDemos ? undefined : `cci-xm:evm:base:${PAYER}`,
   );
   const sellerBundle = identity(isDemos ? SELLER_DEMOS : SELLER);
@@ -309,7 +311,7 @@ function makeContext(
         jobId: JOB_ID,
         phaseIndex: PAYMENT_PHASE_INDEX,
         railId: railRef.railId,
-        payerPayingKey: BUYER_DEMOS,
+        payerPayingKey: buyerDemos,
         receipt: { kind: "pay-dem", txHash: DEMOS_TX },
       }
     : {
@@ -1042,45 +1044,75 @@ describe("verifySellerPaymentIntake", () => {
   });
 
   // The node's record of the buyer's transfer, observed by the SDK's own observer.
-  const observeTransferOf = (ctx: Context, sendAmount: unknown, projectedAmount: unknown): void => {
-    const hash = "ab".repeat(32);
+  const buyer = payDemSigner();
+  const observeTransferOf = (
+    ctx: Context, sendAmount: unknown, projectedAmount: unknown,
+    readNetwork: () => Promise<unknown> = getNetworkInfo,
+  ) => {
+    const payment = buyer.payment({
+      type: "native",
+      nonce: 7,
+      from: buyer.address,
+      from_ed25519_address: buyer.address,
+      to: "bb".repeat(32),
+      amount: projectedAmount,
+      data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
+    });
+    ctx.input.receipt = { kind: "pay-dem", txHash: `0x${payment.hash}` };
     ctx.deps.observeDemosTransfer = (txHash) => observePayDemTransferCore(txHash, {
+      getNetworkInfo: readNetwork,
       getTransactionStatus: async () => ({ state: "included", blockNumber: 88 }),
-      getTxByHash: async () => ({
-        hash,
-        status: "confirmed",
-        blockNumber: 88,
-        content: {
-          type: "native",
-          nonce: 7,
-          from: "aa".repeat(32),
-          from_ed25519_address: "aa".repeat(32),
-          to: "bb".repeat(32),
-          amount: projectedAmount,
-          data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
-        },
-      }),
+      getTxByHash: async () => ({ ...payment, status: "confirmed", blockNumber: 88 }),
       getBlockByNumber: async () => ({
         number: 88,
         status: "confirmed",
-        content: { timestamp: 5, ordered_transactions: [hash] },
+        content: { timestamp: 5, ordered_transactions: [payment.hash] },
       }),
     });
+    return payment.hash;
   };
 
+  it("keeps a hash-only payment open at activation without claiming the receipt", async () => {
+    const store = createInMemorySellerReceiptStore();
+    const claim = vi.fn(store.claim.bind(store));
+    const ctx = makeContext("pay-dem", { ...store, claim }, "2", `did:demos:agent:${buyer.address}`);
+    observeTransferOf(ctx, "2000000000", "2000000000", async () => ({
+      chainId: 7, forks: { signatureDomain: { activated: true, activationHeight: 88 } },
+    }));
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "indeterminate", fulfilment: "none", reason: "demos-hash-only-signature",
+    });
+    expect(claim).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["payer", "cc".repeat(32), "bb".repeat(32)],
+    ["payee", "aa".repeat(32), "cc".repeat(32)],
+  ])("keeps a hash-only payment for a different %s unavailable", async (_party, payer, payee) => {
+    const store = createInMemorySellerReceiptStore();
+    const claim = vi.fn(store.claim.bind(store));
+    const ctx = makeContext("pay-dem", { ...store, claim });
+    ctx.demosObservation = { status: "unavailable", code: "hash-only-signature", payer, payee };
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "indeterminate", fulfilment: "none", reason: "demos-unavailable",
+    });
+    expect(claim).not.toHaveBeenCalled();
+  });
+
   it.each([["DEM", 2], ["OS", 2_000_000_000]])(
-    "takes no payment from a number in the send that names the price in %s, and accepts the same transfer once its amount is readable",
+    "takes no payment from a number in the send that names the price in %s, and accepts a separate transfer with a readable amount",
     async (_unit, amount) => {
       const store = createInMemorySellerReceiptStore();
       const claim = vi.fn(store.claim.bind(store));
-      const ctx = makeContext("pay-dem", { ...store, claim }, "2");
-      observeTransferOf(ctx, amount, amount);
+      const ctx = makeContext("pay-dem", { ...store, claim }, "2", `did:demos:agent:${buyer.address}`);
+      const numeric = observeTransferOf(ctx, amount, amount);
       await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
         disposition: "indeterminate", fulfilment: "none", reason: "demos-amount-unreadable",
       });
       expect(claim).not.toHaveBeenCalled();
 
-      observeTransferOf(ctx, "2000000000", "2000000000");
+      const readable = observeTransferOf(ctx, "2000000000", "2000000000");
+      expect(readable).not.toBe(numeric);
       await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
         .resolves.toMatchObject({ disposition: "verified", fulfilment: "claim" });
       expect(claim).toHaveBeenCalledTimes(1);
@@ -1089,12 +1121,31 @@ describe("verifySellerPaymentIntake", () => {
 
   it("settles a transfer once whose content.amount is a whole number of DEM beside OS text in the send", async () => {
     const store = createInMemorySellerReceiptStore();
-    const ctx = makeContext("pay-dem", store, "2");
-    observeTransferOf(ctx, "2000000000", 2);
+    const ctx = makeContext("pay-dem", store, "2", `did:demos:agent:${buyer.address}`);
+    const hash = observeTransferOf(ctx, "2000000000", 2);
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
-      .resolves.toMatchObject({ disposition: "verified", fulfilment: "claim", settlementId: `demos:${"ab".repeat(32)}` });
+      .resolves.toMatchObject({ disposition: "verified", fulfilment: "claim", settlementId: `demos:${hash}` });
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps))
       .resolves.toMatchObject({ disposition: "verified", fulfilment: "already-claimed" });
+  });
+
+  it("claims the same payment once its signature domain can be read", async () => {
+    const store = createInMemorySellerReceiptStore();
+    const claim = vi.fn(store.claim.bind(store));
+    const ctx = makeContext("pay-dem", { ...store, claim }, "2", `did:demos:agent:${buyer.address}`);
+    let readable = false;
+    const hash = observeTransferOf(ctx, "2000000000", 2, async () => readable ? getNetworkInfo() : {});
+
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
+      disposition: "indeterminate", fulfilment: "none", reason: "demos-unavailable",
+    });
+    expect(claim).not.toHaveBeenCalled();
+
+    readable = true;
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "verified", fulfilment: "claim", settlementId: `demos:${hash}`,
+    });
+    expect(claim).toHaveBeenCalledTimes(1);
   });
 
   it("requires the authenticated FinalityCommitmentRecord signer", async () => {

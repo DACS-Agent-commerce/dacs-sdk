@@ -280,7 +280,7 @@ function defaultAnswer(state: DemosNodeState, call: DemosNodeCall): DemosNodeAns
     case "getTxByHash":
       return state.records.has(hash) ? ok(state.records.get(hash)) : { status: 200, body: { result: 400, response: "error" } };
     case "getNetworkInfo":
-      return ok({ forks: { osDenomination: { activationHeight: 0, activated: state.forkActivated } } });
+      return ok({ forks: { osDenomination: { activationHeight: 0, activated: state.forkActivated }, signatureDomain: { activated: false } } });
     case "getAddressInfo":
       return ok({ balance: state.balance });
     case "getAddressNonce":

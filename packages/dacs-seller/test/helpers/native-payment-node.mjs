@@ -4,6 +4,7 @@
 import * as core from '@kynesyslabs/dacs';
 import { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../../src/dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../src/dacs/wallet-transactions.mjs';
+import { nativePaymentContent, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { INACTIVE_FORK_NETWORK_INFO } from './network-info.mjs';
 
 const BLOCK_SPACING_S = 2;
@@ -25,7 +26,7 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
  * after that. `everyBlock` returns the function that stops the blocks; `included(hash)` resolves once a transaction that reached the node
  * is in a block and `committed(hash)` once its result is committed.
  */
-export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } = {}) {
+export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = null } = {}) {
   const chain = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
   const blocks = [{ number: 0, status: 'confirmed', hash: chain, content: { timestamp: 0, ordered_transactions: [] }, validation_data: { simulated: true, chainIdentity: chain } }];
   const transactions = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), applied = [];
@@ -84,7 +85,7 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
     switch (message) {
       case 'getBlockByNumber': return clone(blocks[data.blockNumber] ?? null);
       case 'getAddressNonce': return accountNonces.get(data.address) ?? 0;
-      case 'getNetworkInfo': return clone(INACTIVE_FORK_NETWORK_INFO);
+      case 'getNetworkInfo': return clone(script.networkInfo ?? INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': {
         const hash = String(data.hash).toLowerCase(), found = transactionRecord(message, hash);
         if (!found) return waitingFor(hash) ? { state: 'pending', checkedThroughBlock: blocks.length - 1 } : { state: 'not-found' };
@@ -140,8 +141,9 @@ export function scriptedDemosNode(now, { onApply = () => {}, stampedAt = null } 
   const pay = ({ from, to, amountOs }) => {
     const nonce = (nonces.get(from) ?? 0) + 1;
     nonces.set(from, nonce);
-    const content = { type: 'native', from, from_ed25519_address: from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: now() };
-    const transfer = { hash: core.sha256Hex(JSON.stringify(content)), content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' } };
+    if (buyer.address !== from) throw new Error('the transfer requires the test buyer');
+    const content = nativePaymentContent({ from, to, amount: amountOs, nonce, timestamp: now() });
+    const transfer = signedTransaction(content, buyer.signWallet);
     include(transfer, () => { accountNonces.set(from, nonce); });
     return transfer.hash;
   };

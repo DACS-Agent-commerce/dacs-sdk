@@ -6,8 +6,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+const { assertUnsigned, expiryWorld, SESSION_MS } = await import('./helpers/payment-expiry-world.mjs');
 const { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck, recordPaymentToCheck, removePaymentsToCheck } = await import('../src/dacs/payments-to-check.mjs');
 const { DURABLE_SYNC, replaceFile } = await import('../src/devnet-demo/durable-file.mjs');
 
@@ -104,10 +106,19 @@ const stderrLines = (t) => {
   return lines;
 };
 
+// The buyer signs the number in both amount fields. Serve the edit with the empty hash it had at signing.
+function numericPayment(w, p, amount) {
+  const txHash = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: amount });
+  w.node.script.transferRead = (hash, record) => {
+    if (hash === txHash) for (const edit of record.content.gcr_edits) if (edit.txhash === hash) edit.txhash = '';
+    return record;
+  };
+  return txHash;
+}
+
 for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
   test(`a payment whose send gives a number that names the price in ${unit} settles nothing and is recorded until the same transfer reads with a readable amount`, async (t) => {
-    const w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = p.pay();
-    showAmounts(w, amount, amount);
+    const w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = numericPayment(w, p, amount);
     isUnknown(await p.send(txHash, { lapse: false }));
     nothingDone(w, p);
     const [kept] = recordsIn(directoryOf(w));
@@ -118,8 +129,7 @@ for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
     await w.restart();
     assert.deepEqual(recordsIn(directoryOf(w)), [kept], 'a restart keeps the record');
 
-    showAmounts(w, p.amountOs, p.amountOs);
-    const settled = await p.send(txHash);
+    const settled = await p.send(p.pay());
     assert.deepEqual([settled.status, settled.body.status], [200, 'payment-evidenced'], settled.text);
     assert.deepEqual(settlementRows(w), [{ job: p.jobId }]);
     assert.equal(w.evidenceCreates(p), 1);
@@ -153,9 +163,8 @@ test('a read of the transfer that fails is answered with its own reason and is n
 });
 
 test('a record that cannot be saved is reported and changes neither the answer nor the later settlement', async (t) => {
-  const lines = stderrLines(t), w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = p.pay();
+  const lines = stderrLines(t), w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = numericPayment(w, p, 2);
   writeFileSync(directoryOf(w), 'TEST not a directory');
-  showAmounts(w, 2, 2);
   isUnknown(await p.send(txHash, { lapse: false }));
   nothingDone(w, p);
   assert.deepEqual(lines, [`seller-payments: ${JSON.stringify({ code: 'seller_payment_record_failed', jobId: p.jobId, fsCode: 'ENOTDIR' })}\n`]);
@@ -166,8 +175,7 @@ test('a record that cannot be saved is reported and changes neither the answer n
   const path = join(directoryOf(w), readdirSync(directoryOf(w))[0]);
   rmSync(path);
   mkdirSync(path);
-  showAmounts(w, p.amountOs, p.amountOs);
-  assert.equal((await p.send(txHash)).body.status, 'payment-evidenced');
+  assert.equal((await p.send(p.pay())).body.status, 'payment-evidenced');
   assert.equal(w.evidenceCreates(p), 1);
   assert.equal(lines.length, 2);
   assert.match(lines[1], /"code":"seller_payment_record_failed"/);
@@ -184,4 +192,78 @@ test('a record left beside a saved checkpoint, as a stop before its removal leav
   assert.equal((await p.send(txHash)).body.status, 'payment-evidenced');
   assert.deepEqual(recordsIn(directoryOf(w)), []);
   assert.equal(w.evidenceCreates(p), 1);
+});
+
+test('a hash-only payment included at activation stays on the review list across a restart', async t => {
+  const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();
+  const activationHeight = w.node.inclusion(txHash).blockNumber;
+  w.node.script.networkInfo = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } };
+  const code = 'demos-hash-only-signature';
+  for (const lapse of [false, true]) {
+    const answer = await p.send(txHash, { lapse });
+    assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'indeterminate', code]);
+    nothingDone(w, p);
+    const [{ record }] = recordsIn(directoryOf(w));
+    assert.deepEqual([record.jobId, record.payments.map(row => [row.txHash, row.code])], [p.jobId, [[txHash, code]]]);
+    if (!lapse) {
+      await w.restart();
+      assert.deepEqual(recordsIn(directoryOf(w)).map(row => row.record), [record]);
+    }
+  }
+});
+
+function expireForReview(w) {
+  const activationHeight = w.native.node.inclusion(w.body.txHash).blockNumber;
+  w.native.node.script.networkInfo = { chainId: 7, forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } } };
+  w.advance(SESSION_MS);
+}
+
+test('a late hash-only read that times out records no payment', async t => {
+  let checked = false;
+  const w = await expiryWorld(t, { onAgent(agent) {
+    const submit = agent.submitLatePayment;
+    agent.submitLatePayment = input => submit({ ...input, claimable: () => { checked = true; return false; } });
+  } });
+  expireForReview(w);
+  const before = w.effects();
+  const answer = await w.pay('timed-out');
+  assert.equal(checked, true);
+  assertUnsigned(answer, 408, 'seller_session_capability_expired', answer.text);
+  assert.deepEqual(w.effects(), before);
+  assert.deepEqual(recordsIn(directoryOf(w.native)), []);
+});
+
+test('a late hash-only report of another order’s settlement leaves both orders unchanged', async t => {
+  const w = await expiryWorld(t), other = await w.session();
+  for (const route of [DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments]) {
+    const sent = await w.command(other, { route, requestId: `TEST-other-${route.split('/').pop()}`, payload: await w.payload(other, route) });
+    assert.equal(sent.status, 200, sent.text);
+  }
+  const paid = await w.pay('first');
+  assert.equal(paid.status, 200, paid.text);
+  assert.deepEqual(settlementRows(w.native), [{ job: w.s.jobId }]);
+  expireForReview(w);
+  const before = w.effects();
+  const answer = await w.command(other, { route: DACS_SELLER_HTTP_PATHS.payments, requestId: 'TEST-other-payment', payload: { ...w.body, jobId: other.jobId } });
+  assertUnsigned(answer, 408, 'seller_session_capability_expired', answer.text);
+  assert.deepEqual(settlementRows(w.native), [{ job: w.s.jobId }]);
+  assert.deepEqual(w.effects(), before);
+  assert.deepEqual(recordsIn(directoryOf(w.native)), []);
+});
+
+test('an expired capability leaves a hash-only report unsigned and on the order’s review list', async t => {
+  const w = await expiryWorld(t), held = w.holdObservation();
+  let observed = false;
+  held.reached.then(() => { observed = true; });
+  held.release();
+  expireForReview(w);
+  assert.ok(w.native.clock() >= w.s.delegation.payload.expiresAt);
+  const before = [w.effects(), w.counts.delegatedSignatures, w.counts.journalRows, w.native.counts.responseSignatures];
+  const answer = await w.pay('review');
+  assertUnsigned(answer, 503, 'operation_uncertain', answer.text);
+  assert.equal(observed, true);
+  assert.deepEqual([w.effects(), w.counts.delegatedSignatures, w.counts.journalRows, w.native.counts.responseSignatures], before);
+  assert.deepEqual(settlementRows(w.native), []);
+  const [{ record }] = recordsIn(directoryOf(w.native));
+  assert.deepEqual([record.jobId, record.payments.map(row => [row.txHash, row.code])], [w.s.jobId, [[w.body.txHash, 'demos-hash-only-signature']]]);
 });

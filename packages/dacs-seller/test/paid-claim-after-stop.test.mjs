@@ -181,11 +181,9 @@ test('KILL at the signed answer to a commitment suspends that answer, and it sta
 });
 
 test('KILL at the signed answer to a claim whose payment is rejected refuses it only while KILL is present', TEST, async (t) => {
-  const world = await nativePaymentWorld(t), job = await world.purchase(), txHash = job.pay(), kill = join(world.dataDirectory, 'KILL');
-  // The node reports the buyer's transfer with another amount, so it pays nothing for the order.
+  const world = await nativePaymentWorld(t), job = await world.purchase(), kill = join(world.dataDirectory, 'KILL');
   const { script } = world.node;
-  script.transferRead = (hash, record) => (hash !== txHash ? record
-    : { ...record, content: { ...record.content, amount: '1', data: ['native', { nativeOperation: 'send', args: [record.content.to, '1'] }] } });
+  const txHash = world.node.pay({ from: world.buyerKey.address, to: job.payout.payeeAddress, amountOs: '1' });
   const first = await job.claimOnWire(txHash);
   assert.deepEqual([first.status, first.body?.status], [200, 'rejected'], brief(first));
   // KILL appears as the claim reads the transfer: the answer is all it still has to sign.

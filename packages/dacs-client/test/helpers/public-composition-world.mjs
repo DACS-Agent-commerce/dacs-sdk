@@ -90,7 +90,7 @@ export async function compositionWorld(t, { publicEndpoint = SELLER_ENDPOINT, re
     participants: scope.participants.map((claim) => ({ claim, profile: binding.profile, modules: TESTNET_PROFILE_TP1.tuple })) }) });
   const admission = { binding, currentLocal };
   const wallet = createEphemeralWallet(), seller = createEphemeralWallet();
-  const native = typeof nativeOption === 'function' ? nativeOption({ payer: wallet.address, payee: seller.address }) : nativeOption;
+  const native = typeof nativeOption === 'function' ? nativeOption({ signer: wallet, payer: wallet.address, payee: seller.address }) : nativeOption;
   const db = shippedAdapters ? freshDatabase() : openDatabase(':memory:'), store = createSqlitePurchaseStore();
   t.after(() => db.close());
   // Every protocol call that reaches a seller (its discovery reads, the first seller contact) or the buyer-access seam is counted.

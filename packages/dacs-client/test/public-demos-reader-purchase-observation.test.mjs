@@ -21,20 +21,22 @@ test('observeTransfer returns the same included transfer unchanged', async () =>
   assert.equal(Object.hasOwn(result, 'sourceDisposition'), false);
 });
 
+const inconsistent = paymentBody({ destination: WALLET });
 // Each node answer and the observation status it gives.
 for (const [status, answers, detail = ''] of [
   ['failed', paymentAnswers({ state: 'failed' })],
   ['pending', paymentAnswers({ state: 'pending' })],
   ['not-found', paymentAnswers({ state: 'not-found' })],
-  ['invalid', paymentAnswers({ body: { ...paymentBody(), content: { ...paymentBody().content, to: WALLET } } })],
+  ['invalid', paymentAnswers({ body: inconsistent })],
   ['unavailable', paymentAnswers({ state: 'TEST-unsupported' })],
   ['unavailable', paymentAnswers({ body: { ...paymentBody(), hash: '2'.repeat(64) } }), ' for another transaction'],
 ]) {
   test(`observePurchaseTransfer passes a ${status} observation${detail} through unchanged`, async () => {
     const node = fakeNode({ answer: answers }), reader = node.reader();
-    const expected = await reader.observeTransfer(HASH);
+    const hash = status === 'invalid' ? inconsistent.hash : HASH;
+    const expected = await reader.observeTransfer(hash);
     assert.equal(expected.status, status);
-    assert.deepEqual(await reader.observePurchaseTransfer(HASH), expected);
+    assert.deepEqual(await reader.observePurchaseTransfer(hash), expected);
   });
 }
 
