@@ -174,13 +174,22 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     signal.throwIfAborted();
   }
 
+  function checkStop() {
+    if (approval.stopped() !== false) throw Object.assign(new Error('writes are stopped'), { code: 'writes_stopped' });
+  }
+
+  // The run's own stop comes first; anything but an array is passed on unchanged, so the pass refuses it.
+  function withStop(checks = []) {
+    return Array.isArray(checks) ? [checkStop, ...checks] : checks;
+  }
+
   async function sendInPass(view, request, permit, feeCeilingOs) {
     const fenced = await paidStep(() => owner.acquireConnectionFence());
     if (fenced.refused) return fenced.refused;
     const fence = fenced.value;
     try {
       const pass = await paidStep(() => session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
-        finalStop: approval.stopped, synchronousChecks: approval.synchronousChecks === undefined ? [] : approval.synchronousChecks, feeCeilingOs, context: passContext() }));
+        finalStop: approval.stopped, synchronousChecks: withStop(approval.synchronousChecks), feeCeilingOs, context: passContext() }));
       if (pass.refused) return pass.refused;
       return await session.runInEffectPass(pass.value, () => view.request(request, { paidApproval: permit }));
     } finally {

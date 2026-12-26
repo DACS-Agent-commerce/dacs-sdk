@@ -10,7 +10,7 @@ import { installedConsumers, ownPreloads } from "./child-launchers.mjs";
 import { HARNESS_RUN_TIMEOUT_MS } from "./deadline.mjs";
 import { readPublished, RUN_KINDS, unmarkedFiles } from "./published-records.mjs";
 import { alive } from "./records.mjs";
-import { runDeadlineProbe } from "./run.mjs";
+import { endRemaining, runDeadlineProbe } from "./run.mjs";
 
 const entry = fileURLToPath(import.meta.url), STALL_WAIT_MS = 45_000, WATCHDOG_MS = 30_000, QUIET_MS = 500, POLL_MS = 100;
 const COMMANDS = Object.freeze({ "before-deadline": HARNESS_RUN_TIMEOUT_MS - 1, "reach-deadline": HARNESS_RUN_TIMEOUT_MS });
@@ -58,6 +58,12 @@ export async function probeWholeRunDeadline({ stop = true } = {}) {
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL");
       await exited;
+      // A runner without its stop can have started its second test file before it was killed. That file still writes its result, and is
+      // registered like every process of the run. A process that stays keeps the folders and fails the probe.
+      if (started && existsSync(started.control)) await endRemaining(started.control);
+      const until = Date.now() + WATCHDOG_MS / 3, left = () => (stalled?.pids ?? []).filter(alive);
+      while (left().length > 0 && Date.now() < until) await sleep(POLL_MS);
+      assert.deepEqual(left(), [], "processes of the probe are still running after SIGKILL");
       for (const path of started ? [started.scratch, started.evidence] : []) rmSync(path, { recursive: true, force: true });
     }
   };

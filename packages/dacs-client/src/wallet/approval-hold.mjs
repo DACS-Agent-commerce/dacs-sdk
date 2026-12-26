@@ -2,10 +2,23 @@
 // writes nothing: the signer reservation keeps the durable approval request and id. Its states are `held` -> `taken` -> `ended`,
 // or `held` -> `ended`, kept in a module WeakMap, so a copied object is not a hold.
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { OperationError } from '../client-errors.mjs';
 import { createHostStop } from '../host-stop.mjs';
+
+/** The buyer's text of a refusal by the purchase approval. */
+export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 
 const holds = new WeakMap();
 const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
+
+/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
+export function approvalDate(value) {
+  const ms = Date.parse(value);
+  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) {
+    throw new OperationError('approval_unreadable', NOT_AUTHORIZED, undefined, { cause: value });
+  }
+  return ms;
+}
 
 /**
  * Reads `stopped()` once, synchronously. Returns when it answers false. Throws OperationError `writes_stopped` when it answers
@@ -14,6 +27,20 @@ const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
  */
 export function assertNotStoppedNow(stopped) {
   createHostStop(() => stopped()).assert();
+}
+
+// The purchase steps ask for each signature in one status only: submitAgreement for the CREATE, nativePaymentLane for the payment.
+const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
+const PURCHASE_STATUSES = new Set([CREATE_STATUS, PAYMENT_STATUS, 'agreement_rejected', 'awaiting_approval', 'approved', 'broadcast_reported', 'payment_uncertain',
+  'settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'superseded', 'cancelled']);
+
+/**
+ * Returns only when a purchase saved in `status` permits the signature: its payment when `payment` is true, else its Agreement CREATE.
+ * Throws OperationError approval_scope_changed for another purchase status and approval_unreadable for a missing or unknown one.
+ */
+export function assertSigningStatus(status, payment) {
+  if (status === (payment ? PAYMENT_STATUS : CREATE_STATUS)) return;
+  throw new OperationError(PURCHASE_STATUSES.has(status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
 }
 
 // The ledger's revocation count, or null when it throws or answers anything but a non-negative safe integer.
