@@ -327,6 +327,8 @@ What the fixture run does not show:
   signatures of one wallet, each write within the fee ceiling. `manual` prints every request and accepts it only when the operator
   types its `requestSha256`. In policy mode nobody reviews the purchase ID. The producer compares the result's `jobId`
   with the ID in the automatically accepted Agreement creation request.
+- If an Agreement creation was approved but never sent, qualification needs a new purchase. A second approval
+  for the same `jobId` is refused because the records cannot distinguish an unused approval from two creations.
 - Keep `<evidence>/approvals/<run-id>/decision-1.json` and all following numbered decisions for each run, together
   with the records under `<evidence>/runs/<run-id>/`. The producer reads the canonical files in sequence, up to 24
   decisions per run. Use the same evidence directory and purchase store throughout a retry.
