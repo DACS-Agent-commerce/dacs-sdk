@@ -534,7 +534,7 @@ function sbomProblem(entry, bytes, record) {
   return undefined;
 }
 
-function resultCodes(manifest) {
+function resultCodes(manifest, source, causes) {
   const codes = [];
   for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
     const found = manifest.results.filter(({ record }) => record.kind === kind);
@@ -542,6 +542,16 @@ function resultCodes(manifest) {
     const [{ record }] = found, plugin = PLUGINS.find((name) => kind === `plugin-regression:${name}`);
     if (record.status !== "passed") codes.push("qualification_result_failed");
     if (record.authority !== "production") codes.push("qualification_result_fixture");
+    if (kind === "two-process-run" && record.status === "passed") {
+      for (const [field, name] of [["seller", "seller"], ["sellerOrigin", "seller_origin"], ["driverSha256", "driver_sha256"]]) {
+        const missing = !Object.hasOwn(source, field) || !source[field];
+        if (!missing && record[field] === source[field]) continue;
+        const code = `qualification_${name}_${missing ? "missing" : "mismatch"}`;
+        codes.push(code);
+        causes[code] = new QualificationManifestError(code, missing ? `checkout lacks ${field}` : `two-process-run ${field} differs from the checkout`,
+          { detail: { path: field } });
+      }
+    }
     if (plugin !== undefined && !Object.hasOwn(record.bindings.graphs, `plugin:${plugin}`)) codes.push("qualification_result_binding_mismatch");
   }
   return codes;
@@ -549,7 +559,7 @@ function resultCodes(manifest) {
 
 /**
  * Decides whether the rebuilt release set is the one `manifest` (a validateQualificationManifest answer) qualified: the
- * measured `toolchain`, the checkout `source` with the independent `workflowCommit`, the strict `provenance`, the actual
+ * measured `toolchain`, the checkout `source` with `workflowCommit`, `seller`, `sellerOrigin` and `driverSha256`, the strict `provenance`, the actual
  * `archives` bytes and packed names, the `sbomFiles` bytes, one passed production result per required kind, the approved
  * chain and, only when all of those agree, one node read through `readNodeBuild` within `deadlineMs`. Resolves `{ok: true}`
  * or `{ok: false, codes, causes}`: the refusal codes once each in check order, and the underlying error of a code that has
@@ -569,7 +579,7 @@ export async function admitQualifiedRelease({ manifest, provenance, archives, sb
       causes[SBOM_CHANGED] ??= problem;
     }
   }
-  codes.push(...resultCodes(manifest));
+  codes.push(...resultCodes(manifest, source, causes));
   if (manifest.node.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity) codes.push("qualification_chain_mismatch");
   if (codes.length === 0) {
     try { await assertNodeCurrentForPublication({ manifest, readNodeBuild, deadlineMs }); } catch (error) {

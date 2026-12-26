@@ -1171,6 +1171,9 @@ async function twoProcessSetup(t, checkout = false) {
   const runs = join(options.evidence, "runs"), runDirectory = join(runs, "run-19700101T000000Z-abababab");
   const read = kind => JSON.parse(readFileSync(join(runDirectory, kind + ".json")));
   const produce = record => {
+    if (record?.kind === runKind) {
+      set.stagePurchase(bindings.sourceCommit, "run-19700101T000000Z-abababab", readFileSync(fixturePath("stand-in-child")), listing.seller, sellerOrigin, "job");
+    }
     if (record) set.writeResult(record);
     model.operations.length = 0;
     return produceQualificationManifestForTests(set, { fs: model.fs, invocationId: "check", recheckTestRun: async () => {} });

@@ -2,18 +2,21 @@
 // provenance, graph receipts, the live node record), validates the manifest with the shared validator and publishes it
 // content-addressed. The shipped entry re-checks every signed test run after validation, then refuses with
 // `production_proof_required` before any write.
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { admitRawJson, canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { readNodeQualificationRecord } from "./node-qualification-record.mjs";
-import { createEvidencePublisher, nodeEvidenceFs, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError } from "./produce-qualification-manifest.mjs";
+import { createEvidencePublisher, nodeEvidenceFs, PLUGIN_NAMES, PLUGIN_PACKAGE_MAX_BYTES, QualificationEvidenceError, RESULT_RECORD_MAX_BYTES } from "./produce-qualification-manifest.mjs";
 import {
   admittedArchivesOf, CONSUME_RECEIPT_LOCK_MAX_BYTES, dependencyGraphIdentity, QUALIFICATION_GRAPH_NAMES, QUALIFICATION_MANIFEST_MAX_BYTES,
   QUALIFICATION_MANIFEST_SCHEMA, QualificationManifestError, validateQualificationManifest,
 } from "./qualification-manifest.mjs";
+import { APPROVAL_DECISION_LIMIT } from "./qualification-approval-source.mjs";
 import { recheckObservedTestRun } from "./qualification-observation.mjs";
-import { readNoFollowEvidence, readResultRecords } from "./qualification-result-records.mjs";
+import { parseResultRecord, readNoFollowEvidence, readResultRecords } from "./qualification-result-records.mjs";
 import { recheckTestRunRecord } from "./qualification-test-run-files.mjs";
 import { packages } from "./release-checks.mjs";
+import { validatePolicy } from "./release-policy-rules.mjs";
 
 const PROVENANCE_MAX_BYTES = 8 * 1024 * 1024;
 const POLICY_NAMES = packages.map(({ name }) => name);
@@ -165,6 +168,116 @@ function admitResults(results, expected) {
   for (const check of RESULT_CHECKS) for (const result of results) check(result, expected);
 }
 
+function frozenBlob(fs, commit, path) {
+  if (fs !== nodeEvidenceFs) return fs.readBlob(commit, path);
+  return execFileSync("git", ["--no-replace-objects", "cat-file", "blob", `${commit}:${path}`],
+    { cwd: import.meta.dirname, timeout: 30_000, maxBuffer: PROVENANCE_MAX_BYTES, stdio: ["ignore", "pipe", "ignore"] });
+}
+
+const mismatch = (field, cause) => refusal("result_binding_mismatch", `two-process-run ${field} does not match the reviewed checkout or purchase evidence`, cause);
+
+function checkCheckout(record, commit, fs) {
+  let policy, driverSha256;
+  try {
+    policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frozenBlob(fs, commit, "scripts/release-policy.json")));
+    validatePolicy(policy);
+  } catch (cause) { throw refusal("policy_invalid", `release policy refused: ${cause.message}`, cause); }
+  const fields = ["seller", "sellerOrigin"];
+  const missing = fields.filter(field => !Object.hasOwn(policy, field));
+  if (missing.length) throw refusal("result_binding_mismatch", `release policy lacks ${missing.join(", ")}`);
+  for (const field of fields) if (record[field] !== policy[field]) throw mismatch(field);
+  try { driverSha256 = sha256Hex(frozenBlob(fs, commit, "scripts/qualification-client-driver.mjs")); }
+  catch (cause) { throw mismatch("driverSha256", cause); }
+  if (record.driverSha256 !== driverSha256) throw mismatch("driverSha256");
+}
+
+const PAID_RUN = "two-process-paid-fee-unreadable";
+const PAID_WRITES = ["paid-write-agreement-create", "paid-write-payment"];
+const runStamp = id => /^run-(\d{8}T\d{6}Z)-[a-f0-9]{8}$/.exec(id)?.[1];
+const MAX_RUNS = 256;
+const DECISION_BYTES = 262_656;
+
+async function directoryExists(fs, path) {
+  let stat;
+  try { stat = await fs.lstat(path); }
+  catch (error) { if (error.code === "ENOENT") return false; throw error; }
+  if (!stat.isDirectory()) throw mismatch("jobId");
+  return true;
+}
+
+function paidHashes(record) {
+  return PAID_WRITES.map(name => {
+    const matches = record.evidence.filter(item => item.name === name);
+    if (matches.length !== 1 || !matches[0].sha256) throw mismatch("jobId");
+    return matches[0].sha256;
+  });
+}
+
+// A separate readback has no approvals. Both transaction digests and all frozen bindings identify its paid run.
+async function paidRunId(fs, evidenceDirectory, runId, record) {
+  const runs = join(evidenceDirectory, "runs"), hashes = paidHashes(record);
+  const stamp = runStamp(runId);
+  if (!stamp || !await directoryExists(fs, runs)) throw mismatch("jobId");
+  const names = await fs.readdir(runs, MAX_RUNS);
+  if (names.length > MAX_RUNS) throw mismatch("jobId");
+  let found;
+  for (const name of names) {
+    const earlier = runStamp(name);
+    if (!earlier || earlier >= stamp) continue;
+    const directory = join(runs, name);
+    if (!await directoryExists(fs, directory)) throw mismatch("jobId");
+    const path = join(directory, PAID_RUN + ".json");
+    try { await fs.lstat(path); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    const { record: previous } = parseResultRecord(await readNoFollowEvidence(fs, path, RESULT_RECORD_MAX_BYTES));
+    if (previous.kind !== PAID_RUN || previous.id !== PAID_RUN + ":" + name || previous.authority !== "production" ||
+        previous.status !== "paid-fee-unreadable" || canonicalize(previous.bindings) !== canonicalize(record.bindings) ||
+        !sameList(paidHashes(previous), hashes)) continue;
+    if (found) throw mismatch("jobId");
+    found = name;
+  }
+  if (!found) throw mismatch("jobId");
+  return found;
+}
+
+async function approvedJob(fs, evidenceDirectory, record) {
+  const runId = /^two-process-run:([a-zA-Z0-9-]{1,64})$/.exec(record.id)?.[1];
+  const root = join(evidenceDirectory, "approvals");
+  if (!runId || !await directoryExists(fs, root)) throw mismatch("jobId");
+  let directory = join(root, runId);
+  if (!await directoryExists(fs, directory)) {
+    directory = join(root, await paidRunId(fs, evidenceDirectory, runId, record));
+    if (!await directoryExists(fs, directory)) throw mismatch("jobId");
+  }
+  const names = await fs.readdir(directory, APPROVAL_DECISION_LIMIT);
+  if (names.length > APPROVAL_DECISION_LIMIT) throw mismatch("jobId");
+  let jobId;
+  for (let seq = 1; seq <= names.length; seq++) {
+    const path = join(directory, `decision-${seq}.json`);
+    const bytes = await readNoFollowEvidence(fs, path, DECISION_BYTES);
+    const entry = admitRawJson(bytes, { maxBytes: DECISION_BYTES });
+    if (entry.seq !== seq || !bytes.equals(Buffer.from(canonicalize(entry)))) throw mismatch("jobId");
+    if (entry.kind !== "agreement-create" || entry.decision !== "accept") continue;
+    const { request } = entry, content = request?.content;
+    if (jobId !== undefined || entry.reason !== null || request?.method !== "sendTransaction" ||
+        content?.action !== "immutable DACS storage anchor CREATE" || content.artifactKind !== "Agreement" ||
+        !isText(content.jobId) || entry.requestSha256 !== sha256Hex(canonicalize(request))) throw mismatch("jobId");
+    jobId = content.jobId;
+  }
+  return jobId;
+}
+
+async function checkRun(record, commit, evidenceDirectory, fs) {
+  checkCheckout(record, commit, fs);
+  let jobId;
+  try { jobId = await approvedJob(fs, evidenceDirectory, record); }
+  catch (cause) {
+    if (cause.code === "result_binding_mismatch") throw cause;
+    throw mismatch("jobId", cause);
+  }
+  if (jobId !== record.jobId) throw mismatch("jobId");
+}
+
 const byRecordId = (one, other) => (one.record.id < other.record.id ? -1 : one.record.id > other.record.id ? 1 : 0);
 
 // Steps that read and check, and write nothing: returns the validated manifest and its canonical bytes.
@@ -181,7 +294,10 @@ async function admittedManifest(inputs, fs) {
     dependencyGraphs: graphs, pluginRevisions: identities.pluginRevisions, node: identities.node,
     results: results.map(({ record, contentSha256 }) => ({ record, contentSha256 })).sort(byRecordId),
   }), "utf8");
-  return { manifest: validateQualificationManifest(bytes), bytes };
+  const manifest = validateQualificationManifest(bytes);
+  const { record } = results.find(result => result.kind === "two-process-run");
+  await checkRun(record, identities.source.commit, evidenceDirectory, fs);
+  return { manifest, bytes };
 }
 
 // Admits the manifest and re-checks every test-run result of it, all through `fs`. Reads only.

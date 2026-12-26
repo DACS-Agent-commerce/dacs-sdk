@@ -3,7 +3,7 @@
 // claiming all nine graph identities as the producer computes them. It is written into the evidence file-system model or a
 // real directory. The suite and report builders make the bytes of a one-file test run for the retained test-run files.
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import { QUALIFIED_NODE_BUILDS } from "../../../packages/dacs-seller/src/devnet-demo/deployment-qualification.mjs";
@@ -86,7 +86,21 @@ export async function frozenSet({ model, root = "/work" } = {}) {
   const writeResult = (record) => writeFile(join(evidenceDirectory, "results", resultFileName(record.kind)), canonicalBytes(record));
   const records = Object.fromEntries(REQUIRED_QUALIFICATION_RESULTS.map((kind) => [kind, resultRecord(kind, structuredClone(bindings))]));
   Object.values(records).forEach(writeResult);
-  return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile };
+  function stagePurchase(commit, runId, driver, seller, sellerOrigin, jobId) {
+    const policy = JSON.parse(readFileSync(new URL("../../../scripts/release-policy.json", import.meta.url)));
+    const files = { "scripts/qualification-client-driver.mjs": driver, "scripts/release-policy.json": canonicalBytes({ ...policy, seller, sellerOrigin }) };
+    model.fs.readBlob = (revision, path) => {
+      if (revision !== commit || !Object.hasOwn(files, path)) throw new Error("unknown checkout file");
+      return files[path];
+    };
+    const request = { method: "sendTransaction", address: "buyer", purpose: "agreement", content: {
+      action: "immutable DACS storage anchor CREATE", artifactKind: "Agreement", jobId, feeCeilingOs: "1",
+    } };
+    writeFile(join(evidenceDirectory, "approvals", runId, "decision-1.json"), canonicalBytes({ seq: 1, at: 1, mode: "policy", decision: "accept",
+      reason: null, kind: "agreement-create", requestSha256: digest("sha256", canonicalBytes(request)), request }));
+  }
+  if (model) stagePurchase(bindings.sourceCommit, "run-1", Buffer.from("driver"), "seller-id", "https://seller.test", "job-1");
+  return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile, stagePurchase };
 }
 
 /** The one required check of the suites `testRunSuite` describes. */
