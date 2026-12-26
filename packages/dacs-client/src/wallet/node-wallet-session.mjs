@@ -667,7 +667,7 @@ const composeBuyerWithRequiredPass = options => composeStages(options, true);
  * The opener checks options, runtime and the synchronous stop before reading the keystore and closes a mismatched account.
  * With `deliverySource`, the shared delivery transport uses the admitted source policies and returns `deliveryAuthority`.
  * Every transaction signature and execute body needs a pass. A paid write needs its own view's one-use permit from
- * `preparePaidWrite` and `authorizePaidWrite`. Before signing, the buyer checks its stop and the purchase times synchronously.
+ * `preparePaidWrite` and `authorizePaidWrite`. Before signing, the buyer synchronously checks its stop and the purchase times of the purchase it finds.
  */
 export const openKeystoreWalletSession = createKeystoreWalletOpener({ compose: composeBuyerWithRequiredPass });
 
