@@ -72,7 +72,7 @@ function shop(stopAt = 0, sent = false) {
         case 'getAddressNonce': return json(ok(node.number));
         case 'getLastBlockNumber': return json(ok(node.head));
         case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
-          ...(node.otherParentAt === data.blockNumber ? { parent_hash: sha256Hex('other') } : {}), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
+          content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
         case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
         case 'getTransactionStatus':
           assert.equal(data.hash, hash);

@@ -1264,6 +1264,8 @@ must send the public `Host`, or it is answered 421.
   other publication waits for a manual `APPROVE`. In a payment claim the ask
   ends before the claim's attempt does, and the buyer's next claim asks again.
   A fresh CREATE needs a decision less than one hour old when it is signed.
+  An open approval of a payment-evidence write is the exception and has no such
+  limit.
   The hour starts at the answer and includes time spent waiting for locks.
   An expired approval is recorded as `approval-expired`. A retry needs a fresh
   decision and a commitment must still have more than 60 seconds left.
@@ -2382,7 +2384,7 @@ the Listing unpublished. Run the seller to reconcile the write, then retry publi
 
 A commitment given to the node only for confirmation follows the approval proof above until the seller
 records a close. At the cutoff the host closes the retained signed commitment under the wallet lock,
-including when a broadcast may have reached the node. It checks at startup and during admission sweeps.
+including when a broadcast may have reached the node. The timed sweep makes this check.
 The wallet section of seller status gives the hold reason and the required and observed blocks when known.
 
 The seller saves the close mark once the send has settled, then records a confirmed block at or

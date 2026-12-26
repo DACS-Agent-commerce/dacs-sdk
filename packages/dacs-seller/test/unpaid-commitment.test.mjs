@@ -90,7 +90,7 @@ async function shop(t) {
       if (number === 1) transactions.push(...r.node.applied.keys());
       return response({ number, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
         content: { timestamp: Math.floor((number === 1 ? r.node.blockAt : fixture.markTime) / 1000),
-          previousHash: pins.chainIdentity, ordered_transactions: transactions } });
+          previousHash: number === 1 ? pins.chainIdentity : 'b'.repeat(64), ordered_transactions: transactions } });
     }
     return undefined;
   });

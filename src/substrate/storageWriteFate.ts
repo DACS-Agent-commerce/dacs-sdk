@@ -481,9 +481,9 @@ export async function proveNeverExecuted({
         ) {
           throw unproven(`block ${numbers[index]} cannot be read`);
         }
-        if (Object.hasOwn(block, "parent_hash")) {
+        if (Object.hasOwn(block.content, "previousHash")) {
           const parent = index === 0 ? saved : blocks[index - 1];
-          if (!isRecord(parent) || typeof parent.hash !== "string" || !HEX64.test(parent.hash) || block.parent_hash !== parent.hash) {
+          if (!isRecord(parent) || typeof parent.hash !== "string" || !HEX64.test(parent.hash) || block.content.previousHash !== parent.hash) {
             throw unproven(`block ${numbers[index]} does not follow its predecessor`);
           }
         }

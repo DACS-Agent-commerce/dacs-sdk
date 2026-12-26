@@ -157,7 +157,7 @@ const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `$
 async function closingBlockAt(reads, head, { parent, deadline } = {}) {
   const block = await reads.node('getBlockByNumber', { blockNumber: head });
   if (block?.number !== head || block.status !== 'confirmed' || !BLOCK_HASH.test(block.hash)) throw unproven(`block ${head} cannot be read as confirmed`);
-  if (parent && Object.hasOwn(block, 'parent_hash') && block.parent_hash !== parent.hash) throw unproven('the successor does not follow the closing block');
+  if (parent && Object.hasOwn(block.content ?? {}, 'previousHash') && block.content.previousHash !== parent.hash) throw unproven('the successor does not follow the closing block');
   if (deadline === undefined) return { number: head, hash: block.hash };
   const stamp = block.content?.timestamp, time = stamp < 100_000_000_000 ? stamp * 1000 : stamp;
   if (!Array.isArray(block.content?.ordered_transactions) || !Number.isSafeInteger(stamp) || time < deadline) throw unproven('the deadline is not final');

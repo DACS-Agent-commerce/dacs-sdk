@@ -34,6 +34,8 @@ import { LISTING_HISTORY_SCAN_LIMIT, listingRefusal, publishListingStage, readLi
 import { assertRetainedKitSignaturesReusable, readRetainedListingPins, sellerNodeConnection } from './seller-composition.mjs';
 import { resolveServiceReportSize } from './service-producer.mjs';
 
+// The exit status of a run that has printed its own refusal.
+const EXIT_REFUSED = 1;
 const PUBLISHED_STAGE = 5;
 // A new Listing's validity starts this long before its presentation and lasts NEW_LISTING_VALIDITY_MS.
 const NOT_BEFORE_LEAD_MS = 60_000;
@@ -357,7 +359,7 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     const pending = error?.cause?.cause?.pendingCommitment;
     if (error?.code === 'listing_publication_unresolved' && /^[a-f0-9]{64}$/.test(pending)) {
       stdout.write(`Listing publication pending. The wallet awaits readback of commitment ${pending}. Run the seller to reconcile it, then retry publication.\n`);
-      return;
+      return EXIT_REFUSED;
     }
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
       stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
