@@ -33,7 +33,7 @@ pre-payment write, except where the approved testnet's Listing admission applies
 | Known request/effect, including uncertain work | Cached answer or readback only; an unfinished context step is recovered from the retained request: retained Vet records are read back, only the missing ones are written, under the original hold and start, and work that cannot be proven stays uncertain | Retries confer no new start authority; unknown issuance stays counted | d5-limits-before-effects.test.mjs B4; d5-admission.test.mjs A4, A8; d5-limits-before-effects.test.mjs B14; d5-limits-before-effects.test.mjs B20; d5-recovery.test.mjs R2 (real provider/SDK, separate processes; host harness pending D12) |
 | Fresh context at the per-buyer or global hourly start limit, or at the context record limit | Refused after required nonce consumption, before a hold, decision-log line, new effect or provider call | Bound unpaid traffic before effects | context-start-limits-wire.test.mjs (each start limit fails the challenge with its own code and makes no hold, row, journal file or Vet write); context-admission-transaction.test.mjs ("context capacity refuses admission without an owner or partial work"); d5-challenge-retention.test.mjs T2, T23 |
 | Fresh context or challenge for a terminal seller session, including a different buyer, after cleanup and restart | Refused with context_session_terminal before mutation or a provider call | Terminal state is authoritative by job and survives transport cleanup | d5-challenge-retention.test.mjs T3; challenge-ledger.test.mjs (a finalised session refuses issuance to its buyer and to another buyer); reservation-accounting.test.mjs ("a fresh accounted proposal or context start for a terminal session is refused with nothing written") |
-| Fresh Agreement job at the retained job limit | Refused with peer_job_capacity before mutation unless retiring finished jobs first frees a slot | Unfinished work keeps its job; a retired or aborted job frees its slot | reservation-accounting.test.mjs ("a full job capacity refuses a new job and admits a retry for an existing job"); wire-signed-routes.test.mjs (with maxJobs full, fresh-job proposals are refused with the tuple count unchanged, also after restart); context-admission-transaction.test.mjs ("an aborted admission frees job and context capacity immediately and after restart") |
+| Fresh Agreement job at the retained job limit | Refused with peer_job_capacity before mutation unless retiring finished jobs first frees a slot | An ended order keeps its slot until delivery or proof that it was unpaid and can no longer be paid. An aborted admission frees its slot | reservation-accounting.test.mjs ("a full job capacity refuses a new job and admits a retry for an existing job"); wire-signed-routes.test.mjs (with maxJobs full, fresh-job proposals are refused with the tuple count unchanged, also after restart); context-admission-transaction.test.mjs ("an aborted admission frees job and context capacity immediately and after restart") |
 | A valid but non-pass Vet record | Definite refusal with decision, evaluated role and VPC-4 errorClass, initially and on recovery; admission stays counted | Authenticity does not establish a passing Vet decision | d5-vet-decisions.test.mjs VPC4 (nine decision/control cases plus the shared mapper case); d5-limits-before-effects.test.mjs B21, B31, B35 |
 | Seller-side requirement | Only the profile's explicit empty requirement is supported; request-supplied seller requirements are refused | The Listing's buyer requirements must never be substituted for the independent seller requirement | d5-vet-decisions.test.mjs VPC2; d5-limits-before-effects.test.mjs B7 |
 | Invalid identity/scope/time/authentication, including multiple claims | Refused before an effect or provider call; an issued challenge is consumed on an attempted presentation | This profile admits one authenticated Demos claim | d5-limits-before-effects.test.mjs B7–B8 |
@@ -52,13 +52,18 @@ per-buyer window. New jobs at the job limit return peer_job_capacity (503) befor
 The host's durable agent excludes a saved session from this limit only after the transport store records job
 retirement and no transport source still holds its slot. Saved sessions, payment history and retry answers remain
 available after retirement and restart. Without transport retirement proof, a saved session still counts.
+A committed order without a report can occupy a place indefinitely. A payment included before the deadline can
+still be reported after it. An operator can raise `maxJobs` to admit more orders while these places remain occupied.
 After retirement removes the active purchase tuple, a completed retry must match the operation binding retained in
 the wire journal. A held job without that completed binding still requires its purchase tuple.
 
 A job belongs to its retained buyer, seller and Listing pin even after its job row leaves. Another party gets
 peer_job_conflict (409). The reservation coordinator refuses a request for a job whose DACS-5 session is terminal with
 context_session_terminal (409) before any accounting, unless the request replays an operation that completed under its
-binding or finishes a payment the seller recorded. The first purchase also fixes its Agreement; a context step carries a scope hash and checks
+binding, finishes a recorded payment or reports a direct payment for a retained, verified commitment. The direct report
+may start a payments operation or retry one under the same binding. The wire verifies the commitment and Agreement,
+and the seller checks inclusion before the deadline and accepts only one payment. The first purchase fixes its Agreement.
+A context step carries a scope hash and checks
 only the parties and pin. A closed owner refuses fresh work with context_job_closed (409). A definite no-effect end
 releases the provisional Agreement only when no effect, slot, transaction or context admission retains the job. The
 owner remains open for that buyer's corrected proposal. Retrying the refused proposal with its original nonce
@@ -80,10 +85,12 @@ transaction and payer is answered payment_in_progress (200) at that point, charg
 reads too. Completed and uncertain effects keep their bindings. Empty job bindings can be reclaimed on a successful
 reservation at capacity; owners remain. Reconciliation can make retained work eligible for retirement. Deleting the journal is not a
 supported recovery procedure. Accounted holds release their active slots through store retirement once all associated
-work is absent or terminal and its nonce and context-start retention windows have elapsed. An operation whose last
-attempt ended without a stored answer is terminal only when retainsUnfinishedWork answers false. A commitment write
-with no read-back, or on the payment route any payment the seller recorded, is work a retry must finish and keeps the
-job counted until that operation completes. A reader that throws, or a store given none, keeps it too. Retirement keeps reservation
+work is absent or terminal and its nonce and context-start retention windows have elapsed. An ended order also needs
+a completed payment answer, a verified delivery or proof that it was unpaid and can no longer be paid. A late report
+or an earlier store can leave delivery in the seller's records alone. Where the seller publishes delivery evidence,
+the receipt must be present. A pending attempt, including a commitment signature, keeps the place. An ended attempt
+with work left for a retry keeps it too. A missing order record beside an answered purchase step in either store
+leaves payment unknown. Its context admission alone is separate from the purchase steps. Retirement keeps reservation
 and hold rows, preserves ownership, and never refunds used purchase units. Completed effects and their context admission
 proofs remain available for retries after restart; retired proofs do not count as active slots.
 
