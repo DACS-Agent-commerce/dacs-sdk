@@ -1,6 +1,6 @@
 // Tests for the loopback relay, read-only tally readers, and inert
 // challenge-judging HTTP roles across both presentation directions.
-import test from 'node:test';
+import test, { describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, request as httpRequest } from 'node:http';
@@ -11,6 +11,8 @@ import Database from 'better-sqlite3';
 import { compositeVerificationAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DIRECTIONS } from '../../dist/identity/presentationContract.js';
 import { readTally, startInertRole, startRelay } from './mutual-presentations-world.mjs';
+import { registerMutualPresentations } from './mutual-presentations-cases.mjs';
+import { openLoopback } from './mutual-presentations-loopback.mjs';
 
 const BUYER_CLAIM = `did:demos:agent:${'1'.repeat(64)}`;
 const SELLER_CLAIM = `did:demos:agent:${'2'.repeat(64)}`;
@@ -620,3 +622,6 @@ test('a count that is missing is an error, not a zero', async (t) => {
   );
   assert.deepEqual({ questions: sinceTally.questions, payments: sinceTally.payments, refusedAtBuyer: sinceTally.refusedAtBuyer, refusedAtSeller: sinceTally.refusedAtSeller }, { questions: { challenge: 0, record: 0, identity: 0 }, payments: 0, refusedAtBuyer: { connection: 0, job: 0 }, refusedAtSeller: { connection: 0, job: 0 } });
 });
+
+// Installed CI supplies the candidate processes to the same ten scenarios.
+describe('loopback identity exchange', () => registerMutualPresentations(openLoopback));

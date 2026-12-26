@@ -53,7 +53,7 @@ export function registerMutualPresentations(openWorld) {
     test(title, { timeout: INSTALLED_TEST_TIMEOUT_MS }, async (t) => {
       let world, purchaseNumber = 0;
       await run(async (configure = () => {}, input = {}) => {
-        if (purchaseNumber % 6 === 0) world = await openWorld(t, { relay: true, ...options });
+        if (purchaseNumber % 5 === 0) world = await openWorld(t, { relay: true, ...options });
         const w = world, since = w.offsets(), pending = [];
         const walletLog = join(w.directory, `wallet-${++purchaseNumber}.log`);
         const next = (at, fits, act) => {
