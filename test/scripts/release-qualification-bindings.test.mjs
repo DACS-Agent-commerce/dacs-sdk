@@ -522,7 +522,7 @@ for (const [first, second, result] of [
   ["pay", "fee readback", "match"],
   ["pay", "fee readback", "different"],
 ]) {
-  test(`repeated payment approvals require matching reported digests (${first}, ${second}, ${result})`, async () => {
+  test(`repeated payment approvals are refused (${first}, ${second}, ${result})`, async () => {
     const steps = second === "finish" ? [first, second] : [first, second, "pass"];
     const { log, stage, refuse } = await history(...steps);
     if (second !== "finish") log(1, "payment");
