@@ -323,3 +323,11 @@ test('proposal guidance respects a result, a claimed CREATE, and payment evidenc
   }
   w.counts(1, 1, 0);
 });
+
+test('the direct protocol view treats an issued wallet guard as a possible payment', async t => {
+  const w = purchase(t, ['undecided']);
+  await assert.rejects(w.ask(), invalid);
+  const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+  const operation = { ...w.row(), state: { protocol: { ...w.state(), nativePaymentLaneIssued: true } } };
+  assert.match(protocolView(operation, { now: () => START }).next, /may have been sent.*do not pay again/i);
+});

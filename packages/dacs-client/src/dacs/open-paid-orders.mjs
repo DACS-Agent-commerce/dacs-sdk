@@ -49,7 +49,9 @@ function refuse(openPaidOrders) {
 
 export function createPaidOrderCheck({ db, ops, chain }) {
   // Read the payment and its status together. An operation may outlive its
-  // coordinates, so a missing transfer cannot hide an order.
+  // coordinates, so a missing transfer cannot hide an order. With unreadable
+  // terms, exclude a foreign account only when its recorded addresses identify
+  // other wallets. A matching address or no usable evidence keeps the hold.
   function scan({ id = '', accountId, terms }) {
     const { buyer, seller, listing } = readStore(() => orderTerms(terms));
     const hasWallet = `CASE WHEN json_valid(o.terms) THEN
@@ -65,9 +67,13 @@ export function createPaidOrderCheck({ db, ops, chain }) {
           (o.account_id = ? OR json_extract(o.terms, '$.buyer.wallet') = ?)
           AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
           AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
-        ELSE o.account_id = ? OR w.from_address IS NULL OR w.kind != 'dem-transfer'
-          OR length(w.from_address) != 66 OR substr(w.from_address, 1, 2) != '0x'
-          OR substr(w.from_address, 3) GLOB '*[^0-9a-f]*' OR w.from_address = ? END
+        ELSE o.account_id = ? OR coalesce((
+          SELECT max(address = lower(?)) FROM (
+            SELECT lower(trim(w.from_address)) AS address
+            UNION ALL SELECT lower(trim(a.signer_address)) FROM approvals a WHERE a.operation_id = o.id
+            UNION ALL SELECT lower(trim(n.from_address)) FROM wallet_nonce_consumptions n WHERE n.operation_id = o.id
+          ) WHERE length(address) = 66 AND substr(address, 1, 2) = '0x' AND substr(address, 3) NOT GLOB '*[^0-9a-f]*'
+        ), 1) END
       ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId, accountId, buyer.wallet));
   }
 

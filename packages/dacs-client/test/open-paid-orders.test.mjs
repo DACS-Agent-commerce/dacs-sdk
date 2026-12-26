@@ -649,3 +649,23 @@ test('a mixed list includes the same-number cancellation in the handoff refusal'
   await warning(w.handoff(id), [old, paid]);
   assert.equal(w.coordinates.get(id), null);
 });
+
+test('a foreign unreadable order follows the recorded wallet across coordinate formats and missing coordinates', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-wallet-record', 'settled_verified', { accountId: 'TEST-other', wallet: other });
+  w.db.prepare("UPDATE operations SET terms = '{' WHERE id = ?").run(old);
+  const sender = w.db.prepare('UPDATE write_coordinates SET kind = ?, from_address = ? WHERE operation_id = ?');
+  sender.run('dem-transfer', other.toUpperCase(), old);
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  w.db.prepare("UPDATE write_coordinates SET kind = 'other' WHERE operation_id = ?").run(old);
+  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  w.db.prepare("UPDATE write_coordinates SET from_address = ? WHERE operation_id = ?").run(wallet.toUpperCase(), old);
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(old);
+  const consumption = w.db.prepare('INSERT INTO wallet_nonce_consumptions VALUES (?, ?, ?, ?, ?, ?)');
+  consumption.run(other, domain.network, 7, hashOf(old), old, new Date().toISOString());
+  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  consumption.run(wallet, domain.network, 7, hashOf(old), old, new Date().toISOString());
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+});

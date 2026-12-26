@@ -351,7 +351,7 @@ function waitingForSeller(operation, paid, now) {
     return !entry || (entry.stage === 'pending' && routeEntries(p, entry.route)[0]?.[1] === entry);
   });
   if (!waiting) return;
-  if (!paid && (p.transfer || p.claim || p.paymentEvidence || p.nativeEvidence || p.stage === 'payment-observed'
+  if (!paid && (p.nativePaymentLaneIssued || p.transfer || p.claim || p.paymentEvidence || p.nativeEvidence || p.stage === 'payment-observed'
     || routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).length)) return HANDED_OUT;
   if (!paid && p.stage === 'agreement-signing' && p.walletAnchorClaimed) return CLAIMED_CREATE_HELP;
   if (proposal && (!['agreement_pending', 'expired'].includes(operation.status) || p.proposalResult || p.agreementBinding || p.agreement || proposal.stage !== 'pending')) return;
@@ -1348,7 +1348,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (lateReports.has(id)) throw stillUndecided();
       lateReports.add(id);
       try {
-        const answer = await reportLate(pipe, payload, timeoutMs, selected, { now, paymentOpen, admit: () => admitCommand(pipe, route, payload),
+        const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload),
           remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
         return answer;

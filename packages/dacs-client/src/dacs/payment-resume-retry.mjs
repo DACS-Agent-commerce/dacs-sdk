@@ -27,7 +27,7 @@ export function pendingResume(p, time) {
 export function resumeGuidance(p, time, ended) {
   const [, head] = pendingResume(p, time) ?? [];
   if (!head) return;
-  if (ended(p) <= time) return 'The approval window has closed. Call protocolRecheck without an id for a late report. Do not pay again.';
+  if (ended(p) <= time) return 'The approval window has closed. Call protocolRecheck without an id to check delivery. The seller may accept a late report for a prepared delivery. If delivery was withheld, contact the seller. Do not pay again.';
   const action = head.resumeReadback === 'included' ? 'ask for the receipt' : 'check the saved request and retry delivery if the seller allows it';
   return `Call protocolRecheck with resumeSuspensionId set to sellerSuspension.id to ${action}. A check without an id only reads back the delivery. Do not pay again.`;
 }

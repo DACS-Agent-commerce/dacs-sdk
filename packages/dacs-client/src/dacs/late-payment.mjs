@@ -27,13 +27,19 @@ export function assertLatePaymentDue(p, payload, time) {
   }
 }
 
-export async function reportLate(pipe, payload, timeoutMs, selected, { now, admit, remember, paymentOpen }) {
+export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, paymentOpen }) {
   const { holder, client, failures } = pipe, p = holder.get().state.protocol;
+  const deadline = performance.now() + timeoutMs;
+  let firstAsk = true;
+  const exhausted = stillUndecided();
   const pause = (lookup) => remember({ requestId: selected, received: now(), pause: REASK_GAP_MS, lookup, ...(lookup ? { lateAfterLookup: true } : {}) });
   async function ask(entry, body, lookup) {
+    const remaining = firstAsk ? timeoutMs : Math.floor(deadline - performance.now());
+    if (remaining < minimum) throw exhausted;
+    firstAsk = false;
     let sent;
     try {
-      sent = await failures.send(() => client.command({ body, expected: commandExpectation(holder.get().state.protocol, body), timeoutMs,
+      sent = await failures.send(() => client.command({ body, expected: commandExpectation(holder.get().state.protocol, body), timeoutMs: remaining,
         ...(lookup ? { replayOnly: true } : { late: true }) }));
     } catch (error) {
       if (error?.details?.undecided || error?.details?.unsignedStatus === 429) pause(lookup);
@@ -49,7 +55,7 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, admi
     const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
     if (held) return savedAnswer(held);
     if (!(p.paymentProgress?.lateAfterLookup && p.paymentProgress.requestId === selected)) {
-      const found = await readPaymentBack(p, payload, ask);
+      const found = await readPaymentBack(p, payload, ask, exhausted);
       if (found && !paymentOpen(found)) return found;
     }
   } else selected = admit();
@@ -58,13 +64,14 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, admi
 }
 
 // Missing commands and replay refusals leave the search open. Invalid proofs fail it.
-async function readPaymentBack(p, payload, ask) {
+async function readPaymentBack(p, payload, ask, exhausted) {
   let unknown;
   for (const { entry, body } of matching(p, payload)) {
     try {
       const read = await ask(entry, body, true);
       if (!refusedResumeScope(p, read)) return savedAnswer(read);
     } catch (error) {
+      if (error === exhausted) throw error;
       if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
       if (error.details?.undecided || error.details?.unsignedStatus === 429) throw error;
       unknown = error;

@@ -298,3 +298,11 @@ test('a prepared delivery keeps its suspension id across lookup and restart unti
   assert.equal(entriesOn(b, p)[2][1].retryOf, first);
   await checkDelivery(order);
 });
+
+test('after approval ends a withheld delivery directs the paid buyer to the seller', async (t) => {
+  const { b, p, view } = await declinedResume(t);
+  b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() + 1);
+  assert.match(view().next, /withheld.*contact the seller/i);
+  assert.match(view().next, /do not pay again/i);
+  assert.deepEqual(writes(b), []);
+});

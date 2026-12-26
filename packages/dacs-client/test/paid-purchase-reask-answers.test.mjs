@@ -407,3 +407,25 @@ test('an undecided send on an earlier payment id spaces a late report on the sel
   await p.call('protocolRecheck');
   assert.equal(paymentHeaders(b)[2]['x-dacs-replay-only'], '1');
 });
+
+test('a late report spends only the time left after lookup and waits when the budget is spent', async t => {
+  const { reportLate } = await import('../src/dacs/late-payment.mjs');
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, payload = { txHash: 'ab'.repeat(32) };
+  const bodyB64 = Buffer.from(JSON.stringify({ scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const protocol = { sessionBegin: { scope }, sessionCommandCapability: { generation: 1 },
+    delegatedCommandHandoffs: { report: { ...scope, bodyB64, stage: 'pending', route: PAYMENTS } } };
+  let clock = 0;
+  t.mock.method(performance, 'now', () => clock);
+  for (const spent of [1_000, 2_500]) {
+    const calls = [];
+    const pipe = { holder: { get: () => ({ state: { protocol } }) }, failures: { send: fn => fn() }, client: {
+      async command({ timeoutMs }) {
+        calls.push(timeoutMs);
+        clock += spent;
+        throw Object.assign(new Error(), { code: 'seller_command_answer_invalid', details: { unsignedStatus: 408 } });
+      },
+    } };
+    await assert.rejects(reportLate(pipe, payload, 3_000, 'report', { now: () => 10_000, minimum: 1_000 }), { code: 'seller_command_answer_invalid' });
+    assert.deepEqual(calls, spent === 1_000 ? [3_000, 2_000] : [3_000]);
+  }
+});
