@@ -123,8 +123,12 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
     /** Adds `rows` rows that no order owns: to the 'history' or 'native' rows of one journal, or to the 'artifact' journal. */
     async fill(kind, rows) {
       const file = join(world.directory, kind === 'artifact' ? ARTIFACT_JOURNAL : COMPOSITION_JOURNAL);
-      const journal = openDurableWalletJournal({ path: file, mode: 'open' }), prefix = kind === 'history' ? 'eb/TEST-other-lane' : 'TEST-other';
-      try { for (let row = 0; row < rows; row += 1) await journal.put(`${prefix}/${randomUUID()}`, { operationId: 'TEST-other', row }); } finally { journal.close(); }
+      const journal = openDurableWalletJournal({ path: file, mode: 'open' }), other = { operationId: 'TEST-other' };
+      // A history row is one state of one pass over an artifact on another lane.
+      const history = { ...other, lane: 'TEST-other-lane', artifactHash: 'e'.repeat(64), state: 'signature-invoked' };
+      const put = (passId) => (kind === 'history' ? journal.put(`eb/${history.lane}/${history.artifactHash}/${passId}/${history.state}`, { ...history, passId })
+        : journal.put(`TEST-other/${passId}`, other));
+      try { for (let row = 0; row < rows; row += 1) await put(randomUUID()); } finally { journal.close(); }
     },
   };
   return shop;

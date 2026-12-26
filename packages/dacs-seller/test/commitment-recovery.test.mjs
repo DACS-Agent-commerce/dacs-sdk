@@ -402,7 +402,7 @@ for (const early of [false, true]) for (const proof of ['used by another write',
     assert.equal(current.retainsCommitmentWork(JOB), !dead);
     const state = createAbandonedPurchaseState({
       admissionRecord: () => ({ state: 'settled', admittedAt: NOW }), operationState: () => 'complete',
-      retainsCommitmentWork: current.retainsCommitmentWork, holdsPayment: () => false,
+      retainsCommitmentWork: current.retainsCommitmentWork, holdsPayment: () => false, retainsOrder: job => current.stageOf(job) !== null,
       agreementDeadline: () => deadline, now: () => Math.max(deadline, NOW + ABANDONED_PURCHASE_MS),
     });
     assert.equal(state({ jobId: JOB }), dead ? 'aborted-by-self' : null);

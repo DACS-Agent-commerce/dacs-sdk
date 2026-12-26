@@ -50,7 +50,7 @@ async function shop(t) {
         }
         const tx = agreements.get(logicalAddress);
         answer.native.nativeAddress = tx.content.to;
-        answer.native.txRef.txHash = tx.hash;
+        answer.native.txRef = { kind: 'storage-program', address: tx.content.to, writeTxHash: tx.hash };
         return answer;
       } } };
     },
@@ -125,10 +125,11 @@ async function shop(t) {
 
 test('70 unpaid commitments from one buyer return their places after an hour and the next order gets its goods', async t => {
   const f = await shop(t), { r } = f;
-  for (let batch = 0; batch < 7; batch++) {
-    const jobs = Array.from({ length: 10 }, (_, n) => resumeJob(100 + batch * 10 + n));
+  // One buyer may start five orders an hour.
+  for (let batch = 0; batch < 14; batch++) {
+    const jobs = Array.from({ length: 5 }, (_, n) => resumeJob(100 + batch * 5 + n));
     for (const job of jobs) await f.begin(job);
-    assert.equal(f.places(), 10);
+    assert.equal(f.places(), 5);
     const remove = f.reads(), before = r.effects(), nonce = r.node.nonce, approvals = r.approvals();
     await f.mark(jobs[0]);
     r.node.head = MARK + 16;
@@ -136,7 +137,7 @@ test('70 unpaid commitments from one buyer return their places after an hour and
     for (const job of jobs) assert.ok((await f.proof(job))?.digest, job);
     f.advanceTo(f.admitted(jobs[0]) + HOUR - 1);
     await f.refresh();
-    assert.equal(f.places(), 10);
+    assert.equal(f.places(), 5);
     r.clock.advance(1);
     await f.refresh();
     assert.equal(f.places(), 0);

@@ -58,13 +58,17 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const { agreement, agreementHash, agreementAnchor, commitment } = session;
     const terms = agreementTerms(agreement), { buyer, deadline } = terms;
     const address = addressForClaim(buyer), payee = normalizeDemosAddress(terms.payee);
-    const ref = agreementAnchor?.txRef, tx = commitment.anchorTxRef;
+    // Both references name a storage CREATE by its native address and hash. The commitment's receipt also names its block.
+    const ref = agreementAnchor?.txRef, written = commitment.anchorTxRef, receipt = commitment.anchorReceipt;
+    const tx = { txHash: written?.writeTxHash, blockNumber: Number(receipt?.blockRef?.height) };
     if (buyer !== admission.buyer || buyer !== session.buyerBundle.presentedBy || terms.seller !== seller
       || payee !== addressForClaim(seller) || terms.jobId !== jobId || !count(deadline) || !count(now()) || now() < deadline
       || contentHash(agreement) !== agreementHash || commitment.agreementHash !== agreementHash
       || commitment.record.agreementHash !== agreementHash || commitment.record.jobId !== jobId
-      || ref?.kind !== 'demos' || !hash(ref.txHash) || !count(ref.blockNumber)
-      || tx?.kind !== 'demos' || !hash(tx.txHash) || !count(tx.blockNumber) || tx.blockNumber < ref.blockNumber) return null;
+      || ref?.kind !== 'storage-program' || !hash(ref.writeTxHash) || !ref.address || ref.address !== agreementAnchor.nativeAddress
+      || written?.kind !== 'storage-program' || !hash(tx.txHash) || tx.txHash !== receipt.transactionRef?.value
+      || !written.address || written.address !== receipt.nativeAddress
+      || !count(tx.blockNumber) || String(tx.blockNumber) !== receipt.blockRef.height) return null;
     const inspect = path => inspectWireOperation(journal, { jobId, seller, path });
     const answer = inspect(paths.commitments);
     if (answer.state !== 'completed' || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash })

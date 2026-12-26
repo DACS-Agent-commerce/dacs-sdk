@@ -440,10 +440,11 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
   if (body?.hash !== tx.txHash || body.status !== 'confirmed' || body.blockNumber !== tx.blockNumber
     || !signedContentOf(tx.txHash, body, pins)) return {};
 
-  const agreement = await numberUsedBy({ reads, pins, address, knownHash: ref.txHash });
-  const first = agreement.content.nonce;
-  if (!Number.isSafeInteger(first) || first < 1 || first > closingBlock.account || agreement.blockNumber !== ref.blockNumber
-    || agreement.content.type !== 'storageProgram') return {};
+  // The seller retained the Agreement's CREATE hash and address; the chain names its block, never later than the commitment's.
+  const agreement = await numberUsedBy({ reads, pins, address, knownHash: ref.writeTxHash });
+  const first = agreement.content.nonce, { blockNumber } = agreement;
+  if (!Number.isSafeInteger(first) || first < 1 || first > closingBlock.account || !Number.isSafeInteger(blockNumber) || blockNumber > tx.blockNumber
+    || agreement.content.type !== 'storageProgram' || agreement.content.data?.[1]?.storageAddress !== ref.address) return {};
   const read = async nonce => {
     const found = await reads.transactionAt(nonce);
     if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return null;
@@ -454,6 +455,6 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
     await bound();
     return true;
   };
-  return checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
     confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }
