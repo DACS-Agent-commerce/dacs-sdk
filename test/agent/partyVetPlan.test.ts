@@ -28,7 +28,8 @@ import {
   type PartyVetPlan,
   type PartyVetRequirementAttempt,
 } from "../../src/agent/partyVetPlan.js";
-import { createPartyVetPins } from "./partyVetPins.js";
+import { ascendingParameters, charactersNormalized } from "../helpers/countReads.js";
+import { createPartyVetPinFixture, createPartyVetPins } from "./partyVetPins.js";
 
 const STEWARD_SEED = new Uint8Array(32).fill(81);
 const VERIFIER_SEED = new Uint8Array(32).fill(82);
@@ -237,6 +238,103 @@ async function requiredPlan(): Promise<PartyVetPlan> {
     ]),
   });
 }
+
+describe("claims read by party Vet planning", () => {
+  const alpha = claim("alpha", "alice");
+  const others = Array.from({ length: 300 }, () => claim("gamma", "a"));
+  const verifier = { algorithm: "ed25519" as const, signer: VERIFIER };
+  const required = (count: number): CompositeBundleRequirement => ({
+    requirementVersion: "1",
+    required: Array.from({ length: count }, () => ({ scheme: "beta", verificationRequired: true, recipeVersion: 1 })),
+  });
+
+  test("reads an attempt's subject once for all carried claims", async () => {
+    const jobId = "job-subject-reads";
+    const claimSubject = `${claim("beta", "alice")}?${ascendingParameters(1_000)}`;
+    const identityBundle = bundle(alpha, [alpha, ...others, claimSubject]);
+    const requirement = required(1);
+    const spec = { requirementPath: { kind: "required" as const, index: 0 }, claimSubject };
+    const attempts = await pinnedAttempts(jobId, alpha, requirement, [spec], identityBundle);
+    const input = { jobId, evaluatedParty: alpha, identityBundle, requirement, verifier };
+    const scoped = attempts.map(({ requirementPath, classification, methodInput }) => ({ requirementPath, claimSubject, classification, methodInput }));
+
+    let hash: string | undefined;
+    const scopeRead = charactersNormalized(() => {
+      hash = partyVetPinScopeHash({ ...input, attempts: scoped });
+    });
+    let plan: PartyVetPlan | undefined;
+    const planRead = charactersNormalized(() => {
+      plan = createPartyVetPlan({ ...input, attempts });
+    });
+    expect(plan!.pinScopeHash).toBe(hash);
+    expect(scopeRead).toBeLessThan(others.length * claimSubject.length);
+    expect(planRead - scopeRead).toBeLessThan(others.length * claimSubject.length);
+  });
+
+  test("reads the carried identities once across the pin and plan attempts", async () => {
+    const jobId = "job-carried-reads";
+    const long = "gamma:other?note=".padEnd(64 * 1024, "a");
+    const beta = claim("beta", "alice");
+    const identityBundle = bundle(alpha, [long, alpha, beta]);
+    const requirement = required(40);
+    const specs = requirement.required.map((_, index) => ({
+      requirementPath: { kind: "required" as const, index }, claimSubject: beta,
+    }));
+    const attempts = await pinnedAttempts(jobId, alpha, requirement, specs, identityBundle);
+    const input = { jobId, evaluatedParty: alpha, identityBundle, requirement, verifier };
+    const scoped = attempts.map(({ requirementPath, claimSubject, classification, methodInput }) =>
+      ({ requirementPath, claimSubject, classification, methodInput }));
+    const scope = charactersNormalized(() => partyVetPinScopeHash({ ...input, attempts: scoped }));
+    const plan = charactersNormalized(() => createPartyVetPlan({ ...input, attempts }));
+    expect(scope).toBeLessThan(20 * long.length);
+    expect(plan - scope).toBeLessThan(30 * long.length);
+  });
+
+  test("shares parsed claims across planned presence paths and their selector", async () => {
+    const jobId = "job-planned-presence";
+    const long = `${VERIFIER}?note=`.padEnd(64 * 1024, "a");
+    const identityBundle = bundle(VERIFIER, [long]);
+    const member = { scheme: "key", verificationRequired: false, parameters: { active: true } };
+    const requirement: CompositeBundleRequirement = {
+      requirementVersion: "1", primaryClaimSelector: "key",
+      required: Array.from({ length: 48 }, () => member),
+      oneOf: [Array.from({ length: 48 }, () => member)],
+    };
+    const input = { jobId, evaluatedParty: VERIFIER, identityBundle, requirement, verifier, attempts: [] };
+    const hash = partyVetPinScopeHash(input);
+    const { sessionSnapshot } = await createPartyVetPinFixture({
+      jobId, evaluatedParty: VERIFIER, sessionStartHash: hash, partyPlanHash: hash,
+      bundleRequirement: requirement, recipes: [await signedRecipe("key")], attempts: [],
+      stewardSigner: STEWARD, stewardPublicKey: STEWARD_KEY,
+      verify: (bytes, signature, publicKey) => ed25519Verify(bytes, signature, publicKeyFromRaw(publicKey)),
+      now: NOW,
+    });
+    const read = charactersNormalized(() => {
+      const plan = createPartyVetPlan({ ...input, sessionRecipeRegistrySnapshot: sessionSnapshot });
+      expect(advancePartyVetPlan(plan, [])).toMatchObject({ status: "complete" });
+    });
+    expect(read).toBeLessThan(32 * long.length);
+  });
+
+  test("reads the presenter once for all carried claims and all attempts of a selector", async () => {
+    const jobId = "job-selector-reads";
+    const presentedBy = `${alpha}?${ascendingParameters(1_000)}`;
+    const beta = claim("beta", "alice");
+    const identityBundle = bundle(presentedBy, [alpha, beta, ...others]);
+    const requirement = { ...required(20), primaryClaimSelector: "alpha" };
+    const specs = requirement.required.map((_, index) => ({ requirementPath: { kind: "required" as const, index }, claimSubject: beta }));
+    const attempts = await pinnedAttempts(jobId, presentedBy, requirement, specs, identityBundle);
+    const plan = createPartyVetPlan({ jobId, evaluatedParty: presentedBy, identityBundle, requirement, verifier, attempts, presentedClaimControlled: true });
+    const outcomes = await Promise.all(plan.attempts.map((planned) => resultOutcome(planned, "pass")));
+
+    let state: ReturnType<typeof advancePartyVetPlan> | undefined;
+    const read = charactersNormalized(() => {
+      state = advancePartyVetPlan(plan, outcomes);
+    });
+    expect(state).toMatchObject({ status: "complete" });
+    expect(read).toBeLessThan(plan.attempts.length * presentedBy.length);
+  });
+});
 
 describe("party-scoped multi-claim Vet planning", () => {
   test("rejects empty oneOf groups at the normative requirement boundary", () => {

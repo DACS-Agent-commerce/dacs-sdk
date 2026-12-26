@@ -13,7 +13,7 @@ import { consumerPackages } from "../../scripts/release-consumer-commands.mjs";
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const read = path => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
 const collapse = text => text.replace(/\s+/g, " ");
-const notesSource = read("docs/releases/0.1.0-alpha.2.md");
+const notesSource = read("docs/releases/0.1.0-alpha.3.md");
 const notes = collapse(notesSource);
 const policy = JSON.parse(read("scripts/release-policy.json"));
 const POLICY_NAMES = policy.packages.map(({ name }) => name);
@@ -372,7 +372,7 @@ test("the release notes and the three TP-1 texts name only reviewed names, and a
 
 // The payment recovery section. Each check below is a function of the notes' text, like the checks above.
 const RECOVERY = "Payment recovery rules and known limits";
-const NOTES_PATH = "docs/releases/0.1.0-alpha.2.md";
+const NOTES_PATH = "docs/releases/0.1.0-alpha.3.md";
 const GUIDE_LINK = "../pay-dem-execution.md#recovering-a-pay-dem-purchase-after-a-restart";
 const replaceRecovery = (source, text) => source.replace(section(source, RECOVERY), `\n## ${RECOVERY}\n\n${text}\n`);
 const addToRecovery = (source, line) => insertAfterHeading(source, RECOVERY, line);

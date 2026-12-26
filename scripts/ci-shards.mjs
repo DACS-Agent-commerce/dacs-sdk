@@ -2,8 +2,7 @@
 //   seller      packages/dacs-seller/test (scripts/run-seller-tests.mjs), both Node legs;
 //   client      the client package's own suite (scripts/run-client-tests.mjs), node 22 only;
 //   unit        the root Vitest suite that `npm test` runs (scripts/run-unit-tests.mjs), both Node legs;
-//   kit-client  the kit-client contract harness (npm run kit-client:test), node 22 only, one job and never split: it
-//               has its own job only so that it runs beside the other jobs instead of inside build-test-main.
+//   kit-client  the kit-client contract harness (npm run kit-client:test), node 22 only.
 //
 //   node scripts/ci-shards.mjs plan --event <github.event_name>   matrix JSON for the build-test shard job
 //   node scripts/ci-shards.mjs check                              every test file (and every test of a split file)
@@ -24,7 +23,7 @@
 // are exactly the ones this shard was given, so a test the listing missed fails every shard instead of going unrun.
 // Listing loads the file's imports, so a split seller file can only be listed after npm run build.
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { listTests } from "./ci-test-names.mjs";
@@ -32,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 8, client: 5, unit: 2, "kit-client": 1 };
+export const SHARDS = { seller: 8, client: 5, unit: 2, "kit-client": 3 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -51,9 +50,9 @@ const WEIGHTS_REQUIRED = ["seller"];
 // - seller: seller-host-native-delivery runs 236 tests (its own and the host-job capacity cases it imports) in about
 //   19 minutes on a normal hosted runner and about 35 on a slow one, more than a whole shard should take.
 //   seller-delivery-resume runs 15 tests in about 15 minutes on node 22; its longest test alone takes about 5.
-export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller-host-native-delivery.test.mjs"], client: [], unit: [] };
+export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller-host-native-delivery.test.mjs"], client: [], unit: [], "kit-client": [] };
 
-// Seconds per file on a normal hosted runner with node 22. Both Node legs use the same split, and node 24 runs the seller
+// Seconds per file on a hosted runner with node 22. Both Node legs use the same split, and node 24 runs the seller
 // suite faster, so the node 22 times are the ones that must fit. The weights only balance the shards; a missing or stale
 // entry never drops a file (see check).
 // - client: the time between consecutive "[client-tests] <file>" lines in a client shard job's log, mean of seven runs
@@ -94,6 +93,7 @@ export const WEIGHTS = {
     "capacity-reconciliation.test.mjs": 17.3,
     "challenge-ledger.test.mjs": 6.5,
     "challenge-route-wire.test.mjs": 14.7,
+    "claim-reads.test.mjs": 0.7,
     "cli-approval-public.test.mjs": 39.3,
     "cli-approvals-command-host.test.mjs": 15.1,
     "cli-approvals-command.test.mjs": 0.7,
@@ -432,6 +432,60 @@ export const WEIGHTS = {
     "wire-request-refusals.test.mjs": 3.5,
     "wire-signed-routes.test.mjs": 32.4,
     "write-ceiling-agreement.test.mjs": 1.2,
+  },
+  // Node 22, 26 December 2026, slow hosted run. Match top-level TAP names to files in the glob's
+  // order. Count from TAP start or the previous file's last "ok" to this file's last "ok", including startup.
+  "kit-client": {
+    "block-clock.test.mjs": 89,
+    "classification.test.mjs": 1,
+    "completed-purchase-record.test.mjs": 70,
+    "completed-purchase-recovery.test.mjs": 357,
+    "delegated-seller-start.test.mjs": 7,
+    "disposition-ledger.test.mjs": 3,
+    "disposition-progress.test.mjs": 3,
+    "domains.test.mjs": 3,
+    "index.test.mjs": 1,
+    "installed-delegated-purchase.test.mjs": 71,
+    "late-commitment-acceptance.test.mjs": 83,
+    "nonce.test.mjs": 2,
+    "off-state.test.mjs": 6,
+    "payment-signing-time.test.mjs": 349,
+    "preagreement.test.mjs": 4,
+    "purchase-record.test.mjs": 4,
+    "purchase-recovery.test.mjs": 19,
+    "purchase-signature-domain.test.mjs": 119,
+    "purchase-world.test.mjs": 92,
+    "purchase.test.mjs": 155,
+    "restart-approval-scope.test.mjs": 96,
+    "restart-approved-values.test.mjs": 43,
+    "restart-before-payment.test.mjs": 341,
+    "restart-host-after-end.test.mjs": 70,
+    "restart-host-after-payment.test.mjs": 44,
+    "restart-host-before-payment.test.mjs": 52,
+    "restart-released-purchase.test.mjs": 58,
+    "seller-bundle.test.mjs": 2,
+    "seller-disposition.test.mjs": 192,
+    "seller-lock-fence.test.mjs": 119,
+    "seller-producers.test.mjs": 84,
+    "stored-request.test.mjs": 1,
+    "testnet-buy-buyer.test.mjs": 5,
+    "testnet-buy-cli.test.mjs": 2,
+    "testnet-buy-command.test.mjs": 13,
+    "testnet-buy-guards.test.mjs": 1,
+    "testnet-buy-network-profile.test.mjs": 5,
+    // The run was cancelled here. Estimates until a complete run is available: allow 22 s per
+    // purchase (block-clock), 72 s for the installed seller (installed-delegated-purchase),
+    // and the usual 30 s for other files.
+    "testnet-buy-network-purchase.test.mjs": 286,
+    "testnet-buy-paid-cli.test.mjs": 30,
+    "testnet-buy-paid-run.test.mjs": 154,
+    "testnet-buy-paid-wallet.test.mjs": 30,
+    "testnet-buy-passive.test.mjs": 30,
+    "testnet-buy-run.test.mjs": 30,
+    "testnet-buy-selection.test.mjs": 30,
+    "testnet-buy-seller-world.test.mjs": 44,
+    "testnet-buy-seller.test.mjs": 72,
+    "vet-signer.test.mjs": 30,
   },
   client: {
     "scripts/check-imports.test.mjs": 1,
@@ -1214,6 +1268,14 @@ export const sellerDir = join(repoRoot, "packages/dacs-seller/test");
 export const clientDir = join(repoRoot, "packages/dacs-client");
 
 export const unitDir = repoRoot;
+export const kitClientDir = join(repoRoot, "test/kit-client");
+
+/** The harness files on disk, independent of the glob passed to run-kit-client-tests.mjs. */
+export function kitClientFiles() {
+  const files = readdirSync(kitClientDir).filter((file) => file.endsWith(".test.mjs")).sort();
+  if (files.length === 0) throw new Error("no kit-client test files found");
+  return files;
+}
 
 /** The root Vitest suite's test files, relative to the repository, as Vitest itself finds them for `npm test`. */
 export function unitFiles() {
@@ -1317,8 +1379,12 @@ async function main(args) {
     const planFailures = checkPlan();
     for (const failure of planFailures) console.error(`[ci-shards] FAIL ${failure}`);
     let failed = planFailures.length > 0;
-    // kit-client is one job that runs every harness file, so it has no file split to check.
-    for (const [suite, files, baseDir] of [["seller", sellerFiles(), sellerDir], ["client", await clientFiles(), clientDir], ["unit", unitFiles(), unitDir]]) {
+    for (const [suite, files, baseDir] of [
+      ["seller", sellerFiles(), sellerDir],
+      ["client", await clientFiles(), clientDir],
+      ["unit", unitFiles(), unitDir],
+      ["kit-client", kitClientFiles(), kitClientDir],
+    ]) {
       let split;
       try {
         split = splitTests(suite, files, baseDir);
