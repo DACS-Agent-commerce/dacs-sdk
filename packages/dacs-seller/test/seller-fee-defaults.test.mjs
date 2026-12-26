@@ -63,6 +63,15 @@ for (const [key, value, reason] of [
   assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 21, totalOs: 1050n * DEM });
 });
 
+test('an explicit 100-write hour admits 48 two-write starts at the cap', async t => {
+  const evidencePath = await ledgerPath(t);
+  const sellerApproval = sellerApprovalSettings({ mode: 'policy', maxWritesPerHour: 100, maxTotalOsPerHour: '5000000000000' });
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval, now: () => T0 });
+  for (let index = 0; index < 48; index++) assert.equal(await startOf(admission, index), null);
+  assert.equal(await startOf(admission, 48), 'hourly-write-limit');
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 96, totalOs: 4800n * DEM });
+});
+
 test('ten unrelated starts leave room for one paid order\'s payment evidence, Deliverable and delivery evidence', async (t) => {
   const evidencePath = await ledgerPath(t);
   const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy' }, now: () => T0 });

@@ -85,6 +85,7 @@ export function sellerApprovalSettings(value){
   const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
   const configured=Object.keys(SELLER_POLICY_DEFAULTS).some(key=>Object.hasOwn(value,key));
   beforeLimits.set(limits,{
+    limitStarts:!Object.hasOwn(value,'maxWritesPerHour'),
     maxWritesPerHour:configured&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
     maxTotalOsPerHour:configured&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
   });
@@ -371,10 +372,10 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   const phase=converting===null?'before':paymentPhase(converting.artifactKind);
   const recent=heldPolicyBudget(live,at,phase);
   // A converted Vet replaces a counted slot at its actual debit.
-  const {maxWritesPerHour,maxTotalOsPerHour}=phase==='before'&&!converted?beforeLimits.get(limits):limits;
+  const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=phase==='before'&&!converted?beforeLimits.get(limits):limits;
   if(waived!=='hourly-write-limit'&&recent.writes+writes>maxWritesPerHour)return 'hourly-write-limit';
   if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(maxTotalOsPerHour))return 'hourly-dem-limit';
-  if(converting===null&&writes===2){
+  if(converting===null&&writes===2&&limitStarts){
     // A spent commitment frees a start place. All writes still count, including any outstanding slots.
     const before=hourlyRows(live,at,'before');
     const committed=new Set(before.filter(row=>row.artifactKind==='FinalityCommitmentRecord'&&row.outcome==='spent').map(row=>row.jobId));
