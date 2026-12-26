@@ -62,3 +62,17 @@ test('an invalid clock ends the approval through subsequent valid readings', asy
   await hold.release();
   assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
 });
+
+test('concurrent releases of one expired manual approval share one ledger entry', async t => {
+  const world = await channelWorld(t), request = requestForCommitment(), approve = world.composed('manual');
+  const decision = jobOperation(world.channel.endSignal).run(() => approve(request));
+  const id = await world.nextAsk();
+  await world.decide(id, world.summary(id).approvalHash);
+  await world.tick();
+  assert.equal(await decision, true);
+  world.clock.wallMs += hour;
+  assert.equal(approve.expired(request), true);
+  await Promise.all([approve.settle(request, 'released'), approve.settle(request, 'released')]);
+  await approve.settle(request, 'released');
+  assert.equal(world.ledgerLines().filter(line => line.reason === 'approval-expired').length, 1);
+});

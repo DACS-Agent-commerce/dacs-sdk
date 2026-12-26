@@ -504,7 +504,7 @@ export function composeSellerApproval({mode,policy,manual}){
     if(outcome==='released'&&prepared===request)prepared=null;
     const decision=decisions.get(request);
     if(outcome==='released'&&decision?.ended){
-      if(mode!=='policy'||request.content?.artifactKind==='Listing')return decision.recordExpiry();
+      if(mode!=='policy'||request.content?.artifactKind==='Listing')return decision.expiry ??= decision.recordExpiry();
       return policy.settle(request,outcome,'approval-expired');
     }
     return policy.settle(request,outcome);
