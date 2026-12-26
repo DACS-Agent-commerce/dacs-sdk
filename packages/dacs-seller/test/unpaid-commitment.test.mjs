@@ -180,13 +180,14 @@ async function proveUnpaid(f, job, early) {
   if (!early) assert.equal(f.places(), 0);
   remove();
 }
-// The node shows the transfer and the block it is in.
+// The node shows the transfer and the block it is in, whose time stays the same at every later read.
 function showTransfer({ r }) {
+  const timestamp = Math.floor(r.clock.now() / 1000);
   r.world.addReply(({ body }) => {
     const call = body?.params?.[0];
     if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
     return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
-      content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
+      content: { timestamp, previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
   });
 }
 
@@ -626,7 +627,7 @@ for (const restart of [false, true]) {
 }
 
 // The seller proves the order unpaid while its node doesn't show the transfer, and gives the place back.
-// `next`: another order takes the place. `asks`: another buyer only asks for a challenge. `early`: before any later pass.
+// `next`: another order takes the place. `asks`: another order only asks for a challenge. `early`: before any later pass.
 for (const [label, { stop = null, next = false, early = false, asks = false, passes = 0, reports = 1 }] of Object.entries({
   'the place is given back': {}, 'the place is given back, across restart': { stop: 'restart' },
   'another order holds that place': { next: true }, 'another order holds that place, across restart': { next: true, stop: 'restart' },
@@ -752,9 +753,9 @@ test('a transfer included before the deadline is delivered once when /ready reti
   f.advanceTo(f.admitted(job) + HOUR);
   assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
   assert.equal(f.places(), 1);
-  const reply = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(`${r.world.url}/ready`);
-  await reply.text();
-  assert.equal(reply.status, 200);
+  // Other orders hold all the room, so the seller stays closed for a new one; asking still returns this order's place.
+  const reply = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(`${r.world.url}/ready`), text = await reply.text();
+  assert.equal(reply.status, 503, text);
   assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
   const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
   const places = f.places(), allocations = live();
@@ -775,9 +776,17 @@ test('a transfer included before the deadline is delivered once when /ready reti
 });
 
 test('a delivered order whose payment wire attempt ended without an answer replays the recorded delivery after retirement', async t => {
-  const controlJob = resumeJob(214), job = resumeJob(215);
+  const job = resumeJob(215);
+  // The same kind of order in a shop of its own, where nothing stops: its answer has the form that the buyer must get.
+  const own = await shop(t);
+  own.advanceTo(await own.begin(job) - 1000);
+  const { txHash: ownTx } = await own.r.world.payShared([{ jobId: job }]);
+  showTransfer(own);
+  const control = await reportPayment(own, job, ownTx);
+  assert.deepEqual([control.status, control.body.delivery?.status], [200, 'delivered'], JSON.stringify(control.body));
+  await own.close();
   let sessionState = null, blockAfterDelivered = true;
-  const f = await shop(t, { contextSessionState: ({ jobId }) => (jobId === job ? sessionState : jobId === controlJob ? 'finalised' : null) });
+  const f = await shop(t, { contextSessionState: ({ jobId }) => (jobId === job ? sessionState : null) });
   const { r } = f;
   const savedSession = (id) => {
     const path = join(r.files.dataDirectory, 'seller', 'seller-state.sqlite');
@@ -788,20 +797,14 @@ test('a delivered order whose payment wire attempt ended without an answer repla
       return row ? JSON.parse(row.value).payload.body.session : null;
     } finally { state.close(); }
   };
-  const controlDeadline = await f.begin(controlJob);
-  f.advanceTo(controlDeadline - 1000);
-  const { txHash: controlTx } = await r.world.payShared([{ jobId: controlJob }]);
-  showTransfer(f);
-  const control = await reportPayment(f, controlJob, controlTx);
-  assert.equal(control.status, 200, JSON.stringify(control.body));
-  assert.equal(control.body.delivery?.status, 'delivered');
-
   const deadline = await f.begin(job);
   f.advanceTo(deadline - 1000);
   const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
   assert.ok(includedAt < deadline);
+  assert.equal(txHash, ownTx);
+  showTransfer(f);
   // Fail only the Deliverable transaction readback once the delivered session is persisted:
-  // the first request stops in revalidation (leaving the attempt pending), and the retry returns held (ending it with no outcome).
+  // the first request stops in revalidation (leaving the attempt pending), and the retry is held (ending it with no outcome).
   const stopReads = r.world.addReply(({ body }) => {
     const call = body?.params?.[0], session = blockAfterDelivered ? savedSession(job) : null;
     if (session?.stage !== 'delivered') return undefined;
@@ -821,12 +824,21 @@ test('a delivered order whose payment wire attempt ended without an answer repla
   const target = { seller: r.world.signer.claim, jobId: job, path: paths.payments };
   assert.equal(inspectWireOperation(journal, target).state, 'pending');
 
-  r.clock.advance(PAST_LEASE_MS);
-  const held = await reportPayment(f, job, txHash);
-  assert.equal(held.status, 200, JSON.stringify(held.body));
-  assert.equal(inspectWireOperation(journal, target).state, 'ended');
   blockAfterDelivered = false;
   stopReads();
+
+  // For the retry the node shows another time for the block of the payment evidence, so the saved receipt is not confirmed.
+  r.clock.advance(PAST_LEASE_MS);
+  const otherTime = r.world.addReply(({ body }) => {
+    const call = body?.params?.[0];
+    if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
+    return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
+      content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
+  });
+  const held = await reportPayment(f, job, txHash);
+  assert.deepEqual([held.status, held.body.status], [200, 'held'], JSON.stringify(held.body));
+  assert.equal(inspectWireOperation(journal, target).state, 'ended');
+  otherTime();
 
   // With the operator session reader reporting a terminal state, the delivered order returns its place after the hour.
   sessionState = 'finalised';
@@ -846,10 +858,13 @@ test('a delivered order whose payment wire attempt ended without an answer repla
 
   const first = await reportPayment(f, job, txHash);
   assert.equal(first.status, 200, JSON.stringify(first.body));
-  assert.deepEqual(Object.keys(first.body).sort(), Object.keys(control.body).sort());
-  assert.deepEqual(Object.keys(first.body.delivery).sort(), Object.keys(control.body.delivery).sort());
+  const form = value => (value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)).map(([key, item]) => [key, form(item)])) : typeof value);
+  assert.deepEqual(form(first.body), form(control.body));
   assert.deepEqual([first.body.status, first.body.delivery.status, first.body.delivery.evidencePublication],
     [control.body.status, control.body.delivery.status, control.body.delivery.evidencePublication]);
+  // The Deliverable is read again for the answer, so its receipt has a new reading time and proof of that reading. The rest is as saved.
+  const lasting = ({ observedAt, evidence: { value, ...kind }, ...receipt }) => ({ ...receipt, evidence: kind });
+  assert.deepEqual(lasting(first.body.delivery.anchorReceipt), lasting(recorded.deliveryReady.anchorReceipt));
   assert.deepEqual([first.body.settlementId, first.body.evidenceAddress, first.body.evidenceHash],
     [recorded.nativeEvidenceWork.intake.settlementId, recorded.nativeEvidenceWork.address, recorded.nativeEvidenceWork.intake.evidenceHash]);
   assert.deepEqual([first.body.delivery.fulfilmentId, first.body.delivery.logicalAddress, first.body.delivery.contentHash,

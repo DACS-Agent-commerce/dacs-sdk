@@ -45,9 +45,9 @@ for (const [label, plan] of [['{ capacity: true, jobs: [] }', { capacity: true, 
     const port = sellerStoreInternals(f.store());
     port.transaction(() => {
       port.retireSlotsWithin(f.now(), undefined, plan);
-      assert.equal(f.db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(JOB), 1);
-      assert.equal(f.db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(JOB), 1);
-      assert.equal(f.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB), 0);
+      assert.equal(port.db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(JOB), 1);
+      assert.equal(port.db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(JOB), 1);
+      assert.equal(port.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB), 0);
     });
   });
 }
@@ -63,13 +63,12 @@ test('retiring a job with plan { capacity: true } at maxJobs keeps another recla
   assert.equal(f.db.prepare('SELECT count(*) FROM peer_jobs').pluck().get(), 2);
   session = 'finalised'; f.setTime(T0 + 2 * HOUR);
   const port = sellerStoreInternals(f.store());
+  // The transaction's own connection reads its rows before it commits.
   port.transaction(() => {
     port.retireSlotsWithin(f.now(), undefined, { capacity: true });
-    assert.equal(f.db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(JOB2), 1);
-    assert.equal(f.db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(JOB2), 1);
-    assert.equal(f.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB2), 0);
-    assert.equal(f.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB), 1);
+    assert.equal(port.db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(JOB2), 1);
+    assert.equal(port.db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(JOB2), 1);
+    assert.equal(port.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB2), 0);
+    assert.equal(port.db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(JOB), 1);
   });
 });
-
-
