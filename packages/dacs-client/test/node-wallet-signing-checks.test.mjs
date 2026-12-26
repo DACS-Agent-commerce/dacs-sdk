@@ -11,8 +11,8 @@ const later = T0 + 60000;
 const iso = ms => new Date(ms).toISOString();
 
 async function setup(t, create = false) {
-  let stopped = false, purchase;
-  const purchases = { findByJobId: id => id === purchase?.terms.protocol.jobId ? purchase : null };
+  let stopped = false, purchase, read = () => null;
+  const purchases = { findByJobId: id => read(id) };
   const w = await keystoreWorld(t, keystoreDir(t).file(), { purchases, stopped: () => stopped });
   const counts = await buildCountingSigns(t, w);
   const wallet = w.session.wallet, agreement = await agreementRequest(w, { complete: true });
@@ -26,17 +26,20 @@ async function setup(t, create = false) {
     sessionBegin: { scope: { expiresAt: later }, approvalSnapshot: { originalDeadline: later, currentDeadline: later, expiresAt: later } },
     sessionDelegation: { payload: { expiresAt: later } }, sessionCommandCapability: { expiresAt: later },
   };
+  const lane = walletLane({ network, chainIdentity: transaction.content.chainIdentity, address });
+  const laneKey = walletLaneKey(lane);
   if (!create) {
-    const lane = walletLane({ network, chainIdentity: transaction.content.chainIdentity, address });
-    await w.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', hash, nonce: 1, signedTransaction: { ...transaction, hash } });
+    await w.journal.put(laneKey, { lane, stage: 'broadcast-accepted', hash, nonce: 1, signedTransaction: { ...transaction, hash } });
     protocol.agreement = { terms: { deadline: later }, artifact: transaction.content.data[1].data, anchorReceipt: { transactionRef: { value: hash } } };
     protocol.nativePaymentLaneIssued = true;
     w.node.nonce = transaction.content.nonce;
   }
   purchase = { status: create ? 'agreement_pending' : 'payment_handoff', expiresAt: iso(later),
     terms: { buyer: { wallet: address }, approvalExpiresAt: iso(later), protocol: { jobId, sellerTransport: { delegation: true } } }, state: { protocol } };
+  read = id => id === jobId ? purchase : null;
   const request = create ? agreement : transfer(payee);
-  return { w, counts, wallet, request, purchase, protocol, transfer, payee, forget: () => { purchase = null; }, stop: () => { stopped = true; } };
+  return { w, counts, wallet, request, purchase, protocol, transfer, payee, laneKey,
+    answerWith: row => { purchase = row; }, forget: () => { purchase = null; }, stop: () => { stopped = true; } };
 }
 
 async function authorize(wallet, request) {
@@ -137,3 +140,46 @@ test('a purchase permit covers only the approved payee', async t => {
   assert.equal(counts.inSign, before);
   assert.deepEqual(w.effects(), []);
 });
+
+async function checkRetained(t, change, code) {
+  const { w, counts, wallet, request, laneKey } = await setup(t);
+  const record = await w.journal.get(laneKey);
+  change(record);
+  await w.journal.put(laneKey, record);
+  const paidApproval = await authorize(wallet, request), before = counts.inSign, nonce = w.node.nonce;
+  const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }));
+  assert.equal(answer.error?.code, code);
+  assert.equal(counts.inSign, before);
+  assert.equal(w.node.nonce, nonce);
+  assert.deepEqual(w.effects(), []);
+}
+
+test('payment needs an accepted CREATE lane', t =>
+  checkRetained(t, record => { record.stage = 'broadcast-started'; }, 'approval_unreadable'));
+
+test('payment needs an artifact kind on the retained lane', t =>
+  checkRetained(t, record => { delete record.signedTransaction.content.data[1].metadata.artifactKind; }, 'approval_unreadable'));
+
+test('payment refuses a promise even when it carries the purchase fields', t =>
+  exercise(t, false, ({ purchase, answerWith }) => answerWith(Object.assign(Promise.resolve(purchase), purchase)), 'approval_unreadable'));
+
+test('payment checks the job of the returned purchase', t =>
+  exercise(t, false, ({ purchase }) => { purchase.terms.protocol.jobId = 'another-job'; }, 'approval_scope_changed'));
+
+test('payment checks the buyer of the returned purchase', t =>
+  exercise(t, false, ({ purchase }) => { purchase.terms.buyer.wallet = other; }, 'approval_scope_changed'));
+
+test('payment checks the approval expiry in the purchase terms', t =>
+  exercise(t, false, ({ purchase }) => { purchase.terms.approvalExpiresAt = iso(T0); }, 'payment_window_elapsed'));
+
+test('payment checks the signed deadline in the retained CREATE', t =>
+  checkRetained(t, record => { record.signedTransaction.content.data[1].data.terms.deadline = T0; }, 'payment_window_elapsed'));
+
+test('payment checks the signed Agreement deadline saved with the purchase', t =>
+  exercise(t, false, ({ protocol }) => { protocol.agreement.artifact.terms.deadline = T0; }, 'payment_window_elapsed'));
+
+test('payment checks the end of the seller session begin scope', t =>
+  exercise(t, false, ({ protocol }) => { protocol.sessionBegin.scope.expiresAt = T0; }, 'session_key_expired'));
+
+test('payment checks the expiry of the seller session approval snapshot', t =>
+  exercise(t, false, ({ protocol }) => { protocol.sessionBegin.approvalSnapshot.expiresAt = T0; }, 'session_key_expired'));
