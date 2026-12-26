@@ -3,7 +3,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
-import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { commitmentKey } from './commitment-window.mjs';
@@ -28,6 +28,24 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   const paymentReported = job => db.prepare('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?').get(job)
     || db.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, paths.payments)
     || (commands() && db.prepare('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?').get(job, paths.payments));
+
+  // The accounting claim locates an order. Only its completed, authenticated answer proves payment.
+  function paymentFor({ hash: txHash, blockNumber }, buyer) {
+    const claim = db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(txHash);
+    if (!claim) return null;
+    const { jobId } = claim, path = paths.payments, target = { jobId, seller, path };
+    if (claim.operationId !== wireOperationId(target)) return null;
+    const session = agent.durableSessionOf(jobId);
+    if (session?.jobId !== jobId || session.settlementBound !== true || session.settlementCredit === 'indeterminate'
+      || !agent.retainsPaymentClaim(jobId, { txHash, payerPayingKey: buyer })) return null;
+    const terms = agreementTerms(session.agreement), work = session.nativeEvidenceWork ?? session.paymentWork;
+    const answer = inspectWireOperation(journal, target);
+    if (terms.seller !== seller || terms.buyer !== buyer || terms.jobId !== jobId || terms.price.currency !== 'DEM'
+      || work?.intake?.settlementIdentity?.blockNumber !== blockNumber || contentHash(session.agreement) !== session.agreementHash
+      || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
+    return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer,
+      verify: () => agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome }) };
+  }
 
   function order(jobId) {
     if (!held() || paymentReported(jobId)) return null;
@@ -55,7 +73,8 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const body = JSON.parse(answer.outcome.text);
     if (body.status !== 'committed' || body.address !== commitment.logicalAddress) return null;
     const scope = hashOf({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: admission.admittedAt });
-    return { scope, address, payee, deadline, ref, tx, commitment };
+    return { scope, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
+      paymentFor: used => paymentFor(used, buyer) };
   }
 
   async function check({ key, row, artifacts, chain, pins }, turn) {

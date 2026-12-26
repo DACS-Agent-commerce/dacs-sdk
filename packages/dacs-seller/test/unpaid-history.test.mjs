@@ -151,6 +151,33 @@ for (const [label, content, number] of [
   });
 }
 
+test('only an exact verified completed payment of another price and order passes a seller transfer', async () => {
+  const { input, saved } = history();
+  const tx = 'a'.repeat(64), read = input.read;
+  input.read = nonce => nonce === 2 ? { hash: tx, content: transfer('seller'), blockNumber: 201, blockHash: hash } : read(nonce);
+  let verified = 0;
+  const record = { jobId: 'B', txHash: tx, amountOs: '1', answer: { state: 'completed', outcome: { status: 200 } },
+    verify: async () => { verified++; } };
+  input.unpaid.jobId = 'A';
+  input.unpaid.amountOs = '1';
+  input.unpaid.paymentFor = () => record;
+  assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+  input.unpaid.amountOs = '2';
+  for (const payment of [null, { ...record, answer: { state: 'pending' } },
+    { ...record, answer: { state: 'completed', outcome: { status: 409 } } },
+    { ...record, txHash: hash }, { ...record, jobId: 'A' }]) {
+    input.unpaid.paymentFor = () => payment;
+    assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+  }
+  assert.equal(verified, 0);
+  input.unpaid.paymentFor = () => ({ ...record, verify: async () => { throw new Error('unverified payment'); } });
+  await assert.rejects(checkUnpaidHistory(input), /unverified payment/);
+  assert.deepEqual(saved, []);
+  input.unpaid.paymentFor = used => used.hash === tx ? record : null;
+  assert.equal((await checkUnpaidHistory(input)).proven, true);
+  assert.equal(verified, 1);
+});
+
 test('storage writes and one-argument sends to other recipients pass the final observations', async () => {
   const { input } = history();
   input.read = async nonce => ({

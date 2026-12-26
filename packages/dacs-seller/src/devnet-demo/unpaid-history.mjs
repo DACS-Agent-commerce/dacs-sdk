@@ -1,3 +1,12 @@
+// A verified payment at the same price could also fit this Agreement.
+async function paidElsewhere(unpaid, used) {
+  const payment = unpaid.paymentFor?.(used);
+  if (!payment || payment.jobId === unpaid.jobId || payment.txHash !== used.hash
+    || payment.amountOs === unpaid.amountOs || payment.answer.state !== 'completed' || payment.answer.outcome.status !== 200) return false;
+  await payment.verify();
+  return true;
+}
+
 // A checkpoint covers a contiguous prefix of confirmed, non-paying transactions.
 // Only the final account, commitment and chain checks can complete the proof.
 export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads }) {
@@ -24,7 +33,7 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
         const send = content.data?.[1];
         if (content.type !== 'native' || content.data?.[0] !== 'native' || send?.nativeOperation !== 'send'
           || !Array.isArray(send.args) || ![1, 2].includes(send.args.length) || normalize(content.to) !== normalize(send.args[0])
-          || normalize(content.to) === payee) return { historyMissing: false };
+          || (normalize(content.to) === payee && !await paidElsewhere(unpaid, used))) return { historyMissing: false };
       }
       if (!await confirm()) return {};
       if (used.blockNumber > block.number) block = { number: used.blockNumber, hash: used.blockHash };
