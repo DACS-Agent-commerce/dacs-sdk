@@ -231,6 +231,42 @@ test('a busy, equal-nonce or changed wallet record is left untouched', async (t)
   }
 });
 
+test('settling a saved receipt fills only the missing wallet lane under its lock', async (t) => {
+  const w = await stoppedAt(t);
+  await checkAnchor(w);
+  const [key, record] = (await w.journal.entries()).find(laneRow);
+  const { lane, ...savedRecord } = record;
+  assert.equal(lane, JSON.stringify(['testnet', w.source.pins.chainIdentity, w.buyer.address]));
+  await w.journal.put(key, savedRecord);
+  w.reopen();
+  const writes = [], locks = [], reads = w.node.calls.length;
+  w.onLock = name => locks.push(name);
+  w.onPut = (name, value) => writes.push([name, value]);
+  assert.equal((await settle(w)).verification.outcome, 'verified');
+  assert.ok(locks.includes(key));
+  assert.deepEqual(writes, [[key, record]]);
+  assert.equal(w.node.calls.length, reads);
+  await repeat(w);
+  assert.equal(writes.length, 1);
+});
+
+for (const savedReceipt of [false, true]) {
+  test(`settlement requires the same lane and signed CREATE with a ${savedReceipt ? 'saved' : 'pending'} receipt`, async (t) => {
+    const w = await stoppedAt(t, 'wallet');
+    if (savedReceipt) await checkAnchor(w);
+    const [key, record] = (await w.journal.entries()).find(laneRow);
+    const partial = { ...record };
+    delete partial.lane;
+    for (const change of [{ lane: 'another lane' }, { lane: null }, { nonce: record.nonce + 1 },
+      { hash: 'b'.repeat(64) }, { signedTransaction: { ...record.signedTransaction, other: true } }]) {
+      await w.journal.put(key, { ...partial, ...change });
+      const before = await saved(w);
+      assert.equal((await settle(w)).verification.outcome, 'chain_unavailable');
+      assert.deepEqual(await saved(w), before);
+    }
+  });
+}
+
 test('a lower accepted nonce can be replaced by the included CREATE', async (t) => {
   const w = await stoppedAt(t, 'wallet'), [key, lane] = (await w.journal.entries()).find(laneRow);
   await w.journal.put(key, { ...lane, stage: 'broadcast-accepted', nonce: lane.nonce - 1, hash: 'd'.repeat(64) });
