@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { runReleaseCommand } from "./release-command.mjs";
-import { copyFileSync, lstatSync, closeSync, fstatSync, realpathSync } from "node:fs";
+import { readFileSync, writeFileSync, lstatSync, closeSync, fstatSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { createEvidencePublisher, publishRunRecord } from "./produce-qualification-manifest.mjs";
 import { cleanChildEnvironment, QualificationRunError } from "./qualification-mode-guard.mjs";
@@ -103,12 +103,18 @@ function installRecord(runId, bindings, imports) {
   };
 }
 
-function runRecord(runId, bindings, node, result, sha256Hex) {
+function runRecord(runId, bindings, node, result, sha256Hex, runInfo = {}) {
   const { paidCause, code, detail, paidWrites = [] } = result, kind = paidCause ? "two-process-paid-fee-unreadable" : "two-process-run";
   const cause = code ? (code + (typeof detail === "number" || text(detail) ? ": " + detail : "")).slice(0, 512) : null;
   return {
     id: kind + ":" + runId, kind, authority: "production", bindings, cause: paidCause ?? cause,
-    ...paidCause ? { status: "paid-fee-unreadable", readbackRunStep: READBACK_RUN_STEP } : { status: code ? "failed" : "passed", scope: "full", skipped: 0 },
+    ...paidCause ? { status: "paid-fee-unreadable", readbackRunStep: READBACK_RUN_STEP } : {
+      status: code ? "failed" : "passed", scope: "full", skipped: 0,
+      seller: text(runInfo.seller) ? runInfo.seller : null,
+      sellerOrigin: text(runInfo.sellerOrigin) ? runInfo.sellerOrigin : null,
+      jobId: text(result.jobId) ? result.jobId : text(runInfo.jobId) ? runInfo.jobId : null,
+      driverSha256: text(runInfo.driverSha256) ? runInfo.driverSha256 : null,
+    },
     evidence: [
       { name: "node-observed-evidence", sha256: node.observedEvidenceDigest },
       { name: "node-record-raw", sha256: node.rawRecordSha256 },
@@ -287,20 +293,26 @@ async function run(options, context) {
     remainingSeconds();
     await publishRunRecord(publisher, options.evidence, runId, installRecord(runId, bindings, imports));
     let result;
+    const runInfo = {};
     try {
       remainingSeconds();
       const dataDirectory = options["seller-data-dir"], { publicOrigin } = await ports.readBoundSellerConfig(dataDirectory);
+      runInfo.sellerOrigin = publicOrigin;
       seller = await ports.startSeller({ consumer: installed.consumers["with-native"], dataDirectory, env, seconds: remainingSeconds() });
       await waitReady(ports, publicOrigin, seller, remainingSeconds);
       remainingSeconds();
       const input = await driverInput(ports, config, publicOrigin, node.reviewedEntry.chainIdentity);
+      runInfo.seller = input.listing.seller;
       const cwd = installed.consumers["without-native"], driverPath = resolve(cwd, "qualification-client-driver.mjs");
-      copyFileSync(ports.driverSource, driverPath);
+      const driverBytes = readFileSync(ports.driverSource);
+      runInfo.driverSha256 = sha256Hex(driverBytes);
+      writeFileSync(driverPath, driverBytes);
       result = await qualify({ nodeBinary: process.execPath, driverPath, configPath: options["client-config"], input,
         passphraseFd: config.passphraseFd, approvalChannel, cwd, env, start: ports.driverStart }, remainingSeconds, ceilingOs);
+      runInfo.jobId = result.jobId;
     } catch (error) { result = failure = error instanceof QualificationRunError ? error : refusal(error.code ?? "qualification_failed", error); }
     await teardown();
-    await publishRunRecord(publisher, options.evidence, runId, runRecord(runId, bindings, node, result, sha256Hex));
+    await publishRunRecord(publisher, options.evidence, runId, runRecord(runId, bindings, node, result, sha256Hex, runInfo));
   } catch (error) {
     failure = error instanceof QualificationRunError ? error : refusal(error.code ?? "qualification_failed", error);
   } finally { await teardown(); }

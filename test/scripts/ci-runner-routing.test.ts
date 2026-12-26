@@ -355,7 +355,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     }
   });
 
-  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Its shard prepares that
+  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Each shard prepares that
   // consumer after the host build and before the harness, and both steps receive the same directory.
   it("prepares the locked seller consumer for the kit-client harness after `npm run host:build` and before the harness, with `DACS_SELLER_SMOKE_DIR` set on both steps", () => {
     const steps = SHARD.steps ?? [];
@@ -398,6 +398,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     expect(client?.env?.DACS_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(unit?.env?.DACS_UNIT_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(kitClient).toBeDefined();
+    expect(kitClient?.env?.DACS_KIT_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
     for (const event of EVENTS) {
       for (const entry of shards.plan(event) as Entry[]) {
         expect(holds(seller?.if, { matrix: entry })).toBe(entry.suite === "seller");
@@ -411,7 +412,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
       .test(s.run ?? ""))).toEqual([]);
   });
 
-  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to its own job.
+  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to the shard matrix.
   it("runs the kit-client harness on node 22 only, for every event", () => {
     for (const event of EVENTS) expect(legsRunning("Test the kit-client contract harness", event), event).toEqual(["22"]);
   });
@@ -484,6 +485,34 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
       for (const event of EVENTS) for (const node of MAIN_LEGS) expect(shards.verify(node, event, passing(event)).failures).toEqual([]);
     });
 
+    it("the result command fails Node 22 for each missing or failed kit-client shard by name", () => {
+      const dir = mkdtempSync(join(tmpdir(), "ci-verify-test-"));
+      const path = join(dir, "jobs.jsonl");
+      const event = "merge_group";
+      const jobs = passing(event);
+      function verifyResult(run: typeof jobs) {
+        writeFileSync(path, run.map((job) => JSON.stringify(job)).join("\n"));
+        return spawnSync(process.execPath, ["scripts/ci-shards.mjs", "verify", "--node", "22", "--event", event, "--jobs", path],
+          { cwd: repoRoot, encoding: "utf8" });
+      }
+      try {
+        expect(verifyResult(jobs).status).toBe(0);
+        for (const part of ["kit-client-1", "kit-client-2", "kit-client-3"]) {
+          const name = `build-test shard (node 22, ${part})`;
+          const missing = jobs.filter((job) => job.name !== name);
+          const failed = jobs.map((job) => job.name === name ? { ...job, conclusion: "failure" } : job);
+          for (const [run, reason] of [[missing, "0 jobs in this run, expected 1"], [failed, "completed/failure"]] as const) {
+            const result = verifyResult(run);
+            expect(result.status).toBe(1);
+            expect(result.stderr).toContain(`[ci-shards] FAIL ${name}: ${reason}`);
+            expect(shards.verify("24", event, run).failures).toEqual([]);
+          }
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it("fails a leg with a failed, cancelled, skipped or still-running shard", () => {
       for (const [status, conclusion] of [["completed", "failure"], ["completed", "cancelled"], ["completed", "skipped"], ["in_progress", null]]) {
         const jobs = passing("push").map((job) => job.name === shards.shardJobName("22", "client-2") ? { ...job, status, conclusion } : job);
@@ -505,7 +534,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   describe("file assignment", () => {
     it("puts every file in exactly one shard, including files with no recorded weight", () => {
       const files = ["a.test.mjs", "b.test.mjs", "new-1.test.mjs", "new-2.test.mjs", "new-3.test.mjs", ...Object.keys(shards.WEIGHTS.client)];
-      for (const suite of ["seller", "client"]) {
+      for (const suite of ["seller", "client", "kit-client"]) {
         // checkPartition also requires each of the suite's SPLIT_FILES to be present (here unsplit: a whole file).
         const all = [...files, ...shards.SPLIT_FILES[suite].filter((file: string) => !files.includes(file))];
         const parts: string[][] = shards.assign(suite, all);

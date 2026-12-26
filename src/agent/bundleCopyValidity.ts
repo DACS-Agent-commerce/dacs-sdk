@@ -3,10 +3,7 @@ import { isCanonicalBase64Url } from "../artifacts/signatures.js";
 import { isAnyAttestationBundle } from "../artifacts/validators.js";
 import { contentHash, stripSignature } from "../canonical/index.js";
 import { signedBytes } from "../crypto/index.js";
-import {
-  parseCanonicalClaimReference,
-  sameCanonicalClaimIdentity,
-} from "../identity/claimReference.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import type { BundleRole } from "./bundleConsistency.js";
 import type { Verifier } from "../crypto/byteSignerTypes.js";
 import type { EvidenceBoundBundleVerification } from "./evidenceBoundBundle.js";
@@ -148,30 +145,22 @@ export async function verifyBundleCopy(
       reason: `anchor role "${role}" has no canonical party claim`,
     };
   }
-  const partyClaims = parties
-    .map((party) => party["primaryClaim"])
-    .filter((claim): claim is string =>
-      typeof claim === "string" && claim.length > 0
-    );
   const buyer = parties.find((party) => party["role"] === "buyer")?.["primaryClaim"];
   const seller = parties.find((party) => party["role"] === "seller")?.["primaryClaim"];
   if (typeof buyer !== "string" || typeof seller !== "string") {
     return { valid: false, reason: "bundle does not identify both required party signers" };
   }
-  const requiredSigners = [buyer, seller];
+  // CF-3 identities. A claim that is not canonical has none (null), and no signer matches it.
+  const requiredSigners = [claimIdentityKey(buyer), claimIdentityKey(seller)];
+  const partyIdentities = new Set<string | null>();
   for (const party of parties) {
-    const claim = party["primaryClaim"];
-    if (
-      party["role"] === "orchestrator" &&
-      typeof claim === "string" &&
-      !sameCanonicalClaimIdentity(claim, buyer) &&
-      !sameCanonicalClaimIdentity(claim, seller)
-    ) {
-      requiredSigners.push(claim);
-    }
+    const identity = claimIdentityKey(party["primaryClaim"]);
+    partyIdentities.add(identity);
+    if (party["role"] === "orchestrator") requiredSigners.push(identity);
   }
 
   const signers: string[] = [];
+  const signerIdentities = new Set<string | null>();
   for (const entry of entries) {
     if (!isObj(entry)) {
       return { valid: false, reason: "malformed bundle signature entry" };
@@ -191,21 +180,14 @@ export async function verifyBundleCopy(
     if (algorithm !== "ed25519") {
       return { valid: false, reason: `unsupported bundle signature algorithm "${algorithm}"` };
     }
-    if (!partyClaims.some((claim) =>
-      sameCanonicalClaimIdentity(claim, party)
-    )) {
+    const identity = claimIdentityKey(party);
+    if (identity === null || !partyIdentities.has(identity)) {
       return { valid: false, reason: `signature party "${party}" is not a bundle party` };
     }
     if (!isCanonicalBase64Url(value)) {
       return { valid: false, reason: `signature by ${party} is not canonical unpadded base64url` };
     }
-    const parsedParty = parseCanonicalClaimReference(party);
-    if (parsedParty === null) {
-      return { valid: false, reason: `signature party "${party}" is not canonical` };
-    }
-    const key = await deps.resolvePublicKey(
-      `${parsedParty.identity.scheme}:${parsedParty.identity.identifier}`,
-    );
+    const key = await deps.resolvePublicKey(identity);
     if (!key || key.length !== 32) {
       return { valid: false, reason: `signature party "${party}" could not be resolved` };
     }
@@ -217,23 +199,20 @@ export async function verifyBundleCopy(
       // A signature that resolves but does NOT verify taints the copy (§10.4.1).
       return { valid: false, reason: `signature by ${party} failed verification` };
     }
-    if (!signers.some((claim) => sameCanonicalClaimIdentity(claim, party))) {
+    if (!signerIdentities.has(identity)) {
+      signerIdentities.add(identity);
       signers.push(party);
     }
   }
 
   // (4) signer set + the §10.11 single-signed-abort exception.
-  const fullySigned = requiredSigners.every((party) =>
-    signers.some((signer) => sameCanonicalClaimIdentity(signer, party))
-  );
+  const fullySigned = requiredSigners.every((identity) => signerIdentities.has(identity));
   const outcome = typeof bundle["outcome"] === "string" ? bundle["outcome"] : "";
   const isAbort = ABORT_OUTCOMES.has(outcome);
   const singleSignedAbort =
     entries.length === 1 &&
     signers.length === 1 &&
-    signers.some((signer) =>
-      sameCanonicalClaimIdentity(signer, anchorRoleClaim)
-    ) &&
+    signerIdentities.has(claimIdentityKey(anchorRoleClaim)) &&
     isAbort;
   if (!fullySigned && !singleSignedAbort) {
     return {

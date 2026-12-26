@@ -45,7 +45,7 @@ export function lockWith(extra) {
 function resultRecord(kind, bindings) {
   const record = { id: `${kind}:run-1`, kind, status: "passed", authority: "production", bindings, evidence: [], cause: null };
   if (TEST_RUN_KINDS.has(kind)) record.testRun = { suiteSha256: digest("sha256", `suite ${kind}`), reportSha256: digest("sha256", `report ${kind}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: digest("sha256", "driver") });
   if (kind === "empty-directory-install") record.nodeVersions = ["v20.19.0", "v22.12.0"];
   return record;
 }

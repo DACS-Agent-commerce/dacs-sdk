@@ -185,10 +185,11 @@ jobs:
           DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
 
-      # One job on node 22, every harness file; it is not split.
+      # Each Node 22 shard runs its assigned harness files serially.
       - name: Test the kit-client contract harness
         if: matrix.suite == 'kit-client'
         env:
+          DACS_KIT_CLIENT_TEST_SHARD: ${{ matrix.shard }}
           DACS_SELLER_SMOKE_DIR: ${{ runner.temp }}/dacs-seller-consumer
         run: npm run kit-client:test
 

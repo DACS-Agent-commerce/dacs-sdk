@@ -130,5 +130,5 @@ export function fixtureRecords({ runId, sourceCommit, fresh, chainIdentity, regi
     nodeRecordSha256: digestOf(JSON.stringify({ chainIdentity, fixtureNode: true })) };
   const record = (kind, members) => ({ id: kind + ":" + runId, kind, status: cause === null ? "passed" : "failed", authority: AUTHORITY, bindings,
     evidence: evidence.toSorted((a, b) => a.name < b.name ? -1 : 1), cause: cause?.slice(0, CAUSE_LIMIT) ?? null, ...members });
-  return [record("two-process-run", { scope: scopeOf(registered), skipped: 0 }), record("empty-directory-install", { nodeVersions: [NODE20, "v" + nodeVersion].sort() })];
+  return [record("two-process-run", { scope: scopeOf(registered), skipped: 0, seller: "fixture-seller", sellerOrigin: "https://seller.invalid", jobId: "fixture-job", driverSha256: digestOf("fixture-driver") }), record("empty-directory-install", { nodeVersions: [NODE20, "v" + nodeVersion].sort() })];
 }

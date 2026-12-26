@@ -18,6 +18,7 @@ import {
   type ComponentSignatureVerification,
 } from "../artifacts/signatures.js";
 import {
+  claimIdentityKey,
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "../identity/claimReference.js";
@@ -612,21 +613,20 @@ function componentSignatureCheck(
   return { verdict: result.status, reason: result.reason };
 }
 
+/** `authorizedIdentities` holds the signers' `claimIdentityKey`s; a null among them authorizes nobody. */
 async function authenticateComponentReference(
   artifact: Record<string, unknown>,
   separator: DomainSeparator,
-  authorizedSigners: ReadonlySet<string> | null,
+  authorizedIdentities: ReadonlySet<string | null> | null,
   deps: VerifyBundleDeps,
 ): Promise<RefSignatureCheck> {
   const result = await verifyComponentSignature(artifact, separator, {
     isSignerAuthorized: (_record, signature) => {
-      if (!authorizedSigners) {
+      if (!authorizedIdentities) {
         throw new Error("artifact signer authorization could not be resolved");
       }
-      return parseCanonicalClaimReference(signature.signer) !== null &&
-        [...authorizedSigners].some((claim) =>
-          sameCanonicalClaimIdentity(claim, signature.signer)
-        );
+      const signer = claimIdentityKey(signature.signer);
+      return signer !== null && authorizedIdentities.has(signer);
     },
     resolvePublicKey: async (signature) => {
       const signer = parseCanonicalClaimReference(signature.signer);
@@ -794,13 +794,6 @@ async function authenticateAgreementReference(
     }
   }
   return { verdict: "valid", signers: authenticatedSigners };
-}
-
-function bundlePartySignerClaims(
-  bundle: AnyAttestationBundle,
-): ReadonlySet<string> | null {
-  const claims = bundle.parties.map((party) => party.primaryClaim);
-  return claims.length > 0 ? new Set(claims) : null;
 }
 
 /** DACS-1 §6.3.4 bundles pin the unsigned normative Listing scope. */
@@ -1139,42 +1132,39 @@ export async function verifyBundleCore(
       }>)
     : [];
 
+  // CF-3 identities in the order of the parties; null for a claim that is not canonical.
+  const partyIdentities = bundle.parties.map((party) => claimIdentityKey(party.primaryClaim));
+  const partyIdentitySet = new Set(partyIdentities);
+
   const signatures: SignatureCheck[] = [];
   const seenSignatureClaims = new Set<string>();
+  const validSignerIdentities = new Set<string>();
   for (const s of sigs) {
     const party = typeof s.party === "string" ? s.party : "";
-    const parsedParty = parseCanonicalClaimReference(party);
-    const canonicalParty = parsedParty !== null;
-    const canonicalPartyIdentity = parsedParty
-      ? `${parsedParty.identity.scheme}:${parsedParty.identity.identifier}`
-      : null;
-    const authorizedParty = parsedParty !== null && bundle.parties.some(
-      (candidate) =>
-        sameCanonicalClaimIdentity(candidate.primaryClaim, party),
-    );
+    const identity = claimIdentityKey(party);
     const encodedSignature = typeof s.value === "string" ? s.value : "";
     const signatureBytes = isCanonicalBase64Url(encodedSignature)
       ? Uint8Array.from(Buffer.from(encodedSignature, "base64url"))
       : null;
     let verdict: SignatureVerdict;
-    if (!canonicalParty) {
+    if (identity === null) {
       verdict = "unverified";
     } else if (
-      !authorizedParty ||
+      !partyIdentitySet.has(identity) ||
       s.algorithm !== "ed25519" ||
       signatureBytes === null ||
       signatureBytes.length !== 64 ||
-      seenSignatureClaims.has(canonicalPartyIdentity!)
+      seenSignatureClaims.has(identity)
     ) {
       // §10.4.1 / CORE §B.7: every carried signature must name a session
       // party, dispatch by its declared algorithm, and use exact SIG-6 bytes.
       // Unsupported algorithms are never reinterpreted as Ed25519.
       verdict = "invalid";
     } else {
-      seenSignatureClaims.add(canonicalPartyIdentity!);
+      seenSignatureClaims.add(identity);
       // Resolve once. The branch above deliberately avoids exposing an
       // unauthorized or algorithm-confused signature to caller callbacks.
-      const resolvedKey = await deps.resolvePublicKey(canonicalPartyIdentity!);
+      const resolvedKey = await deps.resolvePublicKey(identity);
       if (!resolvedKey) {
         verdict = "unverified";
       } else if (
@@ -1190,6 +1180,7 @@ export async function verifyBundleCore(
           Uint8Array.from(resolvedKey),
         );
         verdict = verified === true ? "valid" : "invalid";
+        if (verdict === "valid") validSignerIdentities.add(identity);
       }
     }
     signatures.push({ party, verdict });
@@ -1355,7 +1346,7 @@ export async function verifyBundleCore(
         await authenticateComponentReference(
           prefetchedNormativeListing,
           ARTIFACT_SEPARATORS.Listing,
-          publisher ? new Set([publisher]) : null,
+          publisher ? new Set([claimIdentityKey(publisher)]) : null,
           deps,
         ),
       );
@@ -1475,7 +1466,7 @@ export async function verifyBundleCore(
         await authenticateComponentReference(
           evidence.value,
           ARTIFACT_SEPARATORS.SettlementEvidence,
-          authorizedSigner === null ? null : new Set([authorizedSigner]),
+          authorizedSigner === null ? null : new Set([claimIdentityKey(authorizedSigner)]),
           deps,
         ),
       );
@@ -1498,12 +1489,10 @@ export async function verifyBundleCore(
         try {
           const candidate =
             composite.value as unknown as CompositeVerificationRecord;
-          const boundParty = bundle.parties.find(
-            (party) =>
-              sameCanonicalClaimIdentity(
-                party.primaryClaim,
-                candidate.evaluatedParty,
-              ) &&
+          const evaluated = claimIdentityKey(candidate.evaluatedParty);
+          const boundParty = evaluated !== null && bundle.parties.some(
+            (party, index) =>
+              partyIdentities[index] === evaluated &&
               party.bundleHash === candidate.bundleHash,
           );
           if (candidate.jobId !== bundle.jobId || !boundParty) {
@@ -1550,7 +1539,7 @@ export async function verifyBundleCore(
             authenticateComponentReference(
               artifact,
               "dacs-amendment:v1:",
-              bundlePartySignerClaims(bundle),
+              bundle.parties.length > 0 ? partyIdentitySet : null,
               deps,
             ),
         )
@@ -1565,7 +1554,7 @@ export async function verifyBundleCore(
       (artifact) => {
         const scope = stripSignature(artifact) as Record<string, unknown>;
         const signers =
-          typeof scope.rater === "string" ? new Set([scope.rater]) : null;
+          typeof scope.rater === "string" ? new Set([claimIdentityKey(scope.rater)]) : null;
         return authenticateComponentReference(
           artifact,
           RATING_SEPARATOR,
@@ -1576,17 +1565,17 @@ export async function verifyBundleCore(
     );
     if (checked.check.verdict === "ok" && checked.value) {
       const scope = stripSignature(checked.value) as Record<string, unknown>;
-      const rater = bundle.parties.find(
-        (party) => sameCanonicalClaimIdentity(party.primaryClaim, scope.rater),
-      );
+      const rater = claimIdentityKey(scope.rater);
+      const rated = claimIdentityKey(scope.target);
       const target = bundle.parties.find(
-        (party) => sameCanonicalClaimIdentity(party.primaryClaim, scope.target),
+        (_party, index) => rated !== null && partyIdentities[index] === rated,
       );
       if (
         scope.jobId !== bundle.jobId ||
-        !rater ||
+        rater === null ||
+        !partyIdentitySet.has(rater) ||
         !target ||
-        sameCanonicalClaimIdentity(rater.primaryClaim, target.primaryClaim) ||
+        rater === rated ||
         target.role !== scope.targetRole ||
         (target.role !== "buyer" && target.role !== "seller")
       ) {
@@ -1671,7 +1660,7 @@ export async function verifyBundleCore(
         await authenticateComponentReference(
           listing,
           ARTIFACT_SEPARATORS.Listing,
-          publisher ? new Set([publisher]) : null,
+          publisher ? new Set([claimIdentityKey(publisher)]) : null,
           deps,
         ),
       );
@@ -1681,20 +1670,16 @@ export async function verifyBundleCore(
 
   const anyInvalid = signatures.some((c) => c.verdict === "invalid");
   const anyError = signatures.some((c) => c.verdict === "error");
-  const anyValid = signatures.some((c) => c.verdict === "valid");
-  const validSignatureClaims = signatures
-    .filter((c) => c.verdict === "valid")
-    .map((c) => c.party);
+  const anyValid = validSignerIdentities.size > 0;
   const missingRequiredSignatures = requiredSignatureClaims(
     bundle,
     agreementArtifact,
     parties,
     signatures.length,
-  ).filter((claim) =>
-    !validSignatureClaims.some((candidate) =>
-      sameCanonicalClaimIdentity(candidate, claim)
-    )
-  );
+  ).filter((claim) => {
+    const identity = claimIdentityKey(claim);
+    return identity === null || !validSignerIdentities.has(identity);
+  });
   const sigOk = canonicalBundleClaims && anyValid && !anyInvalid && !anyError;
   const fullyVerified =
     canonicalBundleClaims &&

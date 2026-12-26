@@ -119,7 +119,7 @@ async function doctor(): Promise<Readonly<DacsLiveDoctorReportV1>> {
   return runDacsLiveDoctorV1({
     phase: "post-start",
     scope: "start",
-    sdkVersion: "0.1.0-alpha.2",
+    sdkVersion: "0.1.0-alpha.3",
     standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
     profile: DACS_NODE_LIVE_PROFILE,
     now: () => NOW,

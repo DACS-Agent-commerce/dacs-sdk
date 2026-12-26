@@ -1461,13 +1461,16 @@ test("a mismatched archive, graph or node identity, a missing or duplicate revie
   assert.deepEqual(ok.inputs(), [{ sellerOrigin, buyerPublicOrigin: buyerConfig.publicOrigin, listing,
     pinnedIdentity: ok.identities.node.chainIdentity }]);
   assert.deepEqual([record.status, record.authority, record.scope, record.skipped, record.cause], ["passed", "production", "full", 0, null]);
+  assert.deepEqual([record.seller, record.sellerOrigin, record.driverSha256], [listing.seller, sellerOrigin, sha256Hex(readFileSync(fixturePath("stand-in-child")))]);
+  assert.equal(typeof record.jobId, "string");
+  assert.ok(record.jobId.length > 0);
   assert.deepEqual(record.bindings, recordBindings(ok.identities, ok.graphs));
   assert.equal(record.bindings.archives.length, 5);
   assert.equal(record.bindings.nodeRecordSha256, ok.identities.node.recordSha256);
   assert.deepEqual(Object.keys(record.bindings.graphs).sort(), [...QUALIFICATION_GRAPH_NAMES].sort());
   assert.deepEqual(record.evidence.slice(0, 2), [{ name: "node-observed-evidence", sha256: ok.observation.evidence.digest },
     { name: "node-record-raw", sha256: ok.identities.nodeRecord.sha256 }]);
-  await checkRecordRoundTrip(ok, record, ["scope", "skipped", "bindings"]);
+  await checkRecordRoundTrip(ok, record, ["scope", "skipped", "seller", "sellerOrigin", "jobId", "driverSha256", "bindings"]);
   for (const code of ["node_pin_unmatched", "node_pin_ambiguous", "node_read_unavailable", "node_read_timeout"]) {
     const setup = await clientRun(t), { nodePorts } = setup;
     if (code === "node_pin_unmatched") nodePorts.builds = [];
@@ -2357,7 +2360,8 @@ test("plugin wrapper refuses a tree, listing or file over its entry and size lim
   const { tree, file, listing, folder, oid, results } = fixture;
   const row = index => `100644 blob ${oid}\t${folder}/entry-${index}\0`;
   results[1].stdout = listing + Array.from({ length: 20_000 - listing.split("\0").length + 1 }, (_, index) => row(index)).join("");
-  await passPlugin(fixture);
+  // At the limit the listing is read, and its first entry that the tree lacks is named.
+  assert.equal((await refusePlugin(fixture, sourceMismatch("tracked-file-missing"))).message, "tracked-file-missing: entry-0");
   results[1].stdout += row(20_000);
   await refusePlugin(fixture, limit);
   results[1].stdout = listing;
@@ -2504,4 +2508,26 @@ test("plugin source check reads the tracked files at the revision it is given an
   }
   assert.deepEqual(unused.calls, []);
   assert.deepEqual(evidenceSnapshot(fixture.evidence), before);
+});
+
+test("plugin source check fails when a tracked file outside the suite is missing and names it", async t => {
+  const fixture = await pluginControl(t, "stdio");
+  const { preflightPlugin } = await pluginModule();
+  const { assertSourceBound } = await pluginTreeModule();
+  const missing = "extra-reviewed.mjs";
+  fixture.results[1].stdout += `100644 blob ${fixture.oid}\t${fixture.folder}/${missing}\0`;
+  const { options, context } = pluginAttempt(fixture);
+  await assert.rejects(preflightPlugin(options, context), {
+    code: "plugin_tree_source_mismatch", detail: { reason: "tracked-file-missing" }, message: /extra-reviewed\.mjs/,
+  });
+  const present = await pluginControl(t, "stdio");
+  const lsTree = `${present.results[1].stdout}100644 blob ${present.oid}\t${present.folder}/package-lock.json\0`;
+  const manifestBlob = present.results[2].stdout;
+  const attempt = pluginAttempt(present);
+  const checked = await preflightPlugin(attempt.options, attempt.context);
+  await assertSourceBound({
+    git: async args => args[0] === "ls-tree" ? lsTree : manifestBlob,
+    fs: attempt.context.fs, tree: checked.tree, plugin: checked.plugin, suite: checked.suite, roots: checked.roots,
+    archives: checked.identities.archives, revision: checked.identities.pluginRevisions[checked.plugin],
+  });
 });

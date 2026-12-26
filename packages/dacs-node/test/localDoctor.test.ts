@@ -21,7 +21,7 @@ import {
 
 const BUYER = `did:demos:agent:${"a".repeat(64)}`;
 const SELLER = `did:demos:agent:${"b".repeat(64)}`;
-const SDK_VERSION = "0.1.0-alpha.2";
+const SDK_VERSION = "0.1.0-alpha.3";
 
 describe("built-in local doctor probes", () => {
   const roots: string[] = [];

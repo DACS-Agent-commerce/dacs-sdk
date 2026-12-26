@@ -9,6 +9,7 @@ import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import {
   canonicalDemosAgentPublicKey,
   parseCanonicalClaimReference,
@@ -223,11 +224,12 @@ async function authenticateListingSnapshot(
     ARTIFACT_SEPARATORS.Listing,
     {
       // DACS-1 §6.3.4: signer MUST occur in seller.identity.claims.
-      isSignerAuthorized: (_artifact, signature) =>
-        readable.listing.seller.identity.claims.some(
-          (claim) =>
-            sameCanonicalClaimIdentity(claim.ref, signature.signer),
-        ),
+      isSignerAuthorized: (_artifact, signature) => {
+        const signer = claimIdentityKey(signature.signer);
+        return readable.listing.seller.identity.claims.some(
+          (claim) => claimIdentityKey(claim.ref) === signer && signer !== null,
+        );
+      },
       resolvePublicKey: async (signature) => {
         const parsedSigner = parseCanonicalClaimReference(signature.signer);
         if (parsedSigner === null) return null;

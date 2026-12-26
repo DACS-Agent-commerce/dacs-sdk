@@ -50,9 +50,10 @@ const BINDING_KEYS = ["sourceCommit", "archives", "graphs", "pluginRevisions", "
 const ARCHIVE_KEYS = ["name", "version", "integrity"];
 const EVIDENCE_KEYS = ["name", "sha256"];
 const TEST_RUN_KEYS = ["suiteSha256", "reportSha256", "requiredChecks", "passedRequired"];
-const KIND_KEYS = { "two-process-run": ["scope", "skipped"], "empty-directory-install": ["nodeVersions"] };
+const KIND_KEYS = { "two-process-run": ["scope", "skipped", "seller", "sellerOrigin", "jobId", "driverSha256"], "empty-directory-install": ["nodeVersions"] };
 const MAX_EVIDENCE = 16;
 const MAX_NAME_LENGTH = 128;
+const MAX_RUN_FIELD_LENGTH = 256;
 const MAX_CAUSE_LENGTH = 512;
 
 const HEX40 = /^[0-9a-f]{40}$/;
@@ -150,11 +151,23 @@ function checkTestRun(record, path) {
   }
 }
 
+function expectHttpsOrigin(value, path) {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_RUN_FIELD_LENGTH || !URL.canParse(value)) {
+    malformed(path, "must be an HTTPS origin");
+  }
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.origin !== value) malformed(path, "must be an HTTPS origin");
+}
+
 function checkKindMembers(record, path) {
   if (TEST_RUN_KINDS.has(record.kind)) checkTestRun(record, path);
   if (record.kind === "two-process-run") {
     expectOneOf(record.scope, `${path}.scope`, ["full", "imports-only"]);
     if (!isCount(record.skipped)) malformed(`${path}.skipped`, "must be a non-negative safe integer");
+    if (record.status === "passed" || record.seller !== null) expectText(record.seller, `${path}.seller`, MAX_RUN_FIELD_LENGTH);
+    if (record.status === "passed" || record.sellerOrigin !== null) expectHttpsOrigin(record.sellerOrigin, `${path}.sellerOrigin`);
+    if (record.status === "passed" || record.jobId !== null) expectText(record.jobId, `${path}.jobId`, MAX_RUN_FIELD_LENGTH);
+    if (record.status === "passed" || record.driverSha256 !== null) expectString(record.driverSha256, `${path}.driverSha256`, HEX64);
   }
   if (record.kind === "empty-directory-install") {
     const versions = record.nodeVersions;
