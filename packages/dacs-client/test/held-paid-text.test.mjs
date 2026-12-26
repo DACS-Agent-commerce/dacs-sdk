@@ -6,7 +6,6 @@ import test from 'node:test';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
 const { committedPurchase, outcomeOf, paidReportLost, protocolOf, recheck, viewOf } = await import('./helpers/paid-access-world.mjs');
-const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
 
 const held = (why) => `paid, delivery not confirmed yet; do not pay again (held: ${why})`;
@@ -76,15 +75,16 @@ test('a paid purchase that is held before the seller is asked says so too, and t
 });
 
 test('a paid purchase whose approval holds the buyer\'s own resume of a withheld payment is refused with the same text', async (t) => {
-  const { b, p, minute } = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } });
+  const { b, p, minute } = await committedPurchase(t, { world: { sendControl: true } });
   minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
   await outcomeOf(() => p.call('reportWalletResult', { txHash: b.buyerPays(p) }));
-  const { sellerSuspension } = protocolOf(b, p), sent = b.commandSends().length;
+  const { resumeSuspensionId } = viewOf(b, p), sent = b.commandSends().length;
+  assert.equal(typeof resumeSuspensionId, 'string');
   b.control.change = closed('approval_withdrawn');
-  await assert.rejects(p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id }), { code: 'approval_withdrawn', message: held('its approval was withdrawn') });
-  assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).sellerSuspension, b.commandSends().length], ['settled_verified', sellerSuspension, sent]);
+  await assert.rejects(p.call('protocolRecheck', { resumeSuspensionId }), { code: 'approval_withdrawn', message: held('its approval was withdrawn') });
+  assert.deepEqual([b.stored(p.id).status, viewOf(b, p).resumeSuspensionId, protocolOf(b, p).sellerSuspension, b.commandSends().length], ['settled_verified', resumeSuspensionId, undefined, sent]);
 });
 
 test('a purchase whose payment was handed out and not verified says that it may have been sent when its network is not this program\'s', async (t) => {

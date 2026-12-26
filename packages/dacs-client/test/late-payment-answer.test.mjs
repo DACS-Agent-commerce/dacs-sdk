@@ -9,7 +9,6 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
-const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -137,17 +136,18 @@ test('a withdrawn or changed approval and a stopped host still hold a late repor
 });
 
 test('a request of another kind does not leave once the approval has ended, also for a paid purchase', async (t) => {
-  const w = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } }), { b, p } = w;
+  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
   w.minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
   await outcomeOf(() => p.call('reportWalletResult', { txHash: b.buyerPays(p) }));
-  const { sellerSuspension } = protocolOf(b, p), before = b.commandSends().length;
+  const { resumeSuspensionId } = viewOf(b, p), before = b.commandSends().length;
   w.minute(9);
-  // The buyer resumes the withheld payment, which first asks for the seller's state; the approval ends before that request is written.
+  assert.equal(resumeSuspensionId, entriesOn(b, p)[0][0]);
+  // Approval ends while the buyer connects for the signed state read.
   let ended = 0;
   b.beforeConnect(() => { ended++; w.minute(31); });
-  await outcomeOf(() => p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id }));
+  await outcomeOf(() => p.call('protocolRecheck', { resumeSuspensionId }));
   assert.deepEqual([ended, b.commandSends().slice(before)], [1, []]);
 });
 

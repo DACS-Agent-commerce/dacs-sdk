@@ -292,8 +292,7 @@ test('a paid order saved with such an answer before the times of its sends were 
 });
 
 test('a progress lookup after a declined delivery leads to one linked report in the same session', async (t) => {
-  const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
-  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: { capabilities: withOwnKeyObject } }), p = await approvedPaidPurchase(b);
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
   let release;
   const waiting = new Promise((resolve) => { release = resolve; });
   b.approval.script.push(async (_request, grant) => {
@@ -310,8 +309,15 @@ test('a progress lookup after a declined delivery leads to one linked report in 
   assert.notEqual(next, id);
   assert.equal(linked.reaskOf, id);
   assert.deepEqual(savedCommandBody(linked).body, savedCommandBody(first).body);
-  assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required');
+  const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+  const view = protocolView(b.stored(p.id), { now: b.now });
+  assert.deepEqual([linked.stage, linked.answer, view.sellerSuspension, view.resumeSuspensionId], ['pending', undefined, undefined, next]);
+  assert.equal(b.relayed(PAYMENTS).at(-1).host.status, 503);
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 1]);
+  b.approval.script.push('refuse');
+  await p.call('protocolRecheck', { resumeSuspensionId: next });
+  assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required');
+  assert.deepEqual([entriesOn(b, p).at(-1)[1].resumeOf, effectsOf(b, p).deliverable], [next, 0]);
 });
 
 test('a late report of an indeterminate payment records one send and waits after an unsigned undecided answer', async (t) => {

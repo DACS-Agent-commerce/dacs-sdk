@@ -31,7 +31,7 @@ import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { INACTIVE_FORK_NETWORK_INFO } from './helpers/network-info.mjs';
-import { assertUndecided } from './helpers/undecided-answer.mjs';
+import { assertUndecided, assertUnsigned } from './helpers/undecided-answer.mjs';
 
 const { proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
 // The host's lease of an open wire attempt (the native payment world's).
@@ -635,7 +635,7 @@ function pausePaymentAnswers(t) {
 }
 
 test('an early payment answer with an unavailable credit check leaves the running command pending', async (t) => {
-  const w = await ownKeyPaymentWorld(t), s = await paidReady(w), id = 'TEST-early-credit';
+  const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), id = 'TEST-early-credit';
   const approval = holdNextSendApproval(w), payment = t.mock.method(w.agent(), 'submitDelegatedPayment');
   w.wallet.grant.send = 'open';
   const answers = pausePaymentAnswers(t);
@@ -647,6 +647,7 @@ test('an early payment answer with an unavailable credit check leaves the runnin
     w.advance(PAYMENT_ANSWER_WAIT_MS);
     answers.tick();
     const answer = await first, row = rowOf(w, id);
+    assertUnsigned(answer, 'credit unavailable');
     assert.deepEqual([answer.status, refusalOf(answer)], [503, 'operation_uncertain'], answer.text);
     assert.deepEqual([row.state, row.text, row.scope, w.wallet.record.broadcast], ['pending', null, null, 0]);
   } finally {

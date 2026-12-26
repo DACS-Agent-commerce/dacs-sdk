@@ -352,7 +352,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   cosignature_answer_unavailable (409) when the agent names no co-signature pass for it, operation_uncertain (503) when the credit
  *   check or the pass lookup fails, and, for a payment's, payment_already_recorded (409) when the agent retains another claim's
  *   payment work for the job and the agent's own refusal on a host not assembled for authenticated payment. A Base answer of 408 or
- *   5xx other than the payment's withheld refusal is returned signed and leaves the row pending for the next retry.
+ *   5xx leaves the row pending unless the signer accepts a withheld payment refusal. The package key leaves undecided answers unsigned.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
@@ -429,8 +429,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       updateCommand(tx, row, SUSPEND_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, kept === null ? null : canonicalize(kept)]);
       if (row.pointer !== null) tx.db.prepare(RESUSPENDED_SQL).run(row.capabilityDigest, row.requestId);
     });
-    // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
-    // leaves the row pending for the next retry. A resume answered while its payment still runs has not resumed the rows it holds yet.
+    // The package key declines undecided refusals at signCommandAnswer. A signer that accepts a 408 or another 5xx
+    // leaves the row pending. A resume answered while its payment still runs keeps the rows it holds.
     else if (answer.status !== 408 && answer.status < 500) {
       completeCommand(row, answer, row.pointer !== null && answer.status === 200 && !isPaymentInProgress(baseAnswer) ? RESUMED_SQL : null);
     }
