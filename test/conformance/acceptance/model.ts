@@ -116,7 +116,7 @@ const steps: Record<string, Step> = {
   "the time of Pay ends": (s) => s.pay !== "none" ? { payOver: true } : null,
   "the operator stops the job": () => ({ stopped: true }),
   "the profiles differ": (s) => s.match === "none" ? setWrong(s, "profile") : null,
-  "both sides are one party": (s) => s.seller === "none" && s.buyer === "none" ? setWrong(s, "party") : null,
+  "both sides are one party": (s) => s.match === "none" ? setWrong(s, "party") : null,
   "a fact is missing for the page": (s) => setWrong(s, "page"),
   "a limit no longer allows it": (s) => setWrong(s, "limit"),
   "the transfer differs from the checked text": (s) => setWrong(s, "transfer"),
@@ -328,7 +328,7 @@ for (const result of RESULTS) {
 // What one running process of the buyer does. The second one can do the same.
 for (const [n, me, other] of [["1", "one", "two"], ["2", "two", "one"]] as const) {
   steps[`${n} prepares the purchase`] = (s, t) => {
-    if (s[me] !== "nothing" || s.match !== "none" || !next(s, t) || s.wrong === "profile") return null;
+    if (s[me] !== "nothing" || s.match !== "none" || !next(s, t) || s.wrong === "profile" || s.wrong === "party") return null;
     if (!t.ok("the seller is on the own list", s.listed === "yes")) return null;
     return { match: "expected" };
   };
