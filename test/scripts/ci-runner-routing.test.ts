@@ -355,7 +355,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     }
   });
 
-  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Its shard prepares that
+  // The kit-client harness's installed-seller tests start the seller from a prepared consumer. Each shard prepares that
   // consumer after the host build and before the harness, and both steps receive the same directory.
   it("prepares the locked seller consumer for the kit-client harness after `npm run host:build` and before the harness, with `DACS_SELLER_SMOKE_DIR` set on both steps", () => {
     const steps = SHARD.steps ?? [];
@@ -398,6 +398,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
     expect(client?.env?.DACS_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(unit?.env?.DACS_UNIT_TEST_SHARD).toBe("${{ matrix.shard }}");
     expect(kitClient).toBeDefined();
+    expect(kitClient?.env?.DACS_KIT_CLIENT_TEST_SHARD).toBe("${{ matrix.shard }}");
     for (const event of EVENTS) {
       for (const entry of shards.plan(event) as Entry[]) {
         expect(holds(seller?.if, { matrix: entry })).toBe(entry.suite === "seller");
@@ -411,7 +412,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
       .test(s.run ?? ""))).toEqual([]);
   });
 
-  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to its own job.
+  // The kit-client harness ran on the node 22 leg of build-test-main before it moved to the shard matrix.
   it("runs the kit-client harness on node 22 only, for every event", () => {
     for (const event of EVENTS) expect(legsRunning("Test the kit-client contract harness", event), event).toEqual(["22"]);
   });
@@ -505,7 +506,7 @@ describe("build-test shards (.github/workflows/ci.yml, scripts/ci-shards.mjs)", 
   describe("file assignment", () => {
     it("puts every file in exactly one shard, including files with no recorded weight", () => {
       const files = ["a.test.mjs", "b.test.mjs", "new-1.test.mjs", "new-2.test.mjs", "new-3.test.mjs", ...Object.keys(shards.WEIGHTS.client)];
-      for (const suite of ["seller", "client"]) {
+      for (const suite of ["seller", "client", "kit-client"]) {
         // checkPartition also requires each of the suite's SPLIT_FILES to be present (here unsplit: a whole file).
         const all = [...files, ...shards.SPLIT_FILES[suite].filter((file: string) => !files.includes(file))];
         const parts: string[][] = shards.assign(suite, all);

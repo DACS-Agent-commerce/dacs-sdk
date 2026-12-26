@@ -1,4 +1,4 @@
-// scripts/ci-shards.mjs, scripts/ci-test-names.mjs and the shard entry of scripts/run-seller-tests.mjs: the shard
+// scripts/ci-shards.mjs, scripts/ci-test-names.mjs and the seller and kit-client runners: the shard
 // split, and the per-test split of a long file.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -264,6 +264,63 @@ test("a new kit-client file without a weight still runs in exactly one shard", (
   assert.deepEqual(failures, []);
   assert.deepEqual(shards.flat().filter(({ file }) => file === added), [{ file: added, tests: null }]);
   assert.deepEqual(checkWeights("kit-client", files, shards), []);
+});
+
+// Record the actual child arguments without starting the harness or any of its imports.
+function kitClientRunner(t) {
+  const dir = scratch(t, {
+    "capture.mjs": `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      childProcess.spawnSync = (command, args, { env }) => {
+        if ("DACS_KIT_CLIENT_TEST_SHARD" in env) throw new Error("shard leaked to test process");
+        console.log(JSON.stringify({ args, options: env.NODE_OPTIONS }));
+        return { status: 0 };
+      };
+      syncBuiltinESMExports();
+    `,
+  });
+  return (files, shard) => {
+    const env = { ...process.env };
+    if (shard === undefined) delete env.DACS_KIT_CLIENT_TEST_SHARD;
+    else env.DACS_KIT_CLIENT_TEST_SHARD = shard;
+    return spawnSync(process.execPath, ["--import", join(dir, "capture.mjs"), "scripts/run-kit-client-tests.mjs", ...files],
+      { cwd: repoRoot, encoding: "utf8", env });
+  };
+}
+
+test("the kit-client runner keeps the serial loader and runs the requested files or exactly the planned shard", (t) => {
+  const run = kitClientRunner(t);
+  const files = kitClientFiles();
+  const inputs = files.map((file) => join("test", "kit-client", file));
+  const flags = ["--experimental-vm-modules", "--experimental-test-module-mocks", "--test", "--test-concurrency=1"];
+  function check(input, shard, expected) {
+    const child = run(input, shard);
+    assert.equal(child.status, 0, child.stderr);
+    const { args, options } = JSON.parse(child.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(args, [...flags, ...expected]);
+    assert.match(options, /--import=file:.*\/test\/kit-client\/test-loader\.mjs/);
+  }
+  check(inputs, undefined, inputs);
+  check(inputs.slice(2, 4), undefined, inputs.slice(2, 4));
+  assign("kit-client", files).forEach((part, i) => {
+    check(inputs, `${i + 1}/3`, part.map((file) => join(kitClientDir, file)));
+  });
+});
+
+test("the kit-client runner rejects malformed or stale shards and incomplete file arguments before starting Node", (t) => {
+  const run = kitClientRunner(t);
+  const files = kitClientFiles().map((file) => join("test", "kit-client", file));
+  for (const shard of ["", "bad", "0/3", "4/3", "1/1", "2/4"]) {
+    const child = run(files, shard);
+    assert.notEqual(child.status, 0, shard);
+    assert.match(child.stderr, /is not K\/3 for the kit-client suite/);
+    assert.equal(child.stdout, "");
+  }
+  const omitted = run(files.slice(1), "1/3");
+  assert.notEqual(omitted.status, 0);
+  assert.match(omitted.stderr, /requires every harness file exactly once/);
+  assert.equal(omitted.stdout, "");
 });
 
 test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
