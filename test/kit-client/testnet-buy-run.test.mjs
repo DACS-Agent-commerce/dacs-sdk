@@ -7,6 +7,7 @@ import { writeResultRecord } from '../../scripts/testnet-buy/result-record.mjs';
 import { soleRetainedPurchase } from '../../scripts/testnet-buy/buyer.mjs';
 import { armRunDeadline, createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { COMMIT_WAIT_DEADLINE_MS, COMMIT_WAIT_INTERVAL_MS, COMMIT_WAIT_MAX_ATTEMPTS, createRunRecord, resolveNextStep, runPurchase } from '../../scripts/testnet-buy/steps.mjs';
+import { scriptedClock } from './paid-world.mjs';
 
 const ACCOUNT = 'local:TEST-buyer-address';
 const WALLET = 'TEST-buyer-address';
@@ -735,6 +736,23 @@ test('the routing table rejects malformed wildcard values and names every retain
     }
   }
 });
+
+for (const stage of ['agreement-signing', 'agreement-anchored']) {
+  test(`the paid world advances commitment rechecks from ${stage} without manual clock ticks`, async (t) => {
+    const world = { prepared: [] };
+    const clock = scriptedClock(world), latch = createRunLatch();
+    const buyer = happyBuyer({ prepareHook: () => world.prepared.push(RETAINED_ID) });
+    const pending = () => ({ operation: operation('agreement_pending', stage) });
+    buyer.on('agreementSubmit', pending).on('protocolRecheck', pending);
+    // The scripted buyer needs only microtasks. Release a stranded sleep so a regression fails promptly.
+    const guard = setImmediate(() => latch.stop('deadline'));
+    t.after(() => clearImmediate(guard));
+    const { record } = await drive({ buyer, clock, latch });
+    assert.equal(buyer.count('protocolRecheck'), COMMIT_WAIT_MAX_ATTEMPTS);
+    assert.equal(record.stop.code, 'agreement_commit_pending');
+    assert.equal(clock.timers.size, 0);
+  });
+}
 
 test('agreementCommitPending waits and rechecks via protocolRecheck without a new submit or signature until seller commits', async () => {
   const buyer = happyBuyer();
