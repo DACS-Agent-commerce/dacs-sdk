@@ -450,6 +450,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     // With no reader, no record or another binding, the request is refused.
     terminalStartWithin: (p, operationId) => (p.path === PROPOSAL || p.path === CONTEXT) && TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(p.jobId)) &&
       !(get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND operationId = ? AND state IN ('new', 'recover', 'completed', 'reserving')", p.jobId, operationId) && wireHoldsWithin(p)),
+    // A retired purchase still owns its payment. Require its closed binding and tuple, and a known wire state.
+    retiredPaymentWithin: p => {
+      if (!reservationLedger.jobRetiredWithin(p.jobId) || reservationLedger.jobHeldWithin(p.jobId) ||
+          !get('SELECT 1 FROM kit_job_owners WHERE job = ? AND closed = 1 AND agreement_hash = ?', p.jobId, p.agreementHash) ||
+          keptProfileText(p.jobId) !== canonicalize(p.profile)) return false;
+      const view = wireOperationView({ seller: p.seller, jobId: p.jobId, path: PAYMENT });
+      return view?.state === 'none' || (['pending', 'ended'].includes(view?.state) && view.binding === wireOperationBinding(p));
+    },
     retiredReplayWithin: (p, operationId) => {
       if (READ_ROUTES.has(p.path) || !get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', p.jobId)) return false;
       // A completed row is durable proof; checked.reserve still verifies the request's binding before replay.

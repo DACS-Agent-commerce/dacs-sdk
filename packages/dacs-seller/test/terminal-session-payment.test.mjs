@@ -7,6 +7,9 @@ import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/d
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { startSellerHost } from '../src/host.mjs';
+import { transportPath, withDatabase } from './helpers/delegated-custody-fixture.mjs';
+import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 
 const TERMINAL = 'settle-failed';
@@ -144,3 +147,62 @@ for (const state of ['none', 'ended', 'pending']) {
     assert.deepEqual([...walletSteps(w), ...delivered(w, p)], [1, 1, 1, 1, 1]);
   });
 }
+
+// A retired order keeps its owner, purchase profile and agent records. The only job place goes to another order.
+async function retireOrder(w, p, ended) {
+  ended.add(p.jobId);
+  const path = transportPath(w.dataDirectory);
+  withDatabase(path, (db) => {
+    db.prepare('INSERT INTO kit_slot_retirements (job, job_retired, context_retired) VALUES (?, 1, 1)').run(p.jobId);
+    assert.equal(db.prepare('UPDATE kit_job_owners SET closed = 1 WHERE job = ?').run(p.jobId).changes, 1);
+    assert.equal(db.prepare('DELETE FROM peer_jobs WHERE job = ?').run(p.jobId).changes, 1);
+  });
+  await w.restart();
+  return (other) => withDatabase(path, (db) => {
+    assert.deepEqual(db.prepare('SELECT job FROM peer_jobs').all().map(row => row.job), [other.jobId]);
+    assert.equal(db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').get(p.jobId).job_retired, 1);
+    assert.equal(db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').get(p.jobId).closed, 1);
+  });
+}
+
+test('a direct report recovers the retired order’s payment after restart at the job limit', async (t) => {
+  const ended = new Set();
+  const w = await nativePaymentWorld(t, { contextSessionState: ({ jobId }) => (ended.has(jobId) ? TERMINAL : null),
+    startHost: ({ dataDirectory, buildCapabilities }) => startSellerHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...await buildCapabilities(lease), maxJobs: 1 }) }) });
+  const p = await w.purchase(), txHash = p.pay();
+  w.node.script.transferRead = (hash, record) => (hash === txHash ? null : record);
+  assert.equal((await p.claim(txHash)).status, 'indeterminate');
+  w.node.script.transferRead = null;
+  assert.equal(w.wireState(p).state, 'ended');
+  const checkSlots = await retireOrder(w, p, ended), other = await w.purchase();
+  checkSlots(other);
+  const paid = await retryDeliversOnce(w, p, txHash);
+  assert.deepEqual((await p.send(txHash)).body, paid.body);
+  const rival = await p.send(sha256Hex('other transfer'));
+  assert.deepEqual([rival.status, rival.body.error], [409, 'payment_already_recorded']);
+  assert.deepEqual([...walletSteps(w), ...delivered(w, p)], [1, 1, 1, 1, 1]);
+  checkSlots(other);
+});
+
+test('a delegated report delivers a retired order after restart at the job limit and replays its payment', async (t) => {
+  const ended = new Set();
+  const w = await paidDelegatedHostWorld(t, { capabilities: built => ({ ...built, maxJobs: 1, contextSessionState: ({ jobId }) => (ended.has(jobId) ? TERMINAL : null) }) });
+  const send = async (s, route, id) => {
+    const answer = await w.command(s, { route, requestId: `TEST-${id}-${s.jobId}`, payload: await w.payload(s, route) });
+    assert.equal(answer.status, 200, answer.text);
+    return answer.json.result.answer;
+  };
+  const s = await w.session();
+  await send(s, DACS_SELLER_HTTP_PATHS.proposals, 'proposal');
+  await send(s, DACS_SELLER_HTTP_PATHS.commitments, 'commit');
+  w.paymentTransfer(s);
+  const checkSlots = await retireOrder(w.native, s, ended), other = await w.session();
+  await send(other, DACS_SELLER_HTTP_PATHS.proposals, 'proposal');
+  checkSlots(other);
+  const paid = await send(s, DACS_SELLER_HTTP_PATHS.payments, 'report');
+  assert.equal(paid.delivery.status, 'delivered');
+  assert.deepEqual(await send(s, DACS_SELLER_HTTP_PATHS.payments, 'replay'), paid);
+  const payout = w.native.agreementOf(s.jobId).terms.payoutBindings[0];
+  assert.deepEqual([w.counts.buyerTransfers, ...walletSteps(w.native), ...delivered(w.native, { ...s, payout })], [1, 1, 1, 1, 1, 1]);
+  checkSlots(other);
+});

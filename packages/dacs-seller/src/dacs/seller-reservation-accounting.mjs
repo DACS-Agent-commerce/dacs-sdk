@@ -50,9 +50,9 @@ export function createReservationAccounting({ store, now, limits, contextRecords
 
   // The job belongs to the parties and Agreement already holding it; an existing purchase must hold this exact tuple.
   // Returns whether the job has its purchase (job row) already.
-  function checkJobWithin(payload, keepProfile, replay) {
+  function checkJobWithin(payload, keepProfile, allowClosed) {
     if (ledger.jobConflictWithin(payload)) fail('peer_job_conflict', 409);
-    if (!replay && (ledger.jobClosedWithin(payload) ||
+    if (!allowClosed && (ledger.jobClosedWithin(payload) ||
         ledger.jobRetiredWithin(payload.jobId))) fail('context_job_closed', 409);
     const tuple = canonicalize(keepProfile);
     if (canonicalize(payload.profile) !== tuple) fail('tp1_purchase_profile_mismatch', 500);
@@ -89,12 +89,14 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     const at = now();
     if (!uint(at) || !uint(at + RESERVATION_LEASE_MS)) fail('peer_clock_invalid', 503);
     const replay = ledger.retiredReplayWithin(payload, operationId);
-    if (replay) {
+    const retiredPayment = !replay && route === PAYMENT_PATH && ledger.retiredPaymentWithin(payload) && input.checked.retainsCommitment?.() === true;
+    const retired = replay || retiredPayment;
+    if (retired) {
       if (ledger.recordCountWithin(at) >= limits.maxRecords) fail('peer_store_capacity', 503);
       if (ledger.buyerUnitsWithin(payload.buyer, at) >= limits.maxNoncesPerBuyerPerWindow) fail('peer_buyer_nonce_limit', 429);
-      if (get('SELECT key FROM kit_reservations WHERE key = ?', key)) fail('peer_request_replayed', 409);
+      if (replay && get('SELECT key FROM kit_reservations WHERE key = ?', key)) fail('peer_request_replayed', 409);
     } else checkLimitsWithin(payload, contextStart, at);
-    const purchased = checkJobWithin(payload, keepProfile, replay);
+    const purchased = checkJobWithin(payload, keepProfile, retired);
     if (!replay) checkRouteWithin(payload, operationId);
     const capacity = replay ? GENERAL_CAPACITY : capacityWithin(input, at, key);
     // The hold comes first because every reservation row references its job.
@@ -106,7 +108,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
     capacity.allocationId, capacity.class, requestHash, at);
     // The context step carries its scope hash in the agreementHash slot, so the job's first purchase request,
     // not the context start, writes its job row and tuple.
-    if (!replay && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at);
+    if (!retired && !purchased && !contextStart) store.keepJobWithin(payload, keepProfile, at);
     return replay;
   }
 
@@ -146,6 +148,7 @@ export function createReservationAccounting({ store, now, limits, contextRecords
      * reservation's own refusal (a string code and an HTTP status), after recording it as refused{code}; any other
      * failure leaves the charged row `reserving`, never refunded.
      * The store decides whether the job and its context record are new; the context route is the context start.
+     * A verified payment for a retired order spends capacity and a nonce without opening a new job.
      * A completed replay on a retired job spends a nonce unit without spending purchase capacity or recreating the purchase.
      * Throws before any row on an absent keepProfile, an unsafe clock, a full store, buyer window, job or context
      * capacity, a job held by other parties, a closed job (context_job_closed), a tuple mismatch, a replayed nonce key,
