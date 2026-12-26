@@ -250,6 +250,7 @@ function checkDecision(entry, purchase, run) {
   if (kind !== "agreement-create" || content.action !== "immutable DACS storage anchor CREATE" ||
       content.artifactKind !== "Agreement" || !isText(content.jobId)) throw invalid("agreement-create request or jobId");
   if (purchase.jobId !== undefined) throw invalid("multiple agreement-create approvals");
+  purchase.creation = run;
   purchase.jobId = content.jobId;
 }
 
@@ -262,11 +263,10 @@ async function runEntries(fs, directory, id, label, limit) {
 async function readDecisions(fs, root, purchase, run) {
   const directory = join(root, run.id);
   const names = await runEntries(fs, directory, run.id, "approvals/" + run.id, APPROVAL_DECISION_LIMIT);
-  if (!names) return false;
+  if (!names) return;
   purchase.read.add(run.id);
   if (!names.length) throw approvalMismatch(run.id, "missing decisions in approvals directory");
   if (names.length > APPROVAL_DECISION_LIMIT) throw approvalMismatch(run.id, `too many decisions, limit ${APPROVAL_DECISION_LIMIT}`);
-  let accepted = false;
   for (let seq = 1; seq <= names.length; seq++) {
     const file = `decision-${seq}.json`;
     let bytes, entry;
@@ -276,9 +276,7 @@ async function readDecisions(fs, root, purchase, run) {
     } catch (cause) { throw approvalMismatch(run.id, `missing or unreadable ${file}, limit ${DECISION_BYTES} bytes`, cause); }
     if (entry?.seq !== seq || !bytes.equals(Buffer.from(canonicalize(entry)))) throw approvalMismatch(run.id, file);
     checkDecision(entry, purchase, run);
-    if (entry.decision === "accept") accepted = true;
   }
-  return accepted;
 }
 
 function checkPrevious(previous, kind, runId, record) {
@@ -343,12 +341,14 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     if (!earlier || earlier >= stamp) continue;
     const { kind, previous } = await readPrevious(fs, join(runs, name), name);
     const writes = checkPrevious(previous, kind, name, record);
-    const logged = await readDecisions(fs, root, purchase, { id: name, earlier });
+    await readDecisions(fs, root, purchase, { id: name, earlier });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw approvalMismatch(name, "agreement-create jobId");
     // A fee readback or the passing run can supply the first pair of paid writes.
     if (!writes) continue;
     if (writes !== PAID_WRITES.length) throw runMismatch(name, "incomplete paid writes");
-    if (!logged && (!purchase.payment || purchase.payment.earlier >= earlier)) throw approvalMismatch(name, "missing earlier payment decision");
+    const approved = run => run && (run.id === name || run.earlier < earlier);
+    if (!approved(purchase.payment)) throw approvalMismatch(name, "missing earlier payment decision");
+    if (!approved(purchase.creation)) throw approvalMismatch(name, "missing earlier agreement-create decision");
   }
 }
 

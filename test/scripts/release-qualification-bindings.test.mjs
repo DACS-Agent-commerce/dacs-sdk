@@ -554,6 +554,20 @@ test("a seller timeout can precede the first paid readback", async () => {
   assert.equal((await produce()).outcome, "created");
 });
 
+for (const [index, logged, missing] of [
+  [0, "create", "payment"], [1, "sign", "payment"], [0, "payment", "agreement-create"], [1, "refusal and sign", "payment"],
+]) {
+  test(`paid writes require the ${missing} approval by the reporting run (${logged})`, async () => {
+    const { log, approve, refuse } = index ? await history("wait", "fee readback", "pass") : await history("fee readback", "pass");
+    if (logged === "refusal and sign") {
+      approve(runId(index), { ...requestDecision("payment", 1), decision: "refuse", reason: "operator_declined" });
+      approve(runId(index), requestDecision("sign", 2));
+    } else log(index, logged);
+    log(index + 1, missing === "payment" ? "payment" : "create");
+    await refuse("approvals/" + runId(index) + " missing earlier " + missing + " decision");
+  });
+}
+
 test("a paid run without decisions identifies its run and the missing payment approval", async () => {
   const { refuse } = await history("wait", "fee readback", "pass");
   await refuse(runId(1) + ".*missing.*payment.*decision");
