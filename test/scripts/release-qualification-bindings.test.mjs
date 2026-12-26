@@ -58,6 +58,7 @@ for (const [field, value] of Object.entries(other)) {
   test(`the producer compares ${field} with the frozen checkout and purchase evidence`, async () => {
     const { record, set, approve, refuse } = await setup();
     approve("run-1", decision("job-1"));
+    approve("run-1", requestDecision("payment", 2));
     set.writeResult({ ...record, [field]: value });
     await refuse(field);
   });
@@ -74,6 +75,7 @@ for (const [field, value] of Object.entries(other)) {
 test("the producer publishes a record matching all four fields", async () => {
   const { approve, produce } = await setup();
   approve("run-1", decision("job-1"));
+  approve("run-1", requestDecision("payment", 2));
   assert.equal((await produce()).outcome, "created");
 });
 
@@ -151,6 +153,7 @@ for (const change of ["matches", "another job", "another agreement", "another pa
       write(`runs/${id}/${previous}.json`, { id: previous + ":" + id, kind: previous, authority: "production",
         status: "paid-fee-unreadable", bindings, evidence, cause: "fee_unreadable", readbackRunStep: "read back" });
       approve(id, decision(change === "another job" ? "different" : "job-1"));
+      approve(id, requestDecision("payment", 2));
     }
     if (change === "matches") assert.equal((await produce()).outcome, "created");
     else await refuse("jobId");
@@ -468,10 +471,21 @@ test("a run accepts 24 decision files and refuses 25", async () => {
   for (const count of [24, 25]) {
     const { approve, produce, refuse } = await setup();
     approve("run-1", decision("job-1"));
-    for (let i = 2; i <= count; i++) approve("run-1", requestDecision("sign", i));
+    for (let i = 2; i <= count; i++) approve("run-1", requestDecision(i === count ? "payment" : "sign", i));
     if (count === 24) assert.equal((await produce()).outcome, "created");
     else await refuse("jobId");
   }
+});
+
+test("a single passing run requires a payment approval", async () => {
+  const { approve, refuse } = await setup();
+  approve("run-1", decision("job-1"));
+  await refuse("run-1.*missing payment decision");
+});
+
+test("a passing readback after a commitment wait requires a payment approval", async () => {
+  const { refuse } = await history("wait", "pass");
+  await refuse(runId(1) + ".*missing payment decision");
 });
 
 for (const [first, second, result] of [
@@ -675,5 +689,6 @@ test("the producer reads both frozen blobs through Git at the recorded revision"
   await assert.rejects(produceQualificationManifest(set), { code: "result_binding_mismatch", message: /driverSha256/ });
   set.writeResult({ ...set.records[kind], driverSha256: sha256Hex("frozen driver"), evidence: paid });
   set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"), bytes(decision("job-1")));
+  set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-2.json"), bytes(requestDecision("payment", 2)));
   await assert.rejects(produceQualificationManifest(set), { code: "test_run_unobserved" });
 });

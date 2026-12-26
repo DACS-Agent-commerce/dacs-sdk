@@ -362,6 +362,7 @@ async function approvedJob(fs, evidenceDirectory, record) {
   }
   if (folders.length > MAX_RUNS + 1) throw historyMismatch(runId, `approvals directory exceeds ${MAX_RUNS + 1} entries`);
   if (purchase.jobId === undefined) throw historyMismatch(runId, "missing agreement-create decision");
+  if (!purchase.payment) throw historyMismatch(runId, "missing payment decision");
   return purchase.jobId;
 }
 
