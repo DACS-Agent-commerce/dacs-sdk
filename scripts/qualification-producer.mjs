@@ -347,7 +347,7 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     if (!logged) {
       if (!purchase.payment && !writes) continue;
       if (!purchase.payment || purchase.payment.earlier >= earlier) throw historyMismatch(name, "missing earlier payment decision");
-      // A failed driver can leave the payment unresolved until the passing run reports both writes.
+      // A fee readback or the passing run can supply the first pair of paid writes.
       const unresolved = !reported && !writes && kind === RUN && previous.cause === "two_process_client_failed: 1";
       if (!unresolved && !complete) throw historyMismatch(name, "missing decisions and incomplete paid writes");
     }
