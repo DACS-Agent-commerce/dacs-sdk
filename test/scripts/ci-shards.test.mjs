@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import {
   DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
-  checkPlan, checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
+  checkPlan, checkWeights, clientDir, clientFiles, kitClientDir, kitClientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -231,14 +231,39 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.doesNotMatch(child.stdout, /^TAP version/m);
 });
 
-test("this checkout: the plan has every unit shard on both legs and the kit-client job once on node 22", () => {
+test("this checkout: the plan has every unit shard on both legs and all three kit-client shards only on node 22", () => {
   for (const event of EVENTS) {
     const unit = plan(event).filter((entry) => entry.suite === "unit");
     assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
       ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
     assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
-      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`), ["22 kit-client-1 1/1"], event);
+      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22 kit-client-1 1/3", "22 kit-client-2 2/3", "22 kit-client-3 3/3"], event);
   }
+});
+
+test("the three kit-client shards cover the harness glob once, as whole files within budget", () => {
+  const files = kitClientFiles();
+  assert.deepEqual(files, readdirSync(join(repoRoot, "test/kit-client")).filter((file) => file.endsWith(".test.mjs")).sort());
+  assert.deepEqual(SPLIT_FILES["kit-client"], []);
+  const { shards, failures } = checkPartition("kit-client", files, splitTests("kit-client", files, kitClientDir));
+  assert.deepEqual(failures, []);
+  assert.equal(shards.length, 3);
+  assert.ok(shards.every((shard) => shard.length > 0));
+  assert.deepEqual(shards.flat().map(({ file }) => file).sort(), files);
+  assert.ok(shards.flat().every(({ tests }) => tests === null));
+  assert.deepEqual(checkWeights("kit-client", files, shards), []);
+  assert.match(checkWeights("kit-client", files, [shards.flat()])[0], /above the .* minute budget/);
+});
+
+test("a new kit-client file without a weight still runs in exactly one shard", () => {
+  const added = "new-unweighted.test.mjs";
+  assert.ok(!Object.hasOwn(WEIGHTS["kit-client"], added));
+  const files = [...kitClientFiles(), added];
+  const { shards, failures } = checkPartition("kit-client", files);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(shards.flat().filter(({ file }) => file === added), [{ file: added, tests: null }]);
+  assert.deepEqual(checkWeights("kit-client", files, shards), []);
 });
 
 test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
