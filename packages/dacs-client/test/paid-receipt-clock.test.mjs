@@ -7,6 +7,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
+const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const { payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 const PAYMENT_ANSWER_WAIT_MS = 10_000, CLOCK_BACK_MS = 600_000;
 /** Nothing but the buyer's transfer. */
@@ -167,7 +168,9 @@ test('reportLate rebases a future wait before sending and throws undecided', asy
   });
 });
 
-test('requestRecords.start rebases a late payment wait on the stored row and preserves concurrent request records', async () => {
+test('requestRecords.start rebases a late payment wait on the stored row and preserves concurrent request records', async (t) => {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
   const { createSellerRequestRecords } = await import('../src/dacs/protocol-purchases.mjs');
   const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
   const { canonicalize } = await import('@kynesyslabs/dacs');
