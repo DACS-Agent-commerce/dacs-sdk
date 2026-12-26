@@ -3,6 +3,7 @@
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { commitmentWindow } from './commitment-window.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -97,7 +98,15 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       if (prior && prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
       const suspensionOf = operationsOf(hash, signedTransaction), resumesAfterStop = ofPaidOrder(hash, signedTransaction);
       // A replacement was signed under its own operation, so a suspension of that one refuses its resend too.
-      const { supersedes } = await journal.get(suspensionOf[0]) ?? {};
+      const { supersedes, commitmentClose } = await journal.get(suspensionOf[0]) ?? {};
+      if (commitmentClose) return;
+      const create = signedTransaction.content.data[1];
+      if (create.metadata.artifactKind === 'FinalityCommitmentRecord') {
+        const window = commitmentWindow(journal, create.data);
+        if (window.remaining() <= 0) return;
+        const authorized = currentAuthorization;
+        currentAuthorization = () => window.check() && authorized();
+      }
       if (supersedes && supersedes.hash !== hash) suspensionOf.push(replacementIdOf(supersedes.hash));
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
@@ -128,6 +137,8 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;
       // An early read opens no pass, so it records and costs nothing; nor does one of payment evidence that may not go out again.
       if (observed.noFurtherSend === true) return false;
+      const create = projection.content.data[1];
+      if (create.metadata?.artifactKind === 'FinalityCommitmentRecord' && commitmentWindow(journal, create.data).remaining() <= 0) return false;
       if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;
       if (!kitOperationAdmitted()) {

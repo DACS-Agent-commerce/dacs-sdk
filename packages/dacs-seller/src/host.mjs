@@ -113,6 +113,7 @@ import { SellerTransportError, createSellerTransportStore, sellerStoreInternals 
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
+import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
 import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
 import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
@@ -487,6 +488,7 @@ export async function startSellerHost(options) {
       // The lease's seller sessions read the agent's own read-only copies from here until release begins.
       ownership.bindSellerSessions(made.durableSessionOf);
     });
+    if (productionPort) bindCommitmentWindow(session.artifactJournal, agent.durableSessionOf, now);
     // Runs once, from close() after the requests drained or from release(), and before the agent and the store close.
     const stopHostWork = () => hostWorkStopped ??= (async () => {
       // No provider step starts from here on. The lease's signal has aborted the underlying native work: a capability that

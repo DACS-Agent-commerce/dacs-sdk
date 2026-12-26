@@ -5,6 +5,7 @@ import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-hist
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { commitmentWindow } from './commitment-window.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
 import { operationOf } from './retained-create-recovery.mjs';
@@ -106,13 +107,16 @@ async function resumeOnce(anchor, request, registers) {
       await anchor.releaseRecordedUnsent?.(state.recorded);
       return state;
     });
-    const hold = await approveRecordedAhead(anchor, admitted, currentAuthorization);
+    const window = admitted.window;
+    window?.check();
+    const authorized = window ? () => window.check() && currentAuthorization() : currentAuthorization;
+    const hold = await approveRecordedAhead(anchor, admitted, authorized);
     let passStarted = false;
     try {
       return await locked(async () => {
         await assertUnchanged(anchor, request, action, admitted, hold);
         passStarted = true;
-        return await sendRetained(anchor, request, action, admitted, hold, registers);
+        return await sendRetained(anchor, { ...request, currentAuthorization: authorized }, action, admitted, hold, registers);
       });
     } finally { if (!passStarted) await hold.release(); }
   } finally { resumesInFlight.delete(gate); }
@@ -131,6 +135,9 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
     || canonicalize(projection.content.data?.[1]?.data) !== canonicalize(retained.input.artifact)) refuse('invalid', 'the retained signed CREATE differs from its intent; nothing was sent');
   const scope = { ...operation, hash };
   if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
+  const window = artifactKind === 'FinalityCommitmentRecord' ? commitmentWindow(anchor.journal, retained.input.artifact) : null;
+  if (retained.commitmentClose) refuse('agreement_deadline_passed', 'the commitment is closed to transmission');
+  window?.check();
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();
   // Read again, as the reconciliation may have ended the approval just now.
@@ -142,14 +149,15 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   const another = (other) => other.operationId !== scope.operationId && resumeRouteKinds(explicit.path).includes(other.artifactKind);
   if (action && (await withheldCreatesOf(anchor, { jobId: explicit.jobId })).some(another)) refuse('indeterminate', 'another withheld CREATE of this job and route is retained; nothing was sent');
   if (authorizing(currentAuthorization) !== true) refuse('not-authorized', 'the caller withdrew this resume; nothing was sent', { reason: 'authorization-withdrawn' });
-  return { retained, scope, projection, recorded, approvalHash, generation };
+  window?.check();
+  return { retained, scope, projection, recorded, approvalHash, generation, window };
 }
 
 // The new approval of the recorded request, asked with no lock held, as an ahead ask of the resumed operation. Resolves its
 // hold; an ask that ended undecided refuses approval_ask_expired or operation_closed, and any other answer approval_required.
 // The ask ends with the caller's authorization. In a payment claim it waits for no turn: only this order can send these bytes.
-async function approveRecordedAhead(anchor, { scope, recorded }, currentAuthorization) {
-  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization, askWindowMs: () => Infinity },
+async function approveRecordedAhead(anchor, { scope, recorded, window }, currentAuthorization) {
+  const { approval, answer } = await runAheadOperation({ operationId: scope.operationId, operationClass: 'job-resume', currentAuthorization, askWindowMs: window?.remaining ?? (() => Infinity) },
     () => anchor.approveRecorded(recorded, { preReleased: true }));
   if (approval) return approval;
   const ended = answer?.error?.code === OPERATOR_CLOSING ? ASK_ENDINGS[answer.error.detail] : undefined;

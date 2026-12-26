@@ -7,6 +7,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { guardCommitmentPasses } from './commitment-window.mjs';
 import { createNodeSellerComposition, releaseAbandonedJournalLocks } from '@kynesyslabs/dacs-client/node-wallet';
 import { validateMnemonic } from '../cli/node-identity.mjs';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
@@ -392,7 +394,8 @@ async function composeWallet(options, opened) {
   let composition;
   const qualify = qualificationStep(options, () => composition);
   const readQualifiedBuild = qualifiedBuildReader(options, () => composition);
-  composition = await createNodeSellerComposition({ admission, owner, journal: issuingJournal(compositionJournal, approvalAttempt), key: mnemonicCopy(keyRecord),
+  const commitments = guardCommitmentPasses(issuingJournal(compositionJournal, approvalAttempt), artifactJournal, createEffectHistoryReader(compositionJournal));
+  composition = await createNodeSellerComposition({ admission, owner, journal: commitments.journal, key: mnemonicCopy(keyRecord),
     approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify, readQualifiedBuild,
     publications, approveConfirmedWrite: approvalMode === 'policy' ? approve.confirm : null, stateOwnership, paymentEvidenceApproval: approve.retained });
   opened.push(() => composition.close());
@@ -404,8 +407,11 @@ async function composeWallet(options, opened) {
     walletFactory: approvedWalletFactory(composition.walletFactory, approvalAttempt, stopped, network),
     sourceCapability: composition.transport,
     observer: composition.observer,
-    effectPass: passWithRequestCheck(composition.effectPass, approvalAttempt.signingCheck, network),
-    runInEffectPass: composition.runInEffectPass,
+    effectPass: passWithRequestCheck(composition.effectPass, (gate) => {
+      commitments.check();
+      return approvalAttempt.signingCheck(gate);
+    }, network),
+    runInEffectPass: (handle, work) => commitments.run(() => composition.runInEffectPass(handle, work)),
     artifactJournal,
     journalRoom: createWalletJournalRoom({ transportJournal: compositionJournal, artifactJournal, dataDirectory, artifactKinds: publications?.demoArtifactPublication?.artifactKinds ?? [] }),
     paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter, network),
