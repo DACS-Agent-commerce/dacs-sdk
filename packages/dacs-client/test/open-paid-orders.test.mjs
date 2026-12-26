@@ -781,7 +781,7 @@ test('a foreign order matches the buyer wallet regardless of letter case', async
   previous(w, 'TEST-upper-other', 'settled_verified', { accountId: 'TEST-other', wallet: other.toUpperCase() });
   w.restart();
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [paid]);
-  const next = world(t, true);
+  const next = world(t, true, undefined, 2);
   const held = previous(next, 'TEST-upper-held', 'payment_handoff', { accountId: 'TEST-other', wallet: wallet.toUpperCase() });
   next.restart();
   await warning(next.prepare(), [held], 'unresolved_payment');
