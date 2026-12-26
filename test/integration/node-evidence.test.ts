@@ -1,10 +1,13 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, sign as nodeSign } from "node:crypto";
+import { rmSync } from "node:fs";
 import {
   copyFile,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import net from "node:net";
@@ -570,7 +573,7 @@ function buildCases(): readonly SavedAnswers[] {
         99: rpcBlockFromFixture(findBlock(olderChain, 99)),
         100: rpcBlockFromFixture(findBlock(olderChain, 100)),
       },
-      nodeCalls: { getTransactionStatus: INCLUDED },
+      nodeCalls: { getTransactionStatus: INCLUDED, olderStatus: nodeInclusionAnswer(OLDER_CREATE_TX) },
       raw: olderChain.raw,
       trust: olderChain.trust,
       clock: olderChain.input.clock!,
@@ -668,6 +671,16 @@ const FINISH_ALLOWED_DIFFERENCES: readonly (Difference & { readonly why: string 
     why: "The existing receipt reader does not check the final-result activation rule; whatWriteDid keeps the write at included while that rule is active.",
   },
 ];
+
+// A complete index with no matching owner is absent for the client.
+// The seller declines to establish absence from the index.
+const INSTALLED_TODAY: Record<"client" | "seller", Readonly<Record<string, Today>>> = {
+  client: { "stored record from another owner": "no receipt" },
+  seller: {
+    "record not found": "refused",
+    "row failed, status included, record absent": "refused",
+  },
+};
 
 const EXPECTED_STATEMENTS: Readonly<Record<string, WriteStatement>> = {
   "good create, good proof": { did: "stored", block: 100 },
@@ -1040,6 +1053,35 @@ async function assertFileHashes(
   for (const [name, expected] of Object.entries(expectedHashes)) {
     const bytes = await readFile(join(dir, name));
     expect(sha256Bytes(bytes), `saved file changed: ${name}`).toBe(expected);
+  }
+}
+
+async function installedAnswers() {
+  const dir = await mkdtemp(join(tmpdir(), "dacs-installed-readers-"));
+  const app = join(dir, "consumer");
+  try {
+    // Resolve the remaining dependencies from the existing offline installation.
+    await symlink(join(process.cwd(), "node_modules"), join(dir, "node_modules"), "dir");
+    const archives = JSON.parse(execFileSync("npm", [
+      "pack", "--offline", "--ignore-scripts", "--json", "--pack-destination", dir,
+      "--workspace", "packages/dacs-client", "--workspace", "packages/dacs-seller",
+    ], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 })) as { name: string; filename: string }[];
+    for (const { name, filename } of archives) {
+      const target = join(app, "node_modules", name);
+      await mkdir(target, { recursive: true });
+      execFileSync("tar", ["-xzf", join(dir, filename), "-C", target, "--strip-components=1"]);
+    }
+    await copyFile("test/integration/installed-evidence.mjs", join(app, "read.mjs"));
+    const input = JSON.stringify({
+      pins: recorded.pins, logical: LOGICAL, writer: WRITER_DID, address: NATIVE, hash: TX_HASH, olderHash: OLDER_TX_HASH, program: PROGRAM,
+      cases: CASES.map(({ name, storageReads, transactions, blocks, nodeCalls }) =>
+        ({ name, storageReads, transactions, blocks, nodeCalls })),
+    });
+    return JSON.parse(execFileSync(process.execPath, ["read.mjs"], {
+      cwd: app, input, encoding: "utf8",
+    })) as Record<"client" | "seller", Pick<Difference, "name" | "today">[]>;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -1555,6 +1597,30 @@ if (CHILD_PHASE === "save" || CHILD_PHASE === "recheck") {
         node.restore();
       }
     });
+
+    it("installed readers differ only as listed", async () => {
+      const installed = await installedAnswers();
+      const next = new Map<string, Next>();
+      for (const answers of CASES) {
+        const before = digestSaved(answers);
+        const node = await savedNode(answers);
+        try {
+          next.set(answers.name, await nextAnswer(node, answers));
+          assertZeroForbidden(node, before, answers);
+        } finally {
+          node.restore();
+        }
+      }
+      for (const side of ["client", "seller"] as const) {
+        const found = installed[side].map(({ name, today }) => ({ name, today, next: next.get(name)! }));
+        expect(found.map(row => row.name), side).toEqual(CASES.map(row => row.name));
+        const listed = FINISH_ALLOWED_DIFFERENCES.map(row => ({
+          ...row, today: INSTALLED_TODAY[side][row.name] ?? row.today,
+        }));
+        expect(unexpected(found, listed).map(formatDifference), side).toEqual([]);
+        expect(missingListed(found, listed).map(formatDifference), side).toEqual([]);
+      }
+    }, 30_000);
 
     it("checks saved answers again with another trusted block", async () => {
       const firstDir = await mkdtemp(join(tmpdir(), "dacs-evidence-a-"));
