@@ -291,10 +291,10 @@ describe("ownCredentialClaims", () => {
 });
 
 describe("domainLinkNotices", () => {
-  test("warns from day 76 through day 90, says since after day 90, and warns on missing time", () => {
+  test("warns from day 76 through day 90, uses the past tense after day 90, and warns on missing time", () => {
     const dueDate = "3 November 2026";
-    const fromText = `Your domain link for example.com is out of date for most buyers from ${dueDate}. Link the domain again. A buyer may ask for a fresher link.`;
-    const sinceText = `Your domain link for example.com is out of date for most buyers since ${dueDate}. Link the domain again. A buyer may ask for a fresher link.`;
+    const fromText = `Your domain link for example.com reaches the default age limit of 90 days on ${dueDate}. Link the domain again. A buyer may ask for a fresher link.`;
+    const sinceText = `Your domain link for example.com reached the default age limit of 90 days on ${dueDate}. Link the domain again. A buyer may ask for a fresher link.`;
     const unreadableText =
       "This program couldn't read when example.com was linked. A buyer who asks for a domain may refuse a link without a date.";
 

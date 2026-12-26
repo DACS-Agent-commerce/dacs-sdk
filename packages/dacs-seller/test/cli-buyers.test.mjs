@@ -54,7 +54,7 @@ async function command(dir, args, input = '', tty = false) {
 
 const add = (dir, answer = 'yes\n', tty = true) => command(dir, ['buyers', 'add', buyer], answer, tty);
 const list = dir => command(dir, ['buyers', 'list']);
-const empty = 'Your list is empty. Nobody can buy from this seller yet.\n';
+const empty = 'Your list is empty. It does not control who can buy.\n';
 
 test('buyers add writes one entry only after yes at a terminal', async t => {
   const dir = directory(t);
@@ -68,6 +68,7 @@ test('buyers add writes one entry only after yes at a terminal', async t => {
   const added = await add(dir);
   assert.equal(added.status, 0, added.err);
   assert.ok(added.out.includes(`You are about to add ${buyer}, whole.\n`));
+  assert.ok(added.out.includes('This list records your DACS Standard version. It does not control who can buy.'));
   assert.ok(added.out.includes(`Yours runs ${pin.base.slice(0, 8)}: CORE 0.3, DACS-1 0.7, DACS-2 0.6, DACS-3 0.5, DACS-4 0.8, DACS-5 0.5.`));
   assert.match(added.out, /Type yes to add it: $/);
   const db = new Database(storePath(dir));
@@ -75,7 +76,7 @@ test('buyers add writes one entry only after yes at a terminal', async t => {
   const rows = createOwnListStore({ db }).read();
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].pin, pin);
-  assert.equal((await list(dir)).out, `${buyer} ${new Date(rows[0].addedAt).toISOString()} same version\n`);
+  assert.equal((await list(dir)).out, `${buyer} ${new Date(rows[0].addedAt).toISOString()} added for this version\n`);
   assert.equal((await add(dir)).err, '{"code":"buyer_already_listed"}\n');
   db.prepare('UPDATE own_list SET pin = ?').run(canonicalize({ ...pin, revision: 'other' }));
   assert.match((await list(dir)).out, /made for another version: add it again/);
@@ -84,7 +85,7 @@ test('buyers add writes one entry only after yes at a terminal', async t => {
   assert.deepEqual(createOwnListStore({ db }).read()[0].pin, pin);
 });
 
-test('no other way adds a buyer', async t => {
+test('other commands and extra arguments do not add a buyer', async t => {
   const dir = directory(t);
   assert.equal((await list(dir)).out, empty);
   for (const verb of ['init', 'session-key', 'doctor', 'doctor --running', 'status', 'start', 'listing publish',
@@ -108,7 +109,7 @@ test('a claim that is no agent identity is refused and not repeated', async t =>
   }
 });
 
-test('an open seller store sees each addition and removal at the next request', async t => {
+test('an open seller store sees each addition and removal at the next read', async t => {
   const dir = directory(t);
   await list(dir);
   await checkAccess(t, dir);
@@ -118,13 +119,13 @@ async function checkAccess(t, dir) {
   const db = new Database(storePath(dir));
   t.after(() => db.close());
   const store = createOwnListStore({ db });
-  // The host's first-request decision over its open transport database.
+  // Evaluate the stored list with the participant check.
   const first = jobId => expectParticipant(store.read(), pin, { jobId, party: buyer, role: 'buyer' }).ok ? 'challenge' : 'buyer_access_closed';
   assert.equal((await add(dir)).status, 0);
   assert.equal(first('first'), 'challenge');
   assert.doesNotMatch((await command(dir, ['status'])).out, /did:demos:agent:/);
   assert.deepEqual(await command(dir, ['buyers', 'remove', buyer]), { status: 0,
-    out: 'Removed. An unpaid purchase of this buyer ends at its next step. A paid one goes on.\n', err: '' });
+    out: 'Removed. A purchase that has begun goes on.\n', err: '' });
   assert.equal(first('second'), 'buyer_access_closed');
 }
 
@@ -183,11 +184,11 @@ function checkNotices(text) {
   assert.equal(text.match(/Your domain link/g)?.length, 3);
   for (const { host, recordedAt } of links.slice(1)) {
     const date = new Date(recordedAt + 90 * day).toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'long' });
-    assert.ok(text.includes(`Your domain link for ${host} is out of date for most buyers ${recordedAt < T0 - 90 * day ? 'since' : 'from'} ${date}.`));
+    assert.ok(text.includes(`Your domain link for ${host} ${recordedAt < T0 - 90 * day ? 'reached' : 'reaches'} the default age limit of 90 days on ${date}.`));
   }
 }
 
-test('start warns about old domain links and the running seller sees each list change', async t => {
+test('start warns about old domain links and the list can change while the seller runs', async t => {
   const world = await purchaseWorld(t, { config: config => ({ ...config, credentialAges: { all: 7 } }) });
   const dir = world.dataDirectory;
   writeFileSync(join(dir, 'domain-links.json'), JSON.stringify(links));

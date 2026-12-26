@@ -16,7 +16,7 @@ async function confirmBuyer(party, stdout) {
   if (process.stdin.isTTY !== true) refuse('terminal_required');
   const versions = MODULE_NAMES.map(name => `${name} ${PHASE1_MODULE_VERSIONS[name]}`).join(', ');
   stdout.write(`You are about to add ${party}, whole.\n`
-    + 'Purchases work only between programs that run exactly the same version of the DACS Standard. '
+    + 'This list records your DACS Standard version. It does not control who can buy. '
     + `Yours runs ${DACS_STANDARD_PIN.slice(0, 8)}: ${versions}.\n`
     + "Add this buyer only if you know that it runs the same version. What it says about itself isn't enough.\n"
     + 'Type yes to add it: ');
@@ -28,9 +28,9 @@ async function confirmBuyer(party, stdout) {
 }
 
 function showList(entries, stdout) {
-  if (!entries.length) stdout.write('Your list is empty. Nobody can buy from this seller yet.\n');
+  if (!entries.length) stdout.write('Your list is empty. It does not control who can buy.\n');
   for (const entry of entries) {
-    const version = sameVersion(entry) ? 'same version' : 'made for another version: add it again';
+    const version = sameVersion(entry) ? 'added for this version' : 'made for another version: add it again';
     stdout.write(`${entry.party} ${new Date(entry.addedAt).toISOString()} ${version}\n`);
   }
 }
@@ -61,7 +61,7 @@ export async function runBuyers({ dataDirectory, stdout, operands: [action, part
       list.add(party, Date.now());
     });
     if (action === 'list') showList(entries, stdout);
-    if (action === 'remove') stdout.write('Removed. An unpaid purchase of this buyer ends at its next step. A paid one goes on.\n');
+    if (action === 'remove') stdout.write('Removed. A purchase that has begun goes on.\n');
   } catch (error) {
     if (error.code === 'SQLITE_BUSY' || error.code === 'SQLITE_LOCKED') refuse('seller_store_busy');
     throw error;

@@ -265,9 +265,9 @@ export function domainLinkNotices(
     const ageMs = now - link.recordedAt;
     if (ageMs < warnAtAgeMs) continue;
     const date = formatUtcDate(expiresAt);
-    const relation = ageMs <= defaultAgeMs ? "from" : "since";
+    const relation = ageMs <= defaultAgeMs ? "reaches" : "reached";
     notices.push(
-      `Your domain link for ${link.host} is out of date for most buyers ${relation} ${date}. Link the domain again. A buyer may ask for a fresher link.`,
+      `Your domain link for ${link.host} ${relation} the default age limit of ${DEFAULT_CREDENTIAL_AGE_DAYS} days on ${date}. Link the domain again. A buyer may ask for a fresher link.`,
     );
   }
   return Object.freeze(notices);
