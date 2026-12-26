@@ -66,6 +66,7 @@ async function settleSaved(context, { operation, owner, signal, unavailable, ass
     });
   } catch {
     assertPurchaseOpen();
+    signal?.throwIfAborted();
     return unavailable;
   }
 }

@@ -453,3 +453,17 @@ test('the retained source must agree before the wallet records are saved', async
   assert.equal(statuses, 3);
   assert.deepEqual(await saved(w), before);
 });
+
+test('an abort under the saved Agreement wallet lock reaches the caller and leaves the lane untouched', async (t) => {
+  const w = await stoppedAt(t);
+  await checkAnchor(w);
+  const [key, record] = (await w.journal.entries()).find(laneRow);
+  const { lane, ...withoutLane } = record;
+  assert.ok(lane);
+  await w.journal.put(key, withoutLane);
+  w.reopen();
+  const controller = new AbortController(), reason = new Error('settlement aborted'), before = await saved(w);
+  w.onLock = name => { if (name === key) controller.abort(reason); };
+  await assert.rejects(settle(w, { signal: controller.signal }), error => error === reason);
+  assert.deepEqual(await saved(w), before);
+});

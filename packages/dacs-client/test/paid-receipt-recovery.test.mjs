@@ -433,3 +433,33 @@ for (const status of [500, 502, 504]) {
     assert.equal(b.signatures(), signatures);
   });
 }
+
+test('a proxy 503 preserves the progress pause before lease expiry and spaces a linked report after expiry', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), pauses = [], timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    pauses.push(ms);
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
+  const running = resignedAnswer(b, () => IN_PROGRESS);
+  const proxy = () => ({ status: 503, headers: {}, body: Buffer.from('service unavailable') });
+  b.changeNext(PAYMENTS, (first) => { b.changeNext(PAYMENTS, proxy); return running(first); });
+  await report(b, p);
+  const [[requestId]] = entriesOn(b, p), signatures = b.signatures();
+  const progress = () => protocolOf(b, p).paymentProgress;
+  assert.deepEqual(progress(), { requestId, received: b.now(), pause: 1_000, lookup: false });
+  b.restart();
+  b.advanceBoth(750);
+  b.changeNext(PAYMENTS, () => ({ ...proxy(), body: Buffer.from('{"error":"operation_uncertain","extra":true}') }));
+  await p.call('protocolRecheck');
+  assert.deepEqual(pauses, [1_000, 250]);
+  assert.deepEqual(progress(), { requestId, received: b.now(), pause: 1_000, lookup: false });
+  b.advanceBoth(301_000);
+  b.changeNext(PAYMENTS, proxy);
+  await p.call('protocolRecheck');
+  assert.deepEqual(progress(), { requestId, received: b.now(), pause: 5_000, lookup: true });
+  assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), [undefined, '1', '1', '1']);
+  assert.equal(b.signatures(), signatures);
+  assert.equal(b.stored(p.id).status, 'settled_verified');
+});

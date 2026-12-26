@@ -313,3 +313,55 @@ test('a progress lookup after a declined delivery leads to one linked report in 
   assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required');
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 1]);
 });
+
+test('a late report of an indeterminate payment records one send and waits after an unsigned undecided answer', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true });
+  const p = await answeredFirstClaim(b, resignedAnswer(b, () => ({ status: 'indeterminate', reason: 'demos-amount-unreadable' })));
+  const [[id]] = entriesOn(b, p), [original] = sentOn(b, PAYMENTS), signatures = b.signatures();
+  const record = () => protocolOf(b, p).sellerRequests[sessionRequestKey(id)];
+  const { attempts, sentAt } = record();
+  assert.ok(record().answer);
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  const unsure = () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"operation_uncertain"}') });
+  let lookup;
+  b.changeNext(PAYMENTS, () => {
+    lookup = record();
+    b.changeNext(PAYMENTS, unsure);
+    return unsure();
+  });
+  await p.call('protocolRecheck');
+  assert.deepEqual([lookup.attempts, lookup.sentAt], [attempts, sentAt]);
+  assert.deepEqual([record().attempts, record().undecided, record().answer], [attempts + 1, true, undefined]);
+  assert.ok(record().sentAt > sentAt);
+  assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
+  b.restart();
+  b.advanceBoth(REASK_GAP_MS - 1);
+  await p.call('protocolRecheck');
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.ok(sentOn(b, PAYMENTS).every(text => text === original));
+  assert.equal(b.signatures(), signatures);
+});
+
+test('a signed 429 on the late report saves a full pause for that payment', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
+  const [[id]] = entriesOn(b, p), [original] = sentOn(b, PAYMENTS), signatures = b.signatures();
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  b.changeNext(PAYMENTS, (lookup) => {
+    b.changeNext(PAYMENTS, () => lookup);
+    return lookup;
+  });
+  await p.call('protocolRecheck');
+  const saved = protocolOf(b, p);
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
+  assert.deepEqual(saved.paymentProgress, { requestId: id, received: b.now(), pause: REASK_GAP_MS, lookup: false });
+  assert.equal(saved.sellerRequests[sessionRequestKey(id)].undecided, true);
+  b.restart();
+  b.advanceBoth(REASK_GAP_MS);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.ok(sentOn(b, PAYMENTS).every(text => text === original));
+  assert.equal(b.signatures(), signatures);
+});

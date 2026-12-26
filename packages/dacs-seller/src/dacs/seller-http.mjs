@@ -406,7 +406,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
     } catch (error) {
       // A delegation read can time out directly, or inside the key's check of a staged session answer.
-      const timedOut = error?.code === 'tp1_authority_timeout' || error?.cause?.cause?.code === 'tp1_authority_timeout';
+      const timedOut = SellerTransportError.isAuthorityTimeout(error);
       if (timedOut) return await refuseUnsigned(res, new SellerTransportError('operation_uncertain', 503, { cause: error }));
       const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
       await refuseUnsigned(res, refusal);
