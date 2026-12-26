@@ -11,7 +11,7 @@ import {
 } from "../../src/negotiate/index.js";
 import { GENERATED_AT_SKEW_MS } from "../../src/negotiate/rfqAgreement.js";
 import { agreementOf, agreementPacketOf, approvalOf } from "../support/negotiationApproval.js";
-import { agreedTalk, answer, packetOf, proposalOf, start, status, talk, type Side } from "../support/negotiationConnection.js";
+import { agreedTalk, answer, directTalk, packetOf, proposalOf, start, status, talk, type Side } from "../support/negotiationConnection.js";
 import {
   JOB_ID, NOW,
   agreementSigner, buyer, openInput, proposal, seller,
@@ -129,7 +129,8 @@ describe("the seller's signature on the Agreement", () => {
   test.each<[string, string, Partial<ClientOptions>]>([
     ["is another party's", `rejected: ${NOT_CONFIRMED}`, {}],
     ["can't be checked now", `indeterminate: ${NOT_CONFIRMED}`, { verifyAgreementContribution: () => "indeterminate" }],
-    ["makes the check fail", `rejected: ${NOT_CONFIRMED}`, {
+    ["gives a check without a result", `indeterminate: ${NOT_CONFIRMED}`, { verifyAgreementContribution: () => "error" }],
+    ["makes the check fail", `indeterminate: ${NOT_CONFIRMED}`, {
       verifyAgreementContribution() { throw new Error("no key"); },
     }],
   ])("is not given when the buyer's signature %s", async (_case, expected, changes) => {
@@ -185,6 +186,79 @@ describe("the seller's signature on the Agreement", () => {
     expect(await answer(decided.receive(packet))).toBe("ready");
     expect(theirs.signAgreement).toHaveBeenCalledTimes(1);
     expect(network.pending(buyer.claim)).toBe(1);
+  });
+
+  type Fault = "signer" | "own check" | "check" | "missing" | "corrupt" | "unsupported" | "unwritable";
+  /** A seller with one fault that the test switches on and off, and a buyer that gets its real answers. */
+  async function faulty(kind: Fault) {
+    const fault = { on: false };
+    const base = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
+    const sign = vi.fn((bytes: Uint8Array) => {
+      if (fault.on && kind === "signer") throw new Error("the signer is locked");
+      return seller.sign(bytes);
+    });
+    const opened = await directTalk({
+      seller: {
+        mayCosign: yes,
+        agreementSigner: { ...agreementSigner(seller), sign },
+        verifyAgreementContribution({ role }) {
+          if (fault.on && (kind === "check" || (kind === "own check" && role === "seller"))) throw new Error("no key");
+          return "valid";
+        },
+        store: {
+          create: (record) => base.create(record),
+          load(role, jobId) {
+            if (fault.on && kind === "missing") return { status: kind };
+            if (fault.on && kind === "corrupt") return { status: kind, reason: "the record is damaged" };
+            if (fault.on && kind === "unsupported") return { status: kind, version: 1 };
+            return base.load(role, jobId);
+          },
+          compareAndSwap: (...values) => fault.on && kind === "unwritable"
+            ? { status: "corrupt", reason: "the record is damaged" }
+            : base.compareAndSwap(...values),
+        },
+      },
+    });
+    await opened.agreed();
+    return { ...opened, fault, sign };
+  }
+
+  test.each<Fault>(["signer", "own check", "check", "missing", "corrupt", "unsupported", "unwritable"])(
+    "comes after a fault of the seller, and both sides hold the same Agreement (%s)",
+    async (kind) => {
+      const { buyer: ours, seller: theirs, fault, sign } = await faulty(kind);
+      fault.on = true;
+      expect(await start(ours)).toBe("indeterminate: The transport could not confirm delivery.");
+      const waits = await ours.record();
+      expect(waits.failure).toBeUndefined();
+      expect(waits.outbox.at(-1)?.state).toBe("indeterminate");
+      fault.on = false;
+      expect((await theirs.record()).agreement).toBeUndefined();
+      expect(await answer(ours.client.resumeOutbox(JOB_ID))).toBe("ready");
+      const { agreement } = await ours.record();
+      expect(agreement?.finalized?.signatures).toHaveLength(2);
+      expect((await theirs.record()).agreement?.finalized).toEqual(agreement?.finalized);
+      expect(ours.signAgreement).toHaveBeenCalledTimes(1);
+      // A signature that wasn't saved is made again over the same bytes.
+      expect(new Set(sign.mock.calls.map(([bytes]) => Buffer.from(bytes).toString("base64url"))).size).toBe(1);
+      expect(sign.mock.results.filter(({ type }) => type === "return")).toHaveLength(kind === "own check" ? 2 : 1);
+    },
+  );
+
+  test("is not refused by a buyer that can't check it now", async () => {
+    let fails = true;
+    const { buyer: ours, seller: theirs } = await agreedTalk({
+      buyer: { verifyAgreementContribution() { if (fails) throw new Error("no key"); return "valid"; } },
+    });
+    await start(ours);
+    expect(await answer(theirs.deliver())).toBe("ready");
+    const packet = (await theirs.record()).outbox.at(-1)!.packet;
+    const before = await ours.record();
+    expect((await ours.client.receive(packet)).status).toBe("indeterminate");
+    expect(await ours.record()).toEqual(before);
+    fails = false;
+    expect(await answer(ours.client.receive(packet))).toBe("ready");
+    expect((await ours.record()).agreement?.finalized).toEqual((await theirs.record()).agreement?.finalized);
   });
 
   test("is given for one Agreement", async () => {

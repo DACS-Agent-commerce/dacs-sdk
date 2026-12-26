@@ -81,6 +81,7 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
   agreementSigner: {
     ...own,
     sign(bytes) {
+      if (work.locked) throw new Error("the signer is locked");
       const signature = own.sign(bytes);
       appendFileSync(file("signed"), `agreement ${sha256Hex(bytes)}\n`);
       step("sign");

@@ -64,6 +64,32 @@ export async function talk(options: Parameters<typeof openTalk>[0] = {}) {
   return side;
 }
 
+/** Each packet goes straight to the other side's client, and its real answer comes back. */
+export async function directTalk(options: Parameters<typeof openTalk>[0] = {}) {
+  const at = { buyer: NOW, seller: NOW };
+  let opened: Awaited<ReturnType<typeof openTalk>>;
+  const connection = (to: "buyer" | "seller"): DurableRfqLifecycleTransport<NegotiationSignature> => {
+    const hand: DurableRfqLifecycleTransport<NegotiationSignature>["publish"] = async (packet) => {
+      const result = await opened[to].client.receive(packet);
+      if (!("reason" in result)) return { disposition: "acknowledged" };
+      return { disposition: result.status === "rejected" ? "rejected" : "indeterminate", reason: result.reason };
+    };
+    return { publish: hand, reconcile: hand };
+  };
+  opened = await openTalk({
+    ...options,
+    buyer: { transport: connection("seller"), nowMs: () => at.buyer, ...options.buyer },
+    seller: { transport: connection("buyer"), nowMs: () => at.seller, ...options.seller },
+  });
+  /** Offer 8, counter 9, accept 9, saved on both sides. */
+  const agreed = async () => {
+    await opened.buyer.client.sendOffer(JOB_ID, proposal("8"));
+    await opened.seller.client.sendCounter(JOB_ID, proposal("9"));
+    await opened.buyer.client.sendAccept(JOB_ID);
+  };
+  return { ...opened, at, agreed };
+}
+
 export type Side = Awaited<ReturnType<typeof talk>>["buyer"];
 
 export const status = async ({ client }: Side) => {

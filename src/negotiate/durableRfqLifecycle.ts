@@ -1467,6 +1467,18 @@ function loadFailure<TSignature>(
   };
 }
 
+/**
+ * What `receive` answers the other side. Every proven refusal carries the
+ * record it was proven on. Without a readable record nothing is known yet.
+ */
+function provenAnswer<TSignature>(
+  result: DurableRfqLifecycleResult<TSignature>,
+): DurableRfqLifecycleResult<TSignature> {
+  return result.status === "rejected" && result.record === undefined
+    ? { ...result, status: "indeterminate" }
+    : result;
+}
+
 function admissionFailure<TSignature>(input: {
   decision: "fail" | "indeterminate" | "error";
   reason: string;
@@ -2319,7 +2331,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     }
     if (buyerSignature !== "valid") {
       return {
-        status: buyerSignature === "indeterminate" ? "indeterminate" : "rejected",
+        status: buyerSignature === "invalid" ? "rejected" : "indeterminate",
         reason: "the buyer's signature on the Agreement was not confirmed",
         record,
       };
@@ -2360,9 +2372,10 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         verifyAgreementContribution,
       );
     } catch (cause) {
+      // The proposal passed every check, so this is a fault of this side. The same proposal can come again.
       return {
-        status: "rejected",
-        reason: cause instanceof Error ? cause.message : "agreement proposal is invalid",
+        status: "indeterminate",
+        reason: cause instanceof Error ? cause.message : "the seller's signature couldn't be made",
         record,
       };
     }
@@ -2413,15 +2426,21 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     }
     if (record.failure !== undefined) return refused("negotiation.turn_late", "rejected", { record });
     let finalized: AgreementArtifact;
+    let checked = true;
     try {
       finalized = await finalizeFixedPriceAgreementContributions(
         record.agreement.plan,
         [record.agreement.contributions[0]!, packet.sellerContribution],
-        verifyAgreementContribution,
+        async (input) => {
+          checked = false;
+          const found = await verifyAgreementContribution(input);
+          checked = found === "valid" || found === "invalid";
+          return found;
+        },
       );
     } catch (cause) {
       return {
-        status: "rejected",
+        status: checked ? "rejected" : "indeterminate",
         reason: cause instanceof Error ? cause.message : "seller contribution is invalid",
         record,
       };
@@ -2607,7 +2626,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       }
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
         const loaded = await current(packet.jobId);
-        if (loaded.status !== "ok") return loadFailure(loaded);
+        if (loaded.status !== "ok") return provenAnswer(loadFailure(loaded));
         const { record, now: receivedAt } = loaded;
         if (
           packet.channelId !== record.channelId ||
@@ -2628,7 +2647,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
             : packet.kind === "agreement-proposal"
               ? await receiveAgreementProposal(record, packet, receivedAt)
               : await receiveAgreementContribution(record, packet, receivedAt);
-        if (result.status !== "conflict") return result;
+        if (result.status !== "conflict") return provenAnswer(result);
       }
       return { status: "conflict", reason: "RFQ receive CAS retry limit reached" };
     },

@@ -55,6 +55,8 @@ export interface ChildWork {
   now: number;
   moves: ChildMove[];
   decline?: boolean;
+  /** The signer of the Agreement fails. */
+  locked?: boolean;
   /** The process kills itself right after this step; the first step is 1. */
   stopAfter?: number;
 }

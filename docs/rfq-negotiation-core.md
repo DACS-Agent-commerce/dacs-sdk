@@ -260,6 +260,13 @@ price. For the buyer's Agreement proposal the client goes in this order:
    stays the same. To decline, call `sendAbort()`.
 5. It signs, checks both signatures, saves its contribution and sends it.
 
+`rejected` ends the purchase for the buyer, so `receive()` gives it only for a
+proven refusal: other terms, a signature that was checked and is wrong, an ended
+talk, or a time that is over. When the signature can't be checked, the seller's
+signer fails, or the saved record is missing, damaged or of another version, the
+answer is `indeterminate`. The same proposal can then come again. The buyer's
+side answers the seller's contribution by the same rule.
+
 A negotiation has one Agreement: another proposal gets
 `negotiation.talk_accepted`. Each side reads the talk and its time again after
 its signature. If the talk has ended meanwhile, the signature is neither saved
