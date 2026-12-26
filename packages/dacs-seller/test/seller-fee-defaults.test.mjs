@@ -49,6 +49,20 @@ test('the 1,200 DEM hourly default admits a 100 DEM two-Vet hold that 96 DEM wou
   assert.match(await startOf(admission, 10), /^hourly-/, 'the 11th start waits for a place');
 });
 
+for (const [key, value, reason] of [
+  ['maxWriteTotalOs', '50000000000', 'hourly-write-limit'],
+  ['maxTotalOsPerHour', '2400000000000', 'hourly-write-limit'],
+  ['maxWritesPerHour', 30, 'hourly-dem-limit'],
+]) test(`setting only ${key} admits 21 writes at the cap before payment`, async t => {
+  const evidencePath = await ledgerPath(t);
+  const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy', [key]: value }, now: () => T0 });
+  for (let index = 0; index < 10; index++) assert.equal(await startOf(admission, index), null);
+  const single = index => admission.reserve({ jobId: jobNumber(index), effect: EFFECT, writes: 1, hold: `single-${index}` });
+  assert.equal(await single(10), null);
+  assert.equal(await single(11), reason);
+  assert.deepEqual(await heldAfterRestart(evidencePath), { writes: 21, totalOs: 1050n * DEM });
+});
+
 test('ten unrelated starts leave room for one paid order\'s payment evidence, Deliverable and delivery evidence', async (t) => {
   const evidencePath = await ledgerPath(t);
   const admission = createSellerContextAdmission({ evidencePath, sellerApproval: { mode: 'policy' }, now: () => T0 });

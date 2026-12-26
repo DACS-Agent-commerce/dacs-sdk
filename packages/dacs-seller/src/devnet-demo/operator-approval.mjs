@@ -41,8 +41,7 @@ function decisionWindow(clock,start,recordExpiry){
 // Each payment phase has a rolling hour across all jobs. The fee cap covers
 // the larger of the declared debit and confirmed sender removals.
 const CONTEXT_START_PLACES=10;
-// Explicit hourly settings keep their admission ceilings before payment.
-// Remember the effective ceilings when the CLI passes validated settings to the policy.
+// Preserve the before-payment ceilings when the CLI passes validated settings to the policy.
 const beforeLimits=new WeakMap();
 export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'50000000000',maxWritesPerHour:24,maxTotalOsPerHour:'1200000000000'});
 const count=(value)=>Number.isSafeInteger(value)&&value>=0;
@@ -84,9 +83,10 @@ export function sellerApprovalSettings(value){
   if(!Number.isSafeInteger(limits.maxWritesPerHour)||limits.maxWritesPerHour<1||limits.maxWritesPerHour>1000)throw new TypeError('sellerApproval.maxWritesPerHour must be an integer from 1 to 1000');
   if(typeof limits.maxTotalOsPerHour!=='string'||!POSITIVE_OS.test(limits.maxTotalOsPerHour)||BigInt(limits.maxTotalOsPerHour)<BigInt(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxTotalOsPerHour must be a positive canonical OS string of at least maxWriteTotalOs');
   const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
+  const configured=Object.keys(SELLER_POLICY_DEFAULTS).some(key=>Object.hasOwn(value,key));
   beforeLimits.set(limits,{
-    maxWritesPerHour:Object.hasOwn(value,'maxWritesPerHour')&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
-    maxTotalOsPerHour:Object.hasOwn(value,'maxTotalOsPerHour')&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
+    maxWritesPerHour:configured&&limits.maxWritesPerHour>=SELLER_POLICY_MAX_WRITES?limits.maxWritesPerHour-3:limits.maxWritesPerHour,
+    maxTotalOsPerHour:configured&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
   });
   return Object.freeze(limits);
 }
