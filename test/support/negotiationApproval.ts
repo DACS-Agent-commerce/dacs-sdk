@@ -33,7 +33,12 @@ export async function agreementPacketOf(
   generatedAt: number,
   amount?: string,
 ) {
-  const plan = createFixedPriceAgreementSigningPlan(agreementOf(record, generatedAt, amount));
+  // The other side saved the accept by its own clock, no later than the time it writes.
+  const saved = Math.min(record.session.awaitingSince, generatedAt);
+  const from = role === record.role
+    ? record
+    : { ...record, session: { ...record.session, startedAt: Math.min(record.session.startedAt, saved), awaitingSince: saved } };
+  const plan = createFixedPriceAgreementSigningPlan(agreementOf(from, generatedAt, amount));
   const contribution = await createFixedPriceAgreementSignatureContribution(plan, role, signer);
   const { buyer, seller } = record.session;
   const [sender, recipient] = role === "buyer" ? [buyer, seller] : [seller, buyer];

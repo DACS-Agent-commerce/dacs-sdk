@@ -265,10 +265,11 @@ A negotiation has one Agreement: another proposal gets
 its signature. If the talk has ended meanwhile, the signature is neither saved
 nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
 
-`generatedAt` comes from the buyer's clock. It must be at or after the time
-each side saved the accept and within 10 minutes of that side's clock.
-The seller's side compares it with `arrivedAt`, so a person may
-take longer to decide. The seller's yes comes too late when the Listing has run
+`generatedAt` comes from the buyer's clock. The buyer's side makes it at or after
+the time it saved the accept. The seller may save the accept later, by its own
+clock, so the seller's side takes a `generatedAt` up to 10 minutes before that
+time. Each side also needs it within 10 minutes of its own clock. The seller's
+side compares it with `arrivedAt`, so a person may take longer to decide. The seller's yes comes too late when the Listing has run
 out, when the time for the delivery that counts from `generatedAt` is over, or
 when the time limit of the talk since the accept is over. The proposal then gets
 `negotiation.turn_late` with the reason, before and after the seller's decision
@@ -278,10 +279,16 @@ Each step or sweep checks whether the buyer's wait for the seller's signature is
 
 | What happens | The buyer's record |
 | --- | --- |
-| The seller signs in time | `agreement.finalized` |
+| The seller's signature arrives before the buyer's wait is over | `agreement.finalized` |
 | The seller is still deciding | the proposal stays `indeterminate`, and `resumeOutbox()` asks again |
 | The seller refuses, or says yes too late | `failure` of class `transport` with the delivery refusal sentence, if the transport returns the seller's `rejected` as `rejected` |
 | No answer, or a refusal that doesn't arrive | `failure` of class `timeout`, once the time limit since the accept and the 30 seconds of the last read are over |
+
+Each side counts this time limit from the time at which it saved the accept
+itself. A seller that saved it more than 30 seconds after the buyer can still
+sign in time by its own record while the buyer's wait is already over. The
+seller's record then holds `agreement.finalized` and the buyer's a `failure` of
+class `timeout`.
 
 With a `failure`, the talk stays `accepted` and the buyer's signature stays in the
 record, because the seller may hold it. Nothing is sent any more, and a later

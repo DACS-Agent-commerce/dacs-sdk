@@ -53,6 +53,7 @@ import {
   type FixedPriceAgreementSigningPlan,
 } from "./fixedPriceExchange.js";
 import {
+  deriveProposedRfqAgreement,
   deriveRfqAgreement,
   GENERATED_AT_SKEW_MS,
   type RfqAgreementInput,
@@ -669,6 +670,10 @@ function validContribution(
   );
 }
 
+/** The buyer makes the Agreement; the seller checks the buyer's. */
+const derivationOf = (role: DurableRfqLifecycleRole) =>
+  role === "seller" ? deriveProposedRfqAgreement : deriveRfqAgreement;
+
 function authorityBindsSession(
   authority: DurableRfqAgreementAuthority,
   session: RfqSessionState,
@@ -948,7 +953,7 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
         record.agreement.plan.draft,
       );
       const expectedRfqPlan = createFixedPriceAgreementSigningPlan(
-        deriveRfqAgreement({
+        derivationOf(record.role)({
           ...record.authority,
           session: record.session,
           generatedAt: record.agreement.plan.draft.generatedAt,
@@ -2206,7 +2211,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     generatedAt: number,
     now: number,
   ): Readonly<FixedPriceAgreementSigningPlan> {
-    const draft = deriveRfqAgreement({
+    const draft = derivationOf(role)({
       ...record.authority,
       session: record.session,
       generatedAt,

@@ -366,7 +366,7 @@ describe("the time in the Agreement", () => {
 
   test.each([
     ["behind", -WINDOW, "ready"],
-    ["ahead", WINDOW, WRONG_TIME],
+    ["ahead", WINDOW, "ready"],
     ["too far behind", -WINDOW - 1, FAR_FROM_CLOCK],
     ["too far ahead", WINDOW + 1, WRONG_TIME],
   ])("is checked by the seller's own clock, here %s", async (_case, distance, expected) => {
@@ -376,7 +376,27 @@ describe("the time in the Agreement", () => {
     expect(theirs.signAgreement).toHaveBeenCalledTimes(expected === "ready" ? 1 : 0);
   });
 
-  test("allows generation at the saved accept and refuses one millisecond earlier", async () => {
+  test("may lie before the seller saved the accept, and both sides finalize", async () => {
+    const opened = await talk({ seller: { mayCosign: yes } });
+    const { buyer: ours, seller: theirs, at } = opened;
+    await opened.offered();
+    await opened.countered();
+    await ours.client.sendAccept(JOB_ID);
+    // The seller reads its mailbox 5 seconds after the buyer's accept.
+    at.seller = NOW + 5_000;
+    await theirs.deliver();
+    expect((await theirs.record()).session.awaitingSince).toBe(NOW + 5_000);
+    expect(await start(ours, NOW)).toBe("ready");
+    expect(await answer(theirs.deliver())).toBe("ready");
+    at.buyer = NOW + 6_000;
+    expect(await answer(ours.deliver())).toBe("ready");
+    const { agreement } = await ours.record();
+    expect(agreement?.finalized?.generatedAt).toBe(NOW);
+    expect(agreement?.finalized?.signatures).toHaveLength(2);
+    expect((await theirs.record()).agreement?.finalized).toEqual(agreement?.finalized);
+  });
+
+  test("allows generation at the saved accept and refuses one millisecond earlier for the buyer", async () => {
     const { buyer: ours, clock } = await acceptedLater();
     clock(NOW + 1_600_000);
     expect(await start(ours, NOW + 800_000)).toBe(FAR_FROM_CLOCK);

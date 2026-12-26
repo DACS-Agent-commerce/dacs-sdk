@@ -133,6 +133,38 @@ test.each([
   expect(whole.answer?.steps).toEqual(["save opening", ...steps]);
 }, PROCESS_TIMEOUT_MS);
 
+/** Runs `work` once whole and once per step from `first` on, where it is killed after that step and started again. */
+async function killedAfterEach(name: string, work: Omit<ChildWork, "dir">, first = 0) {
+  const whole = (await runNegotiationChild(built, { ...work, dir: await folder(name) })).answer!;
+  const runs: { kill: string; answer?: ChildAnswer; signed: string[]; sent: string[] }[] = [];
+  let next = first;
+  await Promise.all(Array.from({ length: CHILDREN_AT_A_TIME }, async () => {
+    while (next < whole.steps.length) {
+      const at = next;
+      next += 1;
+      const dir = await folder(`${name}-${at}`);
+      expect(await runNegotiationChild(built, { ...work, dir, stopAfter: at + 1 })).toEqual({ signal: "SIGKILL" });
+      const { answer } = await runNegotiationChild(built, { ...work, dir });
+      const kill = `killed after step ${at + 1}, ${whole.steps[at]}`;
+      runs.push({ kill, answer, signed: await linesOf(dir, "signed"), sent: await linesOf(dir, "sent") });
+    }
+  }));
+  return { whole, runs };
+}
+
+test("a seller that saved the accept after the buyer's time signs once, whatever step it is killed after", async () => {
+  const moves = [...sides.seller.moves.slice(0, 3), { signedByOther: NOW - 5_000, seed: BUYER_SEED, claim: buyer.claim }];
+  const { whole, runs } = await killedAfterEach("earlier", { ...sides.seller, moves, input, now: NOW });
+  const end = { status: "accepted", agreed: "9", signatures: 2, arrivedAt: NOW };
+  expect(whole).toMatchObject(end);
+  expect(runs).toHaveLength(whole.steps.length);
+  for (const { kill, answer, signed, sent } of runs) {
+    expect(answer, kill).toMatchObject(end);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
+    expect(sent, kill).toHaveLength(2);
+  }
+}, PROCESS_TIMEOUT_MS);
+
 test.each(["before", "after"])("a buyer interrupted %s saving its signature reaches the time limit", async (when) => {
   const dir = await folder(when);
   const work = { ...sides.buyer, dir, input, now: NOW };
