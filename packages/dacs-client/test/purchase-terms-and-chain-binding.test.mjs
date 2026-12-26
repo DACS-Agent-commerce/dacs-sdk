@@ -3,6 +3,7 @@
 // one payload and one nonce. The purchase service, stores, protocol, Listing verifier and chain reader are the real ones over the
 // worlds in helpers/; only the node, the Directory, the seller and the clock are stand-ins.
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { registerHooks } from 'node:module';
 import { contentHash } from '@kynesyslabs/dacs';
@@ -23,7 +24,7 @@ registerHooks({ resolve: (specifier, context, next) => (context.parentURL === da
 const { retainedLaneWorld, transferContent, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { compositionWorld, OFFLINE_AGREEMENT_MODE } = await import('./helpers/public-composition-world.mjs');
 const { createLocalPurchaseAccount, createPurchaseChallenges, createSqlitePurchaseStore, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
-const { BLOCKS_PURCHASE, createPurchaseService, purchaseCommitment } = await import('../src/purchases.mjs');
+const { BLOCKS_PURCHASE, PURCHASE_STATUS_HELP, createPurchaseService, purchaseCommitment } = await import('../src/purchases.mjs');
 const { createListingVerifier } = await import('../src/dacs/verification.mjs');
 const { createDemosChainReader } = await import('../src/dacs/chain.mjs');
 
@@ -39,9 +40,9 @@ const ofType = (w, p, type) => w.history(p).filter((event) => event.type === typ
 const walletBlocked = (w) => w.coordinates.unresolvedForSender(w.wallet.address, '', BLOCKS_PURCHASE).length > 0;
 
 // The real service over a world's own database, stores and chain, with another Listing verifier or protocol.
-function serviceOver(w, { verifier, protocol }) {
+function serviceOver(w, { verifier, protocol, ops = w.ops }) {
   const store = createSqlitePurchaseStore(), now = () => NOW;
-  return createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, store, verifier, chain: w.chain, protocol, now, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
+  return createPurchaseService({ db: w.db, ops, coordinates: w.coordinates, store, verifier, chain: w.chain, protocol, now, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS,
     accounts: createLocalPurchaseAccount({ db: w.db, store, wallet: w.wallet.address, now }), purposes: { APPROVE_PURCHASE: PURPOSE },
     challenges: createPurchaseChallenges({ db: w.db, store, origin: ORIGIN, purpose: PURPOSE, ttlMs: 5 * MINUTE, now }), config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN } });
 }
@@ -202,6 +203,68 @@ for (const [name, change] of [['content', { contentHash: 'd'.repeat(64) }], ['pr
     assert.deepEqual([w.sends(), walletBlocked(w)], [0, false]);
   });
 }
+
+test('without the protocol reader, delegated approval checks the purchase status and records expiry', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const wrapped = { ...w.compose({ withStop: false }).protocol };
+  for (const protocol of [null, wrapped]) {
+    const service = w.serviceWith(protocol, { withStop: false });
+    const key = protocol ? 'TEST-wrapped' : 'TEST-absent';
+    const p = await w.seedCommitted(key);
+    w.db.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')) WHERE id = ?`).run(p.operationId);
+    for (const status of Object.keys(PURCHASE_STATUS_HELP)) {
+      w.db.prepare('UPDATE operations SET status = ? WHERE id = ?').run(status, p.operationId);
+      const refusal = status === 'awaiting_approval'
+        ? { code: 'approval_scope_changed', message: 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase' }
+        : { code: 'invalid_state', message: `purchase is ${status}` };
+      await assert.rejects(service.approve(idOf(p)), refusal, `${key} ${status}`);
+      assert.equal(w.operation(p).status, status, key);
+    }
+    w.db.prepare("UPDATE operations SET status = 'awaiting_approval', expires_at = ? WHERE id = ?").run(iso(NOW), p.operationId);
+    await assert.rejects(service.approve(idOf(p)), elapsed, key);
+    assert.equal(w.operation(p).status, 'expired', key);
+  }
+  assert.deepEqual([count(w, 'approvals'), w.sends()], [0, 0]);
+});
+
+test('after restart the service checks the saved terms under the write lock and accepts one approval without delegation', async (t) => {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), p = await w.seedCommitted('TEST-payment-approval');
+  const approval = await signedApproval(w, p);
+  await w.restart();
+  const writer = new DatabaseSync(w.db.location());
+  t.after(() => writer.close());
+  const change = writer.prepare(`UPDATE operations SET terms = json_set(terms, '$.protocol.sellerTransport', json('{"delegation":{}}')) WHERE id = ?`);
+  const original = w.operation(p).terms, unused = w.table('challenges');
+  change.run(p.operationId);
+  await assert.rejects(w.service.approve(approval), { code: 'approval_scope_changed' });
+  assert.equal(w.table('challenges'), unused);
+  assert.deepEqual([w.operation(p).status, count(w, 'approvals')], ['awaiting_approval', 0]);
+  writer.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(original), p.operationId);
+
+  // Try the same edit from a second connection as the approval reads the saved delegation.
+  let checked = false;
+  const ops = { ...w.ops, getByHandoff(...args) {
+    const row = w.ops.getByHandoff(...args);
+    if (row.status === 'awaiting_approval') {
+      const protocol = row.terms.protocol;
+      row.terms.protocol = { ...protocol, get sellerTransport() {
+        const saved = protocol.sellerTransport;
+        assert.throws(() => change.run(p.operationId), { errcode: 5 }); // SQLITE_BUSY
+        checked = true;
+        return saved;
+      } };
+    }
+    return row;
+  } };
+  const service = serviceOver(w, { ops, verifier: w.verifier, protocol: w.compose({ withStop: false }).protocol });
+  const { operation, payload } = await service.approve(approval);
+  assert.equal(checked, true);
+  assert.deepEqual(w.operation(p).terms, original);
+  assert.equal(operation.status, 'payment_handoff');
+  assert.ok(payload);
+  await assert.rejects(w.service.approve(approval), { code: 'invalid_state' });
+  assert.deepEqual([count(w, 'approvals'), ofType(w, p, 'payment_handoff').length], [1, 1]);
+});
 
 test('from the end of the approval window no challenge is issued, a signature given in time approves nothing, and a read shows expired without saving it', async (t) => {
   const w = await retainedLaneWorld(t, standIns);

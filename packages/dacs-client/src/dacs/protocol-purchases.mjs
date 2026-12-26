@@ -177,19 +177,14 @@ const DELIVERY_NAMES = ['requestHash', 'state'];
 const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
 // Ended purchases whose sent payment can still land.
 const PAYMENT_CAN_LAND_STATUSES = new Set(['superseded', 'payment_failed']);
-// A step that leads to a NEW seller write (the Agreement plan, the first
-// Agreement signature, and every step before it) starts only while at least
-// this long is left before every end of the approval: the 7 minutes that a
-// payment needs, and 2 for the Agreement write and the seller's commitment
-// (34 seconds in the measured purchases). Work already started is never gated:
-// the seller answers it from its journal even after expiry.
+// Before a new seller write, reserve 7 minutes for payment and 2 for the Agreement write and the seller's commitment.
+// This applies through the first Agreement signature, including the plan. The seller answers work already started
+// from its journal even after expiry.
 export const SELLER_DELEGATION_SAFETY_MARGIN_MS = 9 * 60 * 1000;
-// A purchase starts with its seller only while at least this much is left before every end of its approval: the 7 minutes that a payment
-// needs, and 3 for the steps before it. From the start to the approval of the payment took at most 98 seconds in the measured purchases.
+// Start a purchase only if every approval deadline leaves 3 minutes for the steps before payment and 7 for payment.
 export const PURCHASE_START_MIN_LEFT_MS = 10 * 60 * 1000;
-// A payment is approved and handed to the wallet only while at least this much is left before every end of its purchase's approval, so that its
-// block can lie inside the approval. From handing a payment out to the seller having its report took at most 22 seconds in the measured
-// purchases (own network, December 2026). The end of the seller session's own key does not count: a payment made in time is reported late.
+// At approval and handoff, leave time for the wallet to send the payment and for its block to arrive before every
+// approval deadline. The seller session key can expire sooner because a payment included in time can be reported later.
 export const PAYMENT_START_MIN_LEFT_MS = 7 * 60 * 1000;
 // The Agreement is signed only while the seller session's own key has at least this long left: the seller commits with it.
 const COMMITMENT_MIN_LEFT_MS = 2 * 60 * 1000;
@@ -460,8 +455,14 @@ export function registerPlanFlightReader(publicProtocol, internalProtocol) {
 export function planRunningOf(protocol, operation) {
   return flightReaders.get(protocol)?.planRunning(operation) === true;
 }
-/** approvalRenewalOf(protocol, operation, challengeId) returns null unless this program needs the buyer's fresh approval to go on. Without a challenge id it returns the line that approval signs; with the consumed one's id it saves this program as the purchase's holder and returns the saved row. */
-export const approvalRenewalOf = (protocol, operation, challengeId) => flightReaders.get(protocol)?.approvalRenewal(operation, challengeId) ?? null;
+const changedApproval = () => new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');
+/** Checks the saved values before approval. A renewal returns the connection to sign, or saves it with the consumed challenge id. */
+export function approvalRenewalOf(protocol, operation, challengeId) {
+  const reader = flightReaders.get(protocol);
+  if (reader) return reader.approvalRenewal(operation, challengeId);
+  if (operation.status === 'awaiting_approval' && operation.terms.protocol?.sellerTransport?.delegation) throw changedApproval();
+  return null;
+}
 /** What the purchase service's own buyer cancel passes to `cancelNativePayment`; only with it is a payment ever closed. Package-internal. */
 export const BUYER_CANCEL = Symbol('buyer-cancel');
 /** closesPayments(protocol) returns whether the host gave that protocol its action that closes a payment its relay began. Package-internal. */
@@ -1136,14 +1137,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const begin = row?.state.protocol?.sessionBegin, saved = begin?.approvalSnapshot, journal = walletConfig?.journal;
     const unproven = row?.status === 'agreement_pending' && digestString(saved?.recoveryDigest)
       && recoveryDigest(admission.binding, journal, saved.buyer) === saved.recoveryDigest && journalHolders.get(journal)?.holderState(saved.holder) === 'unproven';
-    if (!unproven) {
-      if (challengeId !== undefined) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
-      return null;
-    }
-    checkSessionWindow(row, approvalBaseline(row.state.protocol), now(), begin.scope);
-    const approvalSnapshot = takenOver(row, saved, admission.binding, journal, feeLimits, 'unproven');
+    if (unproven) checkSessionWindow(row, approvalBaseline(row.state.protocol), now(), begin.scope);
+    const approvalSnapshot = unproven && takenOver(row, saved, admission.binding, journal, feeLimits, 'unproven');
     if (!approvalSnapshot) {
       if (challengeId !== undefined) throw new OperationError('invalid_state', 'this purchase no longer needs approval renewal');
+      if (row.status === 'awaiting_approval' || (row.status === 'agreement_pending' && saved)) requireApprovedValues(row);
       return null;
     }
     if (challengeId === undefined) return { 'seller-session': `continue on connection ${approvalSnapshot.bindingDigest}` };
@@ -2834,25 +2832,25 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // A delegated purchase needs the approved values on a new connection through the one-time wallet guard.
   function requireApprovedValues(operation) {
-    const guard = operation.status === 'payment_handoff' && !operation.state?.protocol?.nativePaymentLaneIssued;
-    if ((!guard && !['awaiting_approval', 'approved'].includes(operation.status)) || !operation.terms.protocol?.sellerTransport?.delegation) return;
+    if (!operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
+    if (operation.status === 'agreement_pending') throw new OperationError('approval_scope_changed', 'The approved values differ or are missing. No payment was started. This purchase can continue only with the approved values.');
     // A program that neither sends its payments nor reads the relay that does usually lacks the proof a cancel needs (decideWalletRelease).
     const decides = signedLane !== undefined || typeof sourceCapability?.rpc === 'function';
-    if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, ${decides ? '' : 'start this program with the reader of the relay that sends its payments, then '}cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
-    throw new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');
+    if (operation.status === 'payment_handoff') throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, ${decides ? '' : 'start this program with the reader of the relay that sends its payments, then '}cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
+    throw changedApproval();
   }
 
-  // Read the Agreement and commitment from the chain before approval, handoff and guard. Only approval can
-  // reuse proofs verified within the short TTL. A purchase readback cache hit for the Agreement reuses the
-  // authenticated transaction and block proof and reads the current program state again.
+  // Only approval can reuse recent chain proofs for the Agreement and commitment. An Agreement cache hit
+  // reuses the authenticated transaction and block proof and reads the current program state again.
   async function recheckCommitment(operation, { reuseVerified = false } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
     assertAgreementPaymentHeld(operation);
     if (!available) throw unavailable(operation);
-    requireApprovedValues(operation);
+    const guard = operation.status === 'payment_handoff' && !operation.state?.protocol?.nativePaymentLaneIssued;
+    if (guard || ['awaiting_approval', 'approved'].includes(operation.status)) requireApprovedValues(operation);
     const p = operation.state?.protocol;
     if (!p?.commitment || (!ACCEPTED.has(p.stage) && !(usesNativeAgreementPayment(operation) && ['seller-committed', 'payment-observed'].includes(p.stage)))) throw new OperationError('commitment_required', `the seller's finalized commitment has not been read back; ${paymentSoFar(operation)}`);
     requireTimeToPay(operation);
