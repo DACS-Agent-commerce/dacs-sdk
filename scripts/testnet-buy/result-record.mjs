@@ -71,8 +71,10 @@ function stopEntry(stop) {
     if (stop.action !== undefined) throw invalid('stop action is only for an unknown outcome');
     return { reason, ...codes };
   }
+  const codes = codesOf(stop);
+  if (codes.code === 'token_window_elapsed' && stop.action === undefined) return { reason, ...codes };
   if (stop.action !== undefined && stop.action !== UNKNOWN_OUTCOME_ACTION) throw invalid(`stop action must be ${UNKNOWN_OUTCOME_ACTION}`);
-  return { reason, ...codesOf(stop), action: UNKNOWN_OUTCOME_ACTION };
+  return { reason, ...codes, action: UNKNOWN_OUTCOME_ACTION };
 }
 
 function buildRecord(record) {
@@ -96,7 +98,8 @@ function buildRecord(record) {
 /**
  * writeResultRecord(handle, record) writes the run's result as one UTF-8 JSON line to a `node:fs/promises` FileHandle
  * and syncs it. The line is built fresh from the allowlisted fields of `record` only; `code` and `causeCode` that are
- * not code tokens are written as `unknown_error`, and an unknown outcome always carries the fixed readback action. Under a
+ * not code tokens are written as `unknown_error`, and an unknown outcome carries the fixed readback action except for
+ * `token_window_elapsed`, where this version can no longer read the purchase. Under a
  * rig profile the line also carries the profile's stamp, `networkProfile`. Throws TypeError `result_record_invalid`, before
  * any write, for a value outside the format or a line over 65,536 bytes, and Error `result_record_written` when this handle
  * was already written to.

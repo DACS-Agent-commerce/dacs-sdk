@@ -162,6 +162,7 @@ for (const routeKey of ['proposals', 'commitments', 'payments']) {
     const w = await openWorld(t, { after() {} });
     let held = false;
     let sellerDone = Promise.resolve();
+    let releasePause = () => {};
     let finishSellerDone = () => {};
     const pauseAbort = new AbortController();
     globalThis.__testnetBuyPause = async (route, res) => {
@@ -169,11 +170,16 @@ for (const routeKey of ['proposals', 'commitments', 'payments']) {
       held = true;
       sellerDone = new Promise((resolve) => {
         let settled = false;
-        const done = () => { if (!settled) { settled = true; pauseAbort.abort(); resolve(); } };
-        finishSellerDone = done;
-        res.once('finish', done);
-        res.once('close', done);
-        res.once('error', done);
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        releasePause = () => { pauseAbort.abort(); done(); };
+        finishSellerDone = () => {
+          if (res.writableEnded || res.destroyed || res.closed) done();
+          else {
+            res.once('finish', done);
+            res.once('close', done);
+            res.once('error', done);
+          }
+        };
       });
       try {
         await wait(16_500, undefined, { signal: pauseAbort.signal });
@@ -185,8 +191,7 @@ for (const routeKey of ['proposals', 'commitments', 'payments']) {
       }
     };
     t.after(() => {
-      pauseAbort.abort();
-      finishSellerDone();
+      releasePause();
       delete globalThis.__testnetBuyPause;
     });
 
@@ -203,8 +208,8 @@ for (const routeKey of ['proposals', 'commitments', 'payments']) {
       clock: realClock(),
     });
     assert.equal(held, true, `pause fired at ${routeKey}`);
+    await sellerDone;
     if (!firstRecord.success) {
-      await sellerDone;
       await w.reopen();
       const op = w.operation();
       const resumeRecord = createRunRecord(new Date().toISOString());
@@ -476,13 +481,12 @@ test('host stop inside verifyDeal at settled_verified saves writes_stopped and t
 
 test('wait time limit during protocolRecheck stops with agreement_commit_pending and the second start finishes delivery', async (t) => {
   const w = await openWorld(t, { after() {} });
-  let delayedCommit = false;
+  let allowCommit = false;
   const firstLatch = createRunLatch();
   globalThis.__testnetBuyStopped = firstLatch.stopped;
   t.after(() => { delete globalThis.__testnetBuyPause; delete globalThis.__testnetBuyStopped; });
   globalThis.__testnetBuyPause = async (route, res) => {
-    if (route === DACS_SELLER_HTTP_PATHS.commitments && !delayedCommit) {
-      delayedCommit = true;
+    if (route === DACS_SELLER_HTTP_PATHS.commitments && !allowCommit) {
       res.writeHead(503);
       res.end();
     }
@@ -510,29 +514,10 @@ test('wait time limit during protocolRecheck stops with agreement_commit_pending
     selection,
     clock: limitClock,
   });
-  if (firstRecord.stop.code !== 'agreement_commit_pending' && w.operation()?.status === 'agreement_pending') {
-    const pendingOp = w.operation();
-    const waitLatch = createRunLatch();
-    globalThis.__testnetBuyStopped = waitLatch.stopped;
-    const waitRecord = createRunRecord(new Date().toISOString());
-    now = 0;
-    await resumePurchase({
-      buyer: firstBuyer,
-      passiveReadback: { service: w.passive },
-      latch: waitLatch,
-      record: waitRecord,
-      selection,
-      clock: limitClock,
-      retained: { accountId: pendingOp.accountId, operationId: pendingOp.id, token: w.inputs.handoffTokenFor(pendingOp.id), operation: pendingOp },
-      tokenWindowEnd: TOKEN_WINDOW_MS,
-    });
-    assert.equal(waitRecord.success, false);
-    assert.equal(waitRecord.stop.code, 'agreement_commit_pending');
-  } else {
-    assert.equal(firstRecord.success, false);
-    assert.equal(firstRecord.stop.code, 'agreement_commit_pending');
-  }
+  assert.equal(firstRecord.success, false);
+  assert.equal(firstRecord.stop.code, 'agreement_commit_pending');
 
+  allowCommit = true;
   await w.reopen();
   const secondLatch = createRunLatch();
   globalThis.__testnetBuyStopped = secondLatch.stopped;

@@ -19,7 +19,7 @@ import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, ope
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
 import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
-/** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
+/** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
 export const RUN_REFUSAL_EXIT = 1;
 
@@ -54,7 +54,8 @@ const USAGE_LINES = [
   'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
   'journal and idempotency key, so it cannot protect against a second payment.',
   'Re-running buy with the same --state-dir continues its single open purchase from its saved stage without re-signing',
-  'saved signatures or repeating a payment. A new purchase requires a new state directory.',
+  'saved signatures or repeating a payment. A new purchase requires a new state directory, or one whose purchase store',
+  'and wallet journal are both empty.',
 ].join('\n');
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
@@ -450,7 +451,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
 
 /**
  * runTestnetBuy({ argv, io, clock, fetchImpl, spawnImpl }) runs one command of the driver and resolves the exit code:
- * 0 only for a buy whose authenticated Deliverable and separately verified passive payment observation both hold, 1 for
+ * 0 for `--help`, a buy whose authenticated Deliverable and separately verified passive payment observation both hold, or
+ * a re-run on a state directory whose saved purchase is already delivered (`purchase_already_delivered`, from saved status
+ * without a new read); 1 for
  * any refusal, stop or unknown outcome after the startup checks (its record is written), and 2 for usage, a missing
  * wallet and every refusal before the result file opens. `io` supplies `{ stdin, stdout, stderr, now }`; `clock` is the
  * monotonic `{ now, setTimer, clearTimer }`; `fetchImpl` is the buyer's network read and `spawnImpl` the seller child.

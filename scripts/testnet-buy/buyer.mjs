@@ -108,14 +108,20 @@ export function soleRetainedPurchase({ db, ops }) {
 
 /**
  * openBuyerState({ stateDir, mode, validatedPolicy, fsOps, now }) opens the purchase state in the run's 0700 state
- * directory and returns `{ db, store, ops, policy, handoffSecret, close }`. `validatedPolicy` is the tuple the CLI's one
- * openPurchasePolicy call returned; this never opens the policy file. `now` returns epoch milliseconds. On `buy` it creates
- * the handoff secret (32 random bytes as hex, exclusive, mode 0600, file and directory synced), then the database and
- * its schema, stamped with the active rig profile when there is one. On `readback` it reads the existing secret without following
- * links, opens the database read-only and requires the secret to authenticate the sole retained purchase. Throws Error
- * `handoff_secret_invalid`, `state_dir_invalid` or `retained_purchase_not_singular`, the client's `purchase_store_profile_mismatch`
- * for another network's database (on `buy` as the cause of `state_dir_invalid`), the profile's own refusal when its scope may not
- * write, or the file system's error when the `buy` secret cannot be created.
+ * directory and returns `{ db, store, ops, policy, handoffSecret, close }`, plus `emptyPurchase: true` on `resume` when
+ * the purchase database has no tables, only a schema prefix before `operations`, or zero purchase rows and the directory's
+ * wallet journal holds no signed, issued or sent transaction and can be read without modification. `validatedPolicy` is the
+ * tuple the CLI's one openPurchasePolicy call returned; this never opens the policy file. `now` returns epoch milliseconds.
+ * On `buy` it creates the handoff secret (32 random bytes as hex, exclusive, mode 0600, file and directory synced), then the
+ * database and its schema, stamped with the active rig profile when there is one. On `resume` it decides emptiness before
+ * preparing operation statements, refuses `wallet_journal_not_empty` or `wallet_journal_unreadable` when the wallet journal
+ * blocks treating a store as empty, applies PURCHASE_STATE_SCHEMA (`IF NOT EXISTS`) for every empty case, and otherwise
+ * requires the secret to authenticate the sole retained purchase. On `readback` it reads the existing secret without
+ * following links, opens the database read-only and requires the secret to authenticate the sole retained purchase. Throws
+ * Error `handoff_secret_invalid`, `state_dir_invalid`, `retained_purchase_not_singular`, `wallet_journal_not_empty`,
+ * `wallet_journal_unreadable`, the client's `purchase_store_profile_mismatch` for another network's database (on `buy` as
+ * the cause of `state_dir_invalid`), the profile's own refusal when its scope may not write, or the file system's error
+ * when the `buy` secret cannot be created.
  */
 export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = nodeFs, now }) {
   if (mode !== 'buy' && mode !== 'resume' && mode !== 'readback') throw refusal('state_dir_invalid', 'the state mode must be buy, resume or readback');

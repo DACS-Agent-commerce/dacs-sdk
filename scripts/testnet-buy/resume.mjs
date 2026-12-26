@@ -25,8 +25,8 @@ const REFUSED_STATUSES = new Set(['agreement_rejected', 'payment_failed', 'payme
 /** PURCHASE_SUSPENDED_MESSAGE reports a suspension that restarting this command does not clear. */
 export const PURCHASE_SUSPENDED_MESSAGE = 'The saved purchase is suspended and cannot be continued automatically by this command. Do not pay again; inspect the saved suspension and check the wallet\'s payments before starting any new purchase.';
 
-const UNPAID_REFUSED_STATUSES = new Set(['agreement_rejected', 'terms_changed', 'superseded']);
-const PAID_ENDED_STATUSES = new Set(['payment_failed', 'payment_mismatch']);
+const UNPAID_REFUSED_STATUSES = new Set(['agreement_rejected', 'terms_changed']);
+const PAID_ENDED_STATUSES = new Set(['payment_failed', 'payment_mismatch', 'superseded']);
 
 /** formatTokenWindowElapsedMessage({ status }) explains that this version can no longer read the purchase after 14 minutes. */
 export function formatTokenWindowElapsedMessage({ status } = {}) {

@@ -275,8 +275,9 @@ function planResumeEntry(operation) {
  * challenge and its exact-content wallet transfer; one `reportWalletResult`; a bounded active `verifyDeal` poll every
  * two seconds; then one passive readback through `passiveReadback.service`. The token comes only from
  * `buyer.soleRetainedPurchase()` after `prepare`; the 14-minute window starts at the monotonic reading before `prepare`
- * and is shared with the poll and the readback. A step runs at most once (`step_repeated`), every thrown step stops the
- * run, and the record is filled with closed step names and codes only. Resolves the same record; `record.success` is
+ * and is shared with the poll and the readback. A step runs at most once (`step_repeated`); every thrown step stops the
+ * run except transient unknown errors during the commitment wait, which retry within its attempt and time limits. The record
+ * is filled with closed step names and codes only. Resolves the same record; `record.success` is
  * true only for an authenticated Deliverable followed by a verified passive payment observation. Throws TypeError for a
  * missing buyer, service, wallet, selection field or clock.
  */

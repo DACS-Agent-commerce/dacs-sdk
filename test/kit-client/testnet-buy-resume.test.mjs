@@ -441,7 +441,7 @@ test('a host-stop suspension that remains set after one resume attempt stops wit
 });
 
 test('formatTokenWindowElapsedMessage reports unreadable window, payment state and wallet check without advising readback', () => {
-  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified', 'payment_failed', 'payment_mismatch']) {
+  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified', 'payment_failed', 'payment_mismatch', 'superseded']) {
     const msg = formatTokenWindowElapsedMessage({ status });
     assert.match(msg, /can no longer read/i);
     assert.match(msg, /A payment was handed out/);

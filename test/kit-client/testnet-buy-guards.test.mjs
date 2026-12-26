@@ -350,6 +350,8 @@ test('the result writer writes one bounded line of allowlisted fields, closed va
   assert.deepEqual((await accepts(valid({ stop: { reason: 'unknown-outcome', code: 'outcome_unknown', action } }), 'unknown outcome')).stop,
     { reason: 'unknown-outcome', code: 'outcome_unknown', action });
   assert.equal((await accepts(valid({ stop: { reason: 'unknown-outcome' } }), 'the fixed action is supplied')).stop.action, action);
+  assert.deepEqual((await accepts(valid({ stop: { reason: 'unknown-outcome', code: 'token_window_elapsed' } }), 'elapsed window omits readback action')).stop,
+    { reason: 'unknown-outcome', code: 'token_window_elapsed' });
   const continueAction = 'continue_same_command';
   assert.deepEqual((await accepts(valid({ stop: { reason: 'refused', code: 'agreement_commit_pending', action: continueAction } }), 'agreement commit pending')).stop,
     { reason: 'refused', code: 'agreement_commit_pending', action: continueAction });
