@@ -774,3 +774,13 @@ test('an unreadable payment_uncertain foreign order without coordinates skips wi
   });
   await assert.rejects(service.prepare(request), { code: 'listing_not_transactable' });
 });
+
+test('a foreign order matches the buyer wallet regardless of letter case', async t => {
+  const w = world(t, true);
+  const paid = previous(w, 'TEST-upper-paid', 'settled_verified', { accountId: 'TEST-other', wallet: wallet.toUpperCase() });
+  previous(w, 'TEST-upper-other', 'settled_verified', { accountId: 'TEST-other', wallet: other.toUpperCase() });
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [paid]);
+  const held = previous(w, 'TEST-upper-held', 'payment_handoff', { accountId: 'TEST-other', wallet: wallet.toUpperCase() });
+  await warning(w.prepare({ idempotencyKey: 'TEST-upper-next' }), [paid, held], 'unresolved_payment');
+});

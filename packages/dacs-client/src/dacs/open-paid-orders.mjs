@@ -64,7 +64,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       WHERE o.kind = 'purchase' AND o.id != ? AND o.status IN
         ('settled_verified','payment_mismatch','payment_handoff','broadcast_reported','payment_uncertain','cancelled')
         AND CASE WHEN ${hasWallet} THEN
-          (o.account_id = ? OR json_extract(o.terms, '$.buyer.wallet') = ?)
+          (o.account_id = ? OR lower(json_extract(o.terms, '$.buyer.wallet')) = lower(?))
           AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
           AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
         ELSE o.account_id = ? OR coalesce((
@@ -107,7 +107,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
           || usedByAgreementCreate(db, ops, row, terms))) continue;
         if (sameNumber(operation, terms, row, nonce)) atNumber++;
       }
-      if (unresolved.has(row.status) && terms.buyer.wallet === operation.terms.buyer.wallet) blocking ??= row;
+      if (unresolved.has(row.status) && terms.buyer.wallet.toLowerCase() === operation.terms.buyer.wallet.toLowerCase()) blocking ??= row;
       const paid = row.status === 'settled_verified';
       const settled = paid && !row.paidAt ? readStore(() => {
         const event = ops.history(row.id).find(entry => entry.type === 'settled_verified');
