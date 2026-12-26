@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 
-const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, payloadOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
+const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, payloadOf, placeOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
   traceOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
@@ -185,4 +185,19 @@ test('a kept CREATE that was signed and never sent goes out once with its own by
   assert.deepEqual([sent(), await b.withheldScope(p.jobId)], [[kept.hash], null]);
   for (let turn = 0; turn < 2; turn++) assert.equal(answerOf(await askToEnd(b, own)).delivery.status, 'delivery-ready');
   assert.deepEqual(sent(), [kept.hash], 'sent once');
+});
+
+test('a late delivery with its evidence frees the ended order’s place for another buyer', async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9, ownReader: true, maxJobs: 1 }), { b, p } = w;
+  w.ended.add(p.jobId);
+  w.minute(90);
+  await w.cleanUp();
+  assert.equal(placeOf(b, p.jobId).retired, 0);
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+  await b.host.restart();
+  await w.cleanUp();
+  assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 1, details: true });
+  assert.notEqual((await w.purchaseAgain()).jobId, p.jobId);
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
 });

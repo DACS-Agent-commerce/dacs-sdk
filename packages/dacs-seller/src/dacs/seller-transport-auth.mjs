@@ -196,8 +196,8 @@ export function retainedReservationRead({ nonceWindowMs, nowMs }) {
  * still needs; one that throws keeps them. The job gives its place back either way.
  * `retainsCommitmentWork(jobId)`, `holdsPayment(jobId)` and `retainsOrder(jobId)` are the seller's synchronous readers of its own
  * records: whether it retains commitment work, retains or recorded a payment, and has a record of the order at all. An ended job gives
- * its place back only when its payments operation completed or these prove it unpaid (`provenUnpaid`). Without them the store cannot
- * know that nothing was paid, so by default they prove nothing and only a completed payments operation frees the place.
+ * its place back on a completed payments operation, the host's verified delivery (`delivered: true` on a payment view with no
+ * open attempt), or proof it was unpaid (`provenUnpaid`). The default readers prove nothing.
  * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
@@ -336,13 +336,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   const readSessionStateWithin = jobId => contextSessionState({ jobId });
-  // An order gives up its place only when it is delivered (its payments operation holds its stored answer) or when complete records
-  // prove that nothing was paid and nothing can still be. A reader that throws proves neither.
+  // A finished delivery can have its proof in the seller's records alone. It never completes an open wire attempt.
+  const delivered = view => ['none', 'ended'].includes(view?.state) && view.delivered === true;
   const deliveredOrUnpaid = jobId => {
     try {
       const { seller } = get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId);
-      const operationState = target => wireOperationView({ ...target, seller })?.state;
-      if (operationState({ jobId, path: PAYMENT }) === 'completed') return true;
+      const payment = wireOperationView({ jobId, seller, path: PAYMENT });
+      if (payment?.state === 'completed' || delivered(payment)) return true;
+      const operationState = target => target.path === PAYMENT ? payment?.state : wireOperationView({ ...target, seller })?.state;
       const known = retainsOrder(jobId) === true;
       // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
       if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
@@ -519,7 +520,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           db.prepare("SELECT route, MIN(state = 'refused') AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route HAVING MAX(state = 'completed') = 0").all(job).some(({ route, refused }) => {
             if (READ_ROUTES.has(route)) return false;
             try {
-              const state = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route })?.state;
+              const view = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route });
+              const state = view?.state;
+              if (route === PAYMENT && state === 'ended' && delivered(view)) return false;
               return !(state === 'completed' || (state === 'ended' && retainsUnfinishedWork({ jobId: job, path: route }) === false) || (state === 'none' && refused));
             } catch { return true; }
           }) ||

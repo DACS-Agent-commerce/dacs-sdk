@@ -450,9 +450,18 @@ export async function startSellerHost(options) {
     // The agent's own records of an order: the store reads them before an ended order gives its place back, and so does the host's reader.
     const orderReaders = { retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId), retainsOrder: (jobId) => agent.stageOf(jobId) !== null };
+    // A late report or an earlier seller can finish delivery without a wire answer. Keep the actual operation state for replay.
+    const wireOperationView = (target) => {
+      const view = inspectWireOperation(journal, target);
+      if (target.path !== DACS_SELLER_HTTP_PATHS.payments || !['none', 'ended'].includes(view.state)) return view;
+      const session = agent.durableSessionOf(target.jobId);
+      if (!session?.nativeEvidenceWork || !session.deliveryReady || session.settlementCredit === 'indeterminate') return view;
+      if ((deliveryEvidenceEnabled || session.deliveryEvidenceWork) && !session.deliveryEvidenceWork?.receipt) return view;
+      return { ...view, delivered: true };
+    };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
+      wireOperationView, retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
       ...orderReaders, keepsPurchase: orderReaders.retainsCommitmentWork, delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its

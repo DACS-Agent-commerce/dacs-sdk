@@ -196,3 +196,15 @@ test('an earlier admission with a missing order record keeps both places for any
   assert.deepEqual(contextOnly.cleanup(), { job_retired: 1, context_retired: 1 });
   assert.equal(await contextOnly.next(), 'new');
 });
+
+test('an earlier payment with a finished delivery gives both places back without a wire answer', async (t) => {
+  let delivered = false;
+  const w = await earlierOrder(t, { retainsOrder: () => true, retainsCommitmentWork: () => true, holdsPayment: () => true,
+    wireOperationView: ({ path }) => ({ state: 'none', delivered: path === PAYMENTS && delivered }) });
+  w.answer(PAYMENTS);
+  assert.equal(w.cleanup(), undefined);
+  await assert.rejects(w.next(), KEPT);
+  delivered = true;
+  assert.deepEqual(w.cleanup(), { job_retired: 1, context_retired: 1 });
+  assert.equal(await w.next(), 'new');
+});
