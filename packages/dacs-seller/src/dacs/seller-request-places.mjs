@@ -6,9 +6,6 @@ const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
 const CLAIM = /^did:demos:agent:[0-9a-f]{64}$/;
 const MAX_ENTRIES = 1024;
 const MAX_READING = 256;
-const MAX_ENDED_REQUESTS = 60;
-const OWN_ENDED_REQUESTS = 2;
-const LATE_STAGES = new Set(['ended', 'paid']);
 const STAGE_LIMITS = Object.freeze({
   started: Object.freeze({ requests: 10, atOnce: 2 }),
   open: Object.freeze({ requests: 60, atOnce: 3 }),
@@ -105,29 +102,24 @@ function createBucket(capacity, windowMs, now) {
 
 // General requests keep the handler's fixed window. Purchase allowances refill evenly.
 export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, windowMs, jobOf = null }, SellerTransportError) {
-  const forOthers = jobOf === null ? maxConcurrent : Math.ceil(maxConcurrent / 2);
-  const ceilings = Object.freeze({
-    started: forOthers,
-    open: maxConcurrent - Math.floor(maxConcurrent / 8),
-    signed: maxConcurrent,
-    ended: forOthers,
-    paid: maxConcurrent,
-  });
+  const general = { active: 0, limit: maxConcurrent };
+  const totals = {
+    started: { active: 0, limit: maxConcurrent },
+    open: { active: 0, limit: 2 * maxConcurrent - Math.floor(maxConcurrent / 4) },
+  };
   const started = createBucket(maxRequestsPerWindow, windowMs, now);
-  const endedShared = createBucket(MAX_ENDED_REQUESTS, windowMs, now);
   const reading = new Set();
-  let active = 0, windowStart = now(), requests = 0;
+  let windowStart = now(), requests = 0;
 
   const newEntry = (stage) => {
     const { atOnce, requests } = STAGE_LIMITS[stage];
-    return { active: 0, atOnce, requests: createBucket(requests, windowMs, now),
-      own: LATE_STAGES.has(stage) ? createBucket(OWN_ENDED_REQUESTS, windowMs, now) : null };
+    return { active: 0, atOnce, requests: createBucket(requests, windowMs, now) };
   };
 
   // Each class has a bounded table. Only fully restored idle entries can be reused.
   // At capacity, a shared bucket limits additional entries as well as requests. Remember
   // their individual draws through a change of stage, including work still in flight.
-  const refilled = (entry) => !entry.active && entry.requests.full() && (!entry.own || entry.own.full());
+  const refilled = (entry) => !entry.active && entry.requests.full();
   const capacity = Math.max(MAX_ENTRIES, maxConcurrent);
   const pools = Object.fromEntries(Object.keys(STAGE_LIMITS).map((stage) => [stage, {
     entries: new Map(), overflow: newEntry(stage),
@@ -155,7 +147,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     if (jobOf === null || rawBody === null) return null;
     try {
       const found = jobOf(rawBody, path);
-      return found && typeof found.jobId === 'string' && Object.hasOwn(ceilings, found.stage) ? found : null;
+      return found && typeof found.jobId === 'string' && typeof found.stage === 'string' && Object.hasOwn(STAGE_LIMITS, found.stage) ? found : null;
     } catch {
       return null;
     }
@@ -163,13 +155,14 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
 
   const take = (rawBody, path) => {
     const job = known(rawBody, path);
+    const total = job === null ? general : totals[job.stage];
     let entry = null, overflow = null;
     if (job === null) {
       const time = now();
       if (time - windowStart >= windowMs) { windowStart = time; requests = 0; }
-      if (++requests > maxRequestsPerWindow || active >= forOthers) return null;
+      if (++requests > maxRequestsPerWindow || general.active >= general.limit) return null;
     } else {
-      if (active >= ceilings[job.stage]) return null;
+      if (total && total.active >= total.limit) return null;
       entry = entryFor(job);
       if (!entry) return null;
       overflow = entry.pool === pools[job.stage] ? entry.overflow : null;
@@ -177,23 +170,19 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       const needed = [entry.requests];
       if (overflow) needed.push(overflow.requests);
       if (job.stage === 'started') needed.push(started);
-      if (job.stage === 'ended') {
-        const own = (overflow ?? entry).own;
-        needed.push(own.ready() ? own : endedShared);
-      }
       if (!needed.every((one) => one.ready())) return null;
       for (const one of needed) one.draw();
       entry.pool.entries.set(job.jobId, entry);
       entry.active++;
       if (overflow) overflow.active++;
     }
-    active++;
+    if (total) total.active++;
     let ended = false;
     return Object.freeze({
       end() {
         if (ended) return;
         ended = true;
-        active--;
+        if (total) total.active--;
         if (entry !== null) entry.active--;
         if (overflow) overflow.active--;
       },

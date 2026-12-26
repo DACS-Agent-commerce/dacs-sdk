@@ -291,3 +291,44 @@ test('a recorded payment reaches delivery alongside eight public requests after 
     await Promise.all(requests);
   }
 });
+
+for (const restart of [false, true]) {
+  test(`an in-time payment first reported after approval reaches delivery alongside eight general requests (restart=${restart})`, async (t) => {
+    const full = Promise.withResolvers(), resume = Promise.withResolvers();
+    let active = 0, holding = false, installed = false;
+    const capabilities = (built) => {
+      if (installed) return built;
+      installed = true;
+      const seams = globalThis[Symbol.for('TEST-host-seams')], optionsOf = seams.testHandlerOptions;
+      t.mock.method(seams, 'testHandlerOptions', (...args) => {
+        const options = optionsOf(...args), routes = options.publicRoutes;
+        return { ...options, publicRoutes: { ...routes, answer: async (path) => {
+          if (holding && path === '/health' && active < 8) {
+            if (++active === 8) full.resolve();
+            await resume.promise;
+          }
+          return routes.answer(path);
+        } } };
+      });
+      return built;
+    };
+    const { b, p, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { capabilities } } });
+    minute(31);
+    if (restart) await b.host.restart();
+    const health = await healthOf(b);
+    holding = true;
+    const requests = Array.from({ length: 8 }, health);
+    try {
+      await Promise.race([full.promise, ...requests.map(async (request) => assert.fail('early response ' + (await request).status))]);
+      assert.equal((await health()).status, 429);
+      assert.equal(b.host.agent().holdsRecordedPayment(p.jobId), false);
+      await recheck(b, p);
+      assertReceiptHeld(b, p);
+      assertLateDelivery(await askToEnd(b, savedReport(b)));
+      assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+    } finally {
+      resume.resolve();
+      await Promise.all(requests);
+    }
+  });
+}

@@ -86,7 +86,7 @@ class Refusal extends Error {
 
 function harness(options = {}) {
   const clock = { ms: 0 };
-  const places = createRequestPlaces({ now: () => clock.ms, maxConcurrent: 16, maxRequestsPerWindow: 120,
+  const places = createRequestPlaces({ now: () => clock.ms, maxConcurrent: 8, maxRequestsPerWindow: 120,
     windowMs: MINUTE, jobOf: (job) => job, ...options }, Refusal);
   const ask = (job) => {
     const place = places.take(job);
@@ -102,7 +102,14 @@ test('eight general and six open requests leave two places for delivery in any r
     const held = Array.from({ length: n }, () => places.take(null));
     for (let i = n; i < 14; i++) held.push(places.take({ jobId: String(i), stage: 'open' }));
     assert.ok(held.every(Boolean));
-    for (const stage of ['ended', 'started', 'open']) assert.equal(places.take({ jobId, stage }), null);
+    const late = places.take({ jobId, stage: 'ended' });
+    assert.ok(late);
+    late.end();
+    for (let i = n; i < 8; i++) held.push(places.take(null));
+    for (let i = 0; i < 8; i++) held.push(places.take({ jobId: String(i), stage: 'started' }));
+    for (let i = 0; i < n; i++) held.push(places.take({ jobId: String(i), stage: 'open' }));
+    assert.ok(held.every(Boolean));
+    for (const stage of ['started', 'open']) assert.equal(places.take({ jobId, stage }), null);
     assert.equal(places.take(null), null);
     const paid = { jobId, stage: 'paid' };
     const first = places.take(paid), second = places.take(paid);
@@ -156,7 +163,7 @@ test('purchase counts refill evenly across a minute boundary and a clock reversa
   assert.equal(ask(paid), false);
 });
 
-test('ended requests have two individual draws and share sixty more, with one late count through payment', () => {
+test('each ended purchase has its own count through payment', () => {
   const { ask } = harness();
   for (let n = 0; n < 6; n++) {
     for (let i = 0; i < 12; i++) assert.ok(ask({ jobId: String(n), stage: 'ended' }));
@@ -164,9 +171,9 @@ test('ended requests have two individual draws and share sixty more, with one la
   const job = { jobId, stage: 'ended' };
   assert.ok(ask(job));
   assert.ok(ask(job));
-  assert.equal(ask(job), false);
+  assert.ok(ask(job));
   job.stage = 'paid';
-  for (let i = 0; i < 10; i++) assert.ok(ask(job));
+  for (let i = 0; i < 9; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
 });
 
@@ -275,4 +282,20 @@ test('the first unmatched quote ends the scan of a 64 KiB body', (t) => {
   const { open } = lookup(t);
   assert.equal(open()(bytes, paths.commands), null);
   assert.deepEqual(tokens, ['"']);
+});
+
+test('each signed purchase has three concurrent requests alongside the other purchases', () => {
+  for (const maxConcurrent of [1, 2, 3, 8]) {
+    const { places, ask } = harness({ maxConcurrent });
+    const held = Array.from({ length: maxConcurrent }, () => places.take(null));
+    for (const id of ['one', 'two', 'three']) {
+      const job = { jobId: id, stage: 'signed' };
+      for (let i = 0; i < 3; i++) held.push(places.take(job));
+      assert.equal(ask(job), false);
+    }
+    assert.ok(held.every(Boolean));
+    for (const stage of ['signed', 'ended', 'paid']) assert.ok(ask({ jobId: stage, stage }));
+    assert.equal(ask(null), false);
+    for (const place of held) place.end();
+  }
 });

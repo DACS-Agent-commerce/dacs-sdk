@@ -311,8 +311,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   // `headersDistinct` keeps every copy of a header; `headers.host` keeps only the first.
   const hostServed = (req) => { const hosts = req.headersDistinct.host; return hosts?.length === 1 && servedHosts.has(hosts[0].toLowerCase()); };
   const repeatsSingleValueHeader = (req) => SINGLE_VALUE_HEADERS.some((name) => req.headersDistinct[name]?.length > 1);
-  // Delegated handlers have an equal number of additional places for purchases.
-  const places = createRequestPlaces({ now, maxConcurrent: jobOf === null ? maxConcurrent : 2 * maxConcurrent,
+  const places = createRequestPlaces({ now, maxConcurrent,
     maxRequestsPerWindow, windowMs: rateWindowMs, jobOf }, SellerTransportError);
   // The headers of one answer, signed over its exact text by the wire when there is an authenticated request.
   const signedHeaders = async (status, text, request, close = false) => {
