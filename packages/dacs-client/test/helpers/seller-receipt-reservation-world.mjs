@@ -7,7 +7,7 @@ import * as wire from '@kynesyslabs/dacs/wire';
 import { world as wireWorld, purchase, JOB, PUBLIC_ENDPOINT, T0, validReceipt } from './wire-client-fixture.mjs';
 import { committedPurchase } from './wire-committed-purchase.mjs';
 const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs?wallet-flow');
-const { createPurchaseService } = await import('../../src/purchases.mjs');
+const { createPurchaseService } = await import('../../src/purchases.mjs?wallet-flow');
 const { createCoordinateStore } = await import('../../src/dacs/wallet-transactions.mjs');
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
 const { agreementTerms } = await import('../../src/dacs/purchase-protocol.mjs');
