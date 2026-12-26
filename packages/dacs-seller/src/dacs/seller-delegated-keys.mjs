@@ -451,6 +451,9 @@ function sealedAnswerView(open, row) {
  *   reserves a session request ID, or returns its existing row; the answer is the `readAnswerRow` view, whose `state` says which.
  *   A different begin ID for a job whose begin row holds it is refused; a held begin is released once its `scope.expiresAt` passes.
  *   Like `stageBeginAnswer`, it first deletes the seller's expired refusal rows and its reserved rows older than 600 s.
+ *   Each pass also removes up to 20 successful begins at least three hours old, with their keys and retirement reports.
+ *   The scope must have expired, the job must have no challenge use, and the live generation-zero key must match the
+ *   job, seller, buyer, claim and scope expiry.
  * - `readAnswerRow({ seller, requestId, lease })`: null or the frozen
  *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader }`. An identity answer is held
  *   sealed with its capability; this read and `completeAnswerRow` return an opened copy, and a sealed answer that does not open

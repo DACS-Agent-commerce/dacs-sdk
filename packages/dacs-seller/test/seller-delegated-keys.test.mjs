@@ -784,6 +784,29 @@ test('the release pass deletes expired refusals of every job of the seller and k
   assert.deepEqual(tables(w).answers.map((row) => row.requestId), ['TEST-begin-1', 'TEST-begin-4'], 'a begin stage runs the pass');
 });
 
+test('each release pass removes at most 20 expired begins with matching live generation-zero keys', async (t) => {
+  const w = await storeWorld(t);
+  const changes = ["status = 'retired'", 'generation = 1', 'expiresAt = expiresAt - 1', 'seller = buyer', 'buyer = seller', 'claim = buyer'];
+  const kept = changes.map((_, i) => jobOf(i + 1));
+  for (let n = 1; n <= kept.length + 21; n++) begin(w, jobFor(n), `TEST-begin-${n}`);
+  w.custody.sessions.sweep();
+  changes.forEach((change, i) => writeSql(w, `UPDATE seller_delegated_keys SET ${change} WHERE jobId = ?`, kept[i]));
+
+  w.clock.time = NOW + 3 * 60 * 60 * 1000;
+  const pass = (requestId, remaining) => {
+    w.answers.reservePreCapability(reservation(w, jobFor(100), requestId));
+    const { answers, sessions } = tables(w);
+    const jobs = (rows) => rows.map((row) => row.jobId).sort();
+    const keys = jobs(sessions);
+    assert.equal(keys.length, kept.length + remaining);
+    for (const id of kept) assert.ok(keys.includes(id), `keep key for ${id}`);
+    assert.deepEqual(jobs(answers.filter((row) => row.outcome === 'success')), keys);
+    assert.deepEqual(jobs(w.custody.sessions.reports().items), keys);
+  };
+  pass('TEST-pass-1', 1);
+  pass('TEST-pass-2', 0);
+});
+
 test('the release pass deletes reserved rows of every route older than the retention and keeps staged rows of the same age', async (t) => {
   const w = await storeWorld(t), job = jobFor(1, { expiresAt: NOW + 3 * RETENTION_MS });
   begin(w, job);
