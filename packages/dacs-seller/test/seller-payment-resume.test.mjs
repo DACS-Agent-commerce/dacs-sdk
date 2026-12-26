@@ -435,7 +435,7 @@ test('a signature waiting for a queued send and the send both end at their deadl
   assert.ok(await scopeOf(journal, first));
 });
 
-test('a busy sending commit leaves the signed CREATE withheld when the reader releases', async (t) => {
+test('a busy sending commit leaves the signed CREATE prepared when the reader releases', async (t) => {
   const w = approvingWallet(t), input = w.input();
   const journal = w.open({
     approveSendAhead: async () => {
