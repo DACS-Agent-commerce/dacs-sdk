@@ -702,7 +702,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertAgreementPaymentHeld(operation);
     assertNativeAgreement(operation);
     // A renewal is the fresh approval a program needs to go on before the seller committed. It opens no payment.
-    let renewal = approvalRenewalOf(protocol, operation);
+    let renewal = operation.status === 'agreement_pending' ? approvalRenewalOf(protocol, operation) : null;
     const open = renewal ? 'agreement_pending' : 'awaiting_approval';
     if (operation.status !== open) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
     if (address !== operation.terms.buyer.wallet) throw new OperationError('wrong_wallet', 'connect the wallet bound to this purchase');
@@ -724,12 +724,9 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       operation = move(operation, 'terms_changed', { stage: 'pre-approval', reason: error.code, details: error.details ?? null });
       throw new OperationError(error.code, `${error.message}. Prepare a new purchase on the configured network.`, { status: operation.status });
     }
-    // A DACS purchase is approved only against a re-read finalized commitment
-    // (independent of the seller); a failed re-read signs nothing. This gate
-    // may reuse the purchase's own verified proofs within their short TTL; the
-    // handoff gate below re-reads fresh before any payment. With
-    // DACS_READBACK_CACHE=1 its Agreement read re-checks the current program
-    // state but reuses this purchase's authenticated transaction and block.
+    // Approval requires a finalized commitment read independently of the seller. It can reuse this purchase's verified
+    // proofs within their short TTL. Handoff reads again before payment. With DACS_READBACK_CACHE=1 the Agreement
+    // read checks current program state and reuses the authenticated transaction and block.
     if (!renewal) await protocolGate(operation, 'pre-approval');
     // The reads above can take a while: an approval that ended meanwhile is not asked for.
     operation = portalOperation(operationId, token);
@@ -756,20 +753,22 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   async function approve({ operationId, token, challengeId, signature }) {
     assertPurchaseOpen();
-    const operation = portalOperation(operationId, token);
-    assertAgreementPaymentHeld(operation);
-    assertNativeAgreement(operation);
-    const renewal = approvalRenewalOf(protocol, operation);
-    if (operation.status !== 'awaiting_approval' && !renewal) throw new OperationError('invalid_state', `purchase is ${operation.status}`);
-    const expected = { ...approvalBinding(operation), ...renewal, address: operation.terms.buyer.wallet };
-    transaction(db, () => {
+    const result = transaction(db, () => {
+      const operation = portalOperation(operationId, token);
+      assertAgreementPaymentHeld(operation);
+      assertNativeAgreement(operation);
+      const renewal = approvalRenewalOf(protocol, operation);
+      // Let the store commit any expiry recorded by portalOperation before reporting the refusal.
+      if (operation.status !== 'awaiting_approval' && !renewal) return new OperationError('invalid_state', `purchase is ${operation.status}`);
+      const expected = { ...approvalBinding(operation), ...renewal, address: operation.terms.buyer.wallet };
       assertNoUnresolved(operation.terms.buyer.wallet, operation.id);
       const consumed = challenges.verifyAndConsume({ challengeId, purpose: PURPOSES.APPROVE_PURCHASE, expectedBinding: expected, signature, consumedBy: operation.id });
-      if (renewal) return void approvalRenewalOf(protocol, operation, consumed.challengeId);
+      if (renewal) return approvalRenewalOf(protocol, operation, consumed.challengeId);
       insertApproval.run(newId('apv'), operation.id, consumed.challengeId, consumed.address, operation.termsHash, signature, new Date(now()).toISOString());
       ops.transition(operation.id, 'awaiting_approval', 'approved', { data: { signer: consumed.address, challengeId: consumed.challengeId } });
     });
-    if (renewal) return { operation: portalOperation(operationId, token), payload: null };
+    if (result instanceof OperationError) throw result;
+    if (result) return { operation: portalOperation(operationId, token), payload: null };
     return prepareHandoff({ operationId, token });
   }
 
