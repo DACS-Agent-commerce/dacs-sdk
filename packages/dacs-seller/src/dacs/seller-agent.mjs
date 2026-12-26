@@ -1434,7 +1434,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let nativeCommitmentProjection;
     let readFailure;
     let commitmentMayPublishAgain = false;
-    let publicationProof, publicationEntered = false;
     try {
       finalized = await commitFixedPriceAgreement(
         {
@@ -1463,7 +1462,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             const read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;if(!firstCommitmentAttempt)scheduleCommittedDeliverableDiagnostic(jobId,agreement);throw cause;});
             if(read.status==='absent'||isDeadRefusedCreate(read)) {
               commitmentMayPublishAgain = mayPublishAgain(read);
-              if (commitmentMayPublishAgain) publicationProof = read;
               if (session.commitmentPublishAsked && !commitmentMayPublishAgain) {
                 scheduleCommittedDeliverableDiagnostic(jobId, agreement);
                 return { disposition: 'indeterminate', reason: 'a requested commitment CREATE has no authenticated readback or proof that nothing was signed' };
@@ -1503,7 +1501,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             authorizeSigning();
             session.commitmentPublishAsked = true;
             persist(session);
-            publicationEntered = true;
             const out=await nativeArtifactAnchor.publish({logicalAddress,artifact:commitmentRecord,artifactKind:'FinalityCommitmentRecord',authorize:heldFor(jobId),authorizeSigning,
               ...commitmentCreatePass(jobId,session)});
             if(out.status!=='present') throw new Error(out.reason ?? 'native commitment publication is indeterminate');
@@ -1522,20 +1519,18 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         commitmentVerifier,
       );
     } catch (error) {
-      if (commitmentRefusal?.code === 'agreement_deadline_passed' && !readbackOnly && !session.commitment && !session.signatureCommitmentHeld) {
-        // After handoff, check the current CREATE again with a passive read.
-        if (publicationEntered) {
-          publicationProof = await readRetainedBounded(nativeArtifactAnchor, { logicalAddress: finalityCommitmentAddress(jobId),
-            artifactKind: 'FinalityCommitmentRecord', proofOfNoIntent: true, fresh: true }, { resend: false }).catch(() => null);
-        }
-        if (mayPublishAgain(publicationProof)) {
+      if (nativeArtifactAnchor && commitmentRefusal?.code === 'agreement_deadline_passed' && !readbackOnly && !session.commitment && !session.signatureCommitmentHeld) {
+        const logicalAddress = finalityCommitmentAddress(jobId);
+        const publicationProof = await readRetainedBounded(nativeArtifactAnchor, { logicalAddress,
+          artifactKind: 'FinalityCommitmentRecord', proofOfNoIntent: true, fresh: true }, PASSIVE_RETAINED_READ).catch(() => null);
+        if (mayPublishAgain(publicationProof, logicalAddress)) {
           const cleared = structuredClone(session);
           delete cleared.commitCreatedAt;
           delete cleared.signatureCommitmentAttempt;
           delete cleared.commitmentPublishAsked;
           persist(cleared, publicationProof);
           sessions.set(jobId, cleared);
-        } else if (nativeArtifactAnchor) {
+        } else {
           throw new OpenCommitmentError(commitmentRefusal.code, 'The commitment outcome is unknown. Request authenticated readback for the same job before paying.', commitmentRefusal.status);
         }
       }

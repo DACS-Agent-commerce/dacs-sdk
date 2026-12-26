@@ -9,7 +9,7 @@ import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdir
 import { isAbsolute, join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { isMainThread } from 'node:worker_threads';
-import { admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, finalityCommitmentAddress, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './fixture-anchors.mjs';
@@ -426,7 +426,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           if ((previous?.revision ?? 0) !== held.revision) fail('seller_state_fenced');
           if (!previous && activeSessionCount() >= maxJobs) fail('seller_state_capacity');
           if (publicationProof !== undefined) {
-            if (!mayPublishAgain(publicationProof) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
+            if (!mayPublishAgain(publicationProof, finalityCommitmentAddress(jobId)) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
             releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
           }
           const revision = held.revision + 1;
