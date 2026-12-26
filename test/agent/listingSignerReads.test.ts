@@ -2,10 +2,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { verifyReadableListingArtifact } from "../../src/agent/discover.js";
 import { validateListingArtifact } from "../../src/agent/listingValidation.js";
+import * as validators from "../../src/artifacts/validators.js";
 import { ascendingParameters, charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 
 const VECTOR_PATH = join(
@@ -48,6 +49,22 @@ describe("claims compared with the signer of a Listing", () => {
     expect(checked).toBe(1);
     expect(readable).toMatchObject({ compatibility: "normative", listing });
     expect(read).toBeLessThan(20 * JSON.stringify(listing).length);
+  });
+
+  it("refuses a Listing signer absent from the seller's claims during signature authorization", async ({ onTestFinished }) => {
+    const listing = signedByLongReference();
+    const readable = validators.readListingArtifact(listing)!;
+    // Isolate signer authorization from the envelope's presenter membership check.
+    readable.listing.seller.identity.claims.pop();
+    const read = vi.spyOn(validators, "readListingArtifact").mockReturnValue(readable);
+    onTestFinished(() => read.mockRestore());
+
+    const result = await verifyReadableListingArtifact(listing, {
+      nowMs: () => NOW,
+      resolvePublicKey: () => new Uint8Array(32),
+      verify: () => true,
+    });
+    expect(result).toBeNull();
   });
 
   it("reads the signer's claim once for all claims before the seller control check", async () => {

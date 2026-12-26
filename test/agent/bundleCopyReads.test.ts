@@ -63,6 +63,20 @@ describe("claims read by the bundle copy check", () => {
     expect(reads).toBeLessThan(5);
   });
 
+  it("rejects a noncanonical signer even when the party has the same noncanonical claim", async () => {
+    const { verdict } = await check(copy(
+      [party("buyer", "X:b"), party("seller", "x:s")], ["X:b", "x:s"],
+    ));
+    expect(verdict).toEqual({ valid: false, reason: 'signature party "X:b" is not a bundle party' });
+  });
+
+  it("lists a signer once when two signatures name the same identity", async () => {
+    const { verdict } = await check(copy(
+      [party("buyer", "x:b"), party("seller", "x:s")], ["x:b", "x:s", "x:b?jurisdiction=GB"],
+    ));
+    expect(verdict).toMatchObject({ valid: true, signers: ["x:b", "x:s"] });
+  });
+
   it("reads each signature's party once for all earlier signers", async () => {
     const parties = [party("buyer", "x:b"), party("seller", "x:s"), ...orchestrators(distinct)];
     const signers = [...parties.map(({ primaryClaim }) => primaryClaim), "x:b"];

@@ -60,6 +60,5 @@ test('the seller control check reads the Listing signer once for all carried cla
   let result;
   const times = await timesRead(QUALIFIED, async () => { result = await validateListing(listing, validation); });
   assert.equal(result.disposition, 'verified');
-  // The SDK's own validator reads the signer for each claim; the control check adds a fixed number.
-  assert.ok(times < 2 * OTHERS, `read ${times} times`);
+  assert.ok(times < OTHERS, `read ${times} times`);
 });

@@ -64,6 +64,27 @@ const refTo = (artifact: Record<string, unknown>) => ({
   contentHash: contentHash(stripSignature(artifact) as Record<string, unknown>),
 });
 
+const amendmentBy = (signer: string) => ({
+  amendmentVersion: "1",
+  jobId: JOB_ID,
+  amendsEvidenceRef: { anchor: { kind: "storage-program", locator: "evidence" }, contentHash: HASH },
+  amendmentType: "correction",
+  reason: "correction",
+  observedAt: 1,
+  signature: signedBy(signer),
+});
+
+const ratingOf = (target: string) => ({
+  ratingVersion: "1",
+  jobId: JOB_ID,
+  rater: LONG,
+  target,
+  targetRole: "seller",
+  value: 5,
+  ratedAt: 1,
+  signature: signedBy(LONG),
+});
+
 describe("claims read while a bundle with a claim that is not canonical is checked", () => {
   it("reads a signature's party once for all bundle parties", async () => {
     const { result, reads } = await check({ signatures: [bundleSignature(LONG)] });
@@ -101,33 +122,35 @@ describe("claims read while a bundle with a claim that is not canonical is check
   });
 
   it("reads the signer of an amendment once for all bundle parties", async () => {
-    const amendment = {
-      amendmentVersion: "1",
-      jobId: JOB_ID,
-      amendsEvidenceRef: { anchor: { kind: "storage-program", locator: "evidence" }, contentHash: HASH },
-      amendmentType: "correction",
-      reason: "correction",
-      observedAt: 1,
-      signature: signedBy(LONG),
-    };
+    const amendment = amendmentBy(LONG);
     const { result, reads } = await check({ amendments: [refTo(amendment)] }, amendment);
     expect(result.refs).toContainEqual(expect.objectContaining({ kind: "dacs-4-amendment", verdict: "ok" }));
     expect(reads).toBeLessThan(20);
   });
 
+  it("does not authorize an amendment signer by a matching noncanonical party claim", async () => {
+    const amendment = amendmentBy("X:b");
+    const { result } = await check({ amendments: [refTo(amendment)] }, amendment);
+    expect(result.refs).toContainEqual(expect.objectContaining({
+      kind: "dacs-4-amendment",
+      verdict: "signature-invalid",
+      signature: { verdict: "invalid", reason: "signer-not-authorized" },
+    }));
+  });
+
   it("reads the rater of a rating once for all bundle parties", async () => {
-    const rating = {
-      ratingVersion: "1",
-      jobId: JOB_ID,
-      rater: LONG,
-      target: "x:s",
-      targetRole: "seller",
-      value: 5,
-      ratedAt: 1,
-      signature: signedBy(LONG),
-    };
+    const rating = ratingOf("x:s");
     const { result, reads } = await check({ ratingRefs: [refTo(rating)] }, rating);
     expect(result.refs).toContainEqual(expect.objectContaining({ kind: "dacs-5-rating", verdict: "ok" }));
     expect(reads).toBeLessThan(20);
+  });
+
+  it("rejects a rating whose target is not a bundle party", async () => {
+    const rating = ratingOf("x:other");
+    const { result } = await check({ ratingRefs: [refTo(rating)] }, rating);
+    expect(result.refs).toContainEqual(expect.objectContaining({
+      kind: "dacs-5-rating",
+      verdict: "invalid-binding",
+    }));
   });
 });
