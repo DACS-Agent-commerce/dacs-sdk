@@ -300,3 +300,75 @@ test('fixture read-only commitment without a retained CREATE has zero effects',a
 // reason that says nothing about the commitment, the buyer gets a retryable 503, never a signed
 // definite refusal. The fixture agent is a private module copy with its own error class, so
 // the replay runs through the real module's agent over the same durable state.
+const earlyInput = agreement => ({ jobId: JOB, agreement, signedProjection: projection(agreement) });
+const unsignedCommitment = () => provenUnsignedAbsence('no commitment CREATE intent');
+
+for (const restart of [false, true]) test(`an unsigned margin refusal frees the buyer's next early commitment (restart ${restart})`, async t => {
+  const f = await commitmentFixture(t, { early: true }), { agent, agreement } = await f.prepare();
+  const read = f.native.readRetained;
+  f.native.readRetained = async () => {
+    f.advance(agreement.terms.deadline - NOW - 60_000);
+    return unsignedCommitment();
+  };
+  await assert.rejects(agent.commitOnSignature(earlyInput(agreement)), { code: 'agreement_deadline_passed' });
+  assert.equal(agent.retainsCommitmentWork(JOB), false);
+  assert.equal(f.local.writes.length, 0);
+  f.native.readRetained = read;
+  if (restart) agent.close();
+  const current = restart ? await f.open() : agent;
+  assert.equal(current.retainsCommitmentWork(JOB), false);
+  const next = await secondEarlyRequest(f, current);
+  assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
+  assert.equal(f.local.writes.length, 1);
+});
+
+for (const proof of ['unsigned', 'copy', 'unreadable']) test(`a margin refusal inside publication needs a fresh unsigned proof (${proof})`, async t => {
+  const f = await commitmentFixture(t, { early: true }), { agent, agreement } = await f.prepare();
+  const { readRetained, publish } = f.native;
+  let entered = false;
+  f.native.readRetained = async () => {
+    if (!entered || proof === 'unsigned') return unsignedCommitment();
+    if (proof === 'copy') return structuredClone(unsignedCommitment());
+    throw new Error('TEST read unavailable');
+  };
+  f.native.publish = async input => {
+    entered = true;
+    f.advance(agreement.terms.deadline - NOW - 60_000);
+    input.authorizeSigning();
+    assert.fail('the margin excludes this signature');
+  };
+  await assert.rejects(agent.commitOnSignature(earlyInput(agreement)), { code: 'agreement_deadline_passed' });
+  assert.equal(entered, true);
+  agent.close();
+  Object.assign(f.native, { readRetained, publish });
+  const current = await f.open(), next = await secondEarlyRequest(f, current);
+  assert.equal(current.retainsCommitmentWork(JOB), proof !== 'unsigned');
+  if (proof === 'unsigned') assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
+  else await assert.rejects(current.commitOnSignature(next), { code: 'seller_signature_buyer_unresolved' });
+});
+
+test('a stop during the unsigned session save keeps the buyer reservation until proof is read again', async t => {
+  let stop = false;
+  const wallet = { ...seller, signBytes(bytes) {
+    if (stop && Buffer.from(bytes).toString().includes('"kind":"session"')) throw new Error('TEST stop during session save');
+    return seller.signBytes(bytes);
+  } };
+  const f = await commitmentFixture(t, { early: true, seller: wallet }), { agent, agreement } = await f.prepare();
+  const read = f.native.readRetained;
+  f.native.readRetained = async () => {
+    f.advance(agreement.terms.deadline - NOW - 60_000);
+    stop = true;
+    return unsignedCommitment();
+  };
+  await assert.rejects(agent.commitOnSignature(earlyInput(agreement)), /TEST stop during session save/);
+  stop = false;
+  agent.close();
+  const current = await f.open(), next = await secondEarlyRequest(f, current);
+  assert.equal(current.retainsCommitmentWork(JOB), true);
+  await assert.rejects(current.commitOnSignature(next), { code: 'seller_signature_buyer_unresolved' });
+  f.native.readRetained = async () => unsignedCommitment();
+  await assert.rejects(current.commitOnSignature(earlyInput(agreement)), { code: 'agreement_deadline_passed' });
+  assert.equal(current.retainsCommitmentWork(JOB), false);
+  f.native.readRetained = read;
+  assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
+});

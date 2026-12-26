@@ -707,7 +707,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const nativeDeliverySubstrate=nativeArtifactAnchor
     ? 'source-native-one-node-delivery; signed native Listing/Vet/commitment and genuine producer'
     : 'source-native-one-node-delivery; fixture Vet/Listing/commitment remain';
-  const persist = (session) => { network.assertWrite(); durable?.saveSession(session); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
+  const persist = (session, unsignedProof) => { network.assertWrite(); durable?.saveSession(session, unsignedProof); verifiedSessions.set(session.jobId, sessionFingerprint(session)); };
   // The seller-state lock, checked last before an effect that leaves through
   // another journal: as the native publisher's authorize hook (called under its
   // address lock with nothing awaited before the CREATE intent), as its
@@ -1435,6 +1435,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let nativeCommitmentProjection;
     let readFailure;
     let commitmentMayPublishAgain = false;
+    let unsignedProof, publicationEntered = false;
     try {
       finalized = await commitFixedPriceAgreement(
         {
@@ -1463,6 +1464,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             const read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;if(!firstCommitmentAttempt)scheduleCommittedDeliverableDiagnostic(jobId,agreement);throw cause;});
             if(read.status==='absent'||isDeadRefusedCreate(read)) {
               commitmentMayPublishAgain = mayPublishAgain(read);
+              if (isProvenUnsignedAbsence(read)) unsignedProof = read;
               if (session.commitmentPublishAsked && !commitmentMayPublishAgain) {
                 scheduleCommittedDeliverableDiagnostic(jobId, agreement);
                 return { disposition: 'indeterminate', reason: 'a requested commitment CREATE has no authenticated readback or proof that nothing was signed' };
@@ -1502,6 +1504,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             authorizeSigning();
             session.commitmentPublishAsked = true;
             persist(session);
+            publicationEntered = true;
             const out=await nativeArtifactAnchor.publish({logicalAddress,artifact:commitmentRecord,artifactKind:'FinalityCommitmentRecord',authorize:heldFor(jobId),authorizeSigning,
               ...commitmentCreatePass(jobId,session)});
             if(out.status!=='present') throw new Error(out.reason ?? 'native commitment publication is indeterminate');
@@ -1520,6 +1523,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         commitmentVerifier,
       );
     } catch (error) {
+      if (commitmentRefusal?.code === 'agreement_deadline_passed' && !readbackOnly && !session.commitment && !session.signatureCommitmentHeld) {
+        // After the handoff only a new passive read can prove that no CREATE was signed.
+        if (publicationEntered) {
+          unsignedProof = await readRetainedBounded(nativeArtifactAnchor, { logicalAddress: finalityCommitmentAddress(jobId),
+            artifactKind: 'FinalityCommitmentRecord', proofOfNoIntent: true, fresh: true }, { resend: false }).catch(() => null);
+        }
+        if (isProvenUnsignedAbsence(unsignedProof)) {
+          const cleared = structuredClone(session);
+          delete cleared.commitCreatedAt;
+          delete cleared.signatureCommitmentAttempt;
+          delete cleared.commitmentPublishAsked;
+          persist(cleared, unsignedProof);
+          sessions.set(jobId, cleared);
+        }
+      }
       if (commitmentRefusal) throw commitmentRefusal;
       throw new SellerAgentError('commitment_failed', 'commitment_failed',503,{cause:readFailure ?? error});
     }

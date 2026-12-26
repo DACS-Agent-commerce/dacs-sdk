@@ -1,6 +1,7 @@
 // Opt-in host-local recovery for the SIMULATED seller adapter. This retains
 // seller-authenticated application context beside the pinned SDK stores. It
 // never obtains a buyer key or reconstructs facts from a cached HTTP answer.
+import { isProvenUnsignedAbsence } from './native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
@@ -237,6 +238,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     function putEffect(id, value) { run('INSERT INTO seller_effects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value', id, authenticated('effect', id, value)); }
     const buyerCommitment = (buyer) => typeof buyer === 'string' && buyer.length >= 1 && buyer.length <= MAX_BUYER_LENGTH
       ? `signature-buyer:${buyer}` : fail('seller_state_binding_invalid');
+    function releaseBuyer(id, jobId) {
+      const prior = effect(id);
+      if (prior?.pending && prior.jobId === jobId) putEffect(id, { ...prior, pending: false });
+    }
     const scopedJob = () => { const scope = running.getStore(); return scope?.api === api ? scope.jobId : fail('seller_state_fenced'); };
     // Called inside each job-scoped write transaction (an effect's intent and
     // its completion record alike) and as the last check before each effect:
@@ -403,7 +408,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         }
       },
       loadSession: (jobId) => load(jobId)?.session ?? null,
-      saveSession(session) {
+      saveSession(session, unsignedProof) {
         const jobId = session.jobId;
         // The row is keyed by `jobId` but signed over this copy: they must agree.
         const snapshot = clone(session);
@@ -413,6 +418,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           const previous = load(jobId);
           if ((previous?.revision ?? 0) !== held.revision) fail('seller_state_fenced');
           if (!previous && activeSessionCount() >= maxJobs) fail('seller_state_capacity');
+          if (unsignedProof !== undefined) {
+            if (!isProvenUnsignedAbsence(unsignedProof) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
+            releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
+          }
           const revision = held.revision + 1;
           const value = authenticated('session', jobId, { revision, session: snapshot });
           run('INSERT INTO seller_jobs VALUES (?,?,?) ON CONFLICT(job) DO UPDATE SET revision=excluded.revision,value=excluded.value', jobId, revision, value);
@@ -531,8 +540,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         const id = buyerCommitment(buyer);
         transaction(() => {
           fence(jobId);
-          const prior = effect(id);
-          if (prior?.pending && prior.jobId === jobId) putEffect(id, { ...prior, pending: false });
+          releaseBuyer(id, jobId);
         });
       },
       bindSettlement(settlementId, jobId, claim = null) {
