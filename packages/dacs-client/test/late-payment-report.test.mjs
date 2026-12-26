@@ -238,7 +238,7 @@ for (const [error, offset] of [['context_session_terminal', 1], ['context_job_cl
     assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
     await b.restart();
     b.advanceBoth(protocolOf(b, p).sessionDelegation.payload.expiresAt + offset - b.now());
-    b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => answers[0]); return answers[1]; });
+    b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => refuse(answers[0])); return refuse(answers[1]); });
     await recheck(b, p);
     assertReceiptHeld(b, p);
     assert.deepEqual(paymentHeaders(b).slice(2, 5).map((headers) => headers['x-dacs-replay-only']), ['1', '1', undefined]);
