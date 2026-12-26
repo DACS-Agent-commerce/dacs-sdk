@@ -285,6 +285,7 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
 
 // A known, authenticated CREATE closed to every sender. The caller has persisted
 // the mark before entering here and saves the closing block before the proof.
+// This proof trusts the single node configured by the operator.
 export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, sent, save }) {
   const signal = AbortSignal.timeout(PROOF_DEADLINE_MS);
   const reads = chainReads(chain, { pins, address, signal });
