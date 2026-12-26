@@ -2400,6 +2400,12 @@ and a complete exact-name lookup on the bound connection. A failed transaction k
 keeps the number held. The seller saves the proof before ending reservations.
 Inclusion and a used number go through readback. A restart, elapsed time or a failed read leaves the hold in place.
 
+The seller checks open commitments every minute. A pass has 30 seconds and checks at most 16 orders that need the node.
+The next pass goes on with the order behind the last one. An order that makes no progress, or whose records cannot be
+checked, waits two minutes, then four, eight and up to fifteen. A saved proof is used at once. A restart resets these
+waits and keeps the recorded evidence. The node is read outside the wallet lock, so other work goes on meanwhile. The
+seller compares the retained records again under the lock before it saves a decision.
+
 A resend starts only when something reads that write or needs the wallet: an order's
 next request, the next write, or `dacs-seller listing publish`. The first try may start ten minutes after
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
