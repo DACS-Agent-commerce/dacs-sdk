@@ -1344,6 +1344,7 @@ value ABORT_OUTCOMES
 value ARTIFACT_SEPARATORS
 value AnchorWaitError
 value AttestationRefRejection
+value BASE_REQUIREMENT
 value BUNDLE_BINDING_SEPARATOR
 value BUNDLE_OUTCOMES
 value BUNDLE_SIGNED_SCOPE_OMIT
@@ -1385,6 +1386,7 @@ value MIN_COMMIT_LEAD_MS
 value MIN_REVEAL_WINDOW_SECONDS
 value MIN_SALT_BYTES
 value NOT_GIVEN
+value NO_CHOICE
 value NonFinalDemosEvidenceError
 value NotImplementedError
 value PARTY_VET_NATIVE_CCI_TLSN_SIGNAL_TYPE
@@ -1429,6 +1431,7 @@ value advanceRfqSession
 value advanceSolanaSplSettlement
 value advanceTerminalBundleDurable
 value advanceX402BuyerSettlement
+value ageWords
 value aggregateCompositeVerification
 value aggregatePresenceAwareCompositeVerification
 value ap2CheckoutSignaturePolicy
@@ -1836,6 +1839,7 @@ value replaySettlementVerifiedReputation
 value requestX402OutboundV1
 value requireCanonicalClaimReference
 value requireCanonicalJobId
+value requirementFor
 value resolveAndRead
 value resolveBinding
 value resolveCommitWindow
