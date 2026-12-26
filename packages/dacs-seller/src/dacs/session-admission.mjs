@@ -72,7 +72,8 @@
 //    before any signature. The receipt's writer is not compared with the
 //    record's signer: the Standard does not tie them (SR2-5 binds the writer
 //    the receipt names, not the record's verifier).
-import { ARTIFACT_SEPARATORS, admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, signedBytes, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalDemosAgentPublicKey, sameCanonicalClaimIdentity, canonicalize, checkListingRevocation, compositeVerificationAddress, contentHash, ed25519Verify, identityBundleHash, isAnchorReceipt, isCanonicalBase64Url, isCompositeVerificationRecord, isDurableSessionRecipeRegistrySnapshot, isIdentityBundle, publicKeyFromRaw, resolveRecipe as authenticatePinnedRecipe, SELLER_FULFILMENT_VET_MODES, selectDurableSessionRecipe, verifyCompositeVerificationRecord } from '@kynesyslabs/dacs';
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { verifyComponent } from './listing.mjs';
 import { claimIdentityMatcher, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
@@ -128,11 +129,13 @@ export function sellerBundleProblem(bundle, listingIdentity, vetMode) {
 // DACS-1 BP-4 for a per-claim presentation: whether the presenter signed the
 // bundle's hash. Never throws on a bundle that has no such presentation.
 export function identityPresentationValid(bundle, bundleHash) {
-  const isPresenter = claimIdentityMatcher(bundle?.presentedBy);
+  const input = recordSigningBytes(bundle, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) return false;
+  const isPresenter = claimIdentityMatcher(bundle.presentedBy);
   const proof = bundle?.presentation?.kind === 'per-claim' && Array.isArray(bundle.presentation.signatures)
     && bundle.presentation.signatures.find((entry) => isPresenter(entry?.ref));
   return Boolean(proof && typeof proof.signature === 'string' && proof.signature.length === 86 && isCanonicalBase64Url(proof.signature) && verifyComponent({
-    signedBytes: Buffer.from(`dacs-bundle-presentation:v1:${bundleHash}`, 'utf8'),
+    signedBytes: input.value.bytes,
     signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature },
   }));
 }
@@ -512,8 +515,9 @@ export async function vetRecordProblem(record, { ref, jobId, role, party, bundle
   if (!isCompositeVerificationRecord(record)) return 'the Vet reference names no CompositeVerificationRecord';
   if (contentHash(record) !== ref?.contentHash) return 'the Vet record does not hash to its reference';
   if (record.jobId !== jobId || record.evaluatedParty !== party || record.bundleHash !== bundleHash) return 'the Vet record evaluates another job, party or bundle';
-  if (!sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
-      || !verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.CompositeVerificationRecord, contentHash(record)), signature: record.signature })) {
+  const input = recordSigningBytes(record, 'CompositeVerificationRecord', isCompositeVerificationRecord);
+  if (!input.ok || !sameCanonicalClaimIdentity(record.signature.signer, verifier) || (ref.signer !== undefined && !sameCanonicalClaimIdentity(ref.signer, verifier)) || !isCanonicalBase64Url(record.signature.value)
+      || !verifyComponent({ signedBytes: input.value.bytes, signature: record.signature })) {
     return isOrchestratorVetMode(vetMode) && role === 'seller' ? 'the Vet record is not signed by the seller as orchestrator verifier' : 'the Vet record is not signed by its counterparty verifier';
   }
   if (record.overallDecision !== 'pass') return `the Vet decision is ${record.overallDecision}`;

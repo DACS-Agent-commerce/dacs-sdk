@@ -28,7 +28,8 @@ import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { keepVetCleanupReads } from './vet-cleanup-read.mjs';
-import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { canonicalize, sameCanonicalClaimIdentity, contentHash,
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
@@ -98,14 +99,17 @@ const released=(answer)=>answer?.disposition==='failed' && answer.resolved===tru
 // accepted as signer. The anchor's own mode is passed, never a caller's.
 function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
   if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
-  const signed=(separator,signer)=>sameCanonicalClaimIdentity(value?.signature?.signer,signer)
-    && verifyComponent({signedBytes:signedBytes(separator,contentHash(value)),signature:value.signature});
+  const signed=(passes,signer)=>{
+    const input=recordSigningBytes(value,kind,passes);
+    return input.ok && sameCanonicalClaimIdentity(value.signature.signer,signer)
+      && verifyComponent({signedBytes:input.value.bytes,signature:value.signature});
+  };
   if(kind==='Listing') return signedListingValid(value,writer);
   if(kind==='CompositeVerificationRecord') return isCompositeVerificationRecord(value)
     && (vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(value.evaluatedParty,writer)
       ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer))
-    && signed(ARTIFACT_SEPARATORS.CompositeVerificationRecord,expectedSigner);
-  if(kind==='FinalityCommitmentRecord') return isFinalityCommitmentRecord(value) && signed(FINALITY_COMMITMENT_SEPARATOR,expectedSigner);
+    && signed(isCompositeVerificationRecord,expectedSigner);
+  if(kind==='FinalityCommitmentRecord') return signed(isFinalityCommitmentRecord,expectedSigner);
   if(kind==='SettlementEvidence')return isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
   return kind==='Deliverable' && isDevnetPurchasedReport(value,{producer:writer});
 }

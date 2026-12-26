@@ -15,11 +15,9 @@ import {
   contentHash,
   sha256Hex,
   signComponentArtifact,
-  signedBytes,
   ed25519Verify,
   publicKeyFromRaw,
   canonicalDemosAgentPublicKey,
-  identityBundleHash,
   isIdentityBundle,
   isListingDraft,
   validateListingArtifact,
@@ -30,6 +28,7 @@ import {
   BASE_REQUIREMENT, NO_CHOICE, requirementFor,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
+import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
@@ -45,7 +44,6 @@ export const SDK_PROVENANCE = Object.freeze({
 });
 
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
-const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 
 // Zero bytes of an ed25519 signature's length, for sizes needed before anything is signed. Only measured, never stored or sent.
 const signaturePlaceholder = () => new Uint8Array(64);
@@ -55,10 +53,16 @@ export function utf8(bytes) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+function listingDraftBytes(draft) {
+  const input = recordSigningBytes(draft, 'Listing', isListingDraft);
+  if (!input.ok) throw new Error(`the listing draft cannot be signed (${input.error.code})`);
+  return input.value.bytes;
+}
+
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
-  return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
+  return utf8(listingDraftBytes(draft));
 }
 
 export function verifyComponent(input) {
@@ -87,8 +91,14 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed,
     sessionNonce: sessionNonce ?? sha256Hex(`dacs-chatgpt-plugin:${sessionSeed}:${claim}:${presentedAt}`),
     claims: [{ ref: claim }, ...claims],
   };
-  const bundleHash = sha256Hex(canonicalize(bundle));
-  return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
+  const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
+  return { bundle, bundleHash, message: utf8(bytes) };
+}
+
+export function identityPresentationInput(bundle) {
+  const input = recordSigningBytes(bundle, 'IdentityBundle', value => isIdentityBundle(presentedBundle(value, PLACEHOLDER_SIGNATURE_VALUE)));
+  if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
+  return input.value;
 }
 
 const presentedBundle = (bundle, value) => ({ ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } });
@@ -98,15 +108,16 @@ const presentedBundle = (bundle, value) => ({ ...structuredClone(bundle), presen
  * signature goes. For sizes needed before anything is signed; it is not a valid presentation.
  */
 export function identityBundleAtSignedSize(bundle) {
-  return presentedBundle(bundle, Buffer.from(signaturePlaceholder()).toString('base64url'));
+  return presentedBundle(bundle, PLACEHOLDER_SIGNATURE_VALUE);
 }
 
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
   const signed = presentedBundle(bundle, value);
-  if (!isIdentityBundle(signed) || identityBundleHash(signed) !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
+  const input = recordSigningBytes(signed, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
-    signedBytes: signedBytes(PRESENTATION_SEPARATOR, bundleHash),
+    signedBytes: input.value.bytes,
     signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value },
   });
   if (!ok) throw new Error('identity presentation signature does not verify for the agent wallet');
@@ -175,10 +186,11 @@ export function buildListingDraft({
 }
 
 export function attachListingSignature(draft, walletSignature) {
+  const bytes = listingDraftBytes(draft);
   const signer = draft.seller.identity.presentedBy;
   const value = decodeSignature(walletSignature).toString('base64url');
   const listing = { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer, value } };
-  if (!verifyComponent({ signedBytes: signedBytes(LISTING_SEPARATOR, contentHash(draft)), signature: listing.signature })) {
+  if (!verifyComponent({ signedBytes: bytes, signature: listing.signature })) {
     throw new Error('listing signature does not verify for the agent wallet');
   }
   return listing;

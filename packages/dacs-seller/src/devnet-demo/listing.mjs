@@ -1,4 +1,5 @@
-import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
+import { recordSigningBytes } from '@kynesyslabs/dacs/ingress/v1';
+import { canonicalize, contentHash, isAnchorReceipt, isListing, publishListingCore, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { assertListingFitsStorage, logicalListingAddress, verifyComponent } from '../dacs/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
@@ -22,8 +23,9 @@ const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing
  * verifies over its content hash. Pure: it reads nothing and calls no anchor, reader or wallet.
  */
 export function signedListingValid(listing, writer) {
-  return isListing(listing) && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
-    && verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.Listing, contentHash(listing)), signature: listing.signature });
+  const input = recordSigningBytes(listing, 'Listing', isListing);
+  return input.ok && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
+    && verifyComponent({ signedBytes: input.value.bytes, signature: listing.signature });
 }
 
 // True when the evidence's signed transaction text parses to `signedProjection`, canonically.
