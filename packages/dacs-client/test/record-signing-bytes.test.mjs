@@ -30,10 +30,10 @@ const delivery = { evidenceVersion: '1', jobId, phase: 'deliver-storage-program'
   dacsSdkAuditSourceHash: listingRef.contentHash, deliverableContentHash: terms.deliverable.hash,
   deliverableAnchor: { kind: 'storage-program', locator: 'dacs4:deliverable:' + jobId }, observedAt: 2, signature };
 
-function observeVerification(t) {
+function observeVerification(t, read = bytes => Buffer.from(bytes).toString('utf8')) {
   const messages = [];
   const original = crypto.verify;
-  crypto.verify = (_algorithm, bytes) => { messages.push(Buffer.from(bytes).toString('utf8')); return true; };
+  crypto.verify = (_algorithm, bytes) => { messages.push(read(bytes)); return true; };
   syncBuiltinESMExports();
   t.after(() => { crypto.verify = original; syncBuiltinESMExports(); });
   return messages;
@@ -89,6 +89,28 @@ test('an unreadable commitment cannot contradict the purchase', (t) => {
   assert.deepEqual(messages, []);
   assert.equal(commitmentRecordContradicts(other, context), true);
   assert.deepEqual(messages, ['dacs-finality-commitment:v1:' + contentHash(other)]);
+});
+
+test('the buyer presents and checks the exact bytes of a fixed purchase', t => {
+  const seen = observeVerification(t, bytes => Buffer.from(bytes));
+  const identity = buildUnsignedIdentityBundle({ address, presentedAt: agreement.generatedAt, sessionNonce: sha256Hex(jobId) });
+  const presentation = Buffer.from('dacs-bundle-presentation:v1:' + sha256Hex(canonicalize(identity.bundle)));
+  assert.deepEqual(Buffer.from(identity.message), presentation);
+  attachIdentityPresentation(identity, value);
+  assert.equal(agreementCheck(agreement), 'agreement.signatures-verified');
+  commitmentRecordContradicts(commitment, { agreement, listing, session: { orchestrator: seller } });
+  assert.equal(isNativeDeliveryEvidence(delivery, seller, logicalAddress), true);
+
+  function expected(domain, record) {
+    const scope = { ...record };
+    delete scope.signature;
+    delete scope.signatures;
+    return Buffer.from(domain + sha256Hex(canonicalize(scope)));
+  }
+  assert.deepEqual(seen, [
+    presentation, ...agreement.signatures.map(() => expected('dacs-payee-bound-agreement:v1:', agreement)),
+    expected('dacs-finality-commitment:v1:', commitment), expected('dacs-evidence:v1:', delivery),
+  ]);
 });
 
 test('the buyer checks the exact domain and hash for each purchase record', (t) => {
