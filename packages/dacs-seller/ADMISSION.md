@@ -40,7 +40,7 @@ pre-payment write, except where the approved testnet's Listing admission applies
 | Authenticated or unauthenticated traffic over byte, rate, concurrency or body-time limits | Refused before authentication, journaling or provider work | Bound resource use even when no peer identity is available | d5-limits-before-effects.test.mjs B9–B13 |
 
 The default ingress limits remain 64 KiB per body, 4 KiB per authentication
-header, 120 requests per minute, eight concurrent requests and a five-second
+header, 120 general requests per minute, eight general requests at once (a delegated host adds an allowance for each purchase, see the README) and a five-second
 body read. Authenticated responses are capped at 512 KiB. Context starts are
 limited to five per buyer and twelve globally per rolling hour; only accepted
 starts count, durably, including after restart. A start exactly one hour old is
