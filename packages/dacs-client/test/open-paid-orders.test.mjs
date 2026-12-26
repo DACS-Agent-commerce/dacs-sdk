@@ -9,6 +9,7 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
+const { createPaidOrderCheck } = await import('../src/dacs/open-paid-orders.mjs');
 const { assertSigningStatus } = await import('../src/wallet/approval-hold.mjs');
 const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
 const { createPurchaseOperations } = await import('../src/host/purchase-ops.mjs');
@@ -338,11 +339,42 @@ test('a fixed payment number preserves the exact acknowledgement alongside a pai
   assert.equal((await w.handoff(id)).payload, null);
 });
 
+test('the wallet guard accepts the remaining unchanged orders and requires review of changes', async t => {
+  const w = world(t, true);
+  const first = previous(w, 'TEST-first'), second = previous(w, 'TEST-second', 'payment_mismatch');
+  const { operation: { id } } = await w.prepare();
+  await w.ack(id, first, second);
+  w.ops.transition(first, 'settled_verified', 'settled_verified', { state: { protocol: { stage: 'delivered' } } });
+  await warning(w.plan(id), [second]);
+  await w.ack(id, second);
+  const third = previous(w, 'TEST-third');
+  await w.ack(id, second, third);
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+  w.ops.transition(third, 'settled_verified', 'settled_verified', { state: { protocol: { stage: 'delivered' } } });
+  w.restart();
+  const guard = () => createPaidOrderCheck(w).check(w.get(id));
+  assert.doesNotThrow(guard);
+  w.coordinates.reportHash(second, txHash);
+  assert.throws(guard, { code: 'open_paid_order' });
+  const added = previous(w, 'TEST-added');
+  await warning(w.ack(id, second), [second, added]);
+  await w.ack(id, second, added);
+  assert.doesNotThrow(guard);
+  assert.equal((await w.handoff(id)).payload, null);
+});
+
 for (const status of ['cancelled', 'expired', 'settled_verified', 'payment_handoff', 'payment_uncertain', 'broadcast_reported', 'superseded']) {
   test(`a ${status} purchase retains its state and history on an acknowledgement request`, async t => {
     const w = world(t, false);
     const earlier = previous(w, 'TEST-paid', 'settled_verified', { wallet: other });
     const id = previous(w, 'TEST-current', status);
+    if (status === 'payment_handoff') {
+      const { operation } = await w.ack(id, earlier);
+      assert.equal(operation.status, status);
+      assert.deepEqual(operation.state.acknowledgedPaidOrders.map(order => order.operationId), [earlier]);
+      w.ops.transition(id, status, status, { state: { protocol: { ...operation.state.protocol, nativePaymentLaneIssued: true } } });
+    }
     const row = w.get(id), events = w.ops.history(id);
     await assert.rejects(w.ack(id, earlier), { code: 'invalid_state' });
     assert.deepEqual(w.get(id), row);

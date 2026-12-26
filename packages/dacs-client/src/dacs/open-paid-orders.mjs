@@ -142,10 +142,18 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     throw error;
   }
 
+  function awaitingGuard(operation) {
+    return operation.status === 'payment_handoff' && !operation.state.protocol?.nativePaymentLaneIssued;
+  }
+
   function check(operation, nonce) {
     const orders = list(operation, true, nonce);
     if (!orders.length) return;
     const saved = readStore(() => ops.get(operation.accountId, operation.id).state.acknowledgedPaidOrders);
+    if (awaitingGuard(operation) && Array.isArray(saved) && orders.length < saved.length) {
+      const remaining = new Set(orders.map(order => order.operationId));
+      if (isDeepStrictEqual(orders, saved.filter(order => remaining.has(order?.operationId)))) return;
+    }
     if (!isDeepStrictEqual(orders, saved)) refuse(orders);
   }
 
@@ -156,7 +164,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       if (error?.code === 'agreement_required') return error;
       throw error;
     }
-    if (!['agreement_pending', 'awaiting_approval', 'approved'].includes(operation.status)) return new OperationError('invalid_state', `purchase is ${operation.status}`);
+    if (!awaitingGuard(operation) && !['agreement_pending', 'awaiting_approval', 'approved'].includes(operation.status)) return new OperationError('invalid_state', `purchase is ${operation.status}`);
     assertNoUnresolved(operation);
     const orders = list(operation, true);
     const ids = Array.isArray(operationIds) ? new Set(operationIds) : null;
