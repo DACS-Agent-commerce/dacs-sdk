@@ -39,6 +39,7 @@ import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { approvalWindowElapsed } from '../host/purchase-ops.mjs';
+import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue } from './agreement-create-claim.mjs';
 import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
@@ -3290,8 +3291,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedArtifacts({sourceCapability,writer:buyerClaim(operation),jobId:operation.terms.protocol.jobId,unknownOnly:operation.status!=='settled_verified'});
     },
-    // This purchase's own claimed Agreement CREATE, read back from the saved intent and claim, the wallet's records and the chain:
-    // `{ txHash, nonce }` once it is executed and included, else null. It saves, signs and sends nothing and asks no wallet or seller.
+    // The purchase's own executed and included CREATE, or null. No wallet, seller or writes.
     readClaimedCreate: async (operation, { signal } = {}) => {
       if (!sourceCapability || !isOfflineWalletAgreement(operation)) return null;
       if (!buyerAccess) assertBuyerAccess(operation.terms.buyer.wallet, operation);
@@ -3301,7 +3301,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const { walletAnchor: intent, agreement, commitment, walletAnchorReceipt } = protocol;
       if ((agreement && agreement.hash !== intent.receiptContentHash) || (commitment && (!agreement || commitment.signer !== terms.seller.claim))) return null;
       const found = await readClaimedAgreementCreate(walletConfig, intent, claim, { signal, now });
-      // A receipt saved for this CREATE must name the same transaction.
       return found && [agreement?.anchorReceipt, walletAnchorReceipt].every((receipt) => !receipt || receipt.transactionRef?.value === found.txHash) ? found : null;
     },
     assertBuyerAccess,
@@ -3546,6 +3545,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     countersignRequest,
     countersign: endIfStale(countersign),
   };
+  registerAgreementSettlement(purchases, { walletConfig, nativePayment, withAgreementLock, createClaim, note, now });
   flightReaders.set(purchases, { planRunning, approvalRenewal, closesPayments: closePayment !== null });
   return bindHostStop(purchases, stopped);
 }

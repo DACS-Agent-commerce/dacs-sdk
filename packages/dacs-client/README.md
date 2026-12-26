@@ -175,7 +175,7 @@ The ceilings are the buyer's own limits. They need not equal the seller's, but a
 
 ### createPurchaseService
 
-Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`
+Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
 
 
 After a buyer declines the Agreement CREATE page or lets it expire, call
@@ -293,6 +293,11 @@ The passive stage read: `verifyDealPassive({ accountId, operationId, stage, sign
 - It resolves `{ operation, verification }`: `verified`, also on every repeat, or `chain_unavailable` with nothing saved when the payment is not proven, also while another report has saved a hash that the journal does not hold as issued. Once the proven hash is saved it can also give every other outcome of `verifyDeal`'s own readback; a repeat finishes it. Records that change before the save reject `native_payment_lane_unverified`.
 - A payment stays unknown, and its wallet blocked, while the chain does not include it, after a failed execution, when the journal is lost or unreadable or holds no signed transfer of the payload, two different ones or one under another pin version, and when the wallet sends over another relay.
 - Both need the transport's own `chainReader()`, passed whole, as the service's `chain`.
+
+An Agreement CREATE that the wallet sent before the process stopped: `settleRetainedAgreement({ accountId, operationId, signal })` records it once the bound chain includes the exact signed transaction. It opens no wallet, asks the seller nothing, and signs and sends nothing.
+- It resolves `{ operation, verification }`: `verified`, also on every repeat, or `chain_unavailable` with the purchase unchanged. The purchase hold and a host stop apply to it.
+- An open purchase stays `agreement_pending` with its Agreement saved at `agreement-anchored`; `protocolRecheck` then goes on with the seller. An expired, cancelled, rejected or withdrawn purchase keeps its status and saves only the wallet receipt.
+- A CREATE without proof that it was included stays held.
 
 ### createListingVerifier
 

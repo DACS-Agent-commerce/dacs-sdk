@@ -58,6 +58,7 @@ import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
 import { createHostStop, hostStopSourceOf, isHostStopRefusal } from './host-stop.mjs';
 import { approvalWindowElapsed, expireElapsed, expiryClock } from './host/purchase-ops.mjs';
+import { settleAgreement, settlementRequest } from './dacs/retained-agreement.mjs';
 import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
 import { purchaseShowsPayment } from './devnet-demo/issued-readback.mjs';
@@ -76,7 +77,6 @@ const MAX_TRANSFER_IDENTIFIER_LENGTH = 66; // 32-byte hex, optionally prefixed w
 const MAX_CHAIN_READ_TIMEOUT_MS = 60000;
 const PASSIVE_STAGES = new Set(['anchor', 'payment']);
 const PASSIVE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'stage', 'signal', 'timeoutMs']);
-const SETTLE_REQUEST_KEYS = new Set(['accountId', 'operationId', 'signal']);
 function errorText(error) {
   let text = 'chain reader failed';
   try {
@@ -1451,7 +1451,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!found) return null;
     signal.throwIfAborted();
     const { chainIdentity } = await assertBoundDomain(operation, { signal });
-    return { status: 'verified', evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
+    return { status: 'verified', found, evidence: { txHash: found.txHash, nonce: found.nonce, chainIdentity } };
   }
 
   // One stage of one purchase from authenticated rows and pinned passive reads under one deadline (`timeoutMs` for this call, or the
@@ -1477,22 +1477,19 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
+  const startSettlement = settlementRequest({ assertPurchaseOpen, assertPassiveRequest, passiveOwner, retainedRows, raceWithDeadline, chainReadTimeoutMs });
+  const settleRetainedAgreement = async (request) => settleAgreement(protocol, startSettlement(request), passiveAnchorRead);
+
   // Settles a native payment that left the wallet before the process stopped, only on the passive read's `verified` for this purchase
   // while its retained proof holds. It signs and sends nothing, asks the seller nothing and does not continue the seller's work. The
   // proven hash is saved first, with every row read again under the payer's lane lock; the settlement's own read then decides. A stop
   // between the two saves leaves the proven hash, and the next call finishes it.
   async function settleRetainedPayment(request) {
-    assertPurchaseOpen();
-    assertPassiveRequest(request, SETTLE_REQUEST_KEYS);
-    const { accountId, operationId, signal } = request;
-    const operation = passiveOwner(accountId, operationId);
+    const { operation, readRows, read, unavailable } = startSettlement(request);
     if (operation.status === 'settled_verified') return verifySettlement(operation);
-    const readRows = () => retainedRows(accountId, operationId), before = readRows();
-    let answer = null;
-    if (before.proof !== null) {
-      try { answer = await raceWithDeadline((options) => passivePaymentRead(operation, options, before.proof), { timeoutMs: chainReadTimeoutMs, signal }); } catch { /* a read that fails, is aborted or runs out of time proves nothing */ }
-    }
-    if (answer?.status !== 'verified') return { operation, verification: { outcome: 'chain_unavailable' } };
+    const { accountId, id: operationId } = operation, before = readRows();
+    const answer = before.proof === null ? null : await read((row, options) => passivePaymentRead(row, options, before.proof));
+    if (answer?.status !== 'verified') return unavailable;
     const { txHash } = answer.evidence;
     const reported = await protocol.withNativePaymentLane(operation, () => transaction(db, () => {
       assertPurchaseOpen();
@@ -2279,7 +2276,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const service = {
-    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
+    prepare, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedAgreement, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
     agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, agreementPlan,
     planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };
