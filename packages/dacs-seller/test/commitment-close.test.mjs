@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey, isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
+import { bindCommitmentWindow, commitmentKey, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
+import { trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { findHeldWrite } from '../src/devnet-demo/wallet-lane-hold.mjs';
+
+const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: 'a'.repeat(64) };
+const address = '0x' + '1'.repeat(64), claim = 'seller', lane = nativeWalletLaneKey(pins, address);
+const kind = 'FinalityCommitmentRecord', wallet = 'demo/wallet/first';
+const ok = (response) => ({ result: 200, response, require_reply: false, extra: null });
+const json = (value) => Response.json(value);
+
+function order(jobId) {
+  const logicalAddress = 'dacs3:commit:' + jobId, programName = logicalToStorageProgramName(logicalAddress);
+  const artifact = { agreementHash: sha256Hex(jobId), jobId };
+  const input = { artifact, logicalAddress, artifactKind: kind, writer: claim };
+  const metadata = { logicalAddress, artifactKind: kind, artifactBinding: { writer: claim, jobId } };
+  const create = { programName, storageAddress: deriveStorageAddress(address, programName, 1, ''), metadata, data: artifact };
+  const content = { network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce: 1, data: ['storageProgram', create], reference_block: 99 };
+  const hash = sha256Hex(JSON.stringify(content)), tx = { hash, content, signature: { type: 'fixture' } };
+  const key = commitmentKey(content);
+  const intent = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content }, signedTransaction: tx, hash };
+  const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = sha256Hex(bytes);
+  const record = { lane, operationId: key, kind: 'create', passId: 'p1', artifactHash };
+  const entry = (state) => [`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/${state}`, { ...record, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) }];
+  return { key, hash, tx, intent, entry, transfer: 'devnet/native-transfer/' + hash };
+}
+
+// A stop follows a durable write, so reopening sees precisely its saved prefix.
+function shop(stopAt = 0) {
+  const first = order('01J8N4YV7YVYQ4DB7M8T000001');
+  const { key, tx, intent, entry, transfer, hash } = first;
+  const issued = { hash, signedTransaction: tx, nonce: 1, stage: 'broadcast-started' };
+  const source = new Map([entry('signed'), entry('dispatch-started'), entry('dispatch-withheld'), [lane, issued], [transfer, issued]]);
+  const artifacts = new Map([[key, intent], [wallet, issued]]);
+  const node = { head: 100, number: 0, calls: [], owner: false, name: false, known: true };
+  const saved = [], ended = new Map();
+  let locked = false, stopped = false, released = false;
+  function save(key) {
+    assert.ok(locked);
+    saved.push(key);
+    if (saved.length === stopAt) { stopped = true; throw new Error('stop'); }
+  }
+  function journal(rows) {
+    return {
+      get: async (name) => structuredClone(rows.get(name)),
+      entries: async () => structuredClone([...rows]),
+      put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
+      withWalletLock: async (name, work) => { assert.ok(locked); return work(); },
+    };
+  }
+  const chain = { source: {
+    currentLocal: () => ({ connectionId: 'one' }),
+    observeIdentity: async () => pins.chainIdentity,
+    fetchImpl: async (url, options) => {
+      assert.ok(locked && artifacts.get(key).commitmentClose);
+      if (url.includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
+      const { message, data } = JSON.parse(options.body).params[0];
+      node.calls.push(message);
+      if (node.fail === message) throw new Error('unreadable');
+      switch (message) {
+        case 'getAddressNonce': return json(ok(node.number));
+        case 'getLastBlockNumber': return json(ok(node.head));
+        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: [] } }));
+        case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
+        case 'getTransactionStatus':
+          assert.equal(data.hash, hash);
+          return json(ok({ state: node.included ? 'included' : 'unknown' }));
+        case 'getTxByHash':
+          assert.equal(data.hash, hash);
+          return json({ result: 400, response: 'error', extra: null, require_reply: false });
+        case 'searchStoragePrograms':
+          assert.equal(data.query, tx.content.data[1].programName);
+          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : []));
+        default: throw new Error(message);
+      }
+    },
+  } };
+  function open() {
+    stopped = false;
+    const artifactJournal = journal(artifacts);
+    const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
+      assert.equal(nativeWalletLaneKey(scope, scope.owner), lane);
+      assert.equal(locked, false);
+      locked = true;
+      try { return await work(); } finally { locked = false; }
+    } };
+    const history = createEffectHistoryReader(transport.journal);
+    const withheldReopen = { eligibility: async (scope) => classifyDispatchHistory(await history.readOperation(scope)) };
+    const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); } } };
+    const session = { transport, artifactJournal, address };
+    bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => 40_001);
+    trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
+      authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input }; } });
+    return () => sweepCommitments(artifactJournal, ended);
+  }
+  const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
+  async function completeNext() {
+    if (held().state !== 'free' || !released) return false;
+    const next = order('01J8N4YV7YVYQ4DB7M8T000002');
+    const artifactsView = journal(artifacts);
+    bindCommitmentWindow(artifactsView, () => ({ agreementHash: next.intent.input.artifact.agreementHash, agreement: { terms: { deadline: 200_000 } } }), () => 40_001);
+    artifacts.set(next.key, next.intent);
+    source.set(...next.entry('signed'));
+    const gate = guardCommitmentPasses({ appendUnderLock: async () => source.set(...next.entry('dispatch-started')) }, artifactsView, createEffectHistoryReader(journal(source)));
+    await gate.run(async () => {
+      await gate.journal.appendUnderLock(lane, 'dispatch', next.entry('dispatch-started')[1]);
+      gate.check();
+      node.number = next.tx.content.nonce;
+      source.set(lane, { hash: next.hash, stage: 'observed', signedTransaction: next.tx });
+      source.set(...next.entry('dispatch-acknowledged'));
+    });
+    return true;
+  }
+  return { open, node, saved, ended, first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
+}
+
+for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+  test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async () => {
+    const s = shop(stopAt);
+    let sweep = s.open();
+    await sweep();
+    if (s.stopped()) { sweep = s.open(); await sweep(); }
+    assert.equal(s.held().state, 'held');
+    assert.match(s.held().write.reason, /Needs block 116.*Current block 100/);
+    s.node.head = 115;
+    await sweep();
+    if (s.stopped()) { sweep = s.open(); await sweep(); }
+    assert.equal(await s.completeNext(), false);
+    assert.equal(s.released(), false);
+    s.node.head = 116;
+    await sweep();
+    if (s.stopped()) { sweep = s.open(); await sweep(); }
+    assert.equal(s.held().state, 'free');
+    assert.ok(s.node.calls.includes('getTxByHash'));
+    assert.equal(s.ended.size, 1);
+    assert.equal(await s.completeNext(), true);
+    assert.equal(s.node.number, 1);
+    assert.equal(s.saved.filter((key) => key === 'approval').length, 1);
+    assert.ok(s.saved.length >= stopAt);
+    await sweep();
+    assert.equal(s.held().state, 'free');
+  });
+}
+
+for (const [name, change] of Object.entries({
+  'used number': { number: 1 }, 'included commitment': { included: true }, 'occupied address': { owner: true },
+  'listed program': { name: true }, 'unknown version': { known: false }, 'failed block read': { fail: 'getBlockByNumber' },
+})) test(`${name} keeps the number held`, async () => {
+  const s = shop(), sweep = s.open();
+  await sweep();
+  Object.assign(s.node, change, { head: 116 });
+  await sweep();
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.released(), false);
+  assert.equal(await s.completeNext(), false);
+});
+
+test('a dispatch that may have left stays with readback and has no closing mark', async () => {
+  const s = shop();
+  s.source.delete(s.first.entry('dispatch-withheld')[0]);
+  s.source.set(...s.first.entry('dispatch-acknowledged'));
+  s.node.included = true;
+  await s.open()();
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose, undefined);
+  assert.deepEqual(s.saved, []);
+  assert.equal(s.released(), false);
+});

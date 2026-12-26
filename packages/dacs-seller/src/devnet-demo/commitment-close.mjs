@@ -5,7 +5,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
-import { createAnchorProjectionChecker, indexKeptSignatureDomains } from './artifact-projection-check.mjs';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { closedCommitmentProof } from './never-signed-line.mjs';
 import { operationOf } from './retained-create-recovery.mjs';
@@ -14,14 +13,12 @@ const closers = new WeakMap();
 const KIND = 'FinalityCommitmentRecord';
 const invalid = () => { throw new Error('the retained commitment cannot be matched to its signed bytes'); };
 
-export function trackCommitments({ session, claim, chain, stateLock, withheldReopen, approvedCreateRequests, approve, assertApprovedCreate }) {
+export function trackCommitments({ session, claim, chain, stateLock, withheldReopen, approve, authenticate }) {
   const { address: owner, transport, artifactJournal: journal } = session;
   const { pins, journal: source } = transport;
   const { network, chainIdentity } = pins;
   const lane = nativeWalletLaneKey(pins, owner);
   const history = createEffectHistoryReader(source);
-  const checker = createAnchorProjectionChecker({ owner, sourceCapability: transport });
-  const approvals = { owner, claim, approvedCreateRequests, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
   const requireOwnership = () => { if (!stateLock.held()) invalid(); };
 
   async function retained(key, row) {
@@ -41,14 +38,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       || !isDeepStrictEqual(create, row.transaction.content.data[1]) || !isDeepStrictEqual(create.data, row.input.artifact)
       || (row.hash !== undefined && row.hash !== hash) || (row.commitmentClose && row.commitmentClose.hash !== hash)) invalid();
     const sourceRows = await source.entries(), walletRows = await journal.entries();
-    checker.rememberKeptDomains(indexKeptSignatureDomains(sourceRows, walletRows));
-    if (!checker.projectionAuthentic(tx, { transactionRef: { value: hash } }, { domain: checker.domainFromRow(row, hash) })) invalid();
     for (const [, value] of [...sourceRows, ...walletRows]) {
       if (value?.hash === hash && value.signedTransaction && !isDeepStrictEqual(value.signedTransaction, tx)) invalid();
     }
     const wallets = walletRows.filter(([name, value]) => name.startsWith('demo/wallet/') && value?.hash === hash);
     if (wallets.some(([, value]) => value.stage !== 'broadcast-started' || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
-    const { request } = await assertApprovedCreate(approvals, row, tx);
+    const { request } = await authenticate(row, tx, sourceRows, walletRows);
     return { scope: { operationId, lane, hash }, tx, request, wallets };
   }
 

@@ -20,6 +20,7 @@ import { createDevnetDemoArtifactAnchor } from './artifact-anchor.mjs';
 import { createConnectionAuthorityReader } from './connection-authority.mjs';
 import { createSellerCreatePass, lateSellerCreatePass } from './create-pass.mjs';
 import { readQualificationObservation } from './deployment-qualification.mjs';
+import { createAnchorProjectionChecker, indexKeptSignatureDomains } from './artifact-projection-check.mjs';
 import { trackCommitments } from './commitment-close.mjs';
 import { assertApprovedCreate } from './retained-resume.mjs';
 import { createNeverSignedProof } from './never-signed-line.mjs';
@@ -100,7 +101,16 @@ function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, bind
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
     ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
   const chain = { source: passiveSource, readQualifiedBuild };
-  trackCommitments({ session, claim: signer.claim, chain, stateLock, withheldReopen, approvedCreateRequests, approve, assertApprovedCreate });
+  const checker = createAnchorProjectionChecker({ owner: session.address, sourceCapability: session.transport });
+  const approvals = { owner: session.address, claim: signer.claim, approvedCreateRequests, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
+  async function authenticate(row, tx, sourceRows, walletRows) {
+    checker.rememberKeptDomains(indexKeptSignatureDomains(sourceRows, walletRows));
+    if (!checker.projectionAuthentic(tx, { transactionRef: { value: tx.hash } }, { domain: checker.domainFromRow(row, tx.hash) })) {
+      throw new OperationError('indeterminate', 'the retained commitment does not authenticate');
+    }
+    return assertApprovedCreate(approvals, row, tx);
+  }
+  trackCommitments({ session, claim: signer.claim, chain, stateLock, withheldReopen, approve, authenticate });
   const neverSigned = createNeverSignedProof({ journal: session.transport.journal, pins: session.transport.pins, address: session.address, stateLock, chain });
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included) => approve.reconcile(included, neverSigned) : null;
   return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
