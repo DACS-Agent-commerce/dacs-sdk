@@ -1952,6 +1952,31 @@ async function buyerProcess(t, w, lockTimeoutMs = 0) {
   return { run, kill };
 }
 
+test('a closed key record lets an ended purchase finish a refused CREATE after restart', async t => {
+  for (const refusal of REFUSALS.filter(row => row.code === 'write-fee-cap')) {
+    const world = await refusingWallet(t, refusal), { journal } = world.w;
+    const walletAgreement = { ...world.walletAgreement, journal: { ...journal, put: async (key, value) => {
+      if (value.stage === 'denied-unsigned') throw new DurableWalletJournalError('journal-error', 'plan write interrupted');
+      await journal.put(key, value);
+    } } };
+    const p = await endablePurchase(t, { ...world, walletAgreement }, { answer: world.answer, unpaid: !refusal.permit, feeCeilingOs: '5000000001' });
+    world.refuse();
+    await p.submit();
+    const plan = await p.plan();
+    assert.deepEqual([plan.stage, await keyRow(p), countsOf(p)], ['handoff-issued', closedRow(requestHashOf(p.operation.requests[0])), NONE], refusal.path);
+    assert.equal((await p.cancel()).cancelled, true);
+    const { db, path, op } = p.purchase.share;
+    db.close();
+    const w = await p.w.restart(), share = { ...openPurchase(t, path), op };
+    const purchase = purchaseService(t, { ...agreementConfiguration(w), bridgeFor: () => assert.fail('wallet requested') }, p.input, { share });
+    const service = purchasesFor(purchase);
+    assert.deepEqual(await service.retireUnsentAgreementPlan(p.request), retired);
+    assert.deepEqual(await service.retireUnsentAgreementPlan(p.request), retired);
+    assert.deepEqual([await planOf(w, p.input), droppedIntents(purchase, purchase.get()), executed(w)],
+      [retiredPlan(plan, KEY_NEVER_CALLED), ['handoff-never-signed'], []], refusal.path);
+  }
+});
+
 test('a process that dies between the refusal and the retirement leaves the wallet held', async t => {
   const { w } = await walletWorld(t), input = await agreementInput(w), child = await buyerProcess(t, w);
   assert.deepEqual(await child.run({ op: 'refuse' }), { event: 'refused', code: 'write-fee-cap' });

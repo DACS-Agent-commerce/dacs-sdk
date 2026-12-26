@@ -123,7 +123,7 @@ export async function receiptWorld(t, { priceOs = PRICE_OS, payFeeOs = PAY_FEE_O
     },
   };
   // `networkFee` answers the chain's fee read: the OS a Pay debits beyond its price (gas and node fees).
-  const hooks = { bridge: null, beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS };
+  const hooks = { bridge: null, beforeNonce: () => {}, networkFee: async () => NETWORK_FEE_OS, payment: state.payment };
   const chain = { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }),
     getAddressNonce: async () => { await hooks.beforeNonce(); return HANDOFF_NONCE_FENCE; }, getTransactionFees: () => hooks.networkFee() };
   const verifier = { verify: async () => ({ transactable: true, contentHash: made.pin.contentHash, price: { amountOs: osText(priceOs) },

@@ -479,6 +479,18 @@ test('on the live host, the operator abort of a job after the host read the deci
   assert.deepEqual(operator.ids(), [], 'the pending file is removed');
 });
 
+test('an operator abort ends an unsigned order on the same host when the manual answer has no ledger entry', async (t) => {
+  const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
+  let aborted;
+  onceLedgerAppend(t, 0, () => { aborted = started.abortJob(jobId); }, { fail: true });
+  await operator.answer(ask);
+  await refusedUnsigned(asked, 'an answer without a ledger entry');
+  assert.deepEqual(await aborted, ABORTED);
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:sign-authorization-failed']);
+  assert.deepEqual(operator.ids(), []);
+  assert.deepEqual(await started.abortJob(jobId), ABORTED);
+});
+
 test('on the live host, the operator abort of a job after the channel accepted the answer to its pre-payment Vet ask and before its write pass refuses the write: the answer is recorded, the attempt is released and nothing is signed', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
   let aborted = null;

@@ -12,6 +12,7 @@
 // `transactionReadiness` is `{disposition: "unassessed", reason}` and
 // `catalogObservedAt` is an integer. A row that does not match is refused,
 // never repaired, and no legacy field is read in its place.
+import { isDeepStrictEqual } from 'node:util';
 import { encodeAddressSegment } from '@kynesyslabs/dacs/canonical';
 import * as listing from '@kynesyslabs/dacs/listing/read-only';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
@@ -234,29 +235,33 @@ export function createDirectoryClient({ origin, timeoutMs = 8000, maxBytes = 1_0
    * when a complete scan finds none. The scan reads at most five pages of 50
    * rows. It answers only at a valid end of the list (a page with no cursor)
    * within those pages, because the Directory has no exact-coordinates query
-   * and a second row for the same listing could sit past the fifth page.
-   * Throws OutboundError with a DIRECTORY_CONTRACT_CODES code for a second
-   * matching row, a malformed matching row, a repeated or malformed cursor, an
+   * and a conflicting row could sit past the fifth page. Two identical valid active
+   * rows give one summary. The verifier checks the shared observation time.
+   * Throws OutboundError with a DIRECTORY_CONTRACT_CODES code for conflicting
+   * rows, a third match, a malformed row, a repeated or malformed cursor, an
    * oversized page, a cursor still present after the fifth page with a match
    * found (directory_scan_unconfirmed), or with no match found
    * (directory_scan_incomplete).
    */
   async function findSummary(coordinates) {
     const cursors = new Set();
-    let match = null;
+    let match = null, repeated = false;
     let cursor;
     for (let pages = 0; pages < MAX_SCAN_PAGES; pages += 1) {
       const page = await readPage({ primaryClaim: coordinates.seller, limit: MAX_PAGE_LIMIT, cursor });
       for (const raw of page.rows.filter((row) => sameCoordinates(row, coordinates))) {
-        if (match) throw contractError('directory_row_ambiguous', 'more than one directory row matches the listing coordinates');
-        match = raw;
+        if (!match) { match = raw; continue; }
+        if (repeated || raw.status !== 'active' || rowProblem(raw) || !isDeepStrictEqual(match, raw)) {
+          throw contractError('directory_row_ambiguous', 'more than one directory row matches the listing coordinates');
+        }
+        repeated = true;
       }
       if (page.cursor === undefined) return match && summaryOf(match);
       if (cursors.has(page.cursor)) throw contractError('directory_cursor_invalid', 'directory page cursor repeats an earlier cursor');
       cursors.add(page.cursor);
       cursor = page.cursor;
     }
-    if (match) throw contractError('directory_scan_unconfirmed', `a matching directory row was found but the seller's rows after page ${MAX_SCAN_PAGES} were not read, so it cannot be shown to be the only one`);
+    if (match) throw contractError('directory_scan_unconfirmed', `a matching directory row was found but the seller's rows after page ${MAX_SCAN_PAGES} were not read, so further matches cannot be ruled out`);
     throw contractError('directory_scan_incomplete', `directory scan has more pages after ${MAX_SCAN_PAGES}`);
   }
 

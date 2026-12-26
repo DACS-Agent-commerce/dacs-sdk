@@ -68,6 +68,39 @@ async function refusesEach(w, legs, read, { journal = false } = {}) {
 const noRefresh = (w, before) => assert.deepEqual([standIns.reads.agreement, standIns.reads.commitment, w.counters.sellerLookups, w.counters.broadcasts, w.native.writes.length],
   [before.agreementReads, before.commitmentReads, before.sellerLookups, before.broadcasts, before.journalWrites], 'no recheck, seller call, broadcast or journal write');
 
+for (const boundary of ['host stop', 'approval expiry', 'Agreement deadline']) {
+  test(`${boundary} during the final journal read keeps the wallet guard unissued`, async (t) => {
+    const w = await retainedLaneWorld(t, standIns);
+    const deadline = NOW + 1_200_000;
+    const p = await w.handOff('TEST-window', boundary === 'Agreement deadline' ? { deadline } : {});
+    const before = w.rows(), handoff = w.operation(p);
+    let signatures = 0;
+    const ask = async () => {
+      const guard = await w.protocol.readNativePaymentLane(handoff, p.key);
+      signatures++;
+      return guard;
+    };
+    const readiness = w.holdJournalGet(), pending = ask();
+    await readiness.reached;
+    const last = w.holdJournalGet();
+    readiness.release();
+    await last.reached;
+    if (boundary === 'host stop') w.stop = true;
+    else w.clock = boundary === 'approval expiry' ? Date.parse(handoff.expiresAt) : deadline;
+    last.release();
+    await assert.rejects(pending, code(w.stop ? 'writes_stopped' : 'payment_window_elapsed'));
+    assert.equal(w.rows(), before);
+    assert.equal(signatures, 0);
+    assert.equal(w.sends(), 0);
+    if (w.stop) {
+      w.stop = false;
+      assert.equal((await ask()).hash, p.txHash);
+      await assert.rejects(ask(), code('native_payment_already_issued'));
+      assert.equal(signatures, 1);
+    }
+  });
+}
+
 test('an issued native payment lane remains readable through the public purchase factory while stopped', async (t) => {
   const { w, p } = await issuedWorld(t);
   setPurchaseAdmission('held');
