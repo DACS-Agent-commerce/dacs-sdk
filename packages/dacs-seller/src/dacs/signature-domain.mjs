@@ -3,8 +3,8 @@
 // fork is inactive, `demos-tx:v1:<chain id>:<hash>` for a transaction included at or
 // after the fork's `activationHeight`. A transaction in an earlier block, or one not
 // yet included, is judged by that block number alone. An answer that cannot be read
-// gives no domain, and no caller can name a chain-bound one. A verifier given no node
-// answer at all uses BARE_HASH_DOMAIN. A selected network profile never supplies the form:
+// gives no domain, and no caller can name a chain-bound one. A caller that has no node
+// answer names BARE_HASH_DOMAIN itself. A selected network profile never supplies the form:
 // under one, an answer or a domain that differs from the profile is refused.
 import { activeRig } from '@kynesyslabs/dacs/rig';
 
