@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { cpSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
@@ -30,7 +31,7 @@ const response = value => jsonResponse(ok(value));
 // Agreement reader and the node name the same signed storage transaction.
 // The blocks before the commitment's are `earlier` ms older.
 async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
-  let artifacts, pins;
+  let artifacts, pins, room;
   const agreements = new Map(), wallet = [];
   let tick;
   const every = globalThis.setInterval;
@@ -43,6 +44,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
       pins = session.transport.pins;
+      room = session.journalRoom;
       const anchor = members.agreementAnchor;
       return { ...members, agreementAnchor: { ...anchor, async readAgreement(query) {
         const answer = await anchor.readAgreement(query);
@@ -69,7 +71,8 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
   let { blockOf } = r.node;
   Object.defineProperty(r.node, 'blockOf', { get: () => tx => Math.max(COMMITTED, blockOf(tx)), set: value => { blockOf = value; } });
   r.node.head = COMMITTED;
-  const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'));
+  const openStore = () => new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'));
+  let db = openStore();
   t.after(() => db.close());
   const state = job => db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job);
   const places = () => db.prepare(`SELECT count(*) n FROM kit_job_holds h WHERE NOT EXISTS
@@ -90,7 +93,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
     await artifacts.put(key, JSON.parse(JSON.stringify({ ...row, unpaidClose: { ...unpaidClose, progress: { ...unpaidClose.progress, ...change } } })));
   };
   const fixture = {
-    r, changeProgress, wallet, db, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
+    r, changeProgress, wallet, get db() { return db; }, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
     review: async (watch, job, turn) => {
@@ -105,6 +108,31 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
       wallet.push(nodeTransactionAnswer(signedTransaction(content, sign), { blockNumber }));
     },
     override: () => undefined,
+    tick: () => tick(),
+    // The seller stops as a kill leaves it: its data directory goes back to what it held before the close wrote anything.
+    // This process lives on, so the lock file that would name a dead one is left out.
+    async kill() {
+      const { dataDirectory } = r.files, held = `${dataDirectory}-killed`, { close } = r.world;
+      cpSync(dataDirectory, held, { recursive: true, filter: path => !path.endsWith('seller-state.lock') });
+      r.world.close = async () => {
+        await close();
+        db.close();
+        rmSync(dataDirectory, { recursive: true });
+        renameSync(held, dataDirectory);
+      };
+      await r.restart();
+      db = openStore();
+    },
+    ordersFit: () => room.report().ordersFit,
+    // Accepted orders of other buyers that go on beside the test's own; each keeps the room of a whole order.
+    openOthers(count) {
+      const insert = db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, ?, 'live', 1, ?)");
+      for (let n = 0; n < count; n++) {
+        const jobId = resumeJob(500 + n), allocationId = `TEST-other-${n}`;
+        insert.run(jobId, allocationId, JSON.stringify({ allocationId, jobId, buyer: 'TEST-other-buyer', seller: r.world.listing.seller.claim, listingPin: { listingId: 'TEST-other', version: 1, contentHash: 'c'.repeat(64) },
+          slots: Object.fromEntries([paths.context, paths.proposals, paths.commitments, paths.payments].map(route => [route, 'open'])) }));
+      }
+    },
     chainIdentity: () => pins.chainIdentity,
   };
   const install = () => r.world.addReply(({ body }) => {
@@ -144,6 +172,36 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
     assert.equal((await proof(job)).digest, undefined);
   };
   return fixture;
+}
+
+const jobRows = ({ db }, job) => ({ job: db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(job),
+  retired: db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(job) ?? 0,
+  closed: db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(job) });
+const reportPayment = ({ r }, job, txHash) => r.send(paths.payments, job, { jobId: job, txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+async function askChallenge({ r }, job) {
+  await r.world.renewBuyer();
+  assert.equal((await r.world.driver.http.challenge(job)).status, 200);
+}
+// Saves the proof while the node shows no transfer. `early` proves it in one pass after the hour, before any pass could give the place back.
+async function proveUnpaid(f, job, early) {
+  const remove = f.reads();
+  await f.mark(job);
+  f.r.node.head += 16;
+  if (!early) await f.sweep();
+  f.advanceTo(f.admitted(job) + HOUR);
+  await (early ? f.tick() : f.refresh());
+  assert.ok((await f.proof(job))?.digest);
+  if (!early) assert.equal(f.places(), 0);
+  remove();
+}
+// The node shows the transfer and the block it is in.
+function showTransfer({ r }) {
+  r.world.addReply(({ body }) => {
+    const call = body?.params?.[0];
+    if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
+    return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
+      content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
+  });
 }
 
 test('unpaid commitments from one buyer return their places after an hour, batch after batch, and the next order gets its goods', async t => {
@@ -580,6 +638,84 @@ for (const restart of [false, true]) {
     assert.equal((await f.proof(job)).digest, undefined);
   });
 }
+
+// The seller proves the order unpaid while its node doesn't show the transfer, and gives the place back.
+// `next`: another order takes the place. `asks`: another buyer only asks for a challenge. `early`: before any later pass.
+for (const [label, { stop = null, next = false, early = false, asks = false, passes = 0, reports = 1 }] of Object.entries({
+  'the place is given back': {}, 'the place is given back, across restart': { stop: 'restart' },
+  'another order holds that place': { next: true }, 'another order holds that place, across restart': { next: true, stop: 'restart' },
+  'the next order started right after the proof': { next: true, early: true },
+  'the next order started right after the proof, across restart': { next: true, early: true, stop: 'restart' },
+  'only a challenge followed the proof': { early: true, asks: true },
+  'only a challenge followed the proof, across restart': { early: true, asks: true, stop: 'restart' },
+  'only a challenge followed the proof, across a kill': { early: true, asks: true, stop: 'kill' },
+  'only a challenge followed the proof, two passes later': { early: true, asks: true, passes: 2 },
+  'only a challenge followed the proof, twice at once': { early: true, asks: true, reports: 2 },
+  'another order holds that place, twice at once': { next: true, reports: 2 },
+})) test(`a transfer included before the deadline is delivered once when it is reported after ${label}`, async t => {
+  const f = await shop(t), { r } = f, job = resumeJob(208), other = resumeJob(209);
+  const deadline = await f.begin(job);
+  // Room for no further order beside this one. A restart would refuse these bare rows, so `early` goes without them.
+  if (next && !early) f.openOthers(f.ordersFit());
+  f.advanceTo(deadline - 1000);
+  const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
+  assert.ok(includedAt < deadline);
+  await proveUnpaid(f, job, early);
+  if (next) {
+    const { blockAt } = r.node;
+    await f.begin(other);
+    r.node.blockAt = blockAt; // The first order's commitment stays in the block it was read in.
+    assert.equal(f.places(), 1);
+  }
+  if (asks) await askChallenge(f, other);
+  // Whoever retires the order gives its whole place back in that same step.
+  assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
+  for (let pass = 0; pass < passes; pass++) await f.tick();
+  if (stop === 'restart') await r.restart();
+  if (stop === 'kill') await f.kill();
+  const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
+  const places = f.places(), allocations = live();
+  assert.equal(places, next ? 1 : 0);
+  assert.equal(allocations.includes(job), false);
+  showTransfer(f);
+  const address = deliverableAddress(job), signatures = () => r.world.trace.events().filter(event => event === 'sign').length;
+  const signedBefore = signatures(), answers = await Promise.all(Array.from({ length: reports }, () => reportPayment(f, job, txHash)));
+  const first = answers.find(answer => answer.status === 200);
+  assert.ok(first, JSON.stringify(answers.map(answer => answer.body)));
+  assert.equal(r.broadcasts(job, address).length, 1);
+  assert.equal(r.confirms(job, address).length, 1);
+  const effects = r.effects(), signed = signatures(), { nonce } = r.node;
+  assert.ok(signed > signedBefore);
+  const again = await reportPayment(f, job, txHash);
+  assert.deepEqual([again.status, again.body], [200, first.body]);
+  assert.deepEqual([r.broadcasts(job, address).length, r.effects(), signatures(), r.node.nonce], [1, effects, signed, nonce]);
+  assert.deepEqual([f.places(), live()], [places, allocations], 'the late payment takes no place from another order');
+});
+
+for (const [label, { closed = false, late = false }] of Object.entries({
+  'an order closed without the unpaid proof takes no payment report': { closed: true },
+  'a transfer included after the deadline is not delivered once the place is given back': { late: true },
+})) test(label, async t => {
+  const f = await shop(t), { r } = f, job = resumeJob(210), other = resumeJob(211);
+  const deadline = await f.begin(job);
+  f.advanceTo(late ? deadline + 1000 : deadline - 1000);
+  const { txHash } = await r.world.payShared([{ jobId: job }]);
+  if (closed) {
+    f.advanceTo(f.admitted(job) + HOUR);
+    await askChallenge(f, other);
+    assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
+    f.db.prepare('UPDATE kit_job_owners SET closed = 1 WHERE job = ?').run(job);
+  } else {
+    await proveUnpaid(f, job, true);
+    await askChallenge(f, other);
+    assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
+  }
+  showTransfer(f);
+  const effects = r.effects(), refused = await reportPayment(f, job, txHash);
+  assert.deepEqual([refused.status, refused.body.error], closed ? [409, 'context_job_closed'] : [200, undefined]);
+  if (late) assert.deepEqual(refused.body, { status: 'rejected', reason: 'payment-after-deadline' });
+  assert.deepEqual([r.broadcasts(job, deliverableAddress(job)).length, r.effects()], [0, effects]);
+});
 
 test('a payment claim saved after the block proof keeps its job and its allocation', async t => {
   const f = await shop(t), { r } = f, job = resumeJob(206);
