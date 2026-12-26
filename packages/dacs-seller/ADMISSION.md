@@ -105,8 +105,10 @@ work is absent or terminal and its nonce and context-start retention windows hav
 a completed payment answer, a verified delivery or proof that it was unpaid and can no longer be paid. A late report
 or an earlier store can leave delivery in the seller's records alone. Where the seller publishes delivery evidence,
 the receipt must be present. A pending attempt, including a commitment signature, keeps the place. An ended attempt
-with work left for a retry keeps it too. A missing order record beside an answered purchase step in either store
-leaves payment unknown. Its context admission alone is separate from the purchase steps. Retirement keeps reservation
+with work left for a retry keeps it too. If the order record is missing, the host checks the wire journal for
+completed proposals, commitments, commitment signatures and payments. Any such answer rules out proof of
+nonpayment, as does a `peer_effect_jobs` entry other than the matching `peer_context_admissions` effect.
+The host checks `kit_reservations` separately for outstanding work and retention windows. Retirement keeps reservation
 and hold rows, preserves ownership, and never refunds used purchase units. Completed effects and their context admission
 proofs remain available for retries after restart; retired proofs do not count as active slots.
 

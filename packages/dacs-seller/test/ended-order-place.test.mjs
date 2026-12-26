@@ -4,9 +4,10 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { completeWireEffect } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
 import { DEFAULT_SELLER_MAX_JOBS } from '../src/dacs/seller-capacity-defaults.mjs';
 import { createPurchaseCapacity, SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
+import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
 import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { accountingFixture, BUYER, CONTEXT, JOB, JOB2, PAYMENTS, PIN, PROPOSALS, SELLER, T0 } from './helpers/reservation-accounting-fixture.mjs';
@@ -267,4 +268,16 @@ test('the admission table counts retained routes and the free units for each pur
       assert.ok(admission.includes(`| \`${enabled}\` | ${used} | ${allotment} |`));
     }
   }
+});
+
+test('the coordinator requires the commitment to remain available after wire verification on a closed order', async (t) => {
+  const f = await accountingFixture(t, { contextSessionState: () => 'finalised' });
+  const input = await f.payment();
+  const coordinator = createReservationCoordinator({ accounting: f.store().reservationAccounting, capacity: f.store().boundCapacity,
+    inspectOperation: target => inspectWireOperation(f.journal, target) });
+  const reserve = retained => coordinator.reserveCoordinated({ ...input, retainedWork: false, checked: {
+    body: input.checked.body, reserve: () => input.checked.reserve(), retainsCommitment: () => retained } });
+  await assert.rejects(reserve(false), { code: 'context_session_terminal', status: 409 });
+  assert.deepEqual([f.rows(), f.nonces(), f.payments()], [[], [], []]);
+  assert.equal((await reserve(true)).state, 'new');
 });

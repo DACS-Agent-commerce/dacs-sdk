@@ -272,8 +272,10 @@ can no longer be paid. A commitment can still have a payment that was included i
 when the deadline has passed and no payment has been reported.
 A completed payment answer or the seller's verified delivery record proves delivery. When the seller publishes delivery
 evidence, its own record must include the receipt. This covers late reports and orders from earlier versions.
-A missing order record beside an answered purchase step in either journal, a pending commitment signature or an
-unreadable step leaves the place occupied. Completed answers and admission proofs remain available for retries.
+If the order record is missing, a completed proposal, commitment, commitment signature or payment in the wire
+journal prevents a finding of nonpayment. So does a legacy effect in `peer_effect_jobs` other than the context
+admission's own effect. A pending commitment signature or an unreadable step keeps the place.
+Completed answers and admission proofs remain available for retries.
 An unknown name, an agent stage name or an unreadable answer keeps the slots. A throw, Promise or
 non-null non-string refuses issuance and new work with `session_admission_unavailable`
 503 and its cause; only explicit `null` means unknown. Promise results are ignored
