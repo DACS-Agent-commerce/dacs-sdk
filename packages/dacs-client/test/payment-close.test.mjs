@@ -105,7 +105,7 @@ for (const reported of [false, true]) {
     const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }, p), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
     try { await sendPayment(sender, request); } finally { await sender.transport.close(); }
     assert.deepEqual([sender.confirms, sender.broadcasts, w.sends()], [[request.hash], [request.hash], 0]);
-    w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content });
+    w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content, signature: request.tx.signature });
     w.chainNonce = next.expectedNonce;
     assert.equal((await w.reportPortal(next, request.hash)).operation.status, 'settled_verified');
     assert.deepEqual([w.operation(p).status, asked.length], ['cancelled', 2]);

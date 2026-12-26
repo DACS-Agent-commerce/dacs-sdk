@@ -255,13 +255,13 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
 
   // The node answers one transfer under `hash`: executed, pending, not-found or failed, as version 1.0.0-rc.33 does. Its `content` is the purchase's saved tuple
-  // unless a test gives another, and its signature is the wallet's over `hash`.
+  // unless a test gives another, and its signature is the wallet's over `hash` unless a test gives the one that was sent.
   const node = {
-    set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)) }) {
+    set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)), signature = signatureOf(hash) }) {
       const answer = NODE_MODES[mode];
       if (!answer) throw new Error(`TEST unknown node mode ${mode}`);
       applyNode = (native) => {
-        native.transaction = { hash, content: structuredClone(content), signature: signatureOf(hash), status: answer.status, blockNumber: NODE_BLOCK };
+        native.transaction = { hash, content: structuredClone(content), signature: { ...signature }, status: answer.status, blockNumber: NODE_BLOCK };
         native.block.content.ordered_transactions = [hash];
         native.statusAnswer = ['included', 'failed'].includes(answer.state) ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
       };
