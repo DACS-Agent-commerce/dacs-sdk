@@ -52,6 +52,9 @@ try {
   if (typeof sellerStoreInternals !== 'function') throw new Error('sellerStoreInternals is not exported');
 } catch (error) { importFailure = error; }
 
+const PURCHASE_STEPS = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature, DACS_SELLER_HTTP_PATHS.payments]);
+const noPurchaseSteps = ({ path }) => PURCHASE_STEPS.has(path) ? { state: 'none' } : null;
+
 // A store, a policy double and a wire double on one clock. `reopen()` is a restart: the old handle closes
 // and the durable rows are all that remains. `cut(at, when)` fails the next commit for which `when()` holds,
 // before it or just after it.
@@ -88,9 +91,10 @@ function world(t, config = {}) {
     if (!control.killed) store?.close();
     control.killed = false;
     // No order here gets past its proposal, so the records its seller would keep show no commitment and no payment.
+    // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
       retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true,
-      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: options.wireOperationView, contextStartLimits: options.contextStartLimits });
+      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: options.wireOperationView ?? noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
     admission = createContextAdmissionTransaction({ store, policy: options.policy ?? defaultPolicy, capacity,
