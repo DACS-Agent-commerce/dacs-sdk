@@ -188,3 +188,12 @@ test('a pending commitment signature keeps a known order open past its deadline'
   states[commitmentSignature] = 'ended';
   assert.equal(read({ states, clock: LONG_AFTER }), 'aborted-by-self');
 });
+
+test('a known order stays open when a purchase operation has no recognised state', () => {
+  for (const route of [proposals, commitments, commitmentSignature, payments]) {
+    for (const state of [undefined, null, 'unknown', '']) {
+      const operationState = ({ path }) => (path === route ? state : 'none');
+      assert.equal(read({ operationState, clock: LONG_AFTER }), null, `${route} ${String(state)}`);
+    }
+  }
+});

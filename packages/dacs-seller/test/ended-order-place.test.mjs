@@ -208,3 +208,11 @@ test('an earlier payment with a finished delivery gives both places back without
   assert.deepEqual(w.cleanup(), { job_retired: 1, context_retired: 1 });
   assert.equal(await w.next(), 'new');
 });
+
+test('an ended order with an unreadable operation state keeps its place beside a stored proposal', async (t) => {
+  const w = await orderWorld(t, { commit: false, options: { wireOperationView: ({ path }) => (path === PROPOSALS ? { state: 'completed' } : {}) } });
+  w.end('finalised');
+  await assert.rejects(w.next(), KEPT);
+  w.restart();
+  assert.deepEqual(w.retired(), []);
+});

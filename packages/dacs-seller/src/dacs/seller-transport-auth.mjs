@@ -345,6 +345,12 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       if (payment?.state === 'completed' || delivered(payment)) return true;
       const operationState = target => target.path === PAYMENT ? payment?.state : wireOperationView({ ...target, seller })?.state;
       const known = retainsOrder(jobId) === true;
+      // Without a wire reader the accounting ledger can independently prove completion of every reserved operation.
+      // Require a stored answer for each operation and a known unpaid order. A malformed view is never such proof.
+      if (payment === null && known && [PROPOSAL, PATHS.commitments, PATHS.commitmentSignature].every(path => wireOperationView({ jobId, seller, path }) === null)) {
+        const answers = db.prepare("SELECT MAX(state = 'completed') AS complete FROM kit_reservations WHERE jobId = ? GROUP BY operationId").all(jobId);
+        return answers.length > 0 && answers.every(row => row.complete === 1) && retainsCommitmentWork(jobId) === false && holdsPayment(jobId) === false;
+      }
       // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
       if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
         ${admissions() ? 'AND NOT EXISTS (SELECT 1 FROM peer_context_admissions a WHERE a.job = m.job AND a.effect = m.effect)' : ''} LIMIT 1`, jobId)) return false;
