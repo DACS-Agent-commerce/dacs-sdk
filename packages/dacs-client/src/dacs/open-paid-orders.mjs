@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
+import { usedByAgreementCreate } from './paid-order-create.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
@@ -51,6 +52,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   // coordinates, so a missing transfer cannot hide an order.
   function scan({ id = '', accountId, terms }) {
     const { buyer, seller, listing } = readStore(() => orderTerms(terms));
+    const hasWallet = `CASE WHEN json_valid(o.terms) THEN
+      json_type(o.terms, '$.buyer.wallet') = 'text' AND json_extract(o.terms, '$.buyer.wallet') != '' END`;
     return readStore(() => db.prepare(`SELECT o.id, o.terms, o.status, json_extract(o.state, '$.protocol.stage') AS stage,
         json_extract(w.observation, '$.txStatus') AS failed, json_extract(w.observation, '$.txHash') AS observedHash,
         w.kind AS transfer, w.network, w.from_address AS sender, w.nonce_fence AS fence, w.expected_nonce AS expected,
@@ -58,10 +61,14 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       FROM operations o LEFT JOIN write_coordinates w ON w.operation_id = o.id
       WHERE o.kind = 'purchase' AND o.id != ? AND o.status IN
         ('settled_verified','payment_mismatch','payment_handoff','broadcast_reported','payment_uncertain','cancelled')
-        AND (o.account_id = ? OR json_extract(o.terms, '$.buyer.wallet') = ?)
-        AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
-        AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
-      ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId));
+        AND CASE WHEN ${hasWallet} THEN
+          (o.account_id = ? OR json_extract(o.terms, '$.buyer.wallet') = ?)
+          AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
+          AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
+        ELSE o.account_id = ? OR w.from_address IS NULL OR w.kind != 'dem-transfer'
+          OR length(w.from_address) != 66 OR substr(w.from_address, 1, 2) != '0x'
+          OR substr(w.from_address, 3) GLOB '*[^0-9a-f]*' OR w.from_address = ? END
+      ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId, accountId, buyer.wallet));
   }
 
   // A verified payment by this wallet at this number can also be recorded
@@ -86,7 +93,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       });
       if (terms.protocol && serviceVerified(row.stage)) continue;
       if (row.status === 'cancelled') {
-        if (readStore(() => !couldLand(row, ops.history(row.id)) || settledElsewhere(row, terms))) continue;
+        if (readStore(() => !couldLand(row, ops.history(row.id)) || settledElsewhere(row, terms)
+          || usedByAgreementCreate(db, ops, row, terms))) continue;
         if (sameNumber(operation, terms, row, nonce)) atNumber++;
       }
       if (unresolved.has(row.status) && terms.buyer.wallet === operation.terms.buyer.wallet) blocking ??= row;

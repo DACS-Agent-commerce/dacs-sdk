@@ -577,3 +577,75 @@ test('review saves expiry for an elapsed purchase without a native Agreement', a
   assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
   assert.equal(w.ops.history(id).at(-1).type, 'expired');
 });
+
+test('only an unrelated account with a separate recorded sender can have unreadable terms outside the review', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-corrupt', 'settled_verified', { accountId: 'TEST-other', wallet: other });
+  const held = previous(w, 'TEST-held', 'payment_handoff', { accountId: 'TEST-other', wallet: other });
+  w.db.prepare("UPDATE operations SET terms = '{' WHERE id IN (?, ?)").run(old, held);
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  w.db.prepare('UPDATE write_coordinates SET from_address = ? WHERE operation_id = ?').run(wallet, old);
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(old);
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  w.db.prepare('UPDATE operations SET account_id = ? WHERE id = ?').run(accountId, held);
+  w.db.prepare("UPDATE operations SET status = 'expired' WHERE id = ?").run(old);
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+});
+
+test('a verified payment for another Listing at the same wallet number accounts for a cancelled transfer', async t => {
+  const w = world(t, true), old = cancelled(w);
+  const key = 'TEST-elsewhere', operationId = previous(w, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
+  const record = { operationId, from: wallet, network: domain.network, nonce: 7, txHash: hashOf(key) };
+  w.coordinates.recordWalletNonceConsumption({ ...record, nonce: 8 });
+  w.coordinates.recordWalletNonceConsumption({ ...record, txHash });
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [old]);
+  w.coordinates.recordWalletNonceConsumption(record);
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  assert.equal(w.get(old).status, 'cancelled');
+});
+
+test('a missing Listing version leaves the order unreadable', async t => {
+  const w = world(t, false), old = previous(w, 'TEST-version');
+  w.db.prepare("UPDATE operations SET terms = json_remove(terms, '$.listing.version') WHERE id = ?").run(old);
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+test('a cancellation with no transfer or creation record still appears for review', async t => {
+  const w = world(t, false), old = previous(w, 'TEST-incomplete', 'approved', { coordinates: false });
+  w.ops.transition(old, 'approved', 'cancelled');
+  w.db.prepare("DELETE FROM operation_events WHERE operation_id = ? AND type = 'created'").run(old);
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [old]);
+});
+
+test('only matching native payment coordinates and chain terms allow the same number at handoff', async t => {
+  const w = world(t, false), old = cancelled(w);
+  const { operation: { id } } = await w.prepare();
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  const terms = w.get(old).terms;
+  for (const [field, value] of [
+    ['domain.chainIdentity', txHash], ['domain.mode', 'simulated-fixture'], ['network', 'TEST-other'],
+    ['rail', 'TEST-other'], ['protocol.nativePayment', 'TEST-other'], ['buyer.wallet', other],
+  ]) {
+    w.db.prepare('UPDATE operations SET terms = json_set(?, ?, ?) WHERE id = ?').run(JSON.stringify(terms), '$.' + field, value, old);
+    await warning(w.handoff(id), [old]);
+    assert.equal(w.coordinates.get(id), null);
+  }
+  w.db.prepare('UPDATE operations SET terms = ? WHERE id = ?').run(JSON.stringify(terms), old);
+  w.db.prepare("UPDATE write_coordinates SET kind = 'TEST-other' WHERE operation_id = ?").run(old);
+  await warning(w.handoff(id), [old]);
+  w.db.prepare("UPDATE write_coordinates SET kind = 'dem-transfer' WHERE operation_id = ?").run(old);
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+});
+
+test('a mixed list includes the same-number cancellation in the handoff refusal', async t => {
+  const w = world(t, false), old = cancelled(w);
+  const { operation: { id } } = await w.prepare();
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  const paid = previous(w, 'TEST-other-payment', 'settled_verified', { wallet: other });
+  await warning(w.handoff(id), [old, paid]);
+  assert.equal(w.coordinates.get(id), null);
+});

@@ -364,8 +364,11 @@ async function build(options = {}) {
         stopped = null;
       },
       async reviewOrder(earlierId) {
+        const signatures = events.signatures.length;
         await assert.rejects(api.driveCompletedPublicPurchase(world.inputs), error => {
           assert.equal(error.code, 'open_paid_order');
+          assert.equal(error.details.operationId, world.operation().id);
+          assert.equal(events.signatures.length, signatures);
           assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlierId]);
           return true;
         });

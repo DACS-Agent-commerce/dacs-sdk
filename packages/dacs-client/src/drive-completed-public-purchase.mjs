@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from './client-errors.mjs';
@@ -81,7 +82,7 @@ async function start(input) {
   checkListing(input);
   const { listing: { listingId, version, seller }, accountId, purchaseService: service } = input;
   const idempotencyKey = sha256Hex(canonicalize(['dacs-completed-public-purchase/v1', accountId, address, listingId, version, seller]));
-  const { operation } = await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
+  const { operation, openPaidOrders } = await service.prepare({ accountId, listingId, version, seller, idempotencyKey,
     walletAddress: address, protocol: OFFLINE_AGREEMENT_MODE });
   checkTerms(input, operation, address);
   const auth = { operationId: operation.id, token: input.handoffTokenFor(operation.id) };
@@ -89,6 +90,11 @@ async function start(input) {
   checkTerms(input, current, address);
   if (current.id !== operation.id || canonicalize(current.terms) !== canonicalize(operation.terms)) {
     refuse('invalid_state', 'the authenticated purchase differs from the prepared purchase');
+  }
+  const signing = current.status === 'awaiting_approval'
+    || (current.status === 'agreement_pending' && current.state.protocol.stage !== 'agreement-anchored');
+  if (signing && openPaidOrders?.length && !isDeepStrictEqual(openPaidOrders, current.state.acknowledgedPaidOrders)) {
+    throw new OperationError('open_paid_order', `Review the open orders before signing purchase ${current.id}.`, { operationId: current.id, openPaidOrders });
   }
   return { input, service, address, auth, current };
 }

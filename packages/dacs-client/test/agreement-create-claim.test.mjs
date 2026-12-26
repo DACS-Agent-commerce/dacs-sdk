@@ -6,6 +6,7 @@ import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
+const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
 const { createAgreementCreateClaim } = await import('../src/dacs/agreement-create-claim.mjs');
 const { createPathOf, DemosSr2BridgeError, registerCreatePath } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { approvalWindowElapsed } = await import('../src/host/purchase-ops.mjs');
@@ -732,3 +733,42 @@ for (const read of ['matching', 'different', 'unreadable']) {
     assert.deepEqual(spent(w), before);
   });
 }
+
+test('an Agreement CREATE accounts for a cancelled payment number only with the matching retained readback', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase(), fence = w.node.nonce;
+  const old = pendingPayment(w, fence);
+  w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
+  const request = { operationId: id, token: w.ops.handoffTokenFor(id), operationIds: [old] };
+  await w.service.acknowledgePaidOrders(request);
+  await w.submit(id);
+  w.reopen();
+  const saved = w.row(id).state.protocol, receipt = saved.agreement.anchorReceipt;
+  assert.equal(receipt.nonce, String(fence + 1));
+  const review = () => w.service.acknowledgePaidOrders(request);
+  await assert.rejects(review(), error => {
+    assert.equal(error.code, 'open_paid_order');
+    assert.deepEqual(error.details.openPaidOrders, []);
+    return true;
+  });
+  const before = spent(w);
+  for (const change of [{ nonce: String(fence + 2) }, { writer: w.seller.claim }, { state: 'pending' }, { evidence: null }]) {
+    const protocol = { ...saved, agreement: { ...saved.agreement, anchorReceipt: { ...receipt, ...change } } };
+    w.ops.transition(id, 'agreement_pending', 'agreement_pending', { state: { protocol } });
+    assert.equal((await review()).operation.state.acknowledgedPaidOrders[0].operationId, old);
+  }
+  assert.equal(w.row(old).status, 'cancelled');
+  assert.deepEqual(spent(w), before);
+});
+
+test('the native offer and guard name the unresolved order before issuing a guard', async t => {
+  const w = agreementCreateWorld(t), id = w.purchase();
+  await w.submit(id);
+  const pending = pendingPayment(w), before = spent(w);
+  await refusesOrders(w.reachGuard(id), pending, 'unresolved_payment');
+  assert.equal(w.row(id).status, 'approved');
+  w.ops.transition(id, 'approved', 'payment_handoff');
+  const key = walletLane({ network: w.row(id).terms.network, chainIdentity: w.row(id).terms.domain.chainIdentity, address: w.buyer.address });
+  await refusesOrders(w.protocol.readNativePaymentLane(w.row(id), key), pending, 'unresolved_payment');
+  assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);
+  assert.deepEqual(spent(w), before);
+});

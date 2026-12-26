@@ -145,8 +145,13 @@ export { PURCHASE_CREATE_CHECKPOINTS } from './dacs/purchase-completion.mjs';
  * Each entry has operationId, listingId, version, payment ('paid', 'unknown' or 'mismatch'), paidAt and txHash (null if unavailable).
  * An unreadable order list rejects open_paid_order_unknown before creation. Review the list and separately call
  * acknowledgePaidOrders({operationId,token,operationIds}) with every listed ID to save that list and resolve {operation}.
- * Agreement and payment signatures require a matching acknowledgement for a nonempty list or reject open_paid_order
- * with details.openPaidOrders. An unresolved payment from the same wallet still blocks with unresolved_payment.
+ * Before handoff, a nonempty list must match the saved review. In payment_handoff, until the one-time wallet guard
+ * is issued, the buyer can review again. The guard accepts a shorter list if each remaining entry is unchanged.
+ * A new or changed entry requires review. open_paid_order includes details.openPaidOrders. The completed purchase
+ * driver names details.operationId for review before requesting the first signature.
+ * At handoff and guard issuance, a list consisting solely of cancelled native transfers for this wallet at the
+ * payment's exact number on the same chain needs no review. A mixed list includes those entries too.
+ * An unresolved payment from the same wallet still blocks with unresolved_payment.
  * settleRetainedAgreement({accountId,operationId,signal}) saves the proven Agreement or its receipt and resolves {operation,verification}
  * with outcome verified or chain_unavailable. It never signs, sends, asks the seller or opens a wallet. A saved receipt needs no chain read.
  * retireUnsentAgreementPlan({accountId,operationId}) resolves {retired:true} for an ended purchase with a proven unsent Agreement plan and rejects on incomplete evidence.

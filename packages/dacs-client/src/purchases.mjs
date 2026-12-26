@@ -320,10 +320,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     AND status IN (${[...ACTIONABLE].map((status) => `'${status}'`).join(', ')})
     AND NOT (status IN ('awaiting_approval', 'agreement_pending') AND expires_at <= ?)`;
   const unpaidAccount = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND account_id = ?`);
-  const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND json_extract(terms, '$.buyer.wallet') = ?`);
+  const unpaidWallet = db.prepare(`SELECT count(*) AS n FROM operations WHERE ${openPurchases} AND CASE WHEN status = 'payment_handoff' AND NOT json_valid(terms) THEN (SELECT from_address FROM write_coordinates WHERE operation_id = operations.id) ELSE json_extract(terms, '$.buyer.wallet') END = ?`);
   // A purchase handed to this wallet whose saved coordinates are gone. Over a host that closes payments it stays held.
   const withoutCoordinates = db.prepare(`SELECT id AS operationId, status FROM operations WHERE kind = 'purchase' AND status IN ('payment_handoff', 'payment_uncertain')
-    AND id != ? AND json_extract(terms, '$.buyer.wallet') = ? AND id NOT IN (SELECT operation_id FROM write_coordinates)`);
+    AND id != ? AND CASE WHEN id NOT IN (SELECT operation_id FROM write_coordinates) THEN json_extract(terms, '$.buyer.wallet') END = ?`);
   // Whether another operation of this store names the transaction, as its reported hash or in any of its events, and may own it: its saved
   // coordinates are gone, or they are those of the same transfer. One that saved another transfer named it by mistake.
   const namedElsewhere = db.prepare(`WITH named (id) AS (SELECT operation_id FROM write_coordinates WHERE reported_tx_hash = @hash
