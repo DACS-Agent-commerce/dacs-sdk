@@ -334,7 +334,7 @@ function mismatch(field) {
   };
 }
 
-test('the purchase start accepts only the network, profile and seller signature it can check', async () => {
+test('the purchase start accepts only the network, profile and seller signature it can check', async t => {
   const names = ['network', 'domain.network', 'protocol.transportBinding.network'];
   const chains = ['domain.chainIdentity', 'protocol.transportBinding.chainIdentity'];
   for (const paths of [names, chains, ...[...names, ...chains, 'rail', 'domain.rail'].map(key => [key])]) {
@@ -351,8 +351,12 @@ test('the purchase start accepts only the network, profile and seller signature 
     await assert.rejects(buildIntent(startFor(listing, set(termsFor(), path, marker))), mismatch('profile'));
   }
   const forged = set(structuredClone(listing), 'pricing.price.amount', '35');
-  for (const input of [startFor(forged), startFor(kit.data, termsFor()), startFor(listing, set(termsFor(), 'listing.contentHash', '0'.repeat(64))),
-    { ...startFor(), verify: undefined }]) await assert.rejects(buildIntent(input), mismatch('listing'));
+  for (const input of [startFor(forged), startFor(kit.data, termsFor()), startFor(listing, set(termsFor(), 'listing.contentHash', '0'.repeat(64)))]) {
+    await assert.rejects(buildIntent(input), mismatch('listing'));
+  }
+  const decode = t.mock.method(globalThis, 'atob');
+  await assert.rejects(buildIntent({ ...startFor(), verify: undefined }), mismatch('listing'));
+  assert.equal(decode.mock.callCount(), 0);
   assert.ok((await buildIntent(startFor())).draft);
 });
 
