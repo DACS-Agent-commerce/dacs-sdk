@@ -181,3 +181,10 @@ test('a purchase whose order record is missing and that never had a completed st
     assert.equal(read({ states, retainsOrder: false, deadline: null, clock }), 'aborted-by-self', `${Object.entries(states)}`);
   }
 });
+
+test('a pending commitment signature keeps a known order open past its deadline', () => {
+  const states = { [proposals]: 'completed', [commitmentSignature]: 'pending' };
+  assert.equal(read({ states, clock: LONG_AFTER }), null);
+  states[commitmentSignature] = 'ended';
+  assert.equal(read({ states, clock: LONG_AFTER }), 'aborted-by-self');
+});

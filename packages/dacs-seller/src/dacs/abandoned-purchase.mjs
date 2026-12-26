@@ -16,7 +16,8 @@ const { proposals, commitments, commitmentSignature, payments } = DACS_SELLER_HT
 const NO_ANSWER = new Set(['none', 'ended']);
 
 /** Whether an attempt on a route a later retry could still finish is open. */
-const hasOpenAttempt = (operationState, jobId) => [proposals, commitments, payments].some((path) => operationState({ jobId, path }) === 'pending');
+const purchaseRoutes = [proposals, commitments, commitmentSignature, payments];
+const hasOpenAttempt = (operationState, jobId) => purchaseRoutes.some((path) => operationState({ jobId, path }) === 'pending');
 
 /**
  * Whether complete records prove that nothing was paid for the job and that nothing can still be: no attempt is open, and both
@@ -26,7 +27,7 @@ const hasOpenAttempt = (operationState, jobId) => [proposals, commitments, payme
  */
 export function provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder }) {
   if (hasOpenAttempt(operationState, jobId) || retainsCommitmentWork(jobId) !== false || holdsPayment(jobId) !== false) return false;
-  return retainsOrder(jobId) === true || [proposals, commitments, commitmentSignature, payments].every((path) => NO_ANSWER.has(operationState({ jobId, path })));
+  return retainsOrder(jobId) === true || purchaseRoutes.every((path) => NO_ANSWER.has(operationState({ jobId, path })));
 }
 
 /**
