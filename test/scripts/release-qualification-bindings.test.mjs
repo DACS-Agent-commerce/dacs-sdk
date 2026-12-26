@@ -591,9 +591,9 @@ for (const type of [install, unreadable]) {
 
 for (const [problem, evidence] of [["object", {}], ["null item", [null]]]) {
   test(`earlier evidence must be a list of objects (${problem})`, async () => {
-    const { stage, refuse } = await history("pay", "pass");
+    const { stage, refuse } = await history("wait", "finish");
     stage(0, "waiting", previous => { previous.evidence = evidence; });
-    await refuse(runId(0) + ".*evidence");
+    await refuse("runs/" + runId(0) + " evidence\\) does not match");
   });
 }
 
