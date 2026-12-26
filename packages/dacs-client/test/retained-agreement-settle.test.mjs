@@ -335,7 +335,7 @@ test('the source intent and lane are checked under the native wallet lock', asyn
   w.source.journal.get = async (key) => {
     if (key.startsWith('devnet/native-')) {
       const locks = w.journal.inspectLocks();
-      reads.push([key, locks.find(lock => lock.key.startsWith('devnet/native-wallet/'))?.key]);
+      reads.push([key, locks.find(lock => lock.key.startsWith('devnet/native-wallet/') && lock.holder === 'this-process')?.key]);
     }
     return get(key);
   };
@@ -386,9 +386,9 @@ test('a missing claim or signed history proves nothing', async (t) => {
 
 test('the service deadline bounds the anchor proof', async (t) => {
   const w = await stoppedAt(t), before = await saved(w), calls = effects(w);
-  const { createPurchaseService } = await import('../src/index.mjs');
+  const { createPurchaseService } = await import('../src/purchases.mjs');
   const chain = { ...w.options.chain, networkIdentity: () => new Promise(() => {}) };
-  const service = createPurchaseService({ ...w.options, chain, chainReadTimeoutMs: 100, admission: { binding: {}, currentLocal: () => ({}) } });
+  const service = createPurchaseService({ ...w.options, chain, chainReadTimeoutMs: 100 });
   assert.equal((await service.settleRetainedAgreement(request(w))).verification.outcome, 'chain_unavailable');
   assert.deepEqual(await saved(w), before);
   assert.deepEqual(effects(w), calls);
