@@ -189,11 +189,25 @@ function assertUndecided(request) {
   assert.deepEqual([request.status, answerOf(request).error, request.envelope], [503, 'operation_uncertain', undefined]);
 }
 
-function assertWaiting({ operation, protocol, next }) {
+function assertWaiting({ operation, protocol, next }, { closed = false } = {}) {
   assert.equal(operation.status, 'agreement_pending');
+  const { sessionBegin, planned, sessionCommandCapability } = operation.state.protocol;
+  const { originalDeadline, currentDeadline } = sessionBegin.approvalSnapshot;
+  const end = Math.min(Date.parse(operation.expiresAt), originalDeadline, currentDeadline,
+    sessionBegin.scope.expiresAt, planned.draft.terms.deadline, sessionCommandCapability.expiresAt);
+  const until = new Date(end).toISOString();
   for (const text of [next, protocol.next]) {
     assert.match(text, /\bwait(?:ing)?\b/i);
-    assert.ok(text.includes(operation.expiresAt), 'the wait names the approval deadline');
+    assert.ok(text.includes(until), 'the wait names the earliest proposal deadline');
+    if (closed) {
+      assert.match(text, /can no longer ask the seller for this order/i);
+      assert.match(text, /cancel the order.*end automatically/i);
+      assert.ok(text.includes(`when approval expires at ${operation.expiresAt}`), 'the order ends at the approval deadline');
+      assert.doesNotMatch(text, /ask again|ended unpaid/i);
+    } else {
+      assert.ok(text.includes(`ask again until ${until}`));
+    }
+    assert.match(text, /no payment was signed or sent/i);
     assert.match(text, /\b(?:nothing|no|not|neither)\b.*\bsigned\b/i);
     assert.match(text, /\b(?:nothing|no|not|nor)\b.*\bpaid\b/i);
     assert.doesNotMatch(text, /refus/i);
@@ -554,7 +568,7 @@ for (const commitOnSignature of MODES) {
         assert.deepEqual(await world.ready(), DRAINING);
         await t.test('the buyer sees the wait and its deadline', () => {
           assertWaiting(waiting);
-          assertWaiting(last);
+          assertWaiting(last, { closed: true });
         });
         world.advance(1);
         assert.deepEqual([purchaseStatus(world, a.purchase).operation.status, purchaseStatus(world, b).operation.status], ['expired', 'expired']);
