@@ -5,6 +5,7 @@ import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmis
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
 const RESUMABLE = new Set(['prepared', 'withheld']); // A CREATE in these dispositions provably never reached a broadcast.
+const WAIT_INTERRUPTED = new Set(['wallet_broadcast_timeout', 'wallet_journal_busy', 'SQLITE_BUSY', 'SQLITE_LOCKED', 'operator_closing']); // Lock wait, busy commit or stop before `sending`: leave `prepared`.
 const PAYMENT_MODES = new Set(['direct', 'delegated']);
 const markerText = (jobId, hash, disposition) => JSON.stringify({ jobId, hash, disposition });
 const sameScope = (a, b) => a !== null && b !== null && a.operationId === b.operationId && a.lane === b.lane && a.hash === b.hash;
@@ -116,7 +117,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
         try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
         catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
         try { return await sendNow({ approval, authorize, jobId: input.jobId }); } finally { await approval.release(); }
-      } catch (error) { if (marker && !sending) await withhold(input.logicalAddress, marker, error); throw error; }
+      } catch (error) { if (marker && !sending && !WAIT_INTERRUPTED.has(error?.code)) await withhold(input.logicalAddress, marker, error); throw error; }
     }
     return sendSigned;
   }
