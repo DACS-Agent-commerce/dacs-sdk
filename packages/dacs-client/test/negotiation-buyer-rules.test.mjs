@@ -691,6 +691,7 @@ test('answerSeller and checkBuyerAnswer never read the clock or Math.random and 
     assert.ok(BUYER_SENTENCES[key].length > 0, `empty sentence for ${key}`);
   }
   assert.doesNotMatch(BUYER_SENTENCES.buyer_ask_input, /\[[0-9]/);
+  assert.equal(BUYER_SENTENCES.decline, 'Declined for [item] under your rules.');
   assert.equal(REJECT_REASONS.some((reason) => /limit|ceiling|top|above|below/i.test(reason)), false);
 });
 

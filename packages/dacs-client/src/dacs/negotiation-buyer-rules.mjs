@@ -45,7 +45,7 @@ export const BUYER_SENTENCES = Object.freeze({
   offer: 'Offered [8] DEM for [item] under your rules.',
   accept: 'Accepted [9] DEM for [item], within your limit. Nothing is paid yet.',
   counter: 'Countered at [9] DEM for [item] under your rules.',
-  decline: 'Declined for [item] under your rules. Nothing was bought or paid.',
+  decline: 'Declined for [item] under your rules.',
   buyer_ask_input: "An answer for [item] couldn't be judged by your rules. Please look at it.",
   buyer_ask_mode: 'This negotiation for [item] is waiting for your answer.',
   buyer_ask_limits: "Your limits for [item] are missing or don't fit the Listing. Please look at it.",
