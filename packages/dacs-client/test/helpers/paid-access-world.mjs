@@ -11,6 +11,7 @@ import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/
 
 const { delegatedBuyerWorld } = await import('./delegated-buyer-world.mjs');
 const { effectsOf, observationHold, ONE_OF_EACH, plannedPaidPurchase, protocolOf } = await import('./paid-receipt-steps.mjs');
+const { REASK_GAP_MS } = await import('../../src/dacs/delegated-commands.mjs');
 const { protocolView } = await import('../../src/dacs/protocol-purchases.mjs');
 const { transportPath } = await import('../../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 
@@ -122,10 +123,14 @@ export async function askToEnd(b, text) {
     await pause();
   }
 }
-/** The buyer's own recheck of `p`, again while the seller answers that the payment is in progress. */
+/**
+ * The buyer's own recheck of `p`, again while the seller answers that the payment is in progress, and again after the gap when the lookup
+ * of a late payment left its report to the next recheck.
+ */
 export async function recheck(b, p) {
   for (;;) {
     await p.call('protocolRecheck');
+    if (protocolOf(b, p).paymentProgress?.lateAfterLookup) { b.advanceBoth(REASK_GAP_MS); continue; }
     if (protocolOf(b, p).attempts.at(-1).reason !== IN_PROGRESS.reason) return;
     await pause();
   }

@@ -11,6 +11,7 @@ const { answerOf, APPROVAL_MINUTES, ask, askToEnd, assertHeldText, assertLateDel
 const { assertReceiptHeld, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
 const { described } = await import('./helpers/paid-order-steps.mjs');
 const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
+const { REASK_GAP_MS } = await import('../src/dacs/delegated-commands.mjs');
 const { OFFLINE_AGREEMENT_MODE, PAYMENT_START_MIN_LEFT_MS } = await import('../src/dacs/protocol-purchases.mjs');
 const { SELLER_REQUEST_POLICY } = await import('../src/dacs/seller-http.mjs');
 const { requestHashOf } = await import('../src/client-errors.mjs');
@@ -52,14 +53,25 @@ for (const [at, restart, ownReader] of [[11, 'with no restart', false], [11, 'af
 }
 
 for (const at of [11, 15, 20]) {
-  test(`one recheck at minute ${at} looks up the payment and reports it once`, async (t) => {
+  test(`one recheck at minute ${at} looks up the payment, and reports once at the next recheck after the gap`, async (t) => {
     const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w;
     const before = paymentHeaders(b).length, report = savedReport(b);
+    const lookups = () => paymentHeaders(b).slice(before).map((headers) => headers['x-dacs-replay-only']);
     w.minute(at);
     await p.call('protocolRecheck');
-    assert.deepEqual(paymentHeaders(b).slice(before).map((headers) => headers['x-dacs-replay-only']), ['1', undefined]);
+    assert.deepEqual([lookups(), protocolOf(b, p).paymentProgress?.lateAfterLookup], [['1'], true]);
+    b.advanceBoth(REASK_GAP_MS - 1);
+    await p.call('protocolRecheck');
+    assert.deepEqual(lookups(), ['1']);
+    b.advanceBoth(1);
+    await p.call('protocolRecheck');
+    assert.deepEqual(lookups(), ['1', undefined]);
     assert.equal(savedReport(b), report);
+    // The seller's work can outlast the wait of that one report, which is real time; the buyer then only looks it up.
+    if (protocolOf(b, p).attempts.at(-1).reason === IN_PROGRESS.reason) await recheck(b, p);
     assertReceiptHeld(b, p);
+    await p.call('protocolRecheck');
+    assert.equal(lookups().filter((mark) => mark !== '1').length, 1);
   });
 }
 
