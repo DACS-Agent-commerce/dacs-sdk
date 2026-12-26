@@ -259,8 +259,6 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
     ['no answer', message => message === 'getLastBlockNumber' ? Promise.reject(new Error('TEST no reply')) : undefined],
     ['behind', message => message === 'getLastBlockNumber' ? response(MARK - 1) : undefined],
     ['unknown build', message => message === 'getNetworkInfo' ? response({ forks: { referenceBlockRoom20: {} } }) : undefined],
-    ['mark changed', (message, data) => message === 'getBlockByNumber' && data.blockNumber === MARK
-      ? response({ number: MARK, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: deadline, ordered_transactions: [] } }) : undefined],
     ['gap', (message, data) => message === 'getBlockByNumber' && data.blockNumber === MARK + 9 ? response(null) : undefined],
     ['no status', (message, data) => message === 'getTransactionStatus' && data.hash === commitment ? response({ state: 'unknown' }) : undefined],
     ['pending result', (message, data) => message === 'getTransactionStatus' && data.hash === commitment
@@ -294,6 +292,39 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
   assert.match(lines.at(-1), /transactions: 0\n$/);
   assert.deepEqual(r.effects(), before);
 });
+
+for (const [label, fault] of [
+  ['block', deadline => (message, data) => message === 'getBlockByNumber' && data.blockNumber === MARK
+    ? response({ number: MARK, status: 'confirmed', hash: 'a'.repeat(64), content: { timestamp: deadline, ordered_transactions: [] } }) : undefined],
+  ['node build', () => message => message === 'getNetworkInfo' ? response({ forks: { referenceBlockRoom10: { activated: false } } }) : undefined],
+]) {
+  test(`an unpaid mark whose ${label} no longer matches is taken again and proven over a whole new window`, async t => {
+    const f = await shop(t), { r } = f, job = resumeJob(203);
+    const deadline = await f.begin(job);
+    f.reads();
+    let time = performance.now();
+    t.mock.method(performance, 'now', () => time);
+    f.override = fault(deadline);
+    await f.mark(job);
+    f.override = () => undefined;
+    const sweepAt = async head => {
+      r.node.head = head;
+      time += 900_000;
+      await f.sweep();
+      return f.proof(job);
+    };
+    const again = await sweepAt(MARK + 16);
+    assert.equal(again.closingBlock.number, MARK + 16);
+    assert.equal(again.digest, undefined);
+    assert.deepEqual(await sweepAt(MARK + 31), again);
+    f.advanceTo(f.admitted(job) + HOUR);
+    await f.refresh();
+    assert.equal(f.places(), 1);
+    assert.ok((await sweepAt(MARK + 32)).digest);
+    await f.refresh();
+    assert.equal(f.places(), 0);
+  });
+}
 
 for (const [label, offset, payment, missing = false] of [
   ['another recipient just after the sampled head', 1, false],

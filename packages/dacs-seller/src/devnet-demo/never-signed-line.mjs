@@ -391,16 +391,20 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
   const build = await reads.onKnownBuild(connection);
   const number = closingBlock?.number ?? head;
   if (!Number.isSafeInteger(number) || number < tx.blockNumber || head < number) return {};
-  const mark = await closingBlockAt(reads, number, { deadline });
+  // A mark whose block changed or whose node has another build can never match again. A new one is taken at the head;
+  // its later account number covers everything the old one did, and the whole window starts again.
+  const block = closingBlock && await closingBlockAt(reads, number, { deadline: 0 });
+  const stale = block && (closingBlock.hash !== block.hash || closingBlock.time !== block.time || closingBlock.build !== build);
+  const mark = block && !stale ? block : await closingBlockAt(reads, head, { deadline });
   const last = await reads.accountNumber();
-  if (!closingBlock) {
+  if (closingBlock && last < closingBlock.account) return {};
+  if (!closingBlock || stale) {
     if (await reads.accountNumber() !== last || await reads.head() < head) return {};
     await bound();
     await save({ ...mark, account: last, build });
     return {};
   }
-  if (closingBlock.hash !== mark.hash || closingBlock.time !== mark.time || closingBlock.build !== build
-    || last < closingBlock.account || !Number.isSafeInteger(last + 1) || head < number + PROOF_BLOCKS) return {};
+  if (!Number.isSafeInteger(last + 1) || head < number + PROOF_BLOCKS) return {};
 
   // Use the same hashless proof as a sign line. Its next number must be unused.
   const call = async (message, data, cancel) => {
