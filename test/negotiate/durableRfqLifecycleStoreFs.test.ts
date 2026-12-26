@@ -488,6 +488,49 @@ describe("keyed durable RFQ filesystem store", () => {
     60_000,
   );
 
+  // A refusal counts as rejected only when the transport itself answered; an error or a timeout stays indeterminate.
+  test.each([
+    ["error", () => { throw new Error("transport unavailable"); }],
+    ["timeout", async () => { throw Object.assign(new Error("transport timed out"), { name: "TimeoutError" }); }],
+  ] as const)(
+    "keeps a transport %s indeterminate instead of rejected",
+    async (_kind, failPublish) => {
+      const parent = await root();
+      const dir = join(parent, `transport-${_kind}-indeterminate`);
+      const integrityKey = randomBytes(32);
+      const publish = vi.fn(async () => failPublish());
+      const store = await createFsDurableRfqLifecycleStore<NegotiationSignature>({
+        dir,
+        role: "buyer",
+        integrityKey,
+      });
+      const client = createDurableRfqLifecycleClient(
+        clientOptions(store, {
+          publish,
+          async reconcile() {
+            return { disposition: "absent" };
+          },
+        }),
+      );
+      await expect(client.open(openInput())).resolves.toMatchObject({ status: "ready" });
+
+      const answer = await client.sendOffer(JOB_ID, {
+        rfqProposalVersion: "1",
+        price: { amount: "9", currency: "DEM" },
+      });
+      expect(answer).toMatchObject({ status: "indeterminate" });
+      expect(publish).toHaveBeenCalledTimes(1);
+
+      const loaded = await store.load("buyer", JOB_ID);
+      expect(loaded.status).toBe("ok");
+      if (loaded.status !== "ok") return;
+      expect(loaded.record.failure).toBeUndefined();
+      expect(loaded.record.outbox).toHaveLength(1);
+      expect(loaded.record.outbox[0]).toMatchObject({ state: "indeterminate", attempts: 1 });
+    },
+    60_000,
+  );
+
   test("recovers the exact pending packet through a new store and client instance", async () => {
     const parent = await root();
     const dir = join(parent, "buyer-rfq");
