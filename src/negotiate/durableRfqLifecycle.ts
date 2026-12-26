@@ -2288,20 +2288,30 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     if (role === "seller" && !["open", "accepted"].includes(record.session.status)) {
       return refusedAfterEnd(record);
     }
-    if (role !== "seller" || record.session.status !== "accepted") {
+    if (role !== "seller") {
       return { status: "rejected", reason: "agreement proposal is not expected", record };
     }
     const saved = record.agreementProposal;
     if (saved !== undefined && saved.packet.packetId !== packet.packetId) {
       return refused("negotiation.talk_accepted", "rejected", { record });
     }
-    if (unconfirmed(record).stop !== undefined) {
+    const { answer, stop } = unconfirmed(record);
+    if (stop !== undefined) {
       return refused("negotiation.turn_not_yours", "rejected", { record });
+    }
+    let accepted: Partial<ReturnType<typeof confirmation<TSignature>>> = {};
+    if (record.session.status === "open") {
+      // Only a proposal that names our unconfirmed accept shows that the accept arrived.
+      if (answer?.message.type !== "accept" ||
+          packet.plan.draft.derivedFromChannel?.lastMessageHash !== answer.messageHash) {
+        return { status: "indeterminate", reason: "the proposal names no accept that is known here", record };
+      }
+      accepted = confirmation(record, answer, receivedAt);
     }
     const arrivedAt = saved?.arrivedAt ?? receivedAt;
     let expectedPlan: Readonly<FixedPriceAgreementSigningPlan>;
     try {
-      expectedPlan = agreementPlan(record, packet.plan.draft.generatedAt, arrivedAt);
+      expectedPlan = agreementPlan({ ...record, ...accepted }, packet.plan.draft.generatedAt, arrivedAt);
       if (canonicalize(expectedPlan) !== canonicalize(packet.plan)) {
         throw new DacsError("buyer substituted the RFQ agreement signing plan");
       }
@@ -2339,7 +2349,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     if (saved === undefined) {
       const kept = await write(
         record,
-        nextRecord(record, receivedAt, { agreementProposal: { packet, arrivedAt } }),
+        nextRecord(record, receivedAt, { ...accepted, agreementProposal: { packet, arrivedAt } }),
       );
       if (kept.status !== "ready") return kept;
       record = kept.record;

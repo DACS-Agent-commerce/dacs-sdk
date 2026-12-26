@@ -261,6 +261,59 @@ describe("the seller's signature on the Agreement", () => {
     expect((await ours.record()).agreement?.finalized).toEqual((await theirs.record()).agreement?.finalized);
   });
 
+  test("comes for a proposal that names the seller's own accept without a receipt", async () => {
+    const { buyer: ours, seller: theirs, fates, offered } = await talk({ seller: { mayCosign: yes } });
+    await offered("9");
+    fates.seller.push("answer lost");
+    await theirs.client.sendAccept(JOB_ID);
+    await ours.deliver();
+    expect(await status(theirs)).toBe("open");
+    expect(await start(ours)).toBe("ready");
+    expect(await answer(theirs.deliver())).toBe("ready");
+    expect(await theirs.record()).toMatchObject({
+      session: { status: "accepted", turnCount: 2 },
+      transcript: [{ sequence: 1 }, { sequence: 2 }],
+      outbox: [{ state: "acknowledged" }, { state: "acknowledged" }],
+    });
+    expect(await answer(ours.deliver())).toBe("ready");
+    const { agreement } = await ours.record();
+    expect(agreement?.finalized?.signatures).toHaveLength(2);
+    expect((await theirs.record()).agreement?.finalized).toEqual(agreement?.finalized);
+    expect([ours, theirs].map((side) => side.signAgreement.mock.calls.length)).toEqual([1, 1]);
+    expect(theirs.signMessage).toHaveBeenCalledTimes(1);
+  });
+
+  test.each<[string, "accept" | "counter" | undefined]>([
+    ["with no message of the seller", undefined],
+    ["with a counter of the seller", "counter"],
+    ["with another accept of the seller", "accept"],
+  ])("waits when the proposal names no accept that is known, %s", async (_case, own) => {
+    const packet = await proposalOf((await agreedTalk()).buyer);
+    const { seller: theirs, fates, offered } = await talk({ seller: { mayCosign: yes } });
+    await offered("9");
+    fates.seller.push("answer lost");
+    if (own === "accept") await theirs.client.sendAccept(JOB_ID);
+    if (own === "counter") await theirs.client.sendCounter(JOB_ID, proposal("10"));
+    const before = await theirs.record();
+    expect(await answer(theirs.client.receive(packet)))
+      .toBe("indeterminate: the proposal names no accept that is known here");
+    expect(await theirs.record()).toEqual(before);
+    expect(theirs.signAgreement).toHaveBeenCalledTimes(0);
+  });
+
+  test("is not given for an accept without a receipt when the buyer's signature is wrong", async () => {
+    const { buyer: ours, seller: theirs, fates, offered } = await talk({ seller: { mayCosign: yes } });
+    await offered("9");
+    fates.seller.push("answer lost");
+    await theirs.client.sendAccept(JOB_ID);
+    await ours.deliver();
+    const before = await theirs.record();
+    const signedByAnother = { ...agreementSigner(buyer), sign: seller.sign };
+    const packet = await agreementPacketOf(await ours.record(), "buyer", signedByAnother, NOW);
+    expect(await answer(theirs.client.receive(packet))).toBe(`rejected: ${NOT_CONFIRMED}`);
+    expect(await theirs.record()).toEqual(before);
+  });
+
   test("is given for one Agreement", async () => {
     const mayCosign = vi.fn(yes);
     const { seller: theirs, sent } = await agreedTalk({ seller: { mayCosign } });

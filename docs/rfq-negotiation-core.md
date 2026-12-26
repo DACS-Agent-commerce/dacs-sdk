@@ -248,7 +248,9 @@ signers and `mayCosign(agreed)`, the seller's own decision to sign at the agreed
 price. For the buyer's Agreement proposal the client goes in this order:
 
 1. It works out the expected Agreement from the seller's own accepted checkpoint
-   and rejects other terms.
+   and rejects other terms. If the seller's accept still waits for its receipt,
+   a proposal that names the hash of this accept confirms it. A proposal that
+   names no accept that the seller's side knows gets `indeterminate`.
 2. It checks the buyer's signature.
 3. It saves the proposal as `agreementProposal`, with `arrivedAt`, the time of its
    first arrival by the seller's clock. A repeat, a restart or a clock that is set

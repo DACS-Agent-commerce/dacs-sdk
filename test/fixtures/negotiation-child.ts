@@ -65,11 +65,12 @@ const client = createDurableRfqLifecycleClient<NegotiationSignature>({
     async publish(packet) {
       appendFileSync(file("sent"), `${JSON.stringify(packet)}\n`);
       step("send");
-      return { disposition: "acknowledged" };
+      return work.silent ? { disposition: "indeterminate", reason: "no answer" } : { disposition: "acknowledged" };
     },
     async reconcile({ packetId }) {
       const arrived = lines("sent").some((line) => (JSON.parse(line) as { packetId: string }).packetId === packetId);
-      return { disposition: arrived ? "acknowledged" : "absent" };
+      if (!arrived) return { disposition: "absent" };
+      return work.silent ? { disposition: "indeterminate", reason: "no answer" } : { disposition: "acknowledged" };
     },
   },
   signChannelMessage({ message, messageHash, signedBytes }) {

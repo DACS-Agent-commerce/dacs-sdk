@@ -18,7 +18,7 @@ import {
 import { agreedTalk, answer, packetOf, start, talk } from "../support/negotiationConnection.js";
 import {
   BUYER_NONCE, JOB_ID, NOTHING_HAPPENED, NOW, SELLER_NONCE,
-  buyer, listing, openInput, seller,
+  buyer, listing, openInput, proposal, seller,
   type MessageFields, type Party,
 } from "../support/negotiationTalk.js";
 
@@ -179,6 +179,26 @@ test("a seller whose signer fails signs once after a restart, whatever step it w
   for (const { kill, answer, signed, sent } of runs) {
     expect(answer, kill).toMatchObject({ status: "accepted", signatures: 2, arrivedAt: NOW });
     expect(signed.map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
+    expect(sent, kill).toHaveLength(2);
+  }
+}, PROCESS_TIMEOUT_MS);
+
+test("a seller without a receipt for its accept signs the proposal that names it, whatever step it is killed after", async () => {
+  const { buyer: ours, seller: theirs, network } = await talk({ offered: input.verifiedListing.listing });
+  await ours.client.sendOffer(JOB_ID, proposal("9"));
+  const offer = network.take(seller.claim);
+  await theirs.client.receive(offer);
+  await theirs.client.sendAccept(JOB_ID);
+  await ours.deliver();
+  expect(await start(ours)).toBe("ready");
+  const moves: ChildMove[] = [{ receive: offer }, { send: "accept", number: 2 }, { receive: network.take(seller.claim) }];
+  const { whole, runs } = await killedAfterEach("unconfirmed", { ...sides.seller, moves, input, now: NOW, silent: true });
+  const end = { status: "accepted", agreed: "9", numbers: [1, 2], signatures: 2, arrivedAt: NOW };
+  expect(whole).toMatchObject(end);
+  expect(runs).toHaveLength(whole.steps.length);
+  for (const { kill, answer, signed, sent } of runs) {
+    expect(answer, kill).toMatchObject(end);
+    expect([...new Set(signed)].map((line) => line.split(" ")[0]), kill).toEqual(["2", "agreement"]);
     expect(sent, kill).toHaveLength(2);
   }
 }, PROCESS_TIMEOUT_MS);

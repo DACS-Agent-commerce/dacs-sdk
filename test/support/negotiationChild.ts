@@ -57,6 +57,8 @@ export interface ChildWork {
   decline?: boolean;
   /** The signer of the Agreement fails. */
   locked?: boolean;
+  /** What this side sends arrives, and no receipt ever comes back. */
+  silent?: boolean;
   /** The process kills itself right after this step; the first step is 1. */
   stopAfter?: number;
 }
