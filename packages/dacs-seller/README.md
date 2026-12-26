@@ -119,14 +119,12 @@ sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller session-key -
 
 6. Fund the printed `address` with testnet DEM. Each write the seller makes
 debits at most 50 DEM, network fee included, and no setting raises that ceiling.
-With `sellerApproval` in `policy` mode the seller approves by default at most
-24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
-hourly amounts. These amounts are not the receipt fee ceilings of step 7.
-The default limits allow up to ten new orders per rolling hour because each start
-holds two writes and 100 DEM and the seller reserves three writes and 150 DEM
-for payment evidence, the Deliverable and delivery evidence on paid orders.
-An hourly limit below six writes, or below
-six times the DEM limit for one write, keeps nothing free.
+In `policy` mode the default rolling hour allows 24 writes and 1,200 DEM
+before payment and another 24 writes and 1,200 DEM after payment, up to
+48 writes and 2,400 DEM combined. The shipped seller admits up to twelve
+starts per rolling hour, five per buyer. Two Vet writes per start can fill
+the before-payment hour and delay commitments. See [Seller approval](#seller-approval)
+for configured limits. Step 7 sets separate receipt fee ceilings.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
 wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
@@ -2245,13 +2243,34 @@ orders stored in the data directory cannot be read; `doctor` names the cause.
 
 ### Seller approval
 
-`init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
-seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
-rolling hour. The default limits allow up to ten new orders per rolling hour because
-reserving three writes and 150 DEM for paid orders leaves 21 writes and 1,050 DEM
-for starts that each require two writes and 100 DEM.
-Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
-approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
+`init` writes `"sellerApproval": null` to `seller.json`. Both null and
+`{ "mode": "policy" }` select the defaults. The policy allows six writes per
+job and up to 50 DEM per write. Across all jobs, each rolling hour allows
+24 writes and 1,200 DEM before payment and another 24 writes and 1,200 DEM
+after payment, up to 48 writes and 2,400 DEM combined.
+
+Setting any of `maxWriteTotalOs`, `maxWritesPerHour` or `maxTotalOsPerHour`
+in policy mode applies both of the following rules to new work before
+payment, including context holds. Omitted limits use their default values.
+
+- If the hourly write limit is at least six, subtract three writes.
+- If the hourly amount is at least six times the per-write cap, subtract
+  three times that cap.
+
+Each smaller limit applies in full. A Vet replacing a held slot counts once
+at its actual debit against the full before-payment limits. Paid writes use
+the full limits in their own rolling hour. For example, setting only
+`maxWritesPerHour` to 24 allows 21 writes and 1,050 DEM before payment and
+24 writes and 1,200 DEM after payment.
+
+The shipped seller allows up to twelve starts per rolling hour, five per
+buyer, and checks each Vet without reserving writes. Hosts using
+[context holds](ADMISSION.md) reserve two writes per start at the fee cap.
+Only when `maxWritesPerHour` is omitted do these holds also have a ten-job
+limit.
+
+Set `{ "mode": "manual" }` to approve every write by hand.
+Every decision is one line in `seller-approvals.jsonl` with
 the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
 manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
 a terminal, it shows each such write there, one at a time, and only the line

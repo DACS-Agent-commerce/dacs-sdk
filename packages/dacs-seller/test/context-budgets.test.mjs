@@ -8,6 +8,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { seller, buyer, T0, JOBS, requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { phasePolicy } from './helpers/phase-policy.mjs';
 import { createSellerContextAdmission, releaseSellerContextHolds, parsePolicyLedger, withContextHolds, heldPolicyBudget, SELLER_LEDGER_HEADER_FORMAT, SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
 const effect = 'a'.repeat(64), otherJob = JOB.slice(0,-1) + 'B';
@@ -365,4 +367,70 @@ test('releasing a hold id ends only that hold, and releasing an effect ends only
  assert.deepEqual(await open(),[`${effect}:o2`,`${effect}:x`]);
  await f.admission.release({jobId:JOB,hold:effect});
  assert.deepEqual(await open(),[`${effect}:x`]);
+});
+
+test('an open commitment keeps its start place after both Vets use their slots', async t => {
+  const f = await fixture(t), { admission, policy, spend } = phasePolicy(t, f.evidencePath);
+  const start = jobId => admission.reserve({ jobId, effect, writes: 2, hold: jobId });
+  assert.equal(await start(JOBS[0]), null);
+  await spend(requestFor({ artifactKind: 'CompositeVerificationRecord', party: buyer, nonce: 1 }));
+  await spend(requestFor({ artifactKind: 'CompositeVerificationRecord', party: seller, nonce: 2 }));
+  assert.equal(await policy.prepare(requestFor({ artifactKind: 'FinalityCommitmentRecord', nonce: 3 })), true);
+  for (let i = 0; i < 9; i++) assert.equal(await start(JOB.slice(0, -1) + i), null);
+  assert.equal(await start(otherJob), 'hourly-write-limit');
+});
+
+test('a committed order can record payment and deliver beside ten unrelated starts', async t => {
+  const f = await fixture(t), sellerPolicy = phasePolicy(t, f.evidencePath);
+  const start = jobId => sellerPolicy.admission.reserve({ jobId, effect, writes: 2, hold: jobId });
+  assert.equal(await start(JOBS[0]), null);
+  const write = (artifactKind, nonce, fields) => requestFor({ artifactKind, nonce, rpcFeeDem: '47', ...fields });
+  await sellerPolicy.spend(write('CompositeVerificationRecord', 1, { party: buyer }));
+  await sellerPolicy.spend(write('CompositeVerificationRecord', 2, { party: seller }));
+  await sellerPolicy.spend(write('FinalityCommitmentRecord', 3));
+  for (let i = 0; i < 10; i++) assert.equal(await start(JOB.slice(0, -1) + i), null);
+  sellerPolicy.pay();
+  await sellerPolicy.spend(write('SettlementEvidence', 4, { phase: 'pay-dem' }));
+  await sellerPolicy.spend(write('Deliverable', 5));
+  const rows = withContextHolds(parsePolicyLedger(await text(f)).rows);
+  assert.deepEqual(heldPolicyBudget(rows, T0, 'before'), { writes: 23, totalOs: 1150000000000n });
+  assert.deepEqual(heldPolicyBudget(rows, T0, 'after'), { writes: 2, totalOs: 100000000000n });
+  assert.equal(await start(otherJob), 'hourly-write-limit');
+});
+
+test('a ledger approval without an artifact kind counts in both phases', async t => {
+  const f = await fixture(t), requestBytes = requestOf(undefined);
+  await writeFile(f.evidencePath, encode([{ format: SIGN, reservationId: id(1, 0), requestBytes, approvalHash: sha256Hex(requestBytes), totalOs: '4', recordedAt: 100 }]));
+  const { admission, policy, pay } = phasePolicy(t, f.evidencePath, { maxWritesPerHour: 1 });
+  assert.equal(await admission.reserve(otherJobHold), 'hourly-write-limit');
+  pay();
+  const decision = await policy.decide(requestFor());
+  assert.deepEqual([decision.outcome, decision.reason], ['held', 'hourly-write-limit']);
+});
+
+for (const [limits, reason] of [
+  [{ maxWritesPerHour: 1 }, 'hourly-write-limit'],
+  [{ maxWriteTotalOs: '4000000000', maxTotalOsPerHour: '4000000000' }, 'hourly-dem-limit'],
+]) test(`a paid write held at the ${reason} can proceed when a spent write leaves the hour`, async t => {
+  const f = await fixture(t), { policy, spend, pay, nextHour, admission } = phasePolicy(t, f.evidencePath, limits);
+  pay();
+  await spend(requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem' }));
+  assert.equal(await admission.reserve(otherJobHold), null);
+  const delivery = requestFor({ nonce: 2 }), decision = await policy.decide(delivery);
+  assert.deepEqual([decision.outcome, decision.reason], ['held', reason]);
+  assert.equal(parsePolicyLedger(await text(f)).rows.filter(row => row.signAuthorized).length, 1);
+  await policy.releaseHeld(delivery, 'operator-released');
+  nextHour();
+  await spend(delivery);
+  assert.equal(parsePolicyLedger(await text(f)).rows.filter(row => row.signAuthorized).length, 2);
+});
+
+for (const [limits, reason] of [
+  [{ maxWritesPerHour: 6 }, 'hourly-write-limit'],
+  [{ maxTotalOsPerHour: '24' }, 'hourly-dem-limit'],
+]) test(`an explicit six-write ceiling keeps its three-write admission limit for ${reason}`, async t => {
+  const f = await fixture(t, limits);
+  assert.equal(await f.admission.reserve({ ...f.reserve, writes: 3 }), null);
+  assert.equal(await f.admission.reserve(otherJobHold), reason);
+  assert.deepEqual(await budget(f), { writes: 3, totalOs: 12n });
 });
