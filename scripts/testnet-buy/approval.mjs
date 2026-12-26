@@ -170,13 +170,17 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     signal.throwIfAborted();
   }
 
+  function checkStop() {
+    if (approval.stopped() !== false) throw Object.assign(new Error('writes are stopped'), { code: 'writes_stopped' });
+  }
+
   async function sendInPass(view, request, permit, feeCeilingOs) {
     const fenced = await paidStep(() => owner.acquireConnectionFence());
     if (fenced.refused) return fenced.refused;
     const fence = fenced.value;
     try {
       const pass = await paidStep(() => session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority,
-        finalStop: approval.stopped, synchronousChecks: [], feeCeilingOs, context: passContext() }));
+        finalStop: approval.stopped, synchronousChecks: [checkStop], feeCeilingOs, context: passContext() }));
       if (pass.refused) return pass.refused;
       return await session.runInEffectPass(pass.value, () => view.request(request, { paidApproval: permit }));
     } finally {

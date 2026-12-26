@@ -229,6 +229,7 @@ function paidAdapters({ session, owner, approval, stopped, db }) {
     const request = args[0];
     const synchronousChecks = payment && request?.params?.[0]?.content?.type === "native"
       ? [({ phase }) => { if (phase === "sign") assertPaymentWindowOpen(request.params[0]); }] : [];
+    synchronousChecks.push(() => { if (stopped() !== false) refuse("writes_stopped"); });
     const fence = await owner.acquireConnectionFence();
     try {
       const pass = session.effectPass({ fence, context: passContext(), deadline: Date.now() + PAID_PASS_WINDOW_MS,
