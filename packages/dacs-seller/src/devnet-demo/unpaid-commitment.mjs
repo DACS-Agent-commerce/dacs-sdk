@@ -23,7 +23,7 @@ function complete(proof, scope) {
 }
 
 export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now, held }) {
-  const proven = new Map(), missing = new Set();
+  const proven = new Map(), missing = new Set(), timedOut = new Set();
   const commands = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get();
   const paymentReported = job => db.prepare('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?').get(job)
     || db.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, paths.payments)
@@ -62,10 +62,11 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const { jobId } = row.input.artifact;
     if (db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId)) {
       missing.delete(jobId);
+      timedOut.delete(jobId);
       return;
     }
     const current = order(jobId);
-    if (!current) { missing.delete(jobId); return; }
+    if (!current) { missing.delete(jobId); timedOut.delete(jobId); return; }
     const { scope, commitment, tx } = current;
     const signed = row.signedProjection;
     if (row.stage !== 'verified' || row.commitmentClose?.proven || row.expiredCommitment
@@ -93,8 +94,18 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || !count(saved.closingBlock.number) || saved.closingBlock.number < tx.blockNumber || !hash(saved.closingBlock.hash)
       || !count(saved.closingBlock.account) || typeof saved.closingBlock.build !== 'string')) return;
     if (!saved?.digest) {
+      const { network, chainIdentity } = pins;
+      const bind = (closingBlock, { first, through, block }) => hashOf({ scope, closingBlock, network, chainIdentity, first, through, block });
+      const progress = saved?.progress;
+      if (progress !== undefined && (!hash(progress?.digest) || progress.digest !== bind(saved.closingBlock, progress))) return;
+      const record = (closingBlock, checked) => {
+        if (!checked) return save({ closingBlock });
+        if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
+      };
       const result = await closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: closingBlock => save({ closingBlock }), unpaid: current });
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } });
+      if (result.timedOut) timedOut.add(jobId);
+      else timedOut.delete(jobId);
       if (result.historyMissing) missing.add(jobId);
       if (result.historyMissing === false) missing.delete(jobId);
       if (!result.proven) return;
@@ -103,19 +114,25 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     }
     if (complete(row.unpaidClose, scope) && order(jobId)?.scope === scope) {
       missing.delete(jobId);
+      timedOut.delete(jobId);
       proven.set(jobId, scope);
     }
   }
 
-  let reported = 0;
+  let reported = 0, reportedTimeouts = 0;
   return {
     begin() { proven.clear(); },
     check,
     ended: jobId => proven.has(jobId) && order(jobId)?.scope === proven.get(jobId),
     report() {
-      if (reported === missing.size) return;
-      reported = missing.size;
-      process.stderr.write(`Seller places held because the node no longer shows the buyer's wallet transactions: ${reported}\n`);
+      if (reported !== missing.size) {
+        reported = missing.size;
+        process.stderr.write(`Seller places held because the node no longer shows the buyer's wallet transactions: ${reported}\n`);
+      }
+      if (reportedTimeouts !== timedOut.size) {
+        reportedTimeouts = timedOut.size;
+        process.stderr.write(`Seller places held because the unpaid proof timed out: ${reportedTimeouts}\n`);
+      }
     },
   };
 }

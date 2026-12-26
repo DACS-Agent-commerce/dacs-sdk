@@ -271,6 +271,54 @@ for (const [label, offset, payment, missing = false] of [
   });
 }
 
+test('a timed sweep resumes after the last fully checked buyer number across restart', async t => {
+  const f = await shop(t), { r } = f, job = resumeJob(211);
+  await f.begin(job);
+  f.transfer(buyer.address);
+  f.transfer(buyer.address);
+  f.reads();
+  await f.mark(job);
+  r.node.head += 16;
+  const lines = [], write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, 'write', (line, ...args) => {
+    if (!String(line).startsWith('Seller places held')) return write(line, ...args);
+    lines.push(line);
+    return true;
+  });
+  const timeout = AbortSignal.timeout, deadline = new AbortController();
+  const clock = t.mock.method(AbortSignal, 'timeout', ms => ms === 30_000 ? deadline.signal : timeout(ms));
+  f.override = (message, data) => {
+    if (message === 'getTxByHash' && data.hash === f.wallet[2].hash) {
+      deadline.abort(new DOMException('proof deadline', 'TimeoutError'));
+      return Promise.reject(deadline.signal.reason);
+    }
+    return undefined;
+  };
+  await f.sweep();
+  clock.mock.restore();
+  const partial = await f.proof(job);
+  assert.equal(partial.progress.through, 2);
+  assert.equal(partial.digest, undefined);
+  assert.match(lines.at(-1), /timed out: 1\n$/);
+  assert.equal(f.places(), 1);
+  await r.restart();
+  f.reads();
+  const seen = [];
+  f.override = (message, data) => {
+    if (message === 'getTxByHash') seen.push(data.hash);
+    return undefined;
+  };
+  f.transfer(buyer.address);
+  await f.sweep();
+  assert.ok(!seen.includes(f.wallet[1].hash));
+  assert.ok(seen.includes(f.wallet[2].hash));
+  assert.ok(seen.includes(f.wallet[3].hash));
+  const complete = await f.proof(job);
+  assert.ok(complete.digest);
+  assert.equal(complete.last, 4);
+  assert.equal(complete.progress, undefined);
+});
+
 test('a transfer to the seller with no order stays held while another order returns its place', async t => {
   const f = await shop(t), { r } = f, first = resumeJob(203), second = resumeJob(204);
   await f.begin(first);

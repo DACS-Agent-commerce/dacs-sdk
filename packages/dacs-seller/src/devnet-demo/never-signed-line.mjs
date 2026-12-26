@@ -24,6 +24,7 @@ import { normalizeDemosAddress } from '../dacs/demos-claims.mjs';
 import { signatureDomainFromNetworkInfo } from '../dacs/signature-domain.mjs';
 import { verifyTransactionSignature } from '../dacs/transaction-signature.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
+import { checkUnpaidHistory } from './unpaid-history.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
 import { signLineOfThisProcess } from './wallet-asks.mjs';
@@ -193,8 +194,9 @@ async function numberUsedBy({ reads, pins, address, nonce, knownHash }) {
   if (content === undefined || !usedAccountNumber({ hash, status, body, address, nonce, pins }) || content.nonce !== nonce) throw unproven('the transaction that used the number cannot be rebuilt to its hash');
   const { blockNumber } = status, domain = signatureDomainFromNetworkInfo(await reads.node('getNetworkInfo', {}));
   if (body.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address, hash, signature: body.signature.data, domain, blockNumber })) throw unproven('the transaction that used the number is not shown to be signed by this wallet');
-  if (!includedInBlock(await reads.node('getBlockByNumber', { blockNumber }), hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
-  return { hash, content, blockNumber };
+  const block = await reads.node('getBlockByNumber', { blockNumber });
+  if (!includedInBlock(block, hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
+  return { hash, content, blockNumber, blockHash: block.hash };
 }
 
 async function endUsed({ line, reads, pins, address }) {
@@ -314,7 +316,11 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     };
     await bound();
     head = await reads.head();
-    if (unpaid) return await unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal });
+    if (unpaid) {
+      const result = await unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal });
+      signal.throwIfAborted();
+      return result;
+    }
     if (!closingBlock) {
       if (head < reference) return wait('head below reference block');
       closingBlock = await closingBlockAt(reads, head);
@@ -367,6 +373,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     await bound();
     return { proven: true, head, needed };
   } catch (error) {
+    if (unpaid && (signal.aborted || error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError')) return { timedOut: true };
     if (error?.code !== FATE_UNPROVEN) return wait('chain read failed');
     const detail = error.cause?.message ?? '';
     if (/build|fork|window/.test(detail)) return wait('unknown or changed node version');
@@ -415,20 +422,16 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
   const first = agreement.content.nonce;
   if (!Number.isSafeInteger(first) || first < 1 || first > closingBlock.account || agreement.blockNumber !== ref.blockNumber
     || agreement.content.type !== 'storageProgram') return {};
-  for (let nonce = first + 1; nonce <= last; nonce++) {
+  const read = async nonce => {
     const found = await reads.transactionAt(nonce);
-    if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return { historyMissing: true };
-    const used = await numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash });
-    const { content } = used;
-    if (used.blockNumber < ref.blockNumber || used.blockNumber > head) return {};
-    if (content.type === 'storageProgram' && content.data?.[0] === 'storageProgram') continue;
-    const send = content.data?.[1];
-    if (content.type !== 'native' || content.data?.[0] !== 'native' || send?.nativeOperation !== 'send'
-      || !Array.isArray(send.args) || ![1, 2].includes(send.args.length) || normalizeDemosAddress(content.to) !== normalizeDemosAddress(send.args[0])
-      || normalizeDemosAddress(content.to) === payee) return { historyMissing: false };
-  }
-  if (!await finalized() || await reads.accountNumber() !== last || await reads.head() < head
-    || await reads.onKnownBuild(connection) !== build) return {};
-  await bound();
-  return { proven: true, head, first, last };
+    if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return null;
+    return numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash });
+  };
+  const confirm = async () => {
+    if (await reads.onKnownBuild(connection) !== build) return false;
+    await bound();
+    return true;
+  };
+  return checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+    confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }
