@@ -358,7 +358,7 @@ export const WEIGHTS = {
     "seller-payment-retry.test.mjs": 13.6,
     "seller-payments-to-check.test.mjs": 20,
     "seller-policy-delivery-evidence.test.mjs": 0.5,
-    "seller-publish-caller-checks.test.mjs": 90,
+    "seller-publish-caller-checks.test.mjs": 100,
     "seller-publish-checks.test.mjs": 8.1,
     "seller-publish-crash.test.mjs": 5.2,
     "seller-publish-entry.test.mjs": 4.3,
