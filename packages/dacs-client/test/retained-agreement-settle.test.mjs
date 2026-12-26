@@ -122,7 +122,7 @@ for (const step of ['confirm-started', 'wallet', 'lane-record', 'broadcast', 'ad
     const w = await stoppedAt(t, step);
     await checkAnchor(w);
     assert.equal(sourceRows(await w.journal.entries()).length, ['wallet', 'confirm-started'].includes(step) ? 0 : 2);
-    if (step === 'wallet') {
+    if (['wallet', 'confirm-started'].includes(step)) {
       // The purchase goes on from the settled Agreement: its next check asks the seller with the same signed CREATE.
       w.bridgeFor = undefined;
       const calls = w.sellerCalls;
