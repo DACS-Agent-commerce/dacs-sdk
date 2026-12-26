@@ -264,7 +264,15 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     }
     let resumeOp = null, tokenWindowEnd = null, resumingExisting = false;
     if (mode === 'resume') {
-      const preState = await openBuyerState({ stateDir, mode: 'resume', validatedPolicy: policy, now: wallNow });
+      let preState;
+      try {
+        preState = await openBuyerState({ stateDir, mode: 'resume', validatedPolicy: policy, now: wallNow });
+      } catch (error) {
+        if (error?.code === 'wallet_journal_not_empty' || error?.code === 'wallet_journal_unreadable') {
+          io.stdout.write(`${error.message}\n`);
+        }
+        throw error;
+      }
       try {
         if (preState.emptyPurchase === true) {
           if (enrollment.entriesFor(values['seller-claim']).length === 0) {

@@ -1139,3 +1139,64 @@ test('resume initializes purchase schema after zero or any partial subset of sch
   await fs.writeFile(join(corruptDir, 'purchases.sqlite'), 'not a sqlite database');
   await assert.rejects(openBuyerState({ stateDir: corruptDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }));
 });
+
+test('an empty purchase store is refused without modifying the wallet journal when the journal holds a transaction or cannot be read', async (t) => {
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const { createHash } = await import('node:crypto');
+  const policy = validatePurchasePolicy({ ...POLICY_CONFIG });
+  const digest = async (file) => createHash('sha256').update(await fs.readFile(file)).digest('hex');
+
+  const cases = [
+    ['native-transfer', [['devnet/native-transfer/' + 'aa'.repeat(32), { stage: 'broadcast-started', hash: 'aa'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['native-wallet', [['devnet/native-wallet/["testnet","c","a"]', { stage: 'broadcast-accepted', hash: 'bb'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['signer-reservation-signed', [['devnet/signer-reservation/["testnet","c","a"]', { active: { signed: { hash: 'cc'.repeat(32) } }, floor: 1 }]], 'wallet_journal_not_empty'],
+    ['sr2-wallet', [['sr2/wallet/["testnet","c","a"]', { stage: 'request-taken', requestHash: 'dd'.repeat(32) }]], 'wallet_journal_not_empty'],
+    ['eb-history', [['eb/lane/' + 'ee'.repeat(32) + '/p1/dispatch', { stage: 'dispatch' }]], 'wallet_journal_not_empty'],
+    ['corrupt', 'CORRUPT', 'wallet_journal_unreadable'],
+  ];
+
+  for (const [name, entries, expectedCode] of cases) {
+    const dir = await stateRoot(t);
+    await fs.writeFile(join(dir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+    new DatabaseSync(join(dir, 'purchases.sqlite')).close();
+    const journalPath = join(dir, 'wallet-journal.sqlite');
+    if (entries === 'CORRUPT') {
+      await fs.writeFile(journalPath, 'not a database');
+    } else {
+      const journal = openDurableWalletJournal({ path: journalPath, mode: 'create' });
+      for (const [key, value] of entries) await journal.put(key, value);
+      await journal.close();
+    }
+    const beforeHash = await digest(journalPath);
+    const beforeFiles = (await fs.readdir(dir)).sort();
+    await assert.rejects(
+      openBuyerState({ stateDir: dir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
+      (error) => error?.code === expectedCode && /readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+      name,
+    );
+    assert.equal(await digest(journalPath), beforeHash, `${name}: journal unchanged`);
+    assert.deepEqual((await fs.readdir(dir)).sort(), beforeFiles, `${name}: no files created`);
+    assert.equal((await fs.stat(join(dir, 'purchases.sqlite'))).size, 0, `${name}: empty db untouched`);
+  }
+
+  // Symlink journal is unreadable and refused without reading target.
+  const linkDir = await stateRoot(t);
+  await fs.writeFile(join(linkDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  new DatabaseSync(join(linkDir, 'purchases.sqlite')).close();
+  await fs.symlink('/dev/null', join(linkDir, 'wallet-journal.sqlite'));
+  await assert.rejects(
+    openBuyerState({ stateDir: linkDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH }),
+    (error) => error?.code === 'wallet_journal_unreadable' && /readback/i.test(error.message) && /payment may already have been sent/i.test(error.message),
+  );
+
+  // Empty journal (or clean signer-reservation with no active tx, closedBlocks or floor) still allows empty store.
+  const cleanDir = await stateRoot(t);
+  await fs.writeFile(join(cleanDir, 'handoff-secret'), 'ab'.repeat(32), { mode: 0o600 });
+  new DatabaseSync(join(cleanDir, 'purchases.sqlite')).close();
+  const cleanJournal = openDurableWalletJournal({ path: join(cleanDir, 'wallet-journal.sqlite'), mode: 'create' });
+  await cleanJournal.put('devnet/signer-reservation/["testnet","c","a"]', { active: null, floor: 0, closedBlocks: {} });
+  await cleanJournal.close();
+  const cleanState = await openBuyerState({ stateDir: cleanDir, mode: 'resume', validatedPolicy: policy, now: () => EPOCH });
+  assert.equal(cleanState.emptyPurchase, true);
+  cleanState.close();
+});

@@ -24,7 +24,7 @@ import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durabl
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { checkSqlitePurchaseDatabase, stampSqlitePurchaseDatabase } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
-import { classifyPurchaseStoreEmptiness } from './empty-store.mjs';
+import { assertWalletJournalAllowsEmptyStore, classifyPurchaseStoreEmptiness } from './empty-store.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -126,6 +126,7 @@ export async function openBuyerState({ stateDir, mode, validatedPolicy, fsOps = 
     if (mode === 'resume') {
       const emptiness = classifyPurchaseStoreEmptiness(db);
       if (emptiness !== 'non-empty') {
+        await assertWalletJournalAllowsEmptyStore(stateDir, fsOps);
         stampSqlitePurchaseDatabase(db);
         checkSqlitePurchaseDatabase(db);
         db.exec(PURCHASE_STATE_SCHEMA);
