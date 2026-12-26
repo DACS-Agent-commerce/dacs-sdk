@@ -79,20 +79,23 @@ export async function openApprovalChannel({ dataDirectory, signal, clock = SYSTE
     const read = await readBoundedFile(fileOf(paths.decisions, ask.approvalId));
     const decision = read.state === 'ok' && read.bytes.length <= APPROVAL_SUMMARY_MAX_BYTES ? parseDecision(read.bytes) : null;
     if (decision?.approvalId !== ask.approvalId || decision.approvalHash !== ask.approvalHash || !(clock.wall() < decision.expiresAt)) return;
-    if (asks.get(ask.approvalId) === ask && stillLive(ask)) settle(ask, () => ask.resolve(decision.decision === 'approve'));
+    if (asks.get(ask.approvalId) === ask && stillLive(ask)) settle(ask, () => {
+      if (decision.decision === 'approve') ask.onApproval?.(Math.min(decision.decidedAt, clock.wall()));
+      ask.resolve(decision.decision === 'approve');
+    });
   };
   // One poll at a time; the tick answers the poll it started or joined.
   const cancelPoll = timer.every(APPROVAL_POLL_INTERVAL_MS, () =>
     (polling ??= (async () => { for (const ask of [...asks.values()]) await pollAsk(ask); })().catch(() => {}).finally(() => { polling = null; })));
 
-  function authorize({ approvalHash, request, notice, operation, attemptId }) {
+  function authorize({ approvalHash, request, notice, operation, attemptId }, onApproval) {
     if (endSignal.aborted) return Promise.reject(operatorClosingError('stopped'));
     if (!operation?.isOpen()) return Promise.reject(operatorClosingError('operation_closed'));
     const lifetime = Math.min(APPROVAL_ASK_MAX_LIFETIME_MS, operation.askWindowMs() - APPROVAL_POLL_INTERVAL_MS);
     if (!(lifetime > 0)) return Promise.reject(operatorClosingError('approval_ask_expired'));
     return new Promise((resolve, reject) => {
       const approvalId = randomUUID(), content = request?.content ?? {};
-      const ask = { approvalId, approvalHash, operation, deadline: clock.monotonic() + lifetime, resolve, reject };
+      const ask = { approvalId, approvalHash, operation, onApproval, deadline: clock.monotonic() + lifetime, resolve, reject };
       const summary = (shown) => JSON.stringify(askSummary({ approvalId, approvalHash, attemptId: attemptId ?? null, artifactKind: content.artifactKind ?? null,
         jobId: content.jobId ?? null, totalOs: content.debit?.totalOs ?? null, notice: shown, expiresAt: clock.wall() + lifetime }));
       const text = Buffer.byteLength(summary(notice ?? null)) > APPROVAL_SUMMARY_MAX_BYTES ? summary(null) : summary(notice ?? null);

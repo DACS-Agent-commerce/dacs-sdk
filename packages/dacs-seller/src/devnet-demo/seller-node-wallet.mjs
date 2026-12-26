@@ -16,7 +16,7 @@ import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { parseSellerKeyRecord, runtimeSupported, SellerKeyError } from '../seller-key.mjs';
 import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
-import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.mjs';
+import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS, SELLER_POLICY_WINDOW_MS } from './operator-approval.mjs';
 import { runAheadApproval } from './create-operation.mjs';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
@@ -140,7 +140,7 @@ function decisionAnswer(attempt, failure) {
 // Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
 // signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
 // the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
-function createApprovalAttempt(approve, diagnostics, stopped) {
+function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   const scope = new AsyncLocalStorage();
   // The approval that keeps sign lines (composeSellerApproval in policy mode) is the one that reconciles them. It decides every write
   // by such a line but a Listing.
@@ -167,7 +167,16 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
     }
     if (accepted) current?.approved.push(request);
     if (accepted && approve.settle) current?.requests.push(request);
-    if (accepted === true) checkRequest(scope.getStore(), 'after its approval');
+    if (accepted === true && current && current.fresh !== false) {
+      const now = () => clock?.now() ?? Date.now(), start = now(), steady = performance.now();
+      current.expired = () => {
+        if (current.signing) return false;
+        const at = now();
+        return approve.expired?.(request) === true || !Number.isSafeInteger(at) || at < start ||
+          at - start >= SELLER_POLICY_WINDOW_MS || performance.now() - steady >= SELLER_POLICY_WINDOW_MS;
+      };
+    }
+    if (accepted === true) checkRequest(current, 'after its approval');
     return accepted;
   }
   // The hook's answer in a pass that holds an approval: the ahead decision already recorded the request, so nothing is asked
@@ -200,6 +209,12 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
           throw new OperationError('not-authorized', `the write was withdrawn ${attempt.withdrawn}; nothing was signed`);
         }
       }
+      // A synced wallet-asked line can take time. Check again at the key, then leave signed work to readback.
+      if (attempt?.expired?.()) {
+        attempt.withdrawn = 'because its approval expired';
+        throw new OperationError('approval_ask_expired', 'the approval expired before signing');
+      }
+      if (attempt && phase === 'sign') attempt.signing = true;
     },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }
@@ -235,8 +250,9 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
     // Decides a request again after releasing what its earlier decision left held.
     async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
-    async decide(request, requestText, authorize) {
+    async decide(request, requestText, authorize, fresh = false) {
       const attempt = newAttempt(authorize);
+      attempt.fresh = fresh;
       let accepted, failure;
       // The ask ends when the approval cell's end signal aborts or the request's own check stops answering true.
       try { accepted = await runAheadApproval({ signal: approve.endSignal, authorize }, () => scope.run(attempt, () => ask(request))); } catch (error) { failure = error; }
@@ -290,7 +306,7 @@ function aheadApproval(wallet, approvalAttempt, stopped, network) {
     const captured = await approvalAttempt.capture(() => wallet.request({ method, params }));
     if (captured.answer !== undefined) return { answer: captured.answer };
     beforeAsking();
-    return approvalAttempt.decide(captured.request, captured.requestText, authorize);
+    return approvalAttempt.decide(captured.request, captured.requestText, authorize, true);
   };
 }
 
@@ -369,7 +385,7 @@ async function composeWallet(options, opened) {
   const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
-  const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped);
+  const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped, clock);
   const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
   const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });

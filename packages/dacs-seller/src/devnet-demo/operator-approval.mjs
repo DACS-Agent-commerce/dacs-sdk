@@ -27,6 +27,17 @@ const ASKED_FORMAT='dacs-node2-seller-policy-wallet-asked/v1';
 const CLOSED_FORMAT='dacs-node2-seller-policy-wallet-closed/v1';
 export const SELLER_POLICY_MAX_WRITES=6;
 export const SELLER_POLICY_WINDOW_MS=3_600_000;
+
+// Kept only for this exact request, never reconstructed from ledger history.
+const decisions=new WeakMap();
+function decisionWindow(clock,start,recordExpiry){
+  const steady=performance.now();
+  return {ended:false,recordExpiry,expired(){
+    const at=clock();
+    this.ended ||= at<start||at-start>=SELLER_POLICY_WINDOW_MS||performance.now()-steady>=SELLER_POLICY_WINDOW_MS;
+    return this.ended;
+  }};
+}
 // Writes kept in the rolling hourly budget for one paid order's post-payment
 // writes: payment evidence, Deliverable and delivery evidence.
 const AFTER_PAYMENT_RESERVE_WRITES=3;
@@ -96,7 +107,7 @@ export function sellerApprovalSettings(value){
 // 'never-executed' one whose key was asked, on the chain's proof that nothing
 // signed for it can run (never-signed-line.mjs).
 const ATTEMPT_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released','manual-undecided','never-signed','never-executed']);
+const RELEASE_REASONS=new Set(['manual-declined','replaced','confirmation-mismatch','confirmation-refused','wallet-released','unconfirmed-at-restart','unsent-at-restart','sign-authorization-failed','operator-released','manual-undecided','never-signed','never-executed','approval-expired']);
 
 // Seller records: the ledger names the three issuance journals it is bound to
 // in one header line, written by operator.mjs before any approval and never
@@ -438,7 +449,9 @@ export function composeSellerApproval({mode,policy,manual}){
     if(mode!=='policy'||kind==='Listing'){
       // A Listing the manual approval answers must be resumable later, which needs its answer recorded: one it keeps no record of is refused unasked.
       if(mode==='policy'&&typeof manual?.approvedCreateRequests!=='function')throw approvalRefusal('listing-answer-not-recorded');
-      if((await manual(JSON.parse(requestBytes)))!==true||JSON.stringify(request)!==requestBytes)return false;
+      const copy=JSON.parse(requestBytes);
+      if((await manual(copy))!==true||JSON.stringify(request)!==requestBytes)return false;
+      if(decisions.has(copy))decisions.set(request,decisions.get(copy));
       freezeRequest(request);return true;
     }
     const decision=await policy.decide(request);
@@ -471,7 +484,10 @@ export function composeSellerApproval({mode,policy,manual}){
       if(currentCreateOperation()?.isOpen()===false)throw operatorClosingError('operation_closed');
       return approve(request);
     }
-    if(answer==='signed')prepared=request;
+    if(answer==='signed'){
+      if(decisions.has(held))decisions.set(request,decisions.get(held));
+      prepared=request;
+    }
     return answer==='signed';
   };
   // The write stays prepared until its confirmation gate answers: a gate that rejects (a purchase read that
@@ -483,7 +499,16 @@ export function composeSellerApproval({mode,policy,manual}){
     if(prepared===current)prepared=null;
     return confirmed;
   };
-  approve.settle=(request,outcome)=>{if(outcome==='released'&&prepared===request)prepared=null;return policy.settle(request,outcome);};
+  approve.expired=request=>decisions.get(request)?.expired()??false;
+  approve.settle=(request,outcome)=>{
+    if(outcome==='released'&&prepared===request)prepared=null;
+    const decision=decisions.get(request);
+    if(outcome==='released'&&decision?.ended){
+      if(mode!=='policy'||request.content?.artifactKind==='Listing')return decision.recordExpiry();
+      return policy.settle(request,outcome,'approval-expired');
+    }
+    return policy.settle(request,outcome);
+  };
   approve.retained=composeRetainedApproval({mode,policy,manual});
   // A Listing is always the manual approval's, so in policy mode its recorded request is in the manual approval's ledger.
   const deciders=[...new Set(mode==='policy'?[policy,manual]:[manual])];
@@ -761,7 +786,11 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       appendApprovalLedgerLine(evidencePath,{format:ASKED_FORMAT,reservationId:ids.reservationId,approvalHash:ids.approvalHash,...named,recordedAt:clock()});
       return named;
     });
-    try{appendApprovalLedgerLine(evidencePath,{format:SIGN_FORMAT,...ids,...(operationId===null?{}:{operationId}),requestBytes:record.bytes,totalOs:JSON.parse(record.bytes).content.debit.totalOs,recordedAt:clock()});}
+    try{
+      const recordedAt=clock();
+      decisions.set(request,decisionWindow(clock,recordedAt));
+      appendApprovalLedgerLine(evidencePath,{format:SIGN_FORMAT,...ids,...(operationId===null?{}:{operationId}),requestBytes:record.bytes,totalOs:JSON.parse(record.bytes).content.debit.totalOs,recordedAt});
+    }
     catch(error){await endRecord(request,record,'sign-authorization-failed').catch(()=>{});throw error;}
     record.reservation=ids;open.add(ids.reservationId);
   };
@@ -956,13 +985,13 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     const requestBytes=JSON.stringify(request),copy=JSON.parse(requestBytes),approvalHash=sha(requestBytes),notice=sellerNotice(copy);
     const closeSignal=AbortSignal.any([askSignal()??halt.signal,halt.signal]);
     if(closeSignal.aborted)throw stoppedClosingError();
-    let accepted;
+    let accepted,decidedAt;
     if(authorize){
       // The operation this ask belongs to, by reference: the channel ends the ask once it closes.
       const operation=currentCreateOperation();
       const answer=await new Promise((done,fail)=>{
         const stop=()=>done(STOPPED);closeSignal.addEventListener('abort',stop,{once:true});
-        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}))).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
+        Promise.resolve(authorize(Object.freeze({approvalHash,request:copy,...(notice?{notice}:{}),...(operation?{operation}:{}),...(attemptId?{attemptId}:{})}),at=>{decidedAt=at;})).then(done,fail).finally(()=>closeSignal.removeEventListener('abort',stop));
       });
       if(answer===STOPPED||closeSignal.aborted)throw stoppedClosingError();
       accepted=answer===true;
@@ -977,6 +1006,11 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     live();
     if(closeSignal.aborted)throw stoppedClosingError();
     accepted&&=JSON.stringify(request)===requestBytes;
+    // The operator's answer precedes both the ledger lock and any policy recheck.
+    if(accepted)decisions.set(request,decisionWindow(clock,decidedAt??clock(),()=>serializedPolicy(evidencePath,async()=>{
+      appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,
+        totalOs:declared.toString(),decision:'rejected',reason:'approval-expired',recordedAt:clock()});
+    })));
     const record=()=>{
       const recordedAt=clock();
       if(closeSignal.aborted)throw stoppedClosingError();
