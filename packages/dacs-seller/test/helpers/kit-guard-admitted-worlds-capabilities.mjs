@@ -4,6 +4,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_AGE_REPORT } from './credential-age-report.mjs';
 import { target } from './kit-guard-world-target.mjs';
 
 const JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
@@ -118,7 +119,7 @@ async function listingPublishGroup(context) {
     const stdout = world.sink();
     await runListingPublish({ dataDirectory: w.dataDirectory, stdout, identity: w.identity });
     const published = (await readListingPublication(w.dataDirectory, world.LISTING_ID)).at(-1);
-    return { reported: stdout.text === `listing: ${published.logicalAddress}\nversion: 1\n`, origin: published.origin, listingVersion: published.listingVersion };
+    return { reported: stdout.text === `listing: ${published.logicalAddress}\nversion: 1\n${DEFAULT_AGE_REPORT}`, origin: published.origin, listingVersion: published.listingVersion };
   } });
   return { runListingPublish: runListingPublishEntry, postDirectoryHint: await directoryHintEntry(context) };
 }

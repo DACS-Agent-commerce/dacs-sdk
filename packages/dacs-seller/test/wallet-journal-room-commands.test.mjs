@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, cpSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import { journalRows, setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
 import { roomShop } from './helpers/wallet-journal-room-shop.mjs';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
@@ -33,7 +34,9 @@ test('listing publish of a stopped seller takes no room kept for an open order, 
   assert.deepEqual([w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, w.asked.length], [0, 0, 0, 0], 'nothing was signed, sent or asked');
   assert.deepEqual(journalRows(w.dataDirectory), { history: [], native: [], artifact: [] });
   setJournalLimits({ maxRecords: ORDER_ROWS + LISTING_ROWS });
-  assert.match(await w.run(), /^listing: dacs1:[^\n]+\nversion: 1\n$/);
+  const [first, ...rest] = (await w.run()).split('\n');
+  assert.match(first, /^listing: dacs1:[^\n]+$/);
+  assert.equal(rest.join('\n'), `version: 1\n${DEFAULT_AGE_REPORT}`);
   assert.deepEqual([w.signatures.length, w.node.broadcasts.length], [1, 1]);
 });
 
