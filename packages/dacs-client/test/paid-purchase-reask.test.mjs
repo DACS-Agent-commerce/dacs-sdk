@@ -61,6 +61,11 @@ function assertAskedAgain(b, p, route, { resent = false } = {}) {
   assert.equal(new Set(ids).size, ids.length, 'no command was sent twice');
 }
 
+/** From now on the seller's answers carry the signed Deliverable CREATE of `p` that its send wallet keeps, so the buyer can read it back. */
+function publishDeliverable(b, p) {
+  b.host.lookupWith(async ({ artifactKind }) => (artifactKind === 'Deliverable' ? b.keptDeliverable(p.jobId) : null));
+}
+
 const DELIVERABLE_READ = (address) => address.startsWith('dacs4:deliverable:');
 const FAILED_READS = [
   ['its Deliverable cannot be read back', DELIVERABLE_READ, () => {}],
@@ -118,8 +123,9 @@ test('a paid buyer can explicitly resume one pending payment from signed Agreeme
   const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
   const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
   b.approval.script.push('refuse');
+  publishDeliverable(b, p);
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
-  const [[requestId, report]] = entriesOn(b, p), scope = await b.withheldScope(p.jobId);
+  const [[requestId, report]] = entriesOn(b, p), scope = await b.withheldScope(p.jobId), signatures = b.signatures();
   assert.deepEqual([sellerAnswers(b, PAYMENTS), report.stage, protocolOf(b, p).sellerSuspension], [['503 operation_uncertain'], 'pending', undefined]);
   const view = () => protocolView(b.stored(p.id), { now: b.now });
   assert.equal(view().resumeSuspensionId, requestId);
@@ -140,8 +146,7 @@ test('a paid buyer can explicitly resume one pending payment from signed Agreeme
   await act(requestId);
   assert.equal(paymentHeaders(b).length, 2);
   assert.equal(paymentHeaders(b).filter((h) => h['x-dacs-explicit-resume-scope']).length, 1);
-  await p.call('protocolRecheck');
-  assertReceiptHeld(b, p);
+  await checkDelivery({ b, p, scope, signatures });
 });
 
 const { protocolView: paidView } = await import('../src/dacs/protocol-purchases.mjs');
@@ -152,6 +157,7 @@ const writes = (b) => b.native.node.applied.filter(({ artifactKind }) => artifac
 
 async function pendingReport(t) {
   const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true, ownClocks: true }), p = await approvedPaidPurchase(b);
+  publishDeliverable(b, p);
   b.approval.script.push('refuse');
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
   const view = () => paidView(b.stored(p.id), { now: b.now }), report = view().resumeSuspensionId;
