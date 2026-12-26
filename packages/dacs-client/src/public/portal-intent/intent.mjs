@@ -330,6 +330,10 @@ export function describeIntent(intent) {
   const { listingRef, parties: [buyer, seller], generatedAt, terms, jobId } = intent.draft.value;
   const { price, deliverable, deadline, payoutBindings } = terms;
   const d = intent.delegation;
+  const supplied = ['the purchase number', 'account', 'job'];
+  if (d) supplied.push('the app’s session key');
+  if (intent.writes.length) supplied.push('the planned wallet write number');
+  const last = supplied.pop();
   const lines = [
     `Start this purchase with one approval (purchase ${intent.purchase}).`,
     '',
@@ -349,8 +353,8 @@ export function describeIntent(intent) {
     `Job: ${jobId}`,
     `Terms hash: ${intent.termsHash}`,
     ...(d ? [`App session key: ${d.sessionPublicKey}, for this seller, Listing and job only, from ${new Date(d.notBefore).toISOString()} until ${new Date(d.expiresAt).toISOString()}`] : []),
-    'Stated by this site and not checked by this page: the purchase number, the account, the job, the app’s session key and the planned number of the wallet write; whether this Listing is still offered.',
-    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. In a two-sided purchase, the service must check both before Pay.',
+    `The site supplies ${supplied.join(', ')} and ${last}. This page cannot independently confirm these details or whether the Listing is still offered.`,
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. Before you pay, confirm that both checks passed.',
     '',
     `This approval lets the wallet sign, in order and once each:`,
     ...intent.steps.map((step, i) => `${i + 1}. ${STEPS[step]}`),

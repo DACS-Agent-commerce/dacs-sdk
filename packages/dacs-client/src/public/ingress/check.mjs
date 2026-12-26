@@ -25,9 +25,9 @@ const SENTENCES = Object.freeze({
   'PROMPT-ORIGIN': 'the approval text was made for another website or another purpose.',
   'PROMPT-WALLET': 'the approval text names another wallet than yours.',
   'PROMPT-NETWORK': 'the approval text names another network or payment rail than this page accepts.',
-  'PROMPT-TIME': 'the approval has run out, or its times are not possible. Ask for a new one.',
+  'PROMPT-TIME': 'this page cannot confirm that the approval is valid now. Check the time or ask for a new approval.',
   'LISTING-SIGNATURE': 'the seller’s signature on the Listing could not be confirmed in this browser.',
-  'PROMPT-LISTING': 'the approval text does not match the Listing the seller signed.',
+  'PROMPT-LISTING': 'the signed Listing is invalid for this approval or does not match the approval text.',
   'PROMPT-TERMS': 'the approval text does not match the purchase terms this site sent.',
   'PROMPT-PROFILE': 'this page does not know this kind of purchase.',
 });

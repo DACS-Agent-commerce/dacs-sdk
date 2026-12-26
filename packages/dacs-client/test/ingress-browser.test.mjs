@@ -245,7 +245,9 @@ test('refuses an approval outside its time', async () => {
   const impossible = change(prompt({ issued: feb }), 'expires-at', '2026-02-30T00:05:00.000Z');
   refused(await checkPrompt(impossible, { ...own, now: () => feb }), 'PROMPT-TIME', 'expires-at');
   for (const clock of [() => NaN, () => Infinity, () => { throw Error(marker); }]) {
-    refused(await checkPrompt(prompt(), { ...own, now: clock }), 'PROMPT-TIME', 'issued-at');
+    const answer = await checkPrompt(prompt(), { ...own, now: clock });
+    refused(answer, 'PROMPT-TIME', 'issued-at');
+    assert.ok(answer.words.includes('this page cannot confirm that the approval is valid now.'));
   }
 });
 
@@ -373,9 +375,11 @@ test('the purchase start shows the Agreement that will be signed', async () => {
     'Price: 34 DEM (34000000000 OS)', draft.terms.deliverable.hash, draft.terms.deliverable.schemaUrl,
     iso(draft.generatedAt), iso(draft.terms.deadline), draft.jobId, ...draft.parties.map(p => p.bundleHash),
     `Network: demos-testnet · demos-native:DEM · chain ${chainIdentity} (fixed in this page; the current state of the chain is not checked here)`,
-    'Stated by this site and not checked by this page', 'seller’s credentials',
-    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. In a two-sided purchase, the service must check both before Pay.',
+    'The site supplies the purchase number, account, job and the planned wallet write number.',
+    'This page cannot independently confirm these details or whether the Listing is still offered.', 'seller’s credentials',
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. Before you pay, confirm that both checks passed.',
   ]) assert.ok(dialog.includes(value), value);
+  assert.doesNotMatch(dialog, /the app’s session key/);
   const agreementHash = digest(canonicalize(draft));
   assert.deepEqual(await agreementMessage(intent, draft, { ...intent.identity, now }),
     { agreementHash, message: `dacs-payee-bound-agreement:v1:${agreementHash}` });
@@ -539,7 +543,10 @@ test('refuses a Listing outside its period when the text names no Agreement', as
     const parts = prompt({ terms: termsFor(listing, withJob), issued: time });
     const answer = await checkPrompt(parts, { ...own, now: () => time });
     if (ok) accepted(answer);
-    else refused(answer, 'PROMPT-LISTING', 'listing');
+    else {
+      refused(answer, 'PROMPT-LISTING', 'listing');
+      assert.ok(answer.words.includes('the signed Listing is invalid for this approval or does not match the approval text.'));
+    }
   }
   for (const validity of [{ notBefore: first }, undefined, { notBefore: null }, { notBefore: first, notAfter: null }, []]) {
     const item = { ...listing, validity };
