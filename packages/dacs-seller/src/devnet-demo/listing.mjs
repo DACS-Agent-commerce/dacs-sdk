@@ -23,6 +23,7 @@ const unconfirmed = (detail, cause) => Object.assign(new OperationError('listing
  * verifies over its content hash. Pure: it reads nothing and calls no anchor, reader or wallet.
  */
 export function signedListingValid(listing, writer) {
+  try { canonicalize(listing); listing = structuredClone(listing); } catch { return false; }
   const input = signingBytesFor(listing, 'Listing', isListing);
   return input.ok && sameCanonicalClaimIdentity(listing.seller?.identity?.presentedBy, writer) && sameCanonicalClaimIdentity(listing.signature?.signer, writer)
     && verifyComponent({ signedBytes: input.value.bytes, signature: listing.signature });

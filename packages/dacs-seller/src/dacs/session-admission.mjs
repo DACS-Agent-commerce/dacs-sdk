@@ -129,6 +129,7 @@ export function sellerBundleProblem(bundle, listingIdentity, vetMode) {
 // DACS-1 BP-4 for a per-claim presentation: whether the presenter signed the
 // bundle's hash. Never throws on a bundle that has no such presentation.
 export function identityPresentationValid(bundle, bundleHash) {
+  try { canonicalize(bundle); bundle = structuredClone(bundle); } catch { return false; }
   const input = signingBytesFor(bundle, 'IdentityBundle', isIdentityBundle);
   if (!input.ok || input.value.recordHash !== bundleHash) return false;
   const isPresenter = claimIdentityMatcher(bundle.presentedBy);
@@ -512,6 +513,7 @@ const operatorRecipeJobs = new WeakSet();
 // later records must use that same authority. String pins cannot establish
 // durable snapshot authority. Recovered snapshots match by authenticated hash.
 export async function vetRecordProblem(record, { ref, jobId, role, party, bundleHash, verifier, vetMode, invocation, now, evidence, presence, sessionSnapshot, sessionRegistryPins }) {
+  try { canonicalize(record); record = structuredClone(record); } catch { return 'the Vet reference names no CompositeVerificationRecord'; }
   if (!isCompositeVerificationRecord(record)) return 'the Vet reference names no CompositeVerificationRecord';
   if (contentHash(record) !== ref?.contentHash) return 'the Vet record does not hash to its reference';
   if (record.jobId !== jobId || record.evaluatedParty !== party || record.bundleHash !== bundleHash) return 'the Vet record evaluates another job, party or bundle';

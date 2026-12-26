@@ -98,6 +98,7 @@ const released=(answer)=>answer?.disposition==='failed' && answer.resolved===tru
 // orchestrator mode the writer signs both records, so only the writer is
 // accepted as signer. The anchor's own mode is passed, never a caller's.
 function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
+  try { canonicalize(value); value = structuredClone(value); } catch { return false; }
   if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
   const signed=(passes,signer)=>{
     const input=signingBytesFor(value,kind,passes);

@@ -877,6 +877,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   };
 
   function authenticateBuyerBundle(bundle) {
+    try { canonicalize(bundle); bundle = structuredClone(bundle); } catch { throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative'); }
     if (!isIdentityBundle(bundle)) throw new SellerAgentError('buyer_bundle_invalid', 'buyer IdentityBundle is not normative');
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
     // CORE SIG-6: exactly the canonical unpadded Base64URL of 64 bytes.

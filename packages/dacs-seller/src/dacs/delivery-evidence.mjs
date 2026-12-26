@@ -1,6 +1,6 @@
 // Run-time port of http-mcp/src/dacs/delivery-evidence.mjs at DACS-Agent-commerce/frontend
 // 15fdf23: the whole file.
-import { isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
+import { canonicalize, isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 
@@ -9,6 +9,7 @@ const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&
 // True only for a signed native delivery SettlementEvidence whose exact bytes,
 // job, writer, logical address and deliverable anchor are canonical. Never throws.
 export function isNativeDeliveryEvidence(value,writer,logicalAddress){
+  try { canonicalize(value); value = structuredClone(value); } catch { return false; }
   if(!exact(value,['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'])
     ||!isSettlementEvidence(value)||value.evidenceVersion!=='1'||!isCanonicalJobId(value.jobId)||value.phase!=='deliver-storage-program'||value.outcome!=='success'
     ||!/^[0-9a-f]{64}$/.test(value.dacsSdkAuditSourceHash??'')||logicalAddress!==`dacs4:evidence:${value.jobId}`||!/^[0-9a-f]{64}$/.test(value.deliverableContentHash??'')

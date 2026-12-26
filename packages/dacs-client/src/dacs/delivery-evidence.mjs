@@ -1,10 +1,11 @@
-import { isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
+import { canonicalize, isCanonicalJobId, isSettlementEvidence } from '@kynesyslabs/dacs';
 import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).sort().join(',')===[...keys].sort().join(',');
 
 export function isNativeDeliveryEvidence(value,writer,logicalAddress){
+  try { canonicalize(value); value = structuredClone(value); } catch { return false; }
   const input=signingBytesFor(value,'SettlementEvidence',isSettlementEvidence);
   if(!input.ok||!exact(value,['evidenceVersion','jobId','phase','outcome','dacsSdkAuditSourceHash','deliverableContentHash','deliverableAnchor','observedAt','signature'])
     ||value.evidenceVersion!=='1'||!isCanonicalJobId(value.jobId)||value.phase!=='deliver-storage-program'||value.outcome!=='success'
