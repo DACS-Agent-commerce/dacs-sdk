@@ -112,6 +112,7 @@ export const WEIGHTS = {
     "cli-https-fixture-node.test.mjs": 6.9,
     "cli-init.test.mjs": 4.1,
     "cli-listing-adoption.test.mjs": 2,
+    "cli-listing-own-credentials.test.mjs": 3.5,
     "cli-listing-publish-operator-stop.test.mjs": 39,
     "cli-listing-publish-stages.test.mjs": 11.9,
     "cli-listing-publish.test.mjs": 4.9,

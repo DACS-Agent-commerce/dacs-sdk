@@ -254,8 +254,8 @@ test("a draft that was saved before a kill is signed only while the host's rules
   const work = { ...sides.buyer, moves: sides.buyer.moves.slice(0, 1), dir, input, now: NOW };
   // The opening is saved first, and then the draft of the offer of 8.
   expect(await runNegotiationChild(built, { ...work, stopAfter: 2 })).toEqual({ signal: "SIGKILL" });
-  for (const _again of [1, 2]) {
-    expect((await runNegotiationChild(built, { ...work, moves: [], most: 7.5 })).answer)
+  for (const most of [7.5, 7]) {
+    expect((await runNegotiationChild(built, { ...work, moves: [], most })).answer)
       .toMatchObject({ steps: [], status: "open", drafts: 1, numberGiven: 1, turnCount: 0 });
   }
   expect((await runNegotiationChild(built, { ...work, moves: [], most: 8 })).answer)

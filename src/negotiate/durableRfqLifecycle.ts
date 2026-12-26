@@ -2473,8 +2473,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     // The seller's valid signature over this plan shows that the proposal arrived.
     const outbox = record.outbox.map((entry) => {
       if (entry.packet.kind !== "agreement-proposal" || entry.state === "acknowledged") return entry;
-      const { reason: _reason, ...arrived } = entry;
-      return { ...arrived, state: "acknowledged" as const, updatedAt: receivedAt };
+      const arrived = { ...entry, state: "acknowledged" as const, updatedAt: receivedAt };
+      delete arrived.reason;
+      return arrived;
     });
     return write(
       record,

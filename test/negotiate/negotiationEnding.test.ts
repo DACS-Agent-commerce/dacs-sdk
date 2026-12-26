@@ -171,8 +171,8 @@ describe("a buyer who has signed the Agreement", () => {
       await client.resumeOutbox(JOB_ID);
       expect(await answer(client.receive(packet))).toBe("talk_ended");
     }
-    for (const _again of [1, 2]) {
-      expect(await answer(ours.client.resumeOutbox(JOB_ID))).toBe(`rejected: ${REFUSED}`);
+    for (const client of [ours.client, createDurableRfqLifecycleClient(ours.options)]) {
+      expect(await answer(client.resumeOutbox(JOB_ID))).toBe(`rejected: ${REFUSED}`);
     }
     expect((await ours.record()).failure?.class).toBe("transport");
     expect(mayCosign).toHaveBeenCalledTimes(1);
