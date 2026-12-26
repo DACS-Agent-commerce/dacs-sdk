@@ -36,7 +36,10 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
   let id = selected(), answer = protocol().delegatedCommandHandoffs?.[id]?.answer?.result?.answer;
   const prior = protocol().paymentProgress, saved = prior?.requestId === id ? prior : null;
   let pause = saved?.pause ?? (running(answer) ? FIRST_PAUSE_MS : 0);
-  let wait = saved ? Math.max(0, pause - Math.max(0, now() - saved.received)) : pause;
+  // Start one full pause on the corrected clock, even when it cannot fit in this call.
+  const time = now();
+  if (saved && time < saved.received) remember({ ...saved, received: time });
+  let wait = saved && time >= saved.received ? Math.max(0, pause - (time - saved.received)) : pause;
   for (;;) {
     let timeoutMs = budget;
     if (wait > 0) {
