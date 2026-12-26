@@ -52,6 +52,7 @@ function shop(stopAt = 0, sent = false) {
       get: async (name) => structuredClone(rows.get(name)),
       entries: async () => {
         if (locked && rows === source) node.onHistory?.();
+        if (rows === source && node.unread) throw new Error('TEST unreadable journal');
         return structuredClone([...rows]);
       },
       put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
@@ -632,6 +633,25 @@ test('a busy review preserves a confirmed end until the wallet records inclusion
   s.artifacts.get(wallet).included = true;
   await sweep();
   assert.equal(s.ended(), undefined);
+});
+
+for (const included of [true, false]) test(`unreadable wallet records withdraw a confirmed end, also while the review is busy (included=${included})`, async () => {
+  let time = 0;
+  const s = shop(), { transfer, intent } = s.first, sweep = s.open(() => time), hash = intent.input.artifact.agreementHash;
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  assert.equal(s.ended(), hash);
+  if (included) for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
+  s.node.unread = true;
+  s.node.onLock = () => { throw new Error('TEST busy wallet'); };
+  await sweep();
+  assert.equal(s.ended(), undefined);
+  s.node.unread = false;
+  s.node.onLock = undefined;
+  time += 120_000;
+  await sweep();
+  assert.equal(s.ended(), included ? undefined : hash);
 });
 
 test('the saved approval end survives readback of another write at the same number and startup', async () => {

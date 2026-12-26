@@ -8,13 +8,14 @@ const FIRST_RETRY_MS = 120_000, MAX_RETRY_MS = 900_000;
 export function commitmentSweep(journal, visit, ended, retryNow = () => performance.now()) {
   const retries = new Map();
   // The row on which an order's end was last confirmed. The host reads `ended` during a pass too, so a decision
-  // changes only when its own row did, or when a full look no longer confirms it.
+  // changes only when its own row did, when the wallet's records contradict it or can't be read (`contradicted`), or when a
+  // full look no longer confirms it.
   const confirmed = new Map();
   let next = 0, reviewNext = 0, running;
 
   async function run(startup, stop) {
     const limit = performance.now() + TURN_MS;
-    // Resolved rows get half of the turn, open orders the rest.
+    // No review starts after half of the turn. Open orders get the rest.
     const reviewLimit = startup ? limit : limit - TURN_MS / 2;
     const deadline = new AbortController();
     const signal = stop ? AbortSignal.any([stop, deadline.signal]) : deadline.signal;

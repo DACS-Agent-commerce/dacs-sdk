@@ -199,19 +199,22 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 
   const ended = new Map();
   // An inclusion or replacement can be saved separately from the artifact.
-  // Check all cached decisions against one snapshot before taking any locks.
+  // Check all cached decisions against one snapshot before taking any locks. A snapshot that can't be read withdraws them:
+  // the review under lock confirms each one again.
   const included = new Set(), operations = new Set();
-  const conflictsWith = hash => () => included.has(hash) || operations.has(replacementIdOf(hash));
+  let watched = false, unread = false;
+  const conflictsWith = hash => { watched = true; return () => unread || included.has(hash) || operations.has(replacementIdOf(hash)); };
   async function entries() {
     included.clear();
     operations.clear();
-    if (ended.size) {
+    unread = false;
+    if (watched) {
       try {
         for (const [key, record] of await source.entries()) {
           if (record?.stage === 'observed') included.add(record.hash);
           if (key.startsWith('eb/') && record?.lane === lane) operations.add(record.operationId);
         }
-      } catch { /* The locked review still checks the retained transaction. */ }
+      } catch { unread = true; }
     }
     const rows = await journal.entries();
     for (const [key, row] of rows) if (key.startsWith('demo/wallet/') && row?.included) included.add(row.hash);
