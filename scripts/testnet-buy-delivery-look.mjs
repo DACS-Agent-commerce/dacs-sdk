@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Read-only operator look at a retained purchase's saved payment and delivery
-// state in <state-dir>/purchases.sqlite. Opens SQLite read-only, never reads
-// handoff-secret, keystores, or policy files, and makes no network calls.
-// For a database in WAL mode, SQLite may create or rewrite -wal and -shm files
-// beside it when the directory is writable.
+// state in <state-dir>/purchases.sqlite. `paid` is `true` only when the saved
+// row status is `settled_verified` and `"unknown"` otherwise. Opens SQLite
+// read-only, never reads handoff-secret, keystores, or policy files, and makes
+// no network calls. For a database in WAL mode, SQLite may create or rewrite
+// -wal and -shm files beside it when the directory is writable.
 import { lstatSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -26,20 +27,6 @@ const REQUIRED_OPERATIONS_COLUMNS = Object.freeze([
   'job_id',
   'withdrawn_at',
 ]);
-const PAID_STAGES = new Set([
-  'committed',
-  'awaiting-claim',
-  'payment-evidenced',
-  'delivery-ready',
-  'delivered',
-  'awaiting-countersignature',
-  'completed',
-  'claim-rejected',
-  'evidence-rejected',
-  'delivery-rejected',
-  'bundle-rejected',
-]);
-
 const VERIFIED_DELIVERY_STAGES = new Set([
   'delivered',
   'awaiting-countersignature',
@@ -166,7 +153,7 @@ function summarizeRow(row) {
   const evidenceHold = delivery === null ? null : optionalObject(delivery, 'evidenceHold');
   const holdStatus = evidenceHold === null ? null : optionalString(evidenceHold, 'status');
 
-  const paid = row.status === 'settled_verified' && stage !== null && PAID_STAGES.has(stage);
+  const paid = row.status === 'settled_verified' ? true : 'unknown';
   const evidenceVerified = deliveryPresent
     && stage !== null
     && VERIFIED_DELIVERY_STAGES.has(stage)
@@ -192,10 +179,12 @@ function summarizeRow(row) {
 
 /**
  * Inspect the sole retained purchase in `--state-dir` read-only.
- * Writes one JSON line to `stdout` when a purchase row is readable (exit 0 only
- * when paid, delivery present, stage in `delivered`, `awaiting-countersignature`,
- * `completed`, or `delivery-ready`, and saved delivery has no `evidenceHold`),
- * or one closed `{ ok: false, code }` JSON line to `stderr` on usage (2) or refusal (1).
+ * Writes one JSON line to `stdout` when a purchase row is readable (`paid` is
+ * `true` only for `status === 'settled_verified'`, and `"unknown"` otherwise;
+ * exit 0 only when `paid === true`, delivery present, stage in `delivered`,
+ * `awaiting-countersignature`, `completed`, or `delivery-ready`, and saved
+ * delivery has no `evidenceHold`), or one closed `{ ok: false, code }` JSON
+ * line to `stderr` on usage (2) or refusal (1).
  */
 export function runDeliveryLook({ argv, stdout = process.stdout, stderr = process.stderr }) {
   try {
@@ -204,7 +193,7 @@ export function runDeliveryLook({ argv, stdout = process.stdout, stderr = proces
     const row = readSolePurchaseRow(dbPath);
     const summary = summarizeRow(row);
     stdout.write(`${JSON.stringify(summary)}\n`);
-    return summary.paid && summary.delivery.present && summary.delivery.evidenceVerified
+    return summary.paid === true && summary.delivery.present && summary.delivery.evidenceVerified
       ? EXIT_OK
       : EXIT_REFUSAL;
   } catch (error) {

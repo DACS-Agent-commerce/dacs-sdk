@@ -205,7 +205,7 @@ test('refuses unpaid, missing-delivery, rejected, and held delivery-ready purcha
       name: 'prepared unpaid',
       status: 'agreement_pending',
       state: { protocol: { stage: 'prepared' } },
-      paid: false,
+      paid: 'unknown',
       present: false,
       verified: false,
       holdStatus: null,
@@ -214,7 +214,7 @@ test('refuses unpaid, missing-delivery, rejected, and held delivery-ready purcha
       name: 'committed before payment',
       status: 'awaiting_approval',
       state: { protocol: { stage: 'committed' } },
-      paid: false,
+      paid: 'unknown',
       present: false,
       verified: false,
       holdStatus: null,
@@ -223,7 +223,7 @@ test('refuses unpaid, missing-delivery, rejected, and held delivery-ready purcha
       name: 'delivered stage without settled_verified status',
       status: 'payment_handoff',
       state: deliveredState({ stage: 'delivered' }),
-      paid: false,
+      paid: 'unknown',
       present: true,
       verified: true,
       holdStatus: null,
@@ -378,7 +378,7 @@ test('treats awaiting-countersignature and completed as verified only without an
       const res = runInProcess(['--state-dir', dir]);
       assert.equal(res.exitCode, EXIT_REFUSAL, `${stage} unpaid`);
       const parsed = JSON.parse(res.stdout.trim());
-      assert.equal(parsed.paid, false, `${stage} unpaid`);
+      assert.equal(parsed.paid, 'unknown', `${stage} unpaid`);
       assert.equal(parsed.delivery.evidenceVerified, true, `${stage} unpaid`);
     });
   }
@@ -463,16 +463,79 @@ test('treats awaiting-countersignature and completed as verified only without an
   }
 });
 
-test('marks settled_verified as unpaid when stage is outside PAID_STAGES', () => {
-  for (const stage of ['prepared', 'payment-observed', 'native-payment-evidence-held', 'unknown-stage']) {
+test('marks settled_verified as paid for any stage or missing protocol part while keeping delivery evidence separate', () => {
+  const cases = [
+    { label: 'prepared', state: deliveredState({ stage: 'prepared' }), stage: 'prepared', present: true, status: 'prepared', fulfilmentId: 'ful-1', deliverableRef: 'dacs4:deliverable:job-fixture-1' },
+    { label: 'payment-observed', state: deliveredState({ stage: 'payment-observed' }), stage: 'payment-observed', present: true, status: 'payment-observed', fulfilmentId: 'ful-1', deliverableRef: 'dacs4:deliverable:job-fixture-1' },
+    { label: 'native-payment-evidence-held', state: deliveredState({ stage: 'native-payment-evidence-held' }), stage: 'native-payment-evidence-held', present: true, status: 'native-payment-evidence-held', fulfilmentId: 'ful-1', deliverableRef: 'dacs4:deliverable:job-fixture-1' },
+    { label: 'unknown-stage', state: deliveredState({ stage: 'unknown-stage' }), stage: 'unknown-stage', present: true, status: 'unknown-stage', fulfilmentId: 'ful-1', deliverableRef: 'dacs4:deliverable:job-fixture-1' },
+    { label: 'no protocol part', state: {}, stage: null, present: false, status: null, fulfilmentId: null, deliverableRef: null },
+  ];
+  for (const tc of cases) {
     withDir((dir) => {
-      const db = createPurchaseDb(dir, [{ status: 'settled_verified', state: deliveredState({ stage }) }]);
+      const db = createPurchaseDb(dir, [{ id: 'pur_sv', accountId: 'acct-1', status: 'settled_verified', state: tc.state }]);
       db.close();
       const res = runInProcess(['--state-dir', dir]);
-      assert.equal(res.exitCode, EXIT_REFUSAL, stage);
-      const parsed = JSON.parse(res.stdout.trim());
-      assert.equal(parsed.paid, false, stage);
-      assert.equal(parsed.delivery.evidenceVerified, false, stage);
+      assert.equal(res.exitCode, EXIT_REFUSAL, tc.label);
+      assert.equal(res.stderr, '', tc.label);
+      assert.deepEqual(JSON.parse(res.stdout.trim()), {
+        schema: DELIVERY_LOOK_SCHEMA,
+        operationId: 'pur_sv',
+        accountId: 'acct-1',
+        status: 'settled_verified',
+        stage: tc.stage,
+        paid: true,
+        delivery: {
+          present: tc.present,
+          status: tc.status,
+          fulfilmentId: tc.fulfilmentId,
+          deliverableRef: tc.deliverableRef,
+          evidenceVerified: false,
+          holdStatus: null,
+        },
+      }, tc.label);
+    });
+  }
+});
+
+test('marks every other saved purchase status as paid unknown and exits 1 even when delivery is verified', () => {
+  const savedNonSettledStatuses = [
+    'agreement_pending',
+    'agreement_rejected',
+    'awaiting_approval',
+    'approved',
+    'payment_handoff',
+    'broadcast_reported',
+    'payment_uncertain',
+    'payment_mismatch',
+    'expired',
+    'terms_changed',
+    'cancelled',
+    'superseded',
+  ];
+  for (const status of savedNonSettledStatuses) {
+    withDir((dir) => {
+      const db = createPurchaseDb(dir, [{ id: 'pur_other', accountId: 'acct-1', status, state: deliveredState({ stage: 'delivered' }) }]);
+      db.close();
+      const res = runInProcess(['--state-dir', dir]);
+      assert.equal(res.exitCode, EXIT_REFUSAL, status);
+      assert.equal(res.stderr, '', status);
+      assert.deepEqual(JSON.parse(res.stdout.trim()), {
+        schema: DELIVERY_LOOK_SCHEMA,
+        operationId: 'pur_other',
+        accountId: 'acct-1',
+        status,
+        stage: 'delivered',
+        paid: 'unknown',
+        delivery: {
+          present: true,
+          status: 'delivered',
+          fulfilmentId: 'ful-1',
+          deliverableRef: 'dacs4:deliverable:job-fixture-1',
+          evidenceVerified: true,
+          holdStatus: null,
+        },
+      }, status);
     });
   }
 });
