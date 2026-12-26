@@ -312,7 +312,14 @@ function checkPrevious(previous, kind, runId, record) {
   return PAID_WRITES.filter(name => seen.has(name)).length;
 }
 
-async function readPrevious(fs, directory, id) {
+async function readRunRecord(fs, directory, id, file) {
+  try {
+    const bytes = await readNoFollowEvidence(fs, join(directory, file), RESULT_RECORD_MAX_BYTES);
+    return parseResultRecord(bytes).record;
+  } catch (cause) { throw runMismatch(id, `unreadable ${file}, limit ${RESULT_RECORD_MAX_BYTES} bytes`, cause); }
+}
+
+async function readRun(fs, directory, id, earlier, record) {
   const files = await runEntries(fs, directory, id, "runs/" + id, MAX_RUNS);
   if (!files) throw runMismatch(id, "missing run directory");
   if (files.length > MAX_RUNS) throw runMismatch(id, `too many run entries, limit ${MAX_RUNS}`);
@@ -320,11 +327,23 @@ async function readPrevious(fs, directory, id) {
   if (kinds.length > 1) throw runMismatch(id, "multiple run records, limit 1");
   const kind = kinds[0] ?? INSTALL;
   const file = kind + ".json";
-  if (!files.includes(file)) throw runMismatch(id, "missing run record and " + file);
-  try {
-    const bytes = await readNoFollowEvidence(fs, join(directory, file), RESULT_RECORD_MAX_BYTES);
-    return { kind, previous: parseResultRecord(bytes).record };
-  } catch (cause) { throw runMismatch(id, `unreadable ${file}, limit ${RESULT_RECORD_MAX_BYTES} bytes`, cause); }
+  if (earlier && !files.includes(file)) throw runMismatch(id, "missing run record and " + file);
+  let previous;
+  for (const entry of files) {
+    const candidate = await readRunRecord(fs, directory, id, entry);
+    if (earlier && entry === file) {
+      previous = candidate;
+      if (kind !== INSTALL) continue;
+    }
+    if (entry === RUN + ".json" && record.id === RUN + ":" + id) {
+      if (canonicalize(candidate) !== canonicalize(record)) throw runMismatch(id, "selected result");
+      continue;
+    }
+    if (!Array.isArray(candidate.evidence) || !candidate.evidence.every(isPlainObject)) throw runMismatch(id, entry + " evidence");
+    const write = candidate.evidence.find(item => PAID_WRITES.includes(item.name));
+    if (write) throw runMismatch(id, entry + " unexpected " + write.name);
+  }
+  return { kind, previous };
 }
 
 async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase) {
@@ -332,14 +351,14 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
   for (const name of PAID_WRITES) {
     if (!record.evidence.some(item => item.name === name)) throw runMismatch(runId, "missing " + name);
   }
-  if (!stamp) return;
   const names = await runEntries(fs, runs, runId, "runs", MAX_RUNS);
   if (!names) return;
   if (names.length > MAX_RUNS) throw historyMismatch(runId, `runs directory exceeds ${MAX_RUNS} entries`);
   for (const name of names.sort()) {
     const earlier = runStamp(name);
-    if (!earlier || earlier >= stamp) continue;
-    const { kind, previous } = await readPrevious(fs, join(runs, name), name);
+    const ordered = stamp && earlier && earlier < stamp;
+    const { kind, previous } = await readRun(fs, join(runs, name), name, ordered, record);
+    if (!ordered) continue;
     const writes = checkPrevious(previous, kind, name, record);
     await readDecisions(fs, root, purchase, { id: name, earlier });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw approvalMismatch(name, "agreement-create jobId");
