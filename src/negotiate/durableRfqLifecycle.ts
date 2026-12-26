@@ -24,11 +24,11 @@ import {
   closeIfOverdue,
   negotiationMembers,
   openRfqSession,
-  rfqSessionCheckpointHash,
   turnRefusal,
-  type OpenRfqSessionInput,
-  type RfqProposal,
-  type RfqSessionState,
+} from "./rfqSession.js";
+import {
+  rfqSessionCheckpointHash,
+  type OpenRfqSessionInput, type RfqProposal, type RfqSessionState,
 } from "./rfq.js";
 import {
   attachNegotiationSignature,

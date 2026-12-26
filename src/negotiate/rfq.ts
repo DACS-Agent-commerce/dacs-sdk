@@ -18,15 +18,10 @@ import {
   contentHash,
   sha256Hex,
 } from "../canonical/index.js";
-import {
-  snapshotCanonicalJson,
-  snapshotCanonicalJsonRead,
-} from "../canonical/snapshot.js";
+import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { identityBundleHash } from "../identity/bundle.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
-import { parseDemosAgentClaimReference } from "../identity/demos.js";
-import type { ChannelMessageAdmissionFailure } from "./channel.js";
 import {
   deriveMeteredPriceTerm,
   type FixedPricePartyInput,
@@ -34,19 +29,6 @@ import {
   type VerifiedListingInput,
 } from "./fixedPrice.js";
 import { requireCanonicalJobId } from "./jobId.js";
-import { negotiationChannelId } from "./negotiationId.js";
-import {
-  readNegotiationMessage,
-  type NegotiationMember,
-  type NegotiationRefusal,
-  type UnsignedNegotiationMessage,
-} from "./negotiationMessage.js";
-import {
-  nothingHappened,
-  refuseTurn,
-  type NegotiationTurnCode,
-  type NegotiationTurnRefusal,
-} from "./negotiationRefusals.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
 /** What this SDK negotiates: the buyer starts, 2 to 4 turns, 1 minute to 4 hours per turn. */
@@ -163,26 +145,7 @@ export type RfqChannelReservation = (
   input: Readonly<RfqChannelReservationInput>,
 ) => Promise<VerificationDecision> | VerificationDecision;
 
-export type OpenRfqSessionResult =
-  | { decision: "pass"; state: Readonly<RfqSessionState> }
-  | NegotiationTurnRefusal
-  | ChannelMessageAdmissionFailure;
-
-/** `repeated`: the message was saved before and changes nothing. A late message brings the ended `state` to save. */
-export type AdvanceRfqSessionResult =
-  | { decision: "pass"; state: Readonly<RfqSessionState>; repeated: boolean }
-  | (NegotiationTurnRefusal & { state?: Readonly<RfqSessionState> })
-  | (NegotiationRefusal & { reason: string })
-  | (ChannelMessageAdmissionFailure & { code?: undefined });
-
 type DataRecord = Record<string, unknown>;
-
-const DECISIONS: ReadonlySet<string> = new Set<VerificationDecision>([
-  "pass",
-  "fail",
-  "indeterminate",
-  "error",
-]);
 
 const hasOwn = (value: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
@@ -218,15 +181,8 @@ function isNonEmptyString(value: unknown): value is string {
   );
 }
 
-function isSafeTime(value: unknown): value is number {
+export function isSafeTime(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
-}
-
-function failure(
-  decision: Exclude<VerificationDecision, "pass">,
-  reason: string,
-): ChannelMessageAdmissionFailure {
-  return { decision, reason };
 }
 
 function decimalParts(value: string): { digits: bigint; scale: number } {
@@ -292,7 +248,7 @@ function roundedBandAmount(
   return canonicalAmountFromUnits(rounded, center.scale);
 }
 
-function compareDecimal(left: string, right: string): number {
+export function compareDecimal(left: string, right: string): number {
   const a = decimalParts(left);
   const b = decimalParts(right);
   const scale = Math.max(a.scale, b.scale);
@@ -451,7 +407,7 @@ function partyBinding(
   };
 }
 
-function rfqAuthority(input: OpenRfqSessionInput): {
+export function rfqAuthority(input: OpenRfqSessionInput): {
   listingPin: ListingPin;
   pricing: RfqPricing;
   initiator: "buyer" | "seller";
@@ -545,102 +501,7 @@ function rfqAuthority(input: OpenRfqSessionInput): {
   };
 }
 
-/** Open a CH-6-reserved RFQ session from the exact signed Listing authority. */
-export async function openRfqSession(
-  callerInput: OpenRfqSessionInput,
-  reserveChannelId: RfqChannelReservation,
-): Promise<OpenRfqSessionResult> {
-  if (
-    typeof reserveChannelId !== "function" ||
-    nodeTypes.isProxy(reserveChannelId)
-  ) {
-    return failure(
-      "error",
-      "durable RFQ channel reservation is unavailable or unsafe",
-    );
-  }
-  let input: OpenRfqSessionInput;
-  let authority: ReturnType<typeof rfqAuthority>;
-  let channelId: string;
-  try {
-    input = snapshotCanonicalJson(callerInput, "RFQ session input");
-    if (!isSafeTime(input.startedAt)) {
-      return failure("error", "RFQ session start time is malformed");
-    }
-    authority = rfqAuthority(input);
-    if (!authority.supported) return refuseTurn("negotiation.talk_limits");
-    channelId = negotiationChannelId({
-      jobId: input.jobId,
-      listingRef: authority.listingPin,
-      buyer: authority.buyer.primaryClaim,
-      seller: authority.seller.primaryClaim,
-      buyerNonce: input.buyerNonce,
-      sellerNonce: input.sellerNonce,
-    });
-  } catch {
-    return failure(
-      "error",
-      "RFQ session authority is malformed or inconsistent",
-    );
-  }
-
-  const reservation = deepFreeze({
-    reservationVersion: "1" as const,
-    jobId: input.jobId,
-    listingPin: authority.listingPin,
-    channelId,
-    members: [authority.buyer.primaryClaim, authority.seller.primaryClaim] as [
-      string,
-      string,
-    ],
-  });
-  let decision: unknown;
-  try {
-    decision = await reserveChannelId(reservation);
-  } catch {
-    return failure("error", "durable RFQ channel reservation failed");
-  }
-  if (typeof decision !== "string" || !DECISIONS.has(decision)) {
-    return failure(
-      "error",
-      "durable RFQ channel reservation returned malformed state",
-    );
-  }
-  if (decision !== "pass") {
-    return failure(
-      decision as Exclude<VerificationDecision, "pass">,
-      `durable RFQ channel reservation returned ${decision}`,
-    );
-  }
-
-  const initiator =
-    authority.initiator === "buyer"
-      ? authority.buyer.primaryClaim
-      : authority.seller.primaryClaim;
-  return {
-    decision: "pass",
-    state: deepFreeze({
-      rfqSessionVersion: "1",
-      jobId: input.jobId,
-      listingPin: authority.listingPin,
-      channelId,
-      buyer: authority.buyer,
-      seller: authority.seller,
-      pricing: authority.pricing,
-      initiator: authority.initiator,
-      maxTurns: authority.maxTurns,
-      timeoutMs: authority.timeoutMs,
-      startedAt: input.startedAt,
-      awaitingSince: input.startedAt,
-      expectedSender: initiator,
-      lastSequence: 0,
-      turnCount: 0,
-      status: "open",
-    }),
-  };
-}
-
-function otherMember(state: Readonly<RfqSessionState>, sender: string): string {
+export function otherMember(state: Readonly<RfqSessionState>, sender: string): string {
   return sender === state.buyer.primaryClaim
     ? state.seller.primaryClaim
     : state.buyer.primaryClaim;
@@ -735,7 +596,7 @@ function validStandingProposal(
   }
 }
 
-function validateStoredState(value: RfqSessionState): boolean {
+export function validateStoredState(value: RfqSessionState): boolean {
   if (
     !isRecord(value) ||
     !exactKeys(
@@ -882,153 +743,6 @@ function validateStoredState(value: RfqSessionState): boolean {
     return value.terminalReason !== undefined;
   }
   return value.lastSequence > standing.sequence && value.terminalReason !== undefined;
-}
-
-/** Buyer and seller as message authors. Each claim holds its own key, so the two always belong together. */
-export function negotiationMembers(
-  { buyer, seller }: Readonly<RfqSessionState>,
-): [NegotiationMember, NegotiationMember] {
-  const member = ({ primaryClaim }: RfqSessionPartyBinding): NegotiationMember => {
-    const agent = parseDemosAgentClaimReference(primaryClaim);
-    return {
-      claim: agent?.canonicalIdentity ?? primaryClaim,
-      keyType: "ed25519",
-      publicKey: agent?.publicKey ?? null,
-    };
-  };
-  return [member(buyer), member(seller)];
-}
-
-function ended(
-  state: Readonly<RfqSessionState>,
-  status: Exclude<RfqSessionStatus, "open" | "accepted">,
-  sentence: string,
-): Readonly<RfqSessionState> {
-  const next: RfqSessionState = { ...state, status, terminalReason: nothingHappened(sentence) };
-  delete next.agreed;
-  return deepFreeze(next);
-}
-
-/** Ends a talk that has waited past `deadline`, the last moment that is on time. It needs no message. */
-export function closeIfOverdue(
-  state: Readonly<RfqSessionState>,
-  now: number,
-  deadline = state.awaitingSince + state.timeoutMs,
-): Readonly<RfqSessionState> {
-  const running = state.status === "open" || state.status === "accepted";
-  return running && now > deadline
-    ? ended(state, "timed-out", "No answer in time.")
-    : state;
-}
-
-/**
- * Why a message doesn't fit the state, or null. The first check that fails
- * decides. The same checks run before this side signs a message of its own.
- */
-export function turnRefusal(
-  state: Readonly<RfqSessionState>,
-  message: UnsignedNegotiationMessage,
-  agreementSigned: boolean,
-): NegotiationTurnCode | null {
-  if (state.status !== "open" && state.status !== "accepted") return "negotiation.talk_ended";
-  if (agreementSigned) return "negotiation.talk_accepted";
-  if (message.sequence <= state.lastSequence) return "negotiation.number_old";
-  if (message.type === "abort") return null;
-  if (state.status === "accepted") return "negotiation.talk_accepted";
-  if (!sameCanonicalClaimIdentity(message.sender, state.expectedSender)) return "negotiation.turn_not_yours";
-  if ((message.type === "offer") !== (state.turnCount === 0)) return "negotiation.turn_type";
-  if (message.refs !== undefined && message.refs.repliesTo !== state.lastSequence) return "negotiation.turn_reply";
-  if (message.type === "reject") return null;
-  const { price } = message.body;
-  if (message.type === "accept") {
-    const offered = state.standingProposal?.price;
-    return offered !== undefined && price.currency === offered.currency &&
-      compareDecimal(price.amount, offered.amount) === 0
-      ? null
-      : "negotiation.price_mismatch";
-  }
-  try {
-    validateRfqProposal({ rfqProposalVersion: "1", price }, state.pricing);
-    return null;
-  } catch {
-    return "negotiation.price_range";
-  }
-}
-
-/** The state after a message that {@link turnRefusal} let pass, saved at `savedAt`. */
-export function applyRfqTurn(
-  state: Readonly<RfqSessionState>,
-  message: UnsignedNegotiationMessage,
-  messageHash: string,
-  savedAt: number,
-): Readonly<RfqSessionState> {
-  const { sequence } = message;
-  const sender = sameCanonicalClaimIdentity(message.sender, state.buyer.primaryClaim) ? "Buyer" : "Seller";
-  const next = { ...state, lastSequence: sequence, lastMessageHash: messageHash };
-  if (message.type === "abort") return ended(next, "aborted", `${sender} ended the negotiation.`);
-  next.turnCount += 1;
-  if (message.type === "reject") return ended(next, "rejected", `${sender} declined.`);
-  next.awaitingSince = Math.max(state.awaitingSince, savedAt);
-  const { price } = message.body;
-  if (message.type === "accept") {
-    return deepFreeze({ ...next, status: "accepted", agreed: { ...price, sequence, messageHash } });
-  }
-  const proposer = state.expectedSender;
-  next.standingProposal = { rfqProposalVersion: "1", price, sequence, proposer };
-  if (next.turnCount >= state.maxTurns) return ended(next, "max-turns", "No more turns.");
-  return deepFreeze({ ...next, expectedSender: otherMember(state, proposer) });
-}
-
-/**
- * Apply one received message. `receivedAt` is this side's own clock; the
- * sender's `sentAt` decides nothing. `saved` holds the messages this side has
- * already saved, and `agreementSigned` says whether its own signature on the
- * Agreement is among them. `deadline` replaces the time limit of the state. A
- * refusal changes nothing, except that a late message brings the `timed-out`
- * state to save.
- */
-export async function advanceRfqSession(
-  callerState: RfqSessionState,
-  candidateMessage: Uint8Array,
-  receivedAt: number,
-  saved: readonly { sequence: number; messageHash: string }[] = [],
-  agreementSigned = false,
-  deadline?: number,
-): Promise<AdvanceRfqSessionResult> {
-  let state: RfqSessionState;
-  try {
-    state = snapshotCanonicalJsonRead(callerState, "RFQ session state");
-  } catch {
-    return failure("error", "RFQ session state is malformed");
-  }
-  if (!validateStoredState(state) || !isSafeTime(receivedAt)) {
-    return failure(
-      "error",
-      "RFQ session state or trusted receipt time is inconsistent",
-    );
-  }
-  const read = readNegotiationMessage(candidateMessage, state.channelId, negotiationMembers(state));
-  if (read.decision !== "pass") {
-    return { ...read, reason: `negotiation message refused: ${read.code}` };
-  }
-  const { message, messageHash } = read;
-  if (saved.some((earlier) => earlier.messageHash === messageHash)) {
-    return { decision: "pass", state: deepFreeze(state), repeated: true };
-  }
-  if (saved.some((earlier) => earlier.sequence === message.sequence)) {
-    return refuseTurn("negotiation.number_conflict");
-  }
-  const current = agreementSigned ? state : closeIfOverdue(state, receivedAt, deadline);
-  if (current.status === "timed-out") {
-    return { ...refuseTurn("negotiation.turn_late"), state: deepFreeze(current) };
-  }
-  const code = turnRefusal(state, message, agreementSigned);
-  if (code !== null) return refuseTurn(code);
-  return {
-    decision: "pass",
-    state: applyRfqTurn(state, message, messageHash, receivedAt),
-    repeated: false,
-  };
 }
 
 /** Stable content key for an authenticated durable RFQ state checkpoint. */

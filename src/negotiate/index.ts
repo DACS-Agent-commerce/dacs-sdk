@@ -33,8 +33,6 @@ export type { NegotiationTurnCode, NegotiationTurnRefusal } from "./negotiationR
 export {
   deriveRfqPriceBand,
   validateRfqProposal,
-  openRfqSession,
-  advanceRfqSession,
   rfqSessionCheckpointHash,
   type RfqPriceBand,
   type RfqPricing,
@@ -51,9 +49,11 @@ export {
   type OpenRfqSessionInput,
   type RfqChannelReservationInput,
   type RfqChannelReservation,
-  type OpenRfqSessionResult,
-  type AdvanceRfqSessionResult,
 } from "./rfq.js";
+export {
+  openRfqSession, advanceRfqSession,
+  type OpenRfqSessionResult, type AdvanceRfqSessionResult,
+} from "./rfqSession.js";
 export {
   deriveRfqAgreement,
   signRfqAgreement,
