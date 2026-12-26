@@ -8,7 +8,7 @@ import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
-const { askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { ask, askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -86,6 +86,29 @@ test('a late answer is used only under the seller\'s own proof over the exact co
   await second.call('reportWalletResult', { txHash: b.buyerPays(second) });
   const inTime = b.relayed(PAYMENTS).slice(from);
   assert.ok(inTime.length > 0 && inTime.every(({ host: { headers } }) => typeof headers[PEER] === 'string' && headers[PROOF] === undefined), 'signed by the session key and by nothing else');
+});
+
+test("the buyer's own program is never refused for its number of requests from a late report to the delivery, also after a restart", async (t) => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true }), { b, p } = w, before = b.relayed(PAYMENTS).length;
+  const answers = () => b.relayed(PAYMENTS).slice(before).map(({ host }) => host.status);
+  w.minute(31);
+  const held = w.hold(), first = ask(b, savedReport(b));
+  let asking = null;
+  try {
+    await held.reached;
+    // The program looks up and reports again every second while the payment runs.
+    for (const count of [10, 20]) {
+      asking = outcomeOf(() => p.call('protocolRecheck'));
+      for (const end = Date.now() + 45_000; answers().length < count && !answers().includes(429) && Date.now() < end;) await new Promise((resolve) => { setTimeout(resolve, 25); });
+      assert.ok(answers().length >= count, `${count} answers: ${answers()}`);
+      if (count === 10) { b.restart(); await asking; }
+    }
+  } finally { held.release(); }
+  await first;
+  await asking;
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+  assert.deepEqual(answers().filter((status) => status === 429), []);
 });
 
 test('a paid order whose seller gives no usable answer reads as paid and not confirmed, whatever the reason', async (t) => {

@@ -14,7 +14,7 @@ import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { isFinalPaymentAnswer, paymentTxHash } from './seller-agent.mjs';
 import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
-import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, PAYMENT_IN_PROGRESS, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
+import { isPaymentInProgress, PAYMENT_ANSWER_WAIT_MS, PAYMENT_IN_PROGRESS } from './seller-payment-dispatch.mjs';
 import { signSessionAnswer } from './seller-session-answer.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -313,7 +313,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   A payment command without a pointer whose capability or delegation has ended is the buyer's late report, and it alone goes on after
  *   that end. It passes every other capability check, and then the chain decides: the transfer must lie in a block before the end the
  *   buyer's wallet signed. The agent then does the work of the payment that is still missing (`agent.submitLatePayment`), once per job at a
- *   time and at most SELLER_BACKGROUND_PAYMENTS_MAX at once; the same report made meanwhile is answered `payment_in_progress`. It
+ *   time; the same report made meanwhile is answered `payment_in_progress`. It
  *   resolves with `{ status, text, sessionAnswer }`: `text` is the canonical `{ request: { requestId, route, jobId, bodyHash }, result: { answer } }`
  *   and `sessionAnswer` the seller key's own proof of it (signSessionAnswer), made on every ask and never stored. A report that is not
  *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log.
@@ -536,7 +536,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         || scope.expiresAt !== Math.min(sessions.state(jobId).expiresAt, delegation.payload.expiresAt)) scopeRefused();
       const input = { jobId, txHash: paymentTxHash(payload.txHash), payerPayingKey: payload.payerPayingKey, nativePaymentEvidence: payload.nativePaymentEvidence,
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
-      if (running === undefined ? lateRuns.size >= SELLER_BACKGROUND_PAYMENTS_MAX : running.givenUp || running.claim !== canonicalize(input)) refuse('late_payment_busy', 408);
+      if (running !== undefined && (running.givenUp || running.claim !== canonicalize(input))) refuse('late_payment_busy', 408);
       const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
       // The payment row's own afterEffect adds the job's signed CREATEs, as it does for an answer in time.
       const outcome = { status: 200, text: JSON.stringify(paid) }, decorated = await hookRowOf(route)?.afterEffect?.({ jobId, payload }, outcome) ?? outcome;

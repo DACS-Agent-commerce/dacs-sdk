@@ -361,7 +361,7 @@ export const WEIGHTS = {
     "seller-publish-trace.test.mjs": 0.8,
     "seller-raw-json.test.mjs": 9,
     "seller-readonly-answers.test.mjs": 3.4,
-    "seller-request-places.test.mjs": 0.8,
+    "seller-request-places.test.mjs": 8,
     "seller-resume-hint.test.mjs": 4.1,
     "seller-resume-proof-durability.test.mjs": 44.2,
     "seller-saved-request.test.mjs": 2,
