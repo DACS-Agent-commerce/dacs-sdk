@@ -198,3 +198,41 @@ test('a delegated client without both reader methods is not built', async t => {
     }
   }
 });
+
+test('a timed out Agreement state read repeats its saved bytes once within the approval', async t => {
+  const { SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(b);
+  const { send } = b.connector, reads = [];
+  b.connector.send = options => {
+    if (options.path === DACS_SELLER_SESSION_PATHS.commands && JSON.parse(options.body).body.route === DACS_SELLER_HTTP_PATHS.state) {
+      reads.push(options);
+      if (reads.length === 1) throw new SellerHttpsConnectorError('response-body', 'timeout', 'deadline');
+    }
+    return send(options);
+  };
+  await p.call('agreementSubmit', { agreementSignature: b.walletSign(protocol(b, p).planned.agreementMessage) });
+  assert.equal(b.stored(p.id).status, 'awaiting_approval');
+  assert.deepEqual(reads[1].body, reads[0].body);
+  assert.deepEqual(reads.slice(0, 2).map(read => read.deadlineMs), [15000, 15000]);
+  assert.equal(reads.filter(read => read.body.equals(reads[0].body)).length, 2);
+  assert.equal(b.commandSends(DACS_SELLER_HTTP_PATHS.commitments).length, 1);
+});
+
+test('a timed out commitment stays pending for recheck', async t => {
+  const { SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await plannedPurchase(b);
+  const { send } = b.connector, commitments = [];
+  b.connector.send = options => {
+    if (options.path === DACS_SELLER_SESSION_PATHS.commands && JSON.parse(options.body).body.route === DACS_SELLER_HTTP_PATHS.commitments) {
+      commitments.push(options.body);
+      if (commitments.length === 1) throw new SellerHttpsConnectorError('response-body', 'timeout', 'deadline');
+    }
+    return send(options);
+  };
+  await p.call('agreementSubmit', { agreementSignature: b.walletSign(protocol(b, p).planned.agreementMessage) });
+  assert.equal(b.stored(p.id).status, 'agreement_pending');
+  assert.equal(commitments.length, 1);
+  await p.call('protocolRecheck');
+  assert.equal(b.stored(p.id).status, 'awaiting_approval');
+  assert.deepEqual(commitments, [commitments[0], commitments[0]]);
+});

@@ -273,6 +273,9 @@ async function run(options, context) {
     }, fs);
     const { provenance } = identities;
     const candidate = await ports.loadFrozenArtifacts({ releaseSetDirectory: options["release-set"], provenance, sourceRoot });
+    if (!Object.hasOwn(candidate.policy, "seller") || !Object.hasOwn(candidate.policy, "sellerOrigin")) {
+      throw new QualificationRunError("policy_invalid", "Set seller and sellerOrigin in scripts/release-policy.json before freezing the checkout.");
+    }
     const graphs = await ports.qualificationGraphIdentities({
       provenance, receiptsDirectory: options.receipts, evidenceDirectory: options.evidence,
     }, fs);

@@ -389,8 +389,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
-    const authenticatedRecord = async (native) => {
-      const saved = await retained(logicalAddress, expectedWriter);
+    const authenticatedRecord = async (native, saved) => {
       // An explicit projection never falls back to mutable public provenance. A
       // wallet-adopted record uses its exact retained authorization message.
       // Fixture/default reads keep their historical rich-projection path.
@@ -408,15 +407,25 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) mark('native readback binds another delivery scope');
       return record;
     };
+    // A signed Agreement matching the wallet's plan names exactly one address. Before adoption the signature comes from dispatch history.
+    const plan = expectedArtifactKind === 'Agreement' && await retained(logicalAddress, expectedWriter);
+    const signed = projection ?? plan?.authorizedTransaction;
+    if (plan?.artifactKind === 'Agreement' && plan.authorizationProfile === 'embedded-storage-anchor-create' && signed?.content) {
+      if (!signedCreateMatchesPlan(signed.content, plan)) reject('invalid', 'the signed CREATE differs from the retained Agreement');
+      await chainIdentity();
+      const native = await nativeRead(signed.content.to);
+      return authenticatedRecord(native, plan.stage === 'handoff-issued' && !plan.authorizedTransaction ? null : plan);
+    }
+    const authenticateListed = async (native) => authenticatedRecord(native, await retained(logicalAddress, expectedWriter));
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
     const native = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
-      known = authenticatedRecord(own);
+      known = authenticateListed(own);
       await known.catch(() => {});
     });
     if (!native) return { status: 'absent', evidenceMode: mode };
-    return known ?? authenticatedRecord(native);
+    return known ?? authenticateListed(native);
   }
 
   // Current-state half of `read` for a receipt this adapter already

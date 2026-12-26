@@ -4,6 +4,7 @@ import { isRecord, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
+import { isWalletLaneKey } from '../wallet/wallet-lane.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -17,14 +18,27 @@ export const CLOSE_REQUIRED = 'close-required';
 // No binding/readback lane is used: those lanes persist their observations.
 export async function readIssuedArtifacts({sourceCapability,writer,jobId,unknownOnly=false}) {
   const address=`0x${writer.slice('did:demos:agent:'.length)}`;
-  const rows=(await sourceCapability.journal.entries()).map(([,value])=>value).filter(value=>
-    value?.signedTransaction?.content?.from===address && value.signedTransaction.content.type==='storageProgram'
-    && value.signedTransaction.content.data?.[1]?.data?.jobId===jobId && (!unknownOnly || value.stage!=='observed'));
-  const projections=new Map(rows.map(value=>[value.hash,value.signedTransaction]));
+  const projections = new Map();
+  for (const [key, value] of await sourceCapability.journal.entries()) {
+    const content = value?.signedTransaction?.content;
+    if (content?.from !== address || content.type !== 'storageProgram' || content.data?.[1]?.data?.jobId !== jobId) continue;
+    const { hash, signedTransaction, stage } = value;
+    if (unknownOnly && stage === 'observed') continue;
+    if (unknownOnly && isWalletLaneKey(key) && stage === 'broadcast-accepted') {
+      if (typeof hash === 'string' && TRANSFER_HASH.test(hash) && signedTransaction.hash === hash && sha256Hex(JSON.stringify(content)) === hash
+        && value.anchorReceipt?.transactionRef?.value === hash && value.observation === 'native-read-visible') continue;
+      // Another row for this hash cannot establish the wallet's observation.
+      projections.set(hash, null);
+    } else if (projections.get(hash) !== null) projections.set(hash, signedTransaction);
+  }
   if(!projections.size)return null;
   const reader=createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,sourceCapability,journal:createInMemoryDemosSr2Journal()});
   const records=[];
   for(const [hash,projection] of projections){
+    if (!projection) {
+      records.push({ hash, status: 'indeterminate', reason: 'The wallet CREATE and its observation must agree.' });
+      continue;
+    }
     const metadata=projection.content.data[1].metadata;
     try{
       const record=await reader.read(metadata.logicalAddress,{expectedWriter:writer,expectedArtifactKind:metadata.artifactKind,signedProjection:projection});

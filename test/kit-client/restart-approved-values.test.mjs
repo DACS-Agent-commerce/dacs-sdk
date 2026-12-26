@@ -1,12 +1,13 @@
 // A buyer program opened again after the seller's commitment needs the saved values for approval, handoff and the wallet guard.
 import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { prepareCompletedPurchase, savedOperation, sendNativePayment, signAsBuyer, submitCompletedAgreement } from './client-purchase.mjs';
 import { webSession } from './host-session.mjs';
 import { createProtocolPurchases } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
-import { CHANGED_VALUES, FEE_LIMITS, askedOf, changedProgram, copyFiles, editSaved, firstProgram, openProgram, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
+import { CHANGED_VALUES, FEE_LIMITS, askedOf, changedProgram, copyFiles, editSaved, firstProgram, heldBeforeReboot, openProgram, payAndFinish, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 import { releasedPurchase } from './released-purchase.mjs';
 
 const REFUSAL = 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase';
@@ -84,6 +85,80 @@ for (const state of ['awaiting_approval', 'approved']) {
     assert.deepEqual(writesOf(setup.node), { agreements: 1, payments: 0 });
   });
 }
+
+async function signedAnswer(world, purchase) {
+  const request = requestOf(purchase);
+  const { challengeId, message } = await world.service.issueApprovalChallenge({ ...request, address: purchase.address });
+  return { ...request, challengeId, signature: signAsBuyer(world, message) };
+}
+
+function approvalRows({ paths }, { operationId, challengeId }) {
+  const db = new DatabaseSync(paths.dbPath, { readOnly: true });
+  try {
+    const { consumed_at, consumed_by } = db.prepare('SELECT consumed_at, consumed_by FROM challenges WHERE id = ?').get(challengeId);
+    const approvals = db.prepare('SELECT challenge_id FROM approvals WHERE operation_id = ?').all(operationId);
+    return { used: consumed_at !== null, by: consumed_by, approvals: approvals.map(row => row.challenge_id) };
+  } finally { db.close(); }
+}
+
+async function refusedAnswer(world, setup, purchase, answer, refusal = { code: SCOPE, message: REFUSAL }) {
+  const before = savedOperation(world, purchase.operationId), asked = askedOf(world, setup, purchase);
+  await assert.rejects(world.service.approve(answer), refusal);
+  assert.deepEqual(approvalRows(setup, answer), { used: false, by: null, approvals: [] });
+  assert.deepEqual(savedOperation(world, purchase.operationId), before);
+  assert.equal(world.coordinates.get(purchase.operationId), null);
+  assert.deepEqual(askedOf(world, setup, purchase), asked);
+}
+
+test('a payment challenge survives a restart and is consumed once with the approved values', async (t) => {
+  const { setup, purchase } = await startedPurchase(t);
+  await run(setup.world, purchase);
+  await submitCompletedAgreement(setup.world, purchase);
+  const answer = await signedAnswer(setup.world, purchase);
+  await setup.world.close();
+  for (const name of Object.keys(CHANGED_VALUES)) {
+    await t.test(name, async (t) => {
+      const { world, restore } = await changedProgram(t, setup, purchase, name);
+      try { await refusedAnswer(world, setup, purchase, answer); } finally { await world.close(); restore?.(); }
+    });
+  }
+  await t.test('another buyer', async (t) => {
+    const world = await openProgram(t, setup, { hostSession: parts => webSession({ ...parts, buyer: setup.fixture.sellerClaim }) });
+    await refusedAnswer(world, setup, purchase, answer);
+  });
+  const world = await openProgram(t, setup), rival = await openProgram(t, setup);
+  const programs = [world, rival];
+  const results = await Promise.allSettled(programs.map(program => program.service.approve(answer)));
+  const winner = results.findIndex(result => result.status === 'fulfilled');
+  assert.notEqual(winner, -1);
+  const handoff = results[winner].value, other = results[1 - winner];
+  assert.equal(handoff.operation.status, 'payment_handoff');
+  assert.equal(other.status, 'rejected');
+  assert.equal(other.reason.code, 'invalid_state');
+  assert.deepEqual(approvalRows(setup, answer), { used: true, by: purchase.operationId, approvals: [answer.challengeId] });
+  const paying = programs[winner];
+  await paying.guardPayment(purchase, handoff);
+  const sent = await sendNativePayment(paying, { method: 'sendTransaction', params: [handoff.payload] }, { operationId: purchase.operationId });
+  assert.equal(sent.success, true);
+  assert.deepEqual(writesOf(setup.node), { agreements: 1, payments: 1 });
+});
+
+test('a renewal before commitment requires the approved values and the connection named in the challenge', async (t) => {
+  const { setup, purchase } = await startedPurchase(t);
+  await run(setup.world, purchase, { to: 'delegation signed' });
+  await setup.world.close();
+  await heldBeforeReboot(t, setup, purchase);
+  const holder = await openProgram(t, setup), answer = await signedAnswer(holder, purchase);
+  const { world: changed } = await changedProgram(t, setup, purchase, 'write fee');
+  await refusedAnswer(changed, setup, purchase, answer, { code: SCOPE, message: 'The approved values differ or are missing. No payment was started. This purchase can continue only with the approved values.' });
+  const rival = await restart(t, setup, changed);
+  await refusedAnswer(rival, setup, purchase, answer, { code: 'binding_mismatch' });
+  const renewed = await holder.service.approve(answer);
+  assert.deepEqual([renewed.operation.status, renewed.payload], ['agreement_pending', null]);
+  assert.equal(snapshotOf(holder, purchase).holder.instance, holder.journal.instance);
+  assert.deepEqual(approvalRows(setup, answer), { used: true, by: purchase.operationId, approvals: [] });
+  assert.deepEqual(writesOf(setup.node), { agreements: 0, payments: 0 });
+});
 
 const guardKey = ({ terms }) => walletLane({ network: terms.network, chainIdentity: terms.domain.chainIdentity, address: terms.buyer.wallet });
 const alreadyIssued = { code: 'native_payment_already_issued' };

@@ -173,7 +173,7 @@ const HANDED_OUT_STATUSES = ['payment_handoff', 'broadcast_reported', 'payment_u
 /** What a refusal may say about the payment of `operation`: that it may have been sent once it was handed out, else `before`. */
 export const paymentSoFar = (operation, before = 'nothing was signed or sent') => (HANDED_OUT_STATUSES.includes(operation?.status) ? HANDED_OUT : before);
 
-const PAID_HELD = 'paid; the payment has arrived and the seller is checking it (its block came at or after the end of this approval, so a person at the seller releases the delivery; send no second payment, keep the transaction hash and ask the seller)';
+const PAID_HELD = 'paid. This program verified the payment on the chain. Its block came at or after the end of this approval. A person at the seller must release the delivery. Send no second payment. Keep the transaction hash and ask the seller.';
 const PAID_OPEN = 'paid, delivery not confirmed yet; do not pay again', HELD_HERE = `${PAID_OPEN} (held: `;
 /** The text of a paid purchase that this program holds and does not ask the seller about, with `why` in plain words. */
 export const paidHeldText = (why) => `${HELD_HERE}${why})`;

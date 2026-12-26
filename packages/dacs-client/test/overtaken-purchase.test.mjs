@@ -350,22 +350,35 @@ test('with seven minutes of the seller session left a payment is approved and ha
 test('a purchase approved on another connection with nothing saved to compare is asked for no approval and handed to no wallet, and it can be cancelled', async (t) => {
   const refusal = 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase';
   const elsewhere = { bindingDigest: '1'.repeat(64) };
-  for (const state of ['awaiting_approval', 'approved']) {
+  for (const when of ['before challenge', 'after challenge', 'restore and retry']) {
     const w = await retainedLaneWorld(t, standIns), p = await w.seedCommitted('TEST-other-connection'), request = { operationId: p.operationId, token: p.token };
     seedSession(w, p, {});
-    if (state === 'awaiting_approval') {
+    let answer;
+    if (when === 'before challenge') {
       seedSession(w, p, elsewhere);
       await assert.rejects(w.service.issueApprovalChallenge({ ...request, address: w.wallet.address }), { code: 'approval_scope_changed', message: refusal });
       assert.equal(w.table('challenges'), '[]', 'the wallet is asked for no approval');
     } else {
       const { challengeId, message } = await w.service.issueApprovalChallenge({ ...request, address: w.wallet.address });
+      answer = { ...request, challengeId, signature: w.wallet.signHex(message) };
+      const unused = w.table('challenges');
       seedSession(w, p, elsewhere);
-      for (const refused of [await w.service.approve({ ...request, challengeId, signature: w.wallet.signHex(message) }), await w.service.prepareHandoff(request)]) {
-        assert.deepEqual([refused.refused, refused.refusal, refused.payload], ['approval_scope_changed', refusal, null]);
-      }
+      await assert.rejects(w.service.approve(answer), { code: 'approval_scope_changed', message: refusal });
+      assert.equal(w.table('challenges'), unused);
+      assert.equal(w.table('approvals'), '[]');
+      await assert.rejects(w.service.prepareHandoff(request), { code: 'invalid_state', message: 'purchase is awaiting_approval' });
     }
-    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], [state, null, 0], state);
-    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true, state);
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId), w.sends()], ['awaiting_approval', null, 0], when);
+    if (when === 'restore and retry') {
+      seedSession(w, p, {});
+      const { operation, payload } = await w.service.approve(answer);
+      assert.deepEqual([operation.status, payload.content.nonce], ['payment_handoff', NUMBER]);
+      await assert.rejects(w.service.approve(answer), { code: 'invalid_state', message: 'purchase is payment_handoff' });
+      assert.deepEqual(JSON.parse(w.table('approvals')).map(row => row.challenge_id), [answer.challengeId]);
+      assert.equal(w.history(p).filter(event => event.type === 'payment_handoff').length, 1);
+    } else {
+      assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true, when);
+    }
   }
 });
 test('with less than seven minutes of the permission left no payment is approved or handed to the wallet, and with seven minutes it is', async (t) => {
