@@ -521,10 +521,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const domain = await currentDomain();
     const dacs = await protocol.prepareTerms({ verification, domain, mode });
     await assertBuyerFunds(wallet, verification.price);
-    const nonceFence = await readAnchorNonceFence(wallet).catch(error => {
-      error.details = { openPaidOrders: paidOrders.list(scope) };
-      throw error;
-    });
+    const nonceFence = await readAnchorNonceFence(wallet).catch(error => paidOrders.laneRefusal(scope, error));
     const preparedAt = new Date(now()).toISOString();
     const approvalExpiresAt = new Date(now() + approvalTtlMs).toISOString();
     const terms = {

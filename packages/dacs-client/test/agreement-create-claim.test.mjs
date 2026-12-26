@@ -650,16 +650,22 @@ const refusesOrders = (promise, id, code = 'open_paid_order') => assert.rejects(
   return true;
 });
 
-function pendingPayment(w) {
-  const id = earlierOrder(w, 'payment_handoff');
+function paymentNumber(w, id, nonceFence) {
   w.coordinates.save({ operationId: id, kind: 'dem-transfer', network: 'testnet', from: w.buyer.address,
-    nonceFence: 6, expectedNonce: 7, target: w.seller.address, amountOs: '1000000000', payload: {} });
+    nonceFence, expectedNonce: nonceFence + 1, target: w.seller.address, amountOs: '1000000000', payload: {} });
+}
+
+function pendingPayment(w, nonceFence = 6) {
+  const id = earlierOrder(w, 'payment_handoff');
+  paymentNumber(w, id, nonceFence);
   return id;
 }
 
 test('Agreement submission reviews the current orders before the exchange', async t => {
   const w = agreementCreateWorld(t), id = w.purchase(), paid = earlierOrder(w);
+  const exchange = t.mock.method(globalThis[Symbol.for('TEST-wallet-protocol-flow')], 'exchange');
   await refusesOrders(w.submit(id), paid);
+  assert.equal(exchange.mock.callCount(), 0);
   assert.equal(w.row(id).state.protocol.walletAnchor, undefined);
   assert.deepEqual(spent(w), { questions: 0, requests: 0, broadcasts: 0 });
 });
@@ -705,3 +711,24 @@ test('a retained CREATE uses stage checks and readback with an unreadable order 
   assert.deepEqual(w.row(id).state.protocol.walletAnchor, saved.walletAnchor);
   assert.deepEqual(spent(w), before);
 });
+
+for (const read of ['matching', 'different', 'unreadable']) {
+  test(`the wallet guard checks a cancelled payment against a ${read} account number`, async t => {
+    const w = agreementCreateWorld(t), id = w.purchase();
+    await w.submit(id);
+    const before = spent(w), fence = w.node.nonce;
+    const older = pendingPayment(w, fence);
+    w.ops.transition(older, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
+    paymentNumber(w, id, fence);
+    if (read === 'different') w.options.chain.getAddressNonce = () => fence + 1;
+    if (read === 'unreadable') w.options.chain.getAddressNonce = () => { throw new Error('TEST-unreadable'); };
+    if (read === 'matching') {
+      assert.deepEqual(await w.reachGuard(id), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+    } else {
+      await refusesOrders(w.reachGuard(id), older);
+      assert.equal(w.row(id).state.protocol.nativePaymentLaneIssued, undefined);
+    }
+    assert.equal(w.row(older).status, 'cancelled');
+    assert.deepEqual(spent(w), before);
+  });
+}

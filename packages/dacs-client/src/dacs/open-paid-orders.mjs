@@ -17,7 +17,7 @@ function readStore(read) {
 // its number or a checked execution failed. Cancellation text is descriptive.
 function couldLand(row, events) {
   const end = events.findLast(event => event.type === 'cancelled')?.data;
-  if (typeof end?.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && end.nonceFence === row.fence) return false;
+  if (Number.isSafeInteger(row.fence) && row.fence >= 0 && typeof end?.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && end.nonceFence === row.fence) return false;
   if (end?.txHash && end.txHash === row.txHash && end.nonceFence === row.fence
     && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash)
       || (row.failed === 'failed' && row.observedHash === end.txHash))) return false;
@@ -59,8 +59,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       WHERE o.kind = 'purchase' AND o.id != ? AND o.status IN
         ('settled_verified','payment_mismatch','payment_handoff','broadcast_reported','payment_uncertain','cancelled')
         AND (o.account_id = ? OR json_extract(o.terms, '$.buyer.wallet') = ?)
-        AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') = ?)
-        AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') = ?)
+        AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
+        AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
       ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId));
   }
 
@@ -91,10 +91,13 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       }
       if (unresolved.has(row.status) && terms.buyer.wallet === operation.terms.buyer.wallet) blocking ??= row;
       const paid = row.status === 'settled_verified';
-      const settled = paid && !row.paidAt ? readStore(() => ops.history(row.id).find(event => event.type === 'settled_verified')) : null;
+      const settled = paid && !row.paidAt ? readStore(() => {
+        const event = ops.history(row.id).find(entry => entry.type === 'settled_verified');
+        return event && { at: event.at, txHash: event.data.txHash };
+      }) : null;
       orders.push({ operationId: row.id, listingId: terms.listing.listingId, version: terms.listing.version,
         payment: paid ? 'paid' : row.status === 'payment_mismatch' ? 'mismatch' : 'unknown',
-        paidAt: paid ? row.paidAt ?? settled?.at ?? null : null, txHash: row.txHash ?? settled?.data.txHash ?? null });
+        paidAt: paid ? row.paidAt ?? settled?.at ?? null : null, txHash: row.txHash ?? settled?.txHash ?? null });
     }
     if (blocking && signing) throw new OperationError('unresolved_payment', 'Resolve the outstanding wallet payment before signing.',
       { operationId: blocking.id, status: blocking.status, openPaidOrders: orders });
@@ -129,7 +132,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   // Preserve the native wallet lane's own refusal, including a blocker on
   // a different Listing or a publication.
   function laneRefusal(operation, error) {
-    if (error?.code === 'unresolved_payment') {
+    if (error?.code === 'unresolved_payment' || error?.code === 'anchor_nonce_unavailable') {
       try { error.details = { ...error.details, openPaidOrders: list(operation) }; }
       catch (cause) {
         if (cause?.code !== 'open_paid_order_unknown') throw cause;
@@ -147,7 +150,12 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   }
 
   function acknowledge(operation, operationIds, assertNativeAgreement, assertNoUnresolved) {
-    assertNativeAgreement(operation);
+    // Return the refusal so the portal's expiry is committed with the transaction.
+    try { assertNativeAgreement(operation); }
+    catch (error) {
+      if (error?.code === 'agreement_required') return error;
+      throw error;
+    }
     if (!['agreement_pending', 'awaiting_approval', 'approved'].includes(operation.status)) return new OperationError('invalid_state', `purchase is ${operation.status}`);
     assertNoUnresolved(operation);
     const orders = list(operation, true);

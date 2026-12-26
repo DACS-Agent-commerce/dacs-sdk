@@ -487,3 +487,61 @@ test('the saved signing status and the open order list use the same handoff inde
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => [order.operationId, order.payment]), [[otherOrder, 'unknown']]);
   await warning(w.plan(id), [otherOrder]);
 });
+
+test('a saved consumer needs the cancelled transfer’s number', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-missing-number', 'payment_handoff');
+  w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { consumedBy: txHash, nonceFence: null } });
+  w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(old);
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => [order.operationId, order.payment]), [[old, 'unknown']]);
+});
+
+test('review reports an unreadable settlement event when coordinates are absent', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-event', 'payment_handoff', { coordinates: false });
+  w.ops.transition(old, 'payment_handoff', 'settled_verified', { data: { txHash } });
+  w.db.prepare("UPDATE operation_events SET data = 'null' WHERE operation_id = ? AND type = 'settled_verified'").run(old);
+  w.restart();
+  await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+for (const field of ['seller.claim', 'listing.listingId']) {
+  test(`an empty ${field} on an account order refuses preparation and review`, async t => {
+    const w = world(t, true);
+    const { operation: { id } } = await w.prepare();
+    const old = previous(w, 'TEST-empty', 'settled_verified', { wallet: other });
+    w.db.prepare("UPDATE operations SET terms = json_set(terms, ?, '') WHERE id = ?").run(`$.${field}`, old);
+    w.restart();
+    await assert.rejects(w.prepare({ idempotencyKey: 'TEST-next' }), { code: 'open_paid_order_unknown' });
+    assert.equal(w.ops.findByKey(accountId, 'purchase', 'TEST-next'), null);
+    await assert.rejects(w.ack(id, old), { code: 'open_paid_order_unknown' });
+    assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  });
+}
+
+test('the anchor nonce refusal keeps its cause when the order list cannot be read', async t => {
+  const w = world(t, false);
+  const old = previous(w, 'TEST-unreadable');
+  w.db.prepare("UPDATE operations SET state = '{' WHERE id = ?").run(old);
+  const cause = new Error('TEST-nonce');
+  w.chain.getAddressNonce = () => { throw cause; };
+  await assert.rejects(w.prepare(), error => {
+    assert.equal(error.code, 'anchor_nonce_unavailable');
+    assert.equal(error.cause, cause);
+    return true;
+  });
+  assert.equal(w.ops.findByKey(accountId, 'purchase', request.idempotencyKey), null);
+});
+
+test('review saves expiry for an elapsed purchase without a native Agreement', async t => {
+  const w = world(t, true);
+  const earlier = previous(w, 'TEST-paid');
+  const id = previous(w, 'TEST-elapsed', 'awaiting_approval', { native: false, coordinates: false });
+  await assert.rejects(w.ack(id, earlier), { code: 'agreement_required' });
+  w.restart();
+  assert.equal(w.get(id).status, 'expired');
+  assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  assert.equal(w.ops.history(id).at(-1).type, 'expired');
+});
