@@ -1054,8 +1054,8 @@ const CONTEXT_COMMAND_FIELDS = Object.freeze({ [DACS_SELLER_HTTP_PATHS.contextCh
 const BINDING_GATED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
 // The refusal of a commitment or payment command whose Agreement binding the stored row does not confirm.
 const unconfirmedBinding = () => new OperationError('invalid_state', 'the seller has not confirmed the Agreement binding; nothing was sent');
-// The delivery states in which a payment answer points at the Deliverable.
 const lateReports = new Set();
+// The delivery states in which a payment answer points at the Deliverable.
 const DELIVERY_READY = new Set(['delivery-ready', 'delivered']);
 // The Agreement coordinator's proposal identity and a signed state answer's `resumeHint`, each with exactly these members (sorted).
 const TRANSPORT_IDENTITY_NAMES = ['agreementHash', 'buyer', 'jobId', 'planHash', 'proposalHash', 'seller'];

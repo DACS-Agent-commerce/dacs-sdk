@@ -156,6 +156,10 @@ If a resume's answer is lost, each recheck and the next act read its outcome fro
 If the payment is not found, the buyer is told the outcome is unknown, and the next act inside the window sends the same resume request again. If the request that resume was signed with has expired by then, the buyer looks the command up under the same ID, which resumes nothing, and goes on with ordinary payment commands.
 If the process stops while a resume is unanswered, the purchase is suspended again once the mark passes, and nothing is sent until the buyer acts. Resume calls wait up to 35 seconds; other seller commands keep the 15-second default.
 
+For an unanswered payment, use the displayed `resumeSuspensionId` in `protocolRecheck`. If a suspension is shown, use `sellerSuspension.id`. The client checks the chain and the stored request. During each explicit action, an unanswered lookup and an unsigned 408 `peer_expired` on the scoped request allow at most one linked request for the same payment and CREATE. A live holder keeps the claim.
+
+After the approval ended, check the delivery without an ID. A seller can accept a late report for a prepared CREATE after verifying the original payment. Contact the seller if the delivery was withheld. Do not pay again. An undecided or rate-limited answer to any request for that payment delays its next late report by five seconds, also after a lookup, a restart and the end of the session.
+
 Each request is saved before it is sent, and a repeat or restart sends the saved bytes again under the same request ID. A proposal sent again with the same payload takes its saved request ID, or its saved answer with nothing sent. A proposal whose answer was lost is sent again under its own request ID; once the seller has bound the Agreement it refuses that request, and the same proposal goes once under a new request ID that carries the Agreement hash. A seller refusal the buyer authenticated at begin, bootstrap, identity or a command is saved; the call and every repeat reject with the seller's code and `details.status`, and nothing more is sent. A commitment or payment that the seller answered without a result is the exception: a later check asks for it again (see [Seller answer classification](#seller-answer-classification)). The two session renewal methods refuse a delegated purchase.
 
 Passive: `assertBuyerAccess`, `supportsMode`, `readIssued`, `readIssuedPayment`, `observeReportedPayment`, `assertSellerReceiptReservation`, `readRetainedNativePaymentLane`, `readClaimedCreate`
@@ -175,7 +179,7 @@ The ceilings are the buyer's own limits. They need not equal the seller's, but a
 
 ### createPurchaseService
 
-Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
+Active: `prepare`, `acknowledgePaidOrders`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativePaymentLane`, `reportWalletResult`, `cancel`, `retireUnsentAgreementPlan`, `agreementBeginRequest`, `agreementBeginAccept`, `agreementIdentity`, `agreementDelegation`, `agreementIdentityAccept`, `agreementContextAccept`, `agreementPlan`, `agreementSubmit`, `completionRequest`, `completionCountersign`, `protocolRecheck`, `settleRetainedPayment`, `settleRetainedAgreement`
 
 
 After a buyer declines the Agreement CREATE page or lets it expire, call
@@ -239,6 +243,12 @@ restart or clock rollback keeps that fact. Status and portal reads alone
 do not write it. Use `verifyDeal` or `protocolRecheck` to check the same
 hash again. A later proof can still settle the payment. Held purchase
 actions continue to show diagnostic guidance.
+
+Open paid orders: before the buyer signs, show him the `openPaidOrders` that `prepare` returned. The list covers the same seller and Listing across versions for the same account or wallet, oldest first. Each entry gives the operation ID, Listing ID, version, payment status, payment time and, where known, the transaction hash. A cancelled payment may still appear as `unknown`. A verified payment, or a finalized Agreement CREATE by the wallet at that number on the same chain, can account for it. A higher wallet number alone leaves it open.
+
+After the buyer reviewed the list, call `acknowledgePaidOrders({ operationId, token, operationIds })` with the current purchase ID, its handoff token and every listed ID. A new or changed entry needs a fresh review. Before the handoff a nonempty list must match the review exactly. In `payment_handoff` the buyer can review again until the wallet guard is issued, and the guard accepts a shorter list when every remaining entry is unchanged. A review never issues a handoff or a guard again. No review is needed when every entry is a cancelled native transfer by this wallet at the exact payment number on the same chain. An `unresolved_payment` of the same wallet still blocks signing. A saved order that cannot be read and could belong to the buyer blocks the review with `open_paid_order_unknown`.
+
+A chain client of your own that observes DEM payments needs `getNetworkInfo` to verify the signature of an included transfer. Without a readable answer the payment stays unverified.
 
 Payment recovery: `protocolRecheck` on a native protocol purchase at `payment_handoff`, `payment_uncertain` or `broadcast_reported` that is not yet verified first recovers its payment from the buyer's own records, then continues as before. It reads the wallet journal and the chain only; it never signs, sends, approves or issues a wallet guard.
 - A saved transaction hash with a stored report of it (`broadcast_reported` or `reported_hash_replaced`) is verified as it is.
@@ -938,7 +948,7 @@ Run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK.
 
 ## Completing a public purchase
 
-Use `driveCompletedPublicPurchase` with the purchase service, protocol, wallet and chain from one testnet host.
+Use `driveCompletedPublicPurchase` with the purchase service, protocol, wallet and chain from one testnet host. When it finds open paid orders that need a review before the first signature, it stops with `open_paid_order`: show `details.openPaidOrders` to the buyer, acknowledge them for `details.operationId`, and repeat the call with the same inputs.
 Pass the seller’s canonical public HTTPS origin and a verified Listing with a positive integer version.
 The service verifies the Listing again before creating a purchase.
 The protocol needs a seller-held session, an Agreement context and native payment and delivery readers.
