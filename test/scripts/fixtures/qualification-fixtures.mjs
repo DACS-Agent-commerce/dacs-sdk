@@ -45,7 +45,10 @@ export function lockWith(extra) {
 function resultRecord(kind, bindings) {
   const record = { id: `${kind}:run-1`, kind, status: "passed", authority: "production", bindings, evidence: [], cause: null };
   if (TEST_RUN_KINDS.has(kind)) record.testRun = { suiteSha256: digest("sha256", `suite ${kind}`), reportSha256: digest("sha256", `report ${kind}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: digest("sha256", "driver") });
+  if (kind === "two-process-run") {
+    Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: digest("sha256", "driver") });
+    record.evidence = ["agreement-create", "payment"].map(name => ({ name: `paid-write-${name}`, sha256: digest("sha256", name) }));
+  }
   if (kind === "empty-directory-install") record.nodeVersions = ["v20.19.0", "v22.12.0"];
   return record;
 }
@@ -93,11 +96,14 @@ export async function frozenSet({ model, root = "/work" } = {}) {
       if (revision !== commit || !Object.hasOwn(files, path)) throw new Error("unknown checkout file");
       return files[path];
     };
-    const request = { method: "sendTransaction", address: "buyer", purpose: "agreement", content: {
+    function accept(seq, kind, request) {
+      writeFile(join(evidenceDirectory, "approvals", runId, `decision-${seq}.json`), canonicalBytes({ seq, at: 1, mode: "policy", decision: "accept",
+        reason: null, kind, requestSha256: digest("sha256", canonicalBytes(request)), request }));
+    }
+    accept(1, "agreement-create", { method: "sendTransaction", address: "buyer", purpose: "agreement", content: {
       action: "immutable DACS storage anchor CREATE", artifactKind: "Agreement", jobId, feeCeilingOs: "1",
-    } };
-    writeFile(join(evidenceDirectory, "approvals", runId, "decision-1.json"), canonicalBytes({ seq: 1, at: 1, mode: "policy", decision: "accept",
-      reason: null, kind: "agreement-create", requestSha256: digest("sha256", canonicalBytes(request)), request }));
+    } });
+    accept(2, "payment", { method: "sendTransaction", address: "buyer", purpose: "purchase", content: { action: "native DEM transfer", feeCeilingOs: "1" } });
   }
   if (model) stagePurchase(bindings.sourceCommit, "run-1", Buffer.from("driver"), "seller-id", "https://seller.test", "job-1");
   return { ...inputs, archives: identities.archives, fs, graphs, bindings, records, writeResult, writeFile, stagePurchase };

@@ -32,6 +32,7 @@ async function setup(pins = reviewed) {
   record.evidence = paid;
   set.writeResult(record);
   await model.fs.unlink(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"));
+  await model.fs.unlink(join(set.evidenceDirectory, "approvals/run-1/decision-2.json"));
   const checkout = { ...policy };
   delete checkout.seller;
   delete checkout.sellerOrigin;

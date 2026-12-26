@@ -1170,8 +1170,9 @@ async function twoProcessSetup(t, checkout = false) {
   const context = { ...cleanContext, env: nodeEnv, fs: nodeEvidenceFs, ...fixedClock(0), ports };
   const runs = join(options.evidence, "runs"), runDirectory = join(runs, "run-19700101T000000Z-abababab");
   const read = kind => JSON.parse(readFileSync(join(runDirectory, kind + ".json")));
-  const produce = record => {
-    if (record?.kind === runKind) {
+  const produce = async record => {
+    if (record?.kind === runKind && model.listVisible(join(EVIDENCE, "approvals")).includes("run-1")) {
+      await model.fs.unlink(join(EVIDENCE, "approvals/run-1"));
       set.stagePurchase(bindings.sourceCommit, "run-19700101T000000Z-abababab", readFileSync(fixturePath("stand-in-child")), listing.seller, sellerOrigin, "job");
     }
     if (record) set.writeResult(record);
