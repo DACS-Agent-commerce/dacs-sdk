@@ -3,12 +3,25 @@
 // reports a payment as verified, and a verified row covers the reported payment only.
 import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
 import { classifyStepError } from './limits.mjs';
+import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
 
 /** TOKEN_WINDOW_MS bounds every token-authenticated call: 14 minutes from the monotonic reading before `prepare`. */
 export const TOKEN_WINDOW_MS = 840_000;
+
+/** COMMIT_WAIT_DEADLINE_MS bounds waiting for the seller's commitment: 5 minutes, capped by the token window. */
+export const COMMIT_WAIT_DEADLINE_MS = 300_000;
+
+/** COMMIT_WAIT_INTERVAL_MS spaces commitment rechecks by the delegated reask gap (5 seconds). */
+export const COMMIT_WAIT_INTERVAL_MS = 5_000;
+
+/** COMMIT_WAIT_MAX_ATTEMPTS caps how many `protocolRecheck` calls one run makes while waiting for the commitment. */
+export const COMMIT_WAIT_MAX_ATTEMPTS = 12;
+
+/** AGREEMENT_COMMIT_PENDING_MESSAGE tells the operator nothing was paid and how to continue at the commit wait limit. */
+export const AGREEMENT_COMMIT_PENDING_MESSAGE = 'The seller has not committed yet; nothing was paid, and the same command continues this purchase.';
 
 // How often the active continuation re-observes a reported payment; it never repeats a payment or Agreement call.
 const POLL_INTERVAL_MS = 2_000;
@@ -98,8 +111,9 @@ const cellMatches = (value, cell) => cell === '*' ? typeof value === 'string' &&
 /**
  * PURCHASE_STEPS is the runner's closed routing table for one TP-1 purchase, keyed by the operation's `status`, its
  * protocol `stage` and the last completed local step. `next` names the one next call, or a stop: `poll` re-observes the
- * reported payment, `success` is the verified Deliverable, `agreementCommitPending` stops refused, `bootstrapFailed`
- * stops refused, and `approval` and `paymentHandoff` drive the payment. A pair no row names stops the run.
+ * reported payment, `success` is the verified Deliverable, `agreementCommitPending` waits and rechecks within the token
+ * window, `bootstrapFailed` and `agreementRejected` stop refused, and `approval` and `paymentHandoff` drive the payment.
+ * A pair no row names stops the run.
  */
 export const PURCHASE_STEPS = Object.freeze([
   Object.freeze({ status: 'agreement_pending', stage: 'identity', completed: 'prepare', next: 'agreementBeginRequest' }),
@@ -119,6 +133,7 @@ export const PURCHASE_STEPS = Object.freeze([
     completed: ['reportWalletResult', 'verify-deal-poll'], next: 'poll' }),
   Object.freeze({ status: 'settled_verified', stage: ['delivery-ready', 'delivered'], completed: ['reportWalletResult', 'verify-deal-poll'], next: 'success' }),
   Object.freeze({ status: '*', stage: 'bootstrap-failed', completed: '*', next: 'bootstrapFailed' }),
+  Object.freeze({ status: 'agreement_rejected', stage: '*', completed: '*', next: 'agreementRejected' }),
 ]);
 
 // The record step name for a completed local step, so a stop names a value the result writer admits.
@@ -161,7 +176,20 @@ export function createRunRecord(startedAt) {
 const CREATE_HASH = /^[0-9a-f]{64}$/;
 const SLEEP = Symbol('purchase poll wait');
 
-const sleep = (clock, ms) => new Promise((resolve) => { clock.setTimer(() => resolve(SLEEP), ms); });
+const sleep = (clock, ms, latch) => new Promise((resolve) => {
+  if (latch?.stopped()) { resolve(SLEEP); return; }
+  let settled = false, timer, unsubscribe;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clock.clearTimer(timer);
+    unsubscribe?.();
+    resolve(SLEEP);
+  };
+  timer = clock.setTimer(finish, ms);
+  if (settled) return;
+  unsubscribe = latch?.subscribe?.(finish);
+});
 
 /**
  * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
@@ -348,8 +376,9 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           assertActive();
           stepOf('agreement-submit'); completed = 'agreementSubmit';
         } else if (next === 'agreementCommitPending') {
-          record.step('agreement-submit', 'refused', 'agreement_commit_pending');
-          latch.stop('refused');
+          currentStep = 'agreement-submit';
+          const advanced = await awaitAgreementCommit({ waitBeforeFirst: true });
+          if (advanced) continue;
           break;
         } else if (next === 'approval') {
           currentStep = 'payment-approval';
@@ -390,6 +419,11 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
           record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'refused', 'bootstrap_failed');
           latch.stop('refused');
           break;
+        } else if (next === 'agreementRejected') {
+          record.step(RECORD_STEP_OF[completed] ?? 'agreement-submit', 'refused', 'agreement_rejected');
+          lastCodes = { code: 'agreement_rejected' };
+          latch.stop('refused');
+          break;
         } else {
           record.step(RECORD_STEP_OF[completed] ?? 'prepare', 'unknown', 'unexpected_purchase_state');
           latch.stop('unknown-outcome');
@@ -403,6 +437,47 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
     return await finish();
   } finally {
     clock.clearTimer(tokenTimer);
+  }
+
+  // Bounded wait for the seller's commitment using the service's own recheck of the saved purchase (no new submit or signatures).
+  async function awaitAgreementCommit({ waitBeforeFirst }) {
+    const stopPending = () => {
+      if (latch.stopped()) return false;
+      record.step('agreement-submit', 'refused', 'agreement_commit_pending');
+      lastCodes = { code: 'agreement_commit_pending', action: CONTINUE_SAME_COMMAND_ACTION };
+      latch.stop('refused');
+      return false;
+    };
+    if (typeof buyer.service.protocolRecheck !== 'function') return stopPending();
+    const end = Math.min(tokenWindowEnd, clock.now() + COMMIT_WAIT_DEADLINE_MS);
+    let attempts = 0;
+    let wait = waitBeforeFirst;
+    for (;;) {
+      if (latch.stopped()) return false;
+      if (operation?.state?.protocol?.sellerSuspension) return stopPending();
+      if (attempts >= COMMIT_WAIT_MAX_ATTEMPTS || clock.now() >= end) return stopPending();
+      if (wait) {
+        const remaining = end - clock.now();
+        if (remaining <= 0) return stopPending();
+        await sleep(clock, Math.min(COMMIT_WAIT_INTERVAL_MS, remaining), latch);
+        if (latch.stopped()) return false;
+        if (clock.now() >= end) return stopPending();
+      }
+      wait = true;
+      attempts += 1;
+      let expire;
+      const expired = new Promise((resolve) => { expire = resolve; });
+      const timer = clock.setTimer(() => expire(DEADLINE), Math.max(0, end - clock.now()));
+      let answer;
+      try {
+        answer = await activeCall(() => Promise.race([
+          Promise.resolve().then(() => buyer.service.protocolRecheck({ operationId, token })), expired,
+        ]));
+      } finally { clock.clearTimer(timer); }
+      if (answer === DEADLINE || clock.now() >= end) return stopPending();
+      operation = answer?.operation ?? operation;
+      if (operation?.status !== 'agreement_pending') return true;
+    }
   }
 
   // One bounded active observation pass: poll while the pair stays in a poll row, stop at the window or the latch.
@@ -435,7 +510,7 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
         latch.stop('unknown-outcome');
         return false;
       }
-      await sleep(clock, POLL_INTERVAL_MS);
+      await sleep(clock, POLL_INTERVAL_MS, latch);
     }
     return false;
   }
@@ -451,7 +526,8 @@ export async function runPurchase({ buyer, passiveReadback, latch, record, selec
       catch (error) { refuseStep('readback', error); }
     }
     record.stop = { reason: latch.reason() ?? 'none', ...(lastCodes.code === undefined ? {} : { code: lastCodes.code }),
-      ...(lastCodes.causeCode === undefined ? {} : { causeCode: lastCodes.causeCode }) };
+      ...(lastCodes.causeCode === undefined ? {} : { causeCode: lastCodes.causeCode }),
+      ...(lastCodes.action === undefined ? {} : { action: lastCodes.action }) };
     record.success = success;
     return record;
   }

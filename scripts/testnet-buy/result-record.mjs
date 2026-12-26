@@ -12,6 +12,8 @@ const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 // The one next step after an unknown outcome: read back from the same state directory before any new buy.
 const UNKNOWN_OUTCOME_ACTION = 'readback_same_state_dir_before_new_buy';
+/** Fixed stop action when waiting for the seller's commitment reaches its limit without paying. */
+export const CONTINUE_SAME_COMMAND_ACTION = 'continue_same_command';
 const STEPS = new Set([
   'seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify', 'prepare', 'agreement-begin-request',
   'agreement-begin-accept', 'agreement-identity', 'agreement-delegation', 'agreement-identity-accept', 'agreement-context-accept',
@@ -61,8 +63,13 @@ function transactionEntry(entry) {
 function stopEntry(stop) {
   const reason = known(STOP_REASONS, stop?.reason, 'stop reason');
   if (reason !== 'unknown-outcome') {
+    const codes = codesOf(stop);
+    if (reason === 'refused' && codes.code === 'agreement_commit_pending') {
+      if (stop.action !== undefined && stop.action !== CONTINUE_SAME_COMMAND_ACTION) throw invalid(`stop action must be ${CONTINUE_SAME_COMMAND_ACTION}`);
+      return { reason, ...codes, action: CONTINUE_SAME_COMMAND_ACTION };
+    }
     if (stop.action !== undefined) throw invalid('stop action is only for an unknown outcome');
-    return { reason, ...codesOf(stop) };
+    return { reason, ...codes };
   }
   if (stop.action !== undefined && stop.action !== UNKNOWN_OUTCOME_ACTION) throw invalid(`stop action must be ${UNKNOWN_OUTCOME_ACTION}`);
   return { reason, ...codesOf(stop), action: UNKNOWN_OUTCOME_ACTION };

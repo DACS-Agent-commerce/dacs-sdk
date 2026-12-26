@@ -16,7 +16,7 @@ import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, readSellerEnrollment } from './testnet-buy/buyer.mjs';
-import { createRunRecord, readbackPurchase, runPurchase } from './testnet-buy/steps.mjs';
+import { AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, runPurchase } from './testnet-buy/steps.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
 export const RUN_USAGE_EXIT = 2;
@@ -379,6 +379,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
       } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
+    if (record.stop?.code === 'agreement_commit_pending') output.write(`${AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
     if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {

@@ -350,8 +350,14 @@ test('the result writer writes one bounded line of allowlisted fields, closed va
   assert.deepEqual((await accepts(valid({ stop: { reason: 'unknown-outcome', code: 'outcome_unknown', action } }), 'unknown outcome')).stop,
     { reason: 'unknown-outcome', code: 'outcome_unknown', action });
   assert.equal((await accepts(valid({ stop: { reason: 'unknown-outcome' } }), 'the fixed action is supplied')).stop.action, action);
+  const continueAction = 'continue_same_command';
+  assert.deepEqual((await accepts(valid({ stop: { reason: 'refused', code: 'agreement_commit_pending', action: continueAction } }), 'agreement commit pending')).stop,
+    { reason: 'refused', code: 'agreement_commit_pending', action: continueAction });
+  assert.equal((await accepts(valid({ stop: { reason: 'refused', code: 'agreement_commit_pending' } }), 'the continue action is supplied')).stop.action, continueAction);
   const refused = [
     ['a different action', { stop: { reason: 'unknown-outcome', action: 'retry_now' } }],
+    ['a different continue action', { stop: { reason: 'refused', code: 'agreement_commit_pending', action: 'retry_now' } }],
+    ['a continue action on another refused code', { stop: { reason: 'refused', code: 'other_refusal', action: continueAction } }],
     ['an action on another reason', { stop: { reason: 'refused', action } }],
     ['an old step name', { steps: [{ step: 'agreementPlan', outcome: 'ok' }] }],
     ['an unknown step', { steps: [{ step: 'pay', outcome: 'ok' }] }],

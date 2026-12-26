@@ -628,6 +628,23 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   assert.match(help.written(), /"delegatedSessions".*"encryptionKeyPath".*seller-session-key\.json/);
 });
 
+test('an `agreement_commit_pending` stop prints the clear continue sentence on stdout and writes the fixed code and action in the result record', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => fakeBuyer();
+  cells.seller = sellerStub;
+  cells.runPurchase = async ({ record }) => {
+    record.step('agreement-submit', 'refused', 'agreement_commit_pending');
+    record.stop = { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' };
+    return record;
+  };
+  const term = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: term.io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.deepEqual(record.stop, { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' });
+  assert.match(term.written(), /nothing was paid, and the same command continues this purchase\./i);
+  assert.equal(term.errors(), 'agreement_commit_pending\n');
+});
+
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
   'https://172.16.0.1', 'https://192.168.1.1', 'https://169.254.1.2', 'https://0.0.0.0', 'https://[::1]', 'https://[::]',
   'https://[fc00::1]', 'https://[fe80::1]', 'https://[::ffff:7f00:1]']) {
