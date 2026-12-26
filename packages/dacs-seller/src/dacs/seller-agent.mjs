@@ -1535,7 +1535,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           delete cleared.commitmentPublishAsked;
           persist(cleared, publicationProof);
           sessions.set(jobId, cleared);
-        } else if (session.commitmentPublishAsked) {
+        } else if (nativeArtifactAnchor) {
           throw new OpenCommitmentError(commitmentRefusal.code, 'The commitment outcome is unknown. Request authenticated readback for the same job before paying.', commitmentRefusal.status);
         }
       }

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
-import { JOB, NOW } from './helpers/protocol-fixture.mjs';
+import { JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
 import { SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
@@ -112,4 +112,34 @@ test('a late commitment with unavailable readback keeps the attempt open for the
   assert.equal(outcome.noEffect, false);
   assert.equal(outcome.value.error, 'operation_uncertain');
   assert.match(outcome.value.message, /readback for the same job before paying/);
+});
+
+test('a marked commitment needs unsigned proof at the margin before publication', async t => {
+  let afterSignature, outcome, publications = 0;
+  const wallet = { ...seller, signBytes(bytes) {
+    const signature = seller.signBytes(bytes);
+    if (!Buffer.from(bytes).toString().startsWith(SELLER_STATE_SIGNING_DOMAIN)) afterSignature?.();
+    return signature;
+  } };
+  const f = await commitmentFixture(t, { seller: wallet }), { agent, agreement } = await f.prepare();
+  const before = signatures(f);
+  f.native.readRetained = async () => {
+    afterSignature = () => {
+      afterSignature = null;
+      f.advance(untilDeadline(agreement) - 60_000);
+    };
+    return { ...provenUnsignedAbsence('no CREATE intent') };
+  };
+  f.native.publish = async () => { publications++; assert.fail('the margin excludes publication'); };
+  const transport = { path: DACS_SELLER_HTTP_PATHS.commitments, check() {}, settle(value) { outcome = value; } };
+  await assert.rejects(agent.commit({ jobId: JOB }, { transport }), { code: 'agreement_deadline_passed' });
+  assert.equal(signatures(f), before + 1);
+  assert.equal(publications, 0);
+  assert.equal(agent.retainsCommitmentWork(JOB), true);
+  assert.equal(outcome.status, 503);
+  assert.equal(outcome.noEffect, false);
+  assert.equal(outcome.value.error, 'operation_uncertain');
+  assert.match(outcome.value.message, /readback for the same job before paying/);
+  agent.close();
+  assert.equal((await f.open()).retainsCommitmentWork(JOB), true);
 });
