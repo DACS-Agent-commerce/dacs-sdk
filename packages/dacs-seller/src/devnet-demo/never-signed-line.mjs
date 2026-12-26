@@ -153,8 +153,10 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
 
 const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `${ASKED_ONCE} It ends once the chain proves that nothing signed for it can run: this number is still unused and every block up to ${end} or later is confirmed and read. The chain is at block ${head}, so at least ${end - head} more blocks must pass. ${CHECKED_AGAIN}` });
 
+// The block's time in milliseconds, or undefined when it names no positive whole number. A caller that needs the time refuses undefined.
 const blockTime = block => {
   const stamp = block.content?.timestamp;
+  if (!Number.isSafeInteger(stamp) || stamp <= 0) return undefined;
   return stamp < 100_000_000_000 ? stamp * 1000 : stamp;
 };
 

@@ -105,6 +105,7 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
       wallet.push(nodeTransactionAnswer(signedTransaction(content, sign), { blockNumber }));
     },
     override: () => undefined,
+    chainIdentity: () => pins.chainIdentity,
   };
   const install = () => r.world.addReply(({ body }) => {
     const { message, data } = body?.params?.[0] ?? {};
@@ -119,9 +120,9 @@ async function shop(t, { agreementBlock = 1, earlier = 1000 } = {}) {
       const number = data.blockNumber;
       const transactions = wallet.filter(tx => tx.blockNumber === number).map(tx => tx.hash);
       if (number === COMMITTED) transactions.push(...r.node.applied.keys());
-      return response({ number, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
+      return response({ number, status: 'confirmed', hash: r.node.blockHash(number), validation_data: { simulated: true },
         content: { timestamp: Math.floor((number > COMMITTED ? fixture.markTime : r.node.blockAt - (number < COMMITTED ? earlier : 0)) / 1000),
-          previousHash: number === 1 ? pins.chainIdentity : 'b'.repeat(64), ordered_transactions: transactions } });
+          previousHash: number === 1 ? pins.chainIdentity : r.node.blockHash(number - 1), ordered_transactions: transactions } });
     }
     return undefined;
   });
@@ -436,6 +437,39 @@ for (const [label, payment, block, unreadable, earlier] of [
   });
 }
 
+for (const [label, stamp] of [['null', null], ['an empty text', ''], ['false', false], ['an empty list', []], ['zero', 0], ['a negative number', -1],
+  ['a number as text', '1793102415'], ['a fraction', 1793102415.5], ['missing', undefined]]) {
+  test(`a payment stays counted while the time of its block is ${label}, and no place is freed until every time can be read`, async t => {
+    const f = await shop(t, { agreementBlock: COMMITTED, earlier: 0 }), { r } = f, job = resumeJob(214);
+    r.node.blockAt = r.clock.now();
+    f.transfer(buyer.address, '1', COMMITTED - 1);
+    await f.begin(job);
+    f.reads();
+    let time = performance.now(), asked = 0;
+    t.mock.method(performance, 'now', () => time);
+    await f.mark(job);
+    f.override = (message, data) => {
+      if (message !== 'getBlockByNumber' || data.blockNumber !== COMMITTED - 1) return undefined;
+      asked++;
+      return response({ number: COMMITTED - 1, status: 'confirmed', hash: r.node.blockHash(COMMITTED - 1), validation_data: { simulated: true },
+        content: { timestamp: stamp, previousHash: f.chainIdentity(), ordered_transactions: f.wallet.filter(tx => tx.blockNumber === COMMITTED - 1).map(tx => tx.hash) } });
+    };
+    r.node.head = MARK + 16;
+    f.advanceTo(f.admitted(job) + HOUR);
+    time += 900_000;
+    await f.sweep();
+    assert.ok(asked > 0, 'the block without a readable time was read');
+    assert.equal((await f.proof(job)).digest, undefined);
+    await f.refresh();
+    assert.equal(f.places(), 1);
+    f.override = () => undefined;
+    time += 900_000;
+    await f.sweep();
+    await f.refresh();
+    assert.equal(f.places(), 0);
+  });
+}
+
 for (const [label, change, outcome] of [
   ['resumes after the last fully checked buyer number', null, 'resumed'],
   ['starts again from a checkpoint of an earlier release', { below: undefined, agreementBlock: undefined }, 'restarted'],
@@ -536,8 +570,8 @@ for (const restart of [false, true]) {
     r.world.addReply(({ body }) => {
       const call = body?.params?.[0];
       if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
-      return response({ number: 1000, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
-        content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: 'b'.repeat(64), ordered_transactions: [...r.node.applied.keys()] } });
+      return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
+        content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
     });
     const result = await r.send(paths.payments, job, { jobId: job, txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
     assert.equal(result.status, 200, JSON.stringify(result.body));

@@ -139,11 +139,15 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
           await sweepCommitments(artifacts);
           assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'held', `at ${later}`);
           const row = await artifacts.get(commitmentKey(kept.content));
-          assert.deepEqual([row.stage, row.commitmentClose?.proven, row.commitmentClose?.resolved], [kept0.stage, undefined, undefined]);
+          assert.deepEqual([row.stage, row.commitmentClose.proven, row.commitmentClose.reason, row.commitmentClose.resolved], [kept0.stage, false, 'chain proof incomplete', undefined]);
         }
         const refused = await r.commit(second);
         assert.notEqual(refused.status, 200, 'the next order gets no commitment on the held number');
         assert.deepEqual([r.broadcasts(first).length, r.broadcasts(second).length, r.confirms(first).length, attempts], [1, 0, confirms, 1]);
+        // The wrong predecessor alone held it: with the right one the same window proves the end.
+        wrongParentAt = undefined;
+        await sweepCommitments(artifacts);
+        assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'free');
         return;
       }
       if (outcome === 'restart') {
