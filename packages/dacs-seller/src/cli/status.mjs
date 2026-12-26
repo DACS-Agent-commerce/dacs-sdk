@@ -5,6 +5,7 @@
 // parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { admitRawJson, domainLinkNotices } from '@kynesyslabs/dacs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
 import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
@@ -137,6 +138,25 @@ async function walletSection(dataDirectory, now) {
     ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)]])];
 }
 
+export async function domainLinks(dataDirectory, now) {
+  const read = await readBoundedFile(join(dataDirectory, 'domain-links.json'));
+  if (read.state === 'missing') return [];
+  if (read.state !== 'ok') throw new Error('domain links unavailable');
+  const links = admitRawJson(read.bytes);
+  return links.map(({ host, recordedAt }) => {
+    if (recordedAt !== null && (!Number.isSafeInteger(recordedAt) || recordedAt < 0)) throw new TypeError('invalid link time');
+    const date = recordedAt === null ? 'unknown' : new Date(recordedAt).toISOString().slice(0, 10);
+    const [notice] = domainLinkNotices([{ host, recordedAt }], now);
+    return { host, date, notice };
+  });
+}
+
+async function domainSection(dataDirectory, now) {
+  const links = await domainLinks(dataDirectory, now);
+  if (!links.length) return [header('domain-links', 'none')];
+  return listSection('domain-links', links.map(({ host, date, notice }) => [host, date, notice].filter(Boolean).join(' ')));
+}
+
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
 async function section(name, produce) {
   try { return await produce(); } catch (error) {
@@ -164,6 +184,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
     section('payments-to-check', () => paymentsSection(dataDirectory, now)),
+    section('domain-links', () => domainSection(dataDirectory, now)),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

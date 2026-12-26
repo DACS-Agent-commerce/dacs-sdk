@@ -4,6 +4,7 @@
 // recording double. The guard-off bin row runs the bin in a child with no guard loader. The rows "through the bin", and the
 // signal, lock and held-write rows, run the shipped bin from a test copy of the package in a child against the same fixture
 // node served over HTTPS (helpers/cli-start-child.mjs), and drive its buyer from this process.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -138,7 +139,7 @@ test('start composes the host from seller.json with every required capability an
   const run = await runStartOver(t, world);
   assert.ok(run.host, 'start listens');
   assert.equal(await routeStatus(run.host, '/ready'), 200);
-  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
   assert.equal(hostStarts.at(-1).args[0].dataDirectory, world.dataDirectory);
   const { result } = startEvidence.builds.at(-1);
   assert.equal(typeof result.signer.sign, 'function');
@@ -438,7 +439,7 @@ async function heldContext(child, jobId) {
 test('start composes the host from seller.json with every required capability and serves /ready on the fixture node (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
   assert.equal(await routeStatus(host, '/ready'), 200);
-  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
   assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory]);
   const [factory] = child.recordsOf('factoryResult'), [walletSession] = child.recordsOf('walletSession');
   assert.deepEqual(factory.signerRoles, ['sign', 'readOnlyAnswerSigner', 'integritySigner'], 'the host\'s signer is the key\'s roles object');

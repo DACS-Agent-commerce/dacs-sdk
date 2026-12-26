@@ -27,6 +27,7 @@ import {
   baseUnits,
   canonicalizeDecimal,
   DACS_STANDARD_PIN,
+  BASE_REQUIREMENT, NO_CHOICE, requirementFor,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
 import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
@@ -76,7 +77,7 @@ export function verifyComponent(input) {
 // presentation (CORE SN-1..SN-3: lowercase hex, 32 to 128 characters) and is
 // presented as it is; without it the nonce is derived from `sessionSeed`, which
 // a seller host that issues its own challenges refuses.
-export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed, sessionNonce }) {
+export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed, sessionNonce, claims = [] }) {
   const claim = claimForAddress(address);
   if (sessionNonce !== undefined && (typeof sessionNonce !== 'string' || !/^[0-9a-f]{32,128}$/.test(sessionNonce))) throw new TypeError('sessionNonce must be the issued challenge: lowercase hex of 32 to 128 characters');
   const bundle = {
@@ -84,7 +85,7 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed,
     presentedBy: claim,
     presentedAt,
     sessionNonce: sessionNonce ?? sha256Hex(`dacs-chatgpt-plugin:${sessionSeed}:${claim}:${presentedAt}`),
-    claims: [{ ref: claim }],
+    claims: [{ ref: claim }, ...claims],
   };
   const bundleHash = sha256Hex(canonicalize(bundle));
   return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
@@ -138,8 +139,11 @@ export function buildListingDraft({
   notAfter,
   deadlineSecAfterCommit = 3600,
   expectedSizeBytes,
+  credentialAges,
 }) {
   const { amount } = normalizeDemAmount(priceDem);
+  const requirement = requirementFor(BASE_REQUIREMENT, NO_CHOICE, credentialAges);
+  if (!requirement.ok) throw new TypeError(requirement.error.code);
   const draft = {
     dacsVersion: '1',
     listingVersion,
@@ -153,7 +157,8 @@ export function buildListingDraft({
       tags,
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
-    buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
+    buyerRequirement: requirement.value.required.length === BASE_REQUIREMENT.required.length
+      ? { requirementVersion: '1', required: [], preferredPresentation: 'any' } : requirement.value,
     pipeline: [
       { kind: 'negotiate-fixed-price' },
       { kind: 'commit-payee-bound-agreement' },

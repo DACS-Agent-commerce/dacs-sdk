@@ -2,6 +2,7 @@
 // a repeat of the command, and the testnet admission `dacs-seller start` makes before a seller write. The node answers in the
 // recorded form, in which a program names no transaction, and nothing is signed or sent.
 // The wallet world is built by seller-node-wallet-world.mjs, so the file that imports it comes first.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import { productionObserveIdentity, registeredSource, sellerWalletWorld } from './helpers/sr2-live-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -40,7 +41,8 @@ test('an adopted Listing keeps its signed CREATE, with which doctor check 11, a 
   const wallet = await sellerWalletWorld(t), w = await adoptionWorld(t, wallet.wallet.sourceCapability.transportBinding);
   const { node, published } = w;
   const adopted = await w.publish();
-  assert.match(adopted, /^listing: .+\nversion: 1\n$/);
+  assert.deepEqual(adopted.split('\n').slice(1), ('version: 1\n' + DEFAULT_AGE_REPORT).split('\n'));
+  assert.match(adopted, /^listing: .+\n/);
   assert.ok(node.calls.includes(HISTORY), 'the CREATE was found in the history');
   const stage5 = (await readListingPublication(w.dataDirectory, LISTING_ID)).at(-1);
   assert.deepEqual([stage5.origin, stage5.reference.transactionRef.value], ['adopted', published.projection.hash]);

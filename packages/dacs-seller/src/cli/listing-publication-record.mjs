@@ -54,7 +54,8 @@ function intentValid(record) {
     || (hasKeys(record.terms, [...TERMS_KEYS, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
   if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !knownTerms || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
-  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
+  const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt,
+    sessionNonce: bundle.sessionNonce, claims: bundle.claims.slice(1) });
   return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
 }
 

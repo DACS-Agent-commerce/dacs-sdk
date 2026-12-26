@@ -2,8 +2,8 @@ import { activeRig, matchesRigProfile, networkIdentityRecord } from '@kynesyslab
 import { constants, open } from 'node:fs/promises';
 import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
-import { DACS_STANDARD_PIN, admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
-import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, capture } from '@kynesyslabs/dacs/ingress/v1';
+import { DACS_STANDARD_PIN, MAX_DOMAINS, admitRawJson, ageWords, canonicalize, isCanonicalBase64Url, readAgeSetting } from '@kynesyslabs/dacs';
+import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, capture, checkClaim } from '@kynesyslabs/dacs/ingress/v1';
 import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_REFUSED_CHAIN_IDENTITIES,
   TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES, isPublicEndpoint, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { SELLER_PROFILE } from '../dacs/session-admission.mjs';
@@ -33,7 +33,8 @@ const MAX_PRICE_SIGNIFICANT_DIGITS = 15, MAX_PORT = 65535;
 const APPROVAL_MODES = ['manual', 'policy'];
 const LISTING_KEYS =['listingId', 'displayName', 'title', 'description', 'category', 'tags', 'priceDem', 'deadlineSecAfterCommit'];
 // Operator fields a config may leave out: `init` writes none of them. The two start fields have no default.
-const OPTIONAL_KEYS = ['networkProfile', 'profile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions'];
+const OPTIONAL_KEYS = ['networkProfile', 'profile', 'maxRecords', 'maxJobs', 'enrollmentAttestationKey', 'receiptFeeCeilings', 'rpcChainIdentity', 'delegatedSessions',
+  'ownCredentials', 'credentialAges'];
 const CONFIG_KEYS = ['format', 'dataDirectory', 'keyPath', 'rpcUrl', 'publicOrigin', 'listener', 'directoryOrigin', 'listing', 'service', 'sellerApproval', ...OPTIONAL_KEYS];
 const PROFILE_KEYS = ['id', 'revision', 'standardRevision', 'documentVersions', 'chainIdentity', 'policyDigest', 'enabled'];
 const VISIBLE_ASCII_RE = /^[!-~]{1,160}$/;
@@ -196,6 +197,12 @@ function receiptFeeCeilings(value) {
   return ceilings;
 }
 // The delegated sessions setting names only the session key file, a fixed file in the seller's data directory.
+export function credentialAgeReport(config) {
+  const ages = readAgeSetting(config.credentialAges);
+  if (!ages.ok) fail('credentialAges', ages.error, 'credential_age_not_offered');
+  return ageWords(ages.value, false).join('\n') + '\n';
+}
+
 function delegatedSessionsConfig(value, dataDirectory) {
   closed(value, ['encryptionKeyPath'], 'delegatedSessions');
   absolutePath(value.encryptionKeyPath, 'delegatedSessions.encryptionKeyPath');
@@ -329,6 +336,12 @@ export function parseSellerConfig(bytes) {
     positiveInteger(capacity[key], key);
   }
   if (Object.hasOwn(config, 'profile')) profileConfig(config.profile);
+  if (Object.hasOwn(config, 'ownCredentials')) {
+    const refs = config.ownCredentials;
+    requireValue(Array.isArray(refs) && refs.length <= 8 && new Set(refs).size === refs.length &&
+      refs.every(ref => checkClaim(ref).ok) && refs.filter(ref => ref.startsWith('domain:')).length <= MAX_DOMAINS, 'ownCredentials');
+  }
+  credentialAgeReport(config);
   return {
     ...structuredClone(config),
     rpcUrl,
@@ -400,6 +413,7 @@ export function sellerReceiptFeeCeilings(config) {
 
 // The paths of the null fields in a parsed config, except those where null is a real choice.
 function unsetFields(value, prefix) {
+  if (prefix === 'credentialAges') return [];
   return Object.entries(value).flatMap(([key, child]) => {
     const field = pathOf(prefix, key);
     if (child === null) return NULL_IS_A_CHOICE_FIELDS.has(field) ? [] : [field];

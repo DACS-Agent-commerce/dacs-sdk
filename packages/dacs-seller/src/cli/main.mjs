@@ -29,6 +29,11 @@ async function runStatusCommand(input) {
   return runStatus(input);
 }
 
+async function runBuyersCommand(input) {
+  const { runBuyers } = await import('./buyers.mjs');
+  return runBuyers(input);
+}
+
 // `approvals`, whose modules, which open the ledger, load only when it runs.
 async function runApprovalsCommand(input) {
   const { runApprovals } = await import('./approvals.mjs');
@@ -70,6 +75,7 @@ const COMMANDS = Object.freeze({ init: Object.freeze({ run: runInitCommand, effe
   start: Object.freeze({ run: runStartCommand, effect: true }),
   'session-key': Object.freeze({ run: runSessionKeyCommand, effect: false }),
   status: Object.freeze({ run: runStatusCommand, effect: false }),
+  buyers: Object.freeze({ run: runBuyersCommand, effect: false, operands: true }),
   approvals: Object.freeze({ run: runApprovalsCommand, effect: false, operands: true }),
   backup: Object.freeze({ run: runBackupCommand, effect: false, options: Object.freeze(['--output']) }) });
 const MAX_COMMAND_WORDS = 2;
@@ -87,6 +93,7 @@ const USAGE = 'Usage: dacs-seller <command> --data-dir <absolute canonical path>
   + '  start            run the seller from seller.json until SIGTERM or SIGINT\n'
   + '  session-key      create the key that seals delegated session keys, or keep the one already there\n'
   + '  status           print the seller\'s state, read-only\n'
+  + '  buyers           list | add <account claim> | remove <account claim>\n'
   + '  approvals        list | approve <approvalHash|approvalId> | decline <approvalHash|approvalId> | abort <jobId>\n'
   + '  backup           copy the allowlisted stores to a new private directory (--output <absolute new dir>)\n';
 
@@ -247,6 +254,7 @@ const ALLOWED_CONFIG_FIELDS = new Set([
   'sellerApproval', 'sellerApproval.mode', 'sellerApproval.maxWriteTotalOs', 'sellerApproval.maxWritesPerHour', 'sellerApproval.maxTotalOsPerHour',
   'enrollmentAttestationKey', 'receiptFeeCeilings', 'receiptFeeCeilings.payFeeCeilingOs', 'receiptFeeCeilings.anchorFeeCeilingOs',
   'delegatedSessions', 'delegatedSessions.encryptionKeyPath', 'maxRecords', 'maxJobs',
+  'ownCredentials', 'credentialAges',
   'networkProfile', 'networkProfile.kind', 'networkProfile.file',
   'profile', 'profile.id', 'profile.revision', 'profile.standardRevision', 'profile.documentVersions', 'profile.chainIdentity', 'profile.policyDigest', 'profile.enabled',
 ]);
@@ -275,6 +283,7 @@ function formatSellerConfigRefusal(error) {
   const listed = Object.hasOwn(PROFILE_REFUSAL_META, error.code);
   const code = !listed && (error.code.startsWith('profile_') || error.code.startsWith('PROFILE-')) ? 'seller_config_invalid' : error.code;
   const field = safeConfigField(code, error.field);
+  if (code === 'credential_age_not_offered') return { code, field, reason: error.cause.reason };
   if (!listed) return { code, field };
   const meta = PROFILE_REFUSAL_META[code];
   const next = field === 'PROFILE.json' && meta.packagedNext ? meta.packagedNext : meta.next;
@@ -282,6 +291,8 @@ function formatSellerConfigRefusal(error) {
 }
 
 function refusalReport(error) {
+  if (['terminal_required', 'buyer_claim_invalid', 'buyer_not_confirmed', 'buyer_already_listed',
+    'seller_store_busy', 'seller_store_unavailable'].includes(error.code)) return { code: error.code };
   if (error instanceof SellerConfigError) return formatSellerConfigRefusal(error);
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };

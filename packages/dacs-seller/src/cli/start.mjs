@@ -4,7 +4,8 @@
 // start and ends the process.
 import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
-import { assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
+import { assertSellerConfigComplete, credentialAgeReport, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
+import { domainLinks } from './status.mjs';
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
@@ -120,7 +121,10 @@ export async function runStart({ dataDirectory, identity, stdout }) {
     // The host keeps its own copy; this one is the CLI's, zero-filled once the host start settled or anything before it threw.
     delegatedSessions?.encryptionKey.fill(0);
   }
+  const links = await domainLinks(dataDirectory, Date.now()).catch(() => []);
   stdout.write(`listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
+  for (const { notice } of links) if (notice) stdout.write(`warning: ${notice}\n`);
+  stdout.write(credentialAgeReport(config));
   await stopRequested;
   // No abort is served once the stop begins; the host's close waits for a running pass as a registered stop, within its deadline.
   stopAborts();

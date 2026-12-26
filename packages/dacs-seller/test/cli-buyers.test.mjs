@@ -1,0 +1,265 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import Database from 'better-sqlite3';
+import { redirectImport } from './helpers/cli-start-hooks.mjs';
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
+
+const buyer = 'did:demos:agent:' + 'b'.repeat(64);
+const seller = 'did:demos:agent:' + 'a'.repeat(64);
+const day = 86_400_000;
+const asModule = source => 'data:text/javascript,' + encodeURIComponent(source);
+const publication = '/src/cli/listing-publish.mjs';
+redirectImport({ from: publication, target: '/src/cli/init.mjs',
+  replacement: asModule(`export const readStoredIdentity = () => ({ claim: '${seller}' });`) });
+redirectImport({ from: publication, target: '/src/cli/listing-publish-effects.mjs',
+  replacement: asModule(`export * from '${new URL('../src/cli/listing-publish-effects.mjs', import.meta.url)}';
+    export function openListingPublication() { throw new Error('before signing'); }`) });
+
+const { runStartOver } = await import('./helpers/cli-start-run.mjs');
+const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { completeConfig, sink, writeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { DACS_STANDARD_PIN, canonicalize, readAgeSetting } = await import('@kynesyslabs/dacs');
+const { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION, expectParticipant } = await import('@kynesyslabs/dacs/ingress/v1');
+const { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } = await import('@kynesyslabs/dacs/wire');
+const { main } = await import('../src/cli/main.mjs');
+const { runListingPublish } = await import('../src/cli/listing-publish.mjs');
+const { readListingPublication } = await import('../src/cli/listing-publication-record.mjs');
+const { parseSellerConfig, credentialAgeReport, listingTermsFromConfig } = await import('../src/cli/config.mjs');
+const { createOwnListStore } = await import('../src/dacs/own-list-store.mjs');
+const pin = { base: DACS_STANDARD_PIN, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS };
+const storePath = dir => join(dir, 'transport', 'transport.sqlite');
+
+function directory(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'TEST-buyers-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeConfig(dir, completeConfig(dir));
+  return dir;
+}
+
+async function command(dir, args, input = '', tty = false) {
+  const stdin = Object.getOwnPropertyDescriptor(process, 'stdin');
+  Object.defineProperty(process, 'stdin', { configurable: true, value: Object.assign(Readable.from([input]), { isTTY: tty }) });
+  try {
+    const stdout = sink(), stderr = sink();
+    const status = await main([...args, '--data-dir', dir], { stdout, stderr });
+    return { status, out: stdout.text, err: stderr.text };
+  } finally { Object.defineProperty(process, 'stdin', stdin); }
+}
+
+const add = (dir, answer = 'yes\n', tty = true) => command(dir, ['buyers', 'add', buyer], answer, tty);
+const list = dir => command(dir, ['buyers', 'list']);
+const empty = 'Your list is empty. Nobody can buy from this seller yet.\n';
+
+test('buyers add writes one entry only after yes at a terminal', async t => {
+  const dir = directory(t);
+  for (const input of ['y\n', '\n', '', 'YES\n', ' yes\n', 'no\nyes\n']) {
+    assert.equal((await add(dir, input)).status, 1, JSON.stringify(input));
+  }
+  const piped = await add(dir, 'yes\n', false);
+  assert.deepEqual(piped, { status: 1, out: '', err: '{"code":"terminal_required"}\n' });
+  assert.equal(existsSync(storePath(dir)), false);
+  assert.equal((await list(dir)).out, empty);
+  const added = await add(dir);
+  assert.equal(added.status, 0, added.err);
+  assert.ok(added.out.includes(`You are about to add ${buyer}, whole.\n`));
+  assert.ok(added.out.includes(`Yours runs ${pin.base.slice(0, 8)}: CORE 0.3, DACS-1 0.7, DACS-2 0.6, DACS-3 0.5, DACS-4 0.8, DACS-5 0.5.`));
+  assert.match(added.out, /Type yes to add it: $/);
+  const db = new Database(storePath(dir));
+  t.after(() => db.close());
+  const rows = createOwnListStore({ db }).read();
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].pin, pin);
+  assert.equal((await list(dir)).out, `${buyer} ${new Date(rows[0].addedAt).toISOString()} same version\n`);
+  assert.equal((await add(dir)).err, '{"code":"buyer_already_listed"}\n');
+  db.prepare('UPDATE own_list SET pin = ?').run(canonicalize({ ...pin, revision: 'other' }));
+  assert.match((await list(dir)).out, /made for another version: add it again/);
+  assert.equal((await add(dir, 'y\n')).status, 1);
+  assert.equal((await add(dir)).status, 0);
+  assert.deepEqual(createOwnListStore({ db }).read()[0].pin, pin);
+});
+
+test('no other way adds a buyer', async t => {
+  const dir = directory(t);
+  assert.equal((await list(dir)).out, empty);
+  for (const verb of ['init', 'session-key', 'doctor', 'doctor --running', 'status', 'start', 'listing publish',
+    'approvals', 'approvals approve', 'approvals decline', 'approvals abort', 'backup', 'buyers list', 'buyers add --yes']) {
+    const attempt = await command(dir, [...verb.split(' '), buyer], 'yes\n', true);
+    assert.notEqual(attempt.status, 0, verb);
+  }
+  assert.notEqual((await command(dir, ['backup', '--output', buyer])).status, 0);
+  assert.equal((await command(dir, ['--help', buyer])).status, 2);
+  assert.equal((await command(dir, ['buyers', 'add', buyer, 'yes'])).status, 2);
+  assert.equal((await list(dir)).out, empty);
+});
+
+test('a claim that is no agent identity is refused and not repeated', async t => {
+  const dir = directory(t);
+  for (const claim of ['key:f00dfeed', 'domain:example.com', 'web2:domain:example.com', 'f00dfeed', 'DID:' + buyer.slice(4)]) {
+    for (const action of ['add', 'remove']) {
+      const result = await command(dir, ['buyers', action, claim], 'yes\n', true);
+      assert.deepEqual(result, { status: 1, out: '', err: '{"code":"buyer_claim_invalid"}\n' });
+    }
+  }
+});
+
+test('an open seller store sees each addition and removal at the next request', async t => {
+  const dir = directory(t);
+  await list(dir);
+  await checkAccess(t, dir);
+});
+
+async function checkAccess(t, dir) {
+  const db = new Database(storePath(dir));
+  t.after(() => db.close());
+  const store = createOwnListStore({ db });
+  // The host's first-request decision over its open transport database.
+  const first = jobId => expectParticipant(store.read(), pin, { jobId, party: buyer, role: 'buyer' }).ok ? 'challenge' : 'buyer_access_closed';
+  assert.equal((await add(dir)).status, 0);
+  assert.equal(first('first'), 'challenge');
+  assert.doesNotMatch((await command(dir, ['status'])).out, /did:demos:agent:/);
+  assert.deepEqual(await command(dir, ['buyers', 'remove', buyer]), { status: 0,
+    out: 'Removed. An unpaid purchase of this buyer ends at its next step. A paid one goes on.\n', err: '' });
+  assert.equal(first('second'), 'buyer_access_closed');
+}
+
+test('a busy store changes nothing', async t => {
+  const dir = directory(t);
+  await list(dir);
+  const writer = new Database(storePath(dir));
+  t.after(() => writer.close());
+  writer.exec('BEGIN IMMEDIATE');
+  const release = delay(3000).then(() => writer.exec('ROLLBACK'));
+  const result = await add(dir);
+  await release;
+  assert.equal(result.status, 1);
+  assert.equal(result.err, '{"code":"seller_store_busy"}\n');
+  assert.deepEqual(createOwnListStore({ db: writer }).read(), []);
+});
+
+test('only chosen and proven links stand in the Listing', async t => {
+  const dir = directory(t), config = completeConfig(dir);
+  for (const refs of [['domain:a.com', 'domain:a.com'], ['invalid'], [1], 'domain:a.com',
+    Array.from({ length: 5 }, (_, i) => `domain:d${i}.com`), Array.from({ length: 9 }, (_, i) => `cci-web2:github:user${i}`)]) {
+    assert.throws(() => parseSellerConfig(Buffer.from(JSON.stringify({ ...config, ownCredentials: refs }))), { field: 'ownCredentials' });
+  }
+  const domain = ['a.com', 'b.com'].map(username => ({ username, recordedAt: T0, sourceTransaction: { txHash: '1'.repeat(64), blockNumber: 10 } }));
+  const record = { result: 200, response: { web2: { domain } } };
+  let reads = 0, scans = 0;
+  const publish = (ref, response) => {
+    writeConfig(dir, { ...config, ownCredentials: [ref] });
+    return runListingPublish({ dataDirectory: dir, stdout: sink(), identity: {}, railAuthority: {}, readDeploymentEvidence() {},
+      historyScanner: () => { scans++; return { status: 'ok', anchors: [] }; },
+      fetchImpl: async (url, options) => {
+        reads++;
+        assert.deepEqual(JSON.parse(options.body).params, [{ method: 'getIdentities', params: ['0x' + 'a'.repeat(64)] }]);
+        if (!response) throw new Error('no reply');
+        return Response.json(response);
+      } });
+  };
+  const stages = () => readListingPublication(dir, config.listing.listingId);
+  await assert.rejects(publish('domain:c.com', record), { code: 'own_credential_not_found', field: 'ownCredentials' });
+  for (const response of [null, { result: 200 }, { result: 500, response: record.response }]) {
+    await assert.rejects(publish('domain:a.com', response), { code: 'own_credentials_unavailable', field: 'ownCredentials' });
+  }
+  assert.equal(scans, 0);
+  assert.deepEqual(await stages(), []);
+  await assert.rejects(publish('domain:b.com', record), /before signing/);
+  assert.equal(reads, 5);
+  const [intent] = await stages();
+  assert.deepEqual(intent.unsignedIdentityBundle.claims.map(item => item.ref), [seller, 'domain:b.com']);
+  assert.equal(intent.unsignedIdentityBundle.claims[1].metadata.demosGcrDomain.recordedAt, T0);
+  await assert.rejects(publish('domain:a.com', record), { code: 'listing_terms_differ_from_attempt' });
+});
+
+const link = age => ({ host: `d${age}.example.com`, recordedAt: T0 - age * day });
+const links = [75, 76, 90, 91].map(link);
+function checkNotices(text) {
+  assert.equal(text.match(/Your domain link/g)?.length, 3);
+  for (const { host, recordedAt } of links.slice(1)) {
+    const date = new Date(recordedAt + 90 * day).toLocaleDateString('en-GB', { timeZone: 'UTC', dateStyle: 'long' });
+    assert.ok(text.includes(`Your domain link for ${host} is out of date for most buyers ${recordedAt < T0 - 90 * day ? 'since' : 'from'} ${date}.`));
+  }
+}
+
+test('start warns about old domain links and the running seller sees each list change', async t => {
+  const world = await purchaseWorld(t, { config: config => ({ ...config, credentialAges: { all: 7 } }) });
+  const dir = world.dataDirectory;
+  writeFileSync(join(dir, 'domain-links.json'), JSON.stringify(links));
+  const { host, stdout, outcome } = await runStartOver(t, world);
+  if (!host) throw (await outcome).error;
+  assert.match(stdout.text, /public origin: .+\nwarning: Your domain link for d76/);
+  assert.match(stdout.text, /Accept credential checks up to 7 days old/);
+  checkNotices(stdout.text);
+  await checkAccess(t, dir);
+  for (const path of [...Object.values(DACS_SELLER_HTTP_PATHS), ...Object.values(DACS_SELLER_SESSION_PATHS)]) {
+    const reply = await fetch(new URL(path, host.url), { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ buyer, party: buyer, claim: buyer, action: 'add' }) });
+    await reply.body?.cancel();
+  }
+  assert.equal((await list(dir)).out, empty);
+});
+
+test('status warns about old domain links from the local file', async t => {
+  const dir = directory(t), file = join(dir, 'domain-links.json');
+  writeFileSync(file, JSON.stringify(links));
+  t.mock.method(Date, 'now', () => T0);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', () => { calls++; throw new Error('offline'); });
+  const status = async () => (await command(dir, ['status'])).out;
+  const output = await status();
+  checkNotices(output);
+  assert.ok(output.includes(`d75.example.com ${new Date(links[0].recordedAt).toISOString().slice(0, 10)}\n`));
+  writeFileSync(file, JSON.stringify([{ ...link(91), recordedAt: T0 }]));
+  assert.doesNotMatch(await status(), /Your domain link/);
+  rmSync(file);
+  assert.match(await status(), /domain-links: none/);
+  writeFileSync(file, '{');
+  assert.match(await status(), /domain-links: unreadable\{/);
+  assert.equal(calls, 0);
+});
+
+test('only the six ages are taken, and 90 days when nobody chose', async t => {
+  const dir = directory(t), config = completeConfig(dir), path = join(dir, 'seller.json');
+  assert.equal(credentialAgeReport(config), DEFAULT_AGE_REPORT);
+  for (const all of [1, 7, 30, 90, 180, 365]) {
+    const parsed = parseSellerConfig(Buffer.from(JSON.stringify({ ...config, credentialAges: { all } })));
+    assert.equal(parsed.credentialAges.all, all);
+    assert.ok(credentialAgeReport(parsed).startsWith(`Accept credential checks up to ${all} day`));
+  }
+  for (const value of [{ all: 2 }, { all: 366 }, { all: '90' }, { social: 7 }]) {
+    writeConfig(dir, { ...config, credentialAges: value });
+    const before = readFileSync(path);
+    const result = await command(dir, ['start']);
+    assert.equal(result.status, 1);
+    assert.deepEqual(JSON.parse(result.err), { code: 'credential_age_not_offered', field: 'credentialAges', reason: readAgeSetting(value).error.reason });
+    assert.deepEqual(readFileSync(path), before);
+  }
+});
+
+test('an age stands in the Listing only for a credential that is demanded', async t => {
+  const config = completeConfig(directory(t)), credentialAges = { all: 30 };
+  const terms = listingTermsFromConfig(config, seller);
+  const { buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize } = await import('../src/dacs/listing.mjs');
+  const { bundle } = buildUnsignedIdentityBundle({ address: 'a'.repeat(64), presentedAt: T0, sessionSeed: 'test' });
+  const input = { ...terms, credentialAges, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: 1, notBefore: T0 };
+  assert.doesNotMatch(JSON.stringify(buildListingDraft(input)), /maxAge/);
+  const sdk = import.meta.resolve('@kynesyslabs/dacs');
+  // A domain recipe offered by a test registry.
+  redirectImport({ from: '/src/dacs/listing.mjs?domain', target: sdk, replacement: asModule(`
+    export * from '${sdk}';
+    import { readAgeSetting, requirementFor as build } from '${sdk}';
+    export function requirementFor(base, choice, ages) {
+      const maxAge = readAgeSetting(ages).value.all * 86400;
+      const domain = { scheme: 'domain', verificationRequired: true, recipeVersion: 1, maxAge };
+      return build({ ...base, required: [...base.required, domain] }, choice, ages);
+    }`) });
+  const demanded = await import('../src/dacs/listing.mjs?domain');
+  const draft = demanded.buildListingDraft(input);
+  assert.deepEqual(draft.buyerRequirement.required.map(member => member.maxAge), [undefined, 2592000]);
+});

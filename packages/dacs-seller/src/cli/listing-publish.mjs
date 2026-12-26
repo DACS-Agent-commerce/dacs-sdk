@@ -9,7 +9,8 @@
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.
-import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DEMOS_CCI_RESPONSE_LIMITS, canonicalize, contentHash, listingAddress, ownCredentialClaims, readListedSocialLinks, sha256Hex } from '@kynesyslabs/dacs';
+import { fetchBoundedJson } from '../util/http.mjs';
 import { networkIdentityRecord, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -23,7 +24,7 @@ import { acquireSellerStateLock } from '../devnet-demo/seller-state-lock.mjs';
 import { requestStop, stopRequested, stopSignal } from '../devnet-demo/stop-request.mjs';
 import { KitOperationGuardError, assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
-import { SellerConfigError, assertSellerConfigComplete, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
+import { SellerConfigError, assertSellerConfigComplete, credentialAgeReport, listingTermsFromConfig, listingTermsFromListing, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
 import { postDirectoryHint } from './directory-hint.mjs';
 import { keptCreatesIn } from './held-write-report.mjs';
 import { readStoredIdentity } from './init.mjs';
@@ -62,15 +63,37 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
   return records.some((record) => operations.has(record.operationId));
 }
 
+async function chosenClaims({ endpoint, fetchImpl }, claim, chosen = []) {
+  if (!chosen.length) return [];
+  const address = addressForClaim(claim), account = address.slice(2);
+  let claims;
+  try {
+    const record = await fetchBoundedJson(endpoint, {
+      fetchImpl, method: 'POST', timeoutMs: 10000, maxBytes: DEMOS_CCI_RESPONSE_LIMITS.maxEncodedBytes,
+      headers: { identity: 'ed25519:', signature: '', timestamp: '' },
+      body: { method: 'gcr_routine', params: [{ method: 'getIdentities', params: [address] }] },
+    });
+    if (record?.result !== 200 || !Object.hasOwn(record, 'response') || readListedSocialLinks(account, record) === null) {
+      throw new TypeError('incomplete account record');
+    }
+    claims = ownCredentialClaims({ account, record, chosen });
+  } catch (cause) { throw new SellerConfigError('own_credentials_unavailable', 'ownCredentials', cause); }
+  if (claims.length !== chosen.length) throw new SellerConfigError('own_credential_not_found', 'ownCredentials');
+  return claims;
+}
+
+const sameClaims = (bundle, claims) => canonicalize(bundle.claims.slice(1)) === canonicalize(claims);
+
 // True when `listing` has the seller `claim` and the terms the config gives at that version; a Listing the kit would not build differs.
-async function sameTerms(listing, config, claim) {
+async function sameTerms(listing, config, claim, claims) {
   let fromListing;
   try { fromListing = listingTermsFromListing(listing); } catch (error) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes });
-  return canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
+  return sameClaims(listing.seller.identity, claims) &&
+    canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
 }
 
 /**
@@ -111,7 +134,7 @@ async function adoptOrPublishListing(run) {
     return resumePublication(run, version, evidence);
   }
   const { listing, logicalAddress } = highest;
-  if (!(await sameTerms(listing, config, claim))) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(listing, config, claim, run.claims))) throw listingRefusal('listing_already_published');
   const { reference, receipt, signedProjection } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: null, signedProjection: null });
   const published = await publishListingStage(dataDirectory, listingId, PUBLISHED_STAGE, { origin: 'adopted', listing, logicalAddress,
     listingVersion: listing.listingVersion, reference, signedProjection, contentHash: contentHash(listing), observedAt: receipt.observedAt });
@@ -121,25 +144,27 @@ async function adoptOrPublishListing(run) {
 
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
 // another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
-async function assertSameAttempt([intent], config, claim) {
+async function assertSameAttempt([intent], config, claim, claims) {
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
-  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
+  if (!sameClaims(intent.unsignedIdentityBundle, claims) ||
+      canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
     throw listingRefusal('listing_terms_differ_from_attempt');
   }
 }
 
 // The Listing draft of stage 1's `intent` with `identityBundle` as its seller's identity.
-const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle, credentialAges) =>
+  buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter, credentialAges });
 
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
 // unsigned identity bundle and its presentation message are built from it. Nothing is signed. A Listing too large to store
 // once signed is refused listing_too_large before stage 1, so no attempt is left that a shortened seller.json would differ from.
-async function publishIntent({ dataDirectory, config, claim }, terms, version) {
+async function publishIntent({ dataDirectory, config, claim, claims }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), claims, presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
-  await assertListingFitsStorage(intentDraft(intent, identityBundleAtSignedSize(bundle)));
+  await assertListingFitsStorage(intentDraft(intent, identityBundleAtSignedSize(bundle), config.credentialAges));
   earlyPublicationRunning(dataDirectory);
   await publishListingStage(dataDirectory, listingId, 1, intent);
 }
@@ -217,7 +242,7 @@ async function publishStoredStages(run, effects) {
     earlyPublicationRunning(dataDirectory);
     const presentationSignature = await effects.signPresentation(intent);
     const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
-    const draft = intentDraft(intent, identityBundle);
+    const draft = intentDraft(intent, identityBundle, config.credentialAges);
     if (!purchaseSupport(draft).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
     await publishListingStage(dataDirectory, listingId, 3, { draft });
   }
@@ -274,14 +299,14 @@ async function settlePublication(run) {
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) {
     if (stages.length > 0) {
-      await assertSameAttempt(stages, config, claim);
+      await assertSameAttempt(stages, config, claim, run.claims);
       await assertPinCapacity(dataDirectory);
       return resumePublication(run, stages[0].listingVersion, await publicationEvidence(run));
     }
     if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
     return adoptOrPublishListing(run);
   }
-  if (!(await sameTerms(published.listing, config, claim))) throw listingRefusal('listing_already_published');
+  if (!(await sameTerms(published.listing, config, claim, run.claims))) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
     expectedReference: published.reference, signedProjection: published.signedProjection });
   await syncListingStages(dataDirectory, listingId);
@@ -345,9 +370,10 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     lock = await acquireSellerStateLock(dataDirectory);
     if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
     ({ claim } = await readStoredIdentity(config.keyPath, identity));
+    const claims = await chosenClaims(connection, claim, config.ownCredentials);
     reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
     const scanOwnedListings = historyScanner ?? createListingHistoryScanner({ endpoint: connection.endpoint });
-    published = await settlePublication({ dataDirectory, config, claim, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
+    published = await settlePublication({ dataDirectory, config, claim, claims, identity, lock, authorize, railAuthority, readDeploymentEvidence, readPackagedListingEvidence,
       connection, reader, scanOwnedListings, onNotSentWallet: (state) => { notSentWallet = state; } });
   } catch (error) {
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
@@ -358,6 +384,6 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     // A close that throws skips the release: the lock stays until this process exits.
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
   }
-  stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n`);
+  stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n${credentialAgeReport(config)}`);
   if (config.directoryOrigin !== null) await reportDirectoryHint(stdout, config, claim, published);
 }

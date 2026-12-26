@@ -3,6 +3,7 @@
 // the real command, key, approval, publisher, port and stages over the client's scripted TP-1 node, which confirms, applies and
 // serves what it is sent. The world that builds the client wallet is imported first: it installs the client's purchase-hold hook
 // before any client module links, and the wallet loads the chain SDK before anything else in this process does.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -312,7 +313,7 @@ function answerConfirmations(w, answer) {
   };
   return seen;
 }
-const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n`;
+const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n${DEFAULT_AGE_REPORT}`;
 
 /** Runs the dispatcher in this process: `{ status, stdout, stderr }`. */
 async function dispatch(argv, options = {}) {
@@ -417,7 +418,8 @@ test('the real command\'s passive reader and port receive one sellerNodeConnecti
   const w = await commandWorld(t);
   const sentinel = t.mock.method(globalThis, 'fetch', () => { throw new Error('TEST the global fetch must not be used'); });
   const stdout = await w.run();
-  assert.match(stdout, /^listing: .*\nversion: 1\n$/);
+  assert.deepEqual(stdout.split('\n').slice(1), ('version: 1\n' + DEFAULT_AGE_REPORT).split('\n'));
+  assert.match(stdout, /^listing: .+\n/);
   assert.equal(sentinel.mock.callCount(), 0);
   assert.equal(w.scans.length, 2, 'both scans used the injected scanner');
   assert.ok(w.node.reads.includes('searchStoragePrograms'), 'the readback went through the pinned fetch');

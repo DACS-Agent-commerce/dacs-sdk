@@ -3,6 +3,7 @@
 // pair is routed to a loopback HTTPS harness by the unshipped routing hook, registered first, before any kit module loads; the
 // admitted-connection helper and the request are the real ones. The command-behaviour rows run a fresh child that calls
 // `runListingPublish` directly with its seven inputs over the Directory hint fixture node (directory-hint-direct-child.mjs).
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import { routeDirectoryHint, wrapTlsHelper } from './helpers/directory-hint-routing.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -27,7 +28,7 @@ const killChild = fileURLToPath(new URL('./helpers/directory-hint-publish-child.
 const directChild = fileURLToPath(new URL('./helpers/directory-hint-direct-child.mjs', import.meta.url));
 const DIRECT_HINT = Object.freeze({ primaryClaim: `did:demos:agent:${'a1'.repeat(32)}`, displayName: 'TEST seller', listingAnchors: [`stor-${'b2'.repeat(20)}`] });
 
-const report = (stage5) => `listing: ${stage5.logicalAddress}\nversion: ${stage5.listingVersion}\n`;
+const report = (stage5) => `listing: ${stage5.logicalAddress}\nversion: ${stage5.listingVersion}\n${DEFAULT_AGE_REPORT}`;
 const failureLine = (cause, status) => `${JSON.stringify({ code: 'directory_hint_failed', cause, ...(status === undefined ? {} : { status }) })}\n`;
 const REGISTERED = '{"directoryHint":"registered"}\n';
 const stage5Of = async (dataDirectory) => (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === PUBLISHED_STAGE);

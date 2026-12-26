@@ -6,6 +6,7 @@
 // buyer transactions and seller writes in their own blocks to the production readers, and the helpers later installed-seller
 // tests build on (the broadcast cut, the reviewed build's version, the unit's command-line mapping and the seller-user child's
 // protocol) do exactly what they say.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
@@ -143,7 +144,7 @@ test('the HTTPS fixture holds the signed Listing CREATE and passes the passive a
   const accepted = await adoptionVariant(t, { app, ...trusted, nodeCa: trusted.node.caFile });
   const { world, published, after } = accepted, address = `0x${world.listing.seller.identity.presentedBy.slice('did:demos:agent:'.length)}`;
   assert.equal(published.status, 0, published.stderr);
-  assert.equal(published.stdout, `listing: ${logicalListingAddress(world.listing)}\nversion: 1\n`);
+  assert.equal(published.stdout, `listing: ${logicalListingAddress(world.listing)}\nversion: 1\n${DEFAULT_AGE_REPORT}`);
   assert.deepEqual(readNames(accepted.reads), ADOPTION_READS);
   assert.equal(after.publication.length, 1);
   const [stage] = after.publication;

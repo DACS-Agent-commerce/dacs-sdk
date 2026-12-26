@@ -2,6 +2,7 @@
 // checks and the command's rows that confirm a stored publication from the chain. Every confirmation reads through the
 // production passive Listing reader over a scripted TP-1 node holding the seller's genuinely signed CREATE; the wallet
 // session, the durable wallet journal and the artifact anchor factories are traps in this process.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -53,7 +54,7 @@ const identity = identityDouble(world.SELLER_SEED);
 const refusal = (promise) => promise.then(() => assert.fail('expected a refusal'), (error) => error);
 // The refusal report a bin run writes to stderr: its one JSON line. Node may also warn there about the wallet's node:sqlite import.
 const reportLine = (stderr) => JSON.parse(stderr.split('\n').find((line) => line.startsWith('{')));
-const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n`;
+const report = (logicalAddress, version = 1) => `listing: ${logicalAddress}\nversion: ${version}\n${DEFAULT_AGE_REPORT}`;
 const stagePath = (dataDirectory, name) => join(dataDirectory, 'listing', LISTING_ID, name);
 
 /** A seller data directory and a scripted node that holds its signed version-1 Listing, the node installed as `fetch`. */

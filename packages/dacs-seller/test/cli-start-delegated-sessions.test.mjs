@@ -1,6 +1,7 @@
 // `dacs-seller start` and the delegated sessions setting: with the `delegatedSessions` member in seller.json the host gets
 // the key from the one fixed file in the data directory and serves the session routes; without it the host serves no session
 // route. Every refusal at the key read happens before the lock and any store, and the start process zero-fills its own copy.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
@@ -91,7 +92,7 @@ test('start with delegatedSessions in seller.json gives the host the key from th
   assert.notEqual((await postRoute(run.host, DACS_SELLER_SESSION_PATHS.begin, {})).status, 404, 'the begin route is served');
   const direct = await postRoute(run.host, DACS_SELLER_HTTP_PATHS.payments, {});
   assert.deepEqual([direct.status, direct.body?.error], [403, 'seller_session_identity_required']);
-  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
   await run.stop();
 });
 
