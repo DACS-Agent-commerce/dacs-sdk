@@ -156,9 +156,8 @@ const DELEGATED_KEY_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_keys (
     listingPin TEXT NOT NULL, claim TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, version INTEGER NOT NULL CHECK (version = 1),
     generation INTEGER NOT NULL CHECK (generation >= 0), expiresAt INTEGER NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1));
   CREATE TABLE IF NOT EXISTS seller_delegated_retirement_reports (jobId TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL);`;
-// The default unpaid-start limits: five accepted starts per buyer per rolling hour, and 12 overall, which fill the default 24 policy writes
-// an hour (operator-approval.mjs SELLER_POLICY_DEFAULTS) at two Vet CREATEs a start. They count the durable admission records, so only
-// accepted new starts count, also after a restart.
+// Admission counts accepted starts across restarts, up to five per buyer and twelve overall per rolling hour.
+// The default wallet policy reserves three of its 24 writes for paid work, leaving room for ten two-Vet starts.
 const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 });
 /** The store's default window for a buyer's nonces, in milliseconds. */
 export const DEFAULT_NONCE_WINDOW_MS = 60_000;

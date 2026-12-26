@@ -75,3 +75,25 @@ test('an interruption during the last observation requires fresh final checks', 
   assert.equal((await checkUnpaidHistory(input)).proven, true);
   assert.deepEqual(seen, [2, 3, 4, 5]);
 });
+
+for (const [label, content, number] of [
+  ['a payment before the mark', transfer('seller'), 199],
+  ['a payment in the mark block', transfer('SELLER'), 200],
+  ['a payment after the mark', transfer('seller'), 201],
+  ['another transaction kind', { ...transfer('other'), type: 'other' }, 201],
+  ['another payload kind', { ...transfer('other'), data: ['other', transfer('other').data[1]] }, 201],
+  ['two different recipients', transfer('other', 'seller'), 201],
+  ['an unreadable number', null, 201],
+]) {
+  test(`${label} keeps the place and stops the checkpoint before that number`, async () => {
+    const { input, seen, saved } = history();
+    const read = input.read;
+    input.read = async nonce => nonce === 3 ? content && { content, blockNumber: number, blockHash: hash } : read(nonce);
+    assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: content === null });
+    assert.equal(saved[0].through, 2);
+    input.unpaid.progress = saved[0];
+    assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: content === null });
+    assert.deepEqual(seen, [2]);
+    assert.equal(saved.length, 1);
+  });
+}
