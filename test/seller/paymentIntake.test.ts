@@ -1,3 +1,4 @@
+import { charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
@@ -952,6 +953,22 @@ describe("verifySellerPaymentIntake", () => {
       disposition: "verified",
       fulfilment: "already-claimed",
     });
+  });
+
+  it("reads one paying key across the buyer claims", async () => {
+    const ctx = makeContext("pay-dem");
+    ctx.buyerBundle.claims.push(...Array.from({ length: 128 }, (_, i) => ({ ref: `did:example:p${i}` })));
+    const parties = ctx.agreement.parties as Array<{ role: string; bundleHash: string }>;
+    parties.find((party) => party.role === "buyer")!.bundleHash = identityBundleHash(ctx.buyerBundle);
+    ctx.input.payerPayingKey = "did:example:other?note=".padEnd(64 * 1024, "a");
+    refreshCommitment(ctx);
+
+    const read = await charactersNormalizedUntilSettled(async () => {
+      await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+        disposition: "rejected", reason: "payer-paying-key-not-in-bundle",
+      });
+    });
+    expect(read).toBeLessThan(16 * ctx.input.payerPayingKey.length);
   });
 
   it("binds party bundles and the paying key by parameter-free CF-3 identity", async () => {
