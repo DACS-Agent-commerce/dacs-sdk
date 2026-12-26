@@ -104,7 +104,7 @@ async function refusesGuard(world, setup, purchase, handoff, code = SCOPE) {
   const { operationId, accountId, address } = purchase, key = guardKey(handoff.operation);
   const saved = () => world.ops.get(accountId, operationId), before = saved(), coords = world.coordinates.get(operationId);
   const asked = askedOf(world, setup, purchase);
-  const refusal = { code: SCOPE, message: 'The approved values differ or are missing. This payment was already handed out and may have been sent: do not pay again. Restore the approved values to continue.' };
+  const refusal = { code: SCOPE, message: 'The approved values differ or are missing. This payment was already handed out and may have been sent: do not pay again. The purchase can continue only with the approved values. If they were not saved or the approval has ended, cancel the purchase. This ends the hold only when the wallet\'s records prove that nothing was sent.' };
   await assert.rejects(world.service.nativePaymentLane({ ...requestOf(purchase), key }), code === SCOPE ? refusal : { code });
   if (code === SCOPE) assert.ok(world.ops.history(operationId).some(({ type, data }) => type === 'commitment_recheck_refused' && data.stage === 'wallet-native-lane-read' && data.reason === SCOPE));
   // Even with the original operation, the protocol checks the row it reads under the wallet locks.
@@ -116,6 +116,17 @@ async function refusesGuard(world, setup, purchase, handoff, code = SCOPE) {
   assert.deepEqual(world.coordinates.unresolvedForSender(address, '', ['payment_handoff']).map(row => row.operationId), [operationId]);
   assert.deepEqual(askedOf(world, setup, purchase), { ...asked, signatures: 0, routes: [] });
   assert.deepEqual(writesOf(setup.node), { agreements: 1, payments: 0 });
+}
+
+async function cancelAndStartNext(world, { accountId, operationId, address }) {
+  const next = () => prepareCompletedPurchase(world, 'TEST-next-purchase');
+  await assert.rejects(next(), { code: 'unresolved_payment' });
+  const result = await world.service.cancel({ accountId, operationId });
+  assert.deepEqual([result.cancelled, result.operation.status], [true, 'cancelled']);
+  const purchase = await next();
+  assert.equal(purchase.address, address);
+  assert.notEqual(purchase.operationId, operationId);
+  assert.equal(savedOperation(world, purchase.operationId).status, 'agreement_pending');
 }
 
 test('after handoff a restarted program holds the number and issues no guard while an approved value differs', async (t) => {
@@ -148,7 +159,9 @@ test('after handoff a restarted program holds the number and issues no guard whi
   await t.test('no saved digest of terms and limits', async (t) => {
     const files = copyFiles(setup, 'digest');
     editSaved(files, purchase, ({ snapshot }) => { delete snapshot.valuesDigest; });
-    await refusesGuard(await openProgram(t, files), files, purchase, handoff);
+    const world = await openProgram(t, files);
+    await refusesGuard(world, files, purchase, handoff);
+    await cancelAndStartNext(world, purchase);
   });
 });
 
@@ -157,6 +170,7 @@ test('a session begun without a journal tie gives no wallet guard on a new conne
   const world = await openProgram(t, setup);
   assert.equal(snapshotOf(world, purchase).recoveryDigest, null);
   await refusesGuard(world, setup, purchase, handoff);
+  await cancelAndStartNext(world, purchase);
 });
 
 test('restoring the approved values gives one guard for the original payload and one payment through delivery', async (t) => {

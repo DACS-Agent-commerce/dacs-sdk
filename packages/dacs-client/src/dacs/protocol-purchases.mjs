@@ -2838,7 +2838,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if ((!guard && !['awaiting_approval', 'approved'].includes(operation.status)) || !operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
-    if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. Restore the approved values to continue.`);
+    if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
     throw new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');
   }
 
@@ -3504,7 +3504,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!nativePayment || !usesNativeAgreementPayment(operation)) throw unavailable(operation);
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         const current = ops.get(operation.accountId, operation.id);
-        if (current.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+        if (current?.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+        if (current?.status !== 'payment_handoff') throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
         requireApprovedValues(current);
         // The fee is read now, so the debit the wallet is about to sign is held within the receipt and the host's ceiling.
         const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
@@ -3513,8 +3514,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const record = await nativePayment.readLane(current, key);
         // The last step before the wallet: the approval can end during the reads above.
         requireTimeToPay(current);
-        // Consume before releasing this read to the packaged wallet. A lost
-        // response or rejected/unknown wallet result never grants another send.
+        // Consume before returning the guard. A lost response or an uncertain wallet result never grants another send.
         save(current, { nativePaymentLaneIssued: true }, { event: 'protocol_native_wallet_guard_issued', data: { createHash: record.hash, createNonce: record.nonce } });
         return record;
       }));
