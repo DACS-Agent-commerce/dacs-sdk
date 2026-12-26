@@ -4901,6 +4901,7 @@ class DurableCoordinator {
    */
   async #endedUnsent(
     absent: Extract<SellerDeliveryReconciliation, { status: "absent" }>,
+    recordNow?: (now: number) => void,
   ): Promise<SellerDeliveryReconciliation> {
     const { candidate } = this.#authority!.handoff;
     const endsAt = candidate.status === "prepared"
@@ -4910,6 +4911,7 @@ class DurableCoordinator {
     const now = this.applicationNow();
     if (!isSafeUint(now)) throw new Error("clock must return non-negative unix milliseconds");
     if (now < endsAt) return absent;
+    recordNow?.(now);
     if (!await this.#settleDeliveryIntent(ACCESS_TERM_DELIVERY_ABSENCE_REASON) ||
         this.#readDeliveryCheckpoint(await this.#load())?.output?.status === "accepted") {
       return {
@@ -4975,7 +4977,8 @@ class DurableCoordinator {
     if (result.status === "failed") {
       result = { ...result, reason: nonDpaTerminalReason(result.reason) };
     }
-    if (result.status === "absent") result = await this.#endedUnsent(result);
+    let endedAt: number | undefined;
+    if (result.status === "absent") result = await this.#endedUnsent(result, (now) => { endedAt = now; });
     if (result.status !== "complete" && result.status !== "failed") return result;
     if (!this.#deliveryReconciliationBindsInput(result, callbackInput)) {
       throw new Error("delivery reconciliation changed its reconciliation identity");
@@ -4991,15 +4994,19 @@ class DurableCoordinator {
     // checkpoint.
     let checkedAt: number;
     try {
-      checkedAt = this.applicationNow();
+      checkedAt = endedAt ?? this.applicationNow();
     } catch {
-      return result;
+      return result.status === "failed"
+        ? { status: "indeterminate", reason: "delivery reconciliation clock failed" }
+        : result;
     }
     if (!isSafeUint(checkedAt) || !this.#deliveryReconciliationTimeIsValid(
       result,
       checkedAt,
     )) {
-      return result;
+      return result.status === "failed"
+        ? { status: "indeterminate", reason: "delivery reconciliation time is outside the current clock bounds" }
+        : result;
     }
     // Reject a contradictory accepted id before retaining the observation.
     // A rejected acknowledgement is intentionally not contradictory:
