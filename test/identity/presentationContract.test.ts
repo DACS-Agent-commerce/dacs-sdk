@@ -549,6 +549,50 @@ describe("the kind of presentation", () => {
   }
 });
 
+describe("issuing a challenge", () => {
+  const previous: ChallengeRecord = {
+    challenge: challengeOf("buyerAboutSeller", { until: 7 }),
+    state: "issued",
+  };
+
+  it.each([
+    { uncertainty: 0, until: 9, expected: "already-ended" },
+    { uncertainty: 0, until: 10, expected: "already-ended" },
+    { uncertainty: 0, until: 11, expected: null },
+    { uncertainty: 2, until: 9, expected: "already-ended" },
+    { uncertainty: 2, until: 10, expected: "already-ended" },
+    { uncertainty: 2, until: 11, expected: "already-ended" },
+    { uncertainty: 2, until: 12, expected: "already-ended" },
+    { uncertainty: 2, until: 13, expected: null },
+  ])("first and replacement at 10 with uncertainty $uncertainty and deadline $until", ({
+    uncertainty, until, expected,
+  }) => {
+    const time = { now: 10, uncertainty };
+    expect(newChallengeRefusal({ until }, time, 100)).toBe(expected);
+    expect(replacementRefusal([previous], { until }, time, 100)).toBe(expected);
+  });
+
+  it.each([
+    { now: -1, uncertainty: 0 },
+    { now: 10, uncertainty: -1 },
+    { now: NaN, uncertainty: 0 },
+    { now: 10, uncertainty: 0.5 },
+  ])("refuses issuance with an invalid reading of $now and uncertainty $uncertainty", (time) => {
+    expect(newChallengeRefusal({ until: 20 }, time, 100)).toBe("already-ended");
+    expect(replacementRefusal([previous], { until: 20 }, time, 100)).toBe("still-open");
+  });
+
+  it("checks the job limit and earlier records before the proposed deadline", () => {
+    const time = { now: 10, uncertainty: 0 };
+    expect(newChallengeRefusal({ until: -1 }, time, 100)).toBe("already-ended");
+    expect(newChallengeRefusal({ until: 9.5 }, time, 100)).toBe("ends-after-job");
+    expect(newChallengeRefusal({ until: 9 }, time, 8)).toBe("ends-after-job");
+    expect(replacementRefusal([previous], { until: 9 }, time, 10)).toBe("job-deadline-passed");
+    expect(replacementRefusal([previous], { until: 6 }, { now: 6, uncertainty: 0 }, 100)).toBe("still-open");
+    expect(replacementRefusal([{ ...previous, state: "attempted" }], { until: 9 }, time, 100)).toBe("already-answered");
+  });
+});
+
 describe("replacing a challenge", () => {
   for (const direction of DIRECTIONS) {
     for (const testCase of REPLACEMENT_CASES) {
@@ -573,8 +617,9 @@ describe("replacing a challenge", () => {
   }
 
   it("a first challenge that would end after the job is refused", () => {
-    expect(newChallengeRefusal({ until: JOB_DEADLINE }, JOB_DEADLINE)).toBeNull();
-    expect(newChallengeRefusal({ until: JOB_DEADLINE + 1 }, JOB_DEADLINE)).toBe(
+    const time = { now: 10, uncertainty: 0 };
+    expect(newChallengeRefusal({ until: JOB_DEADLINE }, time, JOB_DEADLINE)).toBeNull();
+    expect(newChallengeRefusal({ until: JOB_DEADLINE + 1 }, time, JOB_DEADLINE)).toBe(
       "ends-after-job",
     );
   });

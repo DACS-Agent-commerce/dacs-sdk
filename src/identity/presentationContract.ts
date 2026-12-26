@@ -90,7 +90,7 @@ export const ENDING_REFUSALS: readonly [
 
 export type EndingRefusal = (typeof ENDING_REFUSALS)[number];
 export type AnswerRefusal = "no-issued-nonce" | "already-used" | EndingRefusal;
-export type NewChallengeRefusal = "ends-after-job";
+export type NewChallengeRefusal = "ends-after-job" | "already-ended";
 export type ReplacementRefusal =
   | "already-answered"
   | "still-open"
@@ -240,6 +240,7 @@ export function judgeAnswer(
 /** For every new challenge, first or replacement. It is never shortened to fit. */
 export function newChallengeRefusal(
   next: Pick<Challenge, "until">,
+  time: TimeReading,
   jobDeadline: number,
 ): NewChallengeRefusal | null {
   if (
@@ -249,7 +250,7 @@ export function newChallengeRefusal(
   ) {
     return "ends-after-job";
   }
-  return null;
+  return isInTime(time, next.until) ? null : "already-ended";
 }
 
 /** `records` holds every challenge this direction has had, oldest first. */
@@ -269,7 +270,7 @@ export function replacementRefusal(
   if (!isInTime(time, jobDeadline)) {
     return "job-deadline-passed";
   }
-  return newChallengeRefusal(next, jobDeadline);
+  return newChallengeRefusal(next, time, jobDeadline);
 }
 
 export function presentedRefusal(
