@@ -613,7 +613,6 @@ for (const targetStatus of ['awaiting_approval', 'approved', 'payment_handoff', 
         return firstBuyer.service.protocolRecheck({ operationId, token });
       };
     } else if (targetStatus === 'payment_handoff') {
-      const rawReport = firstBuyer.service.reportWalletResult;
       firstBuyer.service.reportWalletResult = async ({ operationId, token }) => {
         firstLatch.stop('operator-interrupt');
         return firstBuyer.service.protocolRecheck({ operationId, token });
