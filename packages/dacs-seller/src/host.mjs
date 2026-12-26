@@ -449,21 +449,26 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
+    const endedCommitments = new Map();
+    const commitmentEnded = (jobId) => {
+      if (!endedCommitments.has(jobId)) return false;
+      const session = agent.durableSessionOf(jobId);
+      return Boolean(session && session.agreementHash && session.agreementHash === endedCommitments.get(jobId)
+        && !session.commitment && !session.settlementBound);
+    };
+    const retainsUnfinishedWork = (target) => {
+      if ([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path) && commitmentEnded(target.jobId)) return false;
+      return agent.retainsUnfinishedWork(target);
+    };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
+      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork,
       keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
-    const endedCommitments = new Map();
-    const commitmentEnded = (jobId) => {
-      if (!endedCommitments.has(jobId)) return false;
-      const session = agent.durableSessionOf(jobId);
-      return session?.agreementHash === endedCommitments.get(jobId) && !session.commitment && !session.settlementBound;
-    };
     const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState, journalRoom: session.journalRoom });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
@@ -541,13 +546,19 @@ export async function startSellerHost(options) {
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
-      operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
+      operationState: ({ jobId, path }) => {
+        const operation = inspectWireOperation(journal, { jobId, seller: sellerClaim, path });
+        // A proven closed commitment has no work for an expired attempt.
+        if (path === DACS_SELLER_HTTP_PATHS.commitments && operation.state === 'pending'
+          && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
+        return operation.state;
+      },
       retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId) });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
     const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: target => inspectWireOperation(journal, target), admissionTransaction: admission,
-      retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target) });
+      retainsUnfinishedWork });
     reservations.addPreAccountingGate(closedBootstrapGate);
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
     reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));

@@ -8,6 +8,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { expiredCommitment } from './wallet-lane-hold.mjs';
 import { guardCommitmentPasses } from './commitment-window.mjs';
 import { createNodeSellerComposition, releaseAbandonedJournalLocks } from '@kynesyslabs/dacs-client/node-wallet';
 import { validateMnemonic } from '../cli/node-identity.mjs';
@@ -323,7 +324,7 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network)
       ...issuingJournal(selected, approvalAttempt),
       async get(key) {
         const row = await selected.get(key);
-        return row?.stage === 'expired' && row.expiredCommitment ? undefined : row;
+        return row?.stage === 'expired' && expiredCommitment(row) ? undefined : row;
       },
     } });
     return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt, network), approveAhead: aheadApproval(wallet, approvalAttempt, stopped, network),

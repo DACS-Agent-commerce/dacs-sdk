@@ -25,7 +25,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const { operationId } = operationOf(key, row.supersedes);
     const records = await history.readOperation({ operationId, lane });
     const signed = records.find((r) => r.state === 'signed');
-    if (!signed && !row.commitmentClose) return null;
+    if (!signed) return null;
     const bytes = Buffer.from(signed.bytes, 'base64');
     if (bytes.toString('base64') !== signed.bytes || createHash('sha256').update(bytes).digest('hex') !== signed.artifactHash) invalid();
     const tx = JSON.parse(bytes.toString('utf8')), { hash, content } = tx;
@@ -57,12 +57,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       const current = await source.get(name);
       if (current?.hash !== hash) continue;
       if (!isDeepStrictEqual(current.signedTransaction, tx)) invalid();
-      await source.put(name, { stage: 'failed', expiredCommitment: current });
+      await source.put(name, { stage: 'failed', commitmentClose: row.commitmentClose, expiredCommitment: current });
     }
     for (const [name, wallet] of wallets) {
       await journal.withWalletLock(name, async () => {
         if (!isDeepStrictEqual(await journal.get(name), wallet)) invalid();
-        await journal.put(name, { stage: 'expired', expiredCommitment: wallet });
+        await journal.put(name, { stage: 'expired', commitmentClose: row.commitmentClose, expiredCommitment: wallet });
       });
     }
     requireOwnership();
@@ -79,7 +79,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const kept = await retained(key, row);
     if (!kept) return;
     const { tx, scope } = kept;
-    if (row.commitmentClose?.proven) return retire(key, row, kept);
+    if (row.commitmentClose?.proven) {
+      const { closingBlock, nonce, head, needed } = row.commitmentClose;
+      if (nonce !== tx.content.nonce || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < tx.content.reference_block
+        || !Number.isSafeInteger(head) || !Number.isSafeInteger(needed) || head < needed) invalid();
+      return retire(key, row, kept);
+    }
     if ((await withheldReopen.eligibility(scope)).status !== 'never-transmitted') return;
     const save = async (change) => {
       requireOwnership();
@@ -103,7 +108,10 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     for (const [key, row] of await journal.entries()) {
       if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified') continue;
       const artifact = row.input.artifact;
-      if (row.stage === 'expired' && row.commitmentClose?.proven) { ended.set(artifact.jobId, artifact.agreementHash); continue; }
+      if (row.stage === 'expired' && row.commitmentClose?.proven) {
+        ended.set(artifact.jobId, artifact.agreementHash);
+        continue;
+      }
       try {
         if (!row.commitmentClose && commitmentWindow(journal, artifact).remaining() > 0) continue;
         await transport.withWalletNonceLock({ owner, network, chainIdentity }, () => journal.withWalletLock(key, () => close(key, true)));

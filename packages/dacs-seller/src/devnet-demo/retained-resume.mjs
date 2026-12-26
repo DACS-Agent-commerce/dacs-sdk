@@ -140,7 +140,7 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   if (retained.commitmentClose) refuse('agreement_deadline_passed', 'the commitment is closed to transmission');
   if (window && window.remaining() <= 0) {
     await markClosedCommitment(anchor.journal, anchor.keyFor(logicalAddress));
-    window.check();
+    refuse('agreement_deadline_passed', 'the commitment is closed to transmission');
   }
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();

@@ -118,7 +118,7 @@ function shop(stopAt = 0) {
   return { open, node, saved, ended, first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
 }
 
-for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
+for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
   test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async () => {
     const s = shop(stopAt);
     let sweep = s.open();
@@ -136,11 +136,12 @@ for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8]) {
     if (s.stopped()) { sweep = s.open(); await sweep(); }
     assert.equal(s.held().state, 'free');
     assert.ok(s.node.calls.includes('getTxByHash'));
+    assert.equal(s.node.calls.filter((name) => name === 'getBlockByNumber').length, 18);
     assert.equal(s.ended.size, 1);
     assert.equal(await s.completeNext(), true);
     assert.equal(s.node.number, 1);
     assert.equal(s.saved.filter((key) => key === 'approval').length, 1);
-    assert.ok(s.saved.length >= stopAt);
+    assert.equal(s.saved.length, 10);
     await sweep();
     assert.equal(s.held().state, 'free');
   });

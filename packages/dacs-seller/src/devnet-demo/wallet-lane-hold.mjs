@@ -22,13 +22,17 @@ export function isProvenOnChainFailure(row) {
 /** Whether a transport row is a write that can never land: the chain proved that the transaction it names used its account number. */
 export const isReleasedRow = (row) => row?.stage === 'failed' && HASH.test(row.failure?.supersededByHash ?? '');
 
+// The exact projection archived by the seller's unused-number proof.
+export const expiredCommitment = (row) => row?.commitmentClose?.proven === true && HASH.test(row.commitmentClose.hash)
+  && row.expiredCommitment?.hash === row.commitmentClose.hash && row.expiredCommitment.signedTransaction?.content?.nonce === row.commitmentClose.nonce;
+
 /** Whether a transport row leaves the wallet free for the next write (observed on chain, or proven failed on chain). */
 export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row)
-  || (row?.stage === 'failed' && HASH.test(row.expiredCommitment?.hash ?? ''));
+  || (row?.stage === 'failed' && expiredCommitment(row));
 
 /** Whether a `demo/wallet/...` row in the artifact journal blocks the next write in the wallet provider (`stage !== 'broadcast-accepted'`). */
 export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted'
-  && !(row.stage === 'expired' && HASH.test(row.expiredCommitment?.hash ?? ''));
+  && !(row.stage === 'expired' && expiredCommitment(row));
 
 /** The superseded hashes and rejected/superseded lane tuples read from the artifact journal's rows. */
 export function artifactRowSuppression(walletRows) {

@@ -18,7 +18,7 @@ export function commitmentWindow(journal, artifact) {
     const session = host?.sessionOf(artifact.jobId);
     const deadline = session?.agreement?.terms?.deadline ?? session?.proposal?.plan?.draft?.terms?.deadline;
     const time = host?.now();
-    if (!Number.isSafeInteger(time) || !Number.isSafeInteger(deadline) || !artifact.agreementHash
+    if (!session || !Number.isSafeInteger(time) || !Number.isSafeInteger(deadline) || !artifact.agreementHash
       || session.agreementHash !== artifact.agreementHash) throw unavailable();
     return deadline - MARGIN_MS - time;
   };
@@ -44,9 +44,10 @@ export function guardCommitmentPasses(journal, artifacts, history) {
       if (!signed) throw unavailable();
       const { content } = JSON.parse(Buffer.from(signed.bytes, 'base64').toString('utf8'));
       const create = content.data[1];
-      if (create.metadata?.artifactKind === 'FinalityCommitmentRecord') {
+      if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
         const row = await artifacts.get(commitmentKey(content));
-        if (!row || row.input?.logicalAddress !== create.metadata.logicalAddress || row.input?.artifact?.agreementHash !== create.data.agreementHash) throw unavailable();
+        if (!row || row.input?.logicalAddress !== create.metadata.logicalAddress
+          || row.input?.artifact?.jobId !== create.data.jobId || row.input.artifact.agreementHash !== create.data.agreementHash) throw unavailable();
         if (row.commitmentClose) throw ended();
         const pass = passes.getStore();
         if (!pass) throw unavailable();

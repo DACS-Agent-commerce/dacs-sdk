@@ -279,7 +279,8 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
   const reads = chainReads(chain, { pins, address, signal });
   const { hash, content } = tx, { nonce, reference_block: reference } = content;
   const create = content.data[1];
-  let head, needed;
+  let head;
+  let needed = closingBlock ? closingBlock.number + PROOF_BLOCKS : undefined;
   const wait = (reason) => ({ reason, head, needed });
   if (!Number.isSafeInteger(reference) || reference < 0) return wait('missing reference block');
   try {
@@ -337,7 +338,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
     if (error?.code !== FATE_UNPROVEN) return wait('chain read failed');
     const detail = error.cause?.message ?? '';
     if (/build|fork|window/.test(detail)) return wait('unknown or changed node version');
-    if (/write|block lists/.test(detail)) return wait('commitment not proven absent, awaiting readback');
+    if (/write was not executed|block lists/.test(detail)) return wait('commitment not proven absent, awaiting readback');
     return wait('chain proof incomplete');
   }
 }
