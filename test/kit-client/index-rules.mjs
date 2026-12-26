@@ -3,6 +3,7 @@ import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { isRecord } from '../../packages/dacs-client/src/dacs/chain.mjs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { isDevnetPurchasedReport } from '../../packages/dacs-client/src/devnet-demo/deliverable.mjs';
+import { isRecord } from '../../packages/dacs-client/src/dacs/chain.mjs';
 
 const PR_ID = /^P\d+(?:[a-z]+\d*)*$/;
 export const CASE_IDS = ['K12-H1', 'K12-H2', 'K12-H3', 'K12-H4-wire', 'K12-H4-host', 'K12-H5', 'K12-H6a', 'K12-H6b', 'K12-H7'];
