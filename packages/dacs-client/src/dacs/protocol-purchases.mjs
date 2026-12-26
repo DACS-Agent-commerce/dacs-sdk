@@ -65,7 +65,7 @@ import {
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
-import { pendingResume, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
+import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -1342,7 +1342,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (candidate) return savedAnswer(candidate);
     const entry = p.delegatedCommandHandoffs?.[selected], unsent = entry !== undefined && entry.stage !== 'answered' && !entry.resumeOf;
     const late = payments && lateResume(p, now());
-    if (late || (payments && sessionEnded(p) && (selected === null || unsent || answerOpen(p, selected)))) {
+    if (late || (payments && sessionEnded(p) && (selected === null || unsent || refusedResumeScope(p, entry) || answerOpen(p, selected)))) {
       if (lateReports.has(id)) throw stillUndecided();
       lateReports.add(id);
       try {
@@ -1407,7 +1407,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       try {
         const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs, replayOnly: true }));
         const read = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
-        if (read.refusal?.status !== 429) return savedAnswer(read);
+        if (!refusedResumeScope(p, read) && read.refusal?.status !== 429) return savedAnswer(read);
       } catch (error) {
         if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
         unknown = error;

@@ -35,7 +35,7 @@ const { command } = createDelegatedCommand({
   rows: { payment: { path: route, rebuild: ({ payload }) => ({ agreementHash, wireBody: payload }) } },
 });
 await assert.rejects(command({ agent, wire: { journal, binding: { profile: JSON.parse(original.envelope).payload.profile } },
-  body, rawBody: canonicalize(body), explicitResumeScope: pointer }), { status: 403, code: 'session_scope_refused' });
+  body, rawBody: canonicalize(body), explicitResumeScope: pointer }), { status: 503, code: 'operation_uncertain' });
 assert.equal(inserting, true);
 delivery.close();
 db.close();

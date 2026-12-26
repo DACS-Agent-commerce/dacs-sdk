@@ -249,7 +249,7 @@ test('the seller admits one delivery across overlapping resumes and a late repor
     const send = fetchAsHost({ authority: new URL(b.native.listing.seller.publicEndpoint).host });
     const answer = await send(b.native.host().url + DACS_SELLER_SESSION_PATHS.commands, { method: 'POST', body: canonicalize(body),
       headers: { 'content-type': 'application/json', [scopeHeader]: Buffer.from(canonicalize(scope)).toString('base64url') } });
-    assert.deepEqual([answer.status, (await answer.json()).error, writes(b)], [403, 'session_scope_refused', []]);
+    assert.deepEqual([answer.status, (await answer.json()).error, writes(b)], [503, 'operation_uncertain', []]);
     b.advanceBoth(state.sessionCommandCapability.expiresAt - b.now() + 1);
     await p.call('protocolRecheck');
     assert.ok(lookups(b).includes(true));
@@ -268,5 +268,20 @@ test('an unanswered resume from a pending report permits a late report for the p
   await p.call('protocolRecheck');
   assert.ok(lookups(b).includes(true));
   assert.deepEqual([lookups(b).at(-1), paymentHeaders(b).filter((h) => h[scopeHeader]).length], [false, 1]);
+  await checkDelivery(order);
+});
+
+test('a saved scope refusal on a resume permits late reporting of its pending payment after restart', async (t) => {
+  const order = await declinedResume(t), { b, p, first } = order;
+  const state = protocolOf(b, p), entries = state.delegatedCommandHandoffs;
+  const refusal = { status: 403, error: 'session_scope_refused', message: 'scope refused' };
+  const entry = { ...entries[first], stage: 'answered', refusal, answer: { result: { answer: { error: refusal.error, message: refusal.message } } } };
+  b.seedProtocol(p.id, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...entries, [first]: entry } });
+  b.markKilledBeforeSend(p.jobId);
+  b.advanceBoth(state.sessionCommandCapability.expiresAt - b.now() + 1);
+  b.restart();
+  await p.call('protocolRecheck');
+  assert.deepEqual(lookups(b).slice(-2), [true, false]);
+  assert.equal(paymentHeaders(b).filter(h => h[scopeHeader]).length, 1);
   await checkDelivery(order);
 });

@@ -218,11 +218,8 @@ const COMPLETE_SQL = finishSql('completed');
 const REFUSE_SQL = `UPDATE delegated_command_requests SET status = ?, text = ?, derivedHeader = ?, revision = revision + 1
   WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND text IS NULL AND revision = ?`;
 const SUSPEND_SQL = finishSql('suspended');
-// Only the pending request that reached the wire for this attempt can stand for an unanswered payment.
-const PENDING_PAYMENT_SQL = `SELECT requestId, envelope FROM delegated_command_requests WHERE capabilityDigest = ? AND jobId = ? AND route = ?
-  AND wireBody = ? AND state = 'pending' AND envelope IS NOT NULL AND text IS NULL AND scope IS NULL AND (pointer IS NULL OR pointer = ?)`;
 const HOLD_PENDING_SQL = `UPDATE delegated_command_requests SET state = 'resuming', resumedBy = ?, revision = revision + 1
-  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending'`;
+  WHERE capabilityDigest = ? AND requestId = ? AND state IN ('pending', 'resuming') AND text IS NULL`;
 const RESUMING_SQL = `UPDATE delegated_command_requests SET state = 'resuming', resumedBy = ?, revision = revision + 1 WHERE capabilityDigest = ? AND jobId = ?
   AND route = ? AND state = 'suspended' AND scope = ? AND wireBody = ?`;
 const heldSql = (set) => `UPDATE delegated_command_requests SET ${set}, revision = revision + 1 WHERE capabilityDigest = ? AND state = 'resuming' AND resumedBy = ?`;
@@ -237,16 +234,45 @@ const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicaliz
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
 // Whether the store has the command table, which its first command makes.
 const hasCommands = (tx) => tx.db.prepare('SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'delegated_command_requests\'').get() !== undefined;
-// A pending payment keeps no answer. Match its signed internal request to the last attempt, including a stopped attempt
-// whose lease has ended. The journal must independently prove that the retained CREATE never reached broadcast.
-function pendingPaymentId(tx, row, { wire, seller, now }) {
+// The caller holds the insertion transaction and the host lease. Only a matching
+// wire attempt can identify the unanswered report for the retained CREATE.
+const PENDING_PAYMENT_SQL = `SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND jobId = ? AND route = ?
+  AND wireBody = ? AND state IN ('pending', 'resuming') AND envelope IS NOT NULL AND text IS NULL AND scope IS NULL AND (pointer IS NULL OR pointer = ?)`;
+const SIGNED_PARENT_SQL = `SELECT 1 FROM delegated_command_requests WHERE capabilityDigest = ? AND resumedBy = ?
+  AND state = 'resuming' AND text IS NOT NULL`;
+
+function matchesAttempt(row, hash) {
+  if (!row.envelope) return false;
+  const request = JSON.parse(row.envelope).payload;
+  return request.bodyHash === row.wireBodyHash && wireRequestHash(request) === hash;
+}
+
+function pendingPaymentId(tx, row, { wire, seller, now, inFlight }) {
   const { capabilityDigest, jobId, route, wireBody, pointer } = row;
   const last = inspectWireOperation(wire.journal, { seller, jobId, path: route });
-  if (last.state !== 'ended' && !(last.state === 'pending' && last.leaseUntil <= now())) return null;
-  const candidates = tx.db.prepare(PENDING_PAYMENT_SQL).iterate(capabilityDigest, jobId, route, wireBody, pointer);
-  for (const { requestId, envelope } of candidates) {
-    const request = JSON.parse(envelope).payload;
-    if (request.bodyHash === row.wireBodyHash && wireRequestHash(request) === last.requestHash) return requestId;
+  if (last.state !== 'ended' && last.state !== 'pending') return null;
+  const time = now(), running = last.state === 'pending' && last.leaseUntil > time;
+  for (const payment of tx.db.prepare(PENDING_PAYMENT_SQL).iterate(capabilityDigest, jobId, route, wireBody, pointer)) {
+    if (payment.wireBodyHash !== row.wireBodyHash) continue;
+    const original = matchesAttempt(payment, last.requestHash);
+    if (payment.state === 'pending') {
+      if (!original) continue;
+      if (running) {
+        if (payment.pointer && tx.db.prepare(SIGNED_PARENT_SQL).get(capabilityDigest, payment.requestId)) return null;
+        uncertain();
+      }
+      return payment.requestId;
+    }
+    const holder = readCommand(tx, { capabilityDigest, requestId: payment.resumedBy });
+    if (!holder || holder.jobId !== jobId || holder.route !== route || holder.pointer !== pointer ||
+        holder.wireBody !== wireBody || holder.wireBodyHash !== row.wireBodyHash) continue;
+    const refused = holder.state === 'completed' && holder.status >= 400 && holder.text !== null;
+    if (!original && !(refused && matchesAttempt(holder, last.requestHash))) continue;
+    // If the original is still the last wire attempt, its holder never took
+    // that attempt. A live request may still dispatch its stored envelope.
+    const expired = ['prepared', 'pending'].includes(holder.state) && holder.text === null && holder.expiresAt <= time;
+    if (running || inFlight.has(`${capabilityDigest}:${holder.requestId}`) || !(refused || expired)) uncertain();
+    return payment.requestId;
   }
   return null;
 }
@@ -481,7 +507,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const row = inStore((tx) => {
       tx.assertLease(hostLease);
       if (tx.readSession(jobId)?.generation !== gate.generation) refuse('seller_session_stale', 409);
-      return insertCommand(tx, fresh, { wire: ctx.wire, seller: gate.scope.seller, now });
+      return insertCommand(tx, fresh, { wire: ctx.wire, seller: gate.scope.seller, now, inFlight });
     });
     // A row another run already took past prepared is never signed again.
     if (SUSPENSIONS.has(row.state) && row.text === null) uncertain();

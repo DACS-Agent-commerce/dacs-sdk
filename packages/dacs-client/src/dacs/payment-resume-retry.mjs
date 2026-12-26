@@ -6,8 +6,11 @@ import { answeredHandoffEntry, assertResumeRoom, commandExpectation, delegatedCo
 import { resumeHead, sendingAt, unanswered } from './delegated-payment-resume.mjs';
 import { EXPLICIT_RESUME_REQUIRED } from './seller-http.mjs';
 
-// The seller's signed refusals that end a resume; any other refusal of a resume leaves its outcome unknown.
-const TERMINAL_RESUME_REFUSALS = new Set(['session_scope_refused', 'seller_session_request_conflict']);
+// A refusal of the resume's scope leaves its original unanswered payment open for a late report.
+export function refusedResumeScope(p, entry) {
+  const report = p.delegatedCommandHandoffs[entry.resumeOf];
+  return entry.refusal?.status === 403 && entry.refusal.error === 'session_scope_refused' && report && unanswered(report);
+}
 const payments = DACS_SELLER_HTTP_PATHS.payments;
 
 // Only the temporary suspension of an unanswered report can give way to a late report.
@@ -95,7 +98,8 @@ export async function sendPaymentResume(pipe, requestId, entry, { saveEntry, fin
     sent = await exchangeResume(pipe, requestId, entry, retry, timeout, minimum);
     const { request, wireBodyHash, answer, refusal } = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
     withheld = refusal?.cause === EXPLICIT_RESUME_REQUIRED;
-    if (refusal && !withheld && !TERMINAL_RESUME_REFUSALS.has(refusal.error)) throw new OperationError(refusal.error, refusal.message, { status: refusal.status });
+    if (refusal && !withheld && (refusedResumeScope(holder.get().state.protocol, { ...entry, refusal }) ||
+        !['session_scope_refused', 'seller_session_request_conflict'].includes(refusal.error))) throw new OperationError(refusal.error, refusal.message, { status: refusal.status });
     change = { request, wireBodyHash, answer, ...(refusal ? { refusal } : {}), ...(withheld ? { refusedUnsent: true } : {}), stage: 'answered' };
   } catch (error) {
     restore();
