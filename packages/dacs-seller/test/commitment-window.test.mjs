@@ -125,6 +125,12 @@ if (process.argv[2] === 'sender') {
     assert.deepEqual(await done, [0, null]);
   });
 
+  test('a bound session must name the commitment Agreement', () => {
+    const journal = {};
+    bindCommitmentWindow(journal, () => ({ ...session(), agreementHash: 'another-agreement' }), () => 1);
+    assert.throws(commitmentWindow(journal, artifact).check, { code: 'not-authorized' });
+  });
+
   test('a missing intent, unreadable store or different Agreement authorizes no dispatch', async () => {
     for (const get of [async () => null, async () => { throw new Error('unreadable'); }, async () => ({ input: { logicalAddress } })]) {
       const { dispatch, starts } = sender({ get }, () => 1);
