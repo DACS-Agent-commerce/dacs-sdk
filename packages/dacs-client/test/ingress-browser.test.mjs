@@ -370,6 +370,7 @@ test('the purchase start shows the Agreement that will be signed', async () => {
     iso(draft.generatedAt), iso(draft.terms.deadline), draft.jobId, ...draft.parties.map(p => p.bundleHash),
     `Network: demos-testnet · demos-native:DEM · chain ${chainIdentity} (fixed in this page; the current state of the chain is not checked here)`,
     'Stated by this site and not checked by this page', 'seller’s credentials',
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. In a two-sided purchase, the service must check both before Pay.',
   ]) assert.ok(dialog.includes(value), value);
   const agreementHash = digest(canonicalize(draft));
   assert.deepEqual(await agreementMessage(intent, draft, { ...intent.identity, now }),

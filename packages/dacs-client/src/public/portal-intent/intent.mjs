@@ -350,7 +350,7 @@ export function describeIntent(intent) {
     `Terms hash: ${intent.termsHash}`,
     ...(d ? [`App session key: ${d.sessionPublicKey}, for this seller, Listing and job only, from ${new Date(d.notBefore).toISOString()} until ${new Date(d.expiresAt).toISOString()}`] : []),
     'Stated by this site and not checked by this page: the purchase number, the account, the job, the app’s session key and the planned number of the wallet write; whether this Listing is still offered.',
-    'The service checks the seller’s credentials and version. This page cannot check them or whether the seller is on your list.',
+    'This page cannot check the seller’s credentials or whether the seller is on your list for this version. In a two-sided purchase, the service must check both before Pay.',
     '',
     `This approval lets the wallet sign, in order and once each:`,
     ...intent.steps.map((step, i) => `${i + 1}. ${STEPS[step]}`),
