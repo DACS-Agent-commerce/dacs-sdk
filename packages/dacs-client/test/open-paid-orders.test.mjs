@@ -732,3 +732,27 @@ test('an unreadable unpaid foreign order uses write coordinates and holds when n
     }
   }
 });
+
+test('an unreadable payment_uncertain foreign order without coordinates skips withoutCoordinates when approval names another wallet', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-no-coords-json-valid', 'payment_uncertain', { accountId: 'TEST-other', wallet: other, coordinates: false });
+  w.db.prepare("UPDATE operations SET terms = '{' WHERE id = ?").run(old);
+  const cid = `TEST-ch-${old}`, nowIso = new Date().toISOString();
+  w.db.prepare('INSERT INTO challenges (id, nonce, purpose, account_id, binding, message, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(cid, `TEST-n-${old}`, 'approve', 'TEST-other', '{}', 'msg', nowIso, nowIso);
+  w.db.prepare('INSERT INTO approvals (id, operation_id, challenge_id, signer_address, terms_hash, signature, approved_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(`TEST-ap-${old}`, old, cid, other, hashOf(old), 'sig', nowIso);
+  const closingProtocol = createProtocolPurchases({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, store: createSqlitePurchaseStore(), closePayment: async () => ({}) });
+  closingProtocol.supportsMode = () => true;
+  const service = createPurchaseService({
+    db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, store: createSqlitePurchaseStore(), feeCeilingOs: '18000000000',
+    config: { demAmountEncoding: 'os-string', publicOrigin: 'https://test.invalid',
+      purchaseLimits: { maxUnpaidPerAccount: 2, maxUnpaidPerWallet: 1, maxStartsPerHour: 5 } },
+    accounts: { listWallets: () => [{ address: wallet }] },
+    verifier: { verify: () => ({ transactable: false, checks: [] }) },
+    purposes: { APPROVE_PURCHASE: 'TEST-approval' },
+    challenges: { issue: () => ++w.issued, verifyAndConsume: () => assert.fail('unexpected approval') },
+    protocol: closingProtocol,
+  });
+  await assert.rejects(service.prepare(request), { code: 'listing_not_transactable' });
+});

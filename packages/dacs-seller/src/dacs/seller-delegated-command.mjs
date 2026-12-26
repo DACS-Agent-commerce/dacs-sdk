@@ -345,8 +345,10 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   the row is suspended, and a repeat with the same body resolves with that stored answer with nothing dispatched, with or without
  *   a pointer. The buyer's explicit resume is a new payment command with the same body whose pointer names the retained
  *   CREATE. It holds the matching rows (resuming), then runs inside `agent.withPaymentResume({ jobId, scope })`, whose journal
- *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, and before any dispatch when no
- *   eligible row of the job has that scope and body (also while another resume holds it); a stored ID called with a pointer other
+ *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, when no eligible row of the job
+ *   matches that scope and body, when another resume already holds a signed suspension, or once the CREATE is sending or applied.
+ *   For an unanswered report whose attempt or holder can still act, a matching resume receives unsigned 503 operation_uncertain. A
+ *   stored ID called with a pointer other
  *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
  *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
  *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused

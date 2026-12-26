@@ -653,12 +653,14 @@ with the CREATE it kept before the one broadcast of those kept bytes.
 The resume is a new payment command with its own request ID, nonce and
 expiry, and the original command's payment body.
 
-- A different CREATE, route or payment body gets 403 `session_scope_refused`.
-  A matching request for an unanswered payment during the first attempt's
-  lease or while another resume can still act gets unsigned 503
-  `operation_uncertain`. Neither response dispatches a payment. An unscoped
-  payment command while the first one runs gets 200 `held` with
-  `payment_in_progress`. This answer cannot serve as a suspension.
+- A different CREATE, route or payment body, a signed suspension already held
+  by another resume, or a CREATE already `sending` or `applied` gets 403
+  `session_scope_refused`. A matching request for an unanswered payment
+  during the first attempt's lease or while another resume can still act
+  gets unsigned 503 `operation_uncertain`. Neither response dispatches a
+  payment. An unscoped payment command while the first one runs gets 200
+  `held` with `payment_in_progress`. This answer cannot serve as a
+  suspension.
 - It can be sent while the delegated capability is live (at most 10 minutes
   after bootstrap). After that the capability gate refuses an explicit
   resume (`seller_session_capability_expired`). A late payment report
@@ -681,11 +683,13 @@ expiry, and the original command's payment body.
   an unanswered lookup and an unsigned 408 `peer_expired` on the scoped
   request allow at most one linked request with the same payload and scope.
   The seller checks the retained claim and unsent CREATE independently.
-- If the holder expired before reaching the wire, or completed with a
-  refusal, the seller may transfer the unanswered report to a matching
-  resume. It checks the last wire request and its lease while claiming
-  the row. A live attempt keeps its claim. Once broadcast may have
-  begun, the seller only reads the CREATE back.
+- If the holder expired before reaching the wire, reached the wire and
+  expired after its lease ended while the CREATE stayed `prepared` or
+  `withheld`, or completed with a refusal, the seller may transfer the
+  unanswered report to a matching resume. It checks the last wire request,
+  its lease and any local active run while claiming the row. A live
+  attempt keeps its claim. Once broadcast may have begun, the seller only
+  reads the CREATE back.
 
 ### Looking up a delegated payment
 
@@ -702,7 +706,9 @@ command still applies. Its signed answer is one of:
 After an attempt ends without a result or its lease elapses, the seller
 checks the retained delivery under the job lock. A `prepared` or `withheld`
 CREATE gives an unsigned 503 `seller_stopped` with an
-`explicit_resume_required` message prefix. A lookup changes no command,
+`explicit_resume_required` message prefix. If the payment is still running
+after its lease elapses and the job lock is busy, the lookup returns
+unsigned 503 `operation_uncertain`. A lookup changes no command,
 accepts no payment and sends no transaction. A signed answer uses the
 archived request, so the buyer can verify it
 although that request has expired. A command the seller has no record of is

@@ -98,8 +98,9 @@ export async function sendPaymentResume(pipe, requestId, entry, { saveEntry, fin
     sent = await exchangeResume(pipe, requestId, entry, retry, timeout, minimum);
     const { request, wireBodyHash, answer, refusal } = answeredHandoffEntry(entry, sent.request, sent.bodyBytes, sent.status);
     withheld = refusal?.cause === EXPLICIT_RESUME_REQUIRED;
-    if (refusal && !withheld && (refusedResumeScope(holder.get().state.protocol, { ...entry, refusal }) ||
-        !['session_scope_refused', 'seller_session_request_conflict'].includes(refusal.error))) throw new OperationError(refusal.error, refusal.message, { status: refusal.status });
+    if (refusal && !withheld && !['session_scope_refused', 'seller_session_request_conflict'].includes(refusal.error)) {
+      throw new OperationError(refusal.error, refusal.message, { status: refusal.status });
+    }
     change = { request, wireBodyHash, answer, ...(refusal ? { refusal } : {}), ...(withheld ? { refusedUnsent: true } : {}), stage: 'answered' };
   } catch (error) {
     restore();

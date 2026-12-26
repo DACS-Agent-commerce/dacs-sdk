@@ -306,3 +306,43 @@ test('after approval ends a withheld delivery directs the paid buyer to the sell
   assert.match(view().next, /do not pay again/i);
   assert.deepEqual(writes(b), []);
 });
+
+test('a signed 403 scope refusal on a resume of an unanswered report is saved and ends the request', async () => {
+  const { sendPaymentResume } = await import('../src/dacs/payment-resume-retry.mjs');
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const payload = { jobId: 'TEST-job', txHash: 'ab'.repeat(32) };
+  const scope = { jobId: 'TEST-job', buyer: 'TEST-buyer', seller: 'TEST-seller', expiresAt: 999_999 };
+  const mk = (requestId) => Buffer.from(canonicalize({ requestId, scope, delegation: { payload: {}, signature: 's' }, body: { route: PAYMENTS, jobId: 'TEST-job', payload } })).toString('base64url');
+  const resume = { ...scope, route: PAYMENTS, bodyB64: mk('r1'), stage: 'pending', revision: 2, resumeOf: 'p1',
+    resumeSuspension: { id: 'p1' }, explicitResumeScope: { operationId: 'j', lane: 'l', hash: 'h' }, inFlight: { act: 'a', until: 200_000 } };
+  const protocol = {
+    sessionBegin: { scope },
+    sessionCommandCapability: { generation: 1 },
+    sessionDelegation: { payload: {}, signature: 's' },
+    delegatedCommandHandoffs: { p1: { ...scope, route: PAYMENTS, bodyB64: mk('p1'), stage: 'pending', revision: 1 }, r1: resume },
+    sellerRequests: { [sessionRequestKey('r1')]: { attempts: 1, clearAttempts: 0 } },
+  };
+  const saved = [];
+  let finished = 0;
+  const pipe = {
+    holder: { get: () => ({ state: { protocol } }) },
+    requestRecords: {},
+    failures: { send: (fn) => fn() },
+    client: {
+      command: async () => {
+        const resp = { request: { listingPin: {} }, result: { answer: { error: 'session_scope_refused', message: 'refused' } } };
+        return { request: { listingPin: {}, wireBodyHash: '0'.repeat(64) }, bodyBytes: Buffer.from(canonicalize(resp)), status: 403 };
+      },
+    },
+  };
+  await assert.rejects(sendPaymentResume(pipe, 'r1', resume, {
+    saveEntry: (id, change, restore) => { saved.push({ id, stage: change.stage, restore, refusal: change.refusal?.error }); return change; },
+    finishAnswer: (_sent, _records, entry) => {
+      finished++;
+      throw Object.assign(new Error(entry.refusal.message), { code: entry.refusal.error, details: { status: entry.refusal.status } });
+    },
+    timeout: 10_000, minimum: 1_000, closed: () => null,
+  }), { code: 'session_scope_refused', details: { status: 403 } });
+  assert.deepEqual(saved, [{ id: 'r1', stage: 'answered', restore: false, refusal: 'session_scope_refused' }]);
+  assert.equal(finished, 1);
+});
