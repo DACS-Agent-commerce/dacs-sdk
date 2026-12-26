@@ -815,7 +815,7 @@ test('agreementCommitPending stops immediately when the purchase has a sellerSus
     { state: { protocol: { stage: 'agreement-anchored', sellerSuspension: { id: 'susp_1' } } } }) }));
   const suspendedRun = await drive({ buyer: suspended });
   assert.equal(suspended.count('protocolRecheck'), 0);
-  assert.deepEqual(suspendedRun.record.stop, { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' });
+  assert.deepEqual(suspendedRun.record.stop, { reason: 'refused', code: 'purchase_suspended' });
 
   const buyer = happyBuyer(), latch = createRunLatch();
   buyer.on('agreementSubmit', () => ({ operation: operation('agreement_pending', 'agreement-anchored') }));

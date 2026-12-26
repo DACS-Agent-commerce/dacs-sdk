@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { PAID_PURCHASE_STATUSES, TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
 export const RUN_USAGE_EXIT = 2;
@@ -299,7 +299,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       }
       const classified = classifySavedPurchase(resumeOp);
       if (classified.state !== 'open') {
-        io.stdout.write(`${classified.message}\n`);
+        if (classified.code !== 'purchase_suspended') io.stdout.write(`${classified.message}\n`);
         const isEnded = classified.state === 'ended';
         record.step('prepare', isEnded ? 'refused' : 'unknown', classified.code, classified.status);
         record.stop = { reason: isEnded ? 'refused' : 'unknown-outcome', code: classified.code, causeCode: classified.status };
@@ -501,6 +501,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     }
     await finishRecord(handle, record, wallNow);
     if (record.stop?.code === 'agreement_commit_pending') output.write(`${AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
+    if (record.stop?.code === 'purchase_suspended') output.write(`${PURCHASE_SUSPENDED_MESSAGE}\n`);
     if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, resumePurchase } from '../../scripts/testnet-buy/steps.mjs';
-import { acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage } from '../../scripts/testnet-buy/resume.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage } from '../../scripts/testnet-buy/resume.mjs';
 
 const ACCOUNT = 'local:TEST-buyer-address';
 const WALLET = 'TEST-buyer-address';
@@ -366,4 +366,76 @@ test('formatMismatchMessage scopes statements to the current start and names rea
   assert.match(unknown, /This start requested and paid nothing\./);
   assert.match(unknown, /wallet's payments/i);
   assert.match(classifySavedPurchase(op('publication_handoff', {})).message, /this start signed and paid nothing/i);
+});
+
+test('resume passes resumeSuspensionId once per start for host-stop causes at agreement_pending and settled_verified', async () => {
+  for (const cause of HOST_STOP_SUSPENSION_CAUSES) {
+    const buyer = makeBuyer();
+    const recheckArgs = [];
+    buyer.on('protocolRecheck', (args) => {
+      recheckArgs.push(args);
+      if (recheckArgs.length === 1) return { operation: op('agreement_pending', { stage: 'agreement-anchored' }) };
+      return { operation: op('awaiting_approval', { stage: 'seller-committed', agreement: { anchorReceipt: { transactionRef: { value: CREATE_HASH } } } }) };
+    });
+    const saved = op('agreement_pending', { stage: 'agreement-anchored', signatures: { agreement: 'SAVED' }, sellerSuspension: { id: `susp_${cause}`, cause } });
+    const { record } = await runResume(buyer, saved);
+    assert.equal(record.success, true, `${cause}: ${JSON.stringify(record.steps)}`);
+    assert.equal(recheckArgs.length, 2);
+    assert.equal(recheckArgs[0].resumeSuspensionId, `susp_${cause}`);
+    assert.equal(recheckArgs[1].resumeSuspensionId, undefined);
+    assert.equal(buyer.sends.length, 1);
+  }
+
+  const settled = makeBuyer();
+  const settledArgs = [];
+  settled.on('protocolRecheck', (args) => {
+    settledArgs.push(args);
+    return { operation: op('settled_verified', { stage: 'payment-evidenced' }) };
+  });
+  const savedSettled = op('settled_verified', { stage: 'payment-evidenced', sellerSuspension: { id: 'susp_settled', cause: 'writes_stopped' } });
+  const rSettled = await runResume(settled, savedSettled);
+  assert.equal(rSettled.record.success, true);
+  assert.equal(settledArgs.length, 1);
+  assert.equal(settledArgs[0].resumeSuspensionId, 'susp_settled');
+  assert.equal(settled.sends.length, 0);
+  assert.equal(settled.signs.length, 0);
+});
+
+test('resume never lifts a non-host suspension and stops with purchase_suspended without continue_same_command', async () => {
+  for (const suspension of [
+    { id: 'susp_1', cause: 'seller_stopped' },
+    { id: 'susp_2', cause: 'explicit_resume_required' },
+    { id: 'susp_3', cause: 'operation_suspended' },
+    { id: 'susp_4', cause: 'profile_not_admitted' },
+    { id: 'susp_5' },
+    { id: '', cause: 'writes_stopped' },
+  ]) {
+    const saved = op('agreement_pending', { stage: 'agreement-anchored', signatures: { agreement: 'SAVED' }, sellerSuspension: suspension });
+    const classified = classifySavedPurchase(saved);
+    assert.equal(classified.code, 'purchase_suspended');
+    assert.equal(classified.message, PURCHASE_SUSPENDED_MESSAGE);
+    assert.doesNotMatch(classified.message, /same command continues/i);
+
+    const buyer = makeBuyer();
+    const { record } = await runResume(buyer, saved);
+    assert.equal(record.success, false);
+    assert.equal(buyer.count('protocolRecheck'), 0);
+    assert.equal(buyer.sends.length, 0);
+    assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
+  }
+});
+
+test('a host-stop suspension that remains set after one resume attempt stops with purchase_suspended', async () => {
+  const buyer = makeBuyer();
+  const calls = [];
+  buyer.on('protocolRecheck', (args) => {
+    calls.push(args);
+    return { operation: op('agreement_pending', { stage: 'agreement-anchored', signatures: { agreement: 'SAVED' }, sellerSuspension: { id: 'susp_h', cause: 'writes_stopped' } }) };
+  });
+  const saved = op('agreement_pending', { stage: 'agreement-anchored', signatures: { agreement: 'SAVED' }, sellerSuspension: { id: 'susp_h', cause: 'writes_stopped' } });
+  const { record } = await runResume(buyer, saved);
+  assert.equal(record.success, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].resumeSuspensionId, 'susp_h');
+  assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
 });

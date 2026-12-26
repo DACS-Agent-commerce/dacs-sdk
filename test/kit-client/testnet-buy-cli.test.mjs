@@ -783,6 +783,40 @@ test('an `agreement_commit_pending` stop prints the clear continue sentence on s
   assert.equal(term.errors(), 'agreement_commit_pending\n');
 });
 
+test('a non-host suspension refuses before starting the seller with purchase_suspended and its own sentence', async (t) => {
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(world.stateDir, 'purchases.sqlite'), '');
+  const prevState = cells.buyerState;
+  t.after(() => { cells.buyerState = prevState; });
+  cells.buyerState = () => ({
+    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
+    ops: { get: () => ({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms,
+      state: { protocol: { stage: 'agreement-anchored', sellerSuspension: { id: 'susp_1', cause: 'seller_stopped' } } } }) },
+    close() {},
+  });
+  let started = 0;
+  cells.buyer = () => { started += 1; return fakeBuyer(); };
+  cells.seller = () => { started += 1; return sellerStub(); };
+  const term = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: term.io, clock: cliClock() }), 1);
+  assert.equal(started, 0);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.code, 'purchase_suspended');
+  assert.equal(record.stop.action, undefined);
+  assert.match(term.written(), /suspended/i);
+  assert.doesNotMatch(term.written(), /same command continues/i);
+  assert.equal(term.written().match(/suspended/gi).length, 1);
+});
+
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
   'https://172.16.0.1', 'https://192.168.1.1', 'https://169.254.1.2', 'https://0.0.0.0', 'https://[::1]', 'https://[::]',
   'https://[fc00::1]', 'https://[fe80::1]', 'https://[::ffff:7f00:1]']) {

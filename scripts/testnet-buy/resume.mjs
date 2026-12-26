@@ -11,11 +11,19 @@ const POSITIVE_OS = /^[1-9][0-9]*$/;
 const FINAL_DELIVERY_STAGES = new Set(['delivery-ready', 'delivered']);
 /** PAID_PURCHASE_STATUSES names saved statuses at or past the payment handoff. */
 export const PAID_PURCHASE_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
+// Matches HOST_STOP_CODES in packages/dacs-client/src/host-stop.mjs.
+/** HOST_STOP_SUSPENSION_CAUSES names the host-stop causes that a new start of this command may lift once. */
+export const HOST_STOP_SUSPENSION_CAUSES = new Set([
+  'writes_stopped', 'stop_check_failed', 'stop_check_invalid', 'stop_check_timeout',
+]);
 const UNPAID_OPEN_STATUSES = new Set(['agreement_pending', 'awaiting_approval', 'approved']);
 const OPEN_STATUSES = new Set([
   'agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain', 'broadcast_reported',
 ]);
 const REFUSED_STATUSES = new Set(['agreement_rejected', 'payment_failed', 'payment_mismatch', 'terms_changed', 'superseded']);
+
+/** PURCHASE_SUSPENDED_MESSAGE reports a suspension that restarting this command does not clear. */
+export const PURCHASE_SUSPENDED_MESSAGE = 'The saved purchase is suspended and cannot be continued automatically by this command. Do not pay again; inspect the saved suspension and check the wallet\'s payments before starting any new purchase.';
 
 /** TOKEN_WINDOW_ELAPSED_MESSAGE explains what helps once the 14-minute token window has ended. */
 export const TOKEN_WINDOW_ELAPSED_MESSAGE = 'The 14-minute token window has ended; nothing new was signed or sent. Run readback on this same state directory before starting any new purchase in a new state directory.';
@@ -83,6 +91,21 @@ export async function acquireRunLock(stateDir) {
 }
 
 /**
+ * resumableHostSuspensionId(operation) returns the saved suspension id only when the suspension cause is in
+ * HOST_STOP_SUSPENSION_CAUSES and the id is a non-empty string; otherwise returns null.
+ */
+export function resumableHostSuspensionId(operation) {
+  const suspension = operation?.state?.protocol?.sellerSuspension;
+  if (!suspension || typeof suspension.id !== 'string' || suspension.id.length === 0) return null;
+  return HOST_STOP_SUSPENSION_CAUSES.has(suspension.cause) ? suspension.id : null;
+}
+
+/** hasNonHostSuspension(operation) returns true when a saved suspension is not a resumable host stop. */
+export function hasNonHostSuspension(operation) {
+  return Boolean(operation?.state?.protocol?.sellerSuspension) && resumableHostSuspensionId(operation) === null;
+}
+
+/**
  * classifySavedPurchase(operation) classifies the retained purchase as `{ state: 'open' }`,
  * `{ state: 'ended', code, status, message }`, or `{ state: 'unsupported', code, status, message }`.
  */
@@ -97,6 +120,9 @@ export function classifySavedPurchase(operation) {
         status: 'delivered',
         message: 'The saved purchase is already delivered; a new purchase needs a new state directory.',
       };
+    }
+    if (hasNonHostSuspension(operation)) {
+      return { state: 'ended', code: 'purchase_suspended', status: 'settled_verified', message: PURCHASE_SUSPENDED_MESSAGE };
     }
     return { state: 'open' };
   }
@@ -124,7 +150,12 @@ export function classifySavedPurchase(operation) {
       message: `The saved purchase ended (${status}); a new purchase needs a new state directory.`,
     };
   }
-  if (OPEN_STATUSES.has(status)) return { state: 'open' };
+  if (OPEN_STATUSES.has(status)) {
+    if (hasNonHostSuspension(operation)) {
+      return { state: 'ended', code: 'purchase_suspended', status, message: PURCHASE_SUSPENDED_MESSAGE };
+    }
+    return { state: 'open' };
+  }
   return {
     state: 'unsupported',
     code: 'unexpected_purchase_state',

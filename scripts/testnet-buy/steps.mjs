@@ -4,6 +4,7 @@
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
+import { hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
@@ -318,7 +319,21 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   let waitBeforeCommitCheck = true;
   let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
+  let pendingResumeSuspensionId = null;
   const attempted = new Set();
+
+  const takeResumeSuspension = () => {
+    const id = pendingResumeSuspensionId;
+    pendingResumeSuspensionId = null;
+    return id;
+  };
+  const stopSuspended = () => {
+    if (latch.stopped()) return false;
+    record.step(currentStep === 'prepare' ? 'agreement-submit' : currentStep, 'refused', 'purchase_suspended');
+    lastCodes = { code: 'purchase_suspended' };
+    latch.stop('refused');
+    return false;
+  };
 
   const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown ? 'unknown-outcome' : 'refused'); };
   const stepOf = (step) => record.step(step, 'ok');
@@ -364,7 +379,10 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   };
   const recoverFromHandoff = async (reportedOnly) => {
     currentStep = 'payment-report';
-    const answer = await activeCall(() => buyer.service.protocolRecheck({ operationId, token }));
+    const resumeSuspensionId = takeResumeSuspension();
+    const answer = await activeCall(() => buyer.service.protocolRecheck({
+      operationId, token, ...(resumeSuspensionId ? { resumeSuspensionId } : {}),
+    }));
     operation = answer?.operation ?? operation;
     const verification = answer?.verification;
     if (typeof verification?.txHash === 'string' && CREATE_HASH.test(verification.txHash)) {
@@ -433,6 +451,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       operationId = resumed.retained.operationId;
       token = resumed.retained.token;
       record.purchaseId = operationId;
+      if (hasNonHostSuspension(operation)) { stopSuspended(); return await finish(); }
+      pendingResumeSuspensionId = resumableHostSuspensionId(operation);
       const entry = planResumeEntry(operation);
       if (entry.error) { refuseStep('prepare', entry.error); return await finish(); }
       completed = entry.completed;
@@ -443,6 +463,18 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       waitBeforeCommitCheck = entry.waitBeforeCommitCheck ?? true;
       resumeAction = entry.action ?? null;
       forcePoll = entry.forcePoll === true;
+      if (pendingResumeSuspensionId !== null && completed !== 'agreementSubmit'
+        && resumeAction !== 'recoverPayment' && resumeAction !== 'recoverReported') {
+        if (typeof buyer.service.protocolRecheck !== 'function') { stopSuspended(); return await finish(); }
+        currentStep = forcePoll ? 'verify-deal-poll' : 'prepare';
+        try {
+          const answer = await activeCall(() => buyer.service.protocolRecheck({
+            operationId, token, resumeSuspensionId: takeResumeSuspension(),
+          }));
+          operation = answer?.operation ?? operation;
+          if (operation?.state?.protocol?.sellerSuspension) { stopSuspended(); return await finish(); }
+        } catch (error) { refuseStep(currentStep, error); return await finish(); }
+      }
     }
 
     if (resumeAction === 'replanAgreement') {
@@ -651,7 +683,10 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     let wait = waitBeforeFirst;
     for (;;) {
       if (latch.stopped()) return false;
-      if (operation?.state?.protocol?.sellerSuspension) return stopPending();
+      if (operation?.state?.protocol?.sellerSuspension) {
+        if (pendingResumeSuspensionId === null || hasNonHostSuspension(operation)) return stopSuspended();
+        wait = false;
+      }
       if (attempts >= COMMIT_WAIT_MAX_ATTEMPTS || clock.now() >= end) return stopPending();
       if (wait) {
         const remaining = end - clock.now();
@@ -662,13 +697,16 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       }
       wait = true;
       attempts += 1;
+      const resumeSuspensionId = takeResumeSuspension();
       let expire;
       const expired = new Promise((resolve) => { expire = resolve; });
       const timer = clock.setTimer(() => expire(DEADLINE), Math.max(0, end - clock.now()));
       let answer;
       try {
         answer = await activeCall(() => Promise.race([
-          Promise.resolve().then(() => buyer.service.protocolRecheck({ operationId, token })), expired,
+          Promise.resolve().then(() => buyer.service.protocolRecheck({
+            operationId, token, ...(resumeSuspensionId ? { resumeSuspensionId } : {}),
+          })), expired,
         ]));
       } finally { clock.clearTimer(timer); }
       if (answer === DEADLINE || clock.now() >= end) return stopPending();
