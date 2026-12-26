@@ -64,6 +64,7 @@ import {
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
+import { assertLatePaymentDue, reportLate } from './late-payment.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
@@ -943,6 +944,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     const bodyB64 = Buffer.from(text).toString('base64url');
     // Context waits inside its own call. Commitments and live payment re-asks also check their remaining window.
     const route = path === DACS_SELLER_SESSION_PATHS.commands ? body.body?.route : null;
+    if (late && route === DACS_SELLER_HTTP_PATHS.payments) assertLatePaymentDue(protocol, body.body.payload, now());
     const { context, contextChallenge, commitments, state, bundleBuyerCopy, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
     if (![context, contextChallenge, commitments].includes(route)) {
       const freshId = !prior && protocol.delegatedCommandHandoffs && [state, bundleBuyerCopy, bundleRequest, bundleCountersignature].includes(route);
@@ -962,7 +964,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     // Admission and lost replies count as attempts. Only an undecided reply counts towards the two proposal waits.
     if (route === DACS_SELLER_HTTP_PATHS.proposals && (prior?.undecided || prior?.previousUndecided)) record.previousUndecided = true;
     const saved = resumed ? writeProtocol(row, { ...resumed, sellerRequests: { ...protocol.sellerRequests, [key]: record } }, 'seller_resumed', { requestId: body.requestId })
-      : write(row, key, record);
+      : write(row, key, record, late && protocol.paymentProgress?.lateAfterLookup ? { paymentProgress: undefined } : {});
     // A withheld payment's suspension names the payment route for its resume; the record stays under its session key.
     const resumePath = outcome => (outcome === EXPLICIT_RESUME_REQUIRED && body.body?.route === DACS_SELLER_HTTP_PATHS.payments ? DACS_SELLER_HTTP_PATHS.payments : key);
     const finish = (answerClass, outcome) => {
@@ -1346,7 +1348,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (lateReports.has(id)) throw stillUndecided();
       lateReports.add(id);
       try {
-        const answer = await reportLate(pipe, payload, timeoutMs, selected);
+        const answer = await reportLate(pipe, payload, timeoutMs, selected, { now, paymentOpen, admit: () => admitCommand(pipe, route, payload),
+          remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
         return answer;
       } finally { lateReports.delete(id); }
@@ -1380,42 +1383,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       remember: (paymentProgress) => holder.set(save(holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })) });
   }
   const sessionEnded = p => now() >= sellerSessionEnd(p);
-  // Look up open payments first. Reuse the newest matching command for the late report.
-  async function reportLate(pipe, payload, timeoutMs, selected) {
-    const { holder } = pipe, p = holder.get().state.protocol, route = DACS_SELLER_HTTP_PATHS.payments;
-    if (selected !== null) {
-      const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
-      if (held) return savedAnswer(held);
-      if (p.sellerRequests?.[sessionRequestKey(selected)]?.sentAt >= sellerSessionEnd(p) && undecidedWait(p, first, now())) throw stillUndecided();
-      const found = await readPaymentBack(pipe, payload, timeoutMs);
-      if (found && !paymentOpen(found)) return found;
-    }
-    const requestId = selected ?? admitCommand(pipe, route, payload);
-    const entry = holder.get().state.protocol.delegatedCommandHandoffs[requestId], body = savedCommandBody(entry);
-    const sent = await pipe.failures.send(() => pipe.client.command({ body, expected: commandExpectation(holder.get().state.protocol, body), timeoutMs, late: true }));
-    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
-    if (answer.refusal?.status === 429) holder.set(save(holder.get(), { paymentProgress: { requestId, received: now(), pause: REASK_GAP_MS, lookup: false } }, { event: 'protocol_payment_progress' }));
-    return savedAnswer(answer);
-  }
-  // Read newest first. Missing commands, replay refusals and signed 429s leave the search open. Invalid proofs fail it.
-  async function readPaymentBack({ holder, client, failures }, payload, timeoutMs) {
-    const p = holder.get().state.protocol, text = canonicalize(payload);
-    let unknown;
-    for (const [, entry] of routeEntries(p, DACS_SELLER_HTTP_PATHS.payments)) {
-      const body = savedCommandBody(entry);
-      if (canonicalize(body.body.payload) !== text) continue;
-      try {
-        const sent = await failures.send(() => client.command({ body, expected: commandExpectation(p, body), timeoutMs, replayOnly: true }));
-        const read = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
-        if (!refusedResumeScope(p, read) && read.refusal?.status !== 429) return savedAnswer(read);
-      } catch (error) {
-        if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
-        unknown = error;
-      }
-    }
-    if (unknown?.code === 'seller_command_answer_invalid' && unknown.details?.unsignedStatus === undefined) throw unknown;
-    return null;
-  }
   // A bundle request or countersignature, asked again under a new request ID when the saved one ran out without a usable answer.
   function bundleCommand(pipe, route, payload) {
     const entryOf = (requestId) => pipe.holder.get().state.protocol.delegatedCommandHandoffs[requestId];

@@ -152,7 +152,7 @@ test('a payment with an undecided answer is asked about again only after the gap
   assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
 });
 
-test('a payment whose undecided answer came right before the end of the session is asked about at once after that end', async (t) => {
+test('an undecided payment answer keeps its full wait across the end of the session', async (t) => {
   const startAt = Math.floor(Date.now() / 1000) * 1000;
   const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
   const end = sellerSessionEnd(protocolOf(b, p));
@@ -164,7 +164,10 @@ test('a payment whose undecided answer came right before the end of the session 
   b.advanceBoth(2_500);
   b.restart();
   await p.call('protocolRecheck');
-  assert.ok(b.commandSends(PAYMENTS).length > 1, 'the wait does not run past the end of the session');
+  assert.equal(b.commandSends(PAYMENTS).length, 1);
+  b.advanceBoth(REASK_GAP_MS - 2_500);
+  await p.call('protocolRecheck');
+  assert.ok(b.commandSends(PAYMENTS).length > 1);
   assertReceiptHeld(b, p);
   assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
 });

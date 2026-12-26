@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { SellerAgentError } = await import('../../dacs-seller/src/dacs/seller-agent.mjs');
@@ -131,6 +131,18 @@ async function rateLimitedClaim(b) {
   return p;
 }
 
+async function afterLookupGap(b, p, count) {
+  assert.equal(sends(b), count);
+  b.restart();
+  b.advanceBoth(REASK_GAP_MS - 1);
+  const body = savedCommandBody(entriesOn(b, p).at(-1)[1]);
+  assert.throws(() => b.requestRecords(p.id).start(DACS_SELLER_SESSION_PATHS.commands, body, true), { code: 'seller_command_answer_invalid' });
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), count);
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+}
+
 test('a late report uses the same bytes after the seller replays a signed payment 429', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
   const [original] = sentOn(b, PAYMENTS), signatures = b.signatures(), saved = entriesOn(b, p);
@@ -138,6 +150,7 @@ test('a late report uses the same bytes after the seller replays a signed paymen
   assertPaidAndOpen(b, p, 'rate limited');
   b.advanceBoth(SESSION_LIFETIME_MS + 1);
   await p.call('protocolRecheck');
+  await afterLookupGap(b, p, 2);
   assertReceiptHeld(b, p);
   assert.deepEqual(b.relayed(PAYMENTS).map(({ host }) => host.status), [429, 429, 200]);
   assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
@@ -170,6 +183,7 @@ for (const second of ['lost', '409 peer_request_replayed']) {
     b.restart();
     if (second !== 'lost') b.changeNext(PAYMENTS, replay);
     await p.call('protocolRecheck');
+    await afterLookupGap(b, p, 4);
     assertReceiptHeld(b, p);
     assert.deepEqual(sentOn(b, PAYMENTS), [one, two, two, one, two]);
     assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, undefined, '1', '1', undefined]);
@@ -337,6 +351,7 @@ test('a late report of an indeterminate payment records one send and waits after
   });
   await p.call('protocolRecheck');
   assert.deepEqual([lookup.attempts, lookup.sentAt], [attempts, sentAt]);
+  await afterLookupGap(b, p, 2);
   assert.deepEqual([record().attempts, record().undecided, record().answer], [attempts + 1, true, undefined]);
   assert.ok(record().sentAt > sentAt);
   assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
@@ -360,6 +375,7 @@ test('a signed 429 on the late report saves a full pause for that payment', asyn
     return lookup;
   });
   await p.call('protocolRecheck');
+  await afterLookupGap(b, p, 2);
   const saved = protocolOf(b, p);
   assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
   assert.deepEqual(saved.paymentProgress, { requestId: id, received: b.now(), pause: REASK_GAP_MS, lookup: false });
@@ -367,7 +383,27 @@ test('a signed 429 on the late report saves a full pause for that payment', asyn
   b.restart();
   b.advanceBoth(REASK_GAP_MS);
   await p.call('protocolRecheck');
+  await afterLookupGap(b, p, 4);
   assertReceiptHeld(b, p);
   assert.ok(sentOn(b, PAYMENTS).every(text => text === original));
   assert.equal(b.signatures(), signatures);
+});
+
+test('an undecided send on an earlier payment id spaces a late report on the selected id', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, resignedAnswer(b, () => ({ status: 'indeterminate', reason: 'demos-amount-unreadable' })));
+  b.advanceBoth(REASK_GAP_MS);
+  b.gate(PAYMENTS, 'lose-request');
+  await p.call('protocolRecheck');
+  const [[first], [, next]] = entriesOn(b, p);
+  assert.equal(next.reaskOf, first);
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  const { sellerRequests } = protocolOf(b, p), key = sessionRequestKey(first);
+  b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [key]: { ...sellerRequests[key], sentAt: b.now(), undecided: true } } });
+  b.restart();
+  b.advanceBoth(REASK_GAP_MS - 1);
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 2);
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assert.equal(paymentHeaders(b)[2]['x-dacs-replay-only'], '1');
 });

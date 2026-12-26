@@ -60,7 +60,7 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
       const received = now();
       // For the same running payment, a generic 503 renews the current pause. An undecided lookup
       // or a failed lookup after the lease waits at least one full re-ask gap.
-      if (lookup && (status === 503 || lost) && id === selected() && paymentLookup(protocol(), id)) {
+      if (lookup && !protocol().paymentProgress?.lateAfterLookup && (status === 503 || lost) && id === selected() && paymentLookup(protocol(), id)) {
         const spaced = undecided || leaseElapsed(protocol(), id, received);
         if (spaced || status === 503) remember({ requestId: id, received, pause: spaced ? Math.max(REASK_GAP_MS, pause) : pause, lookup: spaced });
       }
