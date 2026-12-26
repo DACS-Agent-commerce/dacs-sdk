@@ -677,7 +677,8 @@ export async function openCompletedBuyerWorld(options) {
       config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN }, now, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, feeCeilingOs, admission });
     node?.buyerEnrollment.entries.set(walletClaim, [enrolled(walletClaim)]);
     if (scanEvents(buyerEventsPath).corrupt) throw new TypeError(CORRUPT_EVENTS);
-    const world = { service, protocol, ops, coordinates, wallet: composition.wallet, journal, node, approver, events: { append: (input) => appendEvent(buyerEventsPath, input) } };
+    const world = { service, protocol, ops, coordinates, wallet: composition.wallet, journal, node, approver, events: { append: (input) => appendEvent(buyerEventsPath, input) },
+      guardPayment: (purchase, handoff) => guardPayment(world, purchase, handoff) };
     world.close = async () => {
       worlds.delete(world);
       receipts.clear();
@@ -767,10 +768,17 @@ export async function submitCompletedAgreement(world, purchase, { rechecks = REC
 // expectation of exactly the handoff's payment. Resolves `{ handoff, preIssueStatus, preIssueStage }`; throws when the handoff is refused.
 async function issueCompletedPayment(world, purchase, approved) {
   const own = privateOf(world);
-  const { service, ops, coordinates } = world, request = { operationId: purchase.operationId, token: purchase.token };
+  const { service } = world, request = { operationId: purchase.operationId, token: purchase.token };
   const challenge = approved ? null : await service.issueApprovalChallenge({ ...request, address: own.address });
   const handoff = approved ? await service.prepareHandoff(request) : await service.approve({ ...request, challengeId: challenge.challengeId, signature: signAsBuyer(world, challenge.message) });
   if (!handoff.payload) throw new Error(`the handoff was refused: ${handoff.refused ?? handoff.operation.status}`);
+  return guardPayment(world, purchase, handoff);
+}
+
+// The caller can keep the original handoff across a restart and ask the reopened service for its guard.
+async function guardPayment(world, purchase, handoff) {
+  const own = privateOf(world);
+  const { service, ops, coordinates } = world, request = { operationId: purchase.operationId, token: purchase.token };
   const saved = ops.get(own.accountId, purchase.operationId);
   await service.nativePaymentLane({ ...request, key: own.lane });
   const coords = coordinates.get(purchase.operationId);

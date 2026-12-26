@@ -26,6 +26,7 @@ import { projectDiagnostic } from '../diagnostic-projection.mjs';
 // complete simulated profiles have no admission or continuation path.
 import { admitRawJson, canonicalize, contentHash, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIND } from '../wallet/devnet-native-transport.mjs';
+import { NOT_AUTHORIZED, approvalDate } from '../wallet/approval-hold.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { NotWiredError, OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
@@ -490,7 +491,6 @@ const digestString = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test
 const nonempty = value => typeof value === 'string' && value.length > 0;
 const amountOs = value => typeof value === 'string' && OS_INTEGER.test(value);
 const validPair = pair => isRecord(pair?.payload) && nonempty(pair.signature);
-const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 const approvalError = (code, cause) => new OperationError(code, NOT_AUTHORIZED, undefined, { cause });
 // The approval check's refusal `error` as the buyer reads it: of a paid purchase it says that it is paid and why it is held.
 const approvalRefusal = ({ status }, error) => (status === 'settled_verified' && error?.message === NOT_AUTHORIZED
@@ -507,13 +507,6 @@ function readApproval(read, id, fields) {
   if (exactKeys(answer, ['current', 'code']) && answer.current === false && CLOSED_APPROVAL.has(answer.code)) throw approvalError(answer.code);
   if (!exactKeys(answer, fields) || answer.current !== true) throw unreadable(answer);
   return answer;
-}
-
-/** Returns the milliseconds of a saved approval date, exactly as `Date.toISOString()` writes one. Throws OperationError approval_unreadable for any other value. */
-export function approvalDate(value) {
-  const ms = Date.parse(value);
-  if (typeof value !== 'string' || !Number.isSafeInteger(ms) || new Date(ms).toISOString() !== value) throw unreadable(value);
-  return ms;
 }
 
 /**
@@ -2832,20 +2825,21 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
   }
 
-  // A delegated purchase whose payment is not handed out yet goes on over another connection only with everything else as it was approved.
+  // A delegated purchase needs the approved values on a new connection through the one-time wallet guard.
   function requireApprovedValues(operation) {
-    if (!['awaiting_approval', 'approved'].includes(operation.status) || !operation.terms.protocol?.sellerTransport?.delegation) return;
+    const guard = operation.status === 'payment_handoff' && !operation.state?.protocol?.nativePaymentLaneIssued;
+    if ((!guard && !['awaiting_approval', 'approved'].includes(operation.status)) || !operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
+    // A program that neither sends its payments nor reads the relay that does usually lacks the proof a cancel needs (decideWalletRelease).
+    const decides = signedLane !== undefined || typeof sourceCapability?.rpc === 'function';
+    if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, ${decides ? '' : 'start this program with the reader of the relay that sends its payments, then '}cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
     throw new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');
   }
 
-  // Fresh independent readback, required before approval and before handoff.
-  // By default the Agreement and commitment are re-read from the chain. Only
-  // the pre-approval gate passes reuseVerified, accepting proofs this purchase
-  // verified within the short TTL; the handoff gate reads fresh. With the
-  // purchase readback cache on, its Agreement hit re-reads the current program
-  // state only, reusing this purchase's authenticated transaction/block proof.
+  // Read the Agreement and commitment from the chain before approval, handoff and guard. Only approval can
+  // reuse proofs verified within the short TTL. A purchase readback cache hit for the Agreement reuses the
+  // authenticated transaction and block proof and reads the current program state again.
   async function recheckCommitment(operation, { reuseVerified = false } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
@@ -3505,7 +3499,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (!nativePayment || !usesNativeAgreementPayment(operation)) throw unavailable(operation);
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         const current = ops.get(operation.accountId, operation.id);
-        if (current.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+        if (current?.state.protocol.nativePaymentLaneIssued) throw new OperationError('native_payment_already_issued', 'the wallet guard was delivered once; readback only, never resend');
+        if (current?.status !== 'payment_handoff') throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
+        requireApprovedValues(current);
         // The fee is read now, so the debit the wallet is about to sign is held within the receipt and the host's ceiling.
         const fee = await assertWriteWithinFeeCeiling(feeCeilingOs, chain);
         assertWithinFeeCeiling(feeCeilingOs, retainedCreateChargeOs(current) + fee);
@@ -3513,8 +3509,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         const record = await nativePayment.readLane(current, key);
         // The last step before the wallet: the approval can end during the reads above.
         requireTimeToPay(current);
-        // Consume before releasing this read to the packaged wallet. A lost
-        // response or rejected/unknown wallet result never grants another send.
+        // Consume before returning the guard. A lost response or an uncertain wallet result never grants another send.
         save(current, { nativePaymentLaneIssued: true }, { event: 'protocol_native_wallet_guard_issued', data: { createHash: record.hash, createNonce: record.nonce } });
         return record;
       }));

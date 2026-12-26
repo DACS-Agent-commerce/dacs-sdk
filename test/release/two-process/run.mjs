@@ -36,7 +36,7 @@ async function runFile(path, { env, signal, timeout }) {
 }
 
 /** Ends every registered process that is still alive. After the rename no late child can register and go on. */
-async function endRemaining(control) {
+export async function endRemaining(control) {
   const closed = control + "-closed", until = performance.now() + EXIT_WAIT_MS;
   // A test file that was told to stop ends its own children first.
   while (readdirSync(control).some(pid => alive(Number(pid))) && performance.now() < until) await sleep(POLL_MS);
