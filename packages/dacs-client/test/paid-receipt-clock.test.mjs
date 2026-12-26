@@ -32,3 +32,22 @@ for (const restarted of [false, true]) {
     assert.equal(b.approvalSignatures(), 1, 'the buyer approved one payment');
   });
 }
+
+test('a short check after the buyer clock moves back keeps one pause across calls', async () => {
+  const { pollPayment } = await import('../src/dacs/payment-progress.mjs');
+  const progress = { status: 'held', reason: 'payment_in_progress' }, payload = { txHash: 'ab'.repeat(32) };
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, requestId = 'report';
+  const bodyB64 = Buffer.from(JSON.stringify({ body: { payload } })).toString('base64url');
+  const entry = { ...scope, route: PAYMENTS, bodyB64, stage: 'answered', answer: { result: { answer: progress } } };
+  const saved = { sessionBegin: { scope }, delegatedCommandHandoffs: { [requestId]: entry } };
+  let time = 10_000, asks = 0, paymentProgress = { requestId, received: time + CLOCK_BACK_MS, pause: 5_000, lookup: true };
+  const check = () => pollPayment({ protocol: () => ({ ...saved, paymentProgress }), route: PAYMENTS, payload, now: () => time,
+    budget: 1_000, minimum: 1_000, remember: (mark) => { paymentProgress = mark; }, ask: () => { asks++; return { status: 'done' }; } });
+  assert.deepEqual(await check(), progress);
+  time += 4_999;
+  assert.deepEqual(await check(), progress);
+  assert.equal(asks, 0);
+  time++;
+  assert.equal((await check()).status, 'done');
+  assert.equal(asks, 1);
+});

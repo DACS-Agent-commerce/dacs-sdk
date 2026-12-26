@@ -187,7 +187,11 @@ function hasTransactionHash(content: Record<string, unknown>, hash: string, attr
       const keys = [...order, "from_ed25519_address", "gcr_edits"];
       if (Object.hasOwn(form, "reference_block") && !keys.includes("reference_block")) keys.push("reference_block");
       if (Object.keys(form).length !== keys.length || !keys.every((key) => Object.hasOwn(form, key))) continue;
-      if (matches(Object.fromEntries(keys.map((key) => [key, form[key]])))) return true;
+      const candidate = Object.fromEntries(keys.map((key) => [key, form[key]]));
+      if (matches(candidate)) return true;
+      // A numeric send can identify the parties for review but cannot establish the amount.
+      if (amount?.status === "unreadable" && safeUint(content.amount) !== null &&
+          matches({ ...candidate, amount: content.amount })) return true;
     }
   }
   return false;

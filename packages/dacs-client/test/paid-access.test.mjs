@@ -51,6 +51,18 @@ for (const [at, restart, ownReader] of [[11, 'with no restart', false], [11, 'af
   });
 }
 
+for (const at of [11, 15, 20]) {
+  test(`one recheck at minute ${at} looks up the payment and reports it once`, async (t) => {
+    const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w;
+    const before = paymentHeaders(b).length, report = savedReport(b);
+    w.minute(at);
+    await p.call('protocolRecheck');
+    assert.deepEqual(paymentHeaders(b).slice(before).map((headers) => headers['x-dacs-replay-only']), ['1', undefined]);
+    assert.equal(savedReport(b), report);
+    assertReceiptHeld(b, p);
+  });
+}
+
 for (const at of [31, 90]) {
   test(`a seller killed after it recorded the payment and before the delivery delivers once on a late report at minute ${at}`, async (t) => {
     const w = await paidAndRecorded(t), { b, p } = w;

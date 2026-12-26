@@ -12,6 +12,7 @@ import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, 
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
+import { resumeRequired } from './explicit-resume.mjs';
 import { commandNonce, isFinalRefusal } from './final-command-refusal.mjs';
 import { isFinalPaymentAnswer, paymentTxHash } from './seller-agent.mjs';
 import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
@@ -328,7 +329,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   needs the stored command's own ID and body and passes every capability check but expiry (`requirePaymentReadback`). It resolves
  *   with the payment's stored final answer, whichever command brought it, with the row's stored refusal, or with `{ status: 'held',
  *   reason: 'payment_in_progress' }`; `peerHeader` is null when the mount has to sign. It accepts, dispatches, signs for the chain
- *   and writes nothing. Without a stored answer it is refused operation_uncertain (503), after the session
+ *   and writes nothing. An ended attempt with a withheld, never invoked CREATE can answer with an unsigned seller_stopped.
+ *   Without a stored answer it is refused operation_uncertain (503), after the session
  *   seller_session_expired (408), and with a pointer or for another route session_scope_refused (403).
  *   A payment command without a pointer whose capability or delegation has ended is the buyer's late report, and it alone goes on after
  *   that end. It passes every other capability check, and then the chain decides: the transfer must lie in a block before the end the
@@ -533,8 +535,10 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     else {
       // Accepted and still running with nothing of the payment recorded yet: the job's live attempt is this command's own, or the
       // command was answered in progress, which checked its transaction and payer against the running one.
-      const running = operation.state === 'pending' && operation.leaseUntil > now() &&
+      const time = now(), running = operation.state === 'pending' && operation.leaseUntil > time &&
         (own !== null || operation.requestHash === wireRequestHash(JSON.parse(row.envelope).payload));
+      const ended = operation.state === 'ended' || (operation.state === 'pending' && operation.leaseUntil <= time);
+      if (ended && agent.paymentWithheldNeverInvoked?.(row.jobId) === true) throw resumeRequired();
       answer = running || agent.retainsPaymentWork(row.jobId) ? PAYMENT_IN_PROGRESS : nothingStored();
     }
     await creditHeld(agent, row.jobId);

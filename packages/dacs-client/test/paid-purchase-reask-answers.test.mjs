@@ -290,3 +290,26 @@ test('a paid order saved with such an answer before the times of its sends were 
   assert.deepEqual([sends(b), second.reaskOf, canonicalize(savedCommandBody(second).body.payload)], [2, firstId, canonicalize(savedCommandBody(first).body.payload)]);
   assertReceiptHeld(b, p);
 });
+
+test('a progress lookup after a declined delivery leads to one linked report in the same session', async (t) => {
+  const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: { capabilities: withOwnKeyObject } }), p = await approvedPaidPurchase(b);
+  let release;
+  const waiting = new Promise((resolve) => { release = resolve; });
+  b.approval.script.push(async (_request, grant) => {
+    b.advanceBoth(10_000);
+    await waiting;
+    grant.outcome = 'released';
+    throw Object.assign(new Error('TEST the operator declined the delivery'), { code: 'approval_required' });
+  });
+  b.changeNext(PAYMENTS, (answer) => { release(); return answer; });
+  try { await p.call('reportWalletResult', { txHash: b.buyerPays(p) }); } finally { release(); }
+  const [[id, first], [next, linked]] = entriesOn(b, p);
+  assert.equal(first.answer.result.answer.reason, 'payment_in_progress');
+  assert.deepEqual(paymentHeaders(b).map((h) => h['x-dacs-replay-only']), [undefined, '1', undefined]);
+  assert.notEqual(next, id);
+  assert.equal(linked.reaskOf, id);
+  assert.deepEqual(savedCommandBody(linked).body, savedCommandBody(first).body);
+  assert.equal(protocolOf(b, p).sellerSuspension.cause, 'explicit_resume_required');
+  assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 1]);
+});

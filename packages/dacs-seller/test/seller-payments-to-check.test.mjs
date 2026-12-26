@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
@@ -106,13 +107,11 @@ const stderrLines = (t) => {
   return lines;
 };
 
-// The buyer signs the number in both amount fields. Serve the edit with the empty hash it had at signing.
+// The buyer signs the number in both amount fields. Read the node's text counts and filled edit hash.
 function numericPayment(w, p, amount) {
   const txHash = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: amount });
-  w.node.script.transferRead = (hash, record) => {
-    if (hash === txHash) for (const edit of record.content.gcr_edits) if (edit.txhash === hash) edit.txhash = '';
-    return record;
-  };
+  w.node.script.transferRead = (hash, record) => hash === txHash && record
+    ? nodeTransactionAnswer(record, { status: record.status, blockNumber: record.blockNumber }) : record;
   return txHash;
 }
 
