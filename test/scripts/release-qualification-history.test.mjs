@@ -74,3 +74,11 @@ test("a retained passing result and unrelated runs without paid writes are admit
   store(later, { ...result, status: "failed", cause: "two_process_timeout", evidence: [] });
   assert.equal((await produce()).outcome, "created");
 });
+
+test("the approvals directory limit takes precedence over a populated unrecognized folder", async () => {
+  const { set, produce } = await purchase("run-1");
+  const approvals = join(set.evidenceDirectory, "approvals");
+  set.writeFile(join(approvals, "spare", "decision-1.json"), Buffer.from("{}"));
+  for (let i = 0; i < 256; i++) await set.fs.mkdir(join(approvals, "extra-" + i));
+  await assert.rejects(produce(), { code: "result_binding_mismatch", message: /run-1 approvals directory exceeds 257 entries/ });
+});

@@ -380,12 +380,12 @@ async function approvedJob(fs, evidenceDirectory, record) {
   await readDecisions(fs, root, purchase, { id: runId });
   const folders = await runEntries(fs, root, runId, "approvals", MAX_RUNS + 1);
   if (!folders) throw historyMismatch(runId, "missing approvals directory");
+  if (folders.length > MAX_RUNS + 1) throw historyMismatch(runId, `approvals directory exceeds ${MAX_RUNS + 1} entries`);
   for (const id of folders) {
     if (purchase.read.has(id)) continue;
     const entries = await runEntries(fs, join(root, id), runId, "approvals/" + id, 0);
     if (entries?.length !== 0) throw historyMismatch(runId, "unread approvals/" + id);
   }
-  if (folders.length > MAX_RUNS + 1) throw historyMismatch(runId, `approvals directory exceeds ${MAX_RUNS + 1} entries`);
   if (purchase.jobId === undefined) throw approvalMismatch(runId, "missing agreement-create decision");
   if (!purchase.payment) throw approvalMismatch(runId, "missing payment decision");
   return purchase.jobId;
