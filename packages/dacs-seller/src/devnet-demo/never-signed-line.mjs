@@ -455,6 +455,6 @@ async function unpaidWindow({ reads, pins, address, connection, bound, head, clo
     await bound();
     return true;
   };
-  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+  return checkUnpaidHistory({ unpaid: { ...unpaid, ref: { blockNumber } }, sameBlock: blockNumber === tx.blockNumber, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
     confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }

@@ -234,3 +234,34 @@ for (const [remaining, checkpoints] of [
     assert.deepEqual(saved.map(({ through }) => through), checkpoints);
   });
 }
+
+for (const [label, below, answer, seen] of [
+  ['a payment to the seller', { 4: ['seller', 10], 3: ['other', 9] }, { historyMissing: false }, [4]],
+  ['a payment further down', { 4: ['other', 10], 3: ['seller', 10], 2: ['other', 9] }, { historyMissing: false }, [4, 3]],
+  ['only an earlier transfer to the seller', { 4: ['other', 10], 3: ['seller', 9] }, 'proven', [4, 3]],
+  ['nothing down to the first number', { 4: ['other', 10], 3: ['other', 10], 2: ['other', 10], 1: ['other', 10] }, 'proven', [4, 3, 2, 1]],
+  ['a number that is not shown', { 4: ['other', 10], 3: null }, { historyMissing: true }, [4, 3]],
+  ['a later block', { 4: ['other', 11] }, {}, [4]],
+]) {
+  test(`lower numbers in the block of both the Agreement and the commitment are checked: ${label}`, async () => {
+    const { input, saved } = history(), { read } = input, lower = [];
+    Object.assign(input, { first: 5, last: 9, closingBlock: { ...input.closingBlock, account: 6 }, sameBlock: true });
+    input.read = async nonce => {
+      if (nonce > 5) return read(nonce);
+      lower.push(nonce);
+      return below[nonce] && { content: transfer(below[nonce][0]), blockNumber: below[nonce][1], blockHash: hash };
+    };
+    const result = await checkUnpaidHistory(input);
+    assert.deepEqual(answer === 'proven' ? result.proven : result, answer === 'proven' ? true : answer);
+    assert.deepEqual(lower, seen);
+    if (answer !== 'proven') return assert.deepEqual(saved, []);
+    // They were checked before the saved checkpoint, and are not read again behind it.
+    const progress = saved[0];
+    lower.length = 0;
+    assert.equal((await checkUnpaidHistory({ ...input, unpaid: { ...input.unpaid, progress } })).proven, true);
+    assert.deepEqual(lower, []);
+    // Without the shared block nothing below the Agreement is read.
+    assert.equal((await checkUnpaidHistory({ ...input, sameBlock: false })).proven, true);
+    assert.deepEqual(lower, []);
+  });
+}

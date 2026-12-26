@@ -15,17 +15,20 @@ import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
 // Loaded after the worlds, whose purchase switch the product must see.
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { agreementTerms, deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
 const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 
 const HOUR = 3_600_000, MARK = 200;
+// The block of the seller's commitment. The buyer's Agreement stands in block 1 unless a test names another.
+const COMMITTED = 2;
 const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');
 const response = value => jsonResponse(ok(value));
 
 // Add the buyer's actual account sequence to the two-party host fixture. The
 // Agreement reader and the node name the same signed storage transaction.
-async function shop(t) {
+async function shop(t, { agreementBlock = 1 } = {}) {
   let artifacts, pins;
   const agreements = new Map(), wallet = [];
   let tick;
@@ -52,7 +55,7 @@ async function shop(t) {
           const tx = signedTransaction(signedCreateContent({ ...content, network: pins.network, chainIdentity: pins.chainIdentity },
             { referenceBlock: 1, addressLast: true }), sign);
           agreements.set(logicalAddress, tx);
-          wallet.push(nodeTransactionAnswer(tx));
+          wallet.push(nodeTransactionAnswer(tx, { blockNumber: agreementBlock }));
         }
         const tx = agreements.get(logicalAddress);
         answer.native.nativeAddress = tx.content.to;
@@ -61,6 +64,10 @@ async function shop(t) {
       } } };
     },
   });
+  // Each start of the world sets its own `blockOf`. Its first block becomes the commitment's.
+  let { blockOf } = r.node;
+  Object.defineProperty(r.node, 'blockOf', { get: () => tx => Math.max(COMMITTED, blockOf(tx)), set: value => { blockOf = value; } });
+  r.node.head = COMMITTED;
   const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'));
   t.after(() => db.close());
   const state = job => db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job);
@@ -87,9 +94,9 @@ async function shop(t) {
       const readQualifiedBuild = async () => ({ commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9', connectionGeneration: 'fixture' });
       await watch.check({ key, row, artifacts, chain: { source, readQualifiedBuild }, pins }, turn);
     },
-    transfer(to, amount = '1') {
+    transfer(to, amount = '1', blockNumber = MARK - 1) {
       const content = nativePaymentContent({ from: buyer.address, to, amount, nonce: wallet.length + 1, timestamp: r.clock.now() });
-      wallet.push(nodeTransactionAnswer(signedTransaction(content, sign), { blockNumber: MARK - 1 }));
+      wallet.push(nodeTransactionAnswer(signedTransaction(content, sign), { blockNumber }));
     },
     override: () => undefined,
   };
@@ -105,9 +112,9 @@ async function shop(t) {
     if (message === 'getBlockByNumber' && data.blockNumber > 0) {
       const number = data.blockNumber;
       const transactions = wallet.filter(tx => tx.blockNumber === number).map(tx => tx.hash);
-      if (number === 1) transactions.push(...r.node.applied.keys());
+      if (number === COMMITTED) transactions.push(...r.node.applied.keys());
       return response({ number, status: 'confirmed', hash: 'b'.repeat(64), validation_data: { simulated: true },
-        content: { timestamp: Math.floor((number === 1 ? r.node.blockAt : fixture.markTime) / 1000),
+        content: { timestamp: Math.floor((number <= COMMITTED ? r.node.blockAt : fixture.markTime) / 1000),
           previousHash: number === 1 ? pins.chainIdentity : 'b'.repeat(64), ordered_transactions: transactions } });
     }
     return undefined;
@@ -283,9 +290,9 @@ test('a late or changing node, an unconfirmed block and incomplete wallet histor
     ['gap', (message, data) => message === 'getBlockByNumber' && data.blockNumber === MARK + 9 ? response(null) : undefined],
     ['no status', (message, data) => message === 'getTransactionStatus' && data.hash === commitment ? response({ state: 'unknown' }) : undefined],
     ['pending result', (message, data) => message === 'getTransactionStatus' && data.hash === commitment
-      ? response({ state: 'included', blockNumber: 1, checkedThroughBlock: 1, resultCommittedInBlock: null }) : undefined],
+      ? response({ state: 'included', blockNumber: COMMITTED, checkedThroughBlock: COMMITTED, resultCommittedInBlock: null }) : undefined],
     ['changed status', (message, data) => message === 'getTransactionStatus' && data.hash === commitment && ++statuses === 2
-      ? response({ state: 'included', blockNumber: 2 }) : undefined],
+      ? response({ state: 'included', blockNumber: COMMITTED + 1 }) : undefined],
     ['number changed', (message, data) => message === 'getAddressNonce' && data.address === buyer.address && ++accounts === 2 ? response(1) : undefined],
     ['missing number', message => message === 'getTransactionHistory' ? response([]) : undefined],
     ['wrong signature', (message, data) => message === 'getTxByHash' && data.hash === f.wallet[1].hash
@@ -380,6 +387,44 @@ for (const [label, offset, payment, missing = false] of [
     f.advanceTo(f.admitted(job) + HOUR);
     await f.refresh();
     assert.equal(f.places(), held ? 1 : 0);
+  });
+}
+
+// With commit-on-signature one block can hold the Agreement and its commitment, and a payment with a lower number than the Agreement.
+for (const [label, payment, block, unreadable] of [
+  ['a payment in it holds the place', true, COMMITTED, false],
+  ['another transfer in it does not', false, COMMITTED, false],
+  ['a transfer to the seller in an earlier block does not', true, COMMITTED - 1, false],
+  ['an unreadable number holds the place until it is read', false, COMMITTED, true],
+]) {
+  test(`below an Agreement in the commitment's own block: ${label}`, async t => {
+    const f = await shop(t, { agreementBlock: COMMITTED }), { r } = f, job = resumeJob(213);
+    r.node.blockAt = r.clock.now();
+    f.transfer(buyer.address, '1', COMMITTED - 1);
+    f.transfer(payment ? addressForClaim(r.world.signer.claim) : buyer.address, '1', block);
+    f.transfer(buyer.address, '1', COMMITTED);
+    await f.begin(job);
+    assert.equal(f.wallet.length, 4);
+    f.reads();
+    let time = performance.now();
+    t.mock.method(performance, 'now', () => time);
+    if (unreadable) f.override = (message, data) => message === 'getTxByHash' && data.hash === f.wallet[1].hash
+      ? response({ ...f.wallet[1], signature: f.wallet[0].signature }) : undefined;
+    await f.mark(job);
+    r.node.head = MARK + 16;
+    f.advanceTo(f.admitted(job) + HOUR);
+    time += 900_000;
+    await f.sweep();
+    const held = payment && block === COMMITTED;
+    assert.equal(Boolean((await f.proof(job)).digest), !held && !unreadable);
+    await f.refresh();
+    assert.equal(f.places(), held || unreadable ? 1 : 0);
+    if (!unreadable) return;
+    f.override = () => undefined;
+    time += 900_000;
+    await f.sweep();
+    await f.refresh();
+    assert.equal(f.places(), 0);
   });
 }
 

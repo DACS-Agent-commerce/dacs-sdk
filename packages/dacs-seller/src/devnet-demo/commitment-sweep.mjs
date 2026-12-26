@@ -45,7 +45,13 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
       return ends;
     };
     try {
-      const rows = await journal.entries();
+      let rows;
+      try { rows = await journal.entries(); }
+      catch (error) {
+        // Without the seller's own records the rows that these decisions stand on can't be compared either.
+        for (const [key, { row, contradicted }] of confirmed) if (contradicted) withdraw(key, row.input.artifact.jobId);
+        throw error;
+      }
       // Reconcile the entire snapshot before any lock wait. An expired row is
       // its own proof, so replacing it also withdraws the restored decision.
       const pending = [], reviews = [], jobs = new Set(), keys = new Set();
