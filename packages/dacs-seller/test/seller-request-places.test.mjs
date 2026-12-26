@@ -248,7 +248,7 @@ test('at capacity an order keeps its active requests and draws when its payment 
   for (let i = 0; i < 10; i++) assert.ok(ask(job));
   assert.equal(ask(job), false);
   for (let i = 0; i < 11; i++) assert.ok(ask({ jobId: 'other-' + i, stage: 'ended' }));
-  assert.equal(ask({ jobId: 'another', stage: 'ended' }), false);
+  assert.ok(ask({ jobId: 'another', stage: 'ended' }));
   assert.ok(ask({ jobId: 'another', stage: 'paid' }));
 });
 
@@ -298,4 +298,65 @@ test('each signed purchase has three concurrent requests alongside the other pur
     assert.equal(ask(null), false);
     for (const place of held) place.end();
   }
+});
+
+test('each signed and late order has its own draws beyond the unsigned table size', () => {
+  for (const [stage, count] of [['signed', 60], ['ended', 12], ['paid', 12]]) {
+    const { ask } = harness();
+    for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage }));
+    for (let i = 0; i < 2; i++) {
+      const job = { jobId: 'next-' + i, stage };
+      for (let j = 0; j < count; j++) assert.ok(ask(job));
+      assert.equal(ask(job), false);
+    }
+  }
+});
+
+test('open requests and signed requests draw on one count through signing', () => {
+  const { ask, places } = harness();
+  const job = { jobId, stage: 'open' };
+  const open = places.take(job);
+  assert.ok(open);
+  job.stage = 'signed';
+  const signed = [places.take(job), places.take(job)];
+  assert.ok(signed.every(Boolean));
+  assert.equal(ask(job), false);
+  for (const place of [open, ...signed]) place.end();
+  for (let i = 0; i < 57; i++) assert.ok(ask(job));
+  assert.equal(ask(job), false);
+});
+
+test('the unsigned table bounds additional orders while signed orders keep their counts', () => {
+  const { ask } = harness();
+  for (let i = 0; i < 1024 + 60; i++) assert.ok(ask({ jobId: String(i), stage: 'open' }));
+  assert.equal(ask({ jobId, stage: 'open' }), false);
+  const promoted = { jobId: '1024', stage: 'signed' };
+  for (let i = 0; i < 59; i++) assert.ok(ask(promoted));
+  assert.equal(ask(promoted), false);
+  assert.ok(ask({ jobId, stage: 'signed' }));
+});
+
+test('a full unsigned table reuses fully refilled idle entries', () => {
+  const { places, ask, clock } = harness();
+  for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'open' }));
+  clock.ms = MINUTE - 1;
+  const held = [0, 1, 2].map((n) => places.take({ jobId: 'extra-' + n, stage: 'open' }));
+  assert.ok(held.every(Boolean));
+  assert.equal(ask({ jobId, stage: 'open' }), false);
+  clock.ms++;
+  assert.ok(ask({ jobId, stage: 'open' }));
+  for (const place of held) place.end();
+});
+
+test('a fully refilled entry keeps its active requests through table reuse', () => {
+  const { places, ask, clock } = harness();
+  const job = { jobId, stage: 'signed' };
+  const held = Array.from({ length: 3 }, () => places.take(job));
+  assert.ok(held.every(Boolean));
+  for (let i = 0; i < 1024; i++) assert.ok(ask({ jobId: String(i), stage: 'signed' }));
+  clock.ms = MINUTE;
+  assert.ok(ask({ jobId: 'next', stage: 'signed' }));
+  assert.equal(ask(job), false);
+  for (const place of held) place.end();
+  assert.ok(ask(job));
 });

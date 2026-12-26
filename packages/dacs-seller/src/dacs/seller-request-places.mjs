@@ -89,7 +89,6 @@ function createBucket(capacity, windowMs, now) {
     return scaled;
   };
   return {
-    full: () => refill() === maxScaled,
     ready() {
       refill();
       return scaled >= windowMs;
@@ -116,27 +115,39 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     return { active: 0, atOnce, requests: createBucket(requests, windowMs, now) };
   };
 
-  // Each class has a bounded table. Only fully restored idle entries can be reused.
-  // At capacity, a shared bucket limits additional entries as well as requests. Remember
-  // their individual draws through a change of stage, including work still in flight.
-  const refilled = (entry) => !entry.active && entry.requests.full();
-  const capacity = Math.max(MAX_ENTRIES, maxConcurrent);
-  const pools = Object.fromEntries(Object.keys(STAGE_LIMITS).map((stage) => [stage, {
-    entries: new Map(), overflow: newEntry(stage),
+  // Only starts and unsigned orders use the shared overflow allowance. An overflow
+  // bucket can admit at most twice its capacity per window plus work still active.
+  const capacity = Math.max(MAX_ENTRIES, 2 * maxConcurrent);
+  const pools = Object.fromEntries(['started', 'open', 'signed', 'paid'].map((stage) => [stage, {
+    entries: new Map(), idle: new Map(), overflow: totals[stage] ? newEntry(stage) : null,
   }]));
-  const related = { open: 'signed', signed: 'open', ended: 'paid', paid: 'ended' };
-  const entryFor = ({ jobId, stage }) => {
-    const pool = pools[stage];
-    const current = pool.entries.get(jobId) ?? pools[related[stage]]?.entries.get(jobId);
-    if (current) return current;
-    if (pool.entries.size >= capacity) {
-      for (const [id, entry] of pool.entries) {
-        if (refilled(entry)) pool.entries.delete(id);
-      }
+  // The idle queue is in release order. Reclaim a bounded number per visit, even
+  // after a long pause. A request removes its entry from this queue until it ends.
+  const reclaim = (pool, time) => {
+    let removed = 0;
+    for (const [id, since] of pool.idle) {
+      if (time - since < windowMs || removed === 4) break;
+      pool.idle.delete(id);
+      pool.entries.delete(id);
+      removed++;
     }
-    // A bucket can admit at most twice its capacity in one window. Keep room for
-    // longer-running requests too, even when their buckets have fully refilled.
-    if (pool.entries.size >= capacity + 2 * STAGE_LIMITS[stage].requests + maxConcurrent) return null;
+  };
+  const entryFor = ({ jobId, stage }) => {
+    const pool = stage === 'ended' ? pools.paid : pools[stage];
+    const time = now();
+    for (const table of Object.values(pools)) reclaim(table, time);
+    if (stage === 'signed' && pools.open.entries.has(jobId)) {
+      const entry = pools.open.entries.get(jobId);
+      pools.open.entries.delete(jobId);
+      pools.open.idle.delete(jobId);
+      entry.pool = pool;
+      entry.overflow = null;
+      pool.entries.set(jobId, entry);
+      if (!entry.active) pool.idle.set(jobId, time);
+    }
+    const current = pool.entries.get(jobId);
+    if (current) return current;
+    if (pool.overflow && pool.entries.size >= capacity + 2 * STAGE_LIMITS[stage].requests + 2 * maxConcurrent) return null;
     const entry = newEntry(stage);
     entry.pool = pool;
     if (pool.entries.size >= capacity) entry.overflow = pool.overflow;
@@ -165,13 +176,14 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       if (total && total.active >= total.limit) return null;
       entry = entryFor(job);
       if (!entry) return null;
-      overflow = entry.pool === pools[job.stage] ? entry.overflow : null;
+      overflow = entry.overflow;
       if (entry.active >= entry.atOnce || (overflow && overflow.active >= overflow.atOnce)) return null;
       const needed = [entry.requests];
       if (overflow) needed.push(overflow.requests);
       if (job.stage === 'started') needed.push(started);
       if (!needed.every((one) => one.ready())) return null;
       for (const one of needed) one.draw();
+      entry.pool.idle.delete(job.jobId);
       entry.pool.entries.set(job.jobId, entry);
       entry.active++;
       if (overflow) overflow.active++;
@@ -183,7 +195,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
         if (ended) return;
         ended = true;
         if (total) total.active--;
-        if (entry !== null) entry.active--;
+        if (entry !== null && --entry.active === 0) entry.pool.idle.set(job.jobId, now());
         if (overflow) overflow.active--;
       },
     });
