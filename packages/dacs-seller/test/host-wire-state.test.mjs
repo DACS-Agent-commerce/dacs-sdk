@@ -20,7 +20,7 @@ import { canonicalize, generateCanonicalJobId, sha256Hex } from '@kynesyslabs/da
 import { DACS_SELLER_HTTP_HEADER, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION, assertTp1Authority, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
-import { ORCHESTRATOR_MODE } from './helpers/proposal-admission-fixture.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { T } from './helpers/d5-http-fixture.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
@@ -83,7 +83,7 @@ const sub = (source, from, to) => {
 // The host with one test seam that adds no runtime API: it records the binding
 // and the journal handle the host obtains, through the real SDK functions.
 async function hostFixture(t) {
-  const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = realpathSync(await mkdtemp(join(tmpdir(), 'TEST-host-wire-state-')));
   const { nativeArtifactAnchor, ...config } = f.config;
   delete config.challengeLedger; // the host builds its own ledger

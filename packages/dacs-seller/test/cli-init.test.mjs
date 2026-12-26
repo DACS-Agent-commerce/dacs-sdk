@@ -505,3 +505,23 @@ test('init through the dispatcher prints the claim and address, and refuses an u
   assert.deepEqual([refused.status, refused.io.err], [1, '{"code":"data_directory_unsafe","detail":"owner-permissions"}\n']);
   await chmod(unsafe, 0o700);
 });
+
+test('init refuses a mismatched packaged profile before creating a directory or calling identity', async t => {
+  const { runInit } = await load();
+  const { root, dataDirectory } = await fixture(t);
+  const badProfile = join(root, 'PROFILE.json');
+  await writeFile(badProfile, JSON.stringify({ standardRevision: '0'.repeat(40), documentVersions: {} }), { mode: 0o600 });
+  let identityCalls = 0;
+  const trapIdentity = {
+    generateWalletMnemonic: () => { identityCalls += 1; throw new Error('unexpected generate'); },
+    validateMnemonic: () => { identityCalls += 1; throw new Error('unexpected validate'); },
+    deriveWalletIdentity: () => { identityCalls += 1; throw new Error('unexpected derive'); },
+  };
+  let output = '';
+  const error = await refusal(runInit({ dataDirectory, identity: trapIdentity, stdout: { write: (s) => { output += s; } } }, { profilePath: badProfile }));
+  assert.equal(error.code, 'profile_standard_revision_mismatch');
+  assert.equal(error.field, 'PROFILE.json');
+  assert.equal(identityCalls, 0);
+  assert.equal(output, '');
+  assert.deepEqual(await readdir(root), ['PROFILE.json']);
+});

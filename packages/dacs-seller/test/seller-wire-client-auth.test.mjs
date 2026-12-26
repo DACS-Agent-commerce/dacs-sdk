@@ -15,7 +15,7 @@ import { fixtureListing } from './fixtures/listings.mjs';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { presentationFor } from './helpers/context-wire-world.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
-import { ORCHESTRATOR_MODE } from './helpers/proposal-admission-fixture.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { NOW, buyer, seller, testWallet } from './helpers/protocol-fixture.mjs';
 import { hostAuthority } from './helpers/kit-wallet-session.mjs';
 import { authorityReader } from './helpers/wire-authority-fixture.mjs';
@@ -200,7 +200,7 @@ test('a signing deadline that is not a timer-sized integer is refused at constru
 });
 
 async function runningHost(t) {
-  const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
+  const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-wire-client-auth-'));
   const { nativeArtifactAnchor, ...config } = f.config;
   delete config.challengeLedger; // the host builds its own ledger

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { DacsError } from "../../src/errors.js";
-import { generateCanonicalJobId, requireCanonicalJobId } from "../../src/negotiate/jobId.js";
+import { generateCanonicalJobId, isCanonicalJobId, requireCanonicalJobId } from "../../src/negotiate/jobId.js";
 
 function thrownBy(call: () => unknown): unknown {
   try {
@@ -43,5 +43,15 @@ describe("job id errors carry catalog codes", () => {
     expect(thrown).toBeInstanceOf(DacsError);
     expect(thrown).toMatchObject({ code, category: "permanent", message, name: "DacsError" });
     expect(Object.keys(thrown as object).sort()).toEqual(["category", "code", "name"]);
+  });
+});
+
+describe("job id entropy", () => {
+  it("generates distinct canonical ids when entropy is omitted", () => {
+    const first = generateCanonicalJobId({ timestamp: 0 });
+    const second = generateCanonicalJobId({ timestamp: 0 });
+    expect(isCanonicalJobId(first)).toBe(true);
+    expect(isCanonicalJobId(second)).toBe(true);
+    expect(first).not.toBe(second);
   });
 });

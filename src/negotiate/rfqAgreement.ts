@@ -53,6 +53,12 @@ export interface RfqAgreementInput {
   generatedAt: number;
 }
 
+/**
+ * How far the buyer's `generatedAt` may be from the clock of the side that
+ * checks it, either way. The seller kit uses the same number for a fixed price.
+ */
+export const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
+
 type CommitmentKind = "commit-agreement" | "commit-payee-bound-agreement";
 
 const isSafeTime = (value: number): boolean =>
@@ -259,9 +265,11 @@ export function deriveRfqAgreement(
   ) {
     throw new DacsError("RFQ Listing pin does not match the exact verified bytes");
   }
+  // An accepted session waits since its accept was saved, by the clock of the
+  // side that holds it. The buyer's clock wrote generatedAt.
   if (
     !isSafeTime(input.generatedAt) ||
-    input.generatedAt < input.session.startedAt ||
+    input.generatedAt < input.session.awaitingSince - GENERATED_AT_SKEW_MS ||
     input.generatedAt < listing.validity.notBefore ||
     (listing.validity.notAfter !== undefined &&
       input.generatedAt > listing.validity.notAfter)

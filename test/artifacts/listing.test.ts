@@ -572,6 +572,14 @@ const listingWithUnsignedOctets = (octets: number): Listing => {
   return listing;
 };
 
+const readersAccept = (listing: unknown) => ({
+  isListingEnvelope: isListingEnvelope(listing),
+  isListing: isListing(listing),
+  readListingArtifact: readListingArtifact(listing) !== null,
+});
+const ALL_ACCEPT = { isListingEnvelope: true, isListing: true, readListingArtifact: true };
+const ALL_REFUSE = { isListingEnvelope: false, isListing: false, readListingArtifact: false };
+
 describe("Listing size limit measures the form without the top-level signature", () => {
   it("accepts a signed Listing whose unsigned canonical form is exactly 16,384 octets", () => {
     const listing = listingWithUnsignedOctets(LISTING_SIZE_LIMIT);
@@ -590,5 +598,75 @@ describe("Listing size limit measures the form without the top-level signature",
     expect(unsignedCanonicalOctets(listing)).toBe(LISTING_SIZE_LIMIT + 1);
     expect(isListingEnvelope(listing)).toBe(false);
     expect(isListing(listing)).toBe(false);
+    expect(readListingArtifact(listing)).toBeNull();
+  });
+
+  it.each<[string, (text: string) => object]>([
+    ["an unknown extension", (text) => ({ futureOptionalMetadata: text })],
+    ["a top-level signatures member", (text) => ({ signatures: text })],
+    ["a nested signature member", (text) => ({ futureOptionalMetadata: { signature: text } })],
+    ["two-octet characters", (text) => ({ futureOptionalMetadata: `${"\u00E9".repeat(500)}${text}` })],
+    ["characters that NFC composes", (text) => ({ futureOptionalMetadata: `${"e\u0301".repeat(500)}${text}` })],
+  ])("counts the canonical octets of %s", (_name, member) => {
+    const listing = fixture();
+    const padded = (text: string) => Object.assign(listing, member(text));
+    const padding = LISTING_SIZE_LIMIT - unsignedCanonicalOctets(padded(""));
+
+    expect(readersAccept(padded("x".repeat(padding)))).toEqual(ALL_ACCEPT);
+    expect(unsignedCanonicalOctets(listing)).toBe(LISTING_SIZE_LIMIT);
+    expect(readersAccept(padded("x".repeat(padding + 1)))).toEqual(ALL_REFUSE);
+  });
+});
+
+/** The fixture with a signature of `algorithm` whose value has `length` characters. */
+const listingSignedAs = (algorithm: string, length: number): Listing => {
+  const listing = fixture();
+  Object.assign(listing.signature, { algorithm, value: "A".repeat(length) });
+  return listing;
+};
+
+describe("Listing signature value limits", () => {
+  // 97 characters are never canonical Base64URL, so 98 is the next length after 96.
+  it.each([
+    ["ed25519", 86, 87],
+    ["ecdsa-secp256k1", 96, 98],
+  ])("accepts %s with %i characters and refuses %i", (algorithm, limit, over) => {
+    expect(readersAccept(listingSignedAs(algorithm, limit))).toEqual(ALL_ACCEPT);
+    expect(readersAccept(listingSignedAs(algorithm, over))).toEqual(ALL_REFUSE);
+  });
+
+  it.each([2, 86, 20_000])("accepts sr1-aggregate with %i characters", (length) => {
+    expect(readersAccept(listingSignedAs("sr1-aggregate", length))).toEqual(ALL_ACCEPT);
+  });
+
+  it.each(["future-algorithm", "constructor"])(
+    "does not support a Listing signed with %s",
+    (algorithm) => {
+      expect(readersAccept(listingSignedAs(algorithm, 86))).toEqual(ALL_REFUSE);
+    },
+  );
+
+  it.each([
+    ["a did:web signer of 125 characters", `did:web:${"a".repeat(117)}`],
+    ["a did:web signer of 600 characters", `did:web:${"a".repeat(592)}`],
+    ["a signer with a long query", `did:demos:agent:${"ab".repeat(32)}?role=${"s".repeat(900)}`],
+  ])("accepts an 86-character Ed25519 value with %s", async (_name, signer) => {
+    const listing = listingSignedAs("ed25519", 86);
+    listing.seller.identity.presentedBy = signer;
+    listing.seller.identity.claims = [{ ref: signer }];
+    listing.seller.identity.presentation = {
+      kind: "per-claim",
+      signatures: [{ ref: signer, signature: "signer-presentation" }],
+    };
+    listing.signature.signer = signer;
+
+    expect(signer.length).toBeGreaterThan(124);
+    expect(readersAccept(listing)).toEqual(ALL_ACCEPT);
+    await expect(
+      verifyReadableListingArtifact(
+        listing as unknown as Record<string, unknown>,
+        { trustListings: true, nowMs: () => 1_790_000_000_000 },
+      ),
+    ).resolves.toMatchObject({ compatibility: "normative" });
   });
 });

@@ -18,19 +18,10 @@ import {
   contentHash,
   sha256Hex,
 } from "../canonical/index.js";
-import {
-  snapshotCanonicalJson,
-  snapshotCanonicalJsonRead,
-} from "../canonical/snapshot.js";
+import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import { identityBundleHash } from "../identity/bundle.js";
 import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
-import {
-  admitChannelMessage,
-  type ChannelMessage,
-  type ChannelMessageAdmissionFailure,
-  type ChannelMessageSignatureVerifier,
-} from "./channel.js";
 import {
   deriveMeteredPriceTerm,
   type FixedPricePartyInput,
@@ -39,6 +30,11 @@ import {
 } from "./fixedPrice.js";
 import { requireCanonicalJobId } from "./jobId.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
+
+/** What this SDK negotiates: the buyer starts, 2 to 4 turns, 1 minute to 4 hours per turn. */
+const MAX_TURNS = 4;
+const MIN_TIMEOUT_SEC = 60;
+const MAX_TIMEOUT_SEC = 14_400;
 
 export type RfqPricing = Extract<
   PricingSpec,
@@ -110,11 +106,14 @@ export interface RfqSessionState {
   awaitingSince: number;
   expectedSender: string;
   lastSequence: number;
-  /** Canonical hash of the last admitted unsigned channel envelope. */
+  /** CH-8 hash of the last accepted message. */
   lastMessageHash?: string;
   turnCount: number;
   status: RfqSessionStatus;
   standingProposal?: RfqStandingProposal;
+  /** The price of the accept and the accept itself, exactly while the status is `accepted`. */
+  agreed?: { amount: string; currency: string; sequence: number; messageHash: string };
+  /** Our own sentence for the end, never text from the other side. */
   terminalReason?: string;
 }
 
@@ -123,7 +122,9 @@ export interface OpenRfqSessionInput {
   verifiedListing: VerifiedListingInput;
   buyer: RfqPartyInput;
   seller: RfqPartyInput;
-  channelId: string;
+  /** One fresh value from each side. With the job, the Listing and the parties they make the `channelId`. */
+  buyerNonce: string;
+  sellerNonce: string;
   startedAt: number;
 }
 
@@ -144,22 +145,7 @@ export type RfqChannelReservation = (
   input: Readonly<RfqChannelReservationInput>,
 ) => Promise<VerificationDecision> | VerificationDecision;
 
-export type OpenRfqSessionResult =
-  | { decision: "pass"; state: Readonly<RfqSessionState> }
-  | ChannelMessageAdmissionFailure;
-
-export type AdvanceRfqSessionResult =
-  | { decision: "pass"; state: Readonly<RfqSessionState> }
-  | ChannelMessageAdmissionFailure;
-
 type DataRecord = Record<string, unknown>;
-
-const DECISIONS: ReadonlySet<string> = new Set<VerificationDecision>([
-  "pass",
-  "fail",
-  "indeterminate",
-  "error",
-]);
 
 const hasOwn = (value: object, key: PropertyKey): boolean =>
   Object.prototype.hasOwnProperty.call(value, key);
@@ -195,15 +181,8 @@ function isNonEmptyString(value: unknown): value is string {
   );
 }
 
-function isSafeTime(value: unknown): value is number {
+export function isSafeTime(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0;
-}
-
-function failure(
-  decision: Exclude<VerificationDecision, "pass">,
-  reason: string,
-): ChannelMessageAdmissionFailure {
-  return { decision, reason };
 }
 
 function decimalParts(value: string): { digits: bigint; scale: number } {
@@ -269,7 +248,7 @@ function roundedBandAmount(
   return canonicalAmountFromUnits(rounded, center.scale);
 }
 
-function compareDecimal(left: string, right: string): number {
+export function compareDecimal(left: string, right: string): number {
   const a = decimalParts(left);
   const b = decimalParts(right);
   const scale = Math.max(a.scale, b.scale);
@@ -428,12 +407,13 @@ function partyBinding(
   };
 }
 
-function rfqAuthority(input: OpenRfqSessionInput): {
+export function rfqAuthority(input: OpenRfqSessionInput): {
   listingPin: ListingPin;
   pricing: RfqPricing;
   initiator: "buyer" | "seller";
   maxTurns: number;
   timeoutMs: number;
+  supported: boolean;
   buyer: RfqSessionPartyBinding;
   seller: RfqSessionPartyBinding;
 } {
@@ -476,9 +456,7 @@ function rfqAuthority(input: OpenRfqSessionInput): {
     (params.timeoutSec as number) <= 0 ||
     (params.rfqInitiator !== undefined &&
       params.rfqInitiator !== "buyer" &&
-      params.rfqInitiator !== "seller") ||
-    (params.channelSubnet !== undefined &&
-      params.channelSubnet !== input.channelId)
+      params.rfqInitiator !== "seller")
   ) {
     throw new DacsError("Listing RFQ parameters do not authorize this session");
   }
@@ -512,139 +490,18 @@ function rfqAuthority(input: OpenRfqSessionInput): {
     initiator: params.rfqInitiator === "seller" ? "seller" : "buyer",
     maxTurns: params.maxTurns as number,
     timeoutMs,
+    supported:
+      (params.maxTurns as number) <= MAX_TURNS &&
+      (params.timeoutSec as number) >= MIN_TIMEOUT_SEC &&
+      (params.timeoutSec as number) <= MAX_TIMEOUT_SEC &&
+      params.rfqInitiator !== "seller" &&
+      params.channelSubnet === undefined,
     buyer,
     seller,
   };
 }
 
-/** Open a CH-6-reserved RFQ session from the exact signed Listing authority. */
-export async function openRfqSession(
-  callerInput: OpenRfqSessionInput,
-  reserveChannelId: RfqChannelReservation,
-): Promise<OpenRfqSessionResult> {
-  if (
-    typeof reserveChannelId !== "function" ||
-    nodeTypes.isProxy(reserveChannelId)
-  ) {
-    return failure(
-      "error",
-      "durable RFQ channel reservation is unavailable or unsafe",
-    );
-  }
-  let input: OpenRfqSessionInput;
-  let authority: ReturnType<typeof rfqAuthority>;
-  try {
-    input = snapshotCanonicalJson(callerInput, "RFQ session input");
-    if (!isNonEmptyString(input.channelId) || !isSafeTime(input.startedAt)) {
-      return failure(
-        "error",
-        "RFQ session channelId or start time is malformed",
-      );
-    }
-    authority = rfqAuthority(input);
-  } catch {
-    return failure(
-      "error",
-      "RFQ session authority is malformed or inconsistent",
-    );
-  }
-
-  const reservation = deepFreeze({
-    reservationVersion: "1" as const,
-    jobId: input.jobId,
-    listingPin: authority.listingPin,
-    channelId: input.channelId,
-    members: [authority.buyer.primaryClaim, authority.seller.primaryClaim] as [
-      string,
-      string,
-    ],
-  });
-  let decision: unknown;
-  try {
-    decision = await reserveChannelId(reservation);
-  } catch {
-    return failure("error", "durable RFQ channel reservation failed");
-  }
-  if (typeof decision !== "string" || !DECISIONS.has(decision)) {
-    return failure(
-      "error",
-      "durable RFQ channel reservation returned malformed state",
-    );
-  }
-  if (decision !== "pass") {
-    return failure(
-      decision as Exclude<VerificationDecision, "pass">,
-      `durable RFQ channel reservation returned ${decision}`,
-    );
-  }
-
-  const initiator =
-    authority.initiator === "buyer"
-      ? authority.buyer.primaryClaim
-      : authority.seller.primaryClaim;
-  return {
-    decision: "pass",
-    state: deepFreeze({
-      rfqSessionVersion: "1",
-      jobId: input.jobId,
-      listingPin: authority.listingPin,
-      channelId: input.channelId,
-      buyer: authority.buyer,
-      seller: authority.seller,
-      pricing: authority.pricing,
-      initiator: authority.initiator,
-      maxTurns: authority.maxTurns,
-      timeoutMs: authority.timeoutMs,
-      startedAt: input.startedAt,
-      awaitingSince: input.startedAt,
-      expectedSender: initiator,
-      lastSequence: 0,
-      turnCount: 0,
-      status: "open",
-    }),
-  };
-}
-
-function parseProposalBody(
-  body: unknown,
-  pricing: RfqPricing,
-): Readonly<RfqProposal> {
-  if (
-    !isRecord(body) ||
-    !exactKeys(body, ["rfqBodyVersion", "proposal"]) ||
-    body.rfqBodyVersion !== "1"
-  ) {
-    throw new DacsError("RFQ offer/counter body is malformed");
-  }
-  return validateRfqProposal(body.proposal, pricing);
-}
-
-function acceptedSequence(body: unknown): number {
-  if (
-    !isRecord(body) ||
-    !exactKeys(body, ["rfqBodyVersion", "acceptedSequence"]) ||
-    body.rfqBodyVersion !== "1" ||
-    !Number.isSafeInteger(body.acceptedSequence) ||
-    (body.acceptedSequence as number) < 1
-  ) {
-    throw new DacsError("RFQ accept body is malformed");
-  }
-  return body.acceptedSequence as number;
-}
-
-function terminalReason(body: unknown): string | undefined {
-  if (
-    !isRecord(body) ||
-    !exactKeys(body, ["rfqBodyVersion"], ["reason"]) ||
-    body.rfqBodyVersion !== "1" ||
-    (body.reason !== undefined && !isNonEmptyString(body.reason))
-  ) {
-    throw new DacsError("RFQ terminal body is malformed");
-  }
-  return body.reason as string | undefined;
-}
-
-function otherMember(state: Readonly<RfqSessionState>, sender: string): string {
+export function otherMember(state: Readonly<RfqSessionState>, sender: string): string {
   return sender === state.buyer.primaryClaim
     ? state.seller.primaryClaim
     : state.buyer.primaryClaim;
@@ -739,7 +596,7 @@ function validStandingProposal(
   }
 }
 
-function validateStoredState(value: RfqSessionState): boolean {
+export function validateStoredState(value: RfqSessionState): boolean {
   if (
     !isRecord(value) ||
     !exactKeys(
@@ -762,7 +619,7 @@ function validateStoredState(value: RfqSessionState): boolean {
         "turnCount",
         "status",
       ],
-      ["lastMessageHash", "standingProposal", "terminalReason"],
+      ["lastMessageHash", "standingProposal", "agreed", "terminalReason"],
     )
   ) {
     return false;
@@ -834,13 +691,14 @@ function validateStoredState(value: RfqSessionState): boolean {
   if (standing !== undefined && !validStandingProposal(standing, value)) {
     return false;
   }
+  if (value.status !== "accepted" && value.agreed !== undefined) return false;
   const initiatorClaim =
     value.initiator === "buyer"
       ? value.buyer.primaryClaim
       : value.seller.primaryClaim;
   if (value.turnCount === 0) {
     if (
-      value.lastSequence !== 0 ||
+      (value.lastSequence !== 0) !== (value.status === "aborted") ||
       standing !== undefined ||
       value.expectedSender !== initiatorClaim
     ) {
@@ -848,7 +706,8 @@ function validateStoredState(value: RfqSessionState): boolean {
     }
     return value.status === "open"
       ? value.terminalReason === undefined
-      : value.status === "timed-out" && value.terminalReason !== undefined;
+      : (value.status === "timed-out" || value.status === "aborted") &&
+          value.terminalReason !== undefined;
   }
   if (standing === undefined) return false;
   if (value.status === "open") {
@@ -870,177 +729,20 @@ function validateStoredState(value: RfqSessionState): boolean {
     return (
       value.turnCount >= 2 &&
       value.lastSequence > standing.sequence &&
-      value.terminalReason !== undefined
+      value.terminalReason === undefined &&
+      canonicalize(value.agreed ?? null) ===
+        canonicalize({
+          amount: standing.price.amount,
+          currency: standing.price.currency,
+          sequence: value.lastSequence,
+          messageHash: value.lastMessageHash,
+        })
     );
   }
   if (value.status === "timed-out") {
     return value.terminalReason !== undefined;
   }
-  return value.lastSequence > standing.sequence;
-}
-
-/**
- * Apply one authenticated RFQ turn. `receivedAt` is the trusted local receipt
- * clock used for RFQ-4; the sender-controlled `sentAt` never extends timeout.
- */
-export async function advanceRfqSession<TSignature = unknown>(
-  callerState: RfqSessionState,
-  candidateMessage: unknown,
-  receivedAt: number,
-  verifySignature: ChannelMessageSignatureVerifier<RfqTurnBody, TSignature>,
-): Promise<AdvanceRfqSessionResult> {
-  let state: RfqSessionState;
-  try {
-    state = snapshotCanonicalJsonRead(callerState, "RFQ session state");
-  } catch {
-    return failure("error", "RFQ session state is malformed");
-  }
-  if (
-    !validateStoredState(state) ||
-    !isSafeTime(receivedAt) ||
-    receivedAt < state.awaitingSince
-  ) {
-    return failure(
-      "error",
-      "RFQ session state or trusted receipt time is inconsistent",
-    );
-  }
-  if (state.status !== "open") {
-    return failure("fail", "RFQ session is already terminal");
-  }
-  const timeoutAt = state.awaitingSince + state.timeoutMs;
-  if (!Number.isSafeInteger(timeoutAt)) {
-    return failure("error", "RFQ timeout boundary overflows unix ms");
-  }
-  if (receivedAt > timeoutAt) {
-    return {
-      decision: "pass",
-      state: deepFreeze({
-        ...state,
-        status: "timed-out",
-        terminalReason: "RFQ turn timeout elapsed (RFQ-4)",
-      }),
-    };
-  }
-
-  const admitted = await admitChannelMessage<RfqTurnBody, TSignature>(
-    candidateMessage,
-    {
-      sessionChannelId: state.channelId,
-      lastSequence: state.lastSequence,
-      priorChannelIds: [],
-    },
-    verifySignature,
-  );
-  if (admitted.decision !== "pass") return admitted;
-  const message = admitted.message as Readonly<
-    ChannelMessage<RfqTurnBody, TSignature>
-  >;
-  if (message.sender !== state.expectedSender) {
-    return failure("fail", "RFQ turn is signed by the wrong member");
-  }
-  if (
-    state.standingProposal !== undefined &&
-    message.refs?.repliesTo !== undefined &&
-    message.refs.repliesTo !== state.standingProposal.sequence
-  ) {
-    return failure("fail", "RFQ reply does not bind the standing proposal");
-  }
-
-  const turnCount = state.turnCount + 1;
-  try {
-    if (state.turnCount === 0 || message.type === "counter") {
-      if (state.turnCount === 0 && message.type !== "offer") {
-        return failure("fail", "the RFQ initiator must send the first offer");
-      }
-      if (state.turnCount > 0 && message.type !== "counter") {
-        return failure(
-          "fail",
-          "an open RFQ proposal must be followed by a counter or terminal turn",
-        );
-      }
-      const proposal = parseProposalBody(message.body, state.pricing);
-      const standingProposal = deepFreeze({
-        ...proposal,
-        sequence: message.sequence,
-        proposer: message.sender,
-      });
-      if (turnCount >= state.maxTurns) {
-        return {
-          decision: "pass",
-          state: deepFreeze({
-            ...state,
-            lastSequence: message.sequence,
-            lastMessageHash: admitted.envelopeHash,
-            turnCount,
-            standingProposal,
-            status: "max-turns",
-            terminalReason: "RFQ maxTurns reached without acceptance (RFQ-1)",
-          }),
-        };
-      }
-      return {
-        decision: "pass",
-        state: deepFreeze({
-          ...state,
-          lastSequence: message.sequence,
-          lastMessageHash: admitted.envelopeHash,
-          turnCount,
-          standingProposal,
-          awaitingSince: receivedAt,
-          expectedSender: otherMember(state, message.sender),
-        }),
-      };
-    }
-
-    if (message.type === "accept") {
-      if (
-        state.standingProposal === undefined ||
-        acceptedSequence(message.body) !== state.standingProposal.sequence
-      ) {
-        return failure(
-          "fail",
-          "RFQ acceptance does not bind the standing proposal",
-        );
-      }
-      return {
-        decision: "pass",
-        state: deepFreeze({
-          ...state,
-          lastSequence: message.sequence,
-          lastMessageHash: admitted.envelopeHash,
-          turnCount,
-          status: "accepted",
-          terminalReason: "standing RFQ proposal accepted",
-        }),
-      };
-    }
-    if (message.type === "reject" || message.type === "abort") {
-      const reason = terminalReason(message.body);
-      return {
-        decision: "pass",
-        state: deepFreeze({
-          ...state,
-          lastSequence: message.sequence,
-          lastMessageHash: admitted.envelopeHash,
-          turnCount,
-          status: message.type === "reject" ? "rejected" : "aborted",
-          ...(reason === undefined ? {} : { terminalReason: reason }),
-        }),
-      };
-    }
-    return failure(
-      "fail",
-      `message type ${message.type} is not valid in an RFQ session`,
-    );
-  } catch (cause) {
-    return failure(
-      "fail",
-      cause instanceof DacsError
-        ? cause.message
-        : "RFQ turn body or pricing is invalid",
-    );
-  }
+  return value.lastSequence > standing.sequence && value.terminalReason !== undefined;
 }
 
 /** Stable content key for an authenticated durable RFQ state checkpoint. */

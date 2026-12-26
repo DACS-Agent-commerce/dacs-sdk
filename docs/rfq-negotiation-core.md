@@ -8,8 +8,17 @@ choose the unresolved Demos channel-signature wire for the application.
 ## Opening a session
 
 `openRfqSession()` derives all negotiation authority from the exact verified
-Listing: participants, Listing pin, pricing model, initiator, `maxTurns`,
-`timeoutSec`, and an optional pinned `channelSubnet`.
+Listing: participants, Listing pin, pricing model, `maxTurns` and
+`timeoutSec`. It opens a negotiation that the buyer starts, with 2 to 4 turns
+and 60 to 14,400 seconds per turn. A Listing outside these limits, with
+`rfqInitiator: "seller"` or with a `channelSubnet` gets the refusal
+`negotiation.talk_limits`, which carries a sentence for the user.
+
+Each side hands in one fresh value of 64 lowercase hex characters.
+`negotiationChannelId()` hashes both values together with the job, the Listing
+pin and the two main claims, so the `channelId` belongs to exactly this
+negotiation. Each side works it out itself and compares. The fresh values and
+the `channelId` stay between the two sides.
 
 The second argument must durably and idempotently reserve the channel ID. A
 reservation returns the DACS four-value decision:
@@ -21,6 +30,8 @@ reservation returns the DACS four-value decision:
 
 Only `pass` opens the session. Store the returned immutable state in an
 authenticated durable store; a process-local `Set` is not a CH-6 reservation.
+The durable client below needs no separate reservation: its record holds the
+`channelId`, and there is one record per role and job.
 
 ```ts
 const opened = await openRfqSession(
@@ -29,7 +40,8 @@ const opened = await openRfqSession(
     verifiedListing,
     buyer,
     seller,
-    channelId,
+    buyerNonce,
+    sellerNonce,
     startedAt: Date.now(),
   },
   async (reservation) => channelReservations.reserve(reservation),
@@ -40,54 +52,65 @@ if (opened.decision !== "pass") {
 }
 ```
 
-## Admitting channel messages
+## Negotiation messages
 
-`admitChannelMessage()` applies the §8.3.3/CH-6 structural, channel-binding,
-and monotonic-sequence gates. A mandatory adapter verifier authenticates the
-sender signature and returns `pass`, `fail`, `indeterminate`, or `error`.
-
-For a sender, `prepareChannelMessageSigningInput()` validates the unsigned
-envelope and returns the same immutable envelope/hash pair. The adapter then
-applies its steward-approved signature framing and attaches the signature.
-
-The verifier receives an owned, deeply frozen message, the exact unsigned
-envelope, and its lowercase-hex SHA-256 hash. The core deliberately does not
-construct signature bytes. Current DACS prose, conformance vectors, and Demos
-L2PS disagree about signature framing and encoding; that upstream decision is
-tracked in DACS-Standard#349. Baking one private interpretation into this API
-would make the other two incompatible.
+`buildNegotiationMessage()`, `attachNegotiationSignature()` and
+`readNegotiationMessage()` hold the form of a signed message: version 1 of the
+channel message (DACS-3 CH-7 and CH-8), at most 4,096 bytes, with prices in DEM.
+`admitChannelMessage()` and `prepareChannelMessageSigningInput()` remain for the
+private transcript below; a negotiation doesn't use them.
 
 ## Advancing an RFQ
 
-`advanceRfqSession()` first authenticates the channel message, then applies the
-RFQ rules in one pure state transition:
+`advanceRfqSession()` takes the state, the received bytes, the receipt time on
+this side's own clock and the messages this side has already saved. It reads the
+message with the two members of the session. Each main claim holds its own key,
+so claim and key always come from one checked source. Then it checks in this
+order, and the first check that fails decides:
 
-- the Listing-selected initiator must send the first `offer`;
-- members alternate, and a reply can bind the standing proposal with
-  `refs.repliesTo`;
-- `counter` prices must remain inside the inclusive, half-up Listing band;
-- metered totals are recomputed from the Listing and canonical quantity;
-- `accept` must name the exact standing proposal sequence;
-- `maxTurns`, reject, abort, and trusted-receipt-clock timeout are terminal;
-- terminal state cannot be reopened by replay.
+1. A message that was saved before returns `repeated: true` and changes nothing,
+   also after the end.
+2. Another message under a saved number: `number_conflict`.
+3. More than `timeoutSec` since this side's clock started for the turn:
+   `turn_late`. The refusal brings the `timed-out` state to save.
+4. The talk has ended: `talk_ended`. This side's signature on the Agreement is
+   saved: `talk_accepted`.
+5. A number that isn't higher than the last one: `number_old`. Numbers may jump up.
+6. An `abort` ends the talk, from either side, on anybody's turn, also after an
+   accept. It uses no turn.
+7. After an accept: `talk_accepted`. Another member's turn: `turn_not_yours`.
+8. The first message is an `offer` and no later one is: `turn_type`.
+9. `refs.repliesTo` names the last saved message: `turn_reply`.
+10. An offer or counter stays inside the inclusive, half-up Listing band:
+    `price_range`. An accept repeats the price it accepts: `price_mismatch`.
+    Amounts are compared as exact decimals.
+
+A counter on the last turn is saved and ends the talk as `max-turns`. An accept
+fills `agreed` with the price, the number and the hash of the accept. It signs
+and sends nothing, and the time limit runs again from there.
 
 ```ts
 const advanced = await advanceRfqSession(
   storedState,
-  receivedEnvelope,
+  receivedBytes,
   trustedReceivedAt,
-  adapter.verifyChannelMessage,
+  savedMessages,
 );
 
-if (advanced.decision === "pass") {
-  await stateStore.put(advanced.state);
+if (advanced.decision === "pass" && !advanced.repeated) {
+  await stateStore.put(advanced.state, receivedBytes);
 }
 ```
 
-Persist a passing transition, `lastSequence`, and `lastMessageHash` atomically.
-The latter is the canonical hash of the last authenticated unsigned channel
-envelope and becomes the agreement's transcript hook. The sender-controlled
-`sentAt` field never extends the per-turn timeout.
+Every refusal has a code that begins with `negotiation.` and a sentence for the
+user. `terminalReason` is a sentence of this SDK too; the reason the other side
+gives is never copied into it. Persist a passing transition and the exact bytes
+of its message atomically. `lastMessageHash` is the CH-8 hash of the last saved
+message and becomes the agreement's transcript hook. The sender-controlled
+`sentAt` field decides nothing.
+
+A message in this form holds only a price in DEM. No offer can be made on a
+Listing with a metered price or another currency.
 
 `rfqSessionCheckpointHash()` supplies a stable content key for a validated
 checkpoint. It is not a MAC or signature and does not replace keyed local-store
@@ -97,25 +120,69 @@ authenticity.
 
 `createDurableRfqLifecycleClient()` owns the restart/replay boundary around the
 pure reducer. Buyer and seller clients use separate stores and separate
-agreement signers. Each exact signed turn or detached Agreement contribution
-is added to a role-local outbox in the same compare-and-swap transition as its
-new local state, before transport publication.
+agreement signers. Every signed message and every detached Agreement
+contribution is saved in a role-local outbox as its exact bytes before it is
+sent.
+
+There is one negotiation per job. `open()` with the same Listing, parties and
+fresh values returns the saved negotiation, whatever the time is; with other
+values it returns `negotiation.talk_exists`. If the record can't be saved,
+nothing is opened and the result is `negotiation.not_saved`. The record has
+version 2; a record of another version is refused and stays as it is.
+
+`signChannelMessage` gets the finished message with its hash, the bytes to sign
+and a summary to show. The same checks as for a received message run before it,
+and the finished signature counts only if it is right for this side's own key.
+With one turn left, a counter is refused with `negotiation.turn_last`. The record
+holds every accepted message as its exact bytes with its number and hash.
+
+A message of this side goes through these steps, each saved before the next:
+
+1. The unsigned message with its number and `sentAt` is saved as `draft`. Only
+   then is it shown to the signer. If the signer fails or the process stops, the
+   same request or `resumeOutbox()` shows the same text again. Another message
+   replaces the draft and gets another number, so there are never two different
+   messages of this side with the same number.
+2. After the signature the talk and its time are read again. If the talk has
+   ended meanwhile, nothing is sent. Otherwise the signed bytes are saved as
+   `pending` and sent.
+3. Once its receipt is confirmed, the message counts, uses its turn and enters
+   the transcript. An answer that names the message confirms it too. If the
+   other side refuses it, it uses no turn, its number stays used, and the talk
+   goes on.
+
+While a message waits for its receipt, nothing else is signed except an abort;
+other requests get `negotiation.turn_not_yours`. The next number is one above the
+highest number saved or ever given out by this side. An abort takes the highest
+number plus 100, so a message that crosses it has a lower number and is still
+saved. If no number is left, nothing is sent, the result carries a sentence
+without a code, and the talk ends by its time.
+
+The time limit needs no message. `getStatus()`, `receive()`, `resumeOutbox()` and
+every request end and save a talk whose time is over before they do anything
+else. The SDK starts no timer of its own: call `getStatus()` from one. Each side
+uses its own clock. The time starts when the other side's last message was
+saved, and for a message of this side when its receipt was confirmed, or when it
+was first sent as long as no receipt is there. An answer that the buyer's side
+finds up to 30 seconds after the limit is on time, so that the host can read once
+more at the limit. The time of a step is never earlier than the last saved time:
+a clock that is set back makes a talk longer by no more than that difference and
+never brings back a late message or an ended talk.
 
 The injected store MUST authenticate persisted bytes and isolate role
 authority. The injected transport returns `acknowledged` only after the exact
 packet is durably accepted by the confidential member transport. If publish is
 ambiguous, `resumeOutbox()` reconciles the original packet ID and bytes; it may
-redrive only an authenticated `absent` result. A permanent transport rejection
-or trusted-clock timeout is retained as a terminal lifecycle failure.
+redrive only an authenticated `absent` result. A timeout by this side's clock and
+a permanent rejection of an Agreement packet are retained as a terminal lifecycle
+failure.
 
 ```ts
 const buyerRfq = createDurableRfqLifecycleClient({
   role: "buyer",
   store: buyerAuthenticatedStore,
   transport: privateMemberTransport,
-  reserveChannelId,
   signChannelMessage: buyerChannelSigner,
-  verifyChannelMessage,
   agreementSigner: buyerAgreementSigner,
   verifyAgreementContribution,
   nowMs: trustedClock,
@@ -126,7 +193,8 @@ await buyerRfq.open({
   verifiedListing,
   buyer,
   seller,
-  channelId,
+  buyerNonce,
+  sellerNonce,
   selectedRail,
   payoutBindings,
 });
@@ -134,19 +202,53 @@ await buyerRfq.open({
 await buyerRfq.sendOffer(jobId, proposal);
 await buyerRfq.receive(authenticatedCounterpartyPacket);
 await buyerRfq.sendAccept(jobId);
-await buyerRfq.startAgreement(jobId);
+
+// Work out the finished Agreement, show it, and go on only after the buyer's yes.
+const generatedAt = trustedClock();
+const agreement = deriveRfqAgreement({
+  ...saved.record.authority,
+  session: saved.record.session,
+  generatedAt,
+});
+await buyerRfq.startAgreement(jobId, {
+  generatedAt,
+  approvedAgreementHash: contentHash(agreement),
+});
 
 // Call this after restart, before creating any new outbound effect.
 await buyerRfq.resumeOutbox(jobId);
 ```
 
-The seller uses the same factory with `role: "seller"`, its own store and its
-own signers. Receiving the buyer's valid Agreement proposal re-derives the
-expected draft from the seller's accepted checkpoint, rejects substituted
-terms, creates only the seller contribution, verifies both signatures, and
-returns that detached contribution. Both roles end with the same finalized
-Agreement; the buyer-side orchestrator then passes it and the exact accepted
-checkpoint to `commitRfqAgreement()`.
+`saved` is the result of `getStatus()` after the accept. An accept signs no
+Agreement. `startAgreement()` works it out from the saved talk and
+`generatedAt`, and signs it only if its content hash is
+`approvedAgreementHash`. Otherwise the result is
+`negotiation.agreement_not_approved` and the signer isn't called. No message,
+repeat or restart makes this signature.
+
+The seller uses the same factory with `role: "seller"`, its own store, its own
+signers and `mayCosign(agreed)`, the seller's own decision to sign at the agreed
+price. For the buyer's Agreement proposal the client goes in this order:
+
+1. It works out the expected Agreement from the seller's own accepted checkpoint
+   and rejects other terms.
+2. It checks the buyer's signature.
+3. It asks `mayCosign`. Without this function, or with any answer but `true`,
+   nothing is signed, saved or sent and the result is `indeterminate`. Hand the
+   same proposal to `receive()` again once a person has decided.
+4. It signs, checks both signatures, saves its contribution and sends it.
+
+A negotiation has one Agreement: another proposal gets
+`negotiation.talk_accepted`. Each side reads the talk and its time again after
+its signature. If the talk has ended meanwhile, the signature is neither saved
+nor sent. Once it is saved, neither an abort nor the time limit ends the talk.
+
+`generatedAt` comes from the buyer's clock. It may be 10 minutes away from the
+clock of the side that checks it, either way, and 10 minutes before the accept
+was saved there. The validity of the Listing is exact.
+
+Both roles end with the same finalized Agreement; the buyer-side orchestrator
+then passes it and the exact accepted checkpoint to `commitRfqAgreement()`.
 
 For a single-host production process, create the role-local authenticated
 filesystem store before constructing the lifecycle client:

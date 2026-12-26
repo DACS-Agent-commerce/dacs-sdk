@@ -3,8 +3,8 @@
 // transport store, under its state lock. Only the key's claim leaves this module; no seed, key or signer does.
 // Every write and every signature runs under the host's lease: the host holds its state lock, has not begun to close and sees no
 // KILL or stop request. Reads stay available under KILL and refuse only once the host begins to close or the lock is lost.
-// Nothing here retires or deletes a key: with no authenticated proof that a purchase is over, the sweep keeps every key and
-// records one report per job saying so.
+// The sweep keeps every key and records one report per job. Reservations reclaim expired sessions only when their begin
+// is at least three hours old and the job has never had a challenge.
 // Over that custody's handle, `sellerSessionStore` keeps the session routes' request-ID answer rows, the begin row that holds a
 // job, the single use of each bootstrap challenge nonce, and a bounded number of short-lived refusal rows. `sellerCapabilityStore`
 // (in seller-delegated-capabilities.mjs) mints the identity route's capability over the same rows.
@@ -321,6 +321,8 @@ const REFUSAL_CODE = /^[a-z][a-z0-9_]{0,63}$/;
 const MAX_REFUSAL_MESSAGE_BYTES = 512;
 // How long a refusal row replays by its request ID, and how old a reserved row that was never staged gets before it is deleted.
 const REFUSAL_RETENTION_MS = 600_000;
+const UNSTARTED_RETENTION_MS = 10_800_000;
+const UNSTARTED_PER_PASS = 20;
 // Unexpired refusal rows allowed per job (the rows with no job count as one job) and per seller.
 const REFUSALS_PER_JOB = 16;
 const REFUSALS_PER_SELLER = 4096;
@@ -449,6 +451,9 @@ function sealedAnswerView(open, row) {
  *   reserves a session request ID, or returns its existing row; the answer is the `readAnswerRow` view, whose `state` says which.
  *   A different begin ID for a job whose begin row holds it is refused; a held begin is released once its `scope.expiresAt` passes.
  *   Like `stageBeginAnswer`, it first deletes the seller's expired refusal rows and its reserved rows older than 600 s.
+ *   Each pass also removes up to 20 successful begins at least three hours old, with their keys and retirement reports.
+ *   The scope must have expired, the job must have no challenge use, and the live generation-zero key must match the
+ *   job, seller, buyer, claim and scope expiry.
  * - `readAnswerRow({ seller, requestId, lease })`: null or the frozen
  *   `{ requestId, route, bodyHash, state, outcome, status, bodyBytes, request, revision, proofHeader }`. An identity answer is held
  *   sealed with its capability; this read and `completeAnswerRow` return an opened copy, and a sealed answer that does not open
@@ -505,6 +510,12 @@ export function sellerSessionStore(internals) {
   const sellerRefusals = db.prepare('SELECT count(*) AS count FROM seller_delegated_answers WHERE seller = ? AND outcome = \'refusal\' AND refusal_expires_at > ?');
   const deleteExpiredRefusals = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND outcome = \'refusal\' AND refusal_expires_at <= ?');
   const deleteStaleReserved = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND state = \'reserved\' AND reserved_at <= ?');
+  const unstarted = db.prepare(`SELECT a.requestId, a.jobId FROM seller_delegated_answers a JOIN seller_delegated_keys k USING (jobId, seller, buyer, claim)
+    WHERE a.seller = ? AND a.route = '${ROUTES.begin}' AND a.outcome = 'success' AND a.reserved_at <= ? AND a.scope_expires_at <= ? AND k.expiresAt = a.scope_expires_at
+    AND k.status = 'live' AND k.generation = 0 AND NOT EXISTS (SELECT 1 FROM seller_delegated_challenge_use u WHERE u.jobId = a.jobId) LIMIT ${UNSTARTED_PER_PASS}`);
+  const deleteAnswer = db.prepare('DELETE FROM seller_delegated_answers WHERE seller = ? AND requestId = ?');
+  const deleteKey = db.prepare('DELETE FROM seller_delegated_keys WHERE jobId = ?');
+  const deleteReport = db.prepare('DELETE FROM seller_delegated_retirement_reports WHERE jobId = ?');
   const isOpenTransaction = (tx) => exactKeys(tx, ['db', 'readSession', 'assertLease']) && tx.db === db && db.inTransaction;
   const view = (row) => sealedAnswerView(open, row);
 
@@ -521,6 +532,11 @@ export function sellerSessionStore(internals) {
   const releasePass = (seller, jobId, time) => {
     deleteExpiredRefusals.run(seller, time);
     deleteStaleReserved.run(seller, time - REFUSAL_RETENTION_MS);
+    for (const { requestId, jobId: begun } of unstarted.all(seller, time - UNSTARTED_RETENTION_MS, time)) {
+      deleteAnswer.run(seller, requestId);
+      deleteKey.run(begun);
+      deleteReport.run(begun);
+    }
     if (jobId !== null) releaseHold.run(seller, jobId, time);
   };
 

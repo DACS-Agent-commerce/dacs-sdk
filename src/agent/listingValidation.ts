@@ -6,6 +6,7 @@ import type {
   IdentityBundle,
   Listing,
   ListingDraft,
+  ListingEnvelope,
   PaymentRailRef,
   RevocationBinding,
   RevocationMarker,
@@ -18,6 +19,7 @@ import {
   isPaymentRailRef,
   isRevocationBinding,
   isRevocationMarker,
+  listingEnvelopeRefusal,
 } from "../artifacts/validators.js";
 import {
   canonicalize,
@@ -1193,10 +1195,11 @@ export async function validateListingArtifact(
   } catch {
     return { disposition: "rejected", step: 1, reason: "schema-invalid" };
   }
-  if (!isListingEnvelope(capturedRaw)) {
-    return { disposition: "rejected", step: 1, reason: "schema-invalid" };
+  const refusal = listingEnvelopeRefusal(capturedRaw);
+  if (refusal !== null) {
+    return { disposition: "rejected", step: 1, reason: refusal };
   }
-  const envelope = capturedRaw;
+  const envelope = capturedRaw as ListingEnvelope;
   const candidateCanonical = canonicalize(capturedRaw);
   if (envelope.dacsVersion !== "1") {
     return {

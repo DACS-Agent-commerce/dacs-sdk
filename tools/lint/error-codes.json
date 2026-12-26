@@ -9,6 +9,12 @@
       "reason": "Thrown inside a try whose catch right below it returns a malformed or unresolved verification result; it never leaves verifyComponentSignature."
     },
     {
+      "path": "src/crypto/signedBytes.ts",
+      "throw": "new TypeError(\"signedBytes takes two texts\")",
+      "count": 1,
+      "reason": "Leaves signedBytes, which is public: its callers rely on the class TypeError for a label or a hash that is not a text."
+    },
+    {
       "path": "src/discovery/boundArtifactRepository.ts",
       "throw": "new Error(\"artifact is not a JSON object\")",
       "count": 1,

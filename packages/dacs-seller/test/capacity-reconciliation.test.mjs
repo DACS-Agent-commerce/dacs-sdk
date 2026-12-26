@@ -15,7 +15,8 @@ import { createAccountingReconciler } from '../src/dacs/accounting-reconciliatio
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createReservationCoordinator, requestNonceKey } from '../src/dacs/seller-reservation-accounting.mjs';
 import { TERMINAL_CONTEXT_STATES, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { KIT_TP1_VET_MODE, startSellerHost } from '../src/host.mjs';
+import { startSellerHost } from '../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './helpers/commitment-fixture.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { BUYER, JOB, JOB2, OTHER, PIN, SELLER, T0, accountingFixture } from './helpers/reservation-accounting-fixture.mjs';

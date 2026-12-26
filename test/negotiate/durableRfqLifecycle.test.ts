@@ -8,7 +8,6 @@ import {
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  canonicalize,
   contentHash,
   createDurableRfqLifecycleClient,
   createFixedPriceAgreementSignatureContribution,
@@ -16,26 +15,27 @@ import {
   createInMemoryDurableRfqLifecycleStore,
   createInMemoryRfqLifecycleNetwork,
   rfqLifecyclePacketId,
+  demosAgentClaimRef,
+  rawPublicKey,
   type AttestationRef,
-  type ChannelMessageSignatureVerificationInput,
   type DurableRfqLifecycleClient,
   type DurableRfqLifecycleStore,
   type DurableRfqLifecycleTransport,
   type IdentityBundle,
   type Listing,
-  type RfqChannelReservationInput,
   type RfqLifecyclePacket,
-  type RfqTurnBody,
   type VerifiedListingInput,
 } from "../../src/index.js";
+import type { NegotiationDraft, NegotiationSignature } from "../../src/negotiate/index.js";
+import { approvalOf } from "../support/negotiationApproval.js";
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
-const BUYER = "did:demos:buyer-durable-rfq";
-const SELLER = "did:demos:seller-durable-rfq";
 
 const buyerKeys = generateKeyPairSync("ed25519");
 const sellerKeys = generateKeyPairSync("ed25519");
+const BUYER = demosAgentClaimRef(rawPublicKey(buyerKeys.publicKey));
+const SELLER = demosAgentClaimRef(rawPublicKey(sellerKeys.publicKey));
 const publicKeys = new Map<string, KeyObject>([
   [BUYER, buyerKeys.publicKey],
   [SELLER, sellerKeys.publicKey],
@@ -96,14 +96,14 @@ function listing(): Listing {
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 5, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
     ],
     pricing: {
       kind: "negotiable",
-      bandCenter: { amount: "10", currency: "USDC" },
+      bandCenter: { amount: "10", currency: "DEM" },
       minPct: 20,
       maxPct: 20,
     },
@@ -129,26 +129,13 @@ function verified(value = listing()): VerifiedListingInput {
   };
 }
 
-function channelSigner(privateKey: KeyObject) {
-  return (input: { envelopeHash: string }) =>
-    ed25519Sign(null, Buffer.from(input.envelopeHash, "utf8"), privateKey).toString(
-      "base64url",
-    );
-}
-
-function verifyChannel(
-  input: Readonly<ChannelMessageSignatureVerificationInput<RfqTurnBody, string>>,
-) {
-  const key = publicKeys.get(input.message.sender);
-  return key !== undefined &&
-    ed25519Verify(
-      null,
-      Buffer.from(input.envelopeHash, "utf8"),
-      key,
-      Buffer.from(input.message.signature, "base64url"),
-    )
-    ? ("pass" as const)
-    : ("fail" as const);
+function channelSigner(signer: string, privateKey: KeyObject) {
+  return ({ signedBytes }: Readonly<NegotiationDraft>): NegotiationSignature => ({
+    signatureVersion: "1",
+    signer,
+    algorithm: "ed25519",
+    value: ed25519Sign(null, signedBytes, privateKey).toString("base64url"),
+  });
 }
 
 function agreementSigner(party: string, privateKey: KeyObject) {
@@ -176,61 +163,47 @@ function verifyAgreement(input: {
     : ("invalid" as const);
 }
 
-function durableReservation() {
-  const reservations = new Map<string, string>();
-  return (input: Readonly<RfqChannelReservationInput>) => {
-    const exact = canonicalize(input);
-    const prior = reservations.get(input.channelId);
-    if (prior !== undefined && prior !== exact) return "fail" as const;
-    reservations.set(input.channelId, exact);
-    return "pass" as const;
-  };
-}
-
 function openInput() {
   return {
     jobId: JOB_ID,
     verifiedListing: verified(),
     buyer,
     seller,
-    channelId: "durable-private-channel-01",
+    buyerNonce: "1".repeat(64),
+    sellerNonce: "2".repeat(64),
   };
 }
 
 function clients(
-  transport: DurableRfqLifecycleTransport<string>,
-  reservation = durableReservation(),
+  transport: DurableRfqLifecycleTransport<NegotiationSignature>,
   nowMs = () => NOW,
 ) {
   const buyerClient = createDurableRfqLifecycleClient({
     role: "buyer",
-    store: createInMemoryDurableRfqLifecycleStore<string>(),
+    store: createInMemoryDurableRfqLifecycleStore<NegotiationSignature>(),
     transport,
-    reserveChannelId: reservation,
-    signChannelMessage: channelSigner(buyerKeys.privateKey),
-    verifyChannelMessage: verifyChannel,
+    signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
     agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
     verifyAgreementContribution: verifyAgreement,
     nowMs,
   });
   const sellerClient = createDurableRfqLifecycleClient({
     role: "seller",
-    store: createInMemoryDurableRfqLifecycleStore<string>(),
+    store: createInMemoryDurableRfqLifecycleStore<NegotiationSignature>(),
     transport,
-    reserveChannelId: reservation,
-    signChannelMessage: channelSigner(sellerKeys.privateKey),
-    verifyChannelMessage: verifyChannel,
+    signChannelMessage: channelSigner(SELLER, sellerKeys.privateKey),
     agreementSigner: agreementSigner(SELLER, sellerKeys.privateKey),
     verifyAgreementContribution: verifyAgreement,
+    mayCosign: () => true,
     nowMs,
   });
   return { buyerClient, sellerClient };
 }
 
 async function deliver(
-  network: ReturnType<typeof createInMemoryRfqLifecycleNetwork<string>>,
+  network: ReturnType<typeof createInMemoryRfqLifecycleNetwork<NegotiationSignature>>,
   recipient: string,
-  client: DurableRfqLifecycleClient<string>,
+  client: DurableRfqLifecycleClient<NegotiationSignature>,
 ) {
   const packet = network.take(recipient);
   if (packet === undefined) throw new Error(`no packet for ${recipient}`);
@@ -239,9 +212,15 @@ async function deliver(
   return { packet, result };
 }
 
+async function approval(client: DurableRfqLifecycleClient<NegotiationSignature>) {
+  const loaded = await client.getStatus(JOB_ID);
+  if (loaded.status !== "ok") throw new Error(loaded.status);
+  return approvalOf(loaded.record, NOW);
+}
+
 describe("durable two-agent RFQ lifecycle", () => {
   test("fails closed as indeterminate when its durable store is unavailable", async () => {
-    const unavailableStore: DurableRfqLifecycleStore<string> = {
+    const unavailableStore: DurableRfqLifecycleStore<NegotiationSignature> = {
       load() {
         throw new Error("database offline");
       },
@@ -252,14 +231,12 @@ describe("durable two-agent RFQ lifecycle", () => {
         throw new Error("database offline");
       },
     };
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const client = createDurableRfqLifecycleClient({
       role: "buyer",
       store: unavailableStore,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
-      signChannelMessage: channelSigner(buyerKeys.privateKey),
-      verifyChannelMessage: verifyChannel,
+      signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,
@@ -267,12 +244,14 @@ describe("durable two-agent RFQ lifecycle", () => {
 
     await expect(client.open(openInput())).resolves.toEqual({
       status: "indeterminate",
+      code: "negotiation.not_saved",
+      sentence: "The negotiation couldn't be saved, so the message wasn't accepted. Nothing was bought or paid.",
       reason: "RFQ lifecycle store create failed",
     });
     await expect(
       client.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       }),
     ).resolves.toEqual({
       status: "indeterminate",
@@ -286,7 +265,7 @@ describe("durable two-agent RFQ lifecycle", () => {
   });
 
   test("negotiates, replays safely, and produces the same dual-signed agreement", async () => {
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const { buyerClient, sellerClient } = clients(network.transport);
     const buyerOpened = await buyerClient.open(openInput());
     const sellerOpened = await sellerClient.open(openInput());
@@ -298,7 +277,7 @@ describe("durable two-agent RFQ lifecycle", () => {
         JOB_ID,
         {
           rfqProposalVersion: "1",
-          price: { amount: "9", currency: "USDC" },
+          price: { amount: "9", currency: "DEM" },
         },
       ),
     ).resolves.toMatchObject({ status: "ready" });
@@ -311,7 +290,7 @@ describe("durable two-agent RFQ lifecycle", () => {
         action: "counter",
         proposal: {
           rfqProposalVersion: "1",
-          price: { amount: "9.5", currency: "USDC" },
+          price: { amount: "9.5", currency: "DEM" },
         },
       }));
     expect(countered, JSON.stringify(countered)).toMatchObject({ status: "ready" });
@@ -322,9 +301,9 @@ describe("durable two-agent RFQ lifecycle", () => {
     });
     await deliver(network, SELLER, sellerClient);
 
-    await expect(buyerClient.startAgreement(JOB_ID)).resolves.toMatchObject({
-      status: "ready",
-    });
+    await expect(
+      buyerClient.startAgreement(JOB_ID, await approval(buyerClient)),
+    ).resolves.toMatchObject({ status: "ready" });
     await deliver(network, SELLER, sellerClient);
     await deliver(network, BUYER, buyerClient);
 
@@ -347,7 +326,7 @@ describe("durable two-agent RFQ lifecycle", () => {
   });
 
   test("policy hooks cannot bypass the Listing price band", async () => {
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const { buyerClient, sellerClient } = clients(network.transport);
     await buyerClient.open(openInput());
     await sellerClient.open(openInput());
@@ -355,7 +334,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       JOB_ID,
       {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       },
     );
     await deliver(network, SELLER, sellerClient);
@@ -364,7 +343,7 @@ describe("durable two-agent RFQ lifecycle", () => {
         action: "counter",
         proposal: {
           rfqProposalVersion: "1",
-          price: { amount: "100", currency: "USDC" },
+          price: { amount: "100", currency: "DEM" },
         },
       })),
     ).resolves.toMatchObject({ status: "rejected" });
@@ -374,9 +353,9 @@ describe("durable two-agent RFQ lifecycle", () => {
   });
 
   test("reconciles an ambiguous publish before redriving the exact packet", async () => {
-    const accepted = new Map<string, RfqLifecyclePacket<string>>();
+    const accepted = new Map<string, RfqLifecyclePacket<NegotiationSignature>>();
     let first = true;
-    const publish = vi.fn(async (packet: Readonly<RfqLifecyclePacket<string>>) => {
+    const publish = vi.fn(async (packet: Readonly<RfqLifecyclePacket<NegotiationSignature>>) => {
       if (first) {
         first = false;
         return { disposition: "indeterminate" as const, reason: "lost response" };
@@ -384,7 +363,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       accepted.set(packet.packetId, structuredClone(packet));
       return { disposition: "acknowledged" as const };
     });
-    const transport: DurableRfqLifecycleTransport<string> = {
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       publish,
       async reconcile(packet) {
         return accepted.has(packet.packetId)
@@ -392,15 +371,13 @@ describe("durable two-agent RFQ lifecycle", () => {
           : { disposition: "absent" as const };
       },
     };
-    const sign = vi.fn(channelSigner(buyerKeys.privateKey));
-    const store = createInMemoryDurableRfqLifecycleStore<string>();
+    const sign = vi.fn(channelSigner(BUYER, buyerKeys.privateKey));
+    const store = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
     const clientOptions = {
       role: "buyer",
       store,
       transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: sign,
-      verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,
@@ -412,7 +389,7 @@ describe("durable two-agent RFQ lifecycle", () => {
         JOB_ID,
         {
           rfqProposalVersion: "1",
-          price: { amount: "9", currency: "USDC" },
+          price: { amount: "9", currency: "DEM" },
         },
       ),
     ).resolves.toMatchObject({ status: "indeterminate" });
@@ -438,7 +415,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       const started = new Promise<void>((resolve) => {
         publishStarted = resolve;
       });
-      const transport: DurableRfqLifecycleTransport<string> = {
+      const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
         async publish() {
           publishStarted();
           await publishGate;
@@ -450,14 +427,12 @@ describe("durable two-agent RFQ lifecycle", () => {
             : { disposition: "rejected", reason: reconciledReason! };
         },
       };
-      const store = createInMemoryDurableRfqLifecycleStore<string>();
+      const store = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
       const client = createDurableRfqLifecycleClient({
         role: "buyer",
         store,
         transport,
-        reserveChannelId: durableReservation(),
-        signChannelMessage: channelSigner(buyerKeys.privateKey),
-        verifyChannelMessage: verifyChannel,
+        signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
         agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
         verifyAgreementContribution: verifyAgreement,
         nowMs: () => NOW,
@@ -467,7 +442,7 @@ describe("durable two-agent RFQ lifecycle", () => {
         JOB_ID,
         {
           rfqProposalVersion: "1",
-          price: { amount: "9", currency: "USDC" },
+          price: { amount: "9", currency: "DEM" },
         },
       ));
       await started;
@@ -482,22 +457,15 @@ describe("durable two-agent RFQ lifecycle", () => {
         state: reconciledDisposition,
         ...(reconciledReason === undefined ? {} : { reason: reconciledReason }),
       });
-      if (reconciledDisposition === "rejected") {
-        expect(loaded.record.failure).toMatchObject({
-          class: "transport",
-          packetId: loaded.record.outbox[0]!.packet.packetId,
-          reason: reconciledReason,
-        });
-      } else {
-        expect(loaded.record.failure).toBeUndefined();
-      }
+      expect(loaded.record.failure).toBeUndefined();
+      expect(loaded.record.session.turnCount).toBe(reconciledDisposition === "rejected" ? 0 : 1);
     },
   );
 
   test.each(["jobId", "channelId"] as const)(
     "rejects an outbox packet with a foreign %s before reconciliation",
     async (field) => {
-      const base = createInMemoryDurableRfqLifecycleStore<string>();
+      const base = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
       let tamper = false;
       const store = {
         async load(role: "buyer" | "seller", jobId: string) {
@@ -510,9 +478,6 @@ describe("durable two-agent RFQ lifecycle", () => {
             packet.jobId = "01J8ME0SXKQ4T9V2RC5HJ6WX7F";
           } else {
             packet.channelId = "foreign-private-channel";
-            if (packet.kind === "turn") {
-              packet.message.channelId = packet.channelId;
-            }
           }
           const { packetId: _packetId, ...unsigned } = packet;
           packet.packetId = rfqLifecyclePacketId(unsigned);
@@ -531,9 +496,7 @@ describe("durable two-agent RFQ lifecycle", () => {
           },
           reconcile,
         },
-        reserveChannelId: durableReservation(),
-        signChannelMessage: channelSigner(buyerKeys.privateKey),
-        verifyChannelMessage: verifyChannel,
+        signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
         agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
         verifyAgreementContribution: verifyAgreement,
         nowMs: () => NOW,
@@ -541,7 +504,7 @@ describe("durable two-agent RFQ lifecycle", () => {
       await client.open(openInput());
       await client.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       });
       tamper = true;
 
@@ -555,26 +518,25 @@ describe("durable two-agent RFQ lifecycle", () => {
 
   test("uses its trusted clock to persist timeout without signing or publishing a late turn", async () => {
     let now = NOW;
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const { buyerClient, sellerClient } = clients(
       network.transport,
-      durableReservation(),
       () => now,
     );
     await buyerClient.open(openInput());
     await sellerClient.open(openInput());
     await buyerClient.sendOffer(JOB_ID, {
       rfqProposalVersion: "1",
-      price: { amount: "9", currency: "USDC" },
+      price: { amount: "9", currency: "DEM" },
     });
     await deliver(network, SELLER, sellerClient);
-    now = NOW + 10_001;
+    now = NOW + 900_001;
     await expect(
       sellerClient.respond(JOB_ID, () => ({
         action: "counter",
         proposal: {
           rfqProposalVersion: "1",
-          price: { amount: "9.5", currency: "USDC" },
+          price: { amount: "9.5", currency: "DEM" },
         },
       })),
     ).resolves.toMatchObject({ status: "rejected" });
@@ -588,9 +550,9 @@ describe("durable two-agent RFQ lifecycle", () => {
     expect(status.record.failure).toMatchObject({ class: "timeout" });
   });
 
-  test("persists permanent transport rejection as a terminal channel failure", async () => {
-    const sign = vi.fn(channelSigner(buyerKeys.privateKey));
-    const transport: DurableRfqLifecycleTransport<string> = {
+  test("clears a message that the transport refuses and lets the talk go on", async () => {
+    const sign = vi.fn(channelSigner(BUYER, buyerKeys.privateKey));
+    const transport: DurableRfqLifecycleTransport<NegotiationSignature> = {
       async publish() {
         return { disposition: "rejected", reason: "member transport refused packet" };
       },
@@ -600,11 +562,9 @@ describe("durable two-agent RFQ lifecycle", () => {
     };
     const client = createDurableRfqLifecycleClient({
       role: "buyer",
-      store: createInMemoryDurableRfqLifecycleStore<string>(),
+      store: createInMemoryDurableRfqLifecycleStore<NegotiationSignature>(),
       transport,
-      reserveChannelId: durableReservation(),
       signChannelMessage: sign,
-      verifyChannelMessage: verifyChannel,
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,
@@ -613,39 +573,37 @@ describe("durable two-agent RFQ lifecycle", () => {
     await expect(
       client.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       }),
     ).resolves.toMatchObject({ status: "rejected" });
     await expect(client.resumeOutbox(JOB_ID)).resolves.toMatchObject({
+      status: "ready",
+    });
+    await expect(client.sendAbort(JOB_ID, "other")).resolves.toMatchObject({
       status: "rejected",
     });
-    await expect(client.sendAbort(JOB_ID, "retry anyway")).resolves.toMatchObject({
-      status: "rejected",
-    });
-    expect(sign).toHaveBeenCalledTimes(1);
+    expect(sign).toHaveBeenCalledTimes(2);
     const status = await client.getStatus(JOB_ID);
     expect(status.status).toBe("ok");
     if (status.status !== "ok") return;
-    expect(status.record.failure).toMatchObject({
-      class: "transport",
-      reason: "member transport refused packet",
-    });
-    expect(status.record.outbox[0]).toMatchObject({ state: "rejected" });
+    expect(status.record.failure).toBeUndefined();
+    expect(status.record.session).toMatchObject({ status: "open", turnCount: 0 });
+    expect(status.record.outbox).toMatchObject([{ state: "rejected" }, { state: "rejected" }]);
   });
 
   test("rejects a cryptographically valid agreement plan that changes accepted terms", async () => {
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const { buyerClient, sellerClient } = clients(network.transport);
     await buyerClient.open(openInput());
     await sellerClient.open(openInput());
     await buyerClient.sendOffer(JOB_ID, {
       rfqProposalVersion: "1",
-      price: { amount: "9", currency: "USDC" },
+      price: { amount: "9", currency: "DEM" },
     });
     await deliver(network, SELLER, sellerClient);
     await sellerClient.sendAccept(JOB_ID);
     await deliver(network, BUYER, buyerClient);
-    await buyerClient.startAgreement(JOB_ID);
+    await buyerClient.startAgreement(JOB_ID, await approval(buyerClient));
     const original = network.take(SELLER);
     if (original?.kind !== "agreement-proposal") {
       throw new Error("expected agreement proposal");
@@ -680,7 +638,7 @@ describe("durable two-agent RFQ lifecycle", () => {
   });
 
   test("owns a proposal before the first asynchronous store read", async () => {
-    const base = createInMemoryDurableRfqLifecycleStore<string>();
+    const base = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
     let pauseLoads = false;
     let releaseLoad!: () => void;
     const loadGate = new Promise<void>((resolve) => {
@@ -694,14 +652,12 @@ describe("durable two-agent RFQ lifecycle", () => {
       create: base.create.bind(base),
       compareAndSwap: base.compareAndSwap.bind(base),
     };
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const client = createDurableRfqLifecycleClient({
       role: "buyer",
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
-      signChannelMessage: channelSigner(buyerKeys.privateKey),
-      verifyChannelMessage: verifyChannel,
+      signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,
@@ -710,7 +666,7 @@ describe("durable two-agent RFQ lifecycle", () => {
     pauseLoads = true;
     const proposal = {
       rfqProposalVersion: "1" as const,
-      price: { amount: "9", currency: "USDC" },
+      price: { amount: "9", currency: "DEM" },
     };
     const pending = client.sendOffer(JOB_ID, proposal);
     proposal.price.amount = "50";
@@ -724,7 +680,7 @@ describe("durable two-agent RFQ lifecycle", () => {
   });
 
   test("captures receiver-bound dependencies once at client construction", async () => {
-    const baseStore = createInMemoryDurableRfqLifecycleStore<string>();
+    const baseStore = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
     const store = {
       backing: baseStore,
       load(role: "buyer" | "seller", jobId: string) {
@@ -742,14 +698,12 @@ describe("durable two-agent RFQ lifecycle", () => {
         return this.backing.compareAndSwap(role, jobId, revision, record);
       },
     };
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const options = {
       role: "buyer" as const,
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
-      signChannelMessage: channelSigner(buyerKeys.privateKey),
-      verifyChannelMessage: verifyChannel,
+      signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,
@@ -772,14 +726,14 @@ describe("durable two-agent RFQ lifecycle", () => {
     await expect(
       client.sendOffer(JOB_ID, {
         rfqProposalVersion: "1",
-        price: { amount: "9", currency: "USDC" },
+        price: { amount: "9", currency: "DEM" },
       }),
     ).resolves.toMatchObject({ status: "ready" });
     expect(network.pending(SELLER)).toBe(1);
   });
 
   test("rejects malformed store success and distinct reopen authority", async () => {
-    const base = createInMemoryDurableRfqLifecycleStore<string>();
+    const base = createInMemoryDurableRfqLifecycleStore<NegotiationSignature>();
     let malformedLoad = false;
     const store = {
       load(role: "buyer" | "seller", jobId: string) {
@@ -790,14 +744,12 @@ describe("durable two-agent RFQ lifecycle", () => {
       create: base.create.bind(base),
       compareAndSwap: base.compareAndSwap.bind(base),
     };
-    const network = createInMemoryRfqLifecycleNetwork<string>();
+    const network = createInMemoryRfqLifecycleNetwork<NegotiationSignature>();
     const client = createDurableRfqLifecycleClient({
       role: "buyer",
       store,
       transport: network.transport,
-      reserveChannelId: durableReservation(),
-      signChannelMessage: channelSigner(buyerKeys.privateKey),
-      verifyChannelMessage: verifyChannel,
+      signChannelMessage: channelSigner(BUYER, buyerKeys.privateKey),
       agreementSigner: agreementSigner(BUYER, buyerKeys.privateKey),
       verifyAgreementContribution: verifyAgreement,
       nowMs: () => NOW,

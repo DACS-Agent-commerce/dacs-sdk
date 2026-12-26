@@ -806,14 +806,17 @@ test('a presentation nonce the seller did not issue, issued for another job or b
   const request = await w.proposalFor(w.vetted), admits = () => w.admission.calls.filter(([call]) => call === 'admit').length;
   const NOT_ADMITTED = { code: 'session_not_admitted', status: 409 };
   let presented = 0;
-  const bundle = async (jobId, buyer) => presentWith(w.buyerKey, w.now - 1 - presented++, w.ledgerFor(durableDirectory, () => clock).store.challenges.issue({ jobId, buyer }, FIRST_ADMISSION_SCOPE).sessionNonce);
+  const bundle = async (jobId, buyer, directory = durableDirectory) => presentWith(w.buyerKey, w.now - 1 - presented++, w.ledgerFor(directory, () => clock).store.challenges.issue({ jobId, buyer }, FIRST_ADMISSION_SCOPE).sessionNonce);
   const attempt = (on, presentation) => refused(() => on.receiveProposal({ ...request, buyerIdentityBundle: presentation }));
   // The first attempt on a job closes it to new challenges, so the other challenges are issued before any attempt.
   const otherJob = await bundle(core.generateCanonicalJobId(), w.buyerKey.claim);
-  const otherBuyer = await bundle(w.jobId, key().claim);
+  // The job's own challenge is open at this seller, so the one for another buyer is issued and answered at a seller that has none.
+  const elsewhere = w.dir({ empty: true }), otherSeller = await open(elsewhere, () => clock);
+  t.after(() => otherSeller.close());
+  const otherBuyer = await bundle(w.jobId, key().claim, elsewhere);
   assert.deepEqual(await attempt(agent, identityFor(w.buyerKey, w.now - 1 - presented++)), { code: 'context_admission_closed', status: 409 }, 'a nonce the seller never issued names no accepted presentation');
   assert.deepEqual(await attempt(agent, otherJob), NOT_ADMITTED, 'a challenge issued for another job');
-  assert.deepEqual(await attempt(agent, otherBuyer), NOT_ADMITTED, 'a challenge issued to another buyer');
+  assert.deepEqual(await attempt(otherSeller, otherBuyer), NOT_ADMITTED, 'a challenge issued to another buyer');
   // An expired challenge, on its own fork of the issued one, also after a restart.
   const lateAt = w.now + SESSION_CHALLENGE_LIFETIME_MS, lateDirectory = w.dir();
   let late = await open(lateDirectory, () => lateAt);
@@ -1265,7 +1268,7 @@ test('an admitted unsigned proposal resumes after challenge expiry, including ac
  const done = await agent.receiveProposal(request);
  assert.equal(done.disposition, 'complete');
  assert.deepEqual((await agent.receiveProposal(request)).contribution, done.contribution);
- const other = await world(t), lateDirectory = other.dir(), late = await other.agent(complete(other, { durableDirectory: lateDirectory, now: () => clock }));
+ const other = await world(t), lateDirectory = other.dir({ empty: true }), late = await other.agent(complete(other, { durableDirectory: lateDirectory, now: () => clock }));
  t.after(() => late.close());
  const expired = presentWith(other.buyerKey, other.now, other.ledgerFor(lateDirectory, () => clock).store.challenges.issue({ jobId: other.jobId, buyer: other.buyerKey.claim }, FIRST_ADMISSION_SCOPE).sessionNonce);
  clock += SESSION_CHALLENGE_LIFETIME_MS;

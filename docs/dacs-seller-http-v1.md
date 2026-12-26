@@ -106,8 +106,8 @@ answered as readback, under an expired delegation or otherwise
   signed like any answer (`signWireResponse`) and checked with
   `verifyWireResponse`. A refusal is `{"error":"<code>","message":"…"}`.
 - Lifetime: a seller host gives every challenge one lifetime, 600,000 ms
-  (10 minutes). A challenge used at or after its `expiresAt` is refused with
-  `context_challenge_expired` (409).
+  (10 minutes). A challenge used at or after its `expiresAt`, or after a newer
+  challenge replaced it, is refused with `context_challenge_expired` (409).
 - Issuing and consuming nonces is the seller host's ledger. The wire signs and
   authenticates the envelope; it does not compare the scope with the Listing.
 - Hosts admit challenge and context requests through
@@ -1110,8 +1110,8 @@ against callers, including a record, connection, payload, request, delegation
 or options object whose answers change between reads, at binding, signing and
 verifying alike. It is not a boundary against other code in the process: only
 those set and list lookups are captured at load, so code that patches other
-runtime methods after the SDK loads (for example `node:crypto` hashing, which
-digests the identity record), replaces SDK modules through the loader or
+runtime methods after the SDK loads (for example `TextEncoder`, which the hash
+of the identity record uses), replaces SDK modules through the loader or
 patches the runtime before the SDK loads can open the gate, and could equally
 call a signer directly.
 

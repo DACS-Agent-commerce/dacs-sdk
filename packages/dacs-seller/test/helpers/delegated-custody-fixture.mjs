@@ -11,7 +11,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, openWireEnvelope, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { openDelegatedCustody } from '../../src/dacs/seller-delegated-keys.mjs';
 import { acquireSellerStateLock } from '../../src/devnet-demo/seller-state-lock.mjs';
-import { KIT_TP1_VET_MODE } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { createSellerTransportStore } from './bound-transport-store.mjs';
 import { commitmentFixture, paymentEvidenceFor, withoutPaymentEvidence } from './commitment-fixture.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';

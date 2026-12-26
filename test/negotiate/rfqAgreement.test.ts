@@ -2,7 +2,6 @@ import { describe, expect, test } from "vitest";
 
 import {
   ARTIFACT_SEPARATORS,
-  advanceRfqSession,
   commitRfqAgreement,
   contentHash,
   deriveRfqAgreement,
@@ -120,7 +119,7 @@ function listing(
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: commitment },
       { kind: "pay-x402", parameters: { rail: rail.railId } },
@@ -162,58 +161,38 @@ async function acceptedSession(
       verifiedListing: verified(value),
       buyer: parties.buyer,
       seller: parties.seller,
-      channelId: "l2ps-rfq-channel-01",
+      buyerNonce: "1".repeat(64),
+      sellerNonce: "2".repeat(64),
       startedAt: NOW,
     },
     () => "pass",
   );
   if (opened.decision !== "pass") throw new Error(opened.reason);
-  const offer = {
-    channelId: opened.state.channelId,
-    sequence: 1,
-    sender: parties.buyer.identityBundle.presentedBy,
-    sentAt: NOW + 1,
-    type: "offer" as const,
-    body: {
-      rfqBodyVersion: "1" as const,
-      proposal: {
-        rfqProposalVersion: "1" as const,
-        price: {
-          amount,
-          currency:
-            value.pricing.kind === "metered"
-              ? value.pricing.unitPrice.currency
-              : "USDC",
-        },
-        ...(meteredQuantity === undefined ? {} : { meteredQuantity }),
-      },
-    },
-    signature: "adapter-signature",
+  const price = {
+    amount,
+    currency:
+      value.pricing.kind === "metered"
+        ? value.pricing.unitPrice.currency
+        : "USDC",
   };
-  const offered = await advanceRfqSession(
-    opened.state as RfqSessionState,
-    offer,
-    NOW + 1,
-    () => "pass",
-  );
-  if (offered.decision !== "pass") throw new Error(offered.reason);
-  const accepted = await advanceRfqSession(
-    offered.state as RfqSessionState,
-    {
-      channelId: offered.state.channelId,
-      sequence: 2,
-      sender: parties.seller.identityBundle.presentedBy,
-      sentAt: NOW + 2,
-      type: "accept",
-      body: { rfqBodyVersion: "1", acceptedSequence: 1 },
-      refs: { repliesTo: 1 },
-      signature: "adapter-signature",
+  const messageHash = "e".repeat(64);
+  return {
+    ...(opened.state as RfqSessionState),
+    status: "accepted",
+    turnCount: 2,
+    lastSequence: 2,
+    lastMessageHash: messageHash,
+    awaitingSince: NOW + 2,
+    expectedSender: parties.seller.identityBundle.presentedBy,
+    standingProposal: {
+      rfqProposalVersion: "1",
+      price,
+      ...(meteredQuantity === undefined ? {} : { meteredQuantity }),
+      sequence: 1,
+      proposer: parties.buyer.identityBundle.presentedBy,
     },
-    NOW + 2,
-    () => "pass",
-  );
-  if (accepted.decision !== "pass") throw new Error(accepted.reason);
-  return accepted.state as RfqSessionState;
+    agreed: { ...price, sequence: 2, messageHash },
+  };
 }
 
 function agreementInput(
@@ -341,7 +320,7 @@ describe("RFQ Agreement finalization (DACS-3 §8.4.2/§8.5)", () => {
       jobId: JOB_ID,
       derivedFromPattern: "rfq",
       derivedFromChannel: {
-        subnet: "l2ps-rfq-channel-01",
+        subnet: session.channelId,
         lastMessageHash: session.lastMessageHash,
       },
       terms: {

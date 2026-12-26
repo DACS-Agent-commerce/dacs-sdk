@@ -2,7 +2,7 @@
 // directory and party Vet store, with the parent's anchor answering every Vet record call, pauses the named final await, tells the parent
 // when a call is held there and when the wallet makes a Vet component signature, and waits until the parent kills it.
 import { once } from 'node:events';
-import { KIT_TP1_VET_MODE } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { composedVetHost, pauseGate } from './composed-vet-host.mjs';
 import { seller } from './protocol-fixture.mjs';
 

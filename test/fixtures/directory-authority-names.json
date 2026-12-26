@@ -1,0 +1,1471 @@
+{
+  "cases": [
+    {
+      "title": "the name trustedNode",
+      "members": {
+        "trustedNode": "TEST"
+      },
+      "found": "trustedNode"
+    },
+    {
+      "title": "the name trustedBlock",
+      "members": {
+        "trustedBlock": "TEST"
+      },
+      "found": "trustedBlock"
+    },
+    {
+      "title": "the name trustRoot",
+      "members": {
+        "trustRoot": "TEST"
+      },
+      "found": "trustRoot"
+    },
+    {
+      "title": "the name trustRoots",
+      "members": {
+        "trustRoots": "TEST"
+      },
+      "found": "trustRoots"
+    },
+    {
+      "title": "the name trustSource",
+      "members": {
+        "trustSource": "TEST"
+      },
+      "found": "trustSource"
+    },
+    {
+      "title": "another case",
+      "members": {
+        "TRUSTSOURCE": "TEST"
+      },
+      "found": "TRUSTSOURCE"
+    },
+    {
+      "title": "with hyphens",
+      "members": {
+        "trust-root": "TEST"
+      },
+      "found": "trust-root"
+    },
+    {
+      "title": "with an underscore",
+      "members": {
+        "trusted_node": "TEST"
+      },
+      "found": "trusted_node"
+    },
+    {
+      "title": "with two separators",
+      "members": {
+        "trusted-_block": "TEST"
+      },
+      "found": "trusted-_block"
+    },
+    {
+      "title": "with the value null",
+      "members": {
+        "trustSource": null
+      },
+      "found": "trustSource"
+    },
+    {
+      "title": "one level down, after other members",
+      "members": {
+        "details": {
+          "label": "TEST",
+          "trustSource": "TEST"
+        }
+      },
+      "found": "trustSource"
+    },
+    {
+      "title": "beside a member with members of its own",
+      "members": {
+        "details": {
+          "first": {
+            "trustRoot": "TEST"
+          },
+          "second": {
+            "label": "TEST"
+          }
+        }
+      },
+      "found": "trustRoot"
+    },
+    {
+      "title": "in an object inside two arrays",
+      "members": {
+        "details": [
+          [
+            {
+              "trustedNode": false
+            }
+          ]
+        ]
+      },
+      "found": "trustedNode"
+    },
+    {
+      "title": "with 64 separators",
+      "members": {
+        "trustRoot________________________________________________________________": "TEST"
+      },
+      "found": "trustRoot________________________________________________________________"
+    },
+    {
+      "title": "an object under a listed name",
+      "members": {
+        "trustRoot": {
+          "key": "TEST"
+        }
+      },
+      "found": "trustRoot"
+    },
+    {
+      "title": "an array under a listed name",
+      "members": {
+        "trustRoots": [
+          "TEST"
+        ]
+      },
+      "found": "trustRoots"
+    },
+    {
+      "title": "a number under a listed name",
+      "members": {
+        "trustedBlock": 1
+      },
+      "found": "trustedBlock"
+    },
+    {
+      "title": "120 levels down",
+      "members": {
+        "details": {
+          "level": {
+            "level": {
+              "level": {
+                "level": {
+                  "level": {
+                    "level": {
+                      "level": {
+                        "level": {
+                          "level": {
+                            "level": {
+                              "level": {
+                                "level": {
+                                  "level": {
+                                    "level": {
+                                      "level": {
+                                        "level": {
+                                          "level": {
+                                            "level": {
+                                              "level": {
+                                                "level": {
+                                                  "level": {
+                                                    "level": {
+                                                      "level": {
+                                                        "level": {
+                                                          "level": {
+                                                            "level": {
+                                                              "level": {
+                                                                "level": {
+                                                                  "level": {
+                                                                    "level": {
+                                                                      "level": {
+                                                                        "level": {
+                                                                          "level": {
+                                                                            "level": {
+                                                                              "level": {
+                                                                                "level": {
+                                                                                  "level": {
+                                                                                    "level": {
+                                                                                      "level": {
+                                                                                        "level": {
+                                                                                          "level": {
+                                                                                            "level": {
+                                                                                              "level": {
+                                                                                                "level": {
+                                                                                                  "level": {
+                                                                                                    "level": {
+                                                                                                      "level": {
+                                                                                                        "level": {
+                                                                                                          "level": {
+                                                                                                            "level": {
+                                                                                                              "level": {
+                                                                                                                "level": {
+                                                                                                                  "level": {
+                                                                                                                    "level": {
+                                                                                                                      "level": {
+                                                                                                                        "level": {
+                                                                                                                          "level": {
+                                                                                                                            "level": {
+                                                                                                                              "level": {
+                                                                                                                                "level": {
+                                                                                                                                  "level": {
+                                                                                                                                    "level": {
+                                                                                                                                      "level": {
+                                                                                                                                        "level": {
+                                                                                                                                          "level": {
+                                                                                                                                            "level": {
+                                                                                                                                              "level": {
+                                                                                                                                                "level": {
+                                                                                                                                                  "level": {
+                                                                                                                                                    "level": {
+                                                                                                                                                      "level": {
+                                                                                                                                                        "level": {
+                                                                                                                                                          "level": {
+                                                                                                                                                            "level": {
+                                                                                                                                                              "level": {
+                                                                                                                                                                "level": {
+                                                                                                                                                                  "level": {
+                                                                                                                                                                    "level": {
+                                                                                                                                                                      "level": {
+                                                                                                                                                                        "level": {
+                                                                                                                                                                          "level": {
+                                                                                                                                                                            "level": {
+                                                                                                                                                                              "level": {
+                                                                                                                                                                                "level": {
+                                                                                                                                                                                  "level": {
+                                                                                                                                                                                    "level": {
+                                                                                                                                                                                      "level": {
+                                                                                                                                                                                        "level": {
+                                                                                                                                                                                          "level": {
+                                                                                                                                                                                            "level": {
+                                                                                                                                                                                              "level": {
+                                                                                                                                                                                                "level": {
+                                                                                                                                                                                                  "level": {
+                                                                                                                                                                                                    "level": {
+                                                                                                                                                                                                      "level": {
+                                                                                                                                                                                                        "level": {
+                                                                                                                                                                                                          "level": {
+                                                                                                                                                                                                            "level": {
+                                                                                                                                                                                                              "level": {
+                                                                                                                                                                                                                "level": {
+                                                                                                                                                                                                                  "level": {
+                                                                                                                                                                                                                    "level": {
+                                                                                                                                                                                                                      "level": {
+                                                                                                                                                                                                                        "level": {
+                                                                                                                                                                                                                          "level": {
+                                                                                                                                                                                                                            "level": {
+                                                                                                                                                                                                                              "level": {
+                                                                                                                                                                                                                                "level": {
+                                                                                                                                                                                                                                  "level": {
+                                                                                                                                                                                                                                    "level": {
+                                                                                                                                                                                                                                      "level": {
+                                                                                                                                                                                                                                        "level": {
+                                                                                                                                                                                                                                          "level": {
+                                                                                                                                                                                                                                            "level": {
+                                                                                                                                                                                                                                              "level": {
+                                                                                                                                                                                                                                                "level": {
+                                                                                                                                                                                                                                                  "level": {
+                                                                                                                                                                                                                                                    "level": {
+                                                                                                                                                                                                                                                      "level": {
+                                                                                                                                                                                                                                                        "level": {
+                                                                                                                                                                                                                                                          "trustRoot": "TEST"
+                                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                                      }
+                                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                                  }
+                                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                                              }
+                                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                                          }
+                                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                                      }
+                                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                                  }
+                                                                                                                                                                                                                                }
+                                                                                                                                                                                                                              }
+                                                                                                                                                                                                                            }
+                                                                                                                                                                                                                          }
+                                                                                                                                                                                                                        }
+                                                                                                                                                                                                                      }
+                                                                                                                                                                                                                    }
+                                                                                                                                                                                                                  }
+                                                                                                                                                                                                                }
+                                                                                                                                                                                                              }
+                                                                                                                                                                                                            }
+                                                                                                                                                                                                          }
+                                                                                                                                                                                                        }
+                                                                                                                                                                                                      }
+                                                                                                                                                                                                    }
+                                                                                                                                                                                                  }
+                                                                                                                                                                                                }
+                                                                                                                                                                                              }
+                                                                                                                                                                                            }
+                                                                                                                                                                                          }
+                                                                                                                                                                                        }
+                                                                                                                                                                                      }
+                                                                                                                                                                                    }
+                                                                                                                                                                                  }
+                                                                                                                                                                                }
+                                                                                                                                                                              }
+                                                                                                                                                                            }
+                                                                                                                                                                          }
+                                                                                                                                                                        }
+                                                                                                                                                                      }
+                                                                                                                                                                    }
+                                                                                                                                                                  }
+                                                                                                                                                                }
+                                                                                                                                                              }
+                                                                                                                                                            }
+                                                                                                                                                          }
+                                                                                                                                                        }
+                                                                                                                                                      }
+                                                                                                                                                    }
+                                                                                                                                                  }
+                                                                                                                                                }
+                                                                                                                                              }
+                                                                                                                                            }
+                                                                                                                                          }
+                                                                                                                                        }
+                                                                                                                                      }
+                                                                                                                                    }
+                                                                                                                                  }
+                                                                                                                                }
+                                                                                                                              }
+                                                                                                                            }
+                                                                                                                          }
+                                                                                                                        }
+                                                                                                                      }
+                                                                                                                    }
+                                                                                                                  }
+                                                                                                                }
+                                                                                                              }
+                                                                                                            }
+                                                                                                          }
+                                                                                                        }
+                                                                                                      }
+                                                                                                    }
+                                                                                                  }
+                                                                                                }
+                                                                                              }
+                                                                                            }
+                                                                                          }
+                                                                                        }
+                                                                                      }
+                                                                                    }
+                                                                                  }
+                                                                                }
+                                                                              }
+                                                                            }
+                                                                          }
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "found": "trustRoot"
+    },
+    {
+      "title": "after 1,000 other members",
+      "members": {
+        "details": {
+          "m0": 1,
+          "m1": 1,
+          "m2": 1,
+          "m3": 1,
+          "m4": 1,
+          "m5": 1,
+          "m6": 1,
+          "m7": 1,
+          "m8": 1,
+          "m9": 1,
+          "m10": 1,
+          "m11": 1,
+          "m12": 1,
+          "m13": 1,
+          "m14": 1,
+          "m15": 1,
+          "m16": 1,
+          "m17": 1,
+          "m18": 1,
+          "m19": 1,
+          "m20": 1,
+          "m21": 1,
+          "m22": 1,
+          "m23": 1,
+          "m24": 1,
+          "m25": 1,
+          "m26": 1,
+          "m27": 1,
+          "m28": 1,
+          "m29": 1,
+          "m30": 1,
+          "m31": 1,
+          "m32": 1,
+          "m33": 1,
+          "m34": 1,
+          "m35": 1,
+          "m36": 1,
+          "m37": 1,
+          "m38": 1,
+          "m39": 1,
+          "m40": 1,
+          "m41": 1,
+          "m42": 1,
+          "m43": 1,
+          "m44": 1,
+          "m45": 1,
+          "m46": 1,
+          "m47": 1,
+          "m48": 1,
+          "m49": 1,
+          "m50": 1,
+          "m51": 1,
+          "m52": 1,
+          "m53": 1,
+          "m54": 1,
+          "m55": 1,
+          "m56": 1,
+          "m57": 1,
+          "m58": 1,
+          "m59": 1,
+          "m60": 1,
+          "m61": 1,
+          "m62": 1,
+          "m63": 1,
+          "m64": 1,
+          "m65": 1,
+          "m66": 1,
+          "m67": 1,
+          "m68": 1,
+          "m69": 1,
+          "m70": 1,
+          "m71": 1,
+          "m72": 1,
+          "m73": 1,
+          "m74": 1,
+          "m75": 1,
+          "m76": 1,
+          "m77": 1,
+          "m78": 1,
+          "m79": 1,
+          "m80": 1,
+          "m81": 1,
+          "m82": 1,
+          "m83": 1,
+          "m84": 1,
+          "m85": 1,
+          "m86": 1,
+          "m87": 1,
+          "m88": 1,
+          "m89": 1,
+          "m90": 1,
+          "m91": 1,
+          "m92": 1,
+          "m93": 1,
+          "m94": 1,
+          "m95": 1,
+          "m96": 1,
+          "m97": 1,
+          "m98": 1,
+          "m99": 1,
+          "m100": 1,
+          "m101": 1,
+          "m102": 1,
+          "m103": 1,
+          "m104": 1,
+          "m105": 1,
+          "m106": 1,
+          "m107": 1,
+          "m108": 1,
+          "m109": 1,
+          "m110": 1,
+          "m111": 1,
+          "m112": 1,
+          "m113": 1,
+          "m114": 1,
+          "m115": 1,
+          "m116": 1,
+          "m117": 1,
+          "m118": 1,
+          "m119": 1,
+          "m120": 1,
+          "m121": 1,
+          "m122": 1,
+          "m123": 1,
+          "m124": 1,
+          "m125": 1,
+          "m126": 1,
+          "m127": 1,
+          "m128": 1,
+          "m129": 1,
+          "m130": 1,
+          "m131": 1,
+          "m132": 1,
+          "m133": 1,
+          "m134": 1,
+          "m135": 1,
+          "m136": 1,
+          "m137": 1,
+          "m138": 1,
+          "m139": 1,
+          "m140": 1,
+          "m141": 1,
+          "m142": 1,
+          "m143": 1,
+          "m144": 1,
+          "m145": 1,
+          "m146": 1,
+          "m147": 1,
+          "m148": 1,
+          "m149": 1,
+          "m150": 1,
+          "m151": 1,
+          "m152": 1,
+          "m153": 1,
+          "m154": 1,
+          "m155": 1,
+          "m156": 1,
+          "m157": 1,
+          "m158": 1,
+          "m159": 1,
+          "m160": 1,
+          "m161": 1,
+          "m162": 1,
+          "m163": 1,
+          "m164": 1,
+          "m165": 1,
+          "m166": 1,
+          "m167": 1,
+          "m168": 1,
+          "m169": 1,
+          "m170": 1,
+          "m171": 1,
+          "m172": 1,
+          "m173": 1,
+          "m174": 1,
+          "m175": 1,
+          "m176": 1,
+          "m177": 1,
+          "m178": 1,
+          "m179": 1,
+          "m180": 1,
+          "m181": 1,
+          "m182": 1,
+          "m183": 1,
+          "m184": 1,
+          "m185": 1,
+          "m186": 1,
+          "m187": 1,
+          "m188": 1,
+          "m189": 1,
+          "m190": 1,
+          "m191": 1,
+          "m192": 1,
+          "m193": 1,
+          "m194": 1,
+          "m195": 1,
+          "m196": 1,
+          "m197": 1,
+          "m198": 1,
+          "m199": 1,
+          "m200": 1,
+          "m201": 1,
+          "m202": 1,
+          "m203": 1,
+          "m204": 1,
+          "m205": 1,
+          "m206": 1,
+          "m207": 1,
+          "m208": 1,
+          "m209": 1,
+          "m210": 1,
+          "m211": 1,
+          "m212": 1,
+          "m213": 1,
+          "m214": 1,
+          "m215": 1,
+          "m216": 1,
+          "m217": 1,
+          "m218": 1,
+          "m219": 1,
+          "m220": 1,
+          "m221": 1,
+          "m222": 1,
+          "m223": 1,
+          "m224": 1,
+          "m225": 1,
+          "m226": 1,
+          "m227": 1,
+          "m228": 1,
+          "m229": 1,
+          "m230": 1,
+          "m231": 1,
+          "m232": 1,
+          "m233": 1,
+          "m234": 1,
+          "m235": 1,
+          "m236": 1,
+          "m237": 1,
+          "m238": 1,
+          "m239": 1,
+          "m240": 1,
+          "m241": 1,
+          "m242": 1,
+          "m243": 1,
+          "m244": 1,
+          "m245": 1,
+          "m246": 1,
+          "m247": 1,
+          "m248": 1,
+          "m249": 1,
+          "m250": 1,
+          "m251": 1,
+          "m252": 1,
+          "m253": 1,
+          "m254": 1,
+          "m255": 1,
+          "m256": 1,
+          "m257": 1,
+          "m258": 1,
+          "m259": 1,
+          "m260": 1,
+          "m261": 1,
+          "m262": 1,
+          "m263": 1,
+          "m264": 1,
+          "m265": 1,
+          "m266": 1,
+          "m267": 1,
+          "m268": 1,
+          "m269": 1,
+          "m270": 1,
+          "m271": 1,
+          "m272": 1,
+          "m273": 1,
+          "m274": 1,
+          "m275": 1,
+          "m276": 1,
+          "m277": 1,
+          "m278": 1,
+          "m279": 1,
+          "m280": 1,
+          "m281": 1,
+          "m282": 1,
+          "m283": 1,
+          "m284": 1,
+          "m285": 1,
+          "m286": 1,
+          "m287": 1,
+          "m288": 1,
+          "m289": 1,
+          "m290": 1,
+          "m291": 1,
+          "m292": 1,
+          "m293": 1,
+          "m294": 1,
+          "m295": 1,
+          "m296": 1,
+          "m297": 1,
+          "m298": 1,
+          "m299": 1,
+          "m300": 1,
+          "m301": 1,
+          "m302": 1,
+          "m303": 1,
+          "m304": 1,
+          "m305": 1,
+          "m306": 1,
+          "m307": 1,
+          "m308": 1,
+          "m309": 1,
+          "m310": 1,
+          "m311": 1,
+          "m312": 1,
+          "m313": 1,
+          "m314": 1,
+          "m315": 1,
+          "m316": 1,
+          "m317": 1,
+          "m318": 1,
+          "m319": 1,
+          "m320": 1,
+          "m321": 1,
+          "m322": 1,
+          "m323": 1,
+          "m324": 1,
+          "m325": 1,
+          "m326": 1,
+          "m327": 1,
+          "m328": 1,
+          "m329": 1,
+          "m330": 1,
+          "m331": 1,
+          "m332": 1,
+          "m333": 1,
+          "m334": 1,
+          "m335": 1,
+          "m336": 1,
+          "m337": 1,
+          "m338": 1,
+          "m339": 1,
+          "m340": 1,
+          "m341": 1,
+          "m342": 1,
+          "m343": 1,
+          "m344": 1,
+          "m345": 1,
+          "m346": 1,
+          "m347": 1,
+          "m348": 1,
+          "m349": 1,
+          "m350": 1,
+          "m351": 1,
+          "m352": 1,
+          "m353": 1,
+          "m354": 1,
+          "m355": 1,
+          "m356": 1,
+          "m357": 1,
+          "m358": 1,
+          "m359": 1,
+          "m360": 1,
+          "m361": 1,
+          "m362": 1,
+          "m363": 1,
+          "m364": 1,
+          "m365": 1,
+          "m366": 1,
+          "m367": 1,
+          "m368": 1,
+          "m369": 1,
+          "m370": 1,
+          "m371": 1,
+          "m372": 1,
+          "m373": 1,
+          "m374": 1,
+          "m375": 1,
+          "m376": 1,
+          "m377": 1,
+          "m378": 1,
+          "m379": 1,
+          "m380": 1,
+          "m381": 1,
+          "m382": 1,
+          "m383": 1,
+          "m384": 1,
+          "m385": 1,
+          "m386": 1,
+          "m387": 1,
+          "m388": 1,
+          "m389": 1,
+          "m390": 1,
+          "m391": 1,
+          "m392": 1,
+          "m393": 1,
+          "m394": 1,
+          "m395": 1,
+          "m396": 1,
+          "m397": 1,
+          "m398": 1,
+          "m399": 1,
+          "m400": 1,
+          "m401": 1,
+          "m402": 1,
+          "m403": 1,
+          "m404": 1,
+          "m405": 1,
+          "m406": 1,
+          "m407": 1,
+          "m408": 1,
+          "m409": 1,
+          "m410": 1,
+          "m411": 1,
+          "m412": 1,
+          "m413": 1,
+          "m414": 1,
+          "m415": 1,
+          "m416": 1,
+          "m417": 1,
+          "m418": 1,
+          "m419": 1,
+          "m420": 1,
+          "m421": 1,
+          "m422": 1,
+          "m423": 1,
+          "m424": 1,
+          "m425": 1,
+          "m426": 1,
+          "m427": 1,
+          "m428": 1,
+          "m429": 1,
+          "m430": 1,
+          "m431": 1,
+          "m432": 1,
+          "m433": 1,
+          "m434": 1,
+          "m435": 1,
+          "m436": 1,
+          "m437": 1,
+          "m438": 1,
+          "m439": 1,
+          "m440": 1,
+          "m441": 1,
+          "m442": 1,
+          "m443": 1,
+          "m444": 1,
+          "m445": 1,
+          "m446": 1,
+          "m447": 1,
+          "m448": 1,
+          "m449": 1,
+          "m450": 1,
+          "m451": 1,
+          "m452": 1,
+          "m453": 1,
+          "m454": 1,
+          "m455": 1,
+          "m456": 1,
+          "m457": 1,
+          "m458": 1,
+          "m459": 1,
+          "m460": 1,
+          "m461": 1,
+          "m462": 1,
+          "m463": 1,
+          "m464": 1,
+          "m465": 1,
+          "m466": 1,
+          "m467": 1,
+          "m468": 1,
+          "m469": 1,
+          "m470": 1,
+          "m471": 1,
+          "m472": 1,
+          "m473": 1,
+          "m474": 1,
+          "m475": 1,
+          "m476": 1,
+          "m477": 1,
+          "m478": 1,
+          "m479": 1,
+          "m480": 1,
+          "m481": 1,
+          "m482": 1,
+          "m483": 1,
+          "m484": 1,
+          "m485": 1,
+          "m486": 1,
+          "m487": 1,
+          "m488": 1,
+          "m489": 1,
+          "m490": 1,
+          "m491": 1,
+          "m492": 1,
+          "m493": 1,
+          "m494": 1,
+          "m495": 1,
+          "m496": 1,
+          "m497": 1,
+          "m498": 1,
+          "m499": 1,
+          "m500": 1,
+          "m501": 1,
+          "m502": 1,
+          "m503": 1,
+          "m504": 1,
+          "m505": 1,
+          "m506": 1,
+          "m507": 1,
+          "m508": 1,
+          "m509": 1,
+          "m510": 1,
+          "m511": 1,
+          "m512": 1,
+          "m513": 1,
+          "m514": 1,
+          "m515": 1,
+          "m516": 1,
+          "m517": 1,
+          "m518": 1,
+          "m519": 1,
+          "m520": 1,
+          "m521": 1,
+          "m522": 1,
+          "m523": 1,
+          "m524": 1,
+          "m525": 1,
+          "m526": 1,
+          "m527": 1,
+          "m528": 1,
+          "m529": 1,
+          "m530": 1,
+          "m531": 1,
+          "m532": 1,
+          "m533": 1,
+          "m534": 1,
+          "m535": 1,
+          "m536": 1,
+          "m537": 1,
+          "m538": 1,
+          "m539": 1,
+          "m540": 1,
+          "m541": 1,
+          "m542": 1,
+          "m543": 1,
+          "m544": 1,
+          "m545": 1,
+          "m546": 1,
+          "m547": 1,
+          "m548": 1,
+          "m549": 1,
+          "m550": 1,
+          "m551": 1,
+          "m552": 1,
+          "m553": 1,
+          "m554": 1,
+          "m555": 1,
+          "m556": 1,
+          "m557": 1,
+          "m558": 1,
+          "m559": 1,
+          "m560": 1,
+          "m561": 1,
+          "m562": 1,
+          "m563": 1,
+          "m564": 1,
+          "m565": 1,
+          "m566": 1,
+          "m567": 1,
+          "m568": 1,
+          "m569": 1,
+          "m570": 1,
+          "m571": 1,
+          "m572": 1,
+          "m573": 1,
+          "m574": 1,
+          "m575": 1,
+          "m576": 1,
+          "m577": 1,
+          "m578": 1,
+          "m579": 1,
+          "m580": 1,
+          "m581": 1,
+          "m582": 1,
+          "m583": 1,
+          "m584": 1,
+          "m585": 1,
+          "m586": 1,
+          "m587": 1,
+          "m588": 1,
+          "m589": 1,
+          "m590": 1,
+          "m591": 1,
+          "m592": 1,
+          "m593": 1,
+          "m594": 1,
+          "m595": 1,
+          "m596": 1,
+          "m597": 1,
+          "m598": 1,
+          "m599": 1,
+          "m600": 1,
+          "m601": 1,
+          "m602": 1,
+          "m603": 1,
+          "m604": 1,
+          "m605": 1,
+          "m606": 1,
+          "m607": 1,
+          "m608": 1,
+          "m609": 1,
+          "m610": 1,
+          "m611": 1,
+          "m612": 1,
+          "m613": 1,
+          "m614": 1,
+          "m615": 1,
+          "m616": 1,
+          "m617": 1,
+          "m618": 1,
+          "m619": 1,
+          "m620": 1,
+          "m621": 1,
+          "m622": 1,
+          "m623": 1,
+          "m624": 1,
+          "m625": 1,
+          "m626": 1,
+          "m627": 1,
+          "m628": 1,
+          "m629": 1,
+          "m630": 1,
+          "m631": 1,
+          "m632": 1,
+          "m633": 1,
+          "m634": 1,
+          "m635": 1,
+          "m636": 1,
+          "m637": 1,
+          "m638": 1,
+          "m639": 1,
+          "m640": 1,
+          "m641": 1,
+          "m642": 1,
+          "m643": 1,
+          "m644": 1,
+          "m645": 1,
+          "m646": 1,
+          "m647": 1,
+          "m648": 1,
+          "m649": 1,
+          "m650": 1,
+          "m651": 1,
+          "m652": 1,
+          "m653": 1,
+          "m654": 1,
+          "m655": 1,
+          "m656": 1,
+          "m657": 1,
+          "m658": 1,
+          "m659": 1,
+          "m660": 1,
+          "m661": 1,
+          "m662": 1,
+          "m663": 1,
+          "m664": 1,
+          "m665": 1,
+          "m666": 1,
+          "m667": 1,
+          "m668": 1,
+          "m669": 1,
+          "m670": 1,
+          "m671": 1,
+          "m672": 1,
+          "m673": 1,
+          "m674": 1,
+          "m675": 1,
+          "m676": 1,
+          "m677": 1,
+          "m678": 1,
+          "m679": 1,
+          "m680": 1,
+          "m681": 1,
+          "m682": 1,
+          "m683": 1,
+          "m684": 1,
+          "m685": 1,
+          "m686": 1,
+          "m687": 1,
+          "m688": 1,
+          "m689": 1,
+          "m690": 1,
+          "m691": 1,
+          "m692": 1,
+          "m693": 1,
+          "m694": 1,
+          "m695": 1,
+          "m696": 1,
+          "m697": 1,
+          "m698": 1,
+          "m699": 1,
+          "m700": 1,
+          "m701": 1,
+          "m702": 1,
+          "m703": 1,
+          "m704": 1,
+          "m705": 1,
+          "m706": 1,
+          "m707": 1,
+          "m708": 1,
+          "m709": 1,
+          "m710": 1,
+          "m711": 1,
+          "m712": 1,
+          "m713": 1,
+          "m714": 1,
+          "m715": 1,
+          "m716": 1,
+          "m717": 1,
+          "m718": 1,
+          "m719": 1,
+          "m720": 1,
+          "m721": 1,
+          "m722": 1,
+          "m723": 1,
+          "m724": 1,
+          "m725": 1,
+          "m726": 1,
+          "m727": 1,
+          "m728": 1,
+          "m729": 1,
+          "m730": 1,
+          "m731": 1,
+          "m732": 1,
+          "m733": 1,
+          "m734": 1,
+          "m735": 1,
+          "m736": 1,
+          "m737": 1,
+          "m738": 1,
+          "m739": 1,
+          "m740": 1,
+          "m741": 1,
+          "m742": 1,
+          "m743": 1,
+          "m744": 1,
+          "m745": 1,
+          "m746": 1,
+          "m747": 1,
+          "m748": 1,
+          "m749": 1,
+          "m750": 1,
+          "m751": 1,
+          "m752": 1,
+          "m753": 1,
+          "m754": 1,
+          "m755": 1,
+          "m756": 1,
+          "m757": 1,
+          "m758": 1,
+          "m759": 1,
+          "m760": 1,
+          "m761": 1,
+          "m762": 1,
+          "m763": 1,
+          "m764": 1,
+          "m765": 1,
+          "m766": 1,
+          "m767": 1,
+          "m768": 1,
+          "m769": 1,
+          "m770": 1,
+          "m771": 1,
+          "m772": 1,
+          "m773": 1,
+          "m774": 1,
+          "m775": 1,
+          "m776": 1,
+          "m777": 1,
+          "m778": 1,
+          "m779": 1,
+          "m780": 1,
+          "m781": 1,
+          "m782": 1,
+          "m783": 1,
+          "m784": 1,
+          "m785": 1,
+          "m786": 1,
+          "m787": 1,
+          "m788": 1,
+          "m789": 1,
+          "m790": 1,
+          "m791": 1,
+          "m792": 1,
+          "m793": 1,
+          "m794": 1,
+          "m795": 1,
+          "m796": 1,
+          "m797": 1,
+          "m798": 1,
+          "m799": 1,
+          "m800": 1,
+          "m801": 1,
+          "m802": 1,
+          "m803": 1,
+          "m804": 1,
+          "m805": 1,
+          "m806": 1,
+          "m807": 1,
+          "m808": 1,
+          "m809": 1,
+          "m810": 1,
+          "m811": 1,
+          "m812": 1,
+          "m813": 1,
+          "m814": 1,
+          "m815": 1,
+          "m816": 1,
+          "m817": 1,
+          "m818": 1,
+          "m819": 1,
+          "m820": 1,
+          "m821": 1,
+          "m822": 1,
+          "m823": 1,
+          "m824": 1,
+          "m825": 1,
+          "m826": 1,
+          "m827": 1,
+          "m828": 1,
+          "m829": 1,
+          "m830": 1,
+          "m831": 1,
+          "m832": 1,
+          "m833": 1,
+          "m834": 1,
+          "m835": 1,
+          "m836": 1,
+          "m837": 1,
+          "m838": 1,
+          "m839": 1,
+          "m840": 1,
+          "m841": 1,
+          "m842": 1,
+          "m843": 1,
+          "m844": 1,
+          "m845": 1,
+          "m846": 1,
+          "m847": 1,
+          "m848": 1,
+          "m849": 1,
+          "m850": 1,
+          "m851": 1,
+          "m852": 1,
+          "m853": 1,
+          "m854": 1,
+          "m855": 1,
+          "m856": 1,
+          "m857": 1,
+          "m858": 1,
+          "m859": 1,
+          "m860": 1,
+          "m861": 1,
+          "m862": 1,
+          "m863": 1,
+          "m864": 1,
+          "m865": 1,
+          "m866": 1,
+          "m867": 1,
+          "m868": 1,
+          "m869": 1,
+          "m870": 1,
+          "m871": 1,
+          "m872": 1,
+          "m873": 1,
+          "m874": 1,
+          "m875": 1,
+          "m876": 1,
+          "m877": 1,
+          "m878": 1,
+          "m879": 1,
+          "m880": 1,
+          "m881": 1,
+          "m882": 1,
+          "m883": 1,
+          "m884": 1,
+          "m885": 1,
+          "m886": 1,
+          "m887": 1,
+          "m888": 1,
+          "m889": 1,
+          "m890": 1,
+          "m891": 1,
+          "m892": 1,
+          "m893": 1,
+          "m894": 1,
+          "m895": 1,
+          "m896": 1,
+          "m897": 1,
+          "m898": 1,
+          "m899": 1,
+          "m900": 1,
+          "m901": 1,
+          "m902": 1,
+          "m903": 1,
+          "m904": 1,
+          "m905": 1,
+          "m906": 1,
+          "m907": 1,
+          "m908": 1,
+          "m909": 1,
+          "m910": 1,
+          "m911": 1,
+          "m912": 1,
+          "m913": 1,
+          "m914": 1,
+          "m915": 1,
+          "m916": 1,
+          "m917": 1,
+          "m918": 1,
+          "m919": 1,
+          "m920": 1,
+          "m921": 1,
+          "m922": 1,
+          "m923": 1,
+          "m924": 1,
+          "m925": 1,
+          "m926": 1,
+          "m927": 1,
+          "m928": 1,
+          "m929": 1,
+          "m930": 1,
+          "m931": 1,
+          "m932": 1,
+          "m933": 1,
+          "m934": 1,
+          "m935": 1,
+          "m936": 1,
+          "m937": 1,
+          "m938": 1,
+          "m939": 1,
+          "m940": 1,
+          "m941": 1,
+          "m942": 1,
+          "m943": 1,
+          "m944": 1,
+          "m945": 1,
+          "m946": 1,
+          "m947": 1,
+          "m948": 1,
+          "m949": 1,
+          "m950": 1,
+          "m951": 1,
+          "m952": 1,
+          "m953": 1,
+          "m954": 1,
+          "m955": 1,
+          "m956": 1,
+          "m957": 1,
+          "m958": 1,
+          "m959": 1,
+          "m960": 1,
+          "m961": 1,
+          "m962": 1,
+          "m963": 1,
+          "m964": 1,
+          "m965": 1,
+          "m966": 1,
+          "m967": 1,
+          "m968": 1,
+          "m969": 1,
+          "m970": 1,
+          "m971": 1,
+          "m972": 1,
+          "m973": 1,
+          "m974": 1,
+          "m975": 1,
+          "m976": 1,
+          "m977": 1,
+          "m978": 1,
+          "m979": 1,
+          "m980": 1,
+          "m981": 1,
+          "m982": 1,
+          "m983": 1,
+          "m984": 1,
+          "m985": 1,
+          "m986": 1,
+          "m987": 1,
+          "m988": 1,
+          "m989": 1,
+          "m990": 1,
+          "m991": 1,
+          "m992": 1,
+          "m993": 1,
+          "m994": 1,
+          "m995": 1,
+          "m996": 1,
+          "m997": 1,
+          "m998": 1,
+          "m999": 1,
+          "trustRoot": "TEST"
+        }
+      },
+      "found": "trustRoot"
+    },
+    {
+      "title": "the same words as text",
+      "members": {
+        "note": "trustSource",
+        "notes": [
+          "trustRoot",
+          "trusted_node"
+        ]
+      },
+      "found": null
+    },
+    {
+      "title": "a listed name inside a longer one",
+      "members": {
+        "pretrustrootlist": "TEST"
+      },
+      "found": null
+    },
+    {
+      "title": "a listed name at the start of a longer one",
+      "members": {
+        "trustRootNote": "TEST"
+      },
+      "found": null
+    },
+    {
+      "title": "a listed name at the end of a longer one",
+      "members": {
+        "preTrustSource": "TEST"
+      },
+      "found": null
+    },
+    {
+      "title": "look-alikes with a dot, a space or wide letters",
+      "members": {
+        "trust.root": "TEST",
+        "trust root": "TEST",
+        "ｔｒｕｓｔＲｏｏｔ": "TEST"
+      },
+      "found": null
+    },
+    {
+      "title": "unrelated member names approver and enrolled",
+      "members": {
+        "approver": "TEST",
+        "enrolled": true
+      },
+      "found": null
+    },
+    {
+      "title": "an unlisted member that is null",
+      "members": {
+        "details": null
+      },
+      "found": null
+    },
+    {
+      "title": "the names of a page and of a hint answer",
+      "members": {
+        "details": {
+          "listings": [],
+          "cursor": "1",
+          "total": 1,
+          "ok": true,
+          "agent": "TEST",
+          "error": "TEST"
+        }
+      },
+      "found": null
+    }
+  ]
+}

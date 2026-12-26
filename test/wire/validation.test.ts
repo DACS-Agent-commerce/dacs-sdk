@@ -3,7 +3,6 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { describe, expect, it } from "vitest";
 import { canonicalize } from "../../src/canonical/jcs.js";
-import { RawJsonAdmissionError } from "../../src/canonical/rawJson.js";
 import { ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey } from "../../src/crypto/ed25519.js";
 import { DacsError, faultCategory } from "../../src/errors.js";
 import * as wire from "../../src/wire/index.js";
@@ -38,7 +37,7 @@ describe("wire CF-5 admission", () => {
       if (vector.expected === "reject") {
         expect(refusal(() => admit(bytes))).toMatchObject({
           code: "bad_json", status: 400, detail: vector.expectedErrorCode,
-          cause: { name: "RawJsonAdmissionError", code: vector.expectedErrorCode },
+          cause: { code: vector.expectedErrorCode, cause: "invalid", effect: "none", next: "stop" },
         });
       } else {
         expect(Buffer.from(canonicalize(admit(bytes))).toString("hex")).toBe(vector.canonicalUtf8Hex);
@@ -50,12 +49,6 @@ describe("wire CF-5 admission", () => {
     const wrapped = Buffer.from("xnullx");
     expect(admit(wrapped.subarray(1, 5), 4)).toBeNull();
     expect(refusal(() => admit(wrapped.subarray(1, 5), 3))).toMatchObject({ detail: "BYTE-LIMIT-EXCEEDED" });
-  });
-
-  it("preserves the admission stage and original error", () => {
-    const error = refusal(() => admit(Buffer.from('{"x":1,"x":2}')));
-    expect(error.cause).toBeInstanceOf(RawJsonAdmissionError);
-    expect(error.cause).toMatchObject({ stage: "profile", code: "DUPLICATE-MEMBER" });
   });
 
   it("only byte admission can grant the recursively frozen admission marker", () => {

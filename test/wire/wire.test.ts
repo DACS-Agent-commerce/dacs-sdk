@@ -334,9 +334,8 @@ describe("import closure", () => {
     visit(new URL("../../src/wire/index.ts", import.meta.url));
     // Node built-ins only. The rig context uses node:async_hooks for per-call profile lookup.
     // node:child_process qualifies journal restart publication; node:fs and node:path
-    // access the local journal and its restart probe (journal.ts, journalRestart.ts). node:net
-    // and node:url only parse claim hosts (identity/domainHost.ts: isIP, domainToASCII) for the Agreement validator (CA-7).
-    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:net", "node:path", "node:url", "node:util"]);
+    // access the local journal and its restart probe (journal.ts, journalRestart.ts).
+    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:path", "node:util"]);
     // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
     // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
     // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation
@@ -344,7 +343,7 @@ describe("import closure", () => {
     // built-in list above is unchanged.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
     // internal/rig-evidence.ts stamps and verifies the outer networkProfile field on wire journal records.
-    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^internal\/(?:deepFreeze|arrayBufferView|isRecord|rig-context|rig-evidence)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
+    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^ingress\/v1\/(?:bytes|contract)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView|hexBytes|isRecord|rig-context|rig-evidence|schema)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
     expect(modules.filter((module) => !allowed.test(module))).toEqual([]);
     for (const module of ["wire/index.ts", "wire/journal.ts", "wire/commitment.ts", "canonical/rawJson.ts", "artifacts/validators.ts", "negotiate/jobId.ts", "negotiate/commitment.ts"]) {
       expect(modules, module).toContain(module);
@@ -360,7 +359,7 @@ describe("package export", () => {
     expect(pkg.exports["./wire"]).toEqual({ types: "./dist/wire/index.d.ts", import: "./dist/wire/index.js" });
     expect(pkg.exports["./wire/node-endpoint"]).toEqual({ types: "./dist/wire/node-endpoint.d.ts", import: "./dist/wire/node-endpoint.js" });
     expect(pkg.exports["./rig"]).toEqual({ types: "./dist/wire/rig.d.ts", import: "./dist/wire/rig.js" });
-    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"]);
+    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard", "./ingress/v1", "./evidence"]);
   });
 
   it("ships no approval injection: approval.ts holds only the frozen approval list, and only profile.ts reads it", () => {

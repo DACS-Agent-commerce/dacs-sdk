@@ -1,11 +1,11 @@
 import { describe, expect, test, vi } from "vitest";
 
 import {
-  advanceRfqSession,
   contentHash,
   deriveRfqAgreement,
   openRfqSession,
   planRfqTranscriptDisclosure,
+  prepareChannelMessageSigningInput,
   prepareRfqTranscript,
   signRfqAgreement,
   type AttestationRef,
@@ -79,7 +79,7 @@ function listing(
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
@@ -123,7 +123,8 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
       verifiedListing: verified(value),
       buyer,
       seller,
-      channelId: "rfq-private-channel-01",
+      buyerNonce: "1".repeat(64),
+      sellerNonce: "2".repeat(64),
       startedAt: NOW,
     },
     () => "pass",
@@ -144,14 +145,7 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
     },
     signature: "buyer-channel-signature",
   };
-  const offered = await advanceRfqSession(
-    opened.state as RfqSessionState,
-    offer,
-    NOW + 1,
-    () => "pass",
-  );
-  if (offered.decision !== "pass") throw new Error(offered.reason);
-  const accept: ChannelMessage<RfqTurnBody, string> = {
+  const unsignedAccept: Omit<ChannelMessage<RfqTurnBody, string>, "signature"> = {
     channelId: opened.state.channelId,
     sequence: 2,
     sender: SELLER,
@@ -159,16 +153,21 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
     type: "accept",
     body: { rfqBodyVersion: "1", acceptedSequence: 1 },
     refs: { repliesTo: 1 },
-    signature: "seller-channel-signature",
   };
-  const accepted = await advanceRfqSession(
-    offered.state as RfqSessionState,
-    accept,
-    NOW + 2,
-    () => "pass",
-  );
-  if (accepted.decision !== "pass") throw new Error(accepted.reason);
-  const session = accepted.state as RfqSessionState;
+  const accept = { ...unsignedAccept, signature: "seller-channel-signature" };
+  const messageHash = prepareChannelMessageSigningInput(unsignedAccept).envelopeHash;
+  const price = { amount: "9.5", currency: "USDC" };
+  const session: RfqSessionState = {
+    ...(opened.state as RfqSessionState),
+    status: "accepted",
+    turnCount: 2,
+    lastSequence: 2,
+    lastMessageHash: messageHash,
+    awaitingSince: NOW + 2,
+    expectedSender: SELLER,
+    standingProposal: { rfqProposalVersion: "1", price, sequence: 1, proposer: BUYER },
+    agreed: { ...price, sequence: 2, messageHash },
+  };
   const agreement = await signRfqAgreement(
     deriveRfqAgreement({
       session,

@@ -12,10 +12,27 @@ export {
   type ChannelMessageAdmissionResult,
 } from "./channel.js";
 export {
+  buildNegotiationMessage,
+  attachNegotiationSignature,
+  readNegotiationMessage,
+  type UnsignedNegotiationMessage,
+  type NegotiationMessage,
+  type NegotiationSignature,
+  type NegotiationMember,
+  type NegotiationPrice,
+  type NegotiationRejectReason,
+  type NegotiationAbortReason,
+  type NegotiationSummary,
+  type NegotiationDraft,
+  type NegotiationMessageCode,
+  type NegotiationRefusal,
+  type NegotiationReadResult,
+} from "./negotiationMessage.js";
+export { negotiationChannelId, type NegotiationSeed } from "./negotiationId.js";
+export type { NegotiationTurnCode, NegotiationTurnRefusal } from "./negotiationRefusals.js";
+export {
   deriveRfqPriceBand,
   validateRfqProposal,
-  openRfqSession,
-  advanceRfqSession,
   rfqSessionCheckpointHash,
   type RfqPriceBand,
   type RfqPricing,
@@ -32,9 +49,11 @@ export {
   type OpenRfqSessionInput,
   type RfqChannelReservationInput,
   type RfqChannelReservation,
-  type OpenRfqSessionResult,
-  type AdvanceRfqSessionResult,
 } from "./rfq.js";
+export {
+  openRfqSession, advanceRfqSession,
+  type OpenRfqSessionResult, type AdvanceRfqSessionResult,
+} from "./rfqSession.js";
 export {
   deriveRfqAgreement,
   signRfqAgreement,

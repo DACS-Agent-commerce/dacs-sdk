@@ -16,6 +16,7 @@ import {
   sessionBindingBytes,
   signArtifact,
   signAutoAcceptInstance,
+  signedBytes,
   signSessionBinding,
   SIGNATURE_DOMAIN_SEPARATORS,
   verifyArtifact,
@@ -278,6 +279,28 @@ describe("signing (§B.7)", () => {
 
 describe("signing and key errors", () => {
   const goodHex = "a".repeat(64);
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+    ["a number", 1],
+    ["a boolean", true],
+    ["a bigint", 1n],
+    ["a symbol", Symbol("hash")],
+    ["a function", () => goodHex],
+    ["a list", [goodHex]],
+    ["a byte array", new Uint8Array(32)],
+    ["an object", { toString: () => goodHex }],
+    ["a text object", new String(goodHex)],
+  ])("signedBytes throws a TypeError for %s in place of a text", (_name, value) => {
+    expect(() => signedBytes("dacs-rating:v1:", value as never)).toThrow(TypeError);
+    expect(() => signedBytes(value as never, goodHex)).toThrow(TypeError);
+  });
+
+  it("signedBytes gives the label and then the hash", () => {
+    expect(Buffer.from(signedBytes("dacs-rating:v1:", goodHex)).toString("utf8")).toBe(`dacs-rating:v1:${goodHex}`);
+    expect(signedBytes("", "")).toHaveLength(0);
+  });
 
   it.each([
     [

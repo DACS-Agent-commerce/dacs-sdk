@@ -20,36 +20,47 @@ import { DacsError } from "../errors.js";
 import { identityBundleHash } from "../identity/bundle.js";
 import {
   advanceRfqSession,
+  applyRfqTurn,
+  closeIfOverdue,
+  negotiationMembers,
   openRfqSession,
+  turnRefusal,
+} from "./rfqSession.js";
+import {
   rfqSessionCheckpointHash,
-  type OpenRfqSessionInput,
-  type RfqChannelReservation,
-  type RfqProposal,
-  type RfqSessionState,
-  type RfqTurnBody,
+  type OpenRfqSessionInput, type RfqProposal, type RfqSessionState,
 } from "./rfq.js";
 import {
-  prepareChannelMessageSigningInput,
-  type ChannelMessage,
-  type ChannelMessageSignatureVerifier,
-  type ChannelMessageSigningInput,
-} from "./channel.js";
+  attachNegotiationSignature,
+  buildNegotiationMessage,
+  readNegotiationMessage,
+  type NegotiationAbortReason,
+  type NegotiationDraft,
+  type NegotiationMessageCode,
+  type NegotiationRejectReason,
+  type NegotiationSignature,
+  type UnsignedNegotiationMessage,
+} from "./negotiationMessage.js";
 import {
   createFixedPriceAgreementSignatureContribution,
   createFixedPriceAgreementSigningPlan,
   finalizeFixedPriceAgreementContributions,
+  fixedPriceAgreementSignedBytes,
   type FixedPriceAgreementContributionVerifier,
   type FixedPriceAgreementSignatureContribution,
   type FixedPriceAgreementSigningPlan,
 } from "./fixedPriceExchange.js";
 import {
   deriveRfqAgreement,
+  GENERATED_AT_SKEW_MS,
   type RfqAgreementInput,
 } from "./rfqAgreement.js";
 import type { AgreementSigner } from "./fixedPrice.js";
+import { negotiationChannelId } from "./negotiationId.js";
+import { nothingHappened, refuseTurn, type NegotiationTurnCode } from "./negotiationRefusals.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
-export const DURABLE_RFQ_LIFECYCLE_STORE_VERSION = 1 as const;
+export const DURABLE_RFQ_LIFECYCLE_STORE_VERSION = 2 as const;
 
 export type DurableRfqLifecycleRole = "buyer" | "seller";
 
@@ -69,10 +80,13 @@ export interface RfqLifecyclePacketBase {
   recipient: string;
 }
 
+/** The exact bytes of one signed message, in Base64URL. `TSignature` is the form of the signature in them. */
+type RfqMessageBytes<TSignature> = string & { readonly signedWith?: TSignature };
+
 export interface RfqLifecycleTurnPacket<TSignature = unknown>
   extends RfqLifecyclePacketBase {
   kind: "turn";
-  message: ChannelMessage<RfqTurnBody, TSignature>;
+  message: RfqMessageBytes<TSignature>;
 }
 
 export interface RfqLifecycleAgreementProposalPacket
@@ -101,8 +115,14 @@ export type RfqLifecycleOutboxState =
 
 export interface DurableRfqOutboxEntry<TSignature = unknown> {
   packet: RfqLifecyclePacket<TSignature>;
+  /**
+   * A message of ours counts, uses its turn and enters the transcript once it
+   * is `acknowledged`. A `rejected` one never does, and its number stays used.
+   */
   state: RfqLifecycleOutboxState;
   attempts: number;
+  /** When it was saved, right before it was first sent. */
+  queuedAt: number;
   updatedAt: number;
   reason?: string;
 }
@@ -132,10 +152,17 @@ export interface DurableRfqLifecycleRecord<TSignature = unknown> {
   role: DurableRfqLifecycleRole;
   jobId: string;
   channelId: string;
+  buyerNonce: string;
+  sellerNonce: string;
   bindingHash: string;
   authority: DurableRfqAgreementAuthority;
   session: RfqSessionState;
-  transcript: ChannelMessage<RfqTurnBody, TSignature>[];
+  /** Every message that counts, ours and theirs, in the order of their numbers. */
+  transcript: { sequence: number; messageHash: string; message: RfqMessageBytes<TSignature> }[];
+  /** The highest number this side has ever given to a message of its own; 0 before the first. */
+  numberGiven: number;
+  /** Our next message as it is shown to the signer, saved before anyone signs it. */
+  draft?: UnsignedNegotiationMessage;
   inboxPacketIds: string[];
   outbox: DurableRfqOutboxEntry<TSignature>[];
   agreement?: DurableRfqAgreementState;
@@ -190,7 +217,8 @@ export type RfqLifecycleTransportResult =
 /**
  * Acknowledged means the exact packet is durably accepted by the confidential
  * member transport. After an ambiguous publish, only authenticated `absent`
- * reconciliation permits redrive of the same packetId and bytes.
+ * reconciliation permits redrive of the same packetId and bytes. Rejected means
+ * that the packet will never count: a message uses no turn and the talk goes on.
  */
 export interface DurableRfqLifecycleTransport<TSignature = unknown> {
   publish(
@@ -201,8 +229,9 @@ export interface DurableRfqLifecycleTransport<TSignature = unknown> {
   ): Promise<RfqLifecycleTransportResult>;
 }
 
+/** Shows and signs one message. The signature counts only if it is right for the author's own key. */
 export type RfqChannelMessageSigner<TSignature = unknown> = (
-  input: Readonly<ChannelMessageSigningInput<RfqTurnBody>>,
+  input: Readonly<NegotiationDraft>,
 ) => Promise<TSignature> | TSignature;
 
 export type DurableRfqLifecycleResult<TSignature = unknown> =
@@ -213,13 +242,17 @@ export type DurableRfqLifecycleResult<TSignature = unknown> =
   | {
       status: "rejected" | "indeterminate" | "conflict";
       reason: string;
+      code?: NegotiationTurnCode | NegotiationMessageCode;
+      /** What the user reads for `code`. */
+      sentence?: string;
       record?: Readonly<DurableRfqLifecycleRecord<TSignature>>;
     };
 
 export type RfqLifecyclePolicyDecision =
   | { action: "counter"; proposal: RfqProposal }
   | { action: "accept" }
-  | { action: "reject" | "abort"; reason?: string };
+  | { action: "reject"; reason?: NegotiationRejectReason }
+  | { action: "abort"; reason?: NegotiationAbortReason };
 
 export type RfqLifecyclePolicy = (
   input: Readonly<{
@@ -232,14 +265,17 @@ export interface DurableRfqLifecycleClientOptions<TSignature = unknown> {
   role: DurableRfqLifecycleRole;
   store: DurableRfqLifecycleStore<TSignature>;
   transport: DurableRfqLifecycleTransport<TSignature>;
-  reserveChannelId: RfqChannelReservation;
   signChannelMessage: RfqChannelMessageSigner<TSignature>;
-  verifyChannelMessage: ChannelMessageSignatureVerifier<
-    RfqTurnBody,
-    TSignature
-  >;
   agreementSigner: AgreementSigner;
   verifyAgreementContribution: FixedPriceAgreementContributionVerifier;
+  /**
+   * The seller's own decision to sign the Agreement at the agreed price. It is
+   * asked after the buyer's signature was checked, and only `true` counts.
+   * Without this function the seller's side signs no Agreement.
+   */
+  mayCosign?: (
+    agreed: Readonly<NonNullable<RfqSessionState["agreed"]>>,
+  ) => Promise<boolean> | boolean;
   /** Trusted role-local wall clock; policy callbacks never supply protocol time. */
   nowMs: () => number;
 }
@@ -259,19 +295,29 @@ export interface DurableRfqLifecycleClient<TSignature = unknown> {
   sendAccept(jobId: string): Promise<DurableRfqLifecycleResult<TSignature>>;
   sendReject(
     jobId: string,
-    reason?: string,
+    reason?: NegotiationRejectReason,
   ): Promise<DurableRfqLifecycleResult<TSignature>>;
   sendAbort(
     jobId: string,
-    reason?: string,
+    reason?: NegotiationAbortReason,
   ): Promise<DurableRfqLifecycleResult<TSignature>>;
   respond(
     jobId: string,
     policy: RfqLifecyclePolicy,
   ): Promise<DurableRfqLifecycleResult<TSignature>>;
   receive(packet: unknown): Promise<DurableRfqLifecycleResult<TSignature>>;
+  /** Call this at every start. It shows a saved draft to the signer again, or settles what was sent without a receipt. */
   resumeOutbox(jobId: string): Promise<DurableRfqLifecycleResult<TSignature>>;
-  startAgreement(jobId: string): Promise<DurableRfqLifecycleResult<TSignature>>;
+  /**
+   * Signs and sends the buyer's Agreement. It is worked out from the saved talk
+   * and `generatedAt`, and signed only if its hash is `approvedAgreementHash`.
+   * That hash comes from the buyer's approval of the finished Agreement.
+   */
+  startAgreement(
+    jobId: string,
+    approval: { generatedAt: number; approvedAgreementHash: string },
+  ): Promise<DurableRfqLifecycleResult<TSignature>>;
+  /** Reads the talk and ends it first if its time is over. The host's timer calls this too; it needs no message. */
   getStatus(jobId: string): Promise<DurableRfqRecordLoad<TSignature>>;
 }
 
@@ -284,6 +330,8 @@ export interface InMemoryRfqLifecycleNetwork<TSignature = unknown> {
 type DataRecord = Record<string, unknown>;
 
 const MAX_CAS_ATTEMPTS = 16;
+/** At its limit the buyer's side reads once more. The seller's answer is on time if it is found within this time. */
+const LAST_READ_MS = 30_000;
 const HASH = /^[0-9a-f]{64}$/;
 const SIGNATURE_ALGORITHMS: ReadonlySet<string> = new Set(
   COMPONENT_SIGNATURE_ALGORITHMS,
@@ -318,10 +366,84 @@ const roleClaim = (
 const otherRole = (role: DurableRfqLifecycleRole): DurableRfqLifecycleRole =>
   role === "buyer" ? "seller" : "buyer";
 
+/** This side as the author of messages. */
+const ownMember = (record: Readonly<DurableRfqLifecycleRecord>) =>
+  negotiationMembers(record.session)[record.role === "buyer" ? 0 : 1];
+
+interface OwnMessage {
+  /** Its place in the outbox. */
+  index: number;
+  packet: RfqLifecycleTurnPacket;
+  message: UnsignedNegotiationMessage;
+  messageHash: string;
+}
+
+/** The message of this side in one outbox entry, or null for a packet of an Agreement or an unreadable message. */
+function ownMessage(
+  record: Readonly<DurableRfqLifecycleRecord>,
+  index: number,
+): OwnMessage | null {
+  const { packet } = record.outbox[index]!;
+  if (packet.kind !== "turn") return null;
+  const read = readNegotiationMessage(
+    Buffer.from(packet.message, "base64url"),
+    record.channelId,
+    negotiationMembers(record.session),
+  );
+  if (read.decision !== "pass" || read.message.sender !== ownMember(record).claim) return null;
+  return { index, packet, message: read.message, messageHash: read.messageHash };
+}
+
+/** Our signed messages without a confirmed receipt: at most one `answer`, and a `stop` that may be sent over it. */
+function unconfirmed(
+  record: Readonly<DurableRfqLifecycleRecord>,
+): { answer?: OwnMessage; stop?: OwnMessage } {
+  const found: { answer?: OwnMessage; stop?: OwnMessage } = {};
+  record.outbox.forEach(({ state }, index) => {
+    if (state === "acknowledged" || state === "rejected") return;
+    const own = ownMessage(record, index);
+    if (own !== null) found[own.message.type === "abort" ? "stop" : "answer"] = own;
+  });
+  return found;
+}
+
+/**
+ * The last moment at which the next step is on time. The time starts when the
+ * last message was saved, and again when a message of ours is first sent.
+ */
+function deadlineOf(record: Readonly<DurableRfqLifecycleRecord>): number {
+  const { session, outbox } = record;
+  const { answer, stop } = unconfirmed(record);
+  const sent = stop ?? answer;
+  const since = Math.max(session.awaitingSince, sent === undefined ? 0 : outbox[sent.index]!.queuedAt);
+  const sellerIsNext = session.status === "open" &&
+    (sent !== undefined || session.expectedSender === session.seller.primaryClaim);
+  return since + session.timeoutMs + (record.role === "buyer" && sellerIsNext ? LAST_READ_MS : 0);
+}
+
+/** What changes when the other side has our message: now it counts and uses its turn. */
+function confirmation<TSignature>(
+  record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+  { index, message, messageHash }: OwnMessage,
+  now: number,
+): Pick<DurableRfqLifecycleRecord<TSignature>, "session" | "transcript" | "outbox"> {
+  const { packet, attempts, queuedAt } = record.outbox[index]!;
+  const { message: bytes } = packet as RfqLifecycleTurnPacket<TSignature>;
+  return {
+    session: applyRfqTurn(record.session, message, messageHash, now),
+    transcript: [...record.transcript, { sequence: message.sequence, messageHash, message: bytes }],
+    outbox: record.outbox.map((entry, at) =>
+      at === index
+        ? { packet, state: "acknowledged" as const, attempts, queuedAt, updatedAt: now }
+        : entry),
+  };
+}
+
 function snapshot<T>(value: T, subject: string): T {
   return deepFreeze(snapshotCanonicalJsonRead(value, subject));
 }
 
+/** What never changes after opening. */
 function lifecycleBindingMaterial(
   role: DurableRfqLifecycleRole,
   session: RfqSessionState,
@@ -350,9 +472,20 @@ export function durableRfqLifecycleBindingHash(
   authority: DurableRfqAgreementAuthority,
 ): string {
   rfqSessionCheckpointHash(session);
-  const ownedAuthority = snapshot(authority, "RFQ lifecycle authority");
+  const { selectedRail = null, payoutBindings = null } = snapshot(
+    authority,
+    "RFQ lifecycle authority",
+  );
+  // The channelId holds the job, the Listing, both claims and both fresh
+  // values, so opening again at another time finds the same talk.
   return sha256Hex(
-    canonicalize(lifecycleBindingMaterial(role, session, ownedAuthority)),
+    canonicalize({
+      lifecycleVersion: "2",
+      role,
+      channelId: session.channelId,
+      selectedRail,
+      payoutBindings,
+    }),
   );
 }
 
@@ -432,18 +565,8 @@ function capturePacket<TSignature>(value: unknown): RfqLifecyclePacket<TSignatur
     throw new DacsError("RFQ lifecycle packetId does not match exact bytes");
   }
   if (packet.kind === "turn") {
-    const { signature: _signature, ...message } = packet.message;
-    const prepared = prepareChannelMessageSigningInput(
-      structuredClone(message),
-    );
-    if (
-      !Object.prototype.hasOwnProperty.call(packet.message, "signature") ||
-      packet.message.signature === null ||
-      packet.message.channelId !== packet.channelId ||
-      packet.message.sender !== packet.sender ||
-      prepared.envelopeHash.length !== 64
-    ) {
-      throw new DacsError("RFQ turn packet does not bind its routing envelope");
+    if (!isCanonicalBase64Url(packet.message)) {
+      throw new DacsError("RFQ turn packet does not hold the bytes of a message");
     }
   } else if (packet.kind === "agreement-proposal") {
     const recreated = createFixedPriceAgreementSigningPlan(packet.plan.draft);
@@ -566,14 +689,18 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     "role",
     "jobId",
     "channelId",
+    "buyerNonce",
+    "sellerNonce",
     "bindingHash",
     "authority",
     "session",
     "transcript",
     "inboxPacketIds",
     "outbox",
+    "numberGiven",
     "createdAt",
     "updatedAt",
+    ...(record.draft === undefined ? [] : ["draft"]),
     ...(record.agreement === undefined ? [] : ["agreement"]),
     ...(record.failure === undefined ? [] : ["failure"]),
   ];
@@ -587,6 +714,17 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
     (record.role !== "buyer" && record.role !== "seller") ||
     record.jobId !== record.session.jobId ||
     record.channelId !== record.session.channelId ||
+    !HASH.test(record.buyerNonce) ||
+    !HASH.test(record.sellerNonce) ||
+    record.channelId !==
+      negotiationChannelId({
+        jobId: record.jobId,
+        listingRef: record.session.listingPin,
+        buyer: record.session.buyer.primaryClaim,
+        seller: record.session.seller.primaryClaim,
+        buyerNonce: record.buyerNonce,
+        sellerNonce: record.sellerNonce,
+      }) ||
     !HASH.test(record.bindingHash) ||
     record.bindingHash !==
       durableRfqLifecycleBindingHash(
@@ -596,11 +734,14 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
       ) ||
     !authorityBindsSession(record.authority, record.session) ||
     !Array.isArray(record.transcript) ||
-    record.transcript.length !== record.session.turnCount ||
+    record.transcript.length !==
+      record.session.turnCount + (record.session.status === "aborted" ? 1 : 0) ||
     !Array.isArray(record.inboxPacketIds) ||
     new Set(record.inboxPacketIds).size !== record.inboxPacketIds.length ||
     record.inboxPacketIds.some((id) => !HASH.test(id)) ||
     !Array.isArray(record.outbox) ||
+    !Number.isSafeInteger(record.numberGiven) ||
+    record.numberGiven < 0 ||
     !Number.isSafeInteger(record.createdAt) ||
     !Number.isSafeInteger(record.updatedAt) ||
     record.updatedAt < record.createdAt
@@ -625,36 +766,56 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
   ) {
     return "terminal lifecycle failure is malformed";
   }
-  const transcriptSequences = new Set<number>();
+  const members = negotiationMembers(record.session);
   let previousSequence = 0;
-  for (const message of record.transcript) {
+  for (const saved of record.transcript) {
     if (
-      message.channelId !== record.channelId ||
-      (message.sender !== record.session.buyer.primaryClaim &&
-        message.sender !== record.session.seller.primaryClaim) ||
-      transcriptSequences.has(message.sequence) ||
-      message.sequence <= previousSequence
+      !isRecord(saved) ||
+      !exactKeys(saved, ["sequence", "messageHash", "message"]) ||
+      !isCanonicalBase64Url(saved.message)
     ) {
-      return "transcript channel or sequence is inconsistent";
+      return "transcript entry is malformed";
     }
-    transcriptSequences.add(message.sequence);
-    previousSequence = message.sequence;
+    const read = readNegotiationMessage(
+      Buffer.from(saved.message, "base64url"),
+      record.channelId,
+      members,
+    );
+    if (
+      read.decision !== "pass" ||
+      read.messageHash !== saved.messageHash ||
+      read.message.sequence !== saved.sequence ||
+      saved.sequence <= previousSequence
+    ) {
+      return "transcript message or sequence is inconsistent";
+    }
+    previousSequence = saved.sequence;
   }
-  const lastMessage = record.transcript.at(-1);
   if (
-    (lastMessage === undefined &&
-      (record.session.lastSequence !== 0 ||
-        record.session.lastMessageHash !== undefined)) ||
-    (lastMessage !== undefined &&
-      (lastMessage.sequence !== record.session.lastSequence ||
-        prepareChannelMessageSigningInput(
-          structuredClone((({ signature: _signature, ...rest }) => rest)(lastMessage)),
-        ).envelopeHash !== record.session.lastMessageHash))
+    previousSequence !== record.session.lastSequence ||
+    record.transcript.at(-1)?.messageHash !== record.session.lastMessageHash
   ) {
     return "transcript endpoint does not match the RFQ checkpoint";
   }
+  if (record.draft !== undefined) {
+    let draft: UnsignedNegotiationMessage;
+    try {
+      draft = buildNegotiationMessage(record.draft).message;
+    } catch {
+      return "draft is malformed";
+    }
+    if (
+      canonicalize(draft) !== canonicalize(record.draft) ||
+      draft.channelId !== record.channelId ||
+      draft.sender !== ownMember(record).claim ||
+      draft.sequence !== record.numberGiven ||
+      turnRefusal(record.session, draft, record.agreement !== undefined) !== null
+    ) {
+      return "draft does not fit the RFQ checkpoint";
+    }
+  }
   const packetIds = new Set<string>();
-  for (const entry of record.outbox) {
+  for (const [index, entry] of record.outbox.entries()) {
     let packet: RfqLifecyclePacket<TSignature>;
     try {
       if (
@@ -663,6 +824,7 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
           "packet",
           "state",
           "attempts",
+          "queuedAt",
           "updatedAt",
           ...(entry.reason === undefined ? [] : ["reason"]),
         ])
@@ -679,18 +841,27 @@ export function durableRfqLifecycleRecordViolation<TSignature = unknown>(
       packet.channelId !== record.channelId ||
       packet.sender !== roleClaim(record, record.role) ||
       packet.recipient !== roleClaim(record, otherRole(record.role)) ||
+      (packet.kind === "turn" &&
+        ((ownMessage(record, index)?.message.sequence ?? Infinity) > record.numberGiven ||
+          (entry.state === "acknowledged" &&
+            !record.transcript.some(({ message }) => message === packet.message)))) ||
       !["pending", "indeterminate", "acknowledged", "rejected"].includes(entry.state) ||
       !Number.isSafeInteger(entry.attempts) ||
       entry.attempts < 0 ||
+      !Number.isSafeInteger(entry.queuedAt) ||
       !Number.isSafeInteger(entry.updatedAt) ||
-      entry.updatedAt < record.createdAt ||
+      entry.queuedAt < record.createdAt ||
+      entry.updatedAt < entry.queuedAt ||
       (entry.reason !== undefined && !isNonEmptyCanonical(entry.reason))
     ) {
       return "outbox routing or state is inconsistent";
     }
     packetIds.add(packet.packetId);
   }
-  const rejectedOutbox = record.outbox.filter((entry) => entry.state === "rejected");
+  // A refused message ends nothing; a refused packet of the Agreement does.
+  const rejectedOutbox = record.outbox.filter(
+    (entry) => entry.state === "rejected" && entry.packet.kind !== "turn",
+  );
   if (
     (record.failure?.class === "transport" &&
       (record.failure.packetId === undefined ||
@@ -802,7 +973,8 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
     next.jobId !== prior.jobId ||
     next.channelId !== prior.channelId ||
     next.bindingHash !== prior.bindingHash ||
-    canonicalize(next.authority) !== canonicalize(prior.authority) ||
+    canonicalize(lifecycleBindingMaterial(next.role, next.session, next.authority)) !==
+      canonicalize(lifecycleBindingMaterial(prior.role, prior.session, prior.authority)) ||
     next.revision !== prior.revision + 1 ||
     next.createdAt !== prior.createdAt ||
     next.updatedAt < prior.updatedAt
@@ -811,7 +983,8 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
   }
   if (
     !arrayPrefix(prior.transcript, next.transcript) ||
-    next.transcript.length > prior.transcript.length + 1 ||
+    // An answer that names our unconfirmed message brings that message along.
+    next.transcript.length > prior.transcript.length + 2 ||
     !arrayPrefix(prior.inboxPacketIds, next.inboxPacketIds) ||
     next.inboxPacketIds.length > prior.inboxPacketIds.length + 1 ||
     next.outbox.length < prior.outbox.length ||
@@ -825,6 +998,7 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
     if (
       canonicalize(before.packet) !== canonicalize(after.packet) ||
       after.attempts < before.attempts ||
+      after.queuedAt !== before.queuedAt ||
       after.updatedAt < before.updatedAt ||
       ((before.state === "acknowledged" || before.state === "rejected") &&
         canonicalize(before) !== canonicalize(after)) ||
@@ -838,12 +1012,34 @@ export function durableRfqLifecycleTransitionViolation<TSignature = unknown>(
     if (added.state !== "pending" || added.attempts !== 0) {
       return "a new outbox entry did not begin as an unattempted intent";
     }
+    if (
+      added.packet.kind === "turn" &&
+      (prior.draft === undefined ||
+        next.draft !== undefined ||
+        ownMessage(next, prior.outbox.length)!.messageHash !==
+          buildNegotiationMessage(prior.draft).messageHash)
+    ) {
+      return "a message was signed before it was saved";
+    }
+  }
+  if (
+    next.numberGiven < prior.numberGiven ||
+    (next.draft !== undefined &&
+      next.numberGiven === prior.numberGiven &&
+      canonicalize(next.draft) !== canonicalize(prior.draft ?? null))
+  ) {
+    return "a number of this side was given out twice";
   }
   if (
     next.session.turnCount < prior.session.turnCount ||
     next.session.lastSequence < prior.session.lastSequence ||
     next.session.awaitingSince < prior.session.awaitingSince ||
     (prior.session.status !== "open" &&
+      !(
+        prior.session.status === "accepted" &&
+        next.agreement === undefined &&
+        (next.session.status === "aborted" || next.session.status === "timed-out")
+      ) &&
       canonicalize(next.session) !== canonicalize(prior.session))
   ) {
     return "RFQ session checkpoint was rolled back or reopened";
@@ -1161,7 +1357,9 @@ function loadFailure<TSignature>(
   loaded: Exclude<DurableRfqRecordLoad<TSignature>, { status: "ok" }>,
 ): DurableRfqLifecycleResult<TSignature> {
   if (loaded.status === "missing") {
-    return { status: "rejected", reason: "RFQ lifecycle job does not exist" };
+    return refused("negotiation.talk_unknown", "rejected", {
+      reason: "RFQ lifecycle job does not exist",
+    });
   }
   if (loaded.status === "unavailable") {
     return { status: "indeterminate", reason: loaded.reason };
@@ -1178,13 +1376,28 @@ function loadFailure<TSignature>(
 function admissionFailure<TSignature>(input: {
   decision: "fail" | "indeterminate" | "error";
   reason: string;
+  code?: NegotiationTurnCode | NegotiationMessageCode;
+  sentence?: string;
 }, record?: Readonly<DurableRfqLifecycleRecord<TSignature>>):
   DurableRfqLifecycleResult<TSignature> {
+  const { decision, reason, code, sentence } = input;
   return {
-    status: input.decision === "indeterminate" ? "indeterminate" : "rejected",
-    reason: input.reason,
+    status: decision === "indeterminate" ? "indeterminate" : "rejected",
+    reason,
+    ...(code === undefined ? {} : { code }),
+    ...(sentence === undefined ? {} : { sentence }),
     ...(record === undefined ? {} : { record }),
   };
+}
+
+/** A refusal with its code and sentence; `more.reason` is the cause for logs where one is known. */
+function refused<TSignature>(
+  code: NegotiationTurnCode,
+  status: "rejected" | "indeterminate" | "conflict" = "rejected",
+  more: { reason?: string; record?: Readonly<DurableRfqLifecycleRecord<TSignature>> } = {},
+): DurableRfqLifecycleResult<TSignature> {
+  const { sentence, reason } = refuseTurn(code);
+  return { status, code, sentence, reason, ...more };
 }
 
 function transportState(
@@ -1223,7 +1436,7 @@ function authorityFromInput(
 function makePacket<TSignature>(
   record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
   content:
-    | { kind: "turn"; message: ChannelMessage<RfqTurnBody, TSignature> }
+    | { kind: "turn"; message: RfqMessageBytes<TSignature> }
     | {
         kind: "agreement-proposal";
         plan: FixedPriceAgreementSigningPlan;
@@ -1244,17 +1457,50 @@ function makePacket<TSignature>(
   } as Omit<RfqLifecyclePacket<TSignature>, "packetId">);
 }
 
+/**
+ * Our own message to the last one, before any check of its form. An accept
+ * repeats the standing price; a stop without a reason says "other". A stop
+ * leaves 99 numbers free, so a message that crosses it has a lower one.
+ */
+function ownTurn(
+  record: Readonly<DurableRfqLifecycleRecord>,
+  type: UnsignedNegotiationMessage["type"],
+  value: Readonly<RfqProposal> | string | null,
+  sentAt: number,
+): UnsignedNegotiationMessage {
+  const { channelId, lastSequence, standingProposal } = record.session;
+  const price = type === "accept" ? standingProposal?.price : (value as RfqProposal | null)?.price;
+  return {
+    canonicalChannelMessageVersion: "1",
+    channelId,
+    sequence: Math.max(lastSequence, record.numberGiven) + (type === "abort" ? 100 : 1),
+    sender: ownMember(record).claim,
+    sentAt,
+    type,
+    body: type === "reject" || type === "abort" ? { reason: value ?? "other" } : { price },
+    ...(type === "offer" || type === "abort" ? {} : { refs: { repliesTo: lastSequence } }),
+  } as UnsignedNegotiationMessage;
+}
+
+/** `patch.draft` replaces the draft and null removes it. A draft that no longer fits the talk goes away by itself. */
 function nextRecord<TSignature>(
   record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
   now: number,
-  patch: Partial<DurableRfqLifecycleRecord<TSignature>>,
+  { draft = record.draft, ...patch }: Partial<Omit<DurableRfqLifecycleRecord<TSignature>, "draft">> & {
+    draft?: UnsignedNegotiationMessage | null | undefined;
+  },
 ): DurableRfqLifecycleRecord<TSignature> {
-  return {
+  const next: DurableRfqLifecycleRecord<TSignature> = {
     ...structuredClone(record),
     ...structuredClone(patch),
     revision: record.revision + 1,
     updatedAt: Math.max(record.updatedAt, now),
   };
+  delete next.draft;
+  if (draft && turnRefusal(next.session, draft, next.agreement !== undefined) === null) {
+    next.draft = structuredClone(draft);
+  }
+  return next;
 }
 
 function bindCallable<T>(owner: object, key: string, label: string): T {
@@ -1352,19 +1598,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
   const transportReconcile = bindCallable<
     DurableRfqLifecycleTransport<TSignature>["reconcile"]
   >(transport, "reconcile", "RFQ lifecycle transport.reconcile");
-  const reserveChannelId = bindCallable<RfqChannelReservation>(
-    options,
-    "reserveChannelId",
-    "RFQ lifecycle reserveChannelId",
-  );
   const signChannelMessage = bindCallable<RfqChannelMessageSigner<TSignature>>(
     options,
     "signChannelMessage",
     "RFQ lifecycle signChannelMessage",
   );
-  const verifyChannelMessage = bindCallable<
-    ChannelMessageSignatureVerifier<RfqTurnBody, TSignature>
-  >(options, "verifyChannelMessage", "RFQ lifecycle verifyChannelMessage");
   const verifyAgreementContribution = bindCallable<
     FixedPriceAgreementContributionVerifier
   >(
@@ -1372,6 +1610,13 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     "verifyAgreementContribution",
     "RFQ lifecycle verifyAgreementContribution",
   );
+  const mayCosign = options.mayCosign === undefined
+    ? undefined
+    : bindCallable<NonNullable<typeof options.mayCosign>>(
+        options,
+        "mayCosign",
+        "RFQ lifecycle mayCosign",
+      );
   const nowMs = bindCallable<() => number>(
     options,
     "nowMs",
@@ -1466,7 +1711,7 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       };
     }
     if (result.status === "unavailable") {
-      return { status: "indeterminate", reason: result.reason };
+      return refused("negotiation.not_saved", "indeterminate", { reason: result.reason });
     }
     return {
       status: "rejected",
@@ -1477,13 +1722,58 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     };
   }
 
+  /**
+   * The saved talk and the time of this step, which is never earlier than the
+   * last saved time. A talk whose time is over is ended and saved first.
+   */
+  async function current(jobId: string): Promise<
+    | (Extract<DurableRfqRecordLoad<TSignature>, { status: "ok" }> & { now: number })
+    | Exclude<DurableRfqRecordLoad<TSignature>, { status: "ok" }>
+  > {
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const loaded = await load(jobId);
+      if (loaded.status !== "ok") return loaded;
+      const { record } = loaded;
+      let now: number;
+      try {
+        now = Math.max(trustedNow(), record.updatedAt);
+      } catch (cause) {
+        return {
+          status: "unavailable",
+          reason: cause instanceof DacsError ? cause.message : "RFQ clock failed",
+        };
+      }
+      const session = record.agreement === undefined
+        ? closeIfOverdue(record.session, now, deadlineOf(record))
+        : record.session;
+      if (session === record.session) return { ...loaded, now };
+      const written = await compareAndSwap(
+        jobId,
+        record.revision,
+        nextRecord(record, now, {
+          session,
+          failure: {
+            failureVersion: "1",
+            class: "timeout",
+            reason: session.terminalReason!,
+            recordedAt: now,
+          },
+        }),
+      );
+      if (written.status === "written") return { status: "ok", record: written.record, now };
+      if ("reason" in written || "version" in written) return written;
+      if (written.status === "missing") return { status: "missing" };
+    }
+    return { status: "unavailable", reason: "RFQ lifecycle state changed concurrently" };
+  }
+
   async function updateOutbox(
     jobId: string,
     packetId: string,
     result: Exclude<RfqLifecycleTransportResult, { disposition: "absent" }>,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
     for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-      const loaded = await load(jobId);
+      const loaded = await current(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
       const index = loaded.record.outbox.findIndex(
         (entry) => entry.packet.packetId === packetId,
@@ -1511,17 +1801,16 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           record: loaded.record,
         };
       }
+      const observedAt = loaded.now;
+      const own = ownMessage(loaded.record, index);
+      const code = own !== null && result.disposition === "acknowledged"
+        ? turnRefusal(loaded.record.session, own.message, loaded.record.agreement !== undefined)
+        : null;
+      if (code !== null) return refused(code, "rejected", { record: loaded.record });
+      const confirmed = own !== null && result.disposition === "acknowledged"
+        ? confirmation(loaded.record, own, observedAt)
+        : null;
       const outbox = structuredClone(loaded.record.outbox);
-      let observedAt: number;
-      try {
-        observedAt = trustedNow();
-      } catch (cause) {
-        return {
-          status: "rejected",
-          reason: cause instanceof Error ? cause.message : "RFQ clock failed",
-          record: loaded.record,
-        };
-      }
       outbox[index] = {
         ...outbox[index]!,
         state: transportState(result),
@@ -1536,8 +1825,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         jobId,
         loaded.record.revision,
         nextRecord(loaded.record, observedAt, {
+          ...confirmed,
           outbox,
-          ...(result.disposition === "rejected"
+          ...(result.disposition === "rejected" && own === null
             ? {
                 failure: {
                   failureVersion: "1" as const,
@@ -1609,114 +1899,139 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     return updateOutbox(packet.jobId, packet.packetId, result);
   }
 
+  /** Asks what became of a packet and sends the same bytes again only if they never arrived. */
+  async function redrive(
+    packet: Readonly<RfqLifecyclePacket<TSignature>>,
+  ): Promise<DurableRfqLifecycleResult<TSignature>> {
+    let result: RfqLifecycleTransportResult;
+    try {
+      result = captureTransportResult(await transportReconcile(packet), true);
+    } catch {
+      result = { disposition: "indeterminate", reason: "RFQ reconciliation threw" };
+    }
+    return result.disposition === "absent"
+      ? publishPacket(packet)
+      : updateOutbox(packet.jobId, packet.packetId, result);
+  }
+
+  /**
+   * Shows the saved draft to the signer and sends the signed message. The
+   * signer may take minutes, so the talk and its time are read again before
+   * anything is saved or sent. After a restart the same text is shown again.
+   */
+  async function signDraft(
+    drafted: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+  ): Promise<DurableRfqLifecycleResult<TSignature>> {
+    const draft = buildNegotiationMessage(drafted.draft!);
+    let message: RfqMessageBytes<TSignature>;
+    try {
+      const signature = await signChannelMessage(draft);
+      message = Buffer.from(
+        attachNegotiationSignature(
+          draft.message,
+          signature as NegotiationSignature,
+          ownMember(drafted),
+        ),
+      ).toString("base64url") as RfqMessageBytes<TSignature>;
+    } catch {
+      return { status: "rejected", reason: "RFQ channel signing failed", record: drafted };
+    }
+    const packet = makePacket(drafted, { kind: "turn", message });
+    for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+      const loaded = await current(drafted.jobId);
+      if (loaded.status !== "ok") return loadFailure(loaded);
+      const { record, now } = loaded;
+      if (record.session.status === "timed-out") {
+        return refused("negotiation.turn_late", "rejected", { record });
+      }
+      if (canonicalize(record.draft ?? null) !== canonicalize(draft.message)) {
+        const code = turnRefusal(record.session, draft.message, record.agreement !== undefined);
+        return code === null
+          ? { status: "conflict", reason: "RFQ draft was signed or replaced meanwhile", record }
+          : refused(code, "rejected", { record });
+      }
+      const staged = await write(
+        record,
+        nextRecord(record, now, {
+          draft: null,
+          outbox: [
+            ...record.outbox,
+            { packet, state: "pending", attempts: 0, queuedAt: now, updatedAt: now },
+          ],
+        }),
+      );
+      if (staged.status === "ready") return publishPacket(packet);
+      if (staged.status !== "conflict") return staged;
+    }
+    return { status: "conflict", reason: "RFQ draft CAS retry limit reached" };
+  }
+
+  /** `seen` is the last number a policy decided on; its answer doesn't fit a later message. */
   async function enqueueTurn(
     jobId: string,
-    type: "offer" | "counter" | "accept" | "reject" | "abort",
-    body: RfqTurnBody,
+    type: UnsignedNegotiationMessage["type"],
+    value: RfqProposal | string | null = null,
+    seen?: number,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
-    let ownedBody: RfqTurnBody;
+    let owned: RfqProposal | string | null;
     try {
-      ownedBody = snapshot(body, "RFQ lifecycle turn body");
+      owned = snapshot(value, "RFQ lifecycle turn body");
     } catch {
       return { status: "rejected", reason: "RFQ turn body is malformed" };
     }
-    const loaded = await load(jobId);
+    const loaded = await current(jobId);
     if (loaded.status !== "ok") return loadFailure(loaded);
-    const record = loaded.record;
-    if (record.failure !== undefined) {
+    const { record, now } = loaded;
+    const { session } = record;
+    if (session.status === "timed-out") {
+      return refused("negotiation.turn_late", "rejected", { record });
+    }
+    if (seen !== undefined && seen !== session.lastSequence) {
+      return refused("negotiation.turn_reply", "rejected", { record });
+    }
+    const { answer, stop } = unconfirmed(record);
+    const message = ownTurn(record, type, owned, now);
+    // While a message of ours waits for its receipt, only a stop is possible.
+    const code =
+      turnRefusal(
+        answer === undefined && stop === undefined
+          ? session
+          : { ...session, expectedSender: roleClaim(record, otherRole(role)) },
+        message,
+        record.agreement !== undefined,
+      ) ??
+      (type === "counter" && session.turnCount + 1 >= session.maxTurns
+        ? "negotiation.turn_last"
+        : null);
+    if (code !== null) return refused(code, "rejected", { record });
+    if (stop !== undefined) return redrive(record.outbox[stop.index]!.packet);
+    if (!Number.isSafeInteger(message.sequence)) {
       return {
         status: "rejected",
-        reason: record.failure.reason,
+        reason: "RFQ message has no number left",
+        sentence: nothingHappened(
+          "There is no number left for your message, so it wasn't sent. The negotiation ends when its time is over.",
+        ),
         record,
       };
     }
-    if (record.session.status !== "open") {
-      return { status: "rejected", reason: "RFQ session is already terminal", record };
-    }
-    const sender = roleClaim(record, role);
-    if (record.session.expectedSender !== sender) {
-      return { status: "rejected", reason: "counterparty owns the next RFQ turn", record };
-    }
-    let sentAt: number;
+    let draft: UnsignedNegotiationMessage;
     try {
-      sentAt = trustedNow();
+      draft = buildNegotiationMessage(message).message;
     } catch (cause) {
-      return {
-        status: "rejected",
-        reason: cause instanceof Error ? cause.message : "RFQ clock failed",
-        record,
-      };
+      return { status: "rejected", reason: (cause as Error).message, record };
     }
-    const repliesTo = record.session.standingProposal?.sequence;
-    const unsigned = {
-      channelId: record.channelId,
-      sequence: record.session.lastSequence + 1,
-      sender,
-      sentAt,
-      type,
-      body: structuredClone(ownedBody),
-      ...(repliesTo === undefined ? {} : { refs: { repliesTo } }),
-    };
-    let signingInput: Readonly<ChannelMessageSigningInput<RfqTurnBody>>;
-    let signature: TSignature;
-    try {
-      signingInput = prepareChannelMessageSigningInput<RfqTurnBody>(unsigned);
-      signature = await signChannelMessage(signingInput);
-    } catch {
-      return { status: "rejected", reason: "RFQ channel signing failed", record };
+    if (record.draft !== undefined) {
+      const { sequence, sentAt } = record.draft;
+      if (canonicalize({ ...draft, sequence, sentAt }) === canonicalize(record.draft)) {
+        return signDraft(record);
+      }
     }
-    const message = snapshot(
-      { ...signingInput.unsignedEnvelope, signature },
-      "signed RFQ turn",
-    ) as ChannelMessage<RfqTurnBody, TSignature>;
-    const advanced = await advanceRfqSession<TSignature>(
-      record.session,
-      structuredClone(message),
-      sentAt,
-      verifyChannelMessage,
-    );
-    if (advanced.decision !== "pass") {
-      return admissionFailure(advanced, record);
-    }
-    if (
-      advanced.state.status === "timed-out" &&
-      advanced.state.turnCount === record.session.turnCount
-    ) {
-      const timedOut = await write(
-        record,
-        nextRecord(record, sentAt, {
-          session: advanced.state as RfqSessionState,
-          failure: {
-            failureVersion: "1",
-            class: "timeout",
-            reason: advanced.state.terminalReason ?? "RFQ turn timeout elapsed",
-            recordedAt: sentAt,
-          },
-        }),
-      );
-      return timedOut.status === "ready"
-        ? {
-            status: "rejected",
-            reason: advanced.state.terminalReason ?? "RFQ turn timeout elapsed",
-            record: timedOut.record,
-          }
-        : timedOut;
-    }
-    const packet = makePacket(record, { kind: "turn", message });
-    const outbox = [
-      ...structuredClone(record.outbox),
-      { packet, state: "pending" as const, attempts: 0, updatedAt: sentAt },
-    ];
-    const staged = await write(
+    const saved = await write(
       record,
-      nextRecord(record, sentAt, {
-        session: advanced.state as RfqSessionState,
-        transcript: [...structuredClone(record.transcript), message],
-        outbox,
-      }),
+      nextRecord(record, now, { draft, numberGiven: draft.sequence }),
     );
-    if (staged.status !== "ready") return staged;
-    return publishPacket(packet);
+    return saved.status === "ready" ? signDraft(saved.record) : saved;
   }
 
   async function receiveTurn(
@@ -1724,46 +2039,89 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     packet: RfqLifecycleTurnPacket<TSignature>,
     receivedAt: number,
   ): Promise<DurableRfqLifecycleResult<TSignature>> {
-    const advanced = await advanceRfqSession<TSignature>(
-      record.session,
-      structuredClone(packet.message),
-      receivedAt,
-      verifyChannelMessage,
-    );
-    if (advanced.decision !== "pass") {
-      return admissionFailure(advanced, record);
-    }
-    if (
-      advanced.state.status === "timed-out" &&
-      advanced.state.turnCount === record.session.turnCount
-    ) {
-      const timedOut = await write(
-        record,
-        nextRecord(record, receivedAt, {
-          session: advanced.state as RfqSessionState,
-          failure: {
-            failureVersion: "1",
-            class: "timeout",
-            reason: advanced.state.terminalReason ?? "RFQ turn timeout elapsed",
-            recordedAt: receivedAt,
-          },
-        }),
+    const { message } = packet;
+    const { answer, stop } = unconfirmed(record);
+    const advance = (session: RfqSessionState) =>
+      advanceRfqSession(
+        session,
+        Buffer.from(message, "base64url"),
+        receivedAt,
+        [
+          ...record.transcript,
+          ...(answer === undefined
+            ? []
+            : [{ sequence: answer.message.sequence, messageHash: answer.messageHash }]),
+        ],
+        record.agreement !== undefined,
+        deadlineOf(record),
       );
-      return timedOut.status === "ready"
-        ? {
-            status: "rejected",
-            reason: advanced.state.terminalReason ?? "RFQ turn timeout elapsed",
-            record: timedOut.record,
-          }
-        : timedOut;
+    let base: Pick<typeof record, "session" | "transcript" | "outbox"> = record;
+    let advanced = await advance(record.session);
+    if (
+      answer !== undefined &&
+      advanced.decision !== "pass" &&
+      advanced.code === "negotiation.turn_not_yours"
+    ) {
+      // Only an answer that names our unconfirmed message passes here, and it shows that the message arrived.
+      base = confirmation(record, answer, receivedAt);
+      advanced = await advance(base.session);
+    }
+    if (advanced.decision !== "pass") return admissionFailure(advanced, record);
+    if (advanced.repeated) return { status: "duplicate", record };
+    const { status, lastSequence, lastMessageHash } = advanced.state;
+    // Our own stop is signed: a message that is numbered after it comes after the end.
+    if (stop !== undefined && status !== "aborted" && lastSequence >= stop.message.sequence) {
+      return refused("negotiation.talk_ended", "rejected", { record });
     }
     return write(
       record,
       nextRecord(record, receivedAt, {
-        session: advanced.state as RfqSessionState,
-        transcript: [...structuredClone(record.transcript), packet.message],
+        session: advanced.state,
+        transcript: [
+          ...base.transcript,
+          { sequence: lastSequence, messageHash: lastMessageHash!, message },
+        ],
+        outbox: base.outbox,
         inboxPacketIds: [...record.inboxPacketIds, packet.packetId],
       }),
+    );
+  }
+
+  /** The Agreement of an accepted talk, worked out from this side's own record. */
+  function agreementPlan(
+    record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+    generatedAt: number,
+    now: number,
+  ): Readonly<FixedPriceAgreementSigningPlan> {
+    const draft = deriveRfqAgreement({
+      ...record.authority,
+      session: record.session,
+      generatedAt,
+    });
+    if (Math.abs(generatedAt - now) > GENERATED_AT_SKEW_MS) {
+      throw new DacsError("RFQ agreement generation time is too far from this side's clock");
+    }
+    return createFixedPriceAgreementSigningPlan(draft);
+  }
+
+  /**
+   * Why the talk is no longer as it was in `record`, or null. A decision or a
+   * signature may take minutes; what was asked for before a change doesn't count.
+   */
+  async function changedSince(
+    record: Readonly<DurableRfqLifecycleRecord<TSignature>>,
+  ): Promise<DurableRfqLifecycleResult<TSignature> | null> {
+    const loaded = await current(record.jobId);
+    if (loaded.status !== "ok") return loadFailure(loaded);
+    if (loaded.record.revision === record.revision) return null;
+    const { status } = loaded.record.session;
+    if (status === "accepted") {
+      return { status: "conflict", reason: "RFQ lifecycle state changed concurrently" };
+    }
+    return refused(
+      status === "timed-out" ? "negotiation.turn_late" : "negotiation.talk_ended",
+      "rejected",
+      { record: loaded.record },
     );
   }
 
@@ -1775,19 +2133,66 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
     if (role !== "seller" || record.session.status !== "accepted") {
       return { status: "rejected", reason: "agreement proposal is not expected", record };
     }
+    if (record.agreement !== undefined) {
+      return refused("negotiation.talk_accepted", "rejected", { record });
+    }
+    if (unconfirmed(record).stop !== undefined) {
+      return refused("negotiation.turn_not_yours", "rejected", { record });
+    }
     let expectedPlan: Readonly<FixedPriceAgreementSigningPlan>;
-    let sellerContribution: Readonly<FixedPriceAgreementSignatureContribution>;
-    let finalized: AgreementArtifact;
     try {
-      const expectedDraft = deriveRfqAgreement({
-        ...record.authority,
-        session: record.session,
-        generatedAt: packet.plan.draft.generatedAt,
-      });
-      expectedPlan = createFixedPriceAgreementSigningPlan(expectedDraft);
+      expectedPlan = agreementPlan(record, packet.plan.draft.generatedAt, receivedAt);
       if (canonicalize(expectedPlan) !== canonicalize(packet.plan)) {
         throw new DacsError("buyer substituted the RFQ agreement signing plan");
       }
+    } catch (cause) {
+      return {
+        status: "rejected",
+        reason: cause instanceof Error ? cause.message : "agreement proposal is invalid",
+        record,
+      };
+    }
+    const { party, signature } = packet.buyerContribution;
+    let buyerSignature: unknown;
+    try {
+      buyerSignature = await verifyAgreementContribution(
+        Object.freeze({
+          role: "buyer",
+          party,
+          algorithm: signature.algorithm,
+          value: signature.value,
+          signedBytes: fixedPriceAgreementSignedBytes(expectedPlan),
+        }),
+      );
+    } catch {
+      buyerSignature = "error";
+    }
+    if (buyerSignature !== "valid") {
+      return {
+        status: buyerSignature === "indeterminate" ? "indeterminate" : "rejected",
+        reason: "the buyer's signature on the Agreement was not confirmed",
+        record,
+      };
+    }
+    let allowed: unknown;
+    try {
+      allowed = await mayCosign?.(record.session.agreed!);
+    } catch {
+      allowed = false;
+    }
+    if (allowed !== true) {
+      // Nothing is saved, so the same proposal can come again after a person has decided.
+      return {
+        status: "indeterminate",
+        reason: "the Agreement waits for the seller's own approval",
+        record,
+      };
+    }
+    const changed = await changedSince(record);
+    if (changed !== null) return changed;
+    let sellerContribution: Readonly<FixedPriceAgreementSignatureContribution>;
+    let finalized: AgreementArtifact;
+    try {
       sellerContribution = await createFixedPriceAgreementSignatureContribution(
         expectedPlan,
         "seller",
@@ -1805,13 +2210,21 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         record,
       };
     }
+    const changedMeanwhile = await changedSince(record);
+    if (changedMeanwhile !== null) return changedMeanwhile;
     const response = makePacket(record, {
       kind: "agreement-contribution",
       sellerContribution,
     });
     const outbox = [
       ...structuredClone(record.outbox),
-      { packet: response, state: "pending" as const, attempts: 0, updatedAt: receivedAt },
+      {
+        packet: response,
+        state: "pending" as const,
+        attempts: 0,
+        queuedAt: receivedAt,
+        updatedAt: receivedAt,
+      },
     ];
     const staged = await write(
       record,
@@ -1889,9 +2302,11 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           reason: cause instanceof Error ? cause.message : "RFQ clock failed",
         };
       }
+      // The record holds the channelId, and there is one record per role and
+      // job, so storeCreate below both reserves and saves in one step.
       const opened = await openRfqSession(
         { ...structuredClone(input), startedAt },
-        reserveChannelId,
+        () => "pass",
       );
       if (opened.decision !== "pass") {
         return admissionFailure(opened);
@@ -1909,12 +2324,15 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         role,
         jobId: session.jobId,
         channelId: session.channelId,
+        buyerNonce: input.buyerNonce,
+        sellerNonce: input.sellerNonce,
         bindingHash: durableRfqLifecycleBindingHash(role, session, authority),
         authority,
         session,
         transcript: [],
         inboxPacketIds: [],
         outbox: [],
+        numberGiven: 0,
         createdAt: session.startedAt,
         updatedAt: session.startedAt,
       };
@@ -1923,10 +2341,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       try {
         rawCreated = await storeCreate(record);
       } catch {
-        return {
-          status: "indeterminate",
+        return refused("negotiation.not_saved", "indeterminate", {
           reason: "RFQ lifecycle store create failed",
-        };
+        });
       }
       try {
         created = captureCreateResult<TSignature>(rawCreated);
@@ -1961,10 +2378,15 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         };
       }
       if (created.status === "unavailable") {
-        return { status: "indeterminate", reason: created.reason };
+        return refused("negotiation.not_saved", "indeterminate", {
+          reason: created.reason,
+        });
+      }
+      if (created.status === "conflict") {
+        return refused("negotiation.talk_exists", "conflict");
       }
       return {
-        status: created.status === "conflict" ? "conflict" : "rejected",
+        status: "rejected",
         reason:
           "reason" in created
             ? created.reason
@@ -1972,43 +2394,25 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       };
     },
     sendOffer(jobId, proposal) {
-      return enqueueTurn(jobId, "offer", { rfqBodyVersion: "1", proposal });
+      return enqueueTurn(jobId, "offer", proposal);
     },
     sendCounter(jobId, proposal) {
-      return enqueueTurn(jobId, "counter", { rfqBodyVersion: "1", proposal });
+      return enqueueTurn(jobId, "counter", proposal);
     },
-    async sendAccept(jobId) {
-      const loaded = await load(jobId);
-      if (loaded.status !== "ok") return loadFailure(loaded);
-      const sequence = loaded.record.session.standingProposal?.sequence;
-      if (sequence === undefined) {
-        return { status: "rejected", reason: "RFQ has no proposal to accept", record: loaded.record };
-      }
-      return enqueueTurn(
-        jobId,
-        "accept",
-        { rfqBodyVersion: "1", acceptedSequence: sequence },
-      );
+    sendAccept(jobId) {
+      return enqueueTurn(jobId, "accept");
     },
     sendReject(jobId, reason) {
-      return enqueueTurn(
-        jobId,
-        "reject",
-        { rfqBodyVersion: "1", ...(reason === undefined ? {} : { reason }) },
-      );
+      return enqueueTurn(jobId, "reject", reason);
     },
     sendAbort(jobId, reason) {
-      return enqueueTurn(
-        jobId,
-        "abort",
-        { rfqBodyVersion: "1", ...(reason === undefined ? {} : { reason }) },
-      );
+      return enqueueTurn(jobId, "abort", reason);
     },
     async respond(jobId, policy) {
       if (typeof policy !== "function" || nodeTypes.isProxy(policy)) {
         return { status: "rejected", reason: "RFQ response policy is unsafe" };
       }
-      const loaded = await load(jobId);
+      const loaded = await current(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
       let decision: RfqLifecyclePolicyDecision;
       try {
@@ -2019,36 +2423,15 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       } catch {
         return { status: "rejected", reason: "RFQ response policy failed", record: loaded.record };
       }
+      const seen = loaded.record.session.lastSequence;
       if (decision.action === "counter") {
-        return enqueueTurn(jobId, "counter", {
-          rfqBodyVersion: "1",
-          proposal: decision.proposal,
-        });
+        return enqueueTurn(jobId, "counter", decision.proposal, seen);
       }
       if (decision.action === "accept") {
-        const sequence = loaded.record.session.standingProposal?.sequence;
-        return sequence === undefined
-          ? {
-              status: "rejected",
-              reason: "RFQ has no proposal to accept",
-              record: loaded.record,
-            }
-          : enqueueTurn(jobId, "accept", {
-              rfqBodyVersion: "1",
-              acceptedSequence: sequence,
-            });
+        return enqueueTurn(jobId, "accept", null, seen);
       }
-      if (decision.action === "reject") {
-        return enqueueTurn(jobId, "reject", {
-          rfqBodyVersion: "1",
-          ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-        });
-      }
-      if (decision.action === "abort") {
-        return enqueueTurn(jobId, "abort", {
-          rfqBodyVersion: "1",
-          ...(decision.reason === undefined ? {} : { reason: decision.reason }),
-        });
+      if (decision.action === "reject" || decision.action === "abort") {
+        return enqueueTurn(jobId, decision.action, decision.reason, seen);
       }
       return { status: "rejected", reason: "RFQ policy returned an unknown action" };
     },
@@ -2062,26 +2445,10 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           reason: cause instanceof Error ? cause.message : "RFQ packet is malformed",
         };
       }
-      let receivedAt: number;
-      try {
-        receivedAt = trustedNow();
-      } catch (cause) {
-        return {
-          status: "rejected",
-          reason: cause instanceof Error ? cause.message : "RFQ clock failed",
-        };
-      }
       for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
-        const loaded = await load(packet.jobId);
+        const loaded = await current(packet.jobId);
         if (loaded.status !== "ok") return loadFailure(loaded);
-        const record = loaded.record;
-        if (record.failure !== undefined) {
-          return {
-            status: "rejected",
-            reason: record.failure.reason,
-            record,
-          };
-        }
+        const { record, now: receivedAt } = loaded;
         if (
           packet.channelId !== record.channelId ||
           packet.recipient !== roleClaim(record, role) ||
@@ -2091,6 +2458,9 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
         }
         if (record.inboxPacketIds.includes(packet.packetId)) {
           return { status: "duplicate", record };
+        }
+        if (record.failure?.class === "transport") {
+          return { status: "rejected", reason: record.failure.reason, record };
         }
         const result =
           packet.kind === "turn"
@@ -2103,83 +2473,60 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       return { status: "conflict", reason: "RFQ receive CAS retry limit reached" };
     },
     async resumeOutbox(jobId) {
-      const loaded = await load(jobId);
+      const loaded = await current(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
-      if (loaded.record.failure !== undefined) {
-        return {
-          status: "rejected",
-          reason: loaded.record.failure.reason,
-          record: loaded.record,
-        };
+      const { record } = loaded;
+      if (record.failure !== undefined) {
+        return { status: "rejected", reason: record.failure.reason, record };
       }
-      const pending = loaded.record.outbox.filter(
-        (entry) => entry.state !== "acknowledged" && entry.state !== "rejected",
-      );
-      if (pending.length === 0) return { status: "ready", record: loaded.record };
-      let latest: DurableRfqLifecycleResult<TSignature> = {
-        status: "ready",
-        record: loaded.record,
-      };
-      for (const entry of pending) {
-        let reconciled: RfqLifecycleTransportResult;
-        try {
-          reconciled = captureTransportResult(
-            await transportReconcile(entry.packet),
-            true,
-          );
-        } catch {
-          reconciled = { disposition: "indeterminate", reason: "RFQ reconciliation threw" };
-        }
-        if (reconciled.disposition === "absent") {
-          latest = await publishPacket(entry.packet);
-        } else if (
-          reconciled.disposition === "acknowledged" ||
-          reconciled.disposition === "rejected" ||
-          reconciled.disposition === "indeterminate"
-        ) {
-          latest = await updateOutbox(jobId, entry.packet.packetId, reconciled);
-        } else {
-          latest = await updateOutbox(jobId, entry.packet.packetId, {
-            disposition: "indeterminate",
-            reason: "RFQ reconciliation returned malformed state",
-          });
-        }
+      if (record.draft !== undefined) return signDraft(record);
+      const { status } = record.session;
+      const { answer, stop } = unconfirmed(record);
+      // An ended talk sends nothing more, and a stop makes the message before it needless.
+      const own = status === "open" || status === "accepted" ? (stop ?? answer) : undefined;
+      let latest: DurableRfqLifecycleResult<TSignature> = { status: "ready", record };
+      for (const [index, { packet, state }] of record.outbox.entries()) {
+        if (state === "acknowledged" || state === "rejected") continue;
+        if (packet.kind === "turn" && index !== own?.index) continue;
+        latest = await redrive(packet);
         if (latest.status !== "ready") return latest;
       }
       return latest;
     },
-    async startAgreement(jobId) {
-      const loaded = await load(jobId);
+    async startAgreement(jobId, approval) {
+      let approved: Parameters<DurableRfqLifecycleClient["startAgreement"]>[1];
+      try {
+        approved = { ...snapshot(approval, "RFQ agreement approval") };
+      } catch {
+        return refused("negotiation.agreement_not_approved");
+      }
+      const loaded = await current(jobId);
       if (loaded.status !== "ok") return loadFailure(loaded);
-      const record = loaded.record;
+      const { record, now } = loaded;
       if (record.failure !== undefined) {
         return { status: "rejected", reason: record.failure.reason, record };
       }
       if (role !== "buyer" || record.session.status !== "accepted") {
         return { status: "rejected", reason: "buyer may start agreement only after RFQ acceptance", record };
       }
-      if (record.agreement !== undefined) {
-        return { status: "duplicate", record };
+      if (typeof approved.approvedAgreementHash !== "string") {
+        return refused("negotiation.agreement_not_approved", "rejected", { record });
       }
-      let generatedAt: number;
-      try {
-        generatedAt = trustedNow();
-      } catch (cause) {
-        return {
-          status: "rejected",
-          reason: cause instanceof Error ? cause.message : "RFQ clock failed",
-          record,
-        };
+      if (record.agreement !== undefined) {
+        return approved.approvedAgreementHash === record.agreement.plan.agreementHash
+          ? { status: "duplicate", record }
+          : refused("negotiation.agreement_not_approved", "rejected", { record });
+      }
+      if (unconfirmed(record).stop !== undefined) {
+        return refused("negotiation.turn_not_yours", "rejected", { record });
       }
       let plan: Readonly<FixedPriceAgreementSigningPlan>;
       let buyerContribution: Readonly<FixedPriceAgreementSignatureContribution>;
       try {
-        const draft = deriveRfqAgreement({
-          ...record.authority,
-          session: record.session,
-          generatedAt,
-        });
-        plan = createFixedPriceAgreementSigningPlan(draft);
+        plan = agreementPlan(record, approved.generatedAt, now);
+        if (plan.agreementHash !== approved.approvedAgreementHash) {
+          return refused("negotiation.agreement_not_approved", "rejected", { record });
+        }
         buyerContribution = await createFixedPriceAgreementSignatureContribution(
           plan,
           "buyer",
@@ -2192,6 +2539,8 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
           record,
         };
       }
+      const changed = await changedSince(record);
+      if (changed !== null) return changed;
       const packet = makePacket(record, {
         kind: "agreement-proposal",
         plan,
@@ -2199,19 +2548,20 @@ export function createDurableRfqLifecycleClient<TSignature = unknown>(
       });
       const staged = await write(
         record,
-        nextRecord(record, generatedAt, {
+        nextRecord(record, now, {
           agreement: { plan, contributions: [buyerContribution] },
           outbox: [
             ...structuredClone(record.outbox),
-            { packet, state: "pending", attempts: 0, updatedAt: generatedAt },
+            { packet, state: "pending", attempts: 0, queuedAt: now, updatedAt: now },
           ],
         }),
       );
       if (staged.status !== "ready") return staged;
       return publishPacket(packet);
     },
-    getStatus(jobId) {
-      return load(jobId);
+    async getStatus(jobId) {
+      const loaded = await current(jobId);
+      return loaded.status === "ok" ? { status: "ok", record: loaded.record } : loaded;
     },
   };
 }

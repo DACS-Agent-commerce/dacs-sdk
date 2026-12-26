@@ -16,7 +16,7 @@ import { DELEGATED_COMMAND_ROUTES, sellerCapabilityStore } from '../src/dacs/sel
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
 import { createSellerEndpointProof } from '../src/dacs/seller-endpoint-proof.mjs';
 import { sellerContextScopeHash, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
-import { KIT_TP1_VET_MODE } from '../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './helpers/seller-vet-mode.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
 import { anchorAgreement, commandOf, commandRows, commandWorld, contextCommand, contextWorld, derivedOf, effectCommand, holdThroughOrdinaryHost, mint, openContext,
   peerVerifies, proposalOf, proposeAndAnchor, purchaseWorld, refused, restart, send, sentAnswer } from './helpers/delegated-command-world.mjs';

@@ -59,6 +59,7 @@ import { createApprovalHold, takeApprovalHold } from '../../src/devnet-demo/appr
 import { commitmentReader } from '../../src/dacs/purchase-protocol.mjs';
 import { admissionRecordReader, admissionTransactionInternals } from '../../src/dacs/seller-admission-transaction.mjs';
 import { createOperatorAbort } from '../../src/dacs/operator-abort.mjs';
+import { createOwnListStore } from '../../src/dacs/own-list-store.mjs';
 import { createSellerChallengeLedger } from '../../src/dacs/seller-challenge-ledger.mjs';
 import { createCompletionRecords } from '../../src/dacs/seller-completion-records.mjs';
 import { createContextAttempt } from '../../src/dacs/seller-context-attempt.mjs';
@@ -76,6 +77,8 @@ import { createOpenPaymentPass } from '../../src/dacs/seller-open-payments.mjs';
 import { createPaymentDispatch } from '../../src/dacs/seller-payment-dispatch.mjs';
 import { createPlannedAgreementReader } from '../../src/dacs/seller-planned-agreement.mjs';
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
+import { createJobLook, createRequestPlaces } from '../../src/dacs/seller-request-places.mjs';
+import { createStartShare } from '../../src/dacs/seller-start-share.mjs';
 import { createLiveAttemptGate, createReservationAccounting } from '../../src/dacs/seller-reservation-accounting.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs/seller-transport-auth.mjs';
 import { sellerCapabilityStore } from '../../src/dacs/seller-delegated-capabilities.mjs';
@@ -234,6 +237,11 @@ export function capabilityBuilders(t) {
     ['src/dacs/seller-admission-transaction.mjs#admissionTransactionInternals', (w) => admissionTransactionInternals(w.context.admission)],
     ['src/dacs/seller-admission-transaction.mjs#admissionRecordReader', (w) => admissionRecordReader(w.context.store)],
     ['src/dacs/operator-abort.mjs#createOperatorAbort', (w) => createOperatorAbort(w.context.admission)],
+    ['src/dacs/own-list-store.mjs#createOwnListStore', () => {
+      const db = new Database(':memory:');
+      t.after(() => db.close());
+      return createOwnListStore({ db });
+    }],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationCoordinator', (w) => w.context.coordinator],
     ['src/dacs/seller-reservation-accounting.mjs#createReservationAccounting', () => createReservationAccounting({ store: {}, now: () => 0,
       limits: { maxRecords: 1, maxJobs: 1, maxContextRecords: 1, maxNoncesPerBuyerPerWindow: 1 } })],
@@ -328,6 +336,13 @@ export function capabilityBuilders(t) {
     ['src/dacs/payment-evidence-replacements.mjs#createReplacements', () => createReplacements({ db: onClose(new Database(':memory:')), table: 'evidence_creates', now: () => 0, readState: never('readState') })],
     ['src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers', () => createPaymentCreateMarkers({ db: onClose(new Database(':memory:')), table: 'deliverable_creates', journalId: 'TEST-inventory' })],
     ['src/dacs/payment-ask-turns.mjs#createPaymentAskTurns', () => createPaymentAskTurns({ keepMs: 1 })],
+    ['src/dacs/seller-request-places.mjs#createJobLook', () => createJobLook({ capabilityJob: () => null, readSession: () => null, now: () => 0 })],
+    ['src/dacs/seller-request-places.mjs#createRequestPlaces', () => createRequestPlaces({ now: () => 0, maxConcurrent: 16, maxRequestsPerWindow: 120, windowMs: 60_000 })],
+    ['src/dacs/seller-start-share.mjs#createStartShare', () => {
+      const db = onClose(new Database(':memory:'));
+      db.exec('CREATE TABLE kit_challenges (nonce TEXT PRIMARY KEY, jobId TEXT NOT NULL, buyer TEXT NOT NULL, issuedAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL)');
+      return createStartShare({ db, now: () => 0, holdsPrice: never('holdsPrice'), maxStartsPerHour: 4 });
+    }],
     ['src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass', () => createPaymentEvidencePass({ runCreate: never('runCreate'),
       adapter: Object.fromEntries(['approveAhead', 'signCreate', 'approveSendAhead', 'broadcast', 'readAccountNonce', 'readTransactionState'].map((name) => [name, never(name)])) })],
     ['src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal', () => onClose(createDeliverableWalletJournal(journalOptions(directory(), 'deliverable.sqlite')))],

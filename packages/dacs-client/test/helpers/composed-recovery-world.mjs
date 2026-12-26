@@ -70,6 +70,7 @@ const kit = {
   host: await import('../../../dacs-seller/src/host.mjs'),
 };
 
+const { KIT_TP1_VET_MODE } = await import('../../../dacs-seller/test/helpers/seller-vet-mode.mjs');
 const { JOB2 } = await import('../../../dacs-seller/test/helpers/context-wire-world.mjs');
 
 export { JOB2, TEST_CONNECTION, FIXTURE_ENDPOINT, kitEndpointProof };
@@ -468,7 +469,7 @@ function sellerContext(world, f, overrides = {}) {
     }
     return structuredClone(world.contextInputs.get(jobId));
   };
-  return kit.createDemDeliveryContext({ authority: COMPOSED_CONTEXT_AUTHORITY, vetMode: kit.host.KIT_TP1_VET_MODE,
+  return kit.createDemDeliveryContext({ authority: COMPOSED_CONTEXT_AUTHORITY, vetMode: KIT_TP1_VET_MODE,
     async resolveBuyer(body) {
       const answer = { disposition: 'present', value: { scope: structuredClone(body.scope), input: await inputFor(body) } };
       answers.set(body.scope.jobId, answer);

@@ -689,6 +689,27 @@ async function bootstrapped(w, n = 1, options = {}) {
   s.nonce = s.bootstrap.json.sessionNonce;
   return s;
 }
+test('after three hours a new begin clears expired sessions without a challenge and keeps live and challenged sessions', async (t) => {
+  const w = await started(t), sessions = w.running().sessions;
+  const expired = await session(w, 1);
+  const active = await session(w, 2, { scope: { expiresAt: w.clock.time + DAY_MS } });
+  const challenged = await bootstrapped(w, 3);
+  sessions.sweep();
+  const check = ({ jobId, begin }, kept) => {
+    assert.equal(w.row(begin.requestId) !== null, kept, `answer for ${jobId}`);
+    assert.equal(sessions.state(jobId) !== null, kept, `key for ${jobId}`);
+    assert.equal(sessions.reports().items.some((row) => row.jobId === jobId), kept, `report for ${jobId}`);
+  };
+  w.clock.time += 3 * HOUR_MS - 1;
+  await session(w, 4);
+  check(expired, true);
+  w.clock.time += 1;
+  await session(w, 5);
+  check(expired, false);
+  check(active, true);
+  check(challenged, true);
+});
+
 // A session whose challenge scope's generated time falls outside the seller's window one second after its begin.
 async function lateSession(w, n) {
   const s = await session(w, n, { challengeScope: { generatedAt: w.clock.time - SKEW_MS + 1000 } });

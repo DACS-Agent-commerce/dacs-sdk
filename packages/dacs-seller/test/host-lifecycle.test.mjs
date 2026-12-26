@@ -15,7 +15,8 @@ import {privateModule} from './helpers/private-module.mjs';
 import {hostAuthority,testWalletSession} from './helpers/kit-wallet-session.mjs';
 import {seller,buyer,NOW,fixtureRecord,RECEIPT_FEE_CEILINGS} from './helpers/protocol-fixture.mjs';
 import {contributionVerifier} from '../src/dacs/purchase-protocol.mjs';
-import {startSellerHost,KIT_TP1_VET_MODE} from '../src/host.mjs';
+import {startSellerHost} from '../src/host.mjs';
+import {KIT_TP1_VET_MODE,EXPECTED_KIT_VET_MODE} from './helpers/seller-vet-mode.mjs';
 import {provingNoIntent} from './helpers/host-context-client.mjs';
 import {signedBuyerClient} from './helpers/signed-buyer-driver.mjs';
 import {DACS_SELLER_DISCOVERY_PATH,DACS_SELLER_HTTP_HEADER} from '@kynesyslabs/dacs/wire';
@@ -427,13 +428,13 @@ test('host refuses malformed top-level options before the lock, and malformed ca
  assert.equal(factoryCalls,capabilities.length,'each refused result came from one factory call under the lock');
 });
 test('a host started with a TP-1 G3 orchestrator DEM context takes a W proposal',async t=>{
- assert.equal(KIT_TP1_VET_MODE,'tp1-g3-orchestrator');
+ assert.equal(KIT_TP1_VET_MODE,EXPECTED_KIT_VET_MODE);
  const f=await fixture(t),host=await f.start(),request=await f.proposal(host);
  assert.equal((await f.client(host,request).propose(request)).disposition,'complete');
 });
 test('the host refuses a counterparty DEM context with its own vet_mode_mismatch before it opens any state of its own, and releases the lock',async t=>{
  const f=await fixture(t);
- await assert.rejects(f.start({demDeliveryContext:f.capability(undefined)}),{name:'TypeError',code:'vet_mode_mismatch',message:/the seller host runs in the tp1-g3-orchestrator Vet mode/});
+ await assert.rejects(f.start({demDeliveryContext:f.capability(undefined)}),{name:'TypeError',code:'vet_mode_mismatch',message:new RegExp(`the seller host runs in the ${EXPECTED_KIT_VET_MODE.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')} Vet mode`)});
  assert.deepEqual(hostOwnEntries(await readdir(f.dataDirectory)),[]);
 });
 test('mode-like environment variables and a request member leave the host in the kit Vet mode',async t=>{
