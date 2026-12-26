@@ -5,6 +5,7 @@ import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-hist
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { markClosedCommitment } from './commitment-close.mjs';
 import { commitmentWindow } from './commitment-window.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
@@ -137,7 +138,10 @@ async function admittedState(anchor, { logicalAddress, artifactKind, explicit, c
   if (action) assertRetainedScope(anchor, explicit, scope, retained, projection, { expectedAgreementHash, expectedDeliveryBinding });
   const window = artifactKind === 'FinalityCommitmentRecord' ? commitmentWindow(anchor.journal, retained.input.artifact) : null;
   if (retained.commitmentClose) refuse('agreement_deadline_passed', 'the commitment is closed to transmission');
-  window?.check();
+  if (window && window.remaining() <= 0) {
+    await markClosedCommitment(anchor.journal, anchor.keyFor(logicalAddress));
+    window.check();
+  }
   const { request: recorded, approvalHash } = await assertApprovedCreate(anchor, retained, projection);
   await anchor.reconcileApprovals?.();
   // Read again, as the reconciliation may have ended the approval just now.
@@ -250,7 +254,7 @@ function assertRetainedScope(anchor, explicit, scope, retained, projection, { ex
 // The retained signed CREATE must be one recorded approval's (a hash-checked wallet request of exactly its CREATE, coordinates and
 // fees); identical lines count once, and none, different ones or an unreadable ledger refuse approval_bytes_mismatch. Resolves
 // { request, approvalHash } of that approval.
-async function assertApprovedCreate(anchor, retained, projection) {
+export async function assertApprovedCreate(anchor, retained, projection) {
   const matches = await approvalsOf(anchor, retained, projection);
   if (matches.length === 0) approvalMismatch('no recorded approval is of exactly this signed CREATE and its fees');
   if (new Set(matches.map(({ approvalHash }) => approvalHash)).size !== 1) approvalMismatch('the recorded approvals of this signed CREATE differ');

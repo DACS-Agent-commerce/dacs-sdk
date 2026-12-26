@@ -23,10 +23,12 @@ export function isProvenOnChainFailure(row) {
 export const isReleasedRow = (row) => row?.stage === 'failed' && HASH.test(row.failure?.supersededByHash ?? '');
 
 /** Whether a transport row leaves the wallet free for the next write (observed on chain, or proven failed on chain). */
-export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row);
+export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row)
+  || (row?.stage === 'failed' && HASH.test(row.expiredCommitment?.hash ?? ''));
 
 /** Whether a `demo/wallet/...` row in the artifact journal blocks the next write in the wallet provider (`stage !== 'broadcast-accepted'`). */
-export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted';
+export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted'
+  && !(row.stage === 'expired' && HASH.test(row.expiredCommitment?.hash ?? ''));
 
 /** The superseded hashes and rejected/superseded lane tuples read from the artifact journal's rows. */
 export function artifactRowSuppression(walletRows) {
@@ -78,6 +80,13 @@ function sourceReasonOf(row, recovery) {
  * sdk-provider's `demo/wallet/...` gate refuses the next write; a failed write whose execution on the chain is proven stays free.
  */
 export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf = (hash) => `demo/recovery/${hash}` }) {
+  for (const [key, row] of artifactRows) {
+    const close = row?.commitmentClose;
+    if (!key.startsWith('demo/artifact/') || !close || row.stage === 'expired' || row.stage === 'verified') continue;
+    const blocks = Number.isSafeInteger(close.needed) ? ` Needs block ${close.needed}. Current block ${close.head ?? 'unknown'}.` : '';
+    return { state: 'held', write: { hash: close.hash, kind: row.input.artifactKind, nonce: close.nonce,
+      reason: `Commitment deadline reached. No send. Number held for proof of non-execution. ${close.reason}.${blocks}` } };
+  }
   const blocking = blockingSourceRows(sourceRows, artifactRows, { isNativeWalletLaneKey });
   if (blocking.length > 0) {
     const [, row] = blocking.find(([key]) => isNativeWalletLaneKey?.(key)) ?? blocking[0];

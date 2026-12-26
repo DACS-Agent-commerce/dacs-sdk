@@ -1,0 +1,123 @@
+// A retained commitment stays in the artifact journal. Its close belongs to the
+// exact signed CREATE, including after the next job reuses the account number.
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
+import { createAnchorProjectionChecker, indexKeptSignatureDomains } from './artifact-projection-check.mjs';
+import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
+import { closedCommitmentProof } from './never-signed-line.mjs';
+import { operationOf } from './retained-create-recovery.mjs';
+
+const closers = new WeakMap();
+const KIND = 'FinalityCommitmentRecord';
+const invalid = () => { throw new Error('the retained commitment cannot be matched to its signed bytes'); };
+
+export function trackCommitments({ session, claim, chain, stateLock, withheldReopen, approvedCreateRequests, approve, assertApprovedCreate }) {
+  const { address: owner, transport, artifactJournal: journal } = session;
+  const { pins, journal: source } = transport;
+  const { network, chainIdentity } = pins;
+  const lane = nativeWalletLaneKey(pins, owner);
+  const history = createEffectHistoryReader(source);
+  const checker = createAnchorProjectionChecker({ owner, sourceCapability: transport });
+  const approvals = { owner, claim, approvedCreateRequests, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
+  const requireOwnership = () => { if (!stateLock.held()) invalid(); };
+
+  async function retained(key, row) {
+    const { operationId } = operationOf(key, row.supersedes);
+    const records = await history.readOperation({ operationId, lane });
+    const signed = records.find((r) => r.state === 'signed');
+    if (!signed && !row.commitmentClose) return null;
+    const bytes = Buffer.from(signed.bytes, 'base64');
+    if (bytes.toString('base64') !== signed.bytes || createHash('sha256').update(bytes).digest('hex') !== signed.artifactHash) invalid();
+    const tx = JSON.parse(bytes.toString('utf8')), { hash, content } = tx;
+    const { nonce } = content, create = content.data[1], { logicalAddress, artifactBinding } = create.metadata;
+    if (key !== commitmentKey(content) || row.inputHash !== sha256Hex(canonicalize(row.input))
+      || row.input.writer !== claim || row.input.logicalAddress !== logicalAddress || logicalAddress !== `dacs3:commit:${create.data.jobId}`
+      || artifactBinding.writer !== claim || artifactBinding.jobId !== create.data.jobId || create.metadata.artifactKind !== KIND
+      || content.from !== owner || content.network !== network || content.chainIdentity !== chainIdentity || !Number.isSafeInteger(nonce) || nonce < 1
+      || create.programName !== logicalToStorageProgramName(logicalAddress) || create.storageAddress !== deriveStorageAddress(owner, create.programName, nonce, '')
+      || !isDeepStrictEqual(create, row.transaction.content.data[1]) || !isDeepStrictEqual(create.data, row.input.artifact)
+      || (row.hash !== undefined && row.hash !== hash) || (row.commitmentClose && row.commitmentClose.hash !== hash)) invalid();
+    const sourceRows = await source.entries(), walletRows = await journal.entries();
+    checker.rememberKeptDomains(indexKeptSignatureDomains(sourceRows, walletRows));
+    if (!checker.projectionAuthentic(tx, { transactionRef: { value: hash } }, { domain: checker.domainFromRow(row, hash) })) invalid();
+    for (const [, value] of [...sourceRows, ...walletRows]) {
+      if (value?.hash === hash && value.signedTransaction && !isDeepStrictEqual(value.signedTransaction, tx)) invalid();
+    }
+    const wallets = walletRows.filter(([name, value]) => name.startsWith('demo/wallet/') && value?.hash === hash);
+    if (wallets.some(([, value]) => value.stage !== 'broadcast-started' || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
+    const { request } = await assertApprovedCreate(approvals, row, tx);
+    return { scope: { operationId, lane, hash }, tx, request, wallets };
+  }
+
+  // The proof is saved before retiring any reservation. Every step is repeatable.
+  // Until the last save the original intent still fences nextCreateNonce.
+  async function retire(key, row, { tx, request, wallets }) {
+    const { hash } = tx;
+    requireOwnership();
+    await approve.releaseUnsent?.(request);
+    for (const name of [`devnet/native-transfer/${hash}`, lane]) {
+      const current = await source.get(name);
+      if (current?.hash !== hash) continue;
+      if (!isDeepStrictEqual(current.signedTransaction, tx)) invalid();
+      await source.put(name, { stage: 'failed', expiredCommitment: current });
+    }
+    for (const [name, wallet] of wallets) {
+      await journal.withWalletLock(name, async () => {
+        if (!isDeepStrictEqual(await journal.get(name), wallet)) invalid();
+        await journal.put(name, { stage: 'expired', expiredCommitment: wallet });
+      });
+    }
+    requireOwnership();
+    const { input, inputHash, commitmentClose, ...evidence } = row;
+    await journal.put(key, { stage: 'expired', input, inputHash, commitmentClose, expiredCommitment: evidence });
+  }
+
+  // Also called with the publication locks already held by an explicit resume.
+  async function close(key, prove) {
+    requireOwnership();
+    let row = await journal.get(key);
+    if (row?.input?.artifactKind !== KIND || ['verified', 'expired'].includes(row.stage)) return;
+    if (!row.commitmentClose && commitmentWindow(journal, row.input.artifact).remaining() > 0) return;
+    const kept = await retained(key, row);
+    if (!kept) return;
+    const { tx, scope } = kept;
+    if (row.commitmentClose?.proven) return retire(key, row, kept);
+    if ((await withheldReopen.eligibility(scope)).status !== 'never-transmitted') return;
+    const save = async (change) => {
+      requireOwnership();
+      const last = await journal.get(key);
+      if (!isDeepStrictEqual(last, row)) invalid();
+      row = { ...row, commitmentClose: { ...row.commitmentClose, ...change } };
+      await journal.put(key, row);
+      if (!isDeepStrictEqual(await journal.get(key), row)) invalid();
+    };
+    if (!row.commitmentClose) await save({ hash: tx.hash, nonce: tx.content.nonce, reason: 'waiting for closing block' });
+    if (!prove) return;
+    const result = await closedCommitmentProof({ chain, pins, address: owner, tx, closingBlock: row.commitmentClose.closingBlock,
+      save: (closingBlock) => save({ closingBlock }) });
+    if (result.proven && (await withheldReopen.eligibility(scope)).status !== 'never-transmitted') return;
+    const change = { reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
+    if (Object.keys(change).some((field) => row.commitmentClose[field] !== change[field])) await save(change);
+    if (result.proven) await retire(key, row, kept);
+  }
+
+  closers.set(journal, { close, sweep: async (ended) => {
+    for (const [key, row] of await journal.entries()) {
+      if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified') continue;
+      const artifact = row.input.artifact;
+      if (row.stage === 'expired' && row.commitmentClose?.proven) { ended.set(artifact.jobId, artifact.agreementHash); continue; }
+      try {
+        if (!row.commitmentClose && commitmentWindow(journal, artifact).remaining() > 0) continue;
+        await transport.withWalletNonceLock({ owner, network, chainIdentity }, () => journal.withWalletLock(key, () => close(key, true)));
+        const after = await journal.get(key);
+        if (after?.stage === 'expired' && after.commitmentClose?.proven) ended.set(artifact.jobId, artifact.agreementHash);
+      } catch { /* A busy lock or unreadable record leaves the write held for the next sweep. */ }
+    }
+  } });
+}
+
+export const markClosedCommitment = (journal, key) => closers.get(journal)?.close(key, false);
+export const sweepCommitments = (journal, ended) => closers.get(journal)?.sweep(ended);

@@ -113,6 +113,7 @@ import { SellerTransportError, createSellerTransportStore, sellerStoreInternals 
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
+import { sweepCommitments } from './devnet-demo/commitment-close.mjs';
 import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
 import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
@@ -451,12 +452,18 @@ export async function startSellerHost(options) {
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
       wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork: (target) => agent.retainsUnfinishedWork(target),
-      keepsPurchase: (jobId) => agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
+      keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
     // retained sessions: restoring a session past Vet reads its buyer's Vet record through buyer access over this reader.
     ownership.bindAdmissionBuyerLookup(admissionBuyerReader({ admissionRecord: admissionRecordReader(store), sellerClaim, sellerListingPin }));
     // The store reads the raw port only through its one observation adapter, which the capacity binds its cleanup to and then shares.
+    const endedCommitments = new Map();
+    const commitmentEnded = (jobId) => {
+      if (!endedCommitments.has(jobId)) return false;
+      const session = agent.durableSessionOf(jobId);
+      return session?.agreementHash === endedCommitments.get(jobId) && !session.commitment && !session.settlementBound;
+    };
     const capacity = createPurchaseCapacity({ store, now, maxRecords: maxReservationUnits, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState, journalRoom: session.journalRoom });
     // This host holds the state lock, so a validator left by an earlier process has no run left: it closes as lost.
     // The admission transaction's startup sweep, below, ends the context steps an earlier process left running.
@@ -535,7 +542,7 @@ export async function startSellerHost(options) {
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
-      retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
+      retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId) });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
@@ -564,6 +571,10 @@ export async function startSellerHost(options) {
     // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
       && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
+    const checkCommitments = async () => {
+      if (productionPort) await sweepCommitments(session.artifactJournal, endedCommitments);
+    };
+    await checkCommitments().catch(() => {});
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
     await startup.step('sweep', admission.sweep({ startup: true }));
@@ -643,7 +654,7 @@ export async function startSellerHost(options) {
     finishOpenPayments();
     // One sweep at a time: unfinished context rows run again, a row that cannot finish keeps its cause, and ended purchases give their units back.
     const sweepTimer = setInterval(() => {
-      sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
+      sweeping ??= admission.sweep({ startup: false }).catch(() => {}).then(checkCommitments).catch(() => {}).then(() => capacity.releaseTerminalAllocations(keepPaidJobOpen)).catch(() => {})
         .then(() => custody?.sessions.sweep()).catch(() => {}).finally(() => { sweeping = null; });
       finishOpenPayments();
     }, SWEEP_INTERVAL_MS).unref();

@@ -319,7 +319,13 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network)
   return (options = {}) => {
     const selected = options.anchorJournal;
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
-    const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
+    const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: {
+      ...issuingJournal(selected, approvalAttempt),
+      async get(key) {
+        const row = await selected.get(key);
+        return row?.stage === 'expired' && row.expiredCommitment ? undefined : row;
+      },
+    } });
     return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt, network), approveAhead: aheadApproval(wallet, approvalAttempt, stopped, network),
       // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact
       // request, resolved as approveAhead resolves it. With { preReleased: true } the caller already released what the earlier

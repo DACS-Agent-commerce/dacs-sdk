@@ -12,11 +12,13 @@
 // - An account number that is used ends the line only when the transaction that used it is proven: its content rebuilt to its hash,
 //   signed by this wallet and in its block. When it is exactly the approved write, the line ends as spent, which frees nothing.
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
+import { isDeepStrictEqual } from 'node:util';
+import { demosTransactionContentMatches } from '@kynesyslabs/dacs';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, includedInBlock,
-  proveNeverExecuted, rpcEnvelope, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
+  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -143,7 +145,8 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
     .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal });
   // What proveNeverExecuted reads. It has no hash to look up here, so no history and no failed record is asked for.
   const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild: () => readQualifiedBuild({ signal }) };
-  return { node, accountNumber, head, connection, onBoundChain, onKnownBuild, transactionAt, fate };
+  const program = (address) => fetchBoundedJson(`${origin}/storage-program/${encodeURIComponent(address)}`, { ...READ_LIMITS, expectedOrigin: origin, fetchImpl });
+  return { node, program, accountNumber, head, connection, onBoundChain, onKnownBuild, transactionAt, fate };
 }
 
 const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `${ASKED_ONCE} It ends once the chain proves that nothing signed for it can run: this number is still unused and every block up to ${end} or later is confirmed and read. The chain is at block ${head}, so at least ${end - head} more blocks must pass. ${CHECKED_AGAIN}` });
@@ -267,4 +270,74 @@ export function createNeverSignedProof({ journal, pins, address, stateLock, chai
     const end = line.walletAsked ? await askedLineEnd({ line, signedBlocks, beside, chain, pins, address }) : null;
     return lockCovers(ledgerPath) ? end : 'seller-lock-not-held';
   };
+}
+
+// A known, authenticated CREATE closed to every sender. The caller has persisted
+// the mark before entering here and saves the closing block before the proof.
+export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, save }) {
+  const signal = AbortSignal.timeout(PROOF_DEADLINE_MS);
+  const reads = chainReads(chain, { pins, address, signal });
+  const { hash, content } = tx, { nonce, reference_block: reference } = content;
+  const create = content.data[1];
+  let head, needed;
+  const wait = (reason) => ({ reason, head, needed });
+  if (!Number.isSafeInteger(reference) || reference < 0) return wait('missing reference block');
+  try {
+    const connection = await reads.connection();
+    const bound = async () => {
+      await reads.onBoundChain();
+      if (await reads.connection() !== connection) throw unproven('the connection changed during the proof');
+      signal.throwIfAborted();
+    };
+    await bound();
+    head = await reads.head();
+    if (!closingBlock) {
+      if (head < reference) return wait('head below reference block');
+      closingBlock = await closingBlockAt(reads, head);
+      await bound();
+      await save(closingBlock);
+    }
+    if (!Number.isSafeInteger(closingBlock.number) || closingBlock.number < reference) return wait('invalid closing block');
+    needed = closingBlock.number + PROOF_BLOCKS;
+    const number = await reads.accountNumber();
+    if (number >= nonce) {
+      const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
+      return wait(status?.result === 200 && status.response?.state === 'included'
+        ? 'commitment listed, awaiting readback' : 'number used, awaiting readback');
+    }
+    if (number !== nonce - 1) return wait('account number behind');
+    await reads.onKnownBuild(connection);
+    if (head < needed) return wait('waiting for confirmed blocks');
+    const failedMatches = (record) => isDeepStrictEqual(record.signature, tx.signature)
+      && demosTransactionContentMatches(content, { reference_block: reference, ...record.content }, hash);
+    const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock, address, pins, signal, reads: { ...reads.fate, failedMatches } });
+    if (proof.numberUsedBy !== null || proof.sameLogicalAddress) return wait('number used, awaiting readback');
+
+    // A native miss alone says nothing about another CREATE of the same name.
+    const readProgram = reads.program;
+    try {
+      await readProgram(create.storageAddress);
+      return wait('commitment address occupied, awaiting readback');
+    } catch (error) {
+      if (error?.kind !== 'not-found' || error.status !== 404) throw error;
+    }
+    const lookup = await resolveOwnedStorageProgram({
+      logicalAddress: create.metadata.logicalAddress, programName: create.programName, expectedOwner: address,
+      knownAddresses: [], cancelSignal: signal, pageSize: 50, maxPages: 1, readProgram,
+      readListPage: async (offset, limit) => {
+        const rows = await reads.node('searchStoragePrograms', { query: create.programName, options: { exactMatch: true, limit, offset } });
+        return Array.isArray(rows) && rows.some((row) => row?.storageAddress === create.storageAddress) ? null : rows;
+      },
+    });
+    if (lookup.status !== 'absent' || !lookup.complete || lookup.others > 32) return wait('commitment name not proven empty, awaiting readback');
+    if (await reads.accountNumber() !== number || await reads.head() < head) return wait('chain observation changed');
+    await bound();
+    return { proven: true, head, needed };
+  } catch (error) {
+    if (error?.code !== FATE_UNPROVEN) return wait('chain read failed');
+    const detail = error.cause?.message ?? '';
+    if (/build|fork|window/.test(detail)) return wait('unknown or changed node version');
+    if (/write|block lists/.test(detail)) return wait('commitment not proven absent, awaiting readback');
+    return wait('chain proof incomplete');
+  }
 }
