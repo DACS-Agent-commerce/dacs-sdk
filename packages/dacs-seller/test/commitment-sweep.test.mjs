@@ -81,6 +81,21 @@ test('idle reads wait up to fifteen minutes, a checkpoint resets the delay and a
   assert.equal(reads, 7);
 });
 
+test('a resolved inclusion enters unpaid review when the commitment verifies', async () => {
+  const entry = order(1, 'intent'), row = entry[1], ended = new Map(), visits = [];
+  row.commitmentClose = { resolved: true, observed: true };
+  const sweep = commitmentSweep({ entries: () => [entry] }, async (name, value, turn) => {
+    visits.push([value.stage, Boolean(turn.read)]);
+  }, ended);
+  await sweep();
+  row.stage = 'verified';
+  await sweep();
+  row.unpaidClose = { digest: 'saved' };
+  await sweep(true);
+  assert.deepEqual(visits, [['verified', true], ['verified', false]]);
+  assert.equal(ended.size, 0);
+});
+
 test('the retry clock admits another read at two minutes', async () => {
   let now = 0, reads = 0;
   const sweep = commitmentSweep({ entries: () => [order(1)] }, (name, row, turn) =>

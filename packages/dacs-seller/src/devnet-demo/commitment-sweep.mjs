@@ -26,7 +26,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         if (position % 128 === 0) check();
         const [key, row] = rows[position];
         if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== 'FinalityCommitmentRecord') continue;
-        if (row.stage === 'expired' || row.commitmentClose?.resolved) {
+        if (row.stage === 'expired' || (row.stage !== 'verified' && row.commitmentClose?.resolved)) {
           retries.delete(key);
           if (row.stage === 'expired' && row.commitmentClose?.proven && !row.commitmentClose.resolved) {
             const artifact = row.input.artifact;
